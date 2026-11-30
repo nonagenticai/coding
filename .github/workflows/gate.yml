@@ -1,8 +1,9 @@
 # The coding gate, reusable: a public Rust repository's CI runs the app's plan on its HEAD.
 #
 # It lives beside the client it builds, so a caller pins ONE commit and gets both halves.
-# The licence token is an Actions secret; a fork PR never receives it, so the job is skipped
-# there — a recorded reason, not a silent pass.
+# The licence token is an Actions secret; a fork or Dependabot PR never receives it, so the
+# gate is skipped there — a recorded reason, not a silent pass and not a failed job. (A
+# required secret made every Dependabot PR red at workflow evaluation, with no step to read.)
 name: gate
 
 on:
@@ -19,7 +20,9 @@ on:
         default: check
     secrets:
       CODING_GATE_TOKEN:
-        required: true
+        # Not required: Dependabot PRs (and forks) never receive it. The steps below skip
+        # when it is empty and leave a notice, which is the recorded reason.
+        required: false
 
 permissions:
   contents: read
@@ -29,12 +32,21 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      CODING_TOKEN: ${{ secrets.CODING_GATE_TOKEN }}
     steps:
+      - name: record why the gate is skipped
+        if: ${{ env.CODING_TOKEN == '' }}
+        run: |
+          echo "::notice title=coding gate skipped::No CODING_GATE_TOKEN is available to this run (Dependabot or fork PR); no gate was run."
+
       - uses: actions/checkout@v7
+        if: ${{ env.CODING_TOKEN != '' }}
         with:
           persist-credentials: false
 
       - uses: actions/cache@v6
+        if: ${{ env.CODING_TOKEN != '' }}
         with:
           # Registry only, as the app's own CI caches it: the client's build is minutes, not tens.
           path: |
@@ -45,6 +57,7 @@ jobs:
           restore-keys: coding-client-${{ runner.os }}-
 
       - name: build the coding client at the pinned commit
+        if: ${{ env.CODING_TOKEN != '' }}
         # From the public repository, not crates.io: the crate is `publish = false`, so the
         # client is installed from the same commit the service is built from.
         run: |
@@ -53,8 +66,8 @@ jobs:
             --rev "${{ inputs.client_ref }}" --root "$RUNNER_TEMP/coding"
 
       - name: coding gate on this repository's HEAD
+        if: ${{ env.CODING_TOKEN != '' }}
         env:
-          CODING_TOKEN: ${{ secrets.CODING_GATE_TOKEN }}
           CODING_GATE_STRICT: "1"
         run: |
           set -euo pipefail
