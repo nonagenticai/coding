@@ -53,7 +53,7 @@ pub const EXIT_INTERRUPTED: u8 = 130;
 /// How often the client asks for the job's state once the fast window has passed.
 ///
 /// The gate runs on every branch of every repo, so these intervals are not a local cost: each
-/// poll is a request through the public gateway, an ext_authz decision and a Postgres read.
+/// poll is a request through the public gateway, an `ext_authz` decision and a Postgres read.
 /// Measured 2026-12-01: a 10-minute check cost ~335 polls, and the polls alone were 358 of the
 /// 360 metering events the estate wrote in 13 minutes. At 5 s the same check costs ~130, and the
 /// gate still notices completion within a quarter of the time it takes to report the result.
