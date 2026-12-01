@@ -7,7 +7,7 @@
 //! code. This module removes that excuse the same way `rbuild` does on the build host and the CI
 //! archetype does in dind: a throwaway cluster, trust auth, `fsync=off`, thrown away with the Pod.
 //!
-//! The binaries come from the estate's own `library/postgres:18` image (copied into the runner
+//! The binaries come from the estate's own `library/postgres:19` image (copied into the runner
 //! image at build time), so the version matches CI and no package repository is needed at runtime.
 
 use std::path::{Path, PathBuf};
@@ -21,8 +21,8 @@ use tokio::time::Instant;
 pub const PORT: u16 = 5432;
 /// How long `initdb` + `pg_ctl start` may take before the job fails as a setup error.
 const STARTUP_BUDGET: Duration = Duration::from_secs(60);
-/// Where the image puts the Postgres 18 binaries.
-const BIN_DIR: &str = "/usr/lib/postgresql/18/bin";
+/// Where the image puts the Postgres 19 binaries.
+const BIN_DIR: &str = "/usr/lib/postgresql/19/bin";
 
 /// Whether this host can start a cluster at all.
 ///
@@ -332,13 +332,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_start_without_the_binaries_is_a_clear_error_not_a_panic() {
-        // The test binary runs on the build host, which has no /usr/lib/postgresql/18 unless the
+        // The test binary runs on the build host, which has no /usr/lib/postgresql/19 unless the
         // image does; either way this must come back as an Err with a message, never a panic.
         let scratch = std::env::temp_dir().join(format!("coding-pg-{}", std::process::id()));
         std::fs::create_dir_all(&scratch).unwrap();
         match start(&scratch).await {
             Ok(postgres) => {
-                // If the host happens to have PG 18, the cluster really started: prove it answers.
+                // If the host happens to have PG 19, the cluster really started: prove it answers.
                 assert!(std::net::TcpStream::connect(("127.0.0.1", PORT)).is_ok());
                 postgres.stop();
             }
