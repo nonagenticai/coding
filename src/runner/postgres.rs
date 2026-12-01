@@ -7,7 +7,7 @@
 //! code. This module removes that excuse the same way `rbuild` does on the build host and the CI
 //! archetype does in dind: a throwaway cluster, trust auth, `fsync=off`, thrown away with the Pod.
 //!
-//! The binaries come from the estate's own `library/postgres:18` image (copied into the runner
+//! The binaries come from the estate's own `library/postgres:19` image (copied into the runner
 //! image at build time), so the version matches CI and no package repository is needed at runtime.
 
 use std::path::{Path, PathBuf};
@@ -21,8 +21,8 @@ use tokio::time::Instant;
 pub const PORT: u16 = 5432;
 /// How long `initdb` + `pg_ctl start` may take before the job fails as a setup error.
 const STARTUP_BUDGET: Duration = Duration::from_secs(60);
-/// Where the image puts the Postgres 18 binaries.
-const BIN_DIR: &str = "/usr/lib/postgresql/18/bin";
+/// Where the image puts the Postgres 19 binaries.
+const BIN_DIR: &str = "/usr/lib/postgresql/19/bin";
 
 /// Whether this host can start a cluster at all.
 ///
