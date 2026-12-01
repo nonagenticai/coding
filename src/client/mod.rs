@@ -51,11 +51,18 @@ pub const EXIT_INFRA: u8 = 3;
 pub const EXIT_INTERRUPTED: u8 = 130;
 
 /// How often the client asks for the job's state once the fast window has passed.
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// Inside the fast window. A check that finishes in seconds should not wait two of them to be
-/// noticed; the window is short so a compile job still costs the app one poll per two seconds.
-const POLL_INTERVAL_FAST: Duration = Duration::from_millis(250);
-const POLL_FAST_WINDOW: Duration = Duration::from_secs(10);
+///
+/// The gate runs on every branch of every repo, so these intervals are not a local cost: each
+/// poll is a request through the public gateway, an ext_authz decision and a Postgres read.
+/// Measured 2026-12-01: a 10-minute check cost ~335 polls, and the polls alone were 358 of the
+/// 360 metering events the estate wrote in 13 minutes. At 5 s the same check costs ~130, and the
+/// gate still notices completion within a quarter of the time it takes to report the result.
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Inside the fast window. A check that finishes in seconds must still be noticed in a fraction
+/// of one, and 500 ms is well inside what a human perceives as immediate. The window is short
+/// because a check that outlives it is a compile job, and those want the calm interval.
+const POLL_INTERVAL_FAST: Duration = Duration::from_millis(500);
+const POLL_FAST_WINDOW: Duration = Duration::from_secs(5);
 /// Per-request timeout. The upload gets its own, longer one.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -64,8 +71,11 @@ const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// 503, then a 500 "database error", during the app's image-automation rollout). A persistent one
 /// is still an infrastructure failure — the retry is bounded.
 const TRANSIENT_POLL_STATUSES: [u16; 4] = [500, 502, 503, 504];
-/// Consecutive transient polls tolerated before giving up (2 s apart: about 12 s).
-const TRANSIENT_POLL_LIMIT: u32 = 6;
+/// Consecutive transient polls tolerated before giving up (calm interval apart: about 15 s).
+/// Kept as a WALL-CLOCK budget, not a poll count: when the calm interval went 2 s -> 5 s this
+/// went 6 -> 3 so a rolling deployment still gets its ~12-15 s instead of being cut off after
+/// the same number of (now much sparser) attempts.
+const TRANSIENT_POLL_LIMIT: u32 = 3;
 
 /// One `coding check` invocation.
 #[derive(Debug)]
@@ -609,7 +619,7 @@ async fn poll_to_verdict(
 
 /// The wait before the next poll.
 ///
-/// A transient 5xx keeps the calm interval: `TRANSIENT_POLL_LIMIT` polls at 2 s is the ~12 s a
+/// A transient 5xx keeps the calm interval: `TRANSIENT_POLL_LIMIT` polls at 5 s is the ~15 s a
 /// rolling deployment needs, and the fast interval would spend that budget in 1.5 s.
 fn poll_interval(elapsed: Duration, transient_polls: u32) -> Duration {
     if transient_polls == 0 && elapsed < POLL_FAST_WINDOW {
@@ -792,17 +802,20 @@ mod tests {
     #[test]
     fn polling_is_fast_early_and_calm_afterwards() {
         // A check that finishes in seconds must be noticed in a fraction of one, but a compile
-        // job must not cost the app a request every 250 ms for minutes.
+        // job must not cost the app a request every 500 ms for minutes.
         assert_eq!(poll_interval(Duration::ZERO, 0), POLL_INTERVAL_FAST);
-        assert_eq!(poll_interval(Duration::from_secs(9), 0), POLL_INTERVAL_FAST);
+        assert_eq!(
+            poll_interval(POLL_FAST_WINDOW - Duration::from_secs(1), 0),
+            POLL_INTERVAL_FAST
+        );
         assert_eq!(poll_interval(POLL_FAST_WINDOW, 0), POLL_INTERVAL);
         // The transient-5xx window is `TRANSIENT_POLL_LIMIT` calm polls, whatever the clock says:
         // a rolling deployment needs ~12 s, and fast polls would spend that budget in 1.5 s.
         assert_eq!(poll_interval(Duration::from_secs(1), 1), POLL_INTERVAL);
         assert_eq!(
             u128::from(TRANSIENT_POLL_LIMIT) * POLL_INTERVAL.as_millis(),
-            12_000,
-            "the retry budget is the 12 s a rollout needs"
+            15_000,
+            "the retry budget must stay the ~12-15 s a rollout needs"
         );
     }
 
