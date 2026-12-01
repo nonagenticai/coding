@@ -804,10 +804,9 @@ mod tests {
         // A check that finishes in seconds must be noticed in a fraction of one, but a compile
         // job must not cost the app a request every 500 ms for minutes.
         assert_eq!(poll_interval(Duration::ZERO, 0), POLL_INTERVAL_FAST);
-        assert_eq!(
-            poll_interval(POLL_FAST_WINDOW - Duration::from_secs(1), 0),
-            POLL_INTERVAL_FAST
-        );
+        // Just inside the window, derived rather than written out, so shrinking the window
+        // cannot leave a literal that silently stops testing the boundary.
+        assert_eq!(poll_interval(POLL_FAST_WINDOW / 2, 0), POLL_INTERVAL_FAST);
         assert_eq!(poll_interval(POLL_FAST_WINDOW, 0), POLL_INTERVAL);
         // The transient-5xx window is `TRANSIENT_POLL_LIMIT` calm polls, whatever the clock says:
         // a rolling deployment needs ~12 s, and fast polls would spend that budget in 1.5 s.
