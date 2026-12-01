@@ -332,13 +332,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_start_without_the_binaries_is_a_clear_error_not_a_panic() {
-        // The test binary runs on the build host, which has no /usr/lib/postgresql/18 unless the
+        // The test binary runs on the build host, which has no /usr/lib/postgresql/19 unless the
         // image does; either way this must come back as an Err with a message, never a panic.
         let scratch = std::env::temp_dir().join(format!("coding-pg-{}", std::process::id()));
         std::fs::create_dir_all(&scratch).unwrap();
         match start(&scratch).await {
             Ok(postgres) => {
-                // If the host happens to have PG 18, the cluster really started: prove it answers.
+                // If the host happens to have PG 19, the cluster really started: prove it answers.
                 assert!(std::net::TcpStream::connect(("127.0.0.1", PORT)).is_ok());
                 postgres.stop();
             }
