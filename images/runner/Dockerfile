@@ -87,7 +87,7 @@ RUN apt-get update \
     && tar -xzf /tmp/nextest.tar.gz -C /tmp cargo-nextest \
     && install -D -m 0755 /tmp/cargo-nextest /out/cargo-nextest
 
-# The runtime stage is `postgres:18` because the runner starts a throwaway Postgres 18 from it
+# The runtime stage is `postgres:19` because the runner starts a throwaway Postgres 19 from it
 # (src/runner/postgres.rs). It has to be THIS base: those binaries are built for the image's
 # own Debian (trixie, ICU 76), and copying them onto a bookworm base fails on missing shared
 # libraries (`libpq.so.5`, then `libicuuc.so.76`). The Rust binary from the build stage is
@@ -113,7 +113,7 @@ ENV RUSTUP_HOME=/opt/rustup \
     CARGO_HOME=/tmp/cargo \
     CARGO_NET_GIT_FETCH_WITH_CLI=true \
     RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN} \
-    PATH=/opt/cargo/bin:/usr/local/bin:/usr/lib/postgresql/18/bin:/usr/bin:/bin
+    PATH=/opt/cargo/bin:/usr/local/bin:/usr/lib/postgresql/19/bin:/usr/bin:/bin
 
 COPY --from=build /opt/rustup /opt/rustup
 # Runtime CARGO_HOME is /tmp/cargo, so the build stage's registry cache is dead weight here; the
@@ -147,7 +147,7 @@ RUN /opt/cargo/bin/rustc --version \
     && redis-server --version \
     && sccache --version \
     && cargo-nextest --version \
-    && test -f /usr/share/postgresql/18/postgres.bki
+    && test -f /usr/share/postgresql/19/postgres.bki
 
 # No WORKDIR under a read-only root; the runner creates /tmp/src itself.
 WORKDIR /tmp
