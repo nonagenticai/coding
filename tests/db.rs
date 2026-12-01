@@ -43,8 +43,8 @@ async fn server() -> Server {
         };
     }
     let image = match std::env::var("TEST_PG_REGISTRY") {
-        Ok(r) if !r.trim().is_empty() => format!("{}/postgres:18", r.trim_end_matches('/')),
-        _ => "postgres:18".to_owned(),
+        Ok(r) if !r.trim().is_empty() => format!("{}/postgres:19", r.trim_end_matches('/')),
+        _ => "postgres:19".to_owned(),
     };
     let out = Command::new("docker")
         .args([

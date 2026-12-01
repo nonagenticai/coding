@@ -92,7 +92,7 @@ RUN apt-get update \
 # own Debian (trixie, ICU 76), and copying them onto a bookworm base fails on missing shared
 # libraries (`libpq.so.5`, then `libicuuc.so.76`). The Rust binary from the build stage is
 # built against an older glibc, which runs forward without complaint.
-FROM postgres:18
+FROM postgres:19
 ARG RUST_TOOLCHAIN
 # build-essential/libssl: linking a target repo's native dependencies (aws-lc-sys, ring, …).
 # git: cloning the job's source. ca-certificates: crates.io + git over TLS.
