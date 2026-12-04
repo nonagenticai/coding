@@ -52,6 +52,21 @@ pub const SCAN_ENV: &str = "CODING_RUNNER_SCAN";
 /// `CODING_RUNNER_ANALYZE`: whether the pinned runner image carries the analyze kind's analyzers
 /// (clippy is shared; ruff is baked in for this kind). Off unless set, same refusal as [`SCAN_ENV`].
 pub const ANALYZE_ENV: &str = "CODING_RUNNER_ANALYZE";
+/// `CODING_RUNNER_CRATE_MAP`: whether the pinned runner image implements the `crate_map` report
+/// (the compiled-in `PyPI`→crate table). Off unless set, so a worker rolled ahead of its image
+/// refuses the kind before a Pod instead of reporting it unimplemented from inside one.
+pub const CRATE_MAP_ENV: &str = "CODING_RUNNER_CRATE_MAP";
+/// `CODING_RUNNER_DEPENDENCY_UPGRADE`: whether the pinned runner image implements the
+/// `dependency_upgrade` lookup (`uv tree --outdated`; `cargo metadata` plus the crates.io sparse
+/// index). Off unless set, same refusal as [`CRATE_MAP_ENV`].
+pub const DEPENDENCY_UPGRADE_ENV: &str = "CODING_RUNNER_DEPENDENCY_UPGRADE";
+/// `CODING_RUNNER_SBOM`: whether the pinned runner image carries `syft`, which the `sbom` kind
+/// catalogs the tree with. Off unless set, same refusal as [`CRATE_MAP_ENV`].
+pub const SBOM_ENV: &str = "CODING_RUNNER_SBOM";
+/// `CODING_RUNNER_IMAGE_SCAN`: whether the pinned runner image carries `trivy`, which the
+/// `image_scan` kind scans container image references with. Off unless set, same refusal as
+/// [`CRATE_MAP_ENV`].
+pub const IMAGE_SCAN_ENV: &str = "CODING_RUNNER_IMAGE_SCAN";
 /// `CODING_RUNNER_OPTIONS`: whether the pinned runner image understands `input.options`
 /// (the lightweight check). Off unless set: an older runner denies the unknown field, which a
 /// hook reads as a request error.
@@ -201,6 +216,30 @@ pub enum SandboxError {
         "this worker's runner image does not carry the analyzers (set {ANALYZE_ENV}=1 when it does)"
     )]
     AnalyzeNotEnabled,
+    /// The job asks for `crate_map` and the pinned runner image does not implement it.
+    #[error(
+        "this worker's runner image does not implement crate_map (set {CRATE_MAP_ENV}=1 when it \
+         does)"
+    )]
+    CrateMapNotEnabled,
+    /// The job asks for `dependency_upgrade` and the pinned runner image does not implement it.
+    #[error(
+        "this worker's runner image does not implement dependency_upgrade (set \
+         {DEPENDENCY_UPGRADE_ENV}=1 when it does)"
+    )]
+    DependencyUpgradeNotEnabled,
+    /// The job asks for `sbom` and the pinned runner image has no SBOM cataloguer.
+    #[error(
+        "this worker's runner image does not carry the sbom scanner (set {SBOM_ENV}=1 when it \
+         does)"
+    )]
+    SbomNotEnabled,
+    /// The job asks for `image_scan` and the pinned runner image has no image scanner.
+    #[error(
+        "this worker's runner image does not carry the image scanner (set {IMAGE_SCAN_ENV}=1 \
+         when it does)"
+    )]
+    ImageScanNotEnabled,
     /// The job carries `input.options` and the pinned runner image predates the field.
     #[error(
         "this worker's runner image does not understand input.options (set {OPTIONS_ENV}=1 when \
@@ -273,6 +312,16 @@ pub struct SandboxConfig {
     /// Whether that image carries the static analyzers. `false` unless `CODING_RUNNER_ANALYZE`
     /// says so.
     pub analyze: bool,
+    /// Whether that image implements the `crate_map` report. `false` unless
+    /// `CODING_RUNNER_CRATE_MAP` says so.
+    pub crate_map: bool,
+    /// Whether that image implements the `dependency_upgrade` lookup. `false` unless
+    /// `CODING_RUNNER_DEPENDENCY_UPGRADE` says so.
+    pub dependency_upgrade: bool,
+    /// Whether that image carries `syft`. `false` unless `CODING_RUNNER_SBOM` says so.
+    pub sbom: bool,
+    /// Whether that image carries `trivy`. `false` unless `CODING_RUNNER_IMAGE_SCAN` says so.
+    pub image_scan: bool,
     /// Whether that image understands `input.options`. `false` unless `CODING_RUNNER_OPTIONS`
     /// says so.
     pub options: bool,
@@ -349,6 +398,10 @@ impl SandboxConfig {
         let nextest = flag_from(get(NEXTEST_ENV).as_deref());
         let scan = flag_from(get(SCAN_ENV).as_deref());
         let analyze = flag_from(get(ANALYZE_ENV).as_deref());
+        let crate_map = flag_from(get(CRATE_MAP_ENV).as_deref());
+        let dependency_upgrade = flag_from(get(DEPENDENCY_UPGRADE_ENV).as_deref());
+        let sbom = flag_from(get(SBOM_ENV).as_deref());
+        let image_scan = flag_from(get(IMAGE_SCAN_ENV).as_deref());
         let options = flag_from(get(OPTIONS_ENV).as_deref());
 
         let api_url = if let Some(url) = get(API_URL_ENV) {
@@ -466,6 +519,10 @@ impl SandboxConfig {
             nextest,
             scan,
             analyze,
+            crate_map,
+            dependency_upgrade,
+            sbom,
+            image_scan,
             options,
             runtime_class,
             runtime_class_large,
@@ -926,6 +983,20 @@ impl Sandbox {
         }
         if kind == JobKind::Analyze && !self.config.analyze {
             return Err(SandboxError::AnalyzeNotEnabled);
+        }
+        // The report kinds are gated the same way: an image rolled before the kind existed would
+        // answer it `unsupported` from inside the Pod, which reads like a verdict about the tree.
+        if kind == JobKind::CrateMap && !self.config.crate_map {
+            return Err(SandboxError::CrateMapNotEnabled);
+        }
+        if kind == JobKind::DependencyUpgrade && !self.config.dependency_upgrade {
+            return Err(SandboxError::DependencyUpgradeNotEnabled);
+        }
+        if kind == JobKind::Sbom && !self.config.sbom {
+            return Err(SandboxError::SbomNotEnabled);
+        }
+        if kind == JobKind::ImageScan && !self.config.image_scan {
+            return Err(SandboxError::ImageScanNotEnabled);
         }
         if !self.config.options
             && spec_json
