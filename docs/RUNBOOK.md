@@ -138,10 +138,11 @@ trivy 0.76.2, syft 1.57.0 and semgrep 1.188.0 with the community ruleset pinned 
 
 ### `image_scan` limitation
 
-Only **public** images can be scanned. The estate registry (`registry.internal:5000`) answers only
-a caller with the cluster's credentials; the runner carries none, and its 401 would read like a
-verdict about the image. That reference is answered `unsupported` before any network work. Scan
-such an image from a machine that has the pull credential, or publish a public tag for the scan.
+Only images from **public registries** can be scanned. A registry the runner cannot
+authenticate to answers only a caller with credentials; the runner carries none, and its 401
+would read like a verdict about the image. Such a reference is answered `unsupported` before any
+network work. Scan it from a machine that has the pull credential, or publish a public tag for
+the scan.
 
 **`coding-security` is not deployed, by design.** The service was retired on 2026-11-18 by
 gitops commit `e4dfe96659` (PR #5340, R11), which deleted the Python coding fleet including it;

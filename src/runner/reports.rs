@@ -257,16 +257,14 @@ pub async fn image_scan(
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> Outcome {
-    // The estate registry answers only a caller with the cluster's credentials; the runner has
-    // none, and its failure would read like a verdict about the image. Refuse, and say why.
-    // The registry is spelled with a port (`registry.internal:5000`), so match the host part.
-    let registry = image.split('/').next().unwrap_or_default();
-    if registry == "registry.internal" || registry.starts_with("registry.internal:") {
-        return Outcome::Unsupported(
-            "the estate registry needs credentials this runner does not carry; scan a public \
-             image"
-                .to_owned(),
-        );
+    // A registry the runner cannot authenticate to would fail like a verdict about the image, so
+    // refuse it up front. The allowlist is the set of public registries the image was built to
+    // pull from; Docker Hub shorthand (no registry component) is always public.
+    if let Some(host) = unauthenticated_registry(image) {
+        return Outcome::Unsupported(format!(
+            "the image references registry {host:?}, which this runner cannot authenticate to; \
+             scan an image from a public registry"
+        ));
     }
     let started = Instant::now();
     let dir = Path::new(SCAN_DIR);
@@ -350,6 +348,37 @@ pub async fn image_scan(
                 }
             }
         }
+    }
+}
+
+/// The public registries this runner is allowed to pull from. A reference with no registry
+/// component is Docker Hub shorthand and needs no entry.
+const PUBLIC_REGISTRIES: &[&str] = &[
+    "docker.io",
+    "index.docker.io",
+    "ghcr.io",
+    "quay.io",
+    "gcr.io",
+    "registry.k8s.io",
+    "mcr.microsoft.com",
+    "public.ecr.aws",
+];
+
+/// The registry component of an image reference when it is not a public registry this runner
+/// can pull from. `None` means the reference is public (Docker Hub shorthand or an allowlisted
+/// registry).
+fn unauthenticated_registry(image: &str) -> Option<&str> {
+    let (first, has_path) = image.split_once('/')?;
+    // `library/debian` is a Docker Hub namespace, not a registry: only a first component that
+    // carries a dot or a port is one.
+    if !has_path || !(first.contains('.') || first.contains(':')) {
+        return None;
+    }
+    let host = first.split(':').next().unwrap_or(first);
+    if PUBLIC_REGISTRIES.contains(&host) {
+        None
+    } else {
+        Some(first)
     }
 }
 

@@ -1711,35 +1711,43 @@ async fn image_scan_without_a_parseable_report_is_failed() {
 }
 
 #[tokio::test]
-async fn image_scan_refuses_the_internal_registry() {
+async fn image_scan_refuses_an_unauthenticated_registry() {
     let work = WorkDir::new("image-scan-internal");
     // The scanner is never spawned: the refusal comes before any child starts.
     let tools = image_tools(work.source(), "exit 0");
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(
         &tools,
-        &image_scan_spec("registry.internal/nonagenticai/coding:1.2.3"),
+        &image_scan_spec("private.example/nonagenticai/coding:1.2.3"),
         &mut cancel,
         work.source(),
     )
     .await;
     assert_eq!(result.status, Status::Unsupported, "{result:?}");
-    assert!(result.summary.contains("credentials"), "{}", result.summary);
     assert!(
-        result.summary.contains("public image"),
+        result.summary.contains("cannot authenticate"),
+        "{}",
+        result.summary
+    );
+    assert!(
+        result.summary.contains("public registry"),
         "{}",
         result.summary
     );
     assert!(result.checks.is_empty());
 
-    // The estate registry is spelled with its port; the host part is what matters.
+    // A registry is spelled with its port; the host part is what the allowlist judges.
     let result = exec::run_in_with(
         &tools,
-        &image_scan_spec("registry.internal:5000/nonagenticai/coding:1.2.3"),
+        &image_scan_spec("private.example:5000/nonagenticai/coding:1.2.3"),
         &mut cancel,
         work.source(),
     )
     .await;
     assert_eq!(result.status, Status::Unsupported, "{result:?}");
-    assert!(result.summary.contains("credentials"), "{}", result.summary);
+    assert!(
+        result.summary.contains("cannot authenticate"),
+        "{}",
+        result.summary
+    );
 }
