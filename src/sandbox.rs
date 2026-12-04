@@ -45,6 +45,17 @@ pub const PROFILES_ENV: &str = "CODING_RUNNER_PROFILES";
 /// Rust `test` plan needs. Off unless set, so a worker rolled ahead of its image refuses the job
 /// with a legible message instead of failing it on `cargo-nextest: not found`.
 pub const NEXTEST_ENV: &str = "CODING_RUNNER_NEXTEST";
+/// `CODING_RUNNER_SCAN`: whether the pinned runner image carries the scan kind's tools
+/// (betterleaks, cargo-audit, pip-audit). Off unless set, so a worker rolled ahead of its image
+/// refuses the job before a Pod instead of reporting the kind unimplemented from inside it.
+pub const SCAN_ENV: &str = "CODING_RUNNER_SCAN";
+/// `CODING_RUNNER_ANALYZE`: whether the pinned runner image carries the analyze kind's analyzers
+/// (clippy is shared; ruff is baked in for this kind). Off unless set, same refusal as [`SCAN_ENV`].
+pub const ANALYZE_ENV: &str = "CODING_RUNNER_ANALYZE";
+/// `CODING_RUNNER_OPTIONS`: whether the pinned runner image understands `input.options`
+/// (the lightweight check). Off unless set: an older runner denies the unknown field, which a
+/// hook reads as a request error.
+pub const OPTIONS_ENV: &str = "CODING_RUNNER_OPTIONS";
 /// `CODING_KATA_RUNTIME_CLASS`: the `RuntimeClass` that puts the Pod on the kata runtime.
 pub const RUNTIME_CLASS_ENV: &str = "CODING_KATA_RUNTIME_CLASS";
 /// `CODING_KATA_RUNTIME_CLASS_LARGE`: the `RuntimeClass` used for the compile kinds (`build`,
@@ -180,6 +191,22 @@ pub enum SandboxError {
          does); the Rust test plan runs test binaries in parallel, as CI does"
     )]
     TestRunnerNotEnabled,
+    /// The job asks for `scan` and the pinned runner image has no scanner binaries.
+    #[error(
+        "this worker's runner image does not carry the scan tools (set {SCAN_ENV}=1 when it does)"
+    )]
+    ScanNotEnabled,
+    /// The job asks for `analyze` and the pinned runner image has no analyzers.
+    #[error(
+        "this worker's runner image does not carry the analyzers (set {ANALYZE_ENV}=1 when it does)"
+    )]
+    AnalyzeNotEnabled,
+    /// The job carries `input.options` and the pinned runner image predates the field.
+    #[error(
+        "this worker's runner image does not understand input.options (set {OPTIONS_ENV}=1 when \
+         it does)"
+    )]
+    OptionsNotEnabled,
 }
 
 /// The compilation-cache settings carried into every runner Pod.
@@ -237,6 +264,14 @@ pub struct SandboxConfig {
     /// Whether that image carries `cargo-nextest`. `false` unless `CODING_RUNNER_NEXTEST` says
     /// otherwise; a Rust `test` job is then refused before a Pod exists.
     pub nextest: bool,
+    /// Whether that image carries the scan tools. `false` unless `CODING_RUNNER_SCAN` says so.
+    pub scan: bool,
+    /// Whether that image carries the static analyzers. `false` unless `CODING_RUNNER_ANALYZE`
+    /// says so.
+    pub analyze: bool,
+    /// Whether that image understands `input.options`. `false` unless `CODING_RUNNER_OPTIONS`
+    /// says so.
+    pub options: bool,
     /// The `RuntimeClass` that selects the kata runtime.
     pub runtime_class: String,
     /// The `RuntimeClass` for compile kinds and `lint`, whose VMs must boot with their tier's
@@ -308,6 +343,9 @@ impl SandboxConfig {
         let profiles = profiles_from(get(PROFILES_ENV).as_deref())?;
         let multi_source = flag_from(get(MULTI_SOURCE_ENV).as_deref());
         let nextest = flag_from(get(NEXTEST_ENV).as_deref());
+        let scan = flag_from(get(SCAN_ENV).as_deref());
+        let analyze = flag_from(get(ANALYZE_ENV).as_deref());
+        let options = flag_from(get(OPTIONS_ENV).as_deref());
 
         let api_url = if let Some(url) = get(API_URL_ENV) {
             url
@@ -422,6 +460,9 @@ impl SandboxConfig {
             profiles,
             multi_source,
             nextest,
+            scan,
+            analyze,
+            options,
             runtime_class,
             runtime_class_large,
             api_url,
@@ -874,6 +915,19 @@ impl Sandbox {
             && !self.config.nextest
         {
             return Err(SandboxError::TestRunnerNotEnabled);
+        }
+        if kind == JobKind::Scan && !self.config.scan {
+            return Err(SandboxError::ScanNotEnabled);
+        }
+        if kind == JobKind::Analyze && !self.config.analyze {
+            return Err(SandboxError::AnalyzeNotEnabled);
+        }
+        if !self.config.options
+            && spec_json
+                .pointer("/input/options")
+                .is_some_and(|options| !options.is_null() && *options != serde_json::json!({}))
+        {
+            return Err(SandboxError::OptionsNotEnabled);
         }
         for profile in profiles_of_spec(spec_json)? {
             if !self.config.profiles.contains(&profile) {

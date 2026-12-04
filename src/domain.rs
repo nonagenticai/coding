@@ -144,6 +144,10 @@ pub enum JobStatus {
     Succeeded,
     Failed,
     Cancelled,
+    /// The runner has no plan for this `(kind, tree)` pair: nothing ran. Never a pass.
+    Unsupported,
+    /// The job's own deadline was reached; the runner killed the child. Never a pass.
+    TimedOut,
 }
 
 impl JobStatus {
@@ -155,12 +159,17 @@ impl JobStatus {
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Unsupported => "unsupported",
+            Self::TimedOut => "timed_out",
         }
     }
 
     #[must_use]
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::Unsupported | Self::TimedOut
+        )
     }
 
     #[must_use]
@@ -171,6 +180,8 @@ impl JobStatus {
             "succeeded" => Self::Succeeded,
             "failed" => Self::Failed,
             "cancelled" => Self::Cancelled,
+            "unsupported" => Self::Unsupported,
+            "timed_out" => Self::TimedOut,
             _ => return None,
         })
     }
@@ -209,6 +220,29 @@ pub fn valid_source_name(name: &str) -> bool {
 /// not the file text: escaping can make a small tree large.
 const MAX_INPUT_JSON_BYTES: usize = 52 * 1024;
 
+/// Per-job plan options. Closed and defaulted, and omitted from the wire when default: a runner
+/// image built before a field existed denies unknown fields, so a mixed rollout must not see it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobOptions {
+    /// Run the Rust `check`/`test` plan without the doctest step. That step is what makes a large
+    /// workspace exceed a 900 s job deadline on a cold cache.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_doc_tests: bool,
+}
+
+impl JobOptions {
+    /// Whether every option is at its default (the wire omits the object then).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// The typed, closed input a job carries. `source` says where the code comes from; a kind that
 /// needs code must supply it. `sources` is the multi-source form — every entry names its own
 /// toolchain profile — and the two are mutually exclusive. Unknown fields are a parse error, so a
@@ -245,6 +279,10 @@ pub struct JobInput {
     /// (the fixture convention); the runner reads them from the materialised trees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parity: Option<ParitySpec>,
+    /// Plan options for this job. Omitted when default, for the same mixed-rollout reason as
+    /// `profile`.
+    #[serde(default, skip_serializing_if = "JobOptions::is_default")]
+    pub options: JobOptions,
 }
 
 /// The parity contract for one `parity_openapi` job.
@@ -548,7 +586,12 @@ impl InputError {
 fn needs_source(kind: JobKind) -> bool {
     matches!(
         kind,
-        JobKind::Test | JobKind::Lint | JobKind::Build | JobKind::Check
+        JobKind::Test
+            | JobKind::Lint
+            | JobKind::Build
+            | JobKind::Check
+            | JobKind::Scan
+            | JobKind::Analyze
     )
 }
 
@@ -967,15 +1010,39 @@ mod tests {
     }
 
     #[test]
-    fn terminal_states_are_the_three_outcomes() {
+    fn terminal_states_are_the_five_outcomes() {
         assert!(JobStatus::Succeeded.is_terminal());
         assert!(JobStatus::Failed.is_terminal());
         assert!(JobStatus::Cancelled.is_terminal());
+        assert!(JobStatus::Unsupported.is_terminal());
+        assert!(JobStatus::TimedOut.is_terminal());
         assert!(!JobStatus::Queued.is_terminal());
+        assert!(!JobStatus::Running.is_terminal());
+    }
+
+    #[test]
+    fn job_status_wire_names_round_trip() {
+        for status in [
+            JobStatus::Queued,
+            JobStatus::Running,
+            JobStatus::Succeeded,
+            JobStatus::Failed,
+            JobStatus::Cancelled,
+            JobStatus::Unsupported,
+            JobStatus::TimedOut,
+        ] {
+            assert_eq!(JobStatus::parse(status.as_str()), Some(status));
+            assert_eq!(
+                serde_json::to_string(&status).unwrap(),
+                format!("\"{}\"", status.as_str())
+            );
+        }
+        assert_eq!(JobStatus::parse("timed-out"), None);
     }
 
     fn inline(files: &[(&str, &str)]) -> JobInput {
         JobInput {
+            options: JobOptions::default(),
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -994,6 +1061,7 @@ mod tests {
 
     fn git(url: &str, git_ref: &str) -> JobInput {
         JobInput {
+            options: JobOptions::default(),
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -1197,6 +1265,7 @@ mod tests {
     fn git_depth_is_bounded() {
         for depth in [0u32, 1001] {
             let input = JobInput {
+                options: JobOptions::default(),
                 profile: Profile::Rust,
                 output: None,
                 parity: None,
@@ -1216,6 +1285,7 @@ mod tests {
 
     fn upload(id: &str) -> JobInput {
         JobInput {
+            options: JobOptions::default(),
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -1241,6 +1311,7 @@ mod tests {
 
     fn deliver(output_spec: Option<OutputSpec>, source: Option<Source>) -> JobInput {
         JobInput {
+            options: JobOptions::default(),
             profile: Profile::Rust,
             output: output_spec,
             parity: None,
@@ -1375,6 +1446,7 @@ mod tests {
 
     fn parity_job(spec: Option<ParitySpec>, list: Vec<NamedSource>) -> JobInput {
         JobInput {
+            options: JobOptions::default(),
             profile: Profile::Rust,
             output: None,
             parity: spec,
@@ -1540,6 +1612,7 @@ mod tests {
     #[test]
     fn a_client_cannot_supply_a_git_token() {
         let input = JobInput {
+            options: JobOptions::default(),
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -1614,6 +1687,7 @@ mod tests {
 
     fn sources(list: Vec<NamedSource>) -> JobInput {
         JobInput {
+            options: JobOptions::default(),
             profile: Profile::Rust,
             output: None,
             parity: None,

@@ -123,6 +123,41 @@ COPY --from=build /out/coding-runner /usr/local/bin/coding-runner
 # The compilation cache's client. Its endpoint and credentials arrive per job, never from here.
 COPY --from=sccache /out/sccache /usr/local/bin/sccache
 COPY --from=nextest /out/cargo-nextest /usr/local/bin/cargo-nextest
+COPY --from=betterleaks /out/betterleaks /usr/local/bin/betterleaks
+COPY --from=cargo-audit /out/cargo-audit /usr/local/bin/cargo-audit
+
+# ── security scanners ───────────────────────────────────────────────────────────────────────
+# Both binaries are pinned to the SAME release and sha256 `ci-public.yml` installs, so the gate's
+# answer and the job image's answer cannot drift onto different versions of the same tool.
+FROM debian:12-slim AS betterleaks
+ARG BETTERLEAKS_VERSION=1.10.1
+# sha256 of betterleaks_1.10.1_linux_x64.tar.gz
+ARG BETTERLEAKS_SHA256=c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+        -o /tmp/betterleaks.tar.gz \
+        "https://github.com/betterleaks/betterleaks/releases/download/v${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION}_linux_x64.tar.gz" \
+    && echo "${BETTERLEAKS_SHA256}  /tmp/betterleaks.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/betterleaks.tar.gz -C /tmp betterleaks \
+    && install -D -m 0755 /tmp/betterleaks /out/betterleaks
+
+FROM debian:12-slim AS cargo-audit
+ARG CARGO_AUDIT_VERSION=v0.22.2
+# sha256 of cargo-audit-x86_64-unknown-linux-musl-v0.22.2.tgz
+ARG CARGO_AUDIT_SHA256=7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+        -o /tmp/cargo-audit.tar.gz \
+        "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2F${CARGO_AUDIT_VERSION}/cargo-audit-x86_64-unknown-linux-musl-${CARGO_AUDIT_VERSION}.tgz" \
+    && echo "${CARGO_AUDIT_SHA256}  /tmp/cargo-audit.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/cargo-audit.tar.gz -C /tmp \
+    && install -D -m 0755 "/tmp/cargo-audit-x86_64-unknown-linux-musl-${CARGO_AUDIT_VERSION}/cargo-audit" /out/cargo-audit
 
 # The Python profile's toolchain: uv (the public archetype's version) and one CPython it manages.
 # The interpreter is read-only here and `coding-runner` points uv at it
@@ -131,6 +166,19 @@ COPY --from=nextest /out/cargo-nextest /usr/local/bin/cargo-nextest
 COPY --from=ghcr.io/astral-sh/uv:0.13.7 /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
 RUN uv python install 3.14
+
+# The analyzers are baked, never resolved from the scanned tree: `uv run ruff` would build the
+# untrusted project's environment, and a repository that does not pin ruff would fetch it at job
+# time. `--isolated` at run time ignores the tree's own ruff config, so a repository cannot
+# silence its own security rules.
+ENV UV_TOOL_DIR=/opt/uv/tools
+RUN uv tool install --python 3.14 ruff==0.17.6 \
+    && uv tool install --python 3.14 pip-audit==2.10.1
+
+# The fleet betterleaks rules for a repository with no `.betterleaks.toml` of its own. A copy of
+# ci-workflows/.betterleaks.toml (the public repositories' fleet config); the result records this
+# file's sha256, so drift is visible in the evidence.
+COPY images/runner/betterleaks-fleet.toml /opt/betterleaks/fleet.toml
 
 # The toolchain is pre-installed; rustup and uv must never try to download at run time.
 # The Postgres check proves the throwaway cluster can actually start in this image: a runner that
@@ -147,6 +195,11 @@ RUN /opt/cargo/bin/rustc --version \
     && redis-server --version \
     && sccache --version \
     && cargo-nextest --version \
+    && betterleaks --version \
+    && cargo-audit --version \
+    && ruff --version \
+    && pip-audit --version \
+    && test -f /opt/betterleaks/fleet.toml \
     && test -f /usr/share/postgresql/19/postgres.bki
 
 # No WORKDIR under a read-only root; the runner creates /tmp/src itself.

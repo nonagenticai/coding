@@ -18,9 +18,10 @@ pub mod exec;
 pub mod postgres;
 pub mod redis;
 pub mod result;
+pub mod security;
 pub mod spec;
 
-use crate::domain::{JobKind, Profile};
+use crate::domain::{JobKind, JobOptions, Profile};
 
 /// Where the runner image keeps the `CPython` it preinstalled for the Python profile. The image
 /// installs it read-only; [`crate::runner::exec`] points uv at it for every Python step.
@@ -74,6 +75,9 @@ pub fn needs_redis(kind: JobKind) -> bool {
 /// fastest. It used to carry its own copy, and that copy still ran plain `cargo test` after the
 /// `test` kind moved to nextest: the same 894 s suite, on the path a bare `coding check` takes.
 const RUST_CHECK: &[Planned] = &[RUST_FMT, RUST_CLIPPY, RUST_DOCTEST, RUST_NEXTEST];
+
+/// `check` without the doctest step; see [`RUST_TEST_LITE`].
+const RUST_CHECK_LITE: &[Planned] = &[RUST_FMT, RUST_CLIPPY, RUST_NEXTEST];
 
 /// `cargo fmt --check`: the fastest failure, and the first step CI runs.
 const RUST_FMT: Planned = Planned {
@@ -141,6 +145,11 @@ const RUST_NEXTEST: Planned = Planned {
 };
 
 const RUST_TEST: &[Planned] = &[RUST_DOCTEST, RUST_NEXTEST];
+
+/// The same plans without the doctest step, for the lightweight check: the doctest run is what
+/// pushes a cold large workspace past a 900 s deadline (measured 2026-12-03 on care-bus-agents:
+/// expired at 885 s during the doc run).
+const RUST_TEST_LITE: &[Planned] = &[RUST_NEXTEST];
 
 const RUST_LINT: &[Planned] = &[RUST_FMT, RUST_CLIPPY];
 
@@ -283,7 +292,19 @@ const PYTHON_CHECK: &[Planned] = &[
 /// `unsupported` rather than guessing.
 #[must_use]
 pub fn plan(profile: Profile, kind: JobKind) -> Option<&'static [Planned]> {
+    plan_with(profile, kind, &JobOptions::default())
+}
+
+/// The command plan for a `(profile, kind)` pair under this job's options.
+#[must_use]
+pub fn plan_with(
+    profile: Profile,
+    kind: JobKind,
+    options: &JobOptions,
+) -> Option<&'static [Planned]> {
     Some(match (profile, kind) {
+        (Profile::Rust, JobKind::Test) if options.skip_doc_tests => RUST_TEST_LITE,
+        (Profile::Rust, JobKind::Check) if options.skip_doc_tests => RUST_CHECK_LITE,
         (Profile::Rust, JobKind::Test) => RUST_TEST,
         (Profile::Rust, JobKind::Lint) => RUST_LINT,
         (Profile::Rust, JobKind::Build) => RUST_BUILD,

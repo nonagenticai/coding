@@ -16,6 +16,7 @@ use tokio::time::Instant as TokioInstant;
 
 use crate::domain::{JobKind, Profile, Source};
 use crate::runner::plan;
+use crate::runner::plan_with;
 use crate::runner::postgres;
 use crate::runner::redis;
 use crate::runner::result::{
@@ -80,7 +81,7 @@ impl Cancellation {
 
 /// Why a child stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stop {
+pub(crate) enum Stop {
     /// It exited on its own.
     Exited(Option<i32>),
     /// The job deadline was reached; the runner killed it.
@@ -91,24 +92,43 @@ enum Stop {
 
 /// What one child produced. `stdout`/`stderr` are only filled in capture mode; `tail` is the
 /// bounded last bytes of a streamed child, which is what a failed check reports.
-struct Outcome {
-    stop: Stop,
-    stdout: String,
-    stderr: String,
-    tail: String,
+pub(crate) struct Outcome {
+    pub(crate) stop: Stop,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) tail: String,
+    /// The report capture hit its byte cap; the parsed findings are a prefix of the real set.
+    pub(crate) truncated: bool,
 }
 
 #[derive(Clone, Copy)]
-enum Mode {
+pub(crate) enum Mode {
     /// Child writes straight to the Pod log.
     Stream,
     /// Child output is captured (setup steps, where the message belongs in `error`).
     Capture,
+    /// Child output is captured for a scanner report, bounded at [`REPORT_CAPTURE_CAP`] bytes.
+    Report,
 }
+
+/// The byte cap on a report child's stdout. Clippy JSON for a large workspace and a secret scan
+/// of a big repository both fit; beyond this the report is truncated and marked so.
+const REPORT_CAPTURE_CAP: usize = 32 * 1024 * 1024;
 
 /// Run a job. Always returns a result; a crash is the only way to get no result line.
 pub async fn run(spec: &RunnerSpec, cancel: &mut Cancellation) -> RunnerResult {
     run_in(spec, cancel, Path::new(WORK_DIR)).await
+}
+
+/// [`run`] with the image's scanner binaries.
+pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Path) -> RunnerResult {
+    run_in_with(
+        &crate::runner::security::Tools::default(),
+        spec,
+        cancel,
+        work_dir,
+    )
+    .await
 }
 
 /// One source to check, with the name it reports under (multi-source only) and its own profile.
@@ -171,14 +191,26 @@ fn elapsed_millis(started: TokioInstant) -> u64 {
 /// [`run`] against an explicit work base. Tests use this; the Pod uses [`WORK_DIR`].
 // reason: the measured step sequence (clone -> services -> run -> classify) reads as one flow.
 #[allow(clippy::too_many_lines)]
-pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Path) -> RunnerResult {
+pub async fn run_in_with(
+    tools: &crate::runner::security::Tools,
+    spec: &RunnerSpec,
+    cancel: &mut Cancellation,
+    work_dir: &Path,
+) -> RunnerResult {
     let units = units(spec, work_dir);
     // Every unit must have a plan before anything is cloned or started: a job that would check
     // two sources and cannot check one of them is answered before it burns a clone or a database.
     // `parity_openapi` is the exception by design: it has no command plan (nothing is executed),
     // and its branch below reads the documents from the materialised trees instead.
     for unit in &units {
-        if spec.kind != JobKind::ParityOpenapi && plan(unit.profile, spec.kind).is_none() {
+        // `parity_openapi` and the two security kinds deliberately have no command plan; their
+        // branches below run after materialisation. Every other kind must have one before a
+        // clone is paid for.
+        if !matches!(
+            spec.kind,
+            JobKind::ParityOpenapi | JobKind::Scan | JobKind::Analyze
+        ) && plan(unit.profile, spec.kind).is_none()
+        {
             return RunnerResult::new(
                 Status::Unsupported,
                 match unit.name {
@@ -269,6 +301,50 @@ pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Pat
         return crate::parity::execute(&spec.input, &pairs, deadline, cancel, result).await;
     }
 
+    // The security kinds run BEFORE the profile-marker gate and ignore their profile: `scan`
+    // works on any tree (secrets are ecosystem-agnostic), and `analyze` detects its language from
+    // the tree because a caller that sends no profile defaults to `rust` even for a Python
+    // repository. A tree with no analyzer is answered `unsupported` by the module itself.
+    if matches!(spec.kind, JobKind::Scan | JobKind::Analyze) {
+        for unit in &units {
+            if unit.source.is_none() {
+                continue;
+            }
+            let target_dir = target_dir_for(&unit.dir);
+            match crate::runner::security::run_unit(
+                tools,
+                spec.kind,
+                &unit.dir,
+                unit.name,
+                &target_dir,
+                deadline,
+                cancel,
+            )
+            .await
+            {
+                crate::runner::security::Verdict::Checks(checks) => {
+                    result.checks.extend(checks);
+                }
+                crate::runner::security::Verdict::Unsupported(summary) => {
+                    result.status = Status::Unsupported;
+                    result.summary = summary;
+                    return result;
+                }
+                crate::runner::security::Verdict::TimedOut(summary) => {
+                    result.status = Status::Timeout;
+                    result.summary = summary;
+                    return result;
+                }
+                crate::runner::security::Verdict::Cancelled(summary) => {
+                    result.status = Status::Cancelled;
+                    result.summary = summary;
+                    return result;
+                }
+            }
+        }
+        return finish_security(result);
+    }
+
     // Each source's profile is the caller's claim about that tree. A tree without the profile's
     // marker is a mismatch, not a failing check: running cargo in a Python tree (or uv in a Rust
     // one) fails for a reason that says nothing about the repository. The API checked the same
@@ -343,7 +419,7 @@ pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Pat
     for unit in &units {
         // Checked for every unit before a Pod ran anything; a `None` here cannot happen, and is
         // skipped rather than unwrapped because a panic costs the job its result line.
-        let Some(planned) = plan(unit.profile, spec.kind) else {
+        let Some(planned) = plan_with(unit.profile, spec.kind, &spec.input.options) else {
             continue;
         };
         // A per-source target dir beside its tree: deterministic, and never the shell's own
@@ -651,6 +727,8 @@ pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Pat
                             } else {
                                 None
                             },
+                            findings: None,
+                            reason: None,
                         });
                         break 'attempt;
                     }
@@ -727,6 +805,52 @@ fn finish(mut result: RunnerResult) -> RunnerResult {
                 names.join(", ")
             )
         };
+    }
+    result
+}
+
+/// The verdict for a security job, which is not the check-plan rule.
+///
+/// * any failed scanner → `failed` (the scanner did not produce a readable report);
+/// * no scanner actually ran (every check `unavailable`) → `unsupported`, never green;
+/// * otherwise `succeeded` — and the summary carries the finding counts, so a green job that
+///   found ten advisories cannot read as "clean".
+fn finish_security(mut result: RunnerResult) -> RunnerResult {
+    let total = result.checks.len();
+    let failed = result
+        .checks
+        .iter()
+        .filter(|check| check.status == CheckStatus::Failed)
+        .count();
+    let ran = result
+        .checks
+        .iter()
+        .filter(|check| check.status == CheckStatus::Passed)
+        .count();
+    let unavailable = total - failed - ran;
+    let findings: usize = result
+        .checks
+        .iter()
+        .filter_map(|check| check.findings.as_ref())
+        .map(|findings| findings.count)
+        .sum();
+    let truncated = result
+        .checks
+        .iter()
+        .filter_map(|check| check.findings.as_ref())
+        .any(|findings| findings.truncated);
+    if failed > 0 {
+        result.status = Status::Failed;
+        result.summary = format!("{failed} of {total} checks did not produce a report");
+    } else if ran == 0 {
+        result.status = Status::Unsupported;
+        result.summary = "no scanner could run on this tree".to_owned();
+    } else {
+        result.status = Status::Succeeded;
+        result.summary = format!(
+            "{ran} of {total} checks ran ({findings} findings{}); {unavailable} unavailable",
+            if truncated { ", list truncated" } else { "" }
+        );
     }
     result
 }
@@ -1321,11 +1445,11 @@ async fn fetch_once(
 
 /// Everything a child needs beyond its argv. Grouped so the signatures stay readable and clippy's
 /// argument-count lint has nothing to say.
-struct ChildCtx<'a> {
-    dir: &'a Path,
-    target_dir: &'a Path,
+pub(crate) struct ChildCtx<'a> {
+    pub(crate) dir: &'a Path,
+    pub(crate) target_dir: &'a Path,
     /// Extra environment for this child only (the GitHub App header, currently).
-    env: &'a [(&'a str, &'a str)],
+    pub(crate) env: &'a [(&'a str, &'a str)],
 }
 
 /// One fixed git command. A non-zero exit is a setup failure carrying the stderr tail.
@@ -1477,7 +1601,7 @@ fn parse_sccache_stats(raw: &str) -> Option<CacheStats> {
 }
 
 /// Run one child under the job deadline and SIGTERM.
-async fn run_child(
+pub(crate) async fn run_child(
     mode: Mode,
     program: &str,
     args: &[&str],
@@ -1558,6 +1682,7 @@ async fn run_child(
                 stdout: String::new(),
                 stderr: String::new(),
                 tail: buffer.snapshot(),
+                truncated: false,
             })
         }
         Mode::Capture => {
@@ -1570,6 +1695,7 @@ async fn run_child(
                         stdout: String::new(),
                         stderr: String::new(),
                         tail: String::new(),
+                        truncated: false,
                     });
                 }
                 _ = cancel.signal.recv() => {
@@ -1578,6 +1704,7 @@ async fn run_child(
                         stdout: String::new(),
                         stderr: String::new(),
                         tail: String::new(),
+                        truncated: false,
                     });
                 }
             };
@@ -1586,6 +1713,69 @@ async fn run_child(
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
                 tail: String::new(),
+                truncated: false,
+            })
+        }
+        Mode::Report => {
+            // A scanner report is JSON on stdout and can be large (clippy emits one object per
+            // diagnostic *and* per artifact). `command.output()` is unbounded, so a hostile or
+            // noisy tree could exhaust the VM before the report is parsed. Read at most
+            // `REPORT_CAPTURE_CAP` bytes, keep draining the pipe, and mark the truncation.
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = command.spawn()?;
+            let mut pipe = child.stdout.take().ok_or_else(|| {
+                std::io::Error::other("the scanner's stdout pipe was not created")
+            })?;
+            let stderr = child.stderr.take();
+            let errbuf = OutputBuffer::new(MAX_CHECK_OUTPUT_BYTES);
+            let err_task =
+                stderr.map(|stderr| tokio::spawn(pump(stderr, tokio::io::sink(), errbuf.clone())));
+            let mut out: Vec<u8> = Vec::new();
+            let mut truncated = false;
+            let mut eof = false;
+            let mut chunk = vec![0u8; 64 * 1024];
+            let stop = loop {
+                tokio::select! {
+                    read = pipe.read(&mut chunk), if !eof => {
+                        match read? {
+                            0 => {
+                                eof = true;
+                                let status = child.wait().await?;
+                                break Stop::Exited(status.code());
+                            }
+                            n => {
+                                let room = REPORT_CAPTURE_CAP.saturating_sub(out.len());
+                                let take = n.min(room);
+                                out.extend_from_slice(&chunk[..take]);
+                                if take < n {
+                                    truncated = true;
+                                }
+                            }
+                        }
+                    }
+                    () = tokio::time::sleep_until(deadline) => {
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        break Stop::TimedOut;
+                    }
+                    _ = cancel.signal.recv() => {
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        break Stop::Cancelled;
+                    }
+                }
+            };
+            if let Some(mut task) = err_task
+                && tokio::time::timeout(PUMP_GRACE, &mut task).await.is_err()
+            {
+                task.abort();
+            }
+            Ok(Outcome {
+                stop,
+                stdout: String::from_utf8_lossy(&out).into_owned(),
+                stderr: String::new(),
+                tail: errbuf.snapshot(),
+                truncated,
             })
         }
     }

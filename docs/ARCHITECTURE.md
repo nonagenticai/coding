@@ -58,6 +58,26 @@ source's root `openapi.json` and compares them in-process, bounded by document s
 and a capped report. It runs inside the Pod on purpose — the documents are untrusted input, and
 the Pod is where untrusted input is parsed. Its marker is the document itself, not a build file.
 
+## Security kinds (`scan`, `analyze`)
+
+Both run in the Pod after the trees materialise, and both are answered by whether the tool
+actually ran and its JSON report parsed — never by the tool's own notion of "found something".
+
+- `scan` is tree-based and ignores `input.profile`: **secrets** with betterleaks (always; the
+  repository's `.betterleaks.toml` when present, else the image's vendored fleet config, with the
+  config's sha256 on the check), **dependencies** by detected manifest (`Cargo.lock` →
+  cargo-audit; `pyproject.toml`/`uv.lock` → `uv export` then pip-audit; `requirements*.txt` →
+  pip-audit directly). An ecosystem with no scanner is a check `unavailable` with a reason.
+- `analyze` detects its language from the tree, not from the profile: `Cargo.toml` → clippy
+  (`--message-format=json`); `pyproject.toml` → ruff `--isolated --select S`; neither →
+  `unsupported` naming what was detected.
+- Findings live on the check (`findings {count, truncated, items}`), bounded at 100 items and by
+  the result-line budget. A scan that ran and found advisories is `succeeded` — green means
+  "the scanner ran", and the summary carries the finding count.
+- A scanner that could not start, or whose report did not parse, is a `failed` check. A job where
+  no scanner could run is `unsupported`. The terminal job status maps the result one-to-one:
+  `unsupported` and `timed_out` are terminal non-passes (see the migration `0004`).
+
 ## Sandbox
 
 `src/sandbox.rs` builds the Pod: read-only root, one 8 GiB `emptyDir` at `/tmp`, the pinned

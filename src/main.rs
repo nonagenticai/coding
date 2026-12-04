@@ -107,6 +107,9 @@ struct CheckCmd {
     /// How long the job may run inside the Pod, in seconds.
     #[arg(long, default_value_t = 1800)]
     timeout: u32,
+    /// Skip the doctest step of the Rust check plan (the lightweight gate).
+    #[arg(long)]
+    skip_doc_tests: bool,
     /// Print the job JSON instead of the human verdict.
     #[arg(long)]
     json: bool,
@@ -208,6 +211,7 @@ async fn main() -> ExitCode {
                 profile: cmd.profile,
                 snapshot: cmd.snapshot,
                 timeout_seconds: cmd.timeout,
+                skip_doc_tests: cmd.skip_doc_tests,
                 json: cmd.json,
                 dry_run: cmd.dry_run,
                 dir: cmd.dir,

@@ -616,8 +616,9 @@ async fn a_stale_lease_token_cannot_finish_a_reclaimed_job() {
             .expect("stale complete"),
         "a stale slot must not complete a job it no longer owns"
     );
+    let result = json!({"status": "succeeded", "ok": true});
     assert!(
-        store::complete_job(&db.pool, &second.lease_owner, &id, &json!({"ok": true}))
+        store::complete_job(&db.pool, &second.lease_owner, &id, &result)
             .await
             .expect("owner complete"),
         "the current owner completes the job"
@@ -630,7 +631,7 @@ async fn a_stale_lease_token_cannot_finish_a_reclaimed_job() {
             .await
             .expect("read finished job");
     assert_eq!(row.0, "succeeded");
-    assert_eq!(row.1, Some(json!({"ok": true})));
+    assert_eq!(row.1, Some(result));
 
     db.finish().await;
 }
@@ -810,5 +811,61 @@ async fn a_queued_cancel_requested_row_is_healed_to_cancelled() {
         .expect("claim a cancelled row");
     assert!(claim.is_none());
 
+    db.finish().await;
+}
+
+/// A runner verdict is the job row's status, not a footnote inside `result`.
+#[tokio::test]
+async fn complete_job_maps_unsupported() {
+    let db = TestDb::new().await;
+    let ids = enqueue(&db.pool, 1).await;
+    let claim = store::claim_job(&db.pool, "w-map", 60)
+        .await
+        .expect("claim")
+        .expect("the queued job is claimable");
+    assert!(
+        store::complete_job(
+            &db.pool,
+            &claim.lease_owner,
+            &ids[0],
+            &json!({"status": "unsupported", "summary": "kind scan is not implemented"}),
+        )
+        .await
+        .expect("complete")
+    );
+    let row: (String,) = sqlx::query_as("SELECT status FROM jobs WHERE id = $1::uuid")
+        .bind(&ids[0])
+        .fetch_one(&db.pool)
+        .await
+        .expect("read finished job");
+    assert_eq!(row.0, "unsupported", "nothing ran, so the job is not green");
+    db.finish().await;
+}
+
+/// The runner's own deadline is `timeout`; the row must say `timed_out`.
+#[tokio::test]
+async fn complete_job_maps_timeout() {
+    let db = TestDb::new().await;
+    let ids = enqueue(&db.pool, 1).await;
+    let claim = store::claim_job(&db.pool, "w-map", 60)
+        .await
+        .expect("claim")
+        .expect("the queued job is claimable");
+    assert!(
+        store::complete_job(
+            &db.pool,
+            &claim.lease_owner,
+            &ids[0],
+            &json!({"status": "timeout", "summary": "the job deadline was exceeded"}),
+        )
+        .await
+        .expect("complete")
+    );
+    let row: (String,) = sqlx::query_as("SELECT status FROM jobs WHERE id = $1::uuid")
+        .bind(&ids[0])
+        .fetch_one(&db.pool)
+        .await
+        .expect("read finished job");
+    assert_eq!(row.0, "timed_out", "a timed-out job is not green");
     db.finish().await;
 }
