@@ -807,6 +807,8 @@ fn parse_betterleaks(stdout: &str) -> Result<Vec<Finding>, String> {
                 .and_then(|line| u32::try_from(line).ok()),
             package: None,
             version: None,
+            latest_version: None,
+            fixed_version: None,
         })
         .collect())
 }
@@ -847,6 +849,8 @@ fn parse_cargo_audit(stdout: &str) -> Result<Vec<Finding>, String> {
                 .pointer("/package/version")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            latest_version: None,
+            fixed_version: None,
         })
         .collect())
 }
@@ -891,6 +895,8 @@ fn parse_pip_audit(stdout: &str) -> Result<Vec<Finding>, String> {
                 line: None,
                 package: Some(name.clone()),
                 version: version.clone(),
+                latest_version: None,
+                fixed_version: None,
             });
         }
     }
@@ -928,6 +934,8 @@ fn parse_ruff(stdout: &str) -> Result<Vec<Finding>, String> {
                 .and_then(|line| u32::try_from(line).ok()),
             package: None,
             version: None,
+            latest_version: None,
+            fixed_version: None,
         })
         .collect())
 }
@@ -985,6 +993,8 @@ fn parse_clippy(stdout: &str) -> Result<Vec<Finding>, String> {
                 .and_then(|line| u32::try_from(line).ok()),
             package: None,
             version: None,
+            latest_version: None,
+            fixed_version: None,
         });
     }
     Ok(findings)
@@ -1120,6 +1130,8 @@ mod tests {
                 line: None,
                 package: None,
                 version: None,
+                latest_version: None,
+                fixed_version: None,
             })
             .collect();
         let bounded = Findings::bounded(items);

@@ -116,6 +116,14 @@ pub struct Finding {
     /// Resolved package version (dependency findings only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The newest version the package can move to, when the scanner states one (dependency
+    /// findings only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    /// The version that fixes the finding, when the scanner states one (dependency and image
+    /// findings only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_version: Option<String>,
 }
 
 /// How many findings a single check carries in the result line.
@@ -142,6 +150,75 @@ impl Findings {
             count,
             truncated: count > items.len(),
             items,
+        }
+    }
+}
+
+/// How many `PyPI`→crate entries one crate-map report carries: mapped plus unmapped. A map for a
+/// large tree would otherwise dominate the result line before [`bounded_line`] could trim it.
+pub const MAX_CRATE_MAP_ENTRIES: usize = 256;
+
+/// One `PyPI` package mapping: the package, and the crate(s)/tool(s) that replace it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CrateMapping {
+    /// The `PyPI` distribution name.
+    pub pypi: String,
+    /// The version the mapping applies to, when the map is version-specific.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Whether the dependency is development-only in the mapped tree.
+    pub dev: bool,
+    /// The crate(s) that replace the package.
+    pub crates: Vec<String>,
+    /// Non-crate tools the package maps onto.
+    pub tools: Vec<String>,
+    /// A human note about the mapping (a caveat, a partial replacement).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// The computed `PyPI` package → crate map for one `crate_map` job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CrateMapReport {
+    /// The source the map was computed for, for a multi-source job. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The mapping table's version, so a consumer can tell which map produced this report.
+    pub map_version: String,
+    /// Packages with at least one crate/tool mapping.
+    pub mapped: Vec<CrateMapping>,
+    /// Packages the map does not know.
+    pub unmapped: Vec<String>,
+    /// The true mapped+unmapped total, even when the lists were trimmed.
+    pub count: usize,
+    /// Whether `mapped`/`unmapped` were trimmed to fit [`MAX_CRATE_MAP_ENTRIES`].
+    pub truncated: bool,
+}
+
+impl CrateMapReport {
+    /// Build a report bounded to [`MAX_CRATE_MAP_ENTRIES`] mapped+unmapped entries.
+    ///
+    /// The mapped entries are the report's point and keep their place first; unmapped names fill
+    /// whatever budget remains. `count` and `truncated` always describe the full input.
+    #[must_use]
+    pub fn bounded(
+        source: Option<String>,
+        map_version: String,
+        mapped: Vec<CrateMapping>,
+        unmapped: Vec<String>,
+    ) -> Self {
+        let count = mapped.len().saturating_add(unmapped.len());
+        let mut mapped = mapped;
+        mapped.truncate(MAX_CRATE_MAP_ENTRIES);
+        let mut unmapped = unmapped;
+        unmapped.truncate(MAX_CRATE_MAP_ENTRIES.saturating_sub(mapped.len()));
+        Self {
+            source,
+            map_version,
+            mapped,
+            unmapped,
+            count,
+            truncated: count > mapped.len() + unmapped.len(),
         }
     }
 }
@@ -209,6 +286,11 @@ pub struct RunnerResult {
     /// caller came for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parity: Option<crate::parity::Report>,
+    /// The computed `PyPI`→crate map, for `crate_map` only. Each report is bounded at construction
+    /// ([`CrateMapReport::bounded`]); [`bounded_line`] still halves the entry lists if a job
+    /// carries several reports and overflows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub crate_maps: Vec<CrateMapReport>,
     /// Log-read metadata.
     pub log: LogInfo,
 }
@@ -225,6 +307,7 @@ impl RunnerResult {
             error: None,
             cache: None,
             parity: None,
+            crate_maps: Vec::new(),
             log: LogInfo { truncated: false },
         }
     }
@@ -240,6 +323,13 @@ impl RunnerResult {
     #[must_use]
     pub fn with_sources(mut self, sources: Vec<SourceInfo>) -> Self {
         self.sources = sources;
+        self
+    }
+
+    /// Attach the bounded crate-map reports of a `crate_map` job.
+    #[must_use]
+    pub fn with_crate_maps(mut self, crate_maps: Vec<CrateMapReport>) -> Self {
+        self.crate_maps = crate_maps;
         self
     }
 
@@ -274,7 +364,8 @@ pub fn emit(result: &RunnerResult) -> bool {
 /// [`MAX_CHECK_OUTPUT_BYTES`]-sized tails. The worker reads at most 256 KiB of log and keeps the END; a line larger than
 /// that is cut at its head and can no longer be parsed, which the worker must never read as a
 /// pass. So the producer bounds its own line: output tails are replaced by a marker, newest
-/// first, until the line fits. Checks, names and the verdict always survive.
+/// first, until the line fits; then the parity report, findings and crate maps are halved.
+/// Checks, names and the verdict always survive.
 fn bounded_line(result: &RunnerResult) -> Option<String> {
     let mut result = result.clone();
     let mut line = serialise(&result)?;
@@ -306,6 +397,27 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
             {
                 findings.items.truncate(findings.items.len() / 2);
                 findings.truncated = true;
+                trimmed = true;
+            }
+        }
+        if !trimmed {
+            break;
+        }
+        line = serialise(&result)?;
+    }
+    // Each crate-map report caps itself at construction; a job with several sources can still
+    // overflow. Halve the entry lists (the counts and `truncated` survive) until the line fits.
+    while line.len() > RESULT_LINE_BUDGET {
+        let mut trimmed = false;
+        for report in &mut result.crate_maps {
+            if !report.mapped.is_empty() {
+                report.mapped.truncate(report.mapped.len() / 2);
+                report.truncated = true;
+                trimmed = true;
+            }
+            if !report.unmapped.is_empty() {
+                report.unmapped.truncate(report.unmapped.len() / 2);
+                report.truncated = true;
                 trimmed = true;
             }
         }
@@ -428,5 +540,84 @@ mod tests {
             value["coding_result"]["checks"].as_array().unwrap().len(),
             40
         );
+    }
+
+    fn mapping(pypi: &str, crates: usize) -> CrateMapping {
+        CrateMapping {
+            pypi: pypi.to_owned(),
+            version: None,
+            dev: false,
+            crates: (0..crates).map(|index| format!("crate-{index}")).collect(),
+            tools: Vec::new(),
+            note: None,
+        }
+    }
+
+    #[test]
+    fn crate_map_report_bounds_its_entries() {
+        let small = CrateMapReport::bounded(
+            Some("target".to_owned()),
+            "2026-12-01".to_owned(),
+            vec![mapping("flask", 1), mapping("pytest", 0)],
+            vec!["internal-lib".to_owned()],
+        );
+        assert_eq!(small.count, 3);
+        assert!(!small.truncated);
+        assert_eq!(small.mapped.len(), 2);
+        assert_eq!(small.unmapped.len(), 1);
+        // Absent optional fields stay off the wire.
+        let value = serde_json::to_value(&small).unwrap();
+        assert!(value["mapped"][0].get("version").is_none());
+        assert!(value["mapped"][0].get("note").is_none());
+        let value = serde_json::to_value(CrateMapReport::bounded(
+            None,
+            "v1".to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ))
+        .unwrap();
+        assert!(value.get("source").is_none());
+
+        // Mapped entries keep their place first; unmapped names fill the remaining budget.
+        let mapped: Vec<CrateMapping> = (0..200)
+            .map(|index| mapping(&format!("pkg-{index}"), 1))
+            .collect();
+        let unmapped: Vec<String> = (0..200).map(|index| format!("unknown-{index}")).collect();
+        let over = CrateMapReport::bounded(None, "v1".to_owned(), mapped, unmapped);
+        assert_eq!(over.count, 400);
+        assert!(over.truncated);
+        assert_eq!(over.mapped.len(), 200);
+        assert_eq!(over.unmapped.len(), MAX_CRATE_MAP_ENTRIES - 200);
+    }
+
+    #[test]
+    fn a_crate_map_line_stays_inside_the_budget() {
+        // A full report of 256 entries with substantial notes is ~215 KiB on its own: over the
+        // budget before any check output is added.
+        let mapped: Vec<CrateMapping> = (0..MAX_CRATE_MAP_ENTRIES)
+            .map(|index| CrateMapping {
+                pypi: format!("package-{index}"),
+                version: Some("1.2.3".to_owned()),
+                dev: index % 2 == 0,
+                crates: vec!["some-crate-name".to_owned()],
+                tools: vec!["some-tool-name".to_owned()],
+                note: Some("x".repeat(700)),
+            })
+            .collect();
+        let report = CrateMapReport::bounded(None, "map-2026-12-01".to_owned(), mapped, Vec::new());
+        let result = RunnerResult::new(Status::Succeeded, "mapped the dependencies")
+            .with_crate_maps(vec![report]);
+        let line = bounded_line(&result).expect("serialises");
+        assert!(
+            line.len() <= RESULT_LINE_BUDGET,
+            "line is {} bytes, over {RESULT_LINE_BUDGET}",
+            line.len()
+        );
+        // The report survives, trimmed, with its true count and the truncation flag.
+        let value: serde_json::Value = serde_json::from_str(&line).expect("parses");
+        let report = &value["coding_result"]["crate_maps"][0];
+        assert_eq!(report["count"], MAX_CRATE_MAP_ENTRIES);
+        assert!(report["truncated"].as_bool().unwrap());
+        assert!(report["mapped"].as_array().unwrap().len() < MAX_CRATE_MAP_ENTRIES);
     }
 }
