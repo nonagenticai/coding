@@ -368,10 +368,10 @@ const PUBLIC_REGISTRIES: &[&str] = &[
 /// can pull from. `None` means the reference is public (Docker Hub shorthand or an allowlisted
 /// registry).
 fn unauthenticated_registry(image: &str) -> Option<&str> {
-    let (first, has_path) = image.split_once('/')?;
+    let (first, _rest) = image.split_once('/')?;
     // `library/debian` is a Docker Hub namespace, not a registry: only a first component that
     // carries a dot or a port is one.
-    if !has_path || !(first.contains('.') || first.contains(':')) {
+    if !(first.contains('.') || first.contains(':')) {
         return None;
     }
     let host = first.split(':').next().unwrap_or(first);
