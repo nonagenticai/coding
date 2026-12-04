@@ -1123,8 +1123,9 @@ fn classify_report(
 }
 
 /// Classify semgrep by the same rule as every other analyzer: green only when the tool exited 0
-/// and its JSON parsed. `errors[]` means semgrep skipped files: with no results at all that is a
-/// failure, and with results it is a partial run the reason records.
+/// and its JSON parsed. `errors[]` means semgrep skipped files: with findings it is a partial
+/// run the reason records; with no findings it is a partial run only when `paths.scanned` proves
+/// files were read, and a failure otherwise (an empty report is not evidence about the tree).
 fn classify_semgrep(source: Option<&str>, outcome: ToolRun, started: Instant) -> Check {
     match outcome {
         ToolRun::TimedOut(text) | ToolRun::Cancelled(text) => report_check(
@@ -1176,6 +1177,25 @@ fn classify_semgrep(source: Option<&str>, outcome: ToolRun, started: Instant) ->
                 }
             };
             if report.findings.is_empty() && !report.errors.is_empty() {
+                // A file the type-aware parser could not read is a recorded limitation, not a
+                // failed run, as long as the report proves files were scanned (semgrep's
+                // `paths.scanned`). With nothing scanned, the check fails: an empty report is
+                // not evidence about the tree.
+                if let Some(scanned) = report.scanned.filter(|scanned| *scanned > 0) {
+                    let note = format!(
+                        "semgrep scanned {scanned} files; {} could not be parsed: {}",
+                        report.errors.len(),
+                        summarise_errors(&report.errors)
+                    );
+                    return report_check(
+                        source,
+                        "analysis",
+                        CheckStatus::Passed,
+                        Some(Findings::bounded(Vec::new())),
+                        Some(note),
+                        started,
+                    );
+                }
                 let note = format!(
                     "semgrep reported errors and no findings: {}",
                     summarise_errors(&report.errors)
@@ -1498,10 +1518,12 @@ fn parse_trivy_config(stdout: &str) -> Result<Vec<Finding>, String> {
     Ok(findings)
 }
 
-/// One parsed semgrep report: the findings, and the files semgrep could not read.
+/// One parsed semgrep report: the findings, the files semgrep could not read, and — when the
+/// report states it — how many files it scanned.
 struct SemgrepReport {
     findings: Vec<Finding>,
     errors: Vec<String>,
+    scanned: Option<usize>,
 }
 
 /// semgrep's JSON: `{results[].{check_id, path, start.line, extra.{message, severity}},
@@ -1522,6 +1544,12 @@ fn parse_semgrep(stdout: &str) -> Result<SemgrepReport, String> {
             .collect(),
         Some(_) => return Err("the analysis report's errors is not a list".to_owned()),
     };
+    // `paths.scanned` is the report's own proof that it read something. A file-level parse
+    // error on a huge repository is a limitation to record; zero scanned files is not a scan.
+    let scanned = value
+        .pointer("/paths/scanned")
+        .and_then(Value::as_array)
+        .map(Vec::len);
     let mut findings = Vec::with_capacity(results.len());
     for result in results {
         let id = result
@@ -1553,7 +1581,11 @@ fn parse_semgrep(stdout: &str) -> Result<SemgrepReport, String> {
             id,
         });
     }
-    Ok(SemgrepReport { findings, errors })
+    Ok(SemgrepReport {
+        findings,
+        errors,
+        scanned,
+    })
 }
 
 /// semgrep's severity names, mapped onto the result contract's scale.
@@ -1821,5 +1853,24 @@ mod tests {
         std::fs::write(dir.join("scripts/run.sh"), "echo ok").expect("shell");
         assert!(describe_ecosystem(&dir).contains("shell"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semgrep_reports_its_scanned_file_count() {
+        let report = parse_semgrep(
+            r#"{"results":[],"errors":[{"message":"Syntax error at line 1"}],
+                "paths":{"scanned":["a.ts","b.ts"],"skipped":[]}}"#,
+        )
+        .expect("parses");
+        assert_eq!(
+            report.scanned,
+            Some(2),
+            "the report proves two files were read"
+        );
+        assert_eq!(report.errors.len(), 1);
+        // A report that does not state what it scanned claims no scan.
+        let report =
+            parse_semgrep(r#"{"results":[],"errors":[{"message":"boom"}]}"#).expect("parses");
+        assert_eq!(report.scanned, None);
     }
 }
