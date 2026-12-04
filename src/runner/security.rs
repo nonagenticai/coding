@@ -38,6 +38,12 @@ const AUDIT_REQUIREMENTS: &str = "/tmp/coding-audit-requirements.txt";
 const AUDIT_VENV: &str = "/tmp/coding-audit-venv";
 const AUDIT_PYTHON: &str = "/tmp/coding-audit-venv/bin/python";
 const AUDIT_SITE: &str = "/tmp/coding-audit-venv/lib/python3.14/site-packages";
+/// pip-audit's cache path. It MUST be passed explicitly: without `--cache-dir`, pip-audit asks
+/// platformdirs for a user cache dir, and platformdirs refuses ANY path under a world-writable,
+/// non-sticky directory — which is exactly the kata Pod's `/tmp` emptyDir — with
+/// `PermissionError: /tmp, writable by another user`. Reproduced 2026-12-04 in the deployed
+/// image with `/tmp` mode 0777: bare `--path` fails, `--cache-dir` succeeds with a JSON report.
+const AUDIT_CACHE: &str = "/tmp/coding-audit-cache";
 
 /// Where the runner image installs the scanner binaries and the fleet betterleaks config.
 pub const IMAGE_BETTERLEAKS: &str = "betterleaks";
@@ -298,6 +304,8 @@ async fn scan_dependencies(
                 &[
                     "--path",
                     AUDIT_SITE,
+                    "--cache-dir",
+                    AUDIT_CACHE,
                     "--format",
                     "json",
                     "--progress-spinner",
