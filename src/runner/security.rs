@@ -34,7 +34,7 @@ use crate::runner::result::{Check, CheckStatus, Finding, Findings};
 /// sequentially, so one path is enough and no payload chooses it.
 const AUDIT_REQUIREMENTS: &str = "/tmp/coding-audit-requirements.txt";
 /// The throwaway environment pip-audit inspects. Built by uv (never by `venv`/ensurepip, which
-/// aborts inside the uv-managed CPython), so the audit needs no venv of pip-audit's own.
+/// aborts inside the uv-managed `CPython`), so the audit needs no venv of pip-audit's own.
 const AUDIT_VENV: &str = "/tmp/coding-audit-venv";
 const AUDIT_PYTHON: &str = "/tmp/coding-audit-venv/bin/python";
 const AUDIT_SITE: &str = "/tmp/coding-audit-venv/lib/python3.14/site-packages";
