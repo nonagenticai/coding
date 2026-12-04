@@ -486,7 +486,7 @@ fn component_licenses(component: &Value) -> Vec<String> {
 /// trivy's JSON: `Results[].Vulnerabilities[].{VulnerabilityID, Title, Severity, PkgName,
 /// InstalledVersion, FixedVersion}`. A missing/null `Results` is a clean scan (an image with no
 /// OS packages), not an unreadable report.
-fn parse_trivy(stdout: &str) -> Result<Vec<Finding>, String> {
+pub(crate) fn parse_trivy(stdout: &str) -> Result<Vec<Finding>, String> {
     let value: Value =
         serde_json::from_str(stdout).map_err(|e| format!("the image report is not JSON: {e}"))?;
     let empty: Vec<Value> = Vec::new();

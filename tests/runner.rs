@@ -726,6 +726,18 @@ fn fake_tool(dir: &Path, name: &str, body: &str) -> &'static str {
     Box::leak(path.to_string_lossy().into_owned().into_boxed_str())
 }
 
+/// Write an executable fixture scanner from a canned stdout and return its leaked path.
+fn fake_report(dir: &Path, name: &str, report: &str) -> &'static str {
+    fake_tool(dir, name, &format!("cat <<'EOF'\n{report}\nEOF\nexit 0"))
+}
+
+/// Create a directory fixture and return its leaked path (`Tools` holds `'static`).
+fn fake_dir(dir: &Path, name: &str) -> &'static str {
+    let path = dir.join(name);
+    std::fs::create_dir_all(&path).expect("fixture dir");
+    Box::leak(path.to_string_lossy().into_owned().into_boxed_str())
+}
+
 fn tools_with(
     work: &Path,
     betterleaks: &str,
@@ -741,6 +753,8 @@ fn tools_with(
         cargo_audit: fake_tool(&dir, "cargo-audit", cargo_audit),
         pip_audit: fake_tool(&dir, "pip-audit", pip_audit),
         ruff: fake_tool(&dir, "ruff", ruff),
+        semgrep: fake_report(&dir, "semgrep", r#"{"results":[],"errors":[]}"#),
+        semgrep_rules: fake_dir(&dir, "semgrep-rules"),
         syft: fake_tool(&dir, "syft", "exit 0"),
         trivy: fake_tool(&dir, "trivy", "exit 0"),
         fleet_config: Box::leak(
@@ -906,6 +920,123 @@ async fn scan_records_unavailable_ecosystem() {
 }
 
 #[tokio::test]
+async fn scan_reports_iac_findings() {
+    let work = WorkDir::new("scan-iac");
+    let report = r#"{"SchemaVersion":2,"Results":[{"Target":"Dockerfile","Class":"config",
+        "Misconfigurations":[{"ID":"DS002","AVDID":"AVD-DS-0002",
+        "Title":"Image user should not be root","Severity":"HIGH","Message":"Specify a USER",
+        "CauseMetadata":{"StartLine":3,"EndLine":3}}]}]}"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    std::fs::write(
+        Path::new(tools.trivy),
+        format!("#!/bin/sh\ncat <<'EOF'\n{report}\nEOF\nexit 0\n"),
+    )
+    .expect("rewrite the trivy fixture");
+    let source = inline_source(&[("Dockerfile", "FROM alpine:3.20\nUSER root\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let iac = result
+        .checks
+        .iter()
+        .find(|check| check.name == "iac")
+        .expect("an iac check");
+    assert_eq!(iac.status, coding::runner::result::CheckStatus::Passed);
+    let findings = iac.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 1);
+    assert_eq!(findings.items[0].id, "DS002");
+    assert_eq!(findings.items[0].severity.as_deref(), Some("high"));
+    assert_eq!(findings.items[0].path.as_deref(), Some("Dockerfile"));
+    assert_eq!(findings.items[0].line, Some(3));
+}
+
+#[tokio::test]
+async fn scan_records_iac_unavailable_without_iac_files() {
+    let work = WorkDir::new("scan-iac-absent");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[("config.env", "A=1\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let iac = result
+        .checks
+        .iter()
+        .find(|check| check.name == "iac")
+        .expect("an iac check");
+    assert_eq!(iac.status, coding::runner::result::CheckStatus::Unavailable);
+    let reason = iac.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("no IaC files"), "{reason}");
+}
+
+#[tokio::test]
+async fn scan_falls_back_to_trivy_for_a_package_json_tree() {
+    let work = WorkDir::new("scan-trivy-fs");
+    let report = r#"{"SchemaVersion":2,"Results":[{"Target":"package-lock.json",
+        "Vulnerabilities":[{"VulnerabilityID":"CVE-2026-0100","Title":"prototype pollution",
+        "Severity":"MEDIUM","PkgName":"lodash","InstalledVersion":"4.17.20",
+        "FixedVersion":"4.17.21"}]}]}"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    std::fs::write(
+        Path::new(tools.trivy),
+        format!("#!/bin/sh\ncat <<'EOF'\n{report}\nEOF\nexit 0\n"),
+    )
+    .expect("rewrite the trivy fixture");
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("package-lock.json", "{\"lockfileVersion\":3}\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let deps = result
+        .checks
+        .iter()
+        .find(|check| check.name == "dependencies")
+        .expect("a dependencies check");
+    assert_eq!(deps.status, coding::runner::result::CheckStatus::Passed);
+    let findings = deps.findings.as_ref().expect("findings");
+    assert_eq!(findings.items[0].id, "CVE-2026-0100");
+    assert_eq!(findings.items[0].package.as_deref(), Some("lodash"));
+    assert_eq!(findings.items[0].fixed_version.as_deref(), Some("4.17.21"));
+}
+
+#[tokio::test]
 async fn analyze_rust_reports_clippy() {
     let work = WorkDir::new("analyze-rust");
     let report = r#"{"reason":"compiler-message","message":{"level":"warning","code":{"code":"clippy::unwrap_used"},"message":"used unwrap","spans":[{"file_name":"src/lib.rs","line_start":3,"is_primary":true}]}}"#;
@@ -973,7 +1104,7 @@ async fn analyze_python_reports_ruff() {
 }
 
 #[tokio::test]
-async fn analyze_rejects_an_unmarked_tree() {
+async fn analyze_without_semgrep_rules_is_unsupported() {
     let work = WorkDir::new("analyze-unmarked");
     let tools = tools_with(
         work.source(),
@@ -995,7 +1126,89 @@ async fn analyze_rejects_an_unmarked_tree() {
     )
     .await;
     assert_eq!(result.status, Status::Unsupported, "{result:?}");
-    assert!(result.summary.contains("TypeScript"), "{}", result.summary);
+    assert!(result.summary.contains("JavaScript"), "{}", result.summary);
+}
+
+#[tokio::test]
+async fn analyze_typescript_uses_semgrep() {
+    let work = WorkDir::new("analyze-typescript");
+    let report = r#"{"results":[{"check_id":"typescript.lang.security.audit.inner-html",
+        "path":"app.ts","start":{"line":5,"col":3},
+        "extra":{"message":"unsafe innerHTML","severity":"WARNING"}}],"errors":[]}"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    std::fs::create_dir_all(work.source().join(".tools/semgrep-rules/typescript"))
+        .expect("typescript rules");
+    std::fs::write(
+        Path::new(tools.semgrep),
+        format!("#!/bin/sh\ncat <<'EOF'\n{report}\nEOF\nexit 0\n"),
+    )
+    .expect("rewrite the semgrep fixture");
+    let source = inline_source(&[
+        ("tsconfig.json", "{}\n"),
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("app.ts", "export const x = document.body.innerHTML;\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Analyze, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let analysis = result
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis")
+        .expect("an analysis check");
+    assert_eq!(analysis.status, coding::runner::result::CheckStatus::Passed);
+    let findings = analysis.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 1);
+    assert_eq!(
+        findings.items[0].id,
+        "typescript.lang.security.audit.inner-html"
+    );
+    assert_eq!(findings.items[0].severity.as_deref(), Some("medium"));
+    assert_eq!(findings.items[0].path.as_deref(), Some("app.ts"));
+    assert_eq!(findings.items[0].line, Some(5));
+}
+
+#[tokio::test]
+async fn analyze_keeps_html_and_shell_unsupported() {
+    let work = WorkDir::new("analyze-static-shell");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    for (file, text, expected) in [
+        (
+            "index.html",
+            "<html><body>hi</body></html>\n",
+            "static/HTML",
+        ),
+        ("deploy.sh", "#!/bin/sh\necho hi\n", "shell"),
+    ] {
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(
+            &tools,
+            &spec(JobKind::Analyze, Some(inline_source(&[(file, text)]))),
+            &mut cancel,
+            work.source(),
+        )
+        .await;
+        assert_eq!(result.status, Status::Unsupported, "{result:?}");
+        assert!(result.summary.contains(expected), "{}", result.summary);
+    }
 }
 
 #[tokio::test]
@@ -1103,6 +1316,8 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
         cargo_audit: fake_tool(&dir, "cargo-audit", "exit 0"),
         pip_audit: fake_tool(&dir, "pip-audit", "exit 0"),
         ruff: fake_tool(&dir, "ruff", "exit 0"),
+        semgrep: fake_tool(&dir, "semgrep", "exit 0"),
+        semgrep_rules: fake_dir(&dir, "semgrep-rules"),
         syft: fake_tool(&dir, "syft", "exit 0"),
         trivy: fake_tool(&dir, "trivy", "exit 0"),
         fleet_config: Box::leak(
