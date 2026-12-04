@@ -137,7 +137,6 @@ ARG RUST_TOOLCHAIN
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential ca-certificates cmake git perl pkg-config redis-server \
-        python3 python3-venv \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 65532 app \
     && useradd --system --uid 65532 --gid 65532 --home-dir /tmp --create-home app
@@ -175,13 +174,13 @@ RUN uv python install 3.14
 # time. `--isolated` at run time ignores the tree's own ruff config, so a repository cannot
 # silence its own security rules.
 #
-# pip-audit runs on DEBIAN'S python, not uv's: auditing a requirements file makes pip-audit create
-# a throwaway venv, and `python -m ensurepip` aborts inside the uv-managed CPython (measured
-# 2026-12-04 on portal-bff: the venv never appears and the audit reports nothing). Debian's
-# python3 + python3-venv provide a working ensurepip, and uv's interpreter stays for ruff only.
+# pip-audit audits with `--path`: the runner builds a throwaway env with `uv venv` + `uv pip
+# install` and points pip-audit at its site-packages. That keeps pip-audit out of the venv
+# business entirely — its `-r` mode creates one with ensurepip, which aborts inside the
+# uv-managed CPython (measured 2026-12-04 on portal-bff).
 ENV UV_TOOL_DIR=/opt/uv/tools
 RUN uv tool install --python 3.14 ruff==0.17.6 \
-    && uv tool install --python /usr/bin/python3 pip-audit==2.10.1
+    && uv tool install --python 3.14 pip-audit==2.10.1
 
 # The fleet betterleaks rules for a repository with no `.betterleaks.toml` of its own. A copy of
 # ci-workflows/.betterleaks.toml (the public repositories' fleet config); the result records this

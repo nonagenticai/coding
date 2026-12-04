@@ -736,6 +736,7 @@ fn tools_with(
     coding::runner::security::Tools {
         betterleaks: fake_tool(&dir, "betterleaks", betterleaks),
         cargo: fake_tool(&dir, "cargo-fixture", "echo '{}'; exit 0"),
+        uv: fake_tool(&dir, "uv", "exit 0"),
         cargo_audit: fake_tool(&dir, "cargo-audit", cargo_audit),
         pip_audit: fake_tool(&dir, "pip-audit", pip_audit),
         ruff: fake_tool(&dir, "ruff", ruff),
