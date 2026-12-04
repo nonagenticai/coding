@@ -769,42 +769,112 @@ async fn semgrep_analysis(
 }
 
 /// The semgrep ruleset a tree's markers select, in the documented detection order.
+///
+/// The markers are found anywhere in the tree: a SvelteKit repository keeps its only
+/// `package.json`/`tsconfig.json` under `web/`, and a root-only check would answer a real
+/// TypeScript tree `unsupported`.
 fn semgrep_language(dir: &Path) -> Option<&'static str> {
-    let package_json = dir.join("package.json").is_file();
-    if package_json && dir.join("tsconfig.json").is_file() {
+    let markers = tree_markers(dir);
+    if markers.package_json && markers.tsconfig {
         return Some("typescript");
     }
-    if package_json {
+    if markers.package_json {
         return Some("javascript");
     }
-    if dir.join("go.mod").is_file() {
+    if markers.go_mod {
         return Some("go");
     }
-    if dir.join("pom.xml").is_file() || has_root_prefix(dir, "build.gradle") {
+    if markers.java {
         return Some("java");
     }
-    if dir.join("Gemfile").is_file() {
+    if markers.ruby {
         return Some("ruby");
     }
-    if dir.join("composer.json").is_file() {
+    if markers.php {
         return Some("php");
     }
-    if has_extension(dir, "csproj") {
+    if markers.csharp {
         return Some("csharp");
     }
-    if dir.join("CMakeLists.txt").is_file() {
+    if markers.c {
         return Some("c");
     }
     None
 }
 
-/// Whether a root entry's name starts with `prefix` (`build.gradle` and `build.gradle.kts`).
-fn has_root_prefix(dir: &Path, prefix: &str) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
-    })
+/// The analyzer/semgrep markers found below `dir`, bounded by depth and skipping directories
+/// that cannot hold the job's own source.
+#[derive(Default)]
+struct TreeMarkers {
+    package_json: bool,
+    tsconfig: bool,
+    go_mod: bool,
+    java: bool,
+    ruby: bool,
+    php: bool,
+    csharp: bool,
+    c: bool,
+    html: bool,
+    shell: bool,
+}
+
+/// Collect [`TreeMarkers`] recursively. Bounded depth and a skip-list keep a large monorepo
+/// (or a vendored `node_modules`) from turning detection into a filesystem walk of the whole
+/// tree.
+fn tree_markers(dir: &Path) -> TreeMarkers {
+    const MAX_DEPTH: usize = 8;
+    fn walk(dir: &Path, depth: usize, markers: &mut TreeMarkers) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if matches!(
+                    name.as_str(),
+                    ".git"
+                        | ".worktrees"
+                        | "target"
+                        | "node_modules"
+                        | ".venv"
+                        | "venv"
+                        | "dist"
+                        | "build"
+                        | "vendor"
+                ) {
+                    continue;
+                }
+                walk(&entry.path(), depth + 1, markers);
+                continue;
+            }
+            match name.as_str() {
+                "package.json" => markers.package_json = true,
+                "tsconfig.json" => markers.tsconfig = true,
+                "go.mod" => markers.go_mod = true,
+                "pom.xml" => markers.java = true,
+                "build.gradle" | "build.gradle.kts" => markers.java = true,
+                "gemfile" => markers.ruby = true,
+                "composer.json" => markers.php = true,
+                "cmakelists.txt" => markers.c = true,
+                _ => {}
+            }
+            if name.ends_with(".csproj") {
+                markers.csharp = true;
+            }
+            if name.ends_with(".html") || name.ends_with(".htm") {
+                markers.html = true;
+            }
+            if name.ends_with(".sh") {
+                markers.shell = true;
+            }
+        }
+    }
+    let mut markers = TreeMarkers::default();
+    walk(dir, 0, &mut markers);
+    markers
 }
 
 /// A ruleset directory name as the ecosystem is written in a message.
@@ -823,26 +893,16 @@ fn language_display(language: &str) -> &'static str {
 
 /// A human name for what a tree is, for an `unsupported` summary.
 fn describe_ecosystem(dir: &Path) -> &'static str {
-    if dir.join("package.json").is_file() {
-        "a TypeScript/JavaScript tree (no analyzer for this profile yet)"
-    } else if dir.join("index.html").is_file() || has_extension(dir, "html") {
-        "a static/HTML tree (no analyzer for this profile yet)"
-    } else if has_extension(dir, "sh") {
-        "a shell tree (no analyzer for this profile yet)"
+    let markers = tree_markers(dir);
+    if markers.package_json {
+        "a TypeScript/JavaScript tree"
+    } else if markers.html {
+        "a static/HTML tree"
+    } else if markers.shell {
+        "a shell tree"
     } else {
-        "a tree with no Cargo.toml or pyproject.toml"
+        "a tree with no analyzer marker"
     }
-}
-
-fn has_extension(dir: &Path, extension: &str) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
-        })
-    })
 }
 
 fn detect_ecosystem(dir: &Path) -> Ecosystem {
@@ -1711,6 +1771,43 @@ mod tests {
             has_iac_markers(&dir),
             "a chart below the root is IaC the scanner understands"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semgrep_language_finds_nested_markers() {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-nested-markers-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("web/src")).expect("tree");
+        std::fs::write(dir.join("web/package.json"), "{}").expect("manifest");
+        assert_eq!(semgrep_language(&dir), Some("javascript"));
+        std::fs::write(dir.join("web/tsconfig.json"), "{}").expect("tsconfig");
+        assert_eq!(
+            semgrep_language(&dir),
+            Some("typescript"),
+            "a nested tsconfig selects the TypeScript ruleset"
+        );
+        // Vendored dependencies are not the repository's own source.
+        std::fs::create_dir_all(dir.join("web/node_modules/dep")).expect("dep");
+        std::fs::write(dir.join("web/node_modules/dep/package.json"), "{}").expect("dep");
+        std::fs::remove_file(dir.join("web/package.json")).expect("remove");
+        std::fs::remove_file(dir.join("web/tsconfig.json")).expect("remove");
+        assert_eq!(
+            semgrep_language(&dir),
+            None,
+            "node_modules does not make a tree TypeScript"
+        );
+        std::fs::write(dir.join("web/index.html"), "<html></html>").expect("html");
+        assert!(semgrep_language(&dir).is_none());
+        assert!(describe_ecosystem(&dir).contains("HTML"));
+        std::fs::remove_file(dir.join("web/index.html")).expect("remove");
+        std::fs::create_dir_all(dir.join("scripts")).expect("scripts");
+        std::fs::write(dir.join("scripts/run.sh"), "echo ok").expect("shell");
+        assert!(describe_ecosystem(&dir).contains("shell"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
