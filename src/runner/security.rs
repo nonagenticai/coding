@@ -361,7 +361,7 @@ async fn analyze(
     let started = Instant::now();
     if dir.join("Cargo.toml").is_file() {
         let outcome = run_tool(
-            "cargo",
+            tools.cargo,
             &[
                 "clippy",
                 "--message-format=json",
