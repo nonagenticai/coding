@@ -28,8 +28,9 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
 
 ## Contracts
 
-- `JobKind`: `test`, `lint`, `build`, `check`, `github_op` (worker-side delivery, no Pod), and
-  `parity_openapi` (in-Pod document comparison); the remaining kinds are declared placeholders.
+- `JobKind`: `test`, `lint`, `build`, `check`, `scan`, `analyze`, `github_op` (worker-side
+  delivery, no Pod), and `parity_openapi` (in-Pod document comparison); `crate_map` and
+  `dependency_upgrade` remain declared placeholders and answer `unsupported`.
 - `JobInput`: exactly one of `source` (single) or `sources` (1–8 named sources, each with its own
   `profile`); both together or neither is a 422 `invalid_job_input`.
 - `Source`: `inline` (paths + content, 48 KiB summed), `git` (url, ref, depth), `upload`
@@ -117,6 +118,7 @@ used by the client when none is configured. Every store query is tenant-scoped.
 | `worker.rs` | claim → prepare → create → reap → record; concurrency, lease, reapers |
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |
 | `runner/` | the in-Pod executor: materialise, plans, throwaway PG/Redis, result |
+| `runner/security.rs` | `scan`/`analyze`: tree detection, scanner argv, JSON parsers, bounded findings |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |
 | `source_archive.rs` | the gzip-tar packer and the hostile-input validator |

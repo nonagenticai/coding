@@ -869,3 +869,32 @@ async fn complete_job_maps_timeout() {
     assert_eq!(row.0, "timed_out", "a timed-out job is not green");
     db.finish().await;
 }
+
+/// A Pod that outlived the job deadline is `timed_out`, not a plain failure.
+#[tokio::test]
+async fn fail_job_maps_a_timeout_to_timed_out() {
+    let db = TestDb::new().await;
+    let ids = enqueue(&db.pool, 1).await;
+    let claim = store::claim_job(&db.pool, "w-map", 60)
+        .await
+        .expect("claim")
+        .expect("the queued job is claimable");
+    let error = JobError {
+        code: "timeout".to_owned(),
+        message: "the runner pod did not finish within 60s".to_owned(),
+        details: None,
+        retryable: true,
+    };
+    assert!(
+        store::fail_job(&db.pool, &claim.lease_owner, &ids[0], &error)
+            .await
+            .expect("fail")
+    );
+    let row: (String,) = sqlx::query_as("SELECT status FROM jobs WHERE id = $1::uuid")
+        .bind(&ids[0])
+        .fetch_one(&db.pool)
+        .await
+        .expect("read finished job");
+    assert_eq!(row.0, "timed_out");
+    db.finish().await;
+}

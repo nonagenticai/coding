@@ -19,6 +19,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `kind: scan` really scans: betterleaks over any tree (the repository's own config, else the
+  image's fleet rules, with the config's sha256 on the check) plus a manifest-driven dependency
+  audit (cargo-audit for `Cargo.lock`, pip-audit for Python). `kind: analyze` detects the tree's
+  language and runs clippy or ruff's flake8-bandit rules. Findings are bounded and redacted on
+  `result.checks[].findings`.
+- `input.options.skip_doc_tests` and `coding check --skip-doc-tests`: the Rust check/test plan
+  without the doctest step, for a cold 900 s deadline.
+
+### Changed
+
+- A job row now carries the runner's verdict: `unsupported` and `timed_out` are terminal
+  non-passes, and a failing check stores `failed`. Previously every runner result stored
+  `succeeded`, so a job that never ran (or timed out) read green to any consumer keying on status.
+
 - `coding check --gates <kinds>`: run several job kinds against one uploaded snapshot, in order.
   A failed check stops the later gates and prints them as not run; the pre-push hook uses
   `--gates build,test`.

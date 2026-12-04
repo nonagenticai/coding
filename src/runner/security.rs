@@ -555,7 +555,8 @@ fn classify_report(
                     CheckStatus::Failed,
                     None,
                     Some(format!(
-                        "{name} exited {code}: {}",
+                        "{name} exited {}: {}",
+                        code.map_or_else(|| "by signal".to_owned(), |code| code.to_string()),
                         first_line(&outcome.tail)
                     )),
                     started,

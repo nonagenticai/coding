@@ -1082,6 +1082,20 @@ mod tests {
     }
 
     #[test]
+    fn security_kinds_require_a_source() {
+        let empty = JobInput::default();
+        for kind in [JobKind::Scan, JobKind::Analyze] {
+            let error = reject(&empty, kind);
+            assert_eq!(error.code, "invalid_job_input");
+            assert!(
+                error.message.contains("requires input.source"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
     fn valid_inline_source_is_accepted() {
         for kind in [JobKind::Test, JobKind::Lint, JobKind::Build, JobKind::Check] {
             assert!(

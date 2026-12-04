@@ -1591,6 +1591,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_and_analyze_are_refused_before_any_pod_when_the_image_lacks_them() {
+        let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
+        let spec = serde_json::json!({"input": {"source": {"kind": "git", "url": "https://x/y"}}});
+        match sandbox
+            .create_run("job-1", "tenant", JobKind::Scan, &spec)
+            .await
+        {
+            Err(SandboxError::ScanNotEnabled) => {}
+            other => panic!("expected ScanNotEnabled, got {other:?}"),
+        }
+        match sandbox
+            .create_run("job-2", "tenant", JobKind::Analyze, &spec)
+            .await
+        {
+            Err(SandboxError::AnalyzeNotEnabled) => {}
+            other => panic!("expected AnalyzeNotEnabled, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn input_options_are_refused_before_any_pod_when_the_image_predates_them() {
+        let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
+        let spec = serde_json::json!({"input": {
+            "source": {"kind": "git", "url": "https://x/y"},
+            "options": {"skip_doc_tests": true}
+        }});
+        match sandbox
+            .create_run("job-1", "tenant", JobKind::Check, &spec)
+            .await
+        {
+            Err(SandboxError::OptionsNotEnabled) => {}
+            other => panic!("expected OptionsNotEnabled, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn a_named_source_profile_the_image_lacks_is_refused_before_any_pod() {
         let mut pairs = base_pairs();
         pairs.push((MULTI_SOURCE_ENV, "1"));

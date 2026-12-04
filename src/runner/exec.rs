@@ -1732,14 +1732,12 @@ pub(crate) async fn run_child(
                 stderr.map(|stderr| tokio::spawn(pump(stderr, tokio::io::sink(), errbuf.clone())));
             let mut out: Vec<u8> = Vec::new();
             let mut truncated = false;
-            let mut eof = false;
             let mut chunk = vec![0u8; 64 * 1024];
             let stop = loop {
                 tokio::select! {
-                    read = pipe.read(&mut chunk), if !eof => {
+                    read = pipe.read(&mut chunk) => {
                         match read? {
                             0 => {
-                                eof = true;
                                 let status = child.wait().await?;
                                 break Stop::Exited(status.code());
                             }
