@@ -51,9 +51,12 @@ pub const IMAGE_CARGO_AUDIT: &str = "cargo-audit";
 pub const IMAGE_PIP_AUDIT: &str = "/opt/uv/tools/pip-audit/bin/pip-audit";
 pub const IMAGE_RUFF: &str = "/opt/uv/tools/ruff/bin/ruff";
 pub const IMAGE_FLEET_CONFIG: &str = "/opt/betterleaks/fleet.toml";
+/// The SBOM cataloguer and the image vulnerability scanner, both on the image's `PATH`.
+pub const IMAGE_SYFT: &str = "syft";
+pub const IMAGE_TRIVY: &str = "trivy";
 
-/// The scanner binaries. A struct, not four constants at the call site, so tests can point a
-/// job at fixture executables without inventing a payload-chosen argv.
+/// The scanner binaries. A struct, not a constant at each call site, so tests can point a job at
+/// fixture executables without inventing a payload-chosen argv.
 #[derive(Debug, Clone, Copy)]
 pub struct Tools {
     pub betterleaks: &'static str,
@@ -62,6 +65,8 @@ pub struct Tools {
     pub cargo_audit: &'static str,
     pub pip_audit: &'static str,
     pub ruff: &'static str,
+    pub syft: &'static str,
+    pub trivy: &'static str,
     pub fleet_config: &'static str,
 }
 
@@ -74,6 +79,8 @@ impl Default for Tools {
             cargo_audit: IMAGE_CARGO_AUDIT,
             pip_audit: IMAGE_PIP_AUDIT,
             ruff: IMAGE_RUFF,
+            syft: IMAGE_SYFT,
+            trivy: IMAGE_TRIVY,
             fleet_config: IMAGE_FLEET_CONFIG,
         }
     }
@@ -715,7 +722,7 @@ fn classify_report(
     }
 }
 
-fn report_check(
+pub(crate) fn report_check(
     source: Option<&str>,
     name: &str,
     status: CheckStatus,
@@ -737,7 +744,7 @@ fn report_check(
 
 /// A parse failure's reason, plus the scanner's own last words: an empty report with no
 /// explanation is exactly the evidence hole this service exists to close.
-fn with_tail(reason: String, tail: &str) -> String {
+pub(crate) fn with_tail(reason: String, tail: &str) -> String {
     let last = tail
         .lines()
         .rev()
@@ -753,7 +760,7 @@ fn with_tail(reason: String, tail: &str) -> String {
 }
 
 /// A failed check: the human note, plus the scanner's own stderr so the result is diagnosable.
-fn failed_check(
+pub(crate) fn failed_check(
     source: Option<&str>,
     name: &str,
     note: String,
@@ -768,7 +775,7 @@ fn failed_check(
     check
 }
 
-fn first_line(text: &str) -> String {
+pub(crate) fn first_line(text: &str) -> String {
     let line = text.lines().next().unwrap_or("").trim();
     if line.is_empty() {
         "(no output)".to_owned()

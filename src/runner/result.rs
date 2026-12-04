@@ -224,6 +224,75 @@ impl CrateMapReport {
     }
 }
 
+/// How many components one SBOM report carries. A catalog for a large image tree is thousands of
+/// components; the result line would otherwise be dominated by the SBOM alone.
+pub const MAX_SBOM_COMPONENTS: usize = 100;
+
+/// One component of an SBOM: what it is, where it came from, and under which licence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SbomComponent {
+    /// The component's name.
+    pub name: String,
+    /// The resolved version, when the cataloguer states one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The package URL identifying the component.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purl: Option<String>,
+    /// The component kind (`library`, `application`, `operating-system`, …).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The licences the cataloguer recorded (SPDX ids, names or expressions).
+    pub licenses: Vec<String>,
+}
+
+/// The SBOM for one `sbom` job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SbomReport {
+    /// The source the catalog was built for, for a multi-source job. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The document format the cataloguer was asked for, e.g. `cyclonedx-json`.
+    pub format: String,
+    /// The format specification version (`1.6` for a current CycloneDX document), when stated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_version: Option<String>,
+    /// The cataloguer's own version when its report states one, else its image name.
+    pub tool: String,
+    /// The catalogued components.
+    pub components: Vec<SbomComponent>,
+    /// The true component total, even when `components` was trimmed.
+    pub count: usize,
+    /// Whether `components` was trimmed to fit [`MAX_SBOM_COMPONENTS`].
+    pub truncated: bool,
+}
+
+impl SbomReport {
+    /// Build a report bounded to [`MAX_SBOM_COMPONENTS`] components. `count` and `truncated`
+    /// always describe the full input.
+    #[must_use]
+    pub fn bounded(
+        source: Option<String>,
+        format: String,
+        spec_version: Option<String>,
+        tool: String,
+        components: Vec<SbomComponent>,
+    ) -> Self {
+        let count = components.len();
+        let mut components = components;
+        components.truncate(MAX_SBOM_COMPONENTS);
+        Self {
+            source,
+            format,
+            spec_version,
+            tool,
+            components,
+            count,
+            truncated: count > components.len(),
+        }
+    }
+}
+
 /// Where the code came from, in the result.
 #[derive(Debug, Clone, Serialize)]
 pub struct SourceInfo {
@@ -292,6 +361,11 @@ pub struct RunnerResult {
     /// carries several reports and overflows.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub crate_maps: Vec<CrateMapReport>,
+    /// The computed software bill of materials, for `sbom` only. Each report is bounded at
+    /// construction ([`SbomReport::bounded`]); [`bounded_line`] still halves the component lists if
+    /// a job carries several reports and overflows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sboms: Vec<SbomReport>,
     /// Log-read metadata.
     pub log: LogInfo,
 }
@@ -309,6 +383,7 @@ impl RunnerResult {
             cache: None,
             parity: None,
             crate_maps: Vec::new(),
+            sboms: Vec::new(),
             log: LogInfo { truncated: false },
         }
     }
@@ -331,6 +406,13 @@ impl RunnerResult {
     #[must_use]
     pub fn with_crate_maps(mut self, crate_maps: Vec<CrateMapReport>) -> Self {
         self.crate_maps = crate_maps;
+        self
+    }
+
+    /// Attach the bounded SBOM reports of an `sbom` job.
+    #[must_use]
+    pub fn with_sboms(mut self, sboms: Vec<SbomReport>) -> Self {
+        self.sboms = sboms;
         self
     }
 
@@ -365,7 +447,7 @@ pub fn emit(result: &RunnerResult) -> bool {
 /// [`MAX_CHECK_OUTPUT_BYTES`]-sized tails. The worker reads at most 256 KiB of log and keeps the END; a line larger than
 /// that is cut at its head and can no longer be parsed, which the worker must never read as a
 /// pass. So the producer bounds its own line: output tails are replaced by a marker, newest
-/// first, until the line fits; then the parity report, findings and crate maps are halved.
+/// first, until the line fits; then the parity report, findings, crate maps and SBOMs are halved.
 /// Checks, names and the verdict always survive.
 fn bounded_line(result: &RunnerResult) -> Option<String> {
     let mut result = result.clone();
@@ -418,6 +500,22 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
             }
             if !report.unmapped.is_empty() {
                 report.unmapped.truncate(report.unmapped.len() / 2);
+                report.truncated = true;
+                trimmed = true;
+            }
+        }
+        if !trimmed {
+            break;
+        }
+        line = serialise(&result)?;
+    }
+    // The same for SBOM reports: halve the component lists, keeping the true counts and the
+    // truncation flag, until the line fits.
+    while line.len() > RESULT_LINE_BUDGET {
+        let mut trimmed = false;
+        for report in &mut result.sboms {
+            if !report.components.is_empty() {
+                report.components.truncate(report.components.len() / 2);
                 report.truncated = true;
                 trimmed = true;
             }
@@ -620,5 +718,102 @@ mod tests {
         assert_eq!(report["count"], MAX_CRATE_MAP_ENTRIES);
         assert!(report["truncated"].as_bool().unwrap());
         assert!(report["mapped"].as_array().unwrap().len() < MAX_CRATE_MAP_ENTRIES);
+    }
+
+    fn component(name: &str) -> SbomComponent {
+        SbomComponent {
+            name: name.to_owned(),
+            version: Some("1.2.3".to_owned()),
+            purl: Some(format!("pkg:pypi/{name}@1.2.3")),
+            kind: Some("library".to_owned()),
+            licenses: vec!["MIT".to_owned()],
+        }
+    }
+
+    #[test]
+    fn sbom_components_are_bounded() {
+        let small = SbomReport::bounded(
+            Some("target".to_owned()),
+            "cyclonedx-json".to_owned(),
+            Some("1.6".to_owned()),
+            "1.57.0".to_owned(),
+            vec![component("openssl"), component("musl")],
+        );
+        assert_eq!(small.count, 2);
+        assert!(!small.truncated);
+        assert_eq!(small.components.len(), 2);
+        // Absent optional fields stay off the wire.
+        let minimal = SbomReport::bounded(
+            None,
+            "cyclonedx-json".to_owned(),
+            None,
+            "syft".to_owned(),
+            vec![SbomComponent {
+                name: "unknown".to_owned(),
+                version: None,
+                purl: None,
+                kind: None,
+                licenses: Vec::new(),
+            }],
+        );
+        let value = serde_json::to_value(&minimal).unwrap();
+        assert!(value.get("source").is_none());
+        assert!(value.get("spec_version").is_none());
+        assert!(value["components"][0].get("version").is_none());
+        assert!(value["components"][0].get("purl").is_none());
+        assert!(value["components"][0].get("kind").is_none());
+
+        let all: Vec<SbomComponent> = (0..MAX_SBOM_COMPONENTS + 5)
+            .map(|index| component(&format!("package-{index}")))
+            .collect();
+        let over = SbomReport::bounded(
+            None,
+            "cyclonedx-json".to_owned(),
+            Some("1.6".to_owned()),
+            "1.57.0".to_owned(),
+            all,
+        );
+        assert_eq!(over.count, MAX_SBOM_COMPONENTS + 5);
+        assert_eq!(over.components.len(), MAX_SBOM_COMPONENTS);
+        assert!(over.truncated);
+    }
+
+    #[test]
+    fn an_sbom_line_stays_inside_the_budget() {
+        // A full report of 100 components with a long purl and licence list is over the budget on
+        // its own before any check output is added.
+        let components: Vec<SbomComponent> = (0..MAX_SBOM_COMPONENTS)
+            .map(|index| SbomComponent {
+                name: format!("package-{index}"),
+                version: Some("1.2.3".to_owned()),
+                purl: Some(format!(
+                    "pkg:pypi/package-{index}@1.2.3?{}",
+                    "x".repeat(1500)
+                )),
+                kind: Some("library".to_owned()),
+                licenses: vec!["y".repeat(1500)],
+            })
+            .collect();
+        let report = SbomReport::bounded(
+            None,
+            "cyclonedx-json".to_owned(),
+            Some("1.6".to_owned()),
+            "1.57.0".to_owned(),
+            components,
+        );
+        let result =
+            RunnerResult::new(Status::Succeeded, "generated the sbom").with_sboms(vec![report]);
+        let line = bounded_line(&result).expect("serialises");
+        assert!(
+            line.len() <= RESULT_LINE_BUDGET,
+            "line is {} bytes, over {RESULT_LINE_BUDGET}",
+            line.len()
+        );
+        // The report survives, trimmed, with its true count and the truncation flag.
+        let value: serde_json::Value = serde_json::from_str(&line).expect("parses");
+        let report = &value["coding_result"]["sboms"][0];
+        assert_eq!(report["count"], MAX_SBOM_COMPONENTS);
+        assert!(report["truncated"].as_bool().unwrap());
+        assert!(report["components"].as_array().unwrap().len() < MAX_SBOM_COMPONENTS);
     }
 }

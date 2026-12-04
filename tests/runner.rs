@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use coding::domain::{InlineFile, JobInput, JobKind, NamedSource, Profile, Source};
 use coding::runner::exec::{self, Cancellation};
-use coding::runner::result::Status;
+use coding::runner::result::{MAX_SBOM_COMPONENTS, Status};
 use coding::runner::spec::RunnerSpec;
 
 fn spec(kind: JobKind, source: Option<Source>) -> RunnerSpec {
@@ -84,9 +84,9 @@ impl Drop for WorkDir {
 async fn a_kind_without_a_plan_is_unsupported() {
     let work = WorkDir::new("unsupported");
     let mut cancel = Cancellation::new().expect("signal handler");
-    // `sbom` is a declared placeholder: no command plan, and no report branch either.
+    // `parity_schema` is a declared placeholder: no command plan, and no report branch either.
     let result = exec::run_in(
-        &spec(JobKind::Sbom, Some(crate_source(false))),
+        &spec(JobKind::ParitySchema, Some(crate_source(false))),
         &mut cancel,
         work.source(),
     )
@@ -741,6 +741,8 @@ fn tools_with(
         cargo_audit: fake_tool(&dir, "cargo-audit", cargo_audit),
         pip_audit: fake_tool(&dir, "pip-audit", pip_audit),
         ruff: fake_tool(&dir, "ruff", ruff),
+        syft: fake_tool(&dir, "syft", "exit 0"),
+        trivy: fake_tool(&dir, "trivy", "exit 0"),
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("images/runner/betterleaks-fleet.toml")
@@ -1101,6 +1103,8 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
         cargo_audit: fake_tool(&dir, "cargo-audit", "exit 0"),
         pip_audit: fake_tool(&dir, "pip-audit", "exit 0"),
         ruff: fake_tool(&dir, "ruff", "exit 0"),
+        syft: fake_tool(&dir, "syft", "exit 0"),
+        trivy: fake_tool(&dir, "trivy", "exit 0"),
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("images/runner/betterleaks-fleet.toml")
@@ -1109,6 +1113,20 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
                 .into_boxed_str(),
         ),
     }
+}
+
+/// The `Tools` an sbom job needs: only `syft` is ever spawned.
+fn sbom_tools(work: &Path, syft: &str) -> coding::runner::security::Tools {
+    let mut tools = report_tools(work, "exit 0", "exit 1");
+    tools.syft = fake_tool(&work.join(".tools"), "syft", syft);
+    tools
+}
+
+/// The `Tools` an image_scan job needs: only `trivy` is ever spawned.
+fn image_tools(work: &Path, trivy: &str) -> coding::runner::security::Tools {
+    let mut tools = report_tools(work, "exit 0", "exit 1");
+    tools.trivy = fake_tool(&work.join(".tools"), "trivy", trivy);
+    tools
 }
 
 #[tokio::test]
@@ -1304,4 +1322,198 @@ async fn dependency_upgrade_lookup_failure_is_failed() {
         reason.contains("ghost"),
         "the reason names the package: {reason}"
     );
+}
+
+// ── sbom / image_scan ──────────────────────────────────────────────────────────────────────
+
+/// An `image_scan` spec: the image reference instead of a source tree.
+fn image_scan_spec(image: &str) -> RunnerSpec {
+    let mut runner_spec = spec(JobKind::ImageScan, None);
+    runner_spec.input.image = Some(image.to_owned());
+    runner_spec
+}
+
+#[tokio::test]
+async fn sbom_emits_bounded_cyclonedx_components() {
+    let work = WorkDir::new("sbom-components");
+    let components: Vec<serde_json::Value> = (0..MAX_SBOM_COMPONENTS + 5)
+        .map(|index| {
+            serde_json::json!({
+                "type": "library",
+                "name": format!("package-{index}"),
+                "version": "1.2.3",
+                "purl": format!("pkg:pypi/package-{index}@1.2.3"),
+                "licenses": [{"license": {"id": "MIT"}}, {"expression": "Apache-2.0 OR MIT"}],
+            })
+        })
+        .collect();
+    let document = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "metadata": {"tools": {"components": [{"name": "syft", "version": "1.57.0"}]}},
+        "components": components,
+    });
+    let tools = sbom_tools(
+        work.source(),
+        &format!("cat <<'EOF'\n{document}\nEOF\nexit 0"),
+    );
+    let source = inline_source(&[("package.json", "{\"name\":\"sample\"}\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Sbom, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let check = result.checks.first().expect("an sbom check");
+    assert_eq!(check.name, "sbom");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Passed);
+    let findings = check.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 0, "an sbom check carries no findings");
+    let reason = check.reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains(&format!("{} components", MAX_SBOM_COMPONENTS + 5)),
+        "the reason carries the true total: {reason}"
+    );
+    let report = result.sboms.first().expect("an sbom report");
+    assert_eq!(report.count, MAX_SBOM_COMPONENTS + 5);
+    assert_eq!(report.components.len(), MAX_SBOM_COMPONENTS);
+    assert!(report.truncated, "the component list is bounded");
+    assert_eq!(report.format, "cyclonedx-json");
+    assert_eq!(report.spec_version.as_deref(), Some("1.6"));
+    assert_eq!(report.tool, "1.57.0");
+    let first = &report.components[0];
+    assert_eq!(first.name, "package-0");
+    assert_eq!(first.version.as_deref(), Some("1.2.3"));
+    assert_eq!(first.purl.as_deref(), Some("pkg:pypi/package-0@1.2.3"));
+    assert_eq!(first.kind.as_deref(), Some("library"));
+    assert_eq!(first.licenses, ["MIT", "Apache-2.0 OR MIT"]);
+}
+
+#[tokio::test]
+async fn sbom_without_a_parseable_report_is_failed() {
+    let work = WorkDir::new("sbom-unparseable");
+    let tools = sbom_tools(work.source(), "echo 'not json'; exit 0");
+    let source = inline_source(&[("package.json", "{}\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Sbom, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let check = result.checks.first().expect("an sbom check");
+    assert_eq!(check.name, "sbom");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Failed);
+    let reason = check.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("not JSON"), "{reason}");
+    assert!(result.sboms.is_empty(), "an unreadable scan has no report");
+}
+
+#[tokio::test]
+async fn image_scan_maps_trivy_cves_into_findings() {
+    let work = WorkDir::new("image-scan-cves");
+    let report = r#"{"SchemaVersion":2,"Results":[{"Target":"alpine:3.20 (alpine 3.20)","Vulnerabilities":[
+        {"VulnerabilityID":"CVE-2026-0001","Title":"openssl overflow","Severity":"HIGH",
+         "PkgName":"openssl","InstalledVersion":"3.3.1-r1","FixedVersion":"3.3.1-r2"},
+        {"VulnerabilityID":"CVE-2026-0002","Severity":"LOW","PkgName":"musl",
+         "InstalledVersion":"1.2.5-r0"}
+    ]}]}"#;
+    let tools = image_tools(
+        work.source(),
+        &format!("cat <<'EOF'\n{report}\nEOF\nexit 0"),
+    );
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &image_scan_spec("alpine:3.20"),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let check = result.checks.first().expect("an image check");
+    assert_eq!(check.name, "image");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Passed);
+    let findings = check.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 2);
+    let openssl = &findings.items[0];
+    assert_eq!(openssl.id, "CVE-2026-0001");
+    assert_eq!(openssl.title, "openssl overflow");
+    assert_eq!(openssl.severity.as_deref(), Some("high"));
+    assert_eq!(openssl.package.as_deref(), Some("openssl"));
+    assert_eq!(openssl.version.as_deref(), Some("3.3.1-r1"));
+    assert_eq!(openssl.fixed_version.as_deref(), Some("3.3.1-r2"));
+    let musl = &findings.items[1];
+    assert_eq!(musl.title, "CVE-2026-0002", "a title falls back to the id");
+    assert_eq!(musl.severity.as_deref(), Some("low"));
+    assert!(musl.fixed_version.is_none());
+    assert!(result.sboms.is_empty());
+
+    // A missing/null Results with exit 0 is a clean scan, not an unreadable one.
+    let clean_tools = image_tools(
+        work.source(),
+        "echo '{\"SchemaVersion\":2,\"Results\":null}'; exit 0",
+    );
+    let clean = exec::run_in_with(
+        &clean_tools,
+        &image_scan_spec("alpine:3.20"),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(clean.status, Status::Succeeded, "{clean:?}");
+    let clean_check = clean.checks.first().expect("an image check");
+    assert_eq!(
+        clean_check.status,
+        coding::runner::result::CheckStatus::Passed
+    );
+    assert_eq!(clean_check.findings.as_ref().expect("findings").count, 0);
+}
+
+#[tokio::test]
+async fn image_scan_without_a_parseable_report_is_failed() {
+    let work = WorkDir::new("image-scan-unparseable");
+    let tools = image_tools(work.source(), "echo 'not json'; exit 0");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &image_scan_spec("alpine:3.20"),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let check = result.checks.first().expect("an image check");
+    assert_eq!(check.name, "image");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Failed);
+    let reason = check.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("not JSON"), "{reason}");
+}
+
+#[tokio::test]
+async fn image_scan_refuses_the_internal_registry() {
+    let work = WorkDir::new("image-scan-internal");
+    // The scanner is never spawned: the refusal comes before any child starts.
+    let tools = image_tools(work.source(), "exit 0");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &image_scan_spec("registry.internal/nonagenticai/coding:1.2.3"),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(result.summary.contains("credentials"), "{}", result.summary);
+    assert!(
+        result.summary.contains("public image"),
+        "{}",
+        result.summary
+    );
+    assert!(result.checks.is_empty());
 }
