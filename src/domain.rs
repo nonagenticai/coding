@@ -24,6 +24,10 @@ pub enum JobKind {
     Analyze,
     /// Dependency/CVE and secret scanning.
     Scan,
+    /// Software bill of materials over a source tree.
+    Sbom,
+    /// Vulnerability scan of a container image reference; needs no source tree.
+    ImageScan,
     /// A GitHub action: push, create a PR, mark ready, comment.
     GithubOp,
     /// Bulk dependency upgrade (replaces coding-repo-jobs).
@@ -51,6 +55,8 @@ impl JobKind {
             Self::Check => "check",
             Self::Analyze => "analyze",
             Self::Scan => "scan",
+            Self::Sbom => "sbom",
+            Self::ImageScan => "image_scan",
             Self::GithubOp => "github_op",
             Self::DependencyUpgrade => "dependency_upgrade",
             Self::CrateMap => "crate_map",
@@ -72,6 +78,8 @@ impl JobKind {
             "check" => Self::Check,
             "analyze" => Self::Analyze,
             "scan" => Self::Scan,
+            "sbom" => Self::Sbom,
+            "image_scan" => Self::ImageScan,
             "github_op" => Self::GithubOp,
             "dependency_upgrade" => Self::DependencyUpgrade,
             "crate_map" => Self::CrateMap,
@@ -271,6 +279,13 @@ pub struct JobInput {
     /// before this field existed denies unknown fields, so a single-source job must not carry it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<NamedSource>,
+    /// The container image `image_scan` scans, e.g. `ghcr.io/nonagenticai/coding:1.2.3`.
+    ///
+    /// Only `image_scan` may set it: every other kind runs or scans a source tree, and an image
+    /// reference is not a tree. Omitted when absent, for the same mixed-rollout reason as
+    /// `profile`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     /// The delivery target for `github_op`: the job's `source` (an upload) is a bounded tree the
     /// WORKER turns into a branch and a pull request. No Pod is spawned for that kind, so the
     /// App's installation token never reaches untrusted code. Only `github_op` may set it.
@@ -585,7 +600,8 @@ impl InputError {
 }
 
 /// Kinds that cannot run without code. One place inside this module, so the requirement and the
-/// error message cannot drift apart.
+/// error message cannot drift apart. `image_scan` scans an image reference, not a tree, and is the
+/// one kind deliberately absent here.
 fn needs_source(kind: JobKind) -> bool {
     matches!(
         kind,
@@ -595,6 +611,9 @@ fn needs_source(kind: JobKind) -> bool {
             | JobKind::Check
             | JobKind::Scan
             | JobKind::Analyze
+            | JobKind::CrateMap
+            | JobKind::DependencyUpgrade
+            | JobKind::Sbom
     )
 }
 
@@ -639,6 +658,37 @@ impl JobInput {
             )));
         }
         self.validate_shape()?;
+        if kind == JobKind::ImageScan {
+            match &self.image {
+                Some(image) => validate_image_ref(image)?,
+                None => {
+                    return Err(InputError::new(
+                        "kind image_scan requires input.image: the container image reference to \
+                         scan",
+                    ));
+                }
+            }
+            if self.source.is_some() || !self.sources.is_empty() {
+                return Err(InputError::new(
+                    "kind image_scan scans a container image, not a tree: input.source and \
+                     input.sources must be omitted",
+                ));
+            }
+        } else if self.image.is_some() {
+            return Err(InputError::new(format!(
+                "kind {} must not set input.image; only image_scan scans a container image",
+                kind.as_str()
+            )));
+        } else if matches!(
+            kind,
+            JobKind::CrateMap | JobKind::DependencyUpgrade | JobKind::Sbom
+        ) && !self.sources.is_empty()
+        {
+            return Err(InputError::new(format!(
+                "kind {} takes a single source: use input.source, not input.sources",
+                kind.as_str()
+            )));
+        }
         if kind == JobKind::ParityOpenapi {
             let Some(parity) = &self.parity else {
                 return Err(InputError::new(
@@ -757,6 +807,32 @@ fn inline_bytes(source: &Source) -> usize {
         Source::Inline { files } => files.iter().map(|file| file.text.len()).sum(),
         Source::Git { .. } | Source::Upload { .. } => 0,
     }
+}
+
+/// The largest container image reference an `image_scan` job may name.
+const MAX_IMAGE_REF_BYTES: usize = 512;
+
+/// A container image reference the scanner can hand to `docker`/`trivy` as one argv word.
+///
+/// The first byte must be alphanumeric, so the reference can never start with `-` and be read as
+/// a flag; the rest is the image grammar (`registry:port/org/name:tag@sha256:…`). This is a bound
+/// on the shape only: whether the image exists is the scan's answer, not the API's.
+fn validate_image_ref(image: &str) -> Result<(), InputError> {
+    let bytes = image.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= MAX_IMAGE_REF_BYTES
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..].iter().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b':' | b'@' | b'-')
+        });
+    if !valid {
+        return Err(InputError::new(format!(
+            "input.image {image:?} must be a container image reference: \
+             1..={MAX_IMAGE_REF_BYTES} bytes, the first ASCII alphanumeric, the rest \
+             [A-Za-z0-9._/:@-] (a leading '-' would be read as a flag)"
+        )));
+    }
+    Ok(())
 }
 
 /// The source rules. The runner enforces the same rules again on the spec it is handed, so keep
@@ -1006,6 +1082,10 @@ mod tests {
     fn kind_wire_names_are_stable() {
         assert_eq!(JobKind::GithubOp.as_str(), "github_op");
         assert_eq!(JobKind::ParityOpenapi.as_str(), "parity_openapi");
+        assert_eq!(JobKind::Sbom.as_str(), "sbom");
+        assert_eq!(JobKind::ImageScan.as_str(), "image_scan");
+        assert_eq!(JobKind::parse("sbom"), Some(JobKind::Sbom));
+        assert_eq!(JobKind::parse("image_scan"), Some(JobKind::ImageScan));
         assert_eq!(
             serde_json::to_string(&JobKind::DependencyUpgrade).unwrap(),
             "\"dependency_upgrade\""
@@ -1049,6 +1129,7 @@ mod tests {
             profile: Profile::Rust,
             output: None,
             parity: None,
+            image: None,
             sources: Vec::new(),
             source: Some(Source::Inline {
                 files: files
@@ -1068,6 +1149,7 @@ mod tests {
             profile: Profile::Rust,
             output: None,
             parity: None,
+            image: None,
             sources: Vec::new(),
             source: Some(Source::Git {
                 url: url.to_owned(),
@@ -1116,7 +1198,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lint_build_require_a_source() {
+    fn kinds_that_run_code_require_a_source() {
         for kind in [
             JobKind::Test,
             JobKind::Lint,
@@ -1124,6 +1206,9 @@ mod tests {
             JobKind::Check,
             JobKind::Scan,
             JobKind::Analyze,
+            JobKind::CrateMap,
+            JobKind::DependencyUpgrade,
+            JobKind::Sbom,
         ] {
             let error = reject(&JobInput::default(), kind);
             assert_eq!(error.code, "invalid_job_input");
@@ -1135,16 +1220,17 @@ mod tests {
                 )
             );
         }
-        // Every other kind runs without code, so a source is optional there.
+        // The parity diffs run without code, so a source is optional there.
         for kind in [
-            JobKind::DependencyUpgrade,
-            JobKind::CrateMap,
             JobKind::ParitySchema,
             JobKind::ParityBehaviour,
             JobKind::ParityPerf,
         ] {
             assert!(JobInput::default().validate(kind).is_ok(), "{kind:?}");
         }
+        // `image_scan` is the one kind that needs an image reference instead of a tree.
+        let error = reject(&JobInput::default(), JobKind::ImageScan);
+        assert!(error.message.contains("input.image"), "{error:?}");
         // `parity_openapi` is no longer a no-op placeholder either: it needs its contract.
         assert!(
             JobInput::default()
@@ -1291,6 +1377,7 @@ mod tests {
                 profile: Profile::Rust,
                 output: None,
                 parity: None,
+                image: None,
                 sources: Vec::new(),
                 source: Some(Source::Git {
                     url: "https://host/repo".to_owned(),
@@ -1311,6 +1398,7 @@ mod tests {
             profile: Profile::Rust,
             output: None,
             parity: None,
+            image: None,
             sources: Vec::new(),
             source: Some(Source::Upload {
                 id: id.to_owned(),
@@ -1337,6 +1425,7 @@ mod tests {
             profile: Profile::Rust,
             output: output_spec,
             parity: None,
+            image: None,
             source,
             sources: Vec::new(),
         }
@@ -1472,6 +1561,7 @@ mod tests {
             profile: Profile::Rust,
             output: None,
             parity: spec,
+            image: None,
             sources: list,
             source: None,
         }
@@ -1638,6 +1728,7 @@ mod tests {
             profile: Profile::Rust,
             output: None,
             parity: None,
+            image: None,
             sources: Vec::new(),
             source: Some(Source::Git {
                 url: "https://github.com/o/r".to_owned(),
@@ -1713,6 +1804,7 @@ mod tests {
             profile: Profile::Rust,
             output: None,
             parity: None,
+            image: None,
             source: None,
             sources: list,
         }

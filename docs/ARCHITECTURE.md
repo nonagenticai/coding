@@ -29,8 +29,15 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
 ## Contracts
 
 - `JobKind`: `test`, `lint`, `build`, `check`, `scan`, `analyze`, `github_op` (worker-side
-  delivery, no Pod), and `parity_openapi` (in-Pod document comparison); `crate_map` and
-  `dependency_upgrade` remain declared placeholders and answer `unsupported`.
+  delivery, no Pod), `parity_openapi` (in-Pod document comparison), `crate_map` (a Python tree's
+  direct `PyPI` dependencies mapped to Rust crates from the compiled-in table, with unknown names
+  reported `unmapped` and a tree without `uv.lock` answered `unsupported`), and
+  `dependency_upgrade` (direct-dependency outdated lookup: `uv tree --outdated` for a
+  `uv.lock` tree, `cargo metadata` plus the crates.io sparse index for a
+  `Cargo.lock` tree; a manifest without a resolved lock is `unsupported`, and the check fails
+  rather than reporting an empty "current" when
+  the lookup could not run), `sbom` (a `CycloneDX` catalog of the materialised tree by syft) and
+  `image_scan` (trivy over the container image reference in `input.image`; it carries no tree).
 - `JobInput`: exactly one of `source` (single) or `sources` (1–8 named sources, each with its own
   `profile`); both together or neither is a 422 `invalid_job_input`.
 - `Source`: `inline` (paths + content, 48 KiB summed), `git` (url, ref, depth), `upload`
@@ -59,6 +66,28 @@ source's root `openapi.json` and compares them in-process, bounded by document s
 and a capped report. It runs inside the Pod on purpose — the documents are untrusted input, and
 the Pod is where untrusted input is parsed. Its marker is the document itself, not a build file.
 
+## Report kinds (`crate_map`, `dependency_upgrade`, `sbom`, `image_scan`)
+
+Like the security kinds, none of these executes a command plan. The three tree kinds run after
+the sources materialise and **before** the profile-marker gate: the ecosystem is detected from
+the tree, not from `input.profile`, so a Python repository sent as `rust` is still answered.
+`image_scan` carries no tree at all.
+
+- `crate_map` maps a `uv.lock` tree's direct `PyPI` dependencies through the compiled-in table
+  (`data/pypi_to_crates.toml`), reporting unknown names `unmapped`; a tree without a resolved
+  lock is `unsupported`.
+- `dependency_upgrade` asks for the newest release of each direct dependency: `uv tree
+  --outdated` for a `uv.lock` tree, `cargo metadata` plus the crates.io sparse index for a
+  `Cargo.lock` tree. The check is green only when the lookup completed; an unreachable index is
+  `failed`, never an empty "everything is current".
+- `sbom` runs syft `dir:.` for a `CycloneDX` report; a report that does not parse is `failed`.
+- `image_scan` runs trivy's vulnerability scanner over `input.image` (OS packages only; language
+  packages are the dependency scanners' business). Public images only: the estate registry needs
+  credentials the runner does not carry, and that reference is refused as `unsupported`.
+- All four are gated on the worker's runner image and refused **before a Pod exists** when the
+  flag is off: `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`,
+  `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN`.
+
 ## Security kinds (`scan`, `analyze`)
 
 Both run in the Pod after the trees materialise, and both are answered by whether the tool
@@ -68,16 +97,45 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
   repository's `.betterleaks.toml` when present, else the image's vendored fleet config, with the
   config's sha256 on the check), **dependencies** by detected manifest (`Cargo.lock` →
   cargo-audit; `pyproject.toml`/`uv.lock` → `uv export` then pip-audit; `requirements*.txt` →
-  pip-audit directly). An ecosystem with no scanner is a check `unavailable` with a reason.
+  pip-audit directly; any other known lockfile → `trivy fs`), and **iac** with `trivy config`
+  when the tree carries a Dockerfile, compose file, Terraform, Kubernetes manifests or Helm
+  (a tree with no IaC marker gets an `iac` check `unavailable`, never a silent pass). An
+  ecosystem with no scanner is a check `unavailable` with a reason.
 - `analyze` detects its language from the tree, not from the profile: `Cargo.toml` → clippy
-  (`--message-format=json`); `pyproject.toml` → ruff `--isolated --select S`; neither →
-  `unsupported` naming what was detected.
+  (`--message-format=json`); `pyproject.toml` → ruff `--isolated --select S`; every other
+  supported ecosystem (`package.json`/`tsconfig.json`, `go.mod`, `pom.xml`/`build.gradle`,
+  `Gemfile`, `composer.json`, `*.csproj`, `CMakeLists.txt`) → semgrep with the pinned community
+  ruleset for that language. An HTML-only or shell-only tree is `unsupported`, naming what was
+  detected.
 - Findings live on the check (`findings {count, truncated, items}`), bounded at 100 items and by
   the result-line budget. A scan that ran and found advisories is `succeeded` — green means
   "the scanner ran", and the summary carries the finding count.
 - A scanner that could not start, or whose report did not parse, is a `failed` check. A job where
   no scanner could run is `unsupported`. The terminal job status maps the result one-to-one:
   `unsupported` and `timed_out` are terminal non-passes (see the migration `0004`).
+
+### Runner tools
+
+The runner image pins every scanner: betterleaks 1.10.1, cargo-audit 0.22.2, ruff 0.17.6,
+pip-audit 2.10.1, **trivy 0.76.2** (image OS CVEs, `trivy config` IaC, `trivy fs` fallback),
+**syft 1.57.0** (CycloneDX SBOM) and **semgrep 1.188.0** with the community ruleset pinned at
+commit `a5ad1714f00c9f7fde980cab0ea1d6dc6d414fd2`. Every download is pinned by release-asset
+sha256; the trivy vulnerability DB is fetched per job into `/tmp`, never baked, so a stale image
+cannot serve a stale DB silently.
+
+### Deliberately not ported from `coding-security`
+
+The retired Python service had a wider surface. These parts are deliberately absent, not
+forgotten:
+
+| `coding-security` capability | decision | reason |
+|---|---|---|
+| snippet validate / sandbox-config | not ported | this service runs repository trees under one compiled-in plan and never executes caller-supplied snippets or container config. |
+| patterns catalogue | not ported | rules are the pinned tool rulesets (semgrep community rules, betterleaks); a database-backed catalogue would make a verdict depend on mutable state. |
+| async scan/poll/report model | not ported | a job already is the async unit — POST, `POST /api/jobs/status`, events; a nested scan lifecycle would duplicate it. |
+| system-dependency file generation | not ported | the runner toolchain is fixed at image build time; generating OS package manifests belongs to the image build, not to a job. |
+| HTML/shell SAST | not ported | the pinned ruleset has no dependable rules for them; `analyze` answers `unsupported` naming the tree instead of a misleading pass. |
+| grype dependency scanning | replaced | one scanner (trivy) covers image OS CVEs, IaC and fallback lockfiles, so the estate pins one vulnerability DB instead of two. |
 
 ## Sandbox
 
@@ -88,7 +146,9 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
 profile and limits 4 CPU / 7 GiB; everything else 500m / 1 CPU / 2 GiB. Profile and multi-source
 capability are refused
 **before a Pod exists** when the pinned runner image predates them (`CODING_RUNNER_PROFILES`,
-`CODING_RUNNER_MULTI_SOURCE`).
+`CODING_RUNNER_MULTI_SOURCE`), and so is every kind an image may or may not implement:
+`scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom` and `image_scan` each need their own
+`CODING_RUNNER_*` flag, off by default.
 
 A Pod waiting on an image or config reason, or one the scheduler calls `Unschedulable`, is
 `Stuck`: retryable infrastructure reported before the job timeout, never a verdict about the
@@ -119,6 +179,7 @@ used by the client when none is configured. Every store query is tenant-scoped.
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |
 | `runner/` | the in-Pod executor: materialise, plans, throwaway PG/Redis, result |
 | `runner/security.rs` | `scan`/`analyze`: tree detection, scanner argv, JSON parsers, bounded findings |
+| `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom` and `image_scan` reports |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |
 | `source_archive.rs` | the gzip-tar packer and the hostile-input validator |

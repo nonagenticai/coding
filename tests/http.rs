@@ -296,6 +296,107 @@ async fn create_job_with_an_unsafe_source_name_is_400() {
     }
 }
 
+#[tokio::test]
+async fn image_scan_requires_an_image_ref() {
+    let resp = post_job(
+        state(),
+        "contract-tenant",
+        serde_json::json!({ "kind": "image_scan" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], "invalid_job_input");
+    assert_eq!(body["error"]["retryable"], false);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("input.image")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn image_is_refused_on_kinds_that_scan_a_tree() {
+    for kind in ["test", "check", "scan", "analyze", "sbom", "crate_map"] {
+        let resp = post_job(
+            state(),
+            "contract-tenant",
+            serde_json::json!({
+                "kind": kind,
+                "input": {
+                    "image": "ghcr.io/nonagenticai/coding:1.2.3",
+                    "source": {"kind": "inline",
+                               "files": [{"path": "Cargo.toml", "text": ""}]}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{kind}");
+        let body = body_json(resp).await;
+        assert_eq!(body["error"]["code"], "invalid_job_input", "{kind}: {body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("must not set input.image")),
+            "{kind}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn report_kinds_refuse_multi_source() {
+    for kind in ["crate_map", "dependency_upgrade", "sbom"] {
+        let resp = post_job(
+            state(),
+            "contract-tenant",
+            serde_json::json!({
+                "kind": kind,
+                "input": {"sources": [
+                    {"name": "target", "profile": "rust",
+                     "source": {"kind": "git", "url": "https://github.com/o/one"}},
+                    {"name": "origin", "profile": "rust",
+                     "source": {"kind": "git", "url": "https://github.com/o/two"}}
+                ]}
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{kind}");
+        let body = body_json(resp).await;
+        assert_eq!(body["error"]["code"], "invalid_job_input", "{kind}: {body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("takes a single source")),
+            "{kind}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_image_ref_cannot_start_with_a_dash() {
+    for image in ["-rm", "--force", "-"] {
+        let resp = post_job(
+            state(),
+            "contract-tenant",
+            serde_json::json!({ "kind": "image_scan", "input": {"image": image} }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{image:?}");
+        let body = body_json(resp).await;
+        assert_eq!(
+            body["error"]["code"], "invalid_job_input",
+            "{image:?}: {body}"
+        );
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("input.image")),
+            "{image:?}: {body}"
+        );
+    }
+}
+
 /// A tenant id unique to this process and run, so the DB-backed test cannot collide with another
 /// test binary using the same Postgres.
 fn unique_tenant(prefix: &str) -> String {

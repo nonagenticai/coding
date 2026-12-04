@@ -570,6 +570,10 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::TestRunnerNotEnabled
         | SandboxError::ScanNotEnabled
         | SandboxError::AnalyzeNotEnabled
+        | SandboxError::CrateMapNotEnabled
+        | SandboxError::DependencyUpgradeNotEnabled
+        | SandboxError::SbomNotEnabled
+        | SandboxError::ImageScanNotEnabled
         | SandboxError::OptionsNotEnabled => ("sandbox_not_configured", false),
         SandboxError::Manifest(_) | SandboxError::SpecTooLarge { .. } => {
             ("invalid_job_spec", false)

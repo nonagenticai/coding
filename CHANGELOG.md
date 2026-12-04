@@ -26,6 +26,13 @@ All notable changes to this project are documented here. The format follows
   `result.checks[].findings`.
 - `input.options.skip_doc_tests` and `coding check --skip-doc-tests`: the Rust check/test plan
   without the doctest step, for a cold 900 s deadline.
+- Four report kinds and two scanner extensions: `crate_map`, `dependency_upgrade`, `sbom` (syft,
+  `CycloneDX`) and `image_scan` (trivy, OS packages, public images only) answer as real reports;
+  `scan` adds an `iac` check (`trivy config`) and a `trivy fs` fallback for lockfiles with no
+  native auditor, and `analyze` runs semgrep with the pinned community ruleset for
+  TypeScript/JavaScript, Go, Java, Ruby, PHP, C# and C. Each report kind is refused before a Pod
+  unless the worker's runner image carries it (`CODING_RUNNER_CRATE_MAP`,
+  `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN`).
 
 ### Changed
 

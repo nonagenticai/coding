@@ -1,0 +1,176 @@
+//! A local stand-in for the Kubernetes API, shared by the integration tests.
+//!
+//! The stub speaks the five calls the sandbox client makes (`create`, `state`, `logs`, `delete`,
+//! `reap`). Nothing here needs `kube`, a service account, or a running Pod. Each integration test
+//! is its own crate and includes this module with `mod support;`, so an item only one test uses
+//! must not warn the other crate into a clippy failure.
+
+// Each test crate uses a different subset of this module.
+#![allow(dead_code)]
+
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{Value, json};
+
+use coding::sandbox::{Sandbox, SandboxConfig};
+
+/// A digest-pinned image; the tag itself is irrelevant, the `@sha256:` is not.
+pub const IMAGE: &str = "example.com/coding/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[derive(Clone, Default)]
+pub struct Stub {
+    pub(crate) inner: Arc<Mutex<StubInner>>,
+}
+
+#[derive(Default)]
+pub struct StubInner {
+    /// `0` means `201 Created`; any other value is used for a canned response body.
+    pub create_status: u16,
+    pub create_body: Option<Value>,
+    /// The Pod `GET .../pods/{name}` returns; `None` is `404`.
+    pub pod: Option<Value>,
+    /// The Pods `GET .../pods` lists, for the reaper.
+    pub pods: Vec<Value>,
+    pub log: String,
+    /// Status the log endpoint answers; `0` means `200 OK` with `log`.
+    pub log_status: u16,
+    pub deletes: Vec<String>,
+    /// Every Pod manifest the client created, in order — what the worker actually sent.
+    pub created: Vec<Value>,
+}
+
+pub fn stub(inner: StubInner) -> Stub {
+    Stub {
+        inner: Arc::new(Mutex::new(inner)),
+    }
+}
+
+pub fn stub_app(stub: Stub) -> Router {
+    Router::new()
+        .route(
+            "/api/v1/namespaces/{namespace}/pods",
+            post(create_pod).get(list_pods),
+        )
+        .route(
+            "/api/v1/namespaces/{namespace}/pods/{name}",
+            get(get_pod).delete(delete_pod),
+        )
+        .route(
+            "/api/v1/namespaces/{namespace}/pods/{name}/log",
+            get(get_log),
+        )
+        .with_state(stub)
+}
+
+async fn create_pod(State(stub): State<Stub>, Json(manifest): Json<Value>) -> Response {
+    let inner = stub.inner.lock().expect("stub lock");
+    if inner.create_status == StatusCode::CONFLICT.as_u16() {
+        return (StatusCode::CONFLICT, "already exists").into_response();
+    }
+    if let Some(body) = &inner.create_body {
+        let status = StatusCode::from_u16(inner.create_status).unwrap_or(StatusCode::OK);
+        return (status, Json(body.clone())).into_response();
+    }
+    let name = manifest["metadata"]["name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let mut inner = inner;
+    inner.created.push(manifest);
+    (
+        StatusCode::CREATED,
+        Json(json!({ "metadata": { "name": name } })),
+    )
+        .into_response()
+}
+
+async fn list_pods(State(stub): State<Stub>) -> Response {
+    let inner = stub.inner.lock().expect("stub lock");
+    (StatusCode::OK, Json(json!({ "items": inner.pods }))).into_response()
+}
+
+async fn get_pod(
+    State(stub): State<Stub>,
+    Path((_namespace, _name)): Path<(String, String)>,
+) -> Response {
+    let inner = stub.inner.lock().expect("stub lock");
+    match &inner.pod {
+        Some(pod) => (StatusCode::OK, Json(pod.clone())).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn get_log(
+    State(stub): State<Stub>,
+    Path((_namespace, _name)): Path<(String, String)>,
+) -> Response {
+    let inner = stub.inner.lock().expect("stub lock");
+    if inner.log_status != 0 {
+        let status =
+            StatusCode::from_u16(inner.log_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return (status, "log unavailable").into_response();
+    }
+    (StatusCode::OK, inner.log.clone()).into_response()
+}
+
+async fn delete_pod(
+    State(stub): State<Stub>,
+    Path((_namespace, name)): Path<(String, String)>,
+) -> Response {
+    stub.inner.lock().expect("stub lock").deletes.push(name);
+    StatusCode::OK.into_response()
+}
+
+/// A sandbox client bound to this stub, with every capability flag on.
+pub async fn sandbox_for(stub: &Stub) -> Sandbox {
+    sandbox_with(stub, |_| {}).await
+}
+
+/// [`sandbox_for`] with the client configuration edited first: the integration tests turn one
+/// capability off to observe the pre-Pod refusal.
+pub async fn sandbox_with(stub: &Stub, edit: impl FnOnce(&mut SandboxConfig)) -> Sandbox {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let address = listener.local_addr().expect("stub address");
+    let app = stub_app(stub.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let mut config = config(&format!("http://{address}"));
+    edit(&mut config);
+    Sandbox::new(config).expect("sandbox client")
+}
+
+/// The test configuration: a plaintext stub endpoint and every image capability enabled.
+pub fn config(api_url: &str) -> SandboxConfig {
+    SandboxConfig {
+        namespace: "coding-runs".to_owned(),
+        runner_image: IMAGE.to_owned(),
+        profiles: vec![
+            coding::domain::Profile::Rust,
+            coding::domain::Profile::Python,
+        ],
+        multi_source: true,
+        nextest: true,
+        scan: true,
+        analyze: true,
+        crate_map: true,
+        dependency_upgrade: true,
+        sbom: true,
+        image_scan: true,
+        options: true,
+        runtime_class: "coding-kata".to_owned(),
+        runtime_class_large: Some("coding-kata-large".to_owned()),
+        api_url: api_url.to_owned(),
+        token: "test-token".to_owned(),
+        ca_pem: None,
+        pull_secret: Some("registry-pull-secret".to_owned()),
+        cache: None,
+    }
+}

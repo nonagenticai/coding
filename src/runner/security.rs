@@ -5,13 +5,15 @@
 //! that; the presence of findings never flips a check to failed, because a finding is the data
 //! the caller came for, not a malfunction.
 //!
-//! * `scan` is ecosystem-agnostic for secrets (betterleaks) and manifest-driven for dependencies
-//!   (`Cargo.lock` → cargo-audit; `uv.lock`/`pyproject.toml`/`requirements*.txt` → pip-audit).
-//!   An ecosystem with no scanner is an `unavailable` check with a reason — never silence.
+//! * `scan` is ecosystem-agnostic for secrets (betterleaks), manifest-driven for dependencies
+//!   (`Cargo.lock` → cargo-audit; `uv.lock`/`pyproject.toml`/`requirements*.txt` → pip-audit;
+//!   any other known lockfile → `trivy fs`), and runs `trivy config` when the tree carries `IaC`
+//!   files. An ecosystem with no scanner is an `unavailable` check with a reason — never silence.
 //! * `analyze` detects its language from the tree, not from `input.profile`: the round-3 harness
 //!   sends no profile, so a Python repository arrives labelled `rust`, and a profile-gated
 //!   analyzer would never reach ruff. `Cargo.toml` → clippy; `pyproject.toml` → ruff's
-//!   flake8-bandit (`S`) rules; anything else is `unsupported`, naming what was detected.
+//!   flake8-bandit (`S`) rules; every other supported ecosystem → semgrep with the pinned
+//!   ruleset; an HTML-only or shell-only tree is `unsupported`, naming what was detected.
 //!
 //! The scanned tree is untrusted input. Scanner argv is compiled in; a repository cannot name a
 //! binary or an argument. Betterleaks always runs with `--redact`, so a matched secret never
@@ -28,6 +30,7 @@ use tokio::time::Instant;
 use crate::domain::JobKind;
 use crate::runner::PYTHON_INSTALL_DIR;
 use crate::runner::exec::{Cancellation, ChildCtx, Mode, Outcome, Stop, run_child};
+use crate::runner::reports::parse_trivy;
 use crate::runner::result::{Check, CheckStatus, Finding, Findings};
 
 /// The fixed path `uv export` writes the audit requirements to. The steps of one unit run
@@ -51,9 +54,18 @@ pub const IMAGE_CARGO_AUDIT: &str = "cargo-audit";
 pub const IMAGE_PIP_AUDIT: &str = "/opt/uv/tools/pip-audit/bin/pip-audit";
 pub const IMAGE_RUFF: &str = "/opt/uv/tools/ruff/bin/ruff";
 pub const IMAGE_FLEET_CONFIG: &str = "/opt/betterleaks/fleet.toml";
+pub const IMAGE_SEMGREP: &str = "/opt/uv/tools/semgrep/bin/semgrep";
+/// The pinned community ruleset, one directory per language (`typescript`, `go`, ...).
+pub const IMAGE_SEMGREP_RULES: &str = "/opt/semgrep-rules";
+/// The SBOM cataloguer and the image vulnerability scanner, both on the image's `PATH`.
+pub const IMAGE_SYFT: &str = "syft";
+pub const IMAGE_TRIVY: &str = "trivy";
 
-/// The scanner binaries. A struct, not four constants at the call site, so tests can point a
-/// job at fixture executables without inventing a payload-chosen argv.
+/// trivy's cache path inside the Pod's `/tmp`, shared by the `IaC` and dependency scans.
+const TRIVY_CACHE: &str = "/tmp/trivy-cache";
+
+/// The scanner binaries. A struct, not a constant at each call site, so tests can point a job at
+/// fixture executables without inventing a payload-chosen argv.
 #[derive(Debug, Clone, Copy)]
 pub struct Tools {
     pub betterleaks: &'static str,
@@ -62,6 +74,10 @@ pub struct Tools {
     pub cargo_audit: &'static str,
     pub pip_audit: &'static str,
     pub ruff: &'static str,
+    pub semgrep: &'static str,
+    pub semgrep_rules: &'static str,
+    pub syft: &'static str,
+    pub trivy: &'static str,
     pub fleet_config: &'static str,
 }
 
@@ -74,6 +90,10 @@ impl Default for Tools {
             cargo_audit: IMAGE_CARGO_AUDIT,
             pip_audit: IMAGE_PIP_AUDIT,
             ruff: IMAGE_RUFF,
+            semgrep: IMAGE_SEMGREP,
+            semgrep_rules: IMAGE_SEMGREP_RULES,
+            syft: IMAGE_SYFT,
+            trivy: IMAGE_TRIVY,
             fleet_config: IMAGE_FLEET_CONFIG,
         }
     }
@@ -97,6 +117,8 @@ enum Ecosystem {
     /// Python. `Some(file)` is a requirements/constraints file audited directly; `None` means the
     /// tree's lockfile is exported with `uv export` first.
     Python(Option<String>),
+    /// A lockfile with no native auditor; `trivy fs` reads it instead.
+    Trivy,
     /// No scanner; the value is the reason a result records.
     Unsupported(String),
 }
@@ -118,7 +140,7 @@ pub async fn run_unit(
     }
 }
 
-/// `scan`: secrets always, dependencies by manifest.
+/// `scan`: secrets always, dependencies by manifest, infrastructure as code when the tree has it.
 async fn scan(
     tools: &Tools,
     dir: &Path,
@@ -142,7 +164,11 @@ async fn scan(
             }
             Err(stop) => return stop,
         };
-    Verdict::Checks(vec![secret, dependencies])
+    let iac = match scan_iac(tools, dir, source, target_dir, deadline, cancel).await {
+        Ok(check) => check,
+        Err(stop) => return stop,
+    };
+    Verdict::Checks(vec![secret, dependencies, iac])
 }
 
 /// Secrets first: they are ecosystem-agnostic, and they are the fastest failure.
@@ -270,6 +296,9 @@ async fn scan_dependencies(
                 started,
             ))
         }
+        Ecosystem::Trivy => {
+            scan_dependencies_with_trivy(tools, dir, source, target_dir, deadline, cancel).await
+        }
         Ecosystem::Python(requirements) => {
             let requirements_path = match requirements {
                 Some(name) => dir.join(name).to_string_lossy().into_owned(),
@@ -328,6 +357,187 @@ async fn scan_dependencies(
             ))
         }
     }
+}
+
+/// The fallback dependency scan for a lockfile with no native auditor: `trivy fs`.
+async fn scan_dependencies_with_trivy(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Result<Check, Verdict> {
+    let started = Instant::now();
+    if !tool_available(tools.trivy) {
+        return Ok(report_check(
+            source,
+            "dependencies",
+            CheckStatus::Unavailable,
+            None,
+            Some("the runner image carries no vulnerability scanner for this lockfile".to_owned()),
+            started,
+        ));
+    }
+    // No `--skip-db-update`: the database is fetched per job, so a lockfile is never judged
+    // against data inherited from an earlier scan.
+    let outcome = run_tool(
+        tools.trivy,
+        &[
+            "fs",
+            "--scanners",
+            "vuln",
+            "--format",
+            "json",
+            "--quiet",
+            "--cache-dir",
+            TRIVY_CACHE,
+            ".",
+        ],
+        dir,
+        target_dir,
+        &[("HOME", "/tmp")],
+        deadline,
+        cancel,
+    )
+    .await;
+    match outcome {
+        ToolRun::TimedOut(text) => Err(Verdict::TimedOut(text)),
+        ToolRun::Cancelled(text) => Err(Verdict::Cancelled(text)),
+        outcome => Ok(classify_report(
+            source,
+            "dependencies",
+            outcome,
+            parse_trivy,
+            &[Some(0)],
+            started,
+        )),
+    }
+}
+
+/// Infrastructure as code: `trivy config` over the tree, only when the tree is `IaC` at all. A tree
+/// with no `IaC` marker is `unavailable` (there is nothing to scan), never a silent pass.
+async fn scan_iac(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Result<Check, Verdict> {
+    let started = Instant::now();
+    if !has_iac_markers(dir) {
+        return Ok(report_check(
+            source,
+            "iac",
+            CheckStatus::Unavailable,
+            None,
+            Some(
+                "no IaC files detected (Dockerfile, compose, Terraform, Kubernetes manifests, Helm)"
+                    .to_owned(),
+            ),
+            started,
+        ));
+    }
+    if !tool_available(tools.trivy) {
+        return Ok(report_check(
+            source,
+            "iac",
+            CheckStatus::Unavailable,
+            None,
+            Some("the runner image carries no IaC scanner".to_owned()),
+            started,
+        ));
+    }
+    let outcome = run_tool(
+        tools.trivy,
+        &[
+            "config",
+            "--format",
+            "json",
+            "--skip-check-update",
+            "--skip-version-check",
+            "--quiet",
+            "--cache-dir",
+            TRIVY_CACHE,
+            ".",
+        ],
+        dir,
+        target_dir,
+        &[("HOME", "/tmp")],
+        deadline,
+        cancel,
+    )
+    .await;
+    match outcome {
+        ToolRun::TimedOut(text) => Err(Verdict::TimedOut(text)),
+        ToolRun::Cancelled(text) => Err(Verdict::Cancelled(text)),
+        outcome => Ok(classify_report(
+            source,
+            "iac",
+            outcome,
+            parse_trivy_config,
+            &[Some(0)],
+            started,
+        )),
+    }
+}
+
+/// Whether the tree carries anything an `IaC` scanner understands: a `Dockerfile*`, a compose
+/// file, Terraform, a chart or kustomization, or a `k8s/`, `helm/` or `deploy/` directory.
+///
+/// The walk is recursive because `IaC` almost never sits at the repository root (this estate's
+/// gitops repo keeps every manifest under `clusters/`). It is bounded by depth and skips the
+/// directories that cannot hold the job's own `IaC`.
+fn has_iac_markers(dir: &Path) -> bool {
+    const MAX_DEPTH: usize = 8;
+    fn walk(dir: &Path, depth: usize) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if matches!(
+                    name.as_str(),
+                    ".git" | ".worktrees" | "target" | "node_modules" | ".venv" | "venv"
+                ) {
+                    continue;
+                }
+                if matches!(name.as_str(), "k8s" | "helm" | "deploy")
+                    || walk(&entry.path(), depth + 1)
+                {
+                    return true;
+                }
+                continue;
+            }
+            let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+            if name.starts_with("dockerfile")
+                || (name.starts_with("docker-compose") && matches!(extension, Some("yml" | "yaml")))
+                || name == "chart.yaml"
+                || name == "kustomization.yaml"
+                || extension == Some("tf")
+            {
+                return true;
+            }
+        }
+        false
+    }
+    walk(dir, 0)
+}
+
+/// Whether the runner can spawn `program` at all: an absolute fixture path must exist, and a bare
+/// name (the image's `trivy`) must be on `PATH`.
+fn tool_available(program: &str) -> bool {
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        return path.is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
 }
 
 /// One `uv` step of the Python audit. `Ok(None)` means it succeeded; `Some(check)` is a failed
@@ -500,10 +710,115 @@ async fn analyze(
             started,
         )]);
     }
+    if let Some(language) = semgrep_language(dir) {
+        return match semgrep_analysis(tools, language, dir, source, target_dir, deadline, cancel)
+            .await
+        {
+            Ok(check) => Verdict::Checks(vec![check]),
+            Err(stop) => stop,
+        };
+    }
     Verdict::Unsupported(format!(
         "analyze has no analyzer for this tree: detected {}",
         describe_ecosystem(dir)
     ))
+}
+
+/// `analysis` by semgrep with the ruleset the tree's ecosystem selects. A ruleset directory the
+/// image does not carry is `unsupported`, naming the ecosystem — never a silent pass.
+async fn semgrep_analysis(
+    tools: &Tools,
+    language: &str,
+    dir: &Path,
+    source: Option<&str>,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Result<Check, Verdict> {
+    let rules = Path::new(tools.semgrep_rules).join(language);
+    if !rules.is_dir() {
+        return Err(Verdict::Unsupported(format!(
+            "analyze has no analyzer for this tree: the runner image carries no {} semgrep rules",
+            language_display(language)
+        )));
+    }
+    let started = Instant::now();
+    let rules = rules.to_string_lossy().into_owned();
+    let outcome = run_tool(
+        tools.semgrep,
+        &[
+            "scan",
+            "--config",
+            rules.as_str(),
+            "--json",
+            "--metrics=off",
+            "--disable-version-check",
+            "--quiet",
+            "--timeout",
+            "60",
+            ".",
+        ],
+        dir,
+        target_dir,
+        &[("HOME", "/tmp"), ("SEMGREP_SEND_METRICS", "off")],
+        deadline,
+        cancel,
+    )
+    .await;
+    Ok(classify_semgrep(source, outcome, started))
+}
+
+/// The semgrep ruleset a tree's markers select, in the documented detection order.
+fn semgrep_language(dir: &Path) -> Option<&'static str> {
+    let package_json = dir.join("package.json").is_file();
+    if package_json && dir.join("tsconfig.json").is_file() {
+        return Some("typescript");
+    }
+    if package_json {
+        return Some("javascript");
+    }
+    if dir.join("go.mod").is_file() {
+        return Some("go");
+    }
+    if dir.join("pom.xml").is_file() || has_root_prefix(dir, "build.gradle") {
+        return Some("java");
+    }
+    if dir.join("Gemfile").is_file() {
+        return Some("ruby");
+    }
+    if dir.join("composer.json").is_file() {
+        return Some("php");
+    }
+    if has_extension(dir, "csproj") {
+        return Some("csharp");
+    }
+    if dir.join("CMakeLists.txt").is_file() {
+        return Some("c");
+    }
+    None
+}
+
+/// Whether a root entry's name starts with `prefix` (`build.gradle` and `build.gradle.kts`).
+fn has_root_prefix(dir: &Path, prefix: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+    })
+}
+
+/// A ruleset directory name as the ecosystem is written in a message.
+fn language_display(language: &str) -> &'static str {
+    match language {
+        "typescript" => "TypeScript",
+        "javascript" => "JavaScript",
+        "go" => "Go",
+        "java" => "Java",
+        "ruby" => "Ruby",
+        "php" => "PHP",
+        "csharp" => "C#",
+        _ => "C",
+    }
 }
 
 /// A human name for what a tree is, for an `unsupported` summary.
@@ -540,10 +855,30 @@ fn detect_ecosystem(dir: &Path) -> Ecosystem {
     if let Some(requirements) = requirements_file(dir) {
         return Ecosystem::Python(Some(requirements));
     }
+    if has_vulnerability_lockfile(dir) {
+        return Ecosystem::Trivy;
+    }
     Ecosystem::Unsupported(format!(
         "no dependency scanner for this tree (detected {}); the secret scan above still ran",
         describe_ecosystem(dir)
     ))
+}
+
+/// Lockfiles with no native auditor; `trivy fs` reads each of them.
+fn has_vulnerability_lockfile(dir: &Path) -> bool {
+    [
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "go.mod",
+        "composer.lock",
+        "Gemfile.lock",
+        "packages.lock.json",
+        "mix.lock",
+        "pubspec.lock",
+    ]
+    .iter()
+    .any(|name| dir.join(name).is_file())
 }
 
 /// The first requirements/constraints file at the tree root, if any.
@@ -715,7 +1050,99 @@ fn classify_report(
     }
 }
 
-fn report_check(
+/// Classify semgrep by the same rule as every other analyzer: green only when the tool exited 0
+/// and its JSON parsed. `errors[]` means semgrep skipped files: with no results at all that is a
+/// failure, and with results it is a partial run the reason records.
+fn classify_semgrep(source: Option<&str>, outcome: ToolRun, started: Instant) -> Check {
+    match outcome {
+        ToolRun::TimedOut(text) | ToolRun::Cancelled(text) => report_check(
+            source,
+            "analysis",
+            CheckStatus::Failed,
+            None,
+            Some(text),
+            started,
+        ),
+        ToolRun::CouldNotStart(error) => report_check(
+            source,
+            "analysis",
+            CheckStatus::Failed,
+            None,
+            Some(format!("semgrep could not start: {error}")),
+            started,
+        ),
+        ToolRun::Exited(outcome) => {
+            let code = match outcome.stop {
+                Stop::Exited(code) => code,
+                Stop::TimedOut | Stop::Cancelled => {
+                    unreachable!("run_tool maps those stops to ToolRun::TimedOut/Cancelled")
+                }
+            };
+            if code != Some(0) {
+                return failed_check(
+                    source,
+                    "analysis",
+                    format!(
+                        "semgrep exited {}: {}",
+                        code.map_or_else(|| "by signal".to_owned(), |code| code.to_string()),
+                        first_line(&outcome.tail)
+                    ),
+                    &outcome.tail,
+                    started,
+                );
+            }
+            let report = match parse_semgrep(&outcome.stdout) {
+                Ok(report) => report,
+                Err(reason) => {
+                    return failed_check(
+                        source,
+                        "analysis",
+                        with_tail(reason, &outcome.tail),
+                        &outcome.tail,
+                        started,
+                    );
+                }
+            };
+            if report.findings.is_empty() && !report.errors.is_empty() {
+                let note = format!(
+                    "semgrep reported errors and no findings: {}",
+                    summarise_errors(&report.errors)
+                );
+                return failed_check(source, "analysis", note, &outcome.tail, started);
+            }
+            let mut findings = Findings::bounded(report.findings);
+            findings.truncated |= outcome.truncated;
+            let note = (!report.errors.is_empty()).then(|| {
+                format!(
+                    "partial run: semgrep reported {} errors: {}",
+                    report.errors.len(),
+                    summarise_errors(&report.errors)
+                )
+            });
+            report_check(
+                source,
+                "analysis",
+                CheckStatus::Passed,
+                Some(findings),
+                note,
+                started,
+            )
+        }
+    }
+}
+
+/// The first few semgrep errors, bounded so a pathological report cannot crowd out the result.
+fn summarise_errors(errors: &[String]) -> String {
+    let joined = errors
+        .iter()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    joined.chars().take(800).collect()
+}
+
+pub(crate) fn report_check(
     source: Option<&str>,
     name: &str,
     status: CheckStatus,
@@ -737,7 +1164,7 @@ fn report_check(
 
 /// A parse failure's reason, plus the scanner's own last words: an empty report with no
 /// explanation is exactly the evidence hole this service exists to close.
-fn with_tail(reason: String, tail: &str) -> String {
+pub(crate) fn with_tail(reason: String, tail: &str) -> String {
     let last = tail
         .lines()
         .rev()
@@ -753,7 +1180,7 @@ fn with_tail(reason: String, tail: &str) -> String {
 }
 
 /// A failed check: the human note, plus the scanner's own stderr so the result is diagnosable.
-fn failed_check(
+pub(crate) fn failed_check(
     source: Option<&str>,
     name: &str,
     note: String,
@@ -768,7 +1195,7 @@ fn failed_check(
     check
 }
 
-fn first_line(text: &str) -> String {
+pub(crate) fn first_line(text: &str) -> String {
     let line = text.lines().next().unwrap_or("").trim();
     if line.is_empty() {
         "(no output)".to_owned()
@@ -807,6 +1234,8 @@ fn parse_betterleaks(stdout: &str) -> Result<Vec<Finding>, String> {
                 .and_then(|line| u32::try_from(line).ok()),
             package: None,
             version: None,
+            latest_version: None,
+            fixed_version: None,
         })
         .collect())
 }
@@ -847,6 +1276,8 @@ fn parse_cargo_audit(stdout: &str) -> Result<Vec<Finding>, String> {
                 .pointer("/package/version")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            latest_version: None,
+            fixed_version: None,
         })
         .collect())
 }
@@ -891,6 +1322,8 @@ fn parse_pip_audit(stdout: &str) -> Result<Vec<Finding>, String> {
                 line: None,
                 package: Some(name.clone()),
                 version: version.clone(),
+                latest_version: None,
+                fixed_version: None,
             });
         }
     }
@@ -928,8 +1361,138 @@ fn parse_ruff(stdout: &str) -> Result<Vec<Finding>, String> {
                 .and_then(|line| u32::try_from(line).ok()),
             package: None,
             version: None,
+            latest_version: None,
+            fixed_version: None,
         })
         .collect())
+}
+
+/// trivy's misconfiguration JSON: `Results[].{Target, Misconfigurations[].{ID, AVDID, Title,
+/// Message, Severity, CauseMetadata.StartLine}}`. A missing/null `Results` is a clean report (a
+/// tree with nothing the checks apply to), not an unreadable one.
+fn parse_trivy_config(stdout: &str) -> Result<Vec<Finding>, String> {
+    let value: Value =
+        serde_json::from_str(stdout).map_err(|e| format!("the IaC report is not JSON: {e}"))?;
+    let empty: Vec<Value> = Vec::new();
+    let results = match value.get("Results") {
+        None | Some(Value::Null) => &empty,
+        Some(Value::Array(results)) => results,
+        Some(_) => return Err("the IaC report's Results is not a list".to_owned()),
+    };
+    let mut findings = Vec::new();
+    for result in results {
+        let target = result
+            .get("Target")
+            .and_then(Value::as_str)
+            .unwrap_or("configuration")
+            .to_owned();
+        let misconfigurations = match result.get("Misconfigurations") {
+            None | Some(Value::Null) => continue,
+            Some(Value::Array(misconfigurations)) => misconfigurations,
+            Some(_) => {
+                return Err("the IaC report's Misconfigurations is not a list".to_owned());
+            }
+        };
+        for misconfiguration in misconfigurations {
+            let id = misconfiguration
+                .get("ID")
+                .or_else(|| misconfiguration.get("AVDID"))
+                .and_then(Value::as_str)
+                .unwrap_or("misconfiguration")
+                .to_owned();
+            findings.push(Finding {
+                title: misconfiguration
+                    .get("Title")
+                    .and_then(Value::as_str)
+                    .or_else(|| misconfiguration.get("Message").and_then(Value::as_str))
+                    .map_or_else(|| id.clone(), str::to_owned),
+                severity: misconfiguration
+                    .get("Severity")
+                    .and_then(Value::as_str)
+                    .map(str::to_lowercase),
+                path: Some(target.clone()),
+                line: misconfiguration
+                    .pointer("/CauseMetadata/StartLine")
+                    .and_then(Value::as_u64)
+                    .and_then(|line| u32::try_from(line).ok()),
+                package: None,
+                version: None,
+                latest_version: None,
+                fixed_version: None,
+                id,
+            });
+        }
+    }
+    Ok(findings)
+}
+
+/// One parsed semgrep report: the findings, and the files semgrep could not read.
+struct SemgrepReport {
+    findings: Vec<Finding>,
+    errors: Vec<String>,
+}
+
+/// semgrep's JSON: `{results[].{check_id, path, start.line, extra.{message, severity}},
+/// errors[].{message}}`.
+fn parse_semgrep(stdout: &str) -> Result<SemgrepReport, String> {
+    let value: Value = serde_json::from_str(stdout)
+        .map_err(|e| format!("the analysis report is not JSON: {e}"))?;
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "the analysis report has no results".to_owned())?;
+    let errors = match value.get("errors") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(errors)) => errors
+            .iter()
+            .filter_map(|error| error.get("message").and_then(Value::as_str))
+            .map(first_line)
+            .collect(),
+        Some(_) => return Err("the analysis report's errors is not a list".to_owned()),
+    };
+    let mut findings = Vec::with_capacity(results.len());
+    for result in results {
+        let id = result
+            .get("check_id")
+            .and_then(Value::as_str)
+            .unwrap_or("semgrep")
+            .to_owned();
+        findings.push(Finding {
+            title: result
+                .pointer("/extra/message")
+                .and_then(Value::as_str)
+                .map_or_else(|| id.clone(), str::to_owned),
+            severity: result
+                .pointer("/extra/severity")
+                .and_then(Value::as_str)
+                .and_then(semgrep_severity),
+            path: result
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            line: result
+                .pointer("/start/line")
+                .and_then(Value::as_u64)
+                .and_then(|line| u32::try_from(line).ok()),
+            package: None,
+            version: None,
+            latest_version: None,
+            fixed_version: None,
+            id,
+        });
+    }
+    Ok(SemgrepReport { findings, errors })
+}
+
+/// semgrep's severity names, mapped onto the result contract's scale.
+fn semgrep_severity(severity: &str) -> Option<String> {
+    let mapped = match severity {
+        "ERROR" => "high",
+        "WARNING" => "medium",
+        "INFO" => "low",
+        _ => return None,
+    };
+    Some(mapped.to_owned())
 }
 
 /// clippy's line-delimited JSON: `{"reason":"compiler-message","message":{...}}`.
@@ -985,6 +1548,8 @@ fn parse_clippy(stdout: &str) -> Result<Vec<Finding>, String> {
                 .and_then(|line| u32::try_from(line).ok()),
             package: None,
             version: None,
+            latest_version: None,
+            fixed_version: None,
         });
     }
     Ok(findings)
@@ -1120,11 +1685,32 @@ mod tests {
                 line: None,
                 package: None,
                 version: None,
+                latest_version: None,
+                fixed_version: None,
             })
             .collect();
         let bounded = Findings::bounded(items);
         assert_eq!(bounded.count, MAX_FINDING_ITEMS + 50);
         assert_eq!(bounded.items.len(), MAX_FINDING_ITEMS);
         assert!(bounded.truncated);
+    }
+
+    #[test]
+    fn iac_markers_are_found_below_the_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-iac-markers-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("charts/service/templates")).expect("tree");
+        std::fs::write(dir.join("README.md"), "not IaC").expect("readme");
+        assert!(!has_iac_markers(&dir), "a README is not IaC");
+        std::fs::write(dir.join("charts/service/Chart.yaml"), "apiVersion: v2").expect("chart");
+        assert!(
+            has_iac_markers(&dir),
+            "a chart below the root is IaC the scanner understands"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use coding::domain::{InlineFile, JobInput, JobKind, NamedSource, Profile, Source};
 use coding::runner::exec::{self, Cancellation};
-use coding::runner::result::Status;
+use coding::runner::result::{MAX_SBOM_COMPONENTS, Status};
 use coding::runner::spec::RunnerSpec;
 
 fn spec(kind: JobKind, source: Option<Source>) -> RunnerSpec {
@@ -84,8 +84,9 @@ impl Drop for WorkDir {
 async fn a_kind_without_a_plan_is_unsupported() {
     let work = WorkDir::new("unsupported");
     let mut cancel = Cancellation::new().expect("signal handler");
+    // `parity_schema` is a declared placeholder: no command plan, and no report branch either.
     let result = exec::run_in(
-        &spec(JobKind::CrateMap, Some(crate_source(false))),
+        &spec(JobKind::ParitySchema, Some(crate_source(false))),
         &mut cancel,
         work.source(),
     )
@@ -725,6 +726,18 @@ fn fake_tool(dir: &Path, name: &str, body: &str) -> &'static str {
     Box::leak(path.to_string_lossy().into_owned().into_boxed_str())
 }
 
+/// Write an executable fixture scanner from a canned stdout and return its leaked path.
+fn fake_report(dir: &Path, name: &str, report: &str) -> &'static str {
+    fake_tool(dir, name, &format!("cat <<'EOF'\n{report}\nEOF\nexit 0"))
+}
+
+/// Create a directory fixture and return its leaked path (`Tools` holds `'static`).
+fn fake_dir(dir: &Path, name: &str) -> &'static str {
+    let path = dir.join(name);
+    std::fs::create_dir_all(&path).expect("fixture dir");
+    Box::leak(path.to_string_lossy().into_owned().into_boxed_str())
+}
+
 fn tools_with(
     work: &Path,
     betterleaks: &str,
@@ -740,6 +753,10 @@ fn tools_with(
         cargo_audit: fake_tool(&dir, "cargo-audit", cargo_audit),
         pip_audit: fake_tool(&dir, "pip-audit", pip_audit),
         ruff: fake_tool(&dir, "ruff", ruff),
+        semgrep: fake_report(&dir, "semgrep", r#"{"results":[],"errors":[]}"#),
+        semgrep_rules: fake_dir(&dir, "semgrep-rules"),
+        syft: fake_tool(&dir, "syft", "exit 0"),
+        trivy: fake_tool(&dir, "trivy", "exit 0"),
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("images/runner/betterleaks-fleet.toml")
@@ -903,6 +920,123 @@ async fn scan_records_unavailable_ecosystem() {
 }
 
 #[tokio::test]
+async fn scan_reports_iac_findings() {
+    let work = WorkDir::new("scan-iac");
+    let report = r#"{"SchemaVersion":2,"Results":[{"Target":"Dockerfile","Class":"config",
+        "Misconfigurations":[{"ID":"DS002","AVDID":"AVD-DS-0002",
+        "Title":"Image user should not be root","Severity":"HIGH","Message":"Specify a USER",
+        "CauseMetadata":{"StartLine":3,"EndLine":3}}]}]}"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    std::fs::write(
+        Path::new(tools.trivy),
+        format!("#!/bin/sh\ncat <<'EOF'\n{report}\nEOF\nexit 0\n"),
+    )
+    .expect("rewrite the trivy fixture");
+    let source = inline_source(&[("Dockerfile", "FROM alpine:3.20\nUSER root\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let iac = result
+        .checks
+        .iter()
+        .find(|check| check.name == "iac")
+        .expect("an iac check");
+    assert_eq!(iac.status, coding::runner::result::CheckStatus::Passed);
+    let findings = iac.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 1);
+    assert_eq!(findings.items[0].id, "DS002");
+    assert_eq!(findings.items[0].severity.as_deref(), Some("high"));
+    assert_eq!(findings.items[0].path.as_deref(), Some("Dockerfile"));
+    assert_eq!(findings.items[0].line, Some(3));
+}
+
+#[tokio::test]
+async fn scan_records_iac_unavailable_without_iac_files() {
+    let work = WorkDir::new("scan-iac-absent");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[("config.env", "A=1\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let iac = result
+        .checks
+        .iter()
+        .find(|check| check.name == "iac")
+        .expect("an iac check");
+    assert_eq!(iac.status, coding::runner::result::CheckStatus::Unavailable);
+    let reason = iac.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("no IaC files"), "{reason}");
+}
+
+#[tokio::test]
+async fn scan_falls_back_to_trivy_for_a_package_json_tree() {
+    let work = WorkDir::new("scan-trivy-fs");
+    let report = r#"{"SchemaVersion":2,"Results":[{"Target":"package-lock.json",
+        "Vulnerabilities":[{"VulnerabilityID":"CVE-2026-0100","Title":"prototype pollution",
+        "Severity":"MEDIUM","PkgName":"lodash","InstalledVersion":"4.17.20",
+        "FixedVersion":"4.17.21"}]}]}"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    std::fs::write(
+        Path::new(tools.trivy),
+        format!("#!/bin/sh\ncat <<'EOF'\n{report}\nEOF\nexit 0\n"),
+    )
+    .expect("rewrite the trivy fixture");
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("package-lock.json", "{\"lockfileVersion\":3}\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let deps = result
+        .checks
+        .iter()
+        .find(|check| check.name == "dependencies")
+        .expect("a dependencies check");
+    assert_eq!(deps.status, coding::runner::result::CheckStatus::Passed);
+    let findings = deps.findings.as_ref().expect("findings");
+    assert_eq!(findings.items[0].id, "CVE-2026-0100");
+    assert_eq!(findings.items[0].package.as_deref(), Some("lodash"));
+    assert_eq!(findings.items[0].fixed_version.as_deref(), Some("4.17.21"));
+}
+
+#[tokio::test]
 async fn analyze_rust_reports_clippy() {
     let work = WorkDir::new("analyze-rust");
     let report = r#"{"reason":"compiler-message","message":{"level":"warning","code":{"code":"clippy::unwrap_used"},"message":"used unwrap","spans":[{"file_name":"src/lib.rs","line_start":3,"is_primary":true}]}}"#;
@@ -970,7 +1104,7 @@ async fn analyze_python_reports_ruff() {
 }
 
 #[tokio::test]
-async fn analyze_rejects_an_unmarked_tree() {
+async fn analyze_without_semgrep_rules_is_unsupported() {
     let work = WorkDir::new("analyze-unmarked");
     let tools = tools_with(
         work.source(),
@@ -992,7 +1126,89 @@ async fn analyze_rejects_an_unmarked_tree() {
     )
     .await;
     assert_eq!(result.status, Status::Unsupported, "{result:?}");
-    assert!(result.summary.contains("TypeScript"), "{}", result.summary);
+    assert!(result.summary.contains("JavaScript"), "{}", result.summary);
+}
+
+#[tokio::test]
+async fn analyze_typescript_uses_semgrep() {
+    let work = WorkDir::new("analyze-typescript");
+    let report = r#"{"results":[{"check_id":"typescript.lang.security.audit.inner-html",
+        "path":"app.ts","start":{"line":5,"col":3},
+        "extra":{"message":"unsafe innerHTML","severity":"WARNING"}}],"errors":[]}"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    std::fs::create_dir_all(work.source().join(".tools/semgrep-rules/typescript"))
+        .expect("typescript rules");
+    std::fs::write(
+        Path::new(tools.semgrep),
+        format!("#!/bin/sh\ncat <<'EOF'\n{report}\nEOF\nexit 0\n"),
+    )
+    .expect("rewrite the semgrep fixture");
+    let source = inline_source(&[
+        ("tsconfig.json", "{}\n"),
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("app.ts", "export const x = document.body.innerHTML;\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Analyze, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let analysis = result
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis")
+        .expect("an analysis check");
+    assert_eq!(analysis.status, coding::runner::result::CheckStatus::Passed);
+    let findings = analysis.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 1);
+    assert_eq!(
+        findings.items[0].id,
+        "typescript.lang.security.audit.inner-html"
+    );
+    assert_eq!(findings.items[0].severity.as_deref(), Some("medium"));
+    assert_eq!(findings.items[0].path.as_deref(), Some("app.ts"));
+    assert_eq!(findings.items[0].line, Some(5));
+}
+
+#[tokio::test]
+async fn analyze_keeps_html_and_shell_unsupported() {
+    let work = WorkDir::new("analyze-static-shell");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    for (file, text, expected) in [
+        (
+            "index.html",
+            "<html><body>hi</body></html>\n",
+            "static/HTML",
+        ),
+        ("deploy.sh", "#!/bin/sh\necho hi\n", "shell"),
+    ] {
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(
+            &tools,
+            &spec(JobKind::Analyze, Some(inline_source(&[(file, text)]))),
+            &mut cancel,
+            work.source(),
+        )
+        .await;
+        assert_eq!(result.status, Status::Unsupported, "{result:?}");
+        assert!(result.summary.contains(expected), "{}", result.summary);
+    }
 }
 
 #[tokio::test]
@@ -1054,4 +1270,484 @@ async fn lite_check_skips_doctests() {
         .collect();
     assert!(!names.contains(&"cargo test --doc"), "{names:?}");
     assert!(names.contains(&"cargo nextest"), "{names:?}");
+}
+
+// ── crate_map / dependency_upgrade ────────────────────────────────────────────────────────
+
+/// A `uv.lock` with an editable root, two normal dependencies and one dev-group dependency.
+const UV_LOCK: &str = r#"version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[[package]]
+name = "sample"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "fastapi" },
+    { name = "requests" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[[package]]
+name = "fastapi"
+version = "0.115.0"
+
+[[package]]
+name = "requests"
+version = "2.32.2"
+
+[[package]]
+name = "pytest"
+version = "8.3.0"
+"#;
+
+/// The `Tools` a report job needs: only `uv` and `cargo` are ever spawned.
+fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security::Tools {
+    let dir = work.join(".tools");
+    coding::runner::security::Tools {
+        betterleaks: fake_tool(&dir, "betterleaks", "exit 0"),
+        cargo: fake_tool(&dir, "cargo-fixture", cargo),
+        uv: fake_tool(&dir, "uv", uv),
+        cargo_audit: fake_tool(&dir, "cargo-audit", "exit 0"),
+        pip_audit: fake_tool(&dir, "pip-audit", "exit 0"),
+        ruff: fake_tool(&dir, "ruff", "exit 0"),
+        semgrep: fake_tool(&dir, "semgrep", "exit 0"),
+        semgrep_rules: fake_dir(&dir, "semgrep-rules"),
+        syft: fake_tool(&dir, "syft", "exit 0"),
+        trivy: fake_tool(&dir, "trivy", "exit 0"),
+        fleet_config: Box::leak(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("images/runner/betterleaks-fleet.toml")
+                .to_string_lossy()
+                .into_owned()
+                .into_boxed_str(),
+        ),
+    }
+}
+
+/// The `Tools` an sbom job needs: only `syft` is ever spawned.
+fn sbom_tools(work: &Path, syft: &str) -> coding::runner::security::Tools {
+    let mut tools = report_tools(work, "exit 0", "exit 1");
+    tools.syft = fake_tool(&work.join(".tools"), "syft", syft);
+    tools
+}
+
+/// The `Tools` an `image_scan` job needs: only `trivy` is ever spawned.
+fn image_tools(work: &Path, trivy: &str) -> coding::runner::security::Tools {
+    let mut tools = report_tools(work, "exit 0", "exit 1");
+    tools.trivy = fake_tool(&work.join(".tools"), "trivy", trivy);
+    tools
+}
+
+#[tokio::test]
+async fn crate_map_maps_direct_pypi_dependencies_from_uv_lock() {
+    let work = WorkDir::new("crate-map");
+    let source = inline_source(&[
+        ("uv.lock", UV_LOCK),
+        (
+            "pyproject.toml",
+            "[project]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(
+        &spec(JobKind::CrateMap, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert!(result.checks.is_empty(), "a map has no checks");
+    let report = result.crate_maps.first().expect("a crate map report");
+    assert_eq!(report.map_version, "2026-11-04.2");
+    assert_eq!(report.count, 3);
+    assert!(report.unmapped.is_empty(), "{:?}", report.unmapped);
+    let fastapi = report
+        .mapped
+        .iter()
+        .find(|mapping| mapping.pypi == "fastapi")
+        .expect("fastapi is mapped");
+    assert_eq!(fastapi.crates, ["axum"]);
+    assert!(!fastapi.dev, "a normal dependency is not dev");
+    assert_eq!(fastapi.version.as_deref(), Some("0.115.0"));
+    let pytest = report
+        .mapped
+        .iter()
+        .find(|mapping| mapping.pypi == "pytest")
+        .expect("pytest is mapped");
+    assert!(pytest.dev, "a group dependency is dev");
+    assert_eq!(pytest.tools, ["cargo-nextest"]);
+    assert!(
+        pytest.crates.is_empty(),
+        "pytest maps to a tool, not a crate: {:?}",
+        pytest.crates
+    );
+}
+
+#[tokio::test]
+async fn crate_map_reports_unmapped_names_without_guessing() {
+    let work = WorkDir::new("crate-map-unmapped");
+    let lock = r#"version = 1
+revision = 3
+
+[[package]]
+name = "sample"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "My_Internal.Lib" },
+]
+
+[[package]]
+name = "My_Internal.Lib"
+version = "0.4.0"
+"#;
+    let source = inline_source(&[("uv.lock", lock)]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(
+        &spec(JobKind::CrateMap, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.crate_maps.first().expect("a crate map report");
+    assert_eq!(report.count, 1);
+    assert!(
+        report.mapped.is_empty(),
+        "an unknown package is never guessed: {:?}",
+        report.mapped
+    );
+    // The name is reported PEP 503-normalised, the spelling the map would use.
+    assert_eq!(report.unmapped, ["my-internal-lib".to_owned()]);
+}
+
+#[tokio::test]
+async fn crate_map_without_a_lockfile_is_unsupported() {
+    let work = WorkDir::new("crate-map-no-lock");
+    let source = inline_source(&[(
+        "pyproject.toml",
+        "[project]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+    )]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(
+        &spec(JobKind::CrateMap, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(result.summary.contains("uv.lock"), "{}", result.summary);
+    assert!(result.checks.is_empty());
+}
+
+#[tokio::test]
+async fn dependency_upgrade_reports_python_outdated() {
+    let work = WorkDir::new("upgrade-python");
+    let tree = "sample v0.1.0\n\
+                ├── fastapi v0.110.0 (latest: v0.115.0)\n\
+                └── pytest v8.0.0 (group: dev) (latest: v8.3.0)";
+    let tools = report_tools(
+        work.source(),
+        &format!("cat <<'EOF'\n{tree}\nEOF\nexit 0"),
+        "exit 1",
+    );
+    let source = inline_source(&[
+        (
+            "pyproject.toml",
+            "[project]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+        ("uv.lock", UV_LOCK),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::DependencyUpgrade, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks.len(), 1, "{result:?}");
+    let check = &result.checks[0];
+    assert_eq!(check.name, "outdated");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Passed);
+    assert!(result.summary.contains("2 outdated"), "{}", result.summary);
+    let findings = check.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 2);
+    let fastapi = findings
+        .items
+        .iter()
+        .find(|finding| finding.id == "fastapi")
+        .expect("fastapi is outdated");
+    assert_eq!(fastapi.title, "0.110.0 -> 0.115.0");
+    assert_eq!(fastapi.version.as_deref(), Some("0.110.0"));
+    assert_eq!(fastapi.latest_version.as_deref(), Some("0.115.0"));
+    let pytest = findings
+        .items
+        .iter()
+        .find(|finding| finding.id == "pytest")
+        .expect("pytest is outdated");
+    assert_eq!(pytest.latest_version.as_deref(), Some("8.3.0"));
+    // Normal dependencies are listed before dev-group ones.
+    assert_eq!(findings.items[0].id, "fastapi");
+}
+
+#[tokio::test]
+async fn dependency_upgrade_lookup_failure_is_failed() {
+    let work = WorkDir::new("upgrade-lookup-failure");
+    // The workspace resolves `ghost`, but the lock has no version for it: the lookup cannot
+    // name a current version, so the check fails instead of reporting an empty success.
+    let metadata = r#"{"packages":[{"name":"sample","version":"0.1.0","dependencies":[{"name":"ghost","kind":null}]}],"workspace_members":["path+file:///tmp/src#sample@0.1.0"]}"#;
+    let tools = report_tools(
+        work.source(),
+        "exit 1",
+        &format!("cat <<'EOF'\n{metadata}\nEOF\nexit 0"),
+    );
+    let source = inline_source(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nghost = \"1\"\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::DependencyUpgrade, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let check = &result.checks[0];
+    assert_eq!(check.name, "outdated");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Failed);
+    let reason = check.reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("ghost"),
+        "the reason names the package: {reason}"
+    );
+}
+
+// ── sbom / image_scan ──────────────────────────────────────────────────────────────────────
+
+/// An `image_scan` spec: the image reference instead of a source tree.
+fn image_scan_spec(image: &str) -> RunnerSpec {
+    let mut runner_spec = spec(JobKind::ImageScan, None);
+    runner_spec.input.image = Some(image.to_owned());
+    runner_spec
+}
+
+#[tokio::test]
+async fn sbom_emits_bounded_cyclonedx_components() {
+    let work = WorkDir::new("sbom-components");
+    let components: Vec<serde_json::Value> = (0..MAX_SBOM_COMPONENTS + 5)
+        .map(|index| {
+            serde_json::json!({
+                "type": "library",
+                "name": format!("package-{index}"),
+                "version": "1.2.3",
+                "purl": format!("pkg:pypi/package-{index}@1.2.3"),
+                "licenses": [{"license": {"id": "MIT"}}, {"expression": "Apache-2.0 OR MIT"}],
+            })
+        })
+        .collect();
+    let document = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "metadata": {"tools": {"components": [{"name": "syft", "version": "1.57.0"}]}},
+        "components": components,
+    });
+    let tools = sbom_tools(
+        work.source(),
+        &format!("cat <<'EOF'\n{document}\nEOF\nexit 0"),
+    );
+    let source = inline_source(&[("package.json", "{\"name\":\"sample\"}\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Sbom, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let check = result.checks.first().expect("an sbom check");
+    assert_eq!(check.name, "sbom");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Passed);
+    let findings = check.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 0, "an sbom check carries no findings");
+    let reason = check.reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains(&format!("{} components", MAX_SBOM_COMPONENTS + 5)),
+        "the reason carries the true total: {reason}"
+    );
+    let report = result.sboms.first().expect("an sbom report");
+    assert_eq!(report.count, MAX_SBOM_COMPONENTS + 5);
+    assert_eq!(report.components.len(), MAX_SBOM_COMPONENTS);
+    assert!(report.truncated, "the component list is bounded");
+    assert_eq!(report.format, "cyclonedx-json");
+    assert_eq!(report.spec_version.as_deref(), Some("1.6"));
+    assert_eq!(report.tool, "1.57.0");
+    let first = &report.components[0];
+    assert_eq!(first.name, "package-0");
+    assert_eq!(first.version.as_deref(), Some("1.2.3"));
+    assert_eq!(first.purl.as_deref(), Some("pkg:pypi/package-0@1.2.3"));
+    assert_eq!(first.kind.as_deref(), Some("library"));
+    assert_eq!(first.licenses, ["MIT", "Apache-2.0 OR MIT"]);
+}
+
+#[tokio::test]
+async fn sbom_without_a_parseable_report_is_failed() {
+    let work = WorkDir::new("sbom-unparseable");
+    let tools = sbom_tools(work.source(), "echo 'not json'; exit 0");
+    let source = inline_source(&[("package.json", "{}\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Sbom, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let check = result.checks.first().expect("an sbom check");
+    assert_eq!(check.name, "sbom");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Failed);
+    let reason = check.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("not JSON"), "{reason}");
+    assert!(result.sboms.is_empty(), "an unreadable scan has no report");
+}
+
+#[tokio::test]
+async fn image_scan_maps_trivy_cves_into_findings() {
+    let work = WorkDir::new("image-scan-cves");
+    let report = r#"{"SchemaVersion":2,"Results":[{"Target":"alpine:3.20 (alpine 3.20)","Vulnerabilities":[
+        {"VulnerabilityID":"CVE-2026-0001","Title":"openssl overflow","Severity":"HIGH",
+         "PkgName":"openssl","InstalledVersion":"3.3.1-r1","FixedVersion":"3.3.1-r2"},
+        {"VulnerabilityID":"CVE-2026-0002","Severity":"LOW","PkgName":"musl",
+         "InstalledVersion":"1.2.5-r0"}
+    ]}]}"#;
+    let tools = image_tools(
+        work.source(),
+        &format!("cat <<'EOF'\n{report}\nEOF\nexit 0"),
+    );
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &image_scan_spec("alpine:3.20"),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let check = result.checks.first().expect("an image check");
+    assert_eq!(check.name, "image");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Passed);
+    let findings = check.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 2);
+    let openssl = &findings.items[0];
+    assert_eq!(openssl.id, "CVE-2026-0001");
+    assert_eq!(openssl.title, "openssl overflow");
+    assert_eq!(openssl.severity.as_deref(), Some("high"));
+    assert_eq!(openssl.package.as_deref(), Some("openssl"));
+    assert_eq!(openssl.version.as_deref(), Some("3.3.1-r1"));
+    assert_eq!(openssl.fixed_version.as_deref(), Some("3.3.1-r2"));
+    let musl = &findings.items[1];
+    assert_eq!(musl.title, "CVE-2026-0002", "a title falls back to the id");
+    assert_eq!(musl.severity.as_deref(), Some("low"));
+    assert!(musl.fixed_version.is_none());
+    assert!(result.sboms.is_empty(), "an image scan has no sbom report");
+
+    // A missing/null Results with exit 0 is a clean scan, not an unreadable one.
+    let clean_tools = image_tools(
+        work.source(),
+        "echo '{\"SchemaVersion\":2,\"Results\":null}'; exit 0",
+    );
+    let clean = exec::run_in_with(
+        &clean_tools,
+        &image_scan_spec("alpine:3.20"),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(clean.status, Status::Succeeded, "{clean:?}");
+    let clean_check = clean.checks.first().expect("an image check");
+    assert_eq!(
+        clean_check.status,
+        coding::runner::result::CheckStatus::Passed
+    );
+    assert_eq!(clean_check.findings.as_ref().expect("findings").count, 0);
+}
+
+#[tokio::test]
+async fn image_scan_without_a_parseable_report_is_failed() {
+    let work = WorkDir::new("image-scan-unparseable");
+    let tools = image_tools(work.source(), "echo 'not json'; exit 0");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &image_scan_spec("alpine:3.20"),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let check = result.checks.first().expect("an image check");
+    assert_eq!(check.name, "image");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Failed);
+    let reason = check.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("not JSON"), "{reason}");
+}
+
+#[tokio::test]
+async fn image_scan_refuses_an_unauthenticated_registry() {
+    let work = WorkDir::new("image-scan-internal");
+    // The scanner is never spawned: the refusal comes before any child starts.
+    let tools = image_tools(work.source(), "exit 0");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &image_scan_spec("private.example/nonagenticai/coding:1.2.3"),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains("cannot authenticate"),
+        "{}",
+        result.summary
+    );
+    assert!(
+        result.summary.contains("public registry"),
+        "{}",
+        result.summary
+    );
+    assert!(result.checks.is_empty());
+
+    // A registry is spelled with its port; the host part is what the allowlist judges.
+    let result = exec::run_in_with(
+        &tools,
+        &image_scan_spec("private.example:5000/nonagenticai/coding:1.2.3"),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains("cannot authenticate"),
+        "{}",
+        result.summary
+    );
 }

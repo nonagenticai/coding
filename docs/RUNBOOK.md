@@ -13,6 +13,8 @@ Flux owns `gitops-production/clusters/strato/services/coding/`.
 
 A runner capability is rolled out in one commit: new digest + the flag that enables it. Setting
 the flag against an old digest is refused at job create (`sandbox_not_configured`), before a Pod.
+This applies to every `CODING_RUNNER_*` flag below — never set one against a digest it was not
+built for.
 
 ## Environment
 
@@ -27,6 +29,9 @@ the flag against an old digest is refused at job create (`sandbox_not_configured
 | `CODING_RUNNER_IMAGE` | worker | the pinned runner digest |
 | `CODING_RUNNER_PROFILES` | worker | e.g. `rust,python` |
 | `CODING_RUNNER_MULTI_SOURCE` | worker | `1` enables `input.sources` |
+| `CODING_RUNNER_SCAN`, `CODING_RUNNER_ANALYZE` | worker | `1` enables the `scan`/`analyze` kinds |
+| `CODING_RUNNER_OPTIONS` | worker | `1` enables `input.options` |
+| `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN` | worker | each `1` enables its report kind; all off by default |
 | `CODING_KATA_RUNTIME_CLASS` | worker | `coding-kata` |
 | `CODING_KATA_RUNTIME_CLASS_LARGE` | worker | RuntimeClass for `build`/`test`/`check`/`lint`, whose VM boots at its tier's memory (`coding-kata-large`). Unset → falls back to `CODING_KATA_RUNTIME_CLASS` |
 | `CODING_RUNS_PULL_SECRET` | worker | image pull secret name, when the registry needs one |
@@ -90,20 +95,54 @@ external `$ref`, a malformed node), not infrastructure.
 | `runner_failed` | the Pod ended without a result line |
 | `timeout` / status `timed_out` | the job's `timeout_seconds` (default 900) expired; the Pod is reaped |
 | status `unsupported` | the runner has no plan for this kind or tree (scan/analyze name why); nothing ran |
+| check `unavailable` | nothing for that scanner to do (no IaC marker, no auditor for the lockfile); not a pass claim |
 | status `failed` | a check failed, or a scanner could not produce a readable report |
 
-## Security scanning (scan / analyze)
+## Security and report kinds
 
-`POST /api/jobs` with `kind: scan` runs betterleaks (secrets) and a dependency audit chosen by the
-tree's manifest (cargo-audit for `Cargo.lock`, pip-audit for Python). `kind: analyze` runs clippy
-for a Rust tree and ruff's flake8-bandit rules for a Python one. Findings are on
-`result.checks[].findings`; a green job means the scanner ran, not that the tree is clean.
+`POST /api/jobs` with `kind: scan` runs betterleaks (secrets), a dependency audit chosen by the
+tree's manifest (cargo-audit for `Cargo.lock`, pip-audit for Python, `trivy fs` for any other
+known lockfile) and, when the tree carries IaC files, an `iac` check (`trivy config`).
+`kind: analyze` runs clippy for a Rust tree, ruff's flake8-bandit rules for a Python one, and
+semgrep with the pinned community ruleset for TypeScript/JavaScript, Go, Java, Ruby, PHP, C# and
+C. Findings are on `result.checks[].findings`; a green job means the scanner ran, not that the
+tree is clean.
+
+The report kinds answer beside them: `crate_map` (a `uv.lock` tree's direct `PyPI` dependencies
+against the compiled-in crate table), `dependency_upgrade` (newest release of each direct
+dependency), `sbom` (syft, `CycloneDX`) and `image_scan` (trivy over `input.image`, OS packages
+only). A tree without the marker a kind needs gets a check `unavailable` or an `unsupported`
+job — never an empty pass.
 
 The capabilities are flags on the worker and are raised only with the image that carries them:
 `CODING_RUNNER_SCAN`, `CODING_RUNNER_ANALYZE`, `CODING_RUNNER_OPTIONS` (the `skip_doc_tests`
-option). The runner image bakes betterleaks 1.10.1, cargo-audit 0.22.2, ruff 0.17.6 and
-pip-audit 2.10.1, all pinned; the fleet betterleaks config is vendored at
+option), `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`
+and `CODING_RUNNER_IMAGE_SCAN`. All are off unless set. A job of a kind the image does not
+implement is refused at create time with `sandbox_not_configured`, before a Pod exists. Roll a
+capability in **one** gitops commit — the new runner digest and the flag together; setting a flag
+against an old digest is a deployment error, not a job failure.
+
+The runner image bakes betterleaks 1.10.1, cargo-audit 0.22.2, ruff 0.17.6, pip-audit 2.10.1,
+trivy 0.76.2, syft 1.57.0 and semgrep 1.188.0 with the community ruleset pinned at commit
+`a5ad1714f00c9f7fde980cab0ea1d6dc6d414fd2`; the fleet betterleaks config is vendored at
 `/opt/betterleaks/fleet.toml`.
+
+### Which failure class is this?
+
+| signal | meaning |
+|---|---|
+| `sandbox_not_configured` | the kind is not enabled on this worker's runner image; refused before a Pod was created |
+| check `failed` | a scanner started but did not run or its report did not parse — infrastructure or tooling, not a verdict about the tree |
+| check `unavailable` | there is nothing for that scanner to do (no IaC marker, no supported manifest); other checks may still decide the job |
+| job `unsupported` | no scanner exists for this tree at all (an HTML-only analyze, a tree without a resolved lock); nothing ran |
+
+### `image_scan` limitation
+
+Only images from **public registries** can be scanned. A registry the runner cannot
+authenticate to answers only a caller with credentials; the runner carries none, and its 401
+would read like a verdict about the image. Such a reference is answered `unsupported` before any
+network work. Scan it from a machine that has the pull credential, or publish a public tag for
+the scan.
 
 **`coding-security` is not deployed, by design.** The service was retired on 2026-11-18 by
 gitops commit `e4dfe96659` (PR #5340, R11), which deleted the Python coding fleet including it;

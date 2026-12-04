@@ -200,15 +200,20 @@ pub async fn run_in_with(
     let units = units(spec, work_dir);
     // Every unit must have a plan before anything is cloned or started: a job that would check
     // two sources and cannot check one of them is answered before it burns a clone or a database.
-    // `parity_openapi` is the exception by design: it has no command plan (nothing is executed),
-    // and its branch below reads the documents from the materialised trees instead.
+    // `parity_openapi`, the security kinds, the report kinds and `image_scan` are the exceptions
+    // by design: they have no command plan (none of them executes a plan), and their branches
+    // below read the materialised trees or a registry reference instead.
     for unit in &units {
-        // `parity_openapi` and the two security kinds deliberately have no command plan; their
-        // branches below run after materialisation. Every other kind must have one before a
-        // clone is paid for.
+        // Every other kind must have a plan before a clone is paid for.
         if !matches!(
             spec.kind,
-            JobKind::ParityOpenapi | JobKind::Scan | JobKind::Analyze
+            JobKind::ParityOpenapi
+                | JobKind::Scan
+                | JobKind::Analyze
+                | JobKind::CrateMap
+                | JobKind::DependencyUpgrade
+                | JobKind::Sbom
+                | JobKind::ImageScan
         ) && plan(unit.profile, spec.kind).is_none()
         {
             return RunnerResult::new(
@@ -299,6 +304,107 @@ pub async fn run_in_with(
             .map(|unit| (unit.name.unwrap_or("src").to_owned(), unit.dir.clone()))
             .collect();
         return crate::parity::execute(&spec.input, &pairs, deadline, cancel, result).await;
+    }
+
+    // `image_scan` names a registry reference and carries no source tree at all, so the report
+    // loop below (which skips units without one) can never reach it: its check is the scan.
+    if spec.kind == JobKind::ImageScan {
+        let outcome = crate::runner::reports::image_scan(
+            tools,
+            spec.input.image.as_deref().unwrap_or_default(),
+            deadline,
+            cancel,
+        )
+        .await;
+        let (status, summary) = match outcome {
+            crate::runner::reports::Outcome::Reports {
+                checks,
+                sboms,
+                summary,
+                status,
+                ..
+            } => {
+                result.checks.extend(checks);
+                result.sboms.extend(sboms);
+                (status, summary)
+            }
+            crate::runner::reports::Outcome::Unsupported(summary) => (Status::Unsupported, summary),
+            crate::runner::reports::Outcome::TimedOut(summary) => (Status::Timeout, summary),
+            crate::runner::reports::Outcome::Cancelled(summary) => (Status::Cancelled, summary),
+        };
+        result.status = status;
+        result.summary = summary;
+        return result;
+    }
+
+    // The report kinds (`crate_map`, `dependency_upgrade`, `sbom`) have no command plan and read
+    // the materialised trees directly. They run BEFORE the profile-marker gate for the same reason
+    // the security kinds do: they detect their ecosystem from the tree, not from
+    // `input.profile`, so a Python repository sent as `rust` is still answered.
+    if matches!(
+        spec.kind,
+        JobKind::CrateMap | JobKind::DependencyUpgrade | JobKind::Sbom
+    ) {
+        let mut summaries: Vec<String> = Vec::new();
+        for unit in &units {
+            if unit.source.is_none() {
+                continue;
+            }
+            let target_dir = target_dir_for(&unit.dir);
+            match crate::runner::reports::run_unit(
+                tools,
+                spec.kind,
+                &unit.dir,
+                unit.name,
+                &target_dir,
+                deadline,
+                cancel,
+            )
+            .await
+            {
+                crate::runner::reports::Outcome::Reports {
+                    checks,
+                    crate_maps,
+                    sboms,
+                    summary,
+                    status,
+                } => {
+                    result.checks.extend(checks);
+                    result.crate_maps.extend(crate_maps);
+                    result.sboms.extend(sboms);
+                    if status != Status::Succeeded {
+                        result.status = status;
+                    }
+                    summaries.push(summary);
+                }
+                crate::runner::reports::Outcome::Unsupported(summary) => {
+                    result.status = Status::Unsupported;
+                    result.summary = summary;
+                    return result;
+                }
+                crate::runner::reports::Outcome::TimedOut(summary) => {
+                    result.status = Status::Timeout;
+                    result.summary = summary;
+                    return result;
+                }
+                crate::runner::reports::Outcome::Cancelled(summary) => {
+                    result.status = Status::Cancelled;
+                    result.summary = summary;
+                    return result;
+                }
+            }
+        }
+        if summaries.is_empty() {
+            // A report kind with no tree at all has nothing to report on: never an empty pass.
+            result.status = Status::Unsupported;
+            result.summary = format!(
+                "kind {} needs a source tree and this job carried none",
+                spec.kind.as_str()
+            );
+            return result;
+        }
+        result.summary = summaries.join("; ");
+        return result;
     }
 
     // The security kinds run BEFORE the profile-marker gate and ignore their profile: `scan`

@@ -1,15 +1,12 @@
-//! Sandbox behaviour without a cluster: a local axum stub speaks the five Kubernetes API
-//! calls the client makes (`create`, `state`, `logs`, `delete`, `reap`). Nothing here needs
-//! `kube`, a service account, or a running Pod.
+//! Sandbox behaviour without a cluster: the local axum stub (`tests/support/mod.rs`) speaks the
+//! five Kubernetes API calls the client makes (`create`, `state`, `logs`, `delete`, `reap`).
+//! Nothing here needs `kube`, a service account, or a running Pod.
 
-use std::sync::{Arc, Mutex};
+mod support;
+
 use std::time::Duration;
 
-use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use serde_json::{Value, json};
 
 use coding::domain::JobKind;
@@ -20,154 +17,9 @@ use coding::sandbox::{
 };
 use coding::store::{JobClaim, LeaseOwner};
 use coding::worker::execute_sandbox;
-
-/// A digest-pinned image; the tag itself is irrelevant, the `@sha256:` is not.
-const IMAGE: &str = "example.com/coding/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+use support::*;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// The stub API
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Default)]
-struct Stub {
-    inner: Arc<Mutex<StubInner>>,
-}
-
-#[derive(Default)]
-struct StubInner {
-    /// `0` means `201 Created`; any other value is used for a canned response body.
-    create_status: u16,
-    create_body: Option<Value>,
-    /// The Pod `GET .../pods/{name}` returns; `None` is `404`.
-    pod: Option<Value>,
-    /// The Pods `GET .../pods` lists, for the reaper.
-    pods: Vec<Value>,
-    log: String,
-    /// Status the log endpoint answers; `0` means `200 OK` with `log`.
-    log_status: u16,
-    deletes: Vec<String>,
-    /// Every Pod manifest the client created, in order — what the worker actually sent.
-    created: Vec<Value>,
-}
-
-fn stub(inner: StubInner) -> Stub {
-    Stub {
-        inner: Arc::new(Mutex::new(inner)),
-    }
-}
-
-fn stub_app(stub: Stub) -> Router {
-    Router::new()
-        .route(
-            "/api/v1/namespaces/{namespace}/pods",
-            post(create_pod).get(list_pods),
-        )
-        .route(
-            "/api/v1/namespaces/{namespace}/pods/{name}",
-            get(get_pod).delete(delete_pod),
-        )
-        .route(
-            "/api/v1/namespaces/{namespace}/pods/{name}/log",
-            get(get_log),
-        )
-        .with_state(stub)
-}
-
-async fn create_pod(State(stub): State<Stub>, Json(manifest): Json<Value>) -> Response {
-    let inner = stub.inner.lock().expect("stub lock");
-    if inner.create_status == StatusCode::CONFLICT.as_u16() {
-        return (StatusCode::CONFLICT, "already exists").into_response();
-    }
-    if let Some(body) = &inner.create_body {
-        let status = StatusCode::from_u16(inner.create_status).unwrap_or(StatusCode::OK);
-        return (status, Json(body.clone())).into_response();
-    }
-    let name = manifest["metadata"]["name"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    let mut inner = inner;
-    inner.created.push(manifest);
-    (
-        StatusCode::CREATED,
-        Json(json!({ "metadata": { "name": name } })),
-    )
-        .into_response()
-}
-
-async fn list_pods(State(stub): State<Stub>) -> Response {
-    let inner = stub.inner.lock().expect("stub lock");
-    (StatusCode::OK, Json(json!({ "items": inner.pods }))).into_response()
-}
-
-async fn get_pod(
-    State(stub): State<Stub>,
-    Path((_namespace, _name)): Path<(String, String)>,
-) -> Response {
-    let inner = stub.inner.lock().expect("stub lock");
-    match &inner.pod {
-        Some(pod) => (StatusCode::OK, Json(pod.clone())).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
-async fn get_log(
-    State(stub): State<Stub>,
-    Path((_namespace, _name)): Path<(String, String)>,
-) -> Response {
-    let inner = stub.inner.lock().expect("stub lock");
-    if inner.log_status != 0 {
-        let status =
-            StatusCode::from_u16(inner.log_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        return (status, "log unavailable").into_response();
-    }
-    (StatusCode::OK, inner.log.clone()).into_response()
-}
-
-async fn delete_pod(
-    State(stub): State<Stub>,
-    Path((_namespace, name)): Path<(String, String)>,
-) -> Response {
-    stub.inner.lock().expect("stub lock").deletes.push(name);
-    StatusCode::OK.into_response()
-}
-
-async fn sandbox_for(stub: &Stub) -> Sandbox {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind stub");
-    let address = listener.local_addr().expect("stub address");
-    let app = stub_app(stub.clone());
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    Sandbox::new(config(&format!("http://{address}"))).expect("sandbox client")
-}
-
-fn config(api_url: &str) -> SandboxConfig {
-    SandboxConfig {
-        namespace: "coding-runs".to_owned(),
-        runner_image: IMAGE.to_owned(),
-        profiles: vec![
-            coding::domain::Profile::Rust,
-            coding::domain::Profile::Python,
-        ],
-        multi_source: true,
-        nextest: true,
-        scan: true,
-        analyze: true,
-        options: true,
-        runtime_class: "coding-kata".to_owned(),
-        runtime_class_large: Some("coding-kata-large".to_owned()),
-        api_url: api_url.to_owned(),
-        token: "test-token".to_owned(),
-        ca_pem: None,
-        pull_secret: Some("registry-pull-secret".to_owned()),
-        cache: None,
-    }
-}
-
-/// A pool that never connects: the per-tick cancel check fails closed, is logged, and the
 /// executor carries on. These tests are about the Pod lifecycle, not about Postgres.
 fn detached_pool() -> sqlx::PgPool {
     sqlx::postgres::PgPoolOptions::new()
@@ -264,6 +116,14 @@ fn config_is_fail_closed() {
     // rather than naming a RuntimeClass the node may not carry.
     assert!(config.runtime_class_large.is_none());
     assert!(config.ca_pem.is_none());
+    // Every image capability is off unless the deployment names the image that carries it, so a
+    // worker rolled ahead of its runner refuses the kind before a Pod instead of inside one.
+    assert!(!config.scan);
+    assert!(!config.analyze);
+    assert!(!config.crate_map);
+    assert!(!config.dependency_upgrade);
+    assert!(!config.sbom);
+    assert!(!config.image_scan);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1065,4 +925,85 @@ async fn every_named_upload_source_is_prepared_with_its_own_capability() {
         .await
         .expect("cleanup");
     pool.close().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The report kinds are refused before a Pod unless the image implements them
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The four report kinds and the flag each one is gated on. Turning the flag off must refuse the
+/// kind before any Pod is created — an older image would answer it `unsupported` from inside the
+/// Pod, which reads like a verdict about the tree instead of a deployment mistake.
+#[tokio::test]
+async fn report_kinds_are_refused_before_any_pod_when_the_image_lacks_them() {
+    let spec = json!({"input": {"source": {"kind": "git", "url": "https://x/y"}}});
+    for (kind, env_name) in [
+        (JobKind::CrateMap, coding::sandbox::CRATE_MAP_ENV),
+        (
+            JobKind::DependencyUpgrade,
+            coding::sandbox::DEPENDENCY_UPGRADE_ENV,
+        ),
+        (JobKind::Sbom, coding::sandbox::SBOM_ENV),
+        (JobKind::ImageScan, coding::sandbox::IMAGE_SCAN_ENV),
+    ] {
+        let stub = stub(StubInner::default());
+        let sandbox = sandbox_with(&stub, |config| match kind {
+            JobKind::CrateMap => config.crate_map = false,
+            JobKind::DependencyUpgrade => config.dependency_upgrade = false,
+            JobKind::Sbom => config.sbom = false,
+            JobKind::ImageScan => config.image_scan = false,
+            other => panic!("{other:?} is not a report kind"),
+        })
+        .await;
+
+        let error = sandbox
+            .create_run("job-1", "tenant-a", kind, &spec)
+            .await
+            .expect_err("a kind the image does not implement must be refused");
+        let refused = match kind {
+            JobKind::CrateMap => matches!(error, SandboxError::CrateMapNotEnabled),
+            JobKind::DependencyUpgrade => {
+                matches!(error, SandboxError::DependencyUpgradeNotEnabled)
+            }
+            JobKind::Sbom => matches!(error, SandboxError::SbomNotEnabled),
+            JobKind::ImageScan => matches!(error, SandboxError::ImageScanNotEnabled),
+            other => panic!("{other:?} is not a report kind"),
+        };
+        assert!(refused, "{kind:?}: unexpected refusal {error:?}");
+        assert!(
+            error.to_string().contains(env_name),
+            "{kind:?}: the refusal must name {env_name}: {error}"
+        );
+        assert!(
+            stub.inner.lock().expect("stub lock").created.is_empty(),
+            "{kind:?}: no Pod may be created before the refusal"
+        );
+    }
+}
+
+/// The positive half of the same contract: with the flag on, the kind passes the refusal and the
+/// Pod is created (the stub answers `201 Created`).
+#[tokio::test]
+async fn report_kinds_create_a_pod_when_the_image_implements_them() {
+    let spec = json!({"input": {"source": {"kind": "git", "url": "https://x/y"}}});
+    for kind in [
+        JobKind::CrateMap,
+        JobKind::DependencyUpgrade,
+        JobKind::Sbom,
+        JobKind::ImageScan,
+    ] {
+        let stub = stub(StubInner::default());
+        let sandbox = sandbox_for(&stub).await;
+
+        let name = sandbox
+            .create_run("job-1", "tenant-a", kind, &spec)
+            .await
+            .unwrap_or_else(|error| panic!("{kind:?} must pass with the flag on: {error}"));
+        let created = stub.inner.lock().expect("stub lock").created.clone();
+        assert_eq!(created.len(), 1, "{kind:?}: exactly one Pod is created");
+        assert_eq!(
+            created[0]["metadata"]["name"], name,
+            "{kind:?}: the created Pod is the one the client asked for"
+        );
+    }
 }

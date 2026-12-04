@@ -22,6 +22,10 @@ use coding::error::AppError;
 use coding::store::{self, JobClaim};
 use coding::worker::{self, ExecutorFuture, JobExecutor, WorkerSettings};
 
+mod support;
+
+use support::{StubInner, sandbox_for, stub};
+
 const TENANT: &str = "worker-test";
 
 /// The lease tests only need an executor that fails without a cluster; M1's production
@@ -500,6 +504,75 @@ async fn a_job_cancelled_while_running_ends_cancelled_and_discards_its_result() 
     assert!(
         row.1.is_none(),
         "a job cancelled while running must not record its result"
+    );
+
+    db.finish().await;
+}
+
+/// The single end-to-end proof that a cancel deletes the Pod of the job it runs: the real sandbox
+/// executor talks to the fake Kubernetes API, the worker loop runs against a real Postgres row,
+/// and the DELETE the sandbox issues is what this test reads. Replaces the composition argument
+/// that a cancel "must" delete the Pod because each half is tested alone.
+#[tokio::test]
+async fn cancel_deletes_the_running_pods_pod() {
+    let db = TestDb::new().await;
+    let ids = enqueue(&db.pool, 1).await;
+    let id = ids[0].clone();
+
+    // The Pod is running and never finishes on its own: only the cancel can end this job.
+    let stub = stub(StubInner {
+        pod: Some(json!({
+            "metadata": { "name": "coding-run-running" },
+            "status": { "phase": "Running" },
+        })),
+        ..Default::default()
+    });
+    let executor = worker::sandbox_executor(sandbox_for(&stub).await, db.pool.clone(), None, None);
+    let (handle, stop) = spawn_worker(&db.pool, "w-pod-cancel", fast_settings(), executor);
+
+    // Wait for the create rather than a sleep: a Pod that exists is what makes the cancel a
+    // deletion of a running Pod instead of a cancellation before anything started.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let pod = loop {
+        let created = {
+            let inner = stub.inner.lock().expect("stub lock");
+            inner
+                .created
+                .first()
+                .and_then(|manifest| manifest["metadata"]["name"].as_str().map(str::to_owned))
+        };
+        if let Some(pod) = created {
+            break pod;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the worker never created a runner Pod"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    let requested = store::cancel_job(&db.pool, TENANT, &id)
+        .await
+        .expect("cancel the running job");
+    assert_eq!(requested.status, JobStatus::Running, "cancel is a request");
+
+    wait_terminal(&db.pool, &ids, Duration::from_secs(15)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker task").expect("worker loop");
+
+    let row: (String, Option<Value>) =
+        sqlx::query_as("SELECT status, result FROM jobs WHERE id = $1::uuid")
+            .bind(&id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("read cancelled job");
+    assert_eq!(row.0, "cancelled");
+    assert!(row.1.is_none(), "a cancelled job has no result");
+
+    let deletes = stub.inner.lock().expect("stub lock").deletes.clone();
+    assert!(
+        deletes.contains(&pod),
+        "the running Pod {pod:?} must be deleted; the stub saw {deletes:?}"
     );
 
     db.finish().await;
