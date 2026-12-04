@@ -114,9 +114,27 @@ async fn scan(
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> Verdict {
-    let mut checks = Vec::new();
+    let secret = match scan_secrets(tools, dir, source, target_dir, deadline, cancel).await {
+        Ok(check) => check,
+        Err(stop) => return stop,
+    };
+    let dependencies =
+        match scan_dependencies(tools, dir, source, target_dir, deadline, cancel).await {
+            Ok(check) => check,
+            Err(stop) => return stop,
+        };
+    Verdict::Checks(vec![secret, dependencies])
+}
 
-    // Secrets first: it works on every tree and is the fastest failure.
+/// Secrets first: they are ecosystem-agnostic, and they are the fastest failure.
+async fn scan_secrets(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Result<Check, Verdict> {
     let started = Instant::now();
     let config = betterleaks_config(tools, dir);
     let args = [
@@ -133,7 +151,7 @@ async fn scan(
         config.path.as_str(),
         ".",
     ];
-    match run_tool(
+    let outcome = run_tool(
         tools.betterleaks,
         &args,
         dir,
@@ -142,11 +160,11 @@ async fn scan(
         deadline,
         cancel,
     )
-    .await
-    {
-        ToolRun::TimedOut(text) => return Verdict::TimedOut(text),
-        ToolRun::Cancelled(text) => return Verdict::Cancelled(text),
-        ToolRun::CouldNotStart(error) => checks.push(report_check(
+    .await;
+    match outcome {
+        ToolRun::TimedOut(text) => Err(Verdict::TimedOut(text)),
+        ToolRun::Cancelled(text) => Err(Verdict::Cancelled(text)),
+        ToolRun::CouldNotStart(error) => Ok(report_check(
             source,
             "secret",
             CheckStatus::Failed,
@@ -155,43 +173,58 @@ async fn scan(
             started,
         )),
         ToolRun::Exited(outcome) => {
-            let parsed = if outcome.stop == Stop::Exited(Some(0)) {
-                parse_betterleaks(&outcome.stdout).map(|items| {
-                    let mut findings = Findings::bounded(items);
-                    findings.truncated |= outcome.truncated;
-                    findings
-                })
-            } else {
-                Err(format!(
-                    "the secret scanner exited {:?}: {}",
-                    outcome.stop,
-                    first_line(&outcome.tail)
-                ))
-            };
-            checks.push(match parsed {
-                Ok(findings) => report_check(
+            if outcome.stop != Stop::Exited(Some(0)) {
+                return Ok(report_check(
                     source,
                     "secret",
-                    CheckStatus::Passed,
-                    Some(findings),
-                    Some(config.describe.clone()),
+                    CheckStatus::Failed,
+                    None,
+                    Some(format!(
+                        "the secret scanner exited {:?}: {}",
+                        outcome.stop,
+                        first_line(&outcome.tail)
+                    )),
                     started,
-                ),
-                Err(reason) => report_check(
+                ));
+            }
+            match parse_betterleaks(&outcome.stdout) {
+                Ok(items) => {
+                    let mut findings = Findings::bounded(items);
+                    findings.truncated |= outcome.truncated;
+                    Ok(report_check(
+                        source,
+                        "secret",
+                        CheckStatus::Passed,
+                        Some(findings),
+                        Some(config.describe),
+                        started,
+                    ))
+                }
+                Err(reason) => Ok(report_check(
                     source,
                     "secret",
                     CheckStatus::Failed,
                     None,
                     Some(reason),
                     started,
-                ),
-            });
+                )),
+            }
         }
     }
+}
 
+/// Dependencies by detected manifest; no manifest, no scanner (and a recorded reason).
+async fn scan_dependencies(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Result<Check, Verdict> {
     let started = Instant::now();
     match detect_ecosystem(dir) {
-        Ecosystem::Unsupported(reason) => checks.push(report_check(
+        Ecosystem::Unsupported(reason) => Ok(report_check(
             source,
             "dependencies",
             CheckStatus::Unavailable,
@@ -210,70 +243,19 @@ async fn scan(
                 cancel,
             )
             .await;
-            checks.push(classify_report(
+            Ok(classify_report(
                 source,
                 "dependencies",
                 outcome,
                 parse_cargo_audit,
                 &[Some(0), Some(1)],
                 started,
-            ));
+            ))
         }
         Ecosystem::Python(requirements) => {
             let requirements_path = match requirements {
                 Some(name) => dir.join(name).to_string_lossy().into_owned(),
-                None => {
-                    let export = run_tool(
-                        "uv",
-                        &[
-                            "export",
-                            "--locked",
-                            "--format",
-                            "requirements-txt",
-                            "--output-file",
-                            AUDIT_REQUIREMENTS,
-                            "--quiet",
-                        ],
-                        dir,
-                        target_dir,
-                        &python_env(),
-                        deadline,
-                        cancel,
-                    )
-                    .await;
-                    match export {
-                        ToolRun::TimedOut(text) => return Verdict::TimedOut(text),
-                        ToolRun::Cancelled(text) => return Verdict::Cancelled(text),
-                        ToolRun::CouldNotStart(error) => {
-                            checks.push(report_check(
-                                source,
-                                "dependencies",
-                                CheckStatus::Failed,
-                                None,
-                                Some(format!(
-                                    "the Python dependency export could not start: {error}"
-                                )),
-                                started,
-                            ));
-                            return Verdict::Checks(checks);
-                        }
-                        ToolRun::Exited(outcome) if outcome.stop != Stop::Exited(Some(0)) => {
-                            checks.push(report_check(
-                                source,
-                                "dependencies",
-                                CheckStatus::Failed,
-                                None,
-                                Some(format!(
-                                    "the Python dependency export failed: {}",
-                                    first_line(&outcome.tail)
-                                )),
-                                started,
-                            ));
-                            return Verdict::Checks(checks);
-                        }
-                        ToolRun::Exited(_) => AUDIT_REQUIREMENTS.to_owned(),
-                    }
-                }
+                None => export_requirements(dir, target_dir, source, deadline, cancel).await?,
             };
             let outcome = run_tool(
                 tools.pip_audit,
@@ -292,17 +274,73 @@ async fn scan(
                 cancel,
             )
             .await;
-            checks.push(classify_report(
+            Ok(classify_report(
                 source,
                 "dependencies",
                 outcome,
                 parse_pip_audit,
                 &[Some(0), Some(1)],
                 started,
-            ));
+            ))
         }
     }
-    Verdict::Checks(checks)
+}
+
+/// Resolve a Python tree's dependencies to a requirements file for pip-audit.
+async fn export_requirements(
+    dir: &Path,
+    target_dir: &Path,
+    source: Option<&str>,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Result<String, Verdict> {
+    let started = Instant::now();
+    let outcome = run_tool(
+        "uv",
+        &[
+            "export",
+            "--locked",
+            "--format",
+            "requirements-txt",
+            "--output-file",
+            AUDIT_REQUIREMENTS,
+            "--quiet",
+        ],
+        dir,
+        target_dir,
+        &python_env(),
+        deadline,
+        cancel,
+    )
+    .await;
+    match outcome {
+        ToolRun::TimedOut(text) => Err(Verdict::TimedOut(text)),
+        ToolRun::Cancelled(text) => Err(Verdict::Cancelled(text)),
+        ToolRun::CouldNotStart(error) => Err(Verdict::Checks(vec![report_check(
+            source,
+            "dependencies",
+            CheckStatus::Failed,
+            None,
+            Some(format!(
+                "the Python dependency export could not start: {error}"
+            )),
+            started,
+        )])),
+        ToolRun::Exited(outcome) if outcome.stop != Stop::Exited(Some(0)) => {
+            Err(Verdict::Checks(vec![report_check(
+                source,
+                "dependencies",
+                CheckStatus::Failed,
+                None,
+                Some(format!(
+                    "the Python dependency export failed: {}",
+                    first_line(&outcome.tail)
+                )),
+                started,
+            )]))
+        }
+        ToolRun::Exited(_) => Ok(AUDIT_REQUIREMENTS.to_owned()),
+    }
 }
 
 /// `analyze`: language detected from the tree, never from `input.profile`.
@@ -331,16 +369,14 @@ async fn analyze(
             cancel,
         )
         .await;
-        let mut checks = Vec::new();
-        checks.push(classify_report(
+        return Verdict::Checks(vec![classify_report(
             source,
             "analysis",
             outcome,
             parse_clippy,
             &[Some(0)],
             started,
-        ));
-        return Verdict::Checks(checks);
+        )]);
     }
     if dir.join("pyproject.toml").is_file() {
         let outcome = run_tool(
@@ -362,16 +398,14 @@ async fn analyze(
             cancel,
         )
         .await;
-        let mut checks = Vec::new();
-        checks.push(classify_report(
+        return Verdict::Checks(vec![classify_report(
             source,
             "analysis",
             outcome,
             parse_ruff,
             &[Some(0), Some(1)],
             started,
-        ));
-        return Verdict::Checks(checks);
+        )]);
     }
     Verdict::Unsupported(format!(
         "analyze has no analyzer for this tree: detected {}",
@@ -428,7 +462,9 @@ fn requirements_file(dir: &Path) -> Option<String> {
             let name = entry.file_name();
             let name = name.to_string_lossy().into_owned();
             ((name.starts_with("requirements") || name.starts_with("constraints"))
-                && name.ends_with(".txt"))
+                && Path::new(&name)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("txt")))
             .then_some(name)
         })
         .collect();
@@ -610,11 +646,11 @@ fn report_check(
 
 fn first_line(text: &str) -> String {
     let line = text.lines().next().unwrap_or("").trim();
-    let mut out: String = line.chars().take(400).collect();
-    if out.is_empty() {
-        out = "(no output)".to_owned();
+    if line.is_empty() {
+        "(no output)".to_owned()
+    } else {
+        line.chars().take(400).collect()
     }
-    out
 }
 
 // ── parsers ────────────────────────────────────────────────────────────────────────────────
@@ -725,8 +761,7 @@ fn parse_pip_audit(stdout: &str) -> Result<Vec<Finding>, String> {
                 title: vuln
                     .get("description")
                     .and_then(Value::as_str)
-                    .map(first_line)
-                    .unwrap_or_else(|| "a dependency advisory".to_owned()),
+                    .map_or_else(|| "a dependency advisory".to_owned(), first_line),
                 severity: None,
                 path: None,
                 line: None,
@@ -774,6 +809,10 @@ fn parse_ruff(stdout: &str) -> Result<Vec<Finding>, String> {
 }
 
 /// clippy's line-delimited JSON: `{"reason":"compiler-message","message":{...}}`.
+///
+/// The `Result` is the shared parser signature: malformed lines are skipped rather than failing
+/// the report, because cargo interleaves artifact lines with diagnostics.
+#[allow(clippy::unnecessary_wraps)]
 fn parse_clippy(stdout: &str) -> Result<Vec<Finding>, String> {
     let mut findings = Vec::new();
     for line in stdout.lines() {

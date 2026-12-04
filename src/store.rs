@@ -347,7 +347,6 @@ pub async fn heartbeat(
 pub fn completed_status(result: &Value) -> &'static str {
     match result.get("status").and_then(Value::as_str) {
         Some("succeeded") => "succeeded",
-        Some("failed") => "failed",
         Some("cancelled") => "cancelled",
         Some("unsupported") => "unsupported",
         Some("timeout") => "timed_out",

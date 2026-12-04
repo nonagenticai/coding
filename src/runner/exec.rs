@@ -844,7 +844,7 @@ fn finish_security(mut result: RunnerResult) -> RunnerResult {
         result.summary = format!("{failed} of {total} checks did not produce a report");
     } else if ran == 0 {
         result.status = Status::Unsupported;
-        result.summary = "no scanner could run on this tree".to_owned();
+        "no scanner could run on this tree".clone_into(&mut result.summary);
     } else {
         result.status = Status::Succeeded;
         result.summary = format!(
@@ -1601,6 +1601,8 @@ fn parse_sccache_stats(raw: &str) -> Option<CacheStats> {
 }
 
 /// Run one child under the job deadline and SIGTERM.
+// reason: spawn, tee/capture, and the three stop conditions must be read together.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn run_child(
     mode: Mode,
     program: &str,

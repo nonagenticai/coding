@@ -1024,7 +1024,7 @@ async fn a_scanner_that_could_not_run_is_never_green() {
 #[tokio::test]
 async fn lite_check_skips_doctests() {
     let work = WorkDir::new("lite-check");
-    let lib = "/// ```\n/// assert_eq!(1, 2);\n/// ```\npub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(crate::add(1, 2), 3); }\n}\n";
+    let lib = "/// ```\n/// assert_eq!(1, 2);\n/// ```\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n        assert_eq!(crate::add(1, 2), 3);\n    }\n}\n";
     let source = Source::Inline {
         files: vec![
             InlineFile {

@@ -227,7 +227,7 @@ const MAX_INPUT_JSON_BYTES: usize = 52 * 1024;
 pub struct JobOptions {
     /// Run the Rust `check`/`test` plan without the doctest step. That step is what makes a large
     /// workspace exceed a 900 s job deadline on a cold cache.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "JobOptions::skip_doc_tests_is_false")]
     pub skip_doc_tests: bool,
 }
 
@@ -237,10 +237,12 @@ impl JobOptions {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
-}
 
-fn is_false(value: &bool) -> bool {
-    !*value
+    /// Serde's `skip_serializing_if` for [`Self::skip_doc_tests`].
+    #[must_use]
+    pub fn skip_doc_tests_is_false(&self) -> bool {
+        !self.skip_doc_tests
+    }
 }
 
 /// The typed, closed input a job carries. `source` says where the code comes from; a kind that
@@ -281,8 +283,16 @@ pub struct JobInput {
     pub parity: Option<ParitySpec>,
     /// Plan options for this job. Omitted when default, for the same mixed-rollout reason as
     /// `profile`.
-    #[serde(default, skip_serializing_if = "JobOptions::is_default")]
+    #[serde(default, skip_serializing_if = "JobInput::options_is_default")]
     pub options: JobOptions,
+}
+
+impl JobInput {
+    /// Serde's `skip_serializing_if` for [`Self::options`].
+    #[must_use]
+    pub fn options_is_default(&self) -> bool {
+        self.options.is_default()
+    }
 }
 
 /// The parity contract for one `parity_openapi` job.

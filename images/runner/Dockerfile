@@ -87,6 +87,39 @@ RUN apt-get update \
     && tar -xzf /tmp/nextest.tar.gz -C /tmp cargo-nextest \
     && install -D -m 0755 /tmp/cargo-nextest /out/cargo-nextest
 
+# ── security scanners ───────────────────────────────────────────────────────────────────────
+# Both binaries are pinned to the SAME release and sha256 `ci-public.yml` installs, so the gate's
+# answer and the job image's answer cannot drift onto different versions of the same tool.
+FROM debian:12-slim AS betterleaks
+ARG BETTERLEAKS_VERSION=1.10.1
+# sha256 of betterleaks_1.10.1_linux_x64.tar.gz
+ARG BETTERLEAKS_SHA256=c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+        -o /tmp/betterleaks.tar.gz \
+        "https://github.com/betterleaks/betterleaks/releases/download/v${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION}_linux_x64.tar.gz" \
+    && echo "${BETTERLEAKS_SHA256}  /tmp/betterleaks.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/betterleaks.tar.gz -C /tmp betterleaks \
+    && install -D -m 0755 /tmp/betterleaks /out/betterleaks
+
+FROM debian:12-slim AS cargo-audit
+ARG CARGO_AUDIT_VERSION=v0.22.2
+# sha256 of cargo-audit-x86_64-unknown-linux-musl-v0.22.2.tgz
+ARG CARGO_AUDIT_SHA256=7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+        -o /tmp/cargo-audit.tar.gz \
+        "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2F${CARGO_AUDIT_VERSION}/cargo-audit-x86_64-unknown-linux-musl-${CARGO_AUDIT_VERSION}.tgz" \
+    && echo "${CARGO_AUDIT_SHA256}  /tmp/cargo-audit.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/cargo-audit.tar.gz -C /tmp \
+    && install -D -m 0755 "/tmp/cargo-audit-x86_64-unknown-linux-musl-${CARGO_AUDIT_VERSION}/cargo-audit" /out/cargo-audit
+
 # The runtime stage is `postgres:19` because the runner starts a throwaway Postgres 19 from it
 # (src/runner/postgres.rs). It has to be THIS base: those binaries are built for the image's
 # own Debian (trixie, ICU 76), and copying them onto a bookworm base fails on missing shared
@@ -126,39 +159,6 @@ COPY --from=nextest /out/cargo-nextest /usr/local/bin/cargo-nextest
 COPY --from=betterleaks /out/betterleaks /usr/local/bin/betterleaks
 COPY --from=cargo-audit /out/cargo-audit /usr/local/bin/cargo-audit
 
-# ── security scanners ───────────────────────────────────────────────────────────────────────
-# Both binaries are pinned to the SAME release and sha256 `ci-public.yml` installs, so the gate's
-# answer and the job image's answer cannot drift onto different versions of the same tool.
-FROM debian:12-slim AS betterleaks
-ARG BETTERLEAKS_VERSION=1.10.1
-# sha256 of betterleaks_1.10.1_linux_x64.tar.gz
-ARG BETTERLEAKS_SHA256=c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e
-# hadolint ignore=DL3008
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
-        -o /tmp/betterleaks.tar.gz \
-        "https://github.com/betterleaks/betterleaks/releases/download/v${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION}_linux_x64.tar.gz" \
-    && echo "${BETTERLEAKS_SHA256}  /tmp/betterleaks.tar.gz" | sha256sum -c - \
-    && tar -xzf /tmp/betterleaks.tar.gz -C /tmp betterleaks \
-    && install -D -m 0755 /tmp/betterleaks /out/betterleaks
-
-FROM debian:12-slim AS cargo-audit
-ARG CARGO_AUDIT_VERSION=v0.22.2
-# sha256 of cargo-audit-x86_64-unknown-linux-musl-v0.22.2.tgz
-ARG CARGO_AUDIT_SHA256=7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428
-# hadolint ignore=DL3008
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
-        -o /tmp/cargo-audit.tar.gz \
-        "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2F${CARGO_AUDIT_VERSION}/cargo-audit-x86_64-unknown-linux-musl-${CARGO_AUDIT_VERSION}.tgz" \
-    && echo "${CARGO_AUDIT_SHA256}  /tmp/cargo-audit.tar.gz" | sha256sum -c - \
-    && tar -xzf /tmp/cargo-audit.tar.gz -C /tmp \
-    && install -D -m 0755 "/tmp/cargo-audit-x86_64-unknown-linux-musl-${CARGO_AUDIT_VERSION}/cargo-audit" /out/cargo-audit
-
 # The Python profile's toolchain: uv (the public archetype's version) and one CPython it manages.
 # The interpreter is read-only here and `coding-runner` points uv at it
 # (UV_PYTHON_INSTALL_DIR) with downloads off, so a job cannot fetch another interpreter into its
@@ -197,8 +197,8 @@ RUN /opt/cargo/bin/rustc --version \
     && cargo-nextest --version \
     && betterleaks --version \
     && cargo-audit --version \
-    && ruff --version \
-    && pip-audit --version \
+    && /opt/uv/tools/ruff/bin/ruff --version \
+    && /opt/uv/tools/pip-audit/bin/pip-audit --version \
     && test -f /opt/betterleaks/fleet.toml \
     && test -f /usr/share/postgresql/19/postgres.bki
 

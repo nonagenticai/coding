@@ -247,6 +247,10 @@ impl CacheConfig {
 }
 
 /// The sandbox client's configuration. Built from env in a pod, from a lookup in tests.
+///
+/// The booleans are independent image capabilities, not a state machine: each gates one job
+/// shape before a Pod is created, so they are deliberately not packed into an enum.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxConfig {
     /// The namespace runner Pods are created in.
@@ -682,11 +686,12 @@ impl Sandbox {
     /// accepted but does not move the boot size on kata 3.31.0.
     fn runtime_class_for(&self, kind: JobKind) -> &str {
         match kind {
-            JobKind::Build | JobKind::Test | JobKind::Check | JobKind::Lint => self
-                .config
-                .runtime_class_large
-                .as_deref()
-                .unwrap_or(&self.config.runtime_class),
+            JobKind::Build | JobKind::Test | JobKind::Check | JobKind::Lint | JobKind::Analyze => {
+                self.config
+                    .runtime_class_large
+                    .as_deref()
+                    .unwrap_or(&self.config.runtime_class)
+            }
             _ => &self.config.runtime_class,
         }
     }
@@ -1243,7 +1248,7 @@ impl Sandbox {
 pub fn resources_for(kind: JobKind) -> Value {
     let (request_cpu, request_memory, limit_cpu, limit_memory_mib) = match kind {
         JobKind::Build | JobKind::Test | JobKind::Check => ("1", "2Gi", "4", 10_240),
-        JobKind::Lint => ("1", "2Gi", "4", 7_168),
+        JobKind::Lint | JobKind::Analyze => ("1", "2Gi", "4", 7_168),
         _ => ("500m", "1Gi", "1", 2_048),
     };
     let limit_memory = format!("{limit_memory_mib}Mi");
