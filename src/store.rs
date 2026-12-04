@@ -337,7 +337,25 @@ pub async fn heartbeat(
     Ok(result.rows_affected() == 1)
 }
 
-/// Mark a claimed job succeeded. Only its current owner may do so.
+/// The job status a runner result maps to.
+///
+/// The runner always writes its verdict as `result.status`; the job row's `status` is the
+/// column every consumer keys on, so the two must not be allowed to disagree. Anything this
+/// function does not recognise maps to `failed`: a result without a readable verdict is not
+/// evidence that the job passed.
+#[must_use]
+pub fn completed_status(result: &Value) -> &'static str {
+    match result.get("status").and_then(Value::as_str) {
+        Some("succeeded") => "succeeded",
+        Some("cancelled") => "cancelled",
+        Some("unsupported") => "unsupported",
+        Some("timeout") => "timed_out",
+        _ => "failed",
+    }
+}
+
+/// Mark a claimed job finished, with the status its own result declares. Only its current owner
+/// may do so.
 ///
 /// # Errors
 ///
@@ -348,10 +366,11 @@ pub async fn complete_job(
     id: &str,
     result: &Value,
 ) -> Result<bool, AppError> {
+    let status = completed_status(result);
     let outcome = sqlx::query(
         r"
         UPDATE jobs
-        SET status = 'succeeded', result = $3, error = NULL,
+        SET status = $4, result = $3, error = NULL,
             finished_at = now(), lease_owner = NULL, lease_expires_at = NULL
         WHERE id = $1::uuid AND lease_owner = $2 AND status = 'running'
         ",
@@ -359,6 +378,7 @@ pub async fn complete_job(
     .bind(id)
     .bind(owner.as_str())
     .bind(result)
+    .bind(status)
     .execute(pool)
     .await?;
     Ok(outcome.rows_affected() == 1)
@@ -378,10 +398,18 @@ pub async fn fail_job(
 ) -> Result<bool, AppError> {
     let payload = serde_json::to_value(error)
         .map_err(|e| AppError::Unavailable(format!("cannot serialize job error: {e}")))?;
+    // A Pod that outlived the job deadline is a timeout, not an ordinary failure. It is still a
+    // terminal non-pass, but the distinct status is what lets a consumer tell "the work never
+    // finished" from "the work finished and said no".
+    let status = if error.code == "timeout" {
+        "timed_out"
+    } else {
+        "failed"
+    };
     let outcome = sqlx::query(
         r"
         UPDATE jobs
-        SET status = 'failed', error = $3,
+        SET status = $4, error = $3,
             finished_at = now(), lease_owner = NULL, lease_expires_at = NULL
         WHERE id = $1::uuid AND lease_owner = $2 AND status = 'running'
         ",
@@ -389,6 +417,7 @@ pub async fn fail_job(
     .bind(id)
     .bind(owner.as_str())
     .bind(payload)
+    .bind(status)
     .execute(pool)
     .await?;
     Ok(outcome.rows_affected() == 1)
@@ -728,4 +757,45 @@ pub async fn reap_sources(pool: &PgPool, older_than_seconds: i64) -> Result<u64,
     .execute(pool)
     .await?;
     Ok(outcome.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::completed_status;
+
+    #[test]
+    fn a_result_status_maps_to_an_honest_job_status() {
+        assert_eq!(
+            completed_status(&json!({"status": "succeeded"})),
+            "succeeded"
+        );
+        assert_eq!(completed_status(&json!({"status": "failed"})), "failed");
+        assert_eq!(
+            completed_status(&json!({"status": "cancelled"})),
+            "cancelled"
+        );
+        assert_eq!(
+            completed_status(&json!({"status": "unsupported"})),
+            "unsupported"
+        );
+        assert_eq!(completed_status(&json!({"status": "timeout"})), "timed_out");
+    }
+
+    #[test]
+    fn a_result_without_a_verdict_is_never_succeeded() {
+        // A result payload is not evidence of a pass by itself: only an explicit `succeeded`
+        // verdict is. Every unknown shape — including the old `{"ok": true}` payloads — fails.
+        for result in [
+            json!({}),
+            json!({"ok": true}),
+            json!({"status": "invalid_spec"}),
+            json!({"status": "something_new"}),
+            json!({"status": 3}),
+            json!(null),
+        ] {
+            assert_eq!(completed_status(&result), "failed", "{result}");
+        }
+    }
 }

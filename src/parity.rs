@@ -311,6 +311,8 @@ pub async fn execute(
             exit_code: Some(1),
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             output_tail: Some(load_errors.join("\n")),
+            findings: None,
+            reason: None,
         });
         result.parity = Some(
             Report {
@@ -373,6 +375,8 @@ pub async fn execute(
         exit_code: Some(0),
         duration_ms: elapsed,
         output_tail: None,
+        findings: None,
+        reason: None,
     });
     result.checks.push(Check {
         source: None,
@@ -385,6 +389,8 @@ pub async fn execute(
         exit_code: Some(i32::from(!comparison.passed())),
         duration_ms: elapsed,
         output_tail: (!comparison.passed()).then(|| comparison.summary_lines()),
+        findings: None,
+        reason: None,
     });
     if comparison.report.mode == Mode::Slice {
         let extras = comparison.report.extra.len();
@@ -407,6 +413,8 @@ pub async fn execute(
                     .collect::<Vec<_>>()
                     .join("\n")
             }),
+            findings: None,
+            reason: None,
         });
     }
 

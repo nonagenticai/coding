@@ -51,6 +51,14 @@ pub struct Check {
     /// "clippy failed, 101".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_tail: Option<String>,
+    /// Structured findings, for a security scan or static analysis. Present only on report
+    /// checks; a green report means the tool ran, not that the tree is clean.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub findings: Option<Findings>,
+    /// Why an `unavailable` check did not run (for example: no dependency scanner for this
+    /// ecosystem). Never a substitute for a verdict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// How much of one check's output travels back in the result.
@@ -75,10 +83,67 @@ const TAIL_DROPPED: &str = "...[output tail dropped: the job result must stay in
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckStatus {
-    /// Exit status 0.
+    /// Exit status 0, or a report that ran and parsed.
     Passed,
-    /// Non-zero exit status.
+    /// Non-zero exit status, or a scanner that could not produce a readable report.
     Failed,
+    /// This check does not apply here (no dependency scanner for the tree's ecosystem). The
+    /// reason is on [`Check::reason`]. An unavailable check never decides the verdict by itself.
+    Unavailable,
+}
+
+/// One finding from a security scanner or analyzer.
+///
+/// Bounded by construction: identifiers, names and locations only — never a matched secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    /// Stable identifier: advisory id, secret rule id, lint code or ruff rule code.
+    pub id: String,
+    /// A short human statement.
+    pub title: String,
+    /// `high`/`medium`/`low` when the tool states one; ruff and clippy do not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    /// File the finding is in, relative to the tree root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 1-based line, when the tool reports one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// Package name (dependency findings only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// Resolved package version (dependency findings only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// How many findings a single check carries in the result line.
+pub const MAX_FINDING_ITEMS: usize = 100;
+
+/// A check's findings, bounded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Findings {
+    /// The scanner's total count, even when `items` was truncated.
+    pub count: usize,
+    /// Whether `items` is shorter than `count`.
+    pub truncated: bool,
+    pub items: Vec<Finding>,
+}
+
+impl Findings {
+    /// Build a bounded set from the scanner's full list.
+    #[must_use]
+    pub fn bounded(all: Vec<Finding>) -> Self {
+        let count = all.len();
+        let mut items = all;
+        items.truncate(MAX_FINDING_ITEMS);
+        Self {
+            count,
+            truncated: count > items.len(),
+            items,
+        }
+    }
 }
 
 /// Where the code came from, in the result.
@@ -230,6 +295,25 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
         report.drop_entries();
         line = serialise(&result)?;
     }
+    // Findings are capped per check when built; a job with many checks can still overflow. Halve
+    // the item lists (keeping the true counts and `truncated`) until the line fits. The summary
+    // that matters to a reader — how many findings — is a number, and numbers survive.
+    while line.len() > RESULT_LINE_BUDGET {
+        let mut trimmed = false;
+        for check in &mut result.checks {
+            if let Some(findings) = check.findings.as_mut()
+                && findings.items.len() > 1
+            {
+                findings.items.truncate(findings.items.len() / 2);
+                findings.truncated = true;
+                trimmed = true;
+            }
+        }
+        if !trimmed {
+            break;
+        }
+        line = serialise(&result)?;
+    }
     Some(line)
 }
 
@@ -269,6 +353,8 @@ mod tests {
             exit_code: Some(101),
             duration_ms: 812,
             output_tail: Some("assertion failed".to_owned()),
+            findings: None,
+            reason: None,
         });
         let value = serde_json::to_value(&result).unwrap();
         assert_eq!(value["checks"][0]["exit_code"], 101);
@@ -304,6 +390,8 @@ mod tests {
             exit_code: Some(0),
             duration_ms: 4,
             output_tail: None,
+            findings: None,
+            reason: None,
         });
         let value = serde_json::to_value(&result).unwrap();
         assert_eq!(value["sources"][0]["name"], "target");
@@ -324,6 +412,8 @@ mod tests {
                 exit_code: Some(101),
                 duration_ms: 1,
                 output_tail: Some("x".repeat(MAX_CHECK_OUTPUT_BYTES)),
+                findings: None,
+                reason: None,
             });
         }
         let line = bounded_line(&result).expect("serialises");
