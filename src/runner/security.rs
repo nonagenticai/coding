@@ -770,7 +770,7 @@ async fn semgrep_analysis(
 
 /// The semgrep ruleset a tree's markers select, in the documented detection order.
 ///
-/// The markers are found anywhere in the tree: a SvelteKit repository keeps its only
+/// The markers are found anywhere in the tree: a `SvelteKit` repository keeps its only
 /// `package.json`/`tsconfig.json` under `web/`, and a root-only check would answer a real
 /// TypeScript tree `unsupported`.
 fn semgrep_language(dir: &Path) -> Option<&'static str> {
@@ -804,6 +804,10 @@ fn semgrep_language(dir: &Path) -> Option<&'static str> {
 
 /// The analyzer/semgrep markers found below `dir`, bounded by depth and skipping directories
 /// that cannot hold the job's own source.
+///
+/// A set of independent flags is the natural shape here: each marker is only ever tested on its
+/// own, and grouping them would obscure that.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
 struct TreeMarkers {
     package_json: bool,
@@ -854,20 +858,19 @@ fn tree_markers(dir: &Path) -> TreeMarkers {
                 "package.json" => markers.package_json = true,
                 "tsconfig.json" => markers.tsconfig = true,
                 "go.mod" => markers.go_mod = true,
-                "pom.xml" => markers.java = true,
-                "build.gradle" | "build.gradle.kts" => markers.java = true,
+                "pom.xml" | "build.gradle" | "build.gradle.kts" => markers.java = true,
                 "gemfile" => markers.ruby = true,
                 "composer.json" => markers.php = true,
                 "cmakelists.txt" => markers.c = true,
                 _ => {}
             }
-            if name.ends_with(".csproj") {
+            if has_extension(&name, &["csproj"]) {
                 markers.csharp = true;
             }
-            if name.ends_with(".html") || name.ends_with(".htm") {
+            if has_extension(&name, &["html", "htm"]) {
                 markers.html = true;
             }
-            if name.ends_with(".sh") {
+            if has_extension(&name, &["sh"]) {
                 markers.shell = true;
             }
         }
@@ -875,6 +878,15 @@ fn tree_markers(dir: &Path) -> TreeMarkers {
     let mut markers = TreeMarkers::default();
     walk(dir, 0, &mut markers);
     markers
+}
+
+/// Whether a file name carries one of `extensions`, case-insensitively.
+fn has_extension(name: &str, extensions: &[&str]) -> bool {
+    Path::new(name).extension().is_some_and(|extension| {
+        extensions
+            .iter()
+            .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+    })
 }
 
 /// A ruleset directory name as the ecosystem is written in a message.
