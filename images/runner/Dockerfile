@@ -91,6 +91,7 @@ RUN apt-get update \
 # Both binaries are pinned to the SAME release and sha256 `ci-public.yml` installs, so the gate's
 # answer and the job image's answer cannot drift onto different versions of the same tool.
 FROM debian:12-slim AS betterleaks
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG BETTERLEAKS_VERSION=1.10.1
 # sha256 of betterleaks_1.10.1_linux_x64.tar.gz
 ARG BETTERLEAKS_SHA256=c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e
@@ -106,6 +107,7 @@ RUN apt-get update \
     && install -D -m 0755 /tmp/betterleaks /out/betterleaks
 
 FROM debian:12-slim AS cargo-audit
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG CARGO_AUDIT_VERSION=v0.22.2
 # sha256 of cargo-audit-x86_64-unknown-linux-musl-v0.22.2.tgz
 ARG CARGO_AUDIT_SHA256=7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428

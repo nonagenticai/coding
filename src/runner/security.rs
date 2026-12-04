@@ -121,6 +121,12 @@ async fn scan(
     let dependencies =
         match scan_dependencies(tools, dir, source, target_dir, deadline, cancel).await {
             Ok(check) => check,
+            // The dependency step's early exit carries its failed check; keep the secret result
+            // beside it rather than discarding work that already ran.
+            Err(Verdict::Checks(mut checks)) => {
+                checks.insert(0, secret);
+                return Verdict::Checks(checks);
+            }
             Err(stop) => return stop,
         };
     Verdict::Checks(vec![secret, dependencies])
