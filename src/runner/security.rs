@@ -7,7 +7,7 @@
 //!
 //! * `scan` is ecosystem-agnostic for secrets (betterleaks), manifest-driven for dependencies
 //!   (`Cargo.lock` → cargo-audit; `uv.lock`/`pyproject.toml`/`requirements*.txt` → pip-audit;
-//!   any other known lockfile → `trivy fs`), and runs `trivy config` when the tree carries IaC
+//!   any other known lockfile → `trivy fs`), and runs `trivy config` when the tree carries `IaC`
 //!   files. An ecosystem with no scanner is an `unavailable` check with a reason — never silence.
 //! * `analyze` detects its language from the tree, not from `input.profile`: the round-3 harness
 //!   sends no profile, so a Python repository arrives labelled `rust`, and a profile-gated
@@ -61,7 +61,7 @@ pub const IMAGE_SEMGREP_RULES: &str = "/opt/semgrep-rules";
 pub const IMAGE_SYFT: &str = "syft";
 pub const IMAGE_TRIVY: &str = "trivy";
 
-/// trivy's cache path inside the Pod's `/tmp`, shared by the IaC and dependency scans.
+/// trivy's cache path inside the Pod's `/tmp`, shared by the `IaC` and dependency scans.
 const TRIVY_CACHE: &str = "/tmp/trivy-cache";
 
 /// The scanner binaries. A struct, not a constant at each call site, so tests can point a job at
@@ -415,8 +415,8 @@ async fn scan_dependencies_with_trivy(
     }
 }
 
-/// Infrastructure as code: `trivy config` over the tree, only when the tree is IaC at all. A tree
-/// with no IaC marker is `unavailable` (there is nothing to scan), never a silent pass.
+/// Infrastructure as code: `trivy config` over the tree, only when the tree is `IaC` at all. A tree
+/// with no `IaC` marker is `unavailable` (there is nothing to scan), never a silent pass.
 async fn scan_iac(
     tools: &Tools,
     dir: &Path,
@@ -483,12 +483,12 @@ async fn scan_iac(
     }
 }
 
-/// Whether the tree carries anything an IaC scanner understands: a `Dockerfile*`, a compose
+/// Whether the tree carries anything an `IaC` scanner understands: a `Dockerfile*`, a compose
 /// file, Terraform, a chart or kustomization, or a `k8s/`, `helm/` or `deploy/` directory.
 ///
-/// The walk is recursive because IaC almost never sits at the repository root (this estate's
+/// The walk is recursive because `IaC` almost never sits at the repository root (this estate's
 /// gitops repo keeps every manifest under `clusters/`). It is bounded by depth and skips the
-/// directories that cannot hold the job's own IaC.
+/// directories that cannot hold the job's own `IaC`.
 fn has_iac_markers(dir: &Path) -> bool {
     const MAX_DEPTH: usize = 8;
     fn walk(dir: &Path, depth: usize) -> bool {
