@@ -41,6 +41,9 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 # which is the honest answer, and keeps the manifest identical to the one cargo reads elsewhere.
 COPY build.rs ./
 COPY src ./src
+# The PyPI→crate map is embedded in the runner binary (`include_str!`), so it must exist at
+# compile time; the build context carries it beside `src`.
+COPY data ./data
 COPY migrations ./migrations
 # Only the runner binary is built: the image carries no control-plane code paths.
 RUN --mount=type=cache,target=/opt/cargo/registry \
@@ -122,6 +125,62 @@ RUN apt-get update \
     && tar -xzf /tmp/cargo-audit.tar.gz -C /tmp \
     && install -D -m 0755 "/tmp/cargo-audit-x86_64-unknown-linux-musl-${CARGO_AUDIT_VERSION}/cargo-audit" /out/cargo-audit
 
+# trivy: image OS-package CVEs (`image`), IaC misconfiguration (`config`) and the fallback
+# dependency scan for ecosystems with no native auditor (`fs`). Pinned to the release asset's
+# own sha256; the vulnerability DB is downloaded per job into /tmp, never baked, so a stale image
+# cannot serve a stale DB silently.
+FROM debian:12-slim AS trivy
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG TRIVY_VERSION=0.76.2
+# sha256 of trivy_0.76.2_Linux-64bit.tar.gz
+ARG TRIVY_SHA256=bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+        -o /tmp/trivy.tar.gz \
+        "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+    && echo "${TRIVY_SHA256}  /tmp/trivy.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/trivy.tar.gz -C /tmp trivy \
+    && install -D -m 0755 /tmp/trivy /out/trivy
+
+# syft: the SBOM cataloger (`sbom` kind), source-directory mode. Same release-asset pin style.
+FROM debian:12-slim AS syft
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG SYFT_VERSION=1.57.0
+# sha256 of syft_1.57.0_linux_amd64.tar.gz
+ARG SYFT_SHA256=9c077a7d43029b3b13e98a8db720661e700c4d58db6352153a06395ae4a2a704
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+        -o /tmp/syft.tar.gz \
+        "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz" \
+    && echo "${SYFT_SHA256}  /tmp/syft.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/syft.tar.gz -C /tmp syft \
+    && install -D -m 0755 /tmp/syft /out/syft
+
+# semgrep-rules: the community ruleset, pinned by commit and archive sha256. The runner selects
+# the language directory from the detected ecosystem; an old registry rule is never fetched.
+FROM debian:12-slim AS semgrep-rules
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG SEMGREP_RULES_COMMIT=a5ad1714f00c9f7fde980cab0ea1d6dc6d414fd2
+# sha256 of semgrep-rules-<commit>.tar.gz (GitHub archive at that commit)
+ARG SEMGREP_RULES_SHA256=e5a7ec33035fc7707b87385cb99e1228c76b1604efe5439e92891f3005714cc3
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+        -o /tmp/semgrep-rules.tar.gz \
+        "https://github.com/semgrep/semgrep-rules/archive/${SEMGREP_RULES_COMMIT}.tar.gz" \
+    && echo "${SEMGREP_RULES_SHA256}  /tmp/semgrep-rules.tar.gz" | sha256sum -c - \
+    && mkdir -p /out/semgrep-rules \
+    && tar -xzf /tmp/semgrep-rules.tar.gz --strip-components=1 -C /out/semgrep-rules
+
+
 # The runtime stage is `postgres:19` because the runner starts a throwaway Postgres 19 from it
 # (src/runner/postgres.rs). It has to be THIS base: those binaries are built for the image's
 # own Debian (trixie, ICU 76), and copying them onto a bookworm base fails on missing shared
@@ -160,6 +219,9 @@ COPY --from=sccache /out/sccache /usr/local/bin/sccache
 COPY --from=nextest /out/cargo-nextest /usr/local/bin/cargo-nextest
 COPY --from=betterleaks /out/betterleaks /usr/local/bin/betterleaks
 COPY --from=cargo-audit /out/cargo-audit /usr/local/bin/cargo-audit
+COPY --from=trivy /out/trivy /usr/local/bin/trivy
+COPY --from=syft /out/syft /usr/local/bin/syft
+COPY --from=semgrep-rules /out/semgrep-rules /opt/semgrep-rules
 
 # The Python profile's toolchain: uv (the public archetype's version) and one CPython it manages.
 # The interpreter is read-only here and `coding-runner` points uv at it
@@ -181,6 +243,10 @@ RUN uv python install 3.14
 ENV UV_TOOL_DIR=/opt/uv/tools
 RUN uv tool install --python 3.14 ruff==0.17.6 \
     && uv tool install --python 3.14 pip-audit==2.10.1
+# semgrep 1.188.0 requires Python >=3.10; installed under its own uv-managed 3.13 so it cannot
+# disturb the 3.14 environment ruff/pip-audit use. The ruleset is the pinned copy above.
+RUN uv python install 3.13 \
+    && uv tool install --python 3.13 semgrep==1.188.0
 
 # The fleet betterleaks rules for a repository with no `.betterleaks.toml` of its own. A copy of
 # ci-workflows/.betterleaks.toml (the public repositories' fleet config); the result records this
@@ -206,7 +272,12 @@ RUN /opt/cargo/bin/rustc --version \
     && cargo-audit --version \
     && /opt/uv/tools/ruff/bin/ruff --version \
     && /opt/uv/tools/pip-audit/bin/pip-audit --version \
+    && /opt/uv/tools/semgrep/bin/semgrep --version \
+    && trivy --version \
+    && syft --version \
     && test -f /opt/betterleaks/fleet.toml \
+    && test -d /opt/semgrep-rules/typescript \
+    && test -d /opt/semgrep-rules/html \
     && test -f /usr/share/postgresql/19/postgres.bki
 
 # No WORKDIR under a read-only root; the runner creates /tmp/src itself.
