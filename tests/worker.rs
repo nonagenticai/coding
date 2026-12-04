@@ -536,7 +536,8 @@ async fn jobs_overlap_up_to_the_concurrency_limit() {
                     details: None,
                     retryable: false,
                 })?;
-                Ok(json!({"ok": true}))
+                // A runner result always carries its verdict; complete_job maps it onto the row.
+                Ok(json!({"status": "succeeded", "ok": true}))
             })
         })
     };
