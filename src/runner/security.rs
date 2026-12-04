@@ -33,6 +33,11 @@ use crate::runner::result::{Check, CheckStatus, Finding, Findings};
 /// The fixed path `uv export` writes the audit requirements to. The steps of one unit run
 /// sequentially, so one path is enough and no payload chooses it.
 const AUDIT_REQUIREMENTS: &str = "/tmp/coding-audit-requirements.txt";
+/// The throwaway environment pip-audit inspects. Built by uv (never by `venv`/ensurepip, which
+/// aborts inside the uv-managed `CPython`), so the audit needs no venv of pip-audit's own.
+const AUDIT_VENV: &str = "/tmp/coding-audit-venv";
+const AUDIT_PYTHON: &str = "/tmp/coding-audit-venv/bin/python";
+const AUDIT_SITE: &str = "/tmp/coding-audit-venv/lib/python3.14/site-packages";
 
 /// Where the runner image installs the scanner binaries and the fleet betterleaks config.
 pub const IMAGE_BETTERLEAKS: &str = "betterleaks";
@@ -47,6 +52,7 @@ pub const IMAGE_FLEET_CONFIG: &str = "/opt/betterleaks/fleet.toml";
 pub struct Tools {
     pub betterleaks: &'static str,
     pub cargo: &'static str,
+    pub uv: &'static str,
     pub cargo_audit: &'static str,
     pub pip_audit: &'static str,
     pub ruff: &'static str,
@@ -58,6 +64,7 @@ impl Default for Tools {
         Self {
             betterleaks: IMAGE_BETTERLEAKS,
             cargo: "cargo",
+            uv: "uv",
             cargo_audit: IMAGE_CARGO_AUDIT,
             pip_audit: IMAGE_PIP_AUDIT,
             ruff: IMAGE_RUFF,
@@ -206,12 +213,11 @@ async fn scan_secrets(
                         started,
                     ))
                 }
-                Err(reason) => Ok(report_check(
+                Err(reason) => Ok(failed_check(
                     source,
                     "secret",
-                    CheckStatus::Failed,
-                    None,
-                    Some(with_tail(reason, &outcome.tail)),
+                    with_tail(reason, &outcome.tail),
+                    &outcome.tail,
                     started,
                 )),
             }
@@ -261,13 +267,37 @@ async fn scan_dependencies(
         Ecosystem::Python(requirements) => {
             let requirements_path = match requirements {
                 Some(name) => dir.join(name).to_string_lossy().into_owned(),
-                None => export_requirements(dir, target_dir, source, deadline, cancel).await?,
+                None => {
+                    export_requirements(tools, dir, target_dir, source, deadline, cancel).await?
+                }
             };
+            // Build the environment with uv — the machinery every check plan already uses inside
+            // the kata VM — and audit the installed set. pip-audit's own `-r` mode creates a venv
+            // with ensurepip, which aborts inside the uv-managed CPython (measured on portal-bff);
+            // `--path` audits a directory of installed distributions and needs no venv.
+            for args in [
+                vec!["venv", "--python", "3.14", AUDIT_VENV, "--quiet"],
+                vec![
+                    "pip",
+                    "install",
+                    "--python",
+                    AUDIT_PYTHON,
+                    "--requirement",
+                    requirements_path.as_str(),
+                    "--quiet",
+                ],
+            ] {
+                if let Some(check) =
+                    uv_step(tools, &args, dir, target_dir, source, deadline, cancel).await?
+                {
+                    return Ok(check);
+                }
+            }
             let outcome = run_tool(
                 tools.pip_audit,
                 &[
-                    "-r",
-                    &requirements_path,
+                    "--path",
+                    AUDIT_SITE,
                     "--format",
                     "json",
                     "--progress-spinner",
@@ -292,8 +322,57 @@ async fn scan_dependencies(
     }
 }
 
+/// One `uv` step of the Python audit. `Ok(None)` means it succeeded; `Some(check)` is a failed
+/// dependency check with the tool's own words.
+async fn uv_step(
+    tools: &Tools,
+    args: &[&str],
+    dir: &Path,
+    target_dir: &Path,
+    source: Option<&str>,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Result<Option<Check>, Verdict> {
+    let started = Instant::now();
+    match run_tool(
+        tools.uv,
+        args,
+        dir,
+        target_dir,
+        &python_env(),
+        deadline,
+        cancel,
+    )
+    .await
+    {
+        ToolRun::TimedOut(text) => Err(Verdict::TimedOut(text)),
+        ToolRun::Cancelled(text) => Err(Verdict::Cancelled(text)),
+        ToolRun::CouldNotStart(error) => Ok(Some(failed_check(
+            source,
+            "dependencies",
+            format!("the Python dependency environment could not start: {error}"),
+            "",
+            started,
+        ))),
+        ToolRun::Exited(outcome) if outcome.stop != Stop::Exited(Some(0)) => {
+            Ok(Some(failed_check(
+                source,
+                "dependencies",
+                format!(
+                    "the Python dependency environment failed: {}",
+                    first_line(&outcome.tail)
+                ),
+                &outcome.tail,
+                started,
+            )))
+        }
+        ToolRun::Exited(_) => Ok(None),
+    }
+}
+
 /// Resolve a Python tree's dependencies to a requirements file for pip-audit.
 async fn export_requirements(
+    tools: &Tools,
     dir: &Path,
     target_dir: &Path,
     source: Option<&str>,
@@ -302,7 +381,7 @@ async fn export_requirements(
 ) -> Result<String, Verdict> {
     let started = Instant::now();
     let outcome = run_tool(
-        "uv",
+        tools.uv,
         &[
             "export",
             "--locked",
@@ -326,26 +405,22 @@ async fn export_requirements(
     match outcome {
         ToolRun::TimedOut(text) => Err(Verdict::TimedOut(text)),
         ToolRun::Cancelled(text) => Err(Verdict::Cancelled(text)),
-        ToolRun::CouldNotStart(error) => Err(Verdict::Checks(vec![report_check(
+        ToolRun::CouldNotStart(error) => Err(Verdict::Checks(vec![failed_check(
             source,
             "dependencies",
-            CheckStatus::Failed,
-            None,
-            Some(format!(
-                "the Python dependency export could not start: {error}"
-            )),
+            format!("the Python dependency export could not start: {error}"),
+            "",
             started,
         )])),
         ToolRun::Exited(outcome) if outcome.stop != Stop::Exited(Some(0)) => {
-            Err(Verdict::Checks(vec![report_check(
+            Err(Verdict::Checks(vec![failed_check(
                 source,
                 "dependencies",
-                CheckStatus::Failed,
-                None,
-                Some(format!(
+                format!(
                     "the Python dependency export failed: {}",
                     first_line(&outcome.tail)
-                )),
+                ),
+                &outcome.tail,
                 started,
             )]))
         }
@@ -595,16 +670,15 @@ fn classify_report(
                 }
             };
             if !ran_codes.contains(&code) {
-                return report_check(
+                return failed_check(
                     source,
                     name,
-                    CheckStatus::Failed,
-                    None,
-                    Some(format!(
+                    format!(
                         "{name} exited {}: {}",
                         code.map_or_else(|| "by signal".to_owned(), |code| code.to_string()),
                         first_line(&outcome.tail)
-                    )),
+                    ),
+                    &outcome.tail,
                     started,
                 );
             }
@@ -621,12 +695,11 @@ fn classify_report(
                         started,
                     )
                 }
-                Err(reason) => report_check(
+                Err(reason) => failed_check(
                     source,
                     name,
-                    CheckStatus::Failed,
-                    None,
-                    Some(with_tail(reason, &outcome.tail)),
+                    with_tail(reason, &outcome.tail),
+                    &outcome.tail,
                     started,
                 ),
             }
@@ -657,12 +730,34 @@ fn report_check(
 /// A parse failure's reason, plus the scanner's own last words: an empty report with no
 /// explanation is exactly the evidence hole this service exists to close.
 fn with_tail(reason: String, tail: &str) -> String {
-    let tail = tail.trim();
-    if tail.is_empty() {
+    let last = tail
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if last.is_empty() {
         reason
     } else {
-        format!("{reason}; scanner said: {}", first_line(tail))
+        let last: String = last.chars().take(400).collect();
+        format!("{reason}; scanner said: {last}")
     }
+}
+
+/// A failed check: the human note, plus the scanner's own stderr so the result is diagnosable.
+fn failed_check(
+    source: Option<&str>,
+    name: &str,
+    note: String,
+    tail: &str,
+    started: Instant,
+) -> Check {
+    let mut check = report_check(source, name, CheckStatus::Failed, None, Some(note), started);
+    let tail = tail.trim();
+    if !tail.is_empty() {
+        check.output_tail = Some(tail.to_owned());
+    }
+    check
 }
 
 fn first_line(text: &str) -> String {
@@ -895,9 +990,28 @@ mod tests {
     #[test]
     fn a_parse_failure_keeps_the_scanner_words() {
         assert_eq!(with_tail("bad json".to_owned(), "  "), "bad json");
-        let reason = with_tail("bad json".to_owned(), "Traceback: boom\nmore");
-        assert!(reason.contains("bad json"), "{reason}");
-        assert!(reason.contains("Traceback: boom"), "{reason}");
+        // The actionable line of a traceback is its LAST one; the first is just its header.
+        let reason = with_tail(
+            "bad json".to_owned(),
+            "Traceback (most recent call last):\n  File x\nValueError: boom\n",
+        );
+        assert!(reason.contains("ValueError: boom"), "{reason}");
+        assert!(!reason.contains("Traceback"), "{reason}");
+    }
+
+    #[test]
+    fn a_failed_check_carries_its_scanner_tail() {
+        let check = failed_check(
+            None,
+            "dependencies",
+            "no report".to_owned(),
+            "Traceback\nValueError: boom",
+            Instant::now(),
+        );
+        assert_eq!(
+            check.output_tail.as_deref(),
+            Some("Traceback\nValueError: boom")
+        );
     }
 
     #[test]
