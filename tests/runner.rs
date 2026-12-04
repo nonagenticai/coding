@@ -1122,7 +1122,7 @@ fn sbom_tools(work: &Path, syft: &str) -> coding::runner::security::Tools {
     tools
 }
 
-/// The `Tools` an image_scan job needs: only `trivy` is ever spawned.
+/// The `Tools` an `image_scan` job needs: only `trivy` is ever spawned.
 fn image_tools(work: &Path, trivy: &str) -> coding::runner::security::Tools {
     let mut tools = report_tools(work, "exit 0", "exit 1");
     tools.trivy = fake_tool(&work.join(".tools"), "trivy", trivy);
@@ -1452,7 +1452,7 @@ async fn image_scan_maps_trivy_cves_into_findings() {
     assert_eq!(musl.title, "CVE-2026-0002", "a title falls back to the id");
     assert_eq!(musl.severity.as_deref(), Some("low"));
     assert!(musl.fixed_version.is_none());
-    assert!(result.sboms.is_empty());
+    assert!(result.sboms.is_empty(), "an image scan has no sbom report");
 
     // A missing/null Results with exit 0 is a clean scan, not an unreadable one.
     let clean_tools = image_tools(

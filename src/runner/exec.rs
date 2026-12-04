@@ -316,7 +316,7 @@ pub async fn run_in_with(
             cancel,
         )
         .await;
-        return match outcome {
+        let (status, summary) = match outcome {
             crate::runner::reports::Outcome::Reports {
                 checks,
                 sboms,
@@ -326,26 +326,15 @@ pub async fn run_in_with(
             } => {
                 result.checks.extend(checks);
                 result.sboms.extend(sboms);
-                result.status = status;
-                result.summary = summary;
-                result
+                (status, summary)
             }
-            crate::runner::reports::Outcome::Unsupported(summary) => {
-                result.status = Status::Unsupported;
-                result.summary = summary;
-                result
-            }
-            crate::runner::reports::Outcome::TimedOut(summary) => {
-                result.status = Status::Timeout;
-                result.summary = summary;
-                result
-            }
-            crate::runner::reports::Outcome::Cancelled(summary) => {
-                result.status = Status::Cancelled;
-                result.summary = summary;
-                result
-            }
+            crate::runner::reports::Outcome::Unsupported(summary) => (Status::Unsupported, summary),
+            crate::runner::reports::Outcome::TimedOut(summary) => (Status::Timeout, summary),
+            crate::runner::reports::Outcome::Cancelled(summary) => (Status::Cancelled, summary),
         };
+        result.status = status;
+        result.summary = summary;
+        return result;
     }
 
     // The report kinds (`crate_map`, `dependency_upgrade`, `sbom`) have no command plan and read
