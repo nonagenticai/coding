@@ -254,7 +254,7 @@ pub struct SbomReport {
     pub source: Option<String>,
     /// The document format the cataloguer was asked for, e.g. `cyclonedx-json`.
     pub format: String,
-    /// The format specification version (`1.6` for a current CycloneDX document), when stated.
+    /// The format specification version (`1.6` for a current `CycloneDX` document), when stated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spec_version: Option<String>,
     /// The cataloguer's own version when its report states one, else its image name.
@@ -281,6 +281,7 @@ impl SbomReport {
         let count = components.len();
         let mut components = components;
         components.truncate(MAX_SBOM_COMPONENTS);
+        let truncated = count > components.len();
         Self {
             source,
             format,
@@ -288,7 +289,7 @@ impl SbomReport {
             tool,
             components,
             count,
-            truncated: count > components.len(),
+            truncated,
         }
     }
 }
