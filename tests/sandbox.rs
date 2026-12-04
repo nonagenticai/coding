@@ -341,7 +341,8 @@ fn manifest_is_restricted_and_carries_the_spec() {
     assert_eq!(container["volumeMounts"][0]["mountPath"], "/tmp");
     assert_eq!(spec["volumes"][0]["emptyDir"]["sizeLimit"], "8Gi");
 
-    // Per-kind resources: build/test are the larger tier, analyze/scan the smaller one.
+    // Per-kind resources: build/test/check are the largest tier, lint/analyze the 7 GiB tier
+    // (both compile for clippy), and scan is the single-tool default.
     //
     // The CPU *limit* is what cargo actually sees: `available_parallelism()` reports the cgroup
     // quota, so 2 ran at most ~2 rustc jobs on any node. It is raised without raising the
@@ -369,26 +370,27 @@ fn manifest_is_restricted_and_carries_the_spec() {
     assert_eq!(lint["limits"]["cpu"], "4");
     assert_eq!(lint["limits"]["memory"], "7168Mi");
 
+    // `analyze` compiles for clippy, so it shares lint's profile and tier.
+    let analyze = sandbox
+        .pod_manifest("job-analyze", "tenant-a", JobKind::Analyze, &json!({}))
+        .expect("analyze manifest");
+    assert_eq!(analyze["spec"]["runtimeClassName"], "coding-kata-large");
+    let analyze = &analyze["spec"]["containers"][0]["resources"];
+    assert_eq!(analyze["requests"]["memory"], "2Gi");
+    assert_eq!(analyze["limits"]["cpu"], "4");
+    assert_eq!(analyze["limits"]["memory"], "7168Mi");
+
     // Only the single-tool kinds take the small profile, so an isolated 5 ms tool run does not
     // pay for a 9 GiB boot.
-    for kind in [JobKind::Analyze, JobKind::Scan] {
-        let manifest = sandbox
-            .pod_manifest("job-small", "tenant-a", kind, &json!({}))
-            .expect("small manifest");
-        assert_eq!(
-            manifest["spec"]["runtimeClassName"], "coding-kata",
-            "{kind:?}"
-        );
-    }
-
-    let analyze = sandbox
-        .pod_manifest("job-2", "tenant-a", JobKind::Analyze, &json!({}))
-        .expect("analyze manifest");
-    let analyze = &analyze["spec"]["containers"][0]["resources"];
-    assert_eq!(analyze["requests"]["cpu"], "500m");
-    assert_eq!(analyze["requests"]["memory"], "1Gi");
-    assert_eq!(analyze["limits"]["cpu"], "1");
-    assert_eq!(analyze["limits"]["memory"], "2048Mi");
+    let scan = sandbox
+        .pod_manifest("job-scan", "tenant-a", JobKind::Scan, &json!({}))
+        .expect("scan manifest");
+    assert_eq!(scan["spec"]["runtimeClassName"], "coding-kata");
+    let scan = &scan["spec"]["containers"][0]["resources"];
+    assert_eq!(scan["requests"]["cpu"], "500m");
+    assert_eq!(scan["requests"]["memory"], "1Gi");
+    assert_eq!(scan["limits"]["cpu"], "1");
+    assert_eq!(scan["limits"]["memory"], "2048Mi");
 }
 
 #[test]
