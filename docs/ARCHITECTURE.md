@@ -33,8 +33,9 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
   direct `PyPI` dependencies mapped to Rust crates from the compiled-in table, with unknown names
   reported `unmapped` and a tree without `uv.lock` answered `unsupported`), and
   `dependency_upgrade` (direct-dependency outdated lookup: `uv tree --outdated` for a
-  `uv.lock`/`pyproject.toml` tree, `cargo metadata` plus the crates.io sparse index for a
-  `Cargo.lock`/`Cargo.toml` tree; the check fails rather than reporting an empty "current" when
+  `uv.lock` tree, `cargo metadata` plus the crates.io sparse index for a
+  `Cargo.lock` tree; a manifest without a resolved lock is `unsupported`, and the check fails
+  rather than reporting an empty "current" when
   the lookup could not run), `sbom` (a `CycloneDX` catalog of the materialised tree by syft) and
   `image_scan` (trivy over the container image reference in `input.image`; it carries no tree).
 - `JobInput`: exactly one of `source` (single) or `sources` (1–8 named sources, each with its own
