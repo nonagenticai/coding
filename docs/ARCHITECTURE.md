@@ -28,8 +28,9 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
 
 ## Contracts
 
-- `JobKind`: `test`, `lint`, `build`, `check`, `github_op` (worker-side delivery, no Pod), and
-  `parity_openapi` (in-Pod document comparison); the remaining kinds are declared placeholders.
+- `JobKind`: `test`, `lint`, `build`, `check`, `scan`, `analyze`, `github_op` (worker-side
+  delivery, no Pod), and `parity_openapi` (in-Pod document comparison); `crate_map` and
+  `dependency_upgrade` remain declared placeholders and answer `unsupported`.
 - `JobInput`: exactly one of `source` (single) or `sources` (1–8 named sources, each with its own
   `profile`); both together or neither is a 422 `invalid_job_input`.
 - `Source`: `inline` (paths + content, 48 KiB summed), `git` (url, ref, depth), `upload`
@@ -57,6 +58,26 @@ A service that will not start or dies mid-step is exit 3, not a verdict about th
 source's root `openapi.json` and compares them in-process, bounded by document size, `$ref` depth
 and a capped report. It runs inside the Pod on purpose — the documents are untrusted input, and
 the Pod is where untrusted input is parsed. Its marker is the document itself, not a build file.
+
+## Security kinds (`scan`, `analyze`)
+
+Both run in the Pod after the trees materialise, and both are answered by whether the tool
+actually ran and its JSON report parsed — never by the tool's own notion of "found something".
+
+- `scan` is tree-based and ignores `input.profile`: **secrets** with betterleaks (always; the
+  repository's `.betterleaks.toml` when present, else the image's vendored fleet config, with the
+  config's sha256 on the check), **dependencies** by detected manifest (`Cargo.lock` →
+  cargo-audit; `pyproject.toml`/`uv.lock` → `uv export` then pip-audit; `requirements*.txt` →
+  pip-audit directly). An ecosystem with no scanner is a check `unavailable` with a reason.
+- `analyze` detects its language from the tree, not from the profile: `Cargo.toml` → clippy
+  (`--message-format=json`); `pyproject.toml` → ruff `--isolated --select S`; neither →
+  `unsupported` naming what was detected.
+- Findings live on the check (`findings {count, truncated, items}`), bounded at 100 items and by
+  the result-line budget. A scan that ran and found advisories is `succeeded` — green means
+  "the scanner ran", and the summary carries the finding count.
+- A scanner that could not start, or whose report did not parse, is a `failed` check. A job where
+  no scanner could run is `unsupported`. The terminal job status maps the result one-to-one:
+  `unsupported` and `timed_out` are terminal non-passes (see the migration `0004`).
 
 ## Sandbox
 
@@ -97,6 +118,7 @@ used by the client when none is configured. Every store query is tenant-scoped.
 | `worker.rs` | claim → prepare → create → reap → record; concurrency, lease, reapers |
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |
 | `runner/` | the in-Pod executor: materialise, plans, throwaway PG/Redis, result |
+| `runner/security.rs` | `scan`/`analyze`: tree detection, scanner argv, JSON parsers, bounded findings |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |
 | `source_archive.rs` | the gzip-tar packer and the hostile-input validator |

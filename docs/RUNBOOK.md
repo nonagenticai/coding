@@ -88,7 +88,28 @@ external `$ref`, a malformed node), not infrastructure.
 | `unsupported` (exit 2) | the tree lacks the marker its profile needs (`Cargo.toml` / `pyproject.toml`) |
 | exit 3 | a throwaway PostgreSQL/Redis died or never started — infrastructure, not the code |
 | `runner_failed` | the Pod ended without a result line |
-| `timeout` | the job's `timeout_seconds` (default 900) expired; the Pod is reaped |
+| `timeout` / status `timed_out` | the job's `timeout_seconds` (default 900) expired; the Pod is reaped |
+| status `unsupported` | the runner has no plan for this kind or tree (scan/analyze name why); nothing ran |
+| status `failed` | a check failed, or a scanner could not produce a readable report |
+
+## Security scanning (scan / analyze)
+
+`POST /api/jobs` with `kind: scan` runs betterleaks (secrets) and a dependency audit chosen by the
+tree's manifest (cargo-audit for `Cargo.lock`, pip-audit for Python). `kind: analyze` runs clippy
+for a Rust tree and ruff's flake8-bandit rules for a Python one. Findings are on
+`result.checks[].findings`; a green job means the scanner ran, not that the tree is clean.
+
+The capabilities are flags on the worker and are raised only with the image that carries them:
+`CODING_RUNNER_SCAN`, `CODING_RUNNER_ANALYZE`, `CODING_RUNNER_OPTIONS` (the `skip_doc_tests`
+option). The runner image bakes betterleaks 1.10.1, cargo-audit 0.22.2, ruff 0.17.6 and
+pip-audit 2.10.1, all pinned; the fleet betterleaks config is vendored at
+`/opt/betterleaks/fleet.toml`.
+
+**`coding-security` is not deployed, by design.** The service was retired on 2026-11-18 by
+gitops commit `e4dfe96659` (PR #5340, R11), which deleted the Python coding fleet including it;
+its own `ci.yml` has no deploy job. Reinstating it needs a namespace, a VirtualService, an
+ImagePolicy and the workspace/container model its routes assume (`CodingWorkspacesClient`), which
+this service's git-tree jobs do not provide. The scan/analyze kinds above do not depend on it.
 
 ## Compilation cache (sccache)
 

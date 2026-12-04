@@ -25,7 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::domain::{JobKind, Profile};
+use crate::domain::{JobKind, JobStatus, Profile};
 
 /// The `--profile` the caller asked for. `auto` is resolved from the packed tree; the explicit
 /// values exist for the one layout auto cannot decide (a repository that carries both toolchains).
@@ -96,6 +96,8 @@ pub struct CheckArgs {
     /// Which snapshot to pack: the working tree (default), the index, or HEAD.
     pub snapshot: pack::Snapshot,
     pub timeout_seconds: u32,
+    /// `--skip-doc-tests`: the lightweight Rust check plan.
+    pub skip_doc_tests: bool,
     /// Print the job JSON instead of the human verdict.
     pub json: bool,
     /// Pack and print the manifest; upload nothing.
@@ -231,6 +233,11 @@ async fn run_check(args: CheckArgs) -> Result<u8, ClientError> {
     // 2. Ask for one job per gate, all against the SAME uploaded source. The snapshot is packed
     //    and uploaded once; a retried POST carries this gate's idempotency key.
     let mut input = json!({"source": {"kind": "upload", "id": source_id}});
+    if args.skip_doc_tests {
+        // Omitted when false for the same mixed-rollout reason as `profile`: an older runner
+        // image denies unknown fields.
+        input["options"] = json!({"skip_doc_tests": true});
+    }
     if profile != Profile::Rust {
         // Omitted for rust on purpose: rust is the server's default, and a runner image built
         // before profiles existed denies unknown fields, so a Rust job must keep the exact body
@@ -534,6 +541,12 @@ fn created_status(job: &Value) -> String {
         .to_owned()
 }
 
+/// Whether the job's own status is terminal. The domain owns the list: a status the client
+/// forgets here would be polled until the budget runs out.
+fn is_terminal_status(status: &str) -> bool {
+    JobStatus::parse(status).is_some_and(JobStatus::is_terminal)
+}
+
 /// Poll the job until it is terminal, narrating each transition. Returns the final job.
 async fn poll_to_verdict(
     client: &reqwest::Client,
@@ -591,7 +604,7 @@ async fn poll_to_verdict(
                         println!("  [{:>5.1}s] {status}", started.elapsed().as_secs_f32());
                         last.clone_from(&status);
                     }
-                    if matches!(status.as_str(), "succeeded" | "failed" | "cancelled") {
+                    if is_terminal_status(&status) {
                         return Ok(job);
                     }
                 }

@@ -21,6 +21,7 @@ fn spec(kind: JobKind, source: Option<Source>) -> RunnerSpec {
         workspace_id: None,
         deadline_seconds: 120,
         input: JobInput {
+            options: coding::domain::JobOptions::default(),
             source,
             ..Default::default()
         },
@@ -84,7 +85,7 @@ async fn a_kind_without_a_plan_is_unsupported() {
     let work = WorkDir::new("unsupported");
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in(
-        &spec(JobKind::Scan, Some(crate_source(false))),
+        &spec(JobKind::CrateMap, Some(crate_source(false))),
         &mut cancel,
         work.source(),
     )
@@ -710,4 +711,346 @@ async fn a_parity_job_without_its_documents_is_a_failed_check_not_a_crash() {
         "{:?}",
         report.errors
     );
+}
+
+// ── scan / analyze ─────────────────────────────────────────────────────────────────────────
+
+/// Write an executable fixture scanner and return its leaked path (`Tools` holds `'static`).
+fn fake_tool(dir: &Path, name: &str, body: &str) -> &'static str {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).expect("tools dir");
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write tool");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    Box::leak(path.to_string_lossy().into_owned().into_boxed_str())
+}
+
+fn tools_with(
+    work: &Path,
+    betterleaks: &str,
+    cargo_audit: &str,
+    pip_audit: &str,
+    ruff: &str,
+) -> coding::runner::security::Tools {
+    let dir = work.join(".tools");
+    coding::runner::security::Tools {
+        betterleaks: fake_tool(&dir, "betterleaks", betterleaks),
+        cargo: fake_tool(&dir, "cargo-fixture", "echo '{}'; exit 0"),
+        cargo_audit: fake_tool(&dir, "cargo-audit", cargo_audit),
+        pip_audit: fake_tool(&dir, "pip-audit", pip_audit),
+        ruff: fake_tool(&dir, "ruff", ruff),
+        fleet_config: Box::leak(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("images/runner/betterleaks-fleet.toml")
+                .to_string_lossy()
+                .into_owned()
+                .into_boxed_str(),
+        ),
+    }
+}
+
+fn inline_source(files: &[(&str, &str)]) -> Source {
+    Source::Inline {
+        files: files
+            .iter()
+            .map(|(path, text)| InlineFile {
+                path: (*path).to_owned(),
+                text: (*text).to_owned(),
+            })
+            .collect(),
+    }
+}
+
+const SECRET_REPORT: &str = r#"[
+  {"RuleID":"aws-access-token","Description":"AWS Access Token","File":"config.env",
+   "StartLine":2,"Secret":"AKIAIOSFODNN7EXAMPLE"}
+]"#;
+
+#[tokio::test]
+async fn scan_reports_secret() {
+    let work = WorkDir::new("scan-secret");
+    let tools = tools_with(
+        work.source(),
+        &format!("cat <<'EOF'\n{SECRET_REPORT}\nEOF\nexit 0"),
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[("config.env", "aws_access_key_id=AKIAIOSFODNN7EXAMPLE\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let secret = result
+        .checks
+        .iter()
+        .find(|check| check.name == "secret")
+        .expect("a secret check");
+    let findings = secret.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 1);
+    assert_eq!(findings.items[0].id, "aws-access-token");
+    assert!(
+        !serde_json::to_string(&result)
+            .unwrap()
+            .contains("AKIAIOSFODNN7EXAMPLE"),
+        "the secret value must never reach the result"
+    );
+}
+
+#[tokio::test]
+async fn scan_reports_a_rust_advisory() {
+    let work = WorkDir::new("scan-rust");
+    let audit = r#"{"vulnerabilities":{"found":true,"count":1,"list":[{"advisory":{"id":"RUSTSEC-2026-0001","title":"bad crate","severity":"high"},"package":{"name":"bad","version":"1.2.3"}}]}}"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        &format!("cat <<'EOF'\n{audit}\nEOF\nexit 1"),
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[("Cargo.lock", "# generated\nversion = 4\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let deps = result
+        .checks
+        .iter()
+        .find(|check| check.name == "dependencies")
+        .expect("a dependencies check");
+    assert_eq!(deps.status, coding::runner::result::CheckStatus::Passed);
+    assert_eq!(
+        deps.findings.as_ref().unwrap().items[0].id,
+        "RUSTSEC-2026-0001"
+    );
+}
+
+#[tokio::test]
+async fn scan_reports_a_python_advisory() {
+    let work = WorkDir::new("scan-python");
+    let audit = r#"{"dependencies":[{"name":"requests","version":"2.0.0","vulns":[{"id":"GHSA-xxxx","description":"bad"}]}]}"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        &format!("cat <<'EOF'\n{audit}\nEOF\nexit 1"),
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[("requirements.txt", "requests==2.0.0\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let deps = result
+        .checks
+        .iter()
+        .find(|check| check.name == "dependencies")
+        .expect("a dependencies check");
+    assert_eq!(deps.findings.as_ref().unwrap().items[0].id, "GHSA-xxxx");
+}
+
+#[tokio::test]
+async fn scan_records_unavailable_ecosystem() {
+    let work = WorkDir::new("scan-unavailable");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[("package.json", "{\"name\":\"x\"}\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let deps = result
+        .checks
+        .iter()
+        .find(|check| check.name == "dependencies")
+        .expect("a dependencies check");
+    assert_eq!(
+        deps.status,
+        coding::runner::result::CheckStatus::Unavailable
+    );
+    assert!(
+        deps.reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("no dependency scanner")
+    );
+}
+
+#[tokio::test]
+async fn analyze_rust_reports_clippy() {
+    let work = WorkDir::new("analyze-rust");
+    let report = r#"{"reason":"compiler-message","message":{"level":"warning","code":{"code":"clippy::unwrap_used"},"message":"used unwrap","spans":[{"file_name":"src/lib.rs","line_start":3,"is_primary":true}]}}"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    // Point the fixture `cargo` at the canned clippy stream by rewriting its script.
+    std::fs::write(
+        Path::new(tools.cargo),
+        format!("#!/bin/sh\ncat <<'EOF'\n{report}\nEOF\nexit 0\n"),
+    )
+    .expect("rewrite cargo fixture");
+    let source = inline_source(&[("Cargo.toml", "[package]\nname=\"x\"\nversion=\"0.1.0\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Analyze, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let analysis = result
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis")
+        .expect("an analysis check");
+    assert_eq!(
+        analysis.findings.as_ref().unwrap().items[0].id,
+        "clippy::unwrap_used"
+    );
+}
+
+#[tokio::test]
+async fn analyze_python_reports_ruff() {
+    let work = WorkDir::new("analyze-python");
+    let report = r#"[{"code":"S105","message":"hardcoded password","filename":"app.py","location":{"row":7,"column":1}}]"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        &format!("cat <<'EOF'\n{report}\nEOF\nexit 1"),
+    );
+    let source = inline_source(&[("pyproject.toml", "[project]\nname=\"x\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Analyze, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let analysis = result
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis")
+        .expect("an analysis check");
+    assert_eq!(analysis.findings.as_ref().unwrap().items[0].id, "S105");
+}
+
+#[tokio::test]
+async fn analyze_rejects_an_unmarked_tree() {
+    let work = WorkDir::new("analyze-unmarked");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("app.ts", "export const x = 1;\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Analyze, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(result.summary.contains("TypeScript"), "{}", result.summary);
+}
+
+#[tokio::test]
+async fn a_scanner_that_could_not_run_is_never_green() {
+    let work = WorkDir::new("scan-tool-missing");
+    let tools = tools_with(
+        work.source(),
+        "exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    std::fs::remove_file(tools.betterleaks).expect("remove the fixture scanner");
+    let source = inline_source(&[("package.json", "{\"name\":\"x\"}\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(
+        result.status,
+        Status::Failed,
+        "a scanner that never started must not read green: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn lite_check_skips_doctests() {
+    let work = WorkDir::new("lite-check");
+    let lib = "/// ```\n/// assert_eq!(1, 2);\n/// ```\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n        assert_eq!(crate::add(1, 2), 3);\n    }\n}\n";
+    let source = Source::Inline {
+        files: vec![
+            InlineFile {
+                path: "Cargo.toml".to_owned(),
+                text: "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_owned(),
+            },
+            InlineFile {
+                path: "Cargo.lock".to_owned(),
+                text: "# This file is automatically @generated by Cargo.\nversion = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n".to_owned(),
+            },
+            InlineFile {
+                path: "src/lib.rs".to_owned(),
+                text: lib.to_owned(),
+            },
+        ],
+    };
+    let mut spec = spec(JobKind::Check, Some(source));
+    spec.input.options.skip_doc_tests = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result
+        .checks
+        .iter()
+        .map(|check| check.name.as_str())
+        .collect();
+    assert!(!names.contains(&"cargo test --doc"), "{names:?}");
+    assert!(names.contains(&"cargo nextest"), "{names:?}");
 }

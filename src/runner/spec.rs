@@ -374,6 +374,7 @@ mod tests {
             workspace_id: None,
             deadline_seconds: 60,
             input: JobInput {
+                options: crate::domain::JobOptions::default(),
                 source,
                 ..Default::default()
             },
