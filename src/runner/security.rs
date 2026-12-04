@@ -483,24 +483,50 @@ async fn scan_iac(
     }
 }
 
-/// Whether the tree's root carries anything an IaC scanner understands: a `Dockerfile*`, a
-/// compose file, Terraform, a chart or kustomization, or a `k8s/`, `helm/` or `deploy/` directory.
+/// Whether the tree carries anything an IaC scanner understands: a `Dockerfile*`, a compose
+/// file, Terraform, a chart or kustomization, or a `k8s/`, `helm/` or `deploy/` directory.
+///
+/// The walk is recursive because IaC almost never sits at the repository root (this estate's
+/// gitops repo keeps every manifest under `clusters/`). It is bounded by depth and skips the
+/// directories that cannot hold the job's own IaC.
 fn has_iac_markers(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            return matches!(name.as_str(), "k8s" | "helm" | "deploy");
+    const MAX_DEPTH: usize = 8;
+    fn walk(dir: &Path, depth: usize) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
         }
-        let extension = name.rsplit_once('.').map(|(_, extension)| extension);
-        name.starts_with("dockerfile")
-            || (name.starts_with("docker-compose") && matches!(extension, Some("yml" | "yaml")))
-            || name == "chart.yaml"
-            || name == "kustomization.yaml"
-            || extension == Some("tf")
-    })
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if matches!(
+                    name.as_str(),
+                    ".git" | ".worktrees" | "target" | "node_modules" | ".venv" | "venv"
+                ) {
+                    continue;
+                }
+                if matches!(name.as_str(), "k8s" | "helm" | "deploy")
+                    || walk(&entry.path(), depth + 1)
+                {
+                    return true;
+                }
+                continue;
+            }
+            let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+            if name.starts_with("dockerfile")
+                || (name.starts_with("docker-compose") && matches!(extension, Some("yml" | "yaml")))
+                || name == "chart.yaml"
+                || name == "kustomization.yaml"
+                || extension == Some("tf")
+            {
+                return true;
+            }
+        }
+        false
+    }
+    walk(dir, 0)
 }
 
 /// Whether the runner can spawn `program` at all: an absolute fixture path must exist, and a bare
@@ -1667,5 +1693,24 @@ mod tests {
         assert_eq!(bounded.count, MAX_FINDING_ITEMS + 50);
         assert_eq!(bounded.items.len(), MAX_FINDING_ITEMS);
         assert!(bounded.truncated);
+    }
+
+    #[test]
+    fn iac_markers_are_found_below_the_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-iac-markers-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("charts/service/templates")).expect("tree");
+        std::fs::write(dir.join("README.md"), "not IaC").expect("readme");
+        assert!(!has_iac_markers(&dir), "a README is not IaC");
+        std::fs::write(dir.join("charts/service/Chart.yaml"), "apiVersion: v2").expect("chart");
+        assert!(
+            has_iac_markers(&dir),
+            "a chart below the root is IaC the scanner understands"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
