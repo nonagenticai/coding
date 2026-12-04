@@ -155,7 +155,8 @@ async fn wait_terminal(pool: &PgPool, ids: &[String], timeout: Duration) {
     loop {
         let terminal: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM jobs
-             WHERE id::text = ANY($1) AND status IN ('succeeded', 'failed', 'cancelled')",
+             WHERE id::text = ANY($1)
+               AND status IN ('succeeded', 'failed', 'cancelled', 'unsupported', 'timed_out')",
         )
         .bind(ids.to_vec())
         .fetch_one(pool)
