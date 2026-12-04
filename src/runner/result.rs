@@ -212,13 +212,14 @@ impl CrateMapReport {
         mapped.truncate(MAX_CRATE_MAP_ENTRIES);
         let mut unmapped = unmapped;
         unmapped.truncate(MAX_CRATE_MAP_ENTRIES.saturating_sub(mapped.len()));
+        let truncated = count > mapped.len() + unmapped.len();
         Self {
             source,
             map_version,
             mapped,
             unmapped,
             count,
-            truncated: count > mapped.len() + unmapped.len(),
+            truncated,
         }
     }
 }
