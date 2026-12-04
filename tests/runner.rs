@@ -1516,4 +1516,15 @@ async fn image_scan_refuses_the_internal_registry() {
         result.summary
     );
     assert!(result.checks.is_empty());
+
+    // The estate registry is spelled with its port; the host part is what matters.
+    let result = exec::run_in_with(
+        &tools,
+        &image_scan_spec("registry.internal:5000/nonagenticai/coding:1.2.3"),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(result.summary.contains("credentials"), "{}", result.summary);
 }

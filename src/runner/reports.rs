@@ -259,7 +259,9 @@ pub async fn image_scan(
 ) -> Outcome {
     // The estate registry answers only a caller with the cluster's credentials; the runner has
     // none, and its failure would read like a verdict about the image. Refuse, and say why.
-    if image.starts_with("registry.internal/") {
+    // The registry is spelled with a port (`registry.internal:5000`), so match the host part.
+    let registry = image.split('/').next().unwrap_or_default();
+    if registry == "registry.internal" || registry.starts_with("registry.internal:") {
         return Outcome::Unsupported(
             "the estate registry needs credentials this runner does not carry; scan a public \
              image"
