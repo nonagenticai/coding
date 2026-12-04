@@ -29,8 +29,14 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
 ## Contracts
 
 - `JobKind`: `test`, `lint`, `build`, `check`, `scan`, `analyze`, `github_op` (worker-side
-  delivery, no Pod), and `parity_openapi` (in-Pod document comparison); `crate_map` and
-  `dependency_upgrade` remain declared placeholders and answer `unsupported`.
+  delivery, no Pod), `parity_openapi` (in-Pod document comparison), `crate_map` (a Python tree's
+  direct `PyPI` dependencies mapped to Rust crates from the compiled-in table, with unknown names
+  reported `unmapped` and a tree without `uv.lock` answered `unsupported`), and
+  `dependency_upgrade` (direct-dependency outdated lookup: `uv tree --outdated` for a
+  `uv.lock`/`pyproject.toml` tree, `cargo metadata` plus the crates.io sparse index for a
+  `Cargo.lock`/`Cargo.toml` tree; the check fails rather than reporting an empty "current" when
+  the lookup could not run). `sbom` and `image_scan` remain declared placeholders and answer
+  `unsupported`.
 - `JobInput`: exactly one of `source` (single) or `sources` (1–8 named sources, each with its own
   `profile`); both together or neither is a 422 `invalid_job_input`.
 - `Source`: `inline` (paths + content, 48 KiB summed), `git` (url, ref, depth), `upload`

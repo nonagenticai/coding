@@ -84,8 +84,9 @@ impl Drop for WorkDir {
 async fn a_kind_without_a_plan_is_unsupported() {
     let work = WorkDir::new("unsupported");
     let mut cancel = Cancellation::new().expect("signal handler");
+    // `sbom` is a declared placeholder: no command plan, and no report branch either.
     let result = exec::run_in(
-        &spec(JobKind::CrateMap, Some(crate_source(false))),
+        &spec(JobKind::Sbom, Some(crate_source(false))),
         &mut cancel,
         work.source(),
     )
@@ -1054,4 +1055,249 @@ async fn lite_check_skips_doctests() {
         .collect();
     assert!(!names.contains(&"cargo test --doc"), "{names:?}");
     assert!(names.contains(&"cargo nextest"), "{names:?}");
+}
+
+// ── crate_map / dependency_upgrade ────────────────────────────────────────────────────────
+
+/// A `uv.lock` with an editable root, two normal dependencies and one dev-group dependency.
+const UV_LOCK: &str = r#"version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[[package]]
+name = "sample"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "fastapi" },
+    { name = "requests" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[[package]]
+name = "fastapi"
+version = "0.115.0"
+
+[[package]]
+name = "requests"
+version = "2.32.2"
+
+[[package]]
+name = "pytest"
+version = "8.3.0"
+"#;
+
+/// The `Tools` a report job needs: only `uv` and `cargo` are ever spawned.
+fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security::Tools {
+    let dir = work.join(".tools");
+    coding::runner::security::Tools {
+        betterleaks: fake_tool(&dir, "betterleaks", "exit 0"),
+        cargo: fake_tool(&dir, "cargo-fixture", cargo),
+        uv: fake_tool(&dir, "uv", uv),
+        cargo_audit: fake_tool(&dir, "cargo-audit", "exit 0"),
+        pip_audit: fake_tool(&dir, "pip-audit", "exit 0"),
+        ruff: fake_tool(&dir, "ruff", "exit 0"),
+        fleet_config: Box::leak(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("images/runner/betterleaks-fleet.toml")
+                .to_string_lossy()
+                .into_owned()
+                .into_boxed_str(),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn crate_map_maps_direct_pypi_dependencies_from_uv_lock() {
+    let work = WorkDir::new("crate-map");
+    let source = inline_source(&[
+        ("uv.lock", UV_LOCK),
+        (
+            "pyproject.toml",
+            "[project]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(
+        &spec(JobKind::CrateMap, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert!(result.checks.is_empty(), "a map has no checks");
+    let report = result.crate_maps.first().expect("a crate map report");
+    assert_eq!(report.map_version, "2026-11-04.2");
+    assert_eq!(report.count, 3);
+    assert!(report.unmapped.is_empty(), "{:?}", report.unmapped);
+    let fastapi = report
+        .mapped
+        .iter()
+        .find(|mapping| mapping.pypi == "fastapi")
+        .expect("fastapi is mapped");
+    assert_eq!(fastapi.crates, ["axum"]);
+    assert!(!fastapi.dev, "a normal dependency is not dev");
+    assert_eq!(fastapi.version.as_deref(), Some("0.115.0"));
+    let pytest = report
+        .mapped
+        .iter()
+        .find(|mapping| mapping.pypi == "pytest")
+        .expect("pytest is mapped");
+    assert!(pytest.dev, "a group dependency is dev");
+    assert_eq!(pytest.tools, ["cargo-nextest"]);
+    assert!(pytest.crates.is_empty());
+}
+
+#[tokio::test]
+async fn crate_map_reports_unmapped_names_without_guessing() {
+    let work = WorkDir::new("crate-map-unmapped");
+    let lock = r#"version = 1
+revision = 3
+
+[[package]]
+name = "sample"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "My_Internal.Lib" },
+]
+
+[[package]]
+name = "My_Internal.Lib"
+version = "0.4.0"
+"#;
+    let source = inline_source(&[("uv.lock", lock)]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(
+        &spec(JobKind::CrateMap, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.crate_maps.first().expect("a crate map report");
+    assert_eq!(report.count, 1);
+    assert!(
+        report.mapped.is_empty(),
+        "an unknown package is never guessed: {:?}",
+        report.mapped
+    );
+    // The name is reported PEP 503-normalised, the spelling the map would use.
+    assert_eq!(report.unmapped, ["my-internal-lib".to_owned()]);
+}
+
+#[tokio::test]
+async fn crate_map_without_a_lockfile_is_unsupported() {
+    let work = WorkDir::new("crate-map-no-lock");
+    let source = inline_source(&[(
+        "pyproject.toml",
+        "[project]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+    )]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(
+        &spec(JobKind::CrateMap, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(result.summary.contains("uv.lock"), "{}", result.summary);
+    assert!(result.checks.is_empty());
+}
+
+#[tokio::test]
+async fn dependency_upgrade_reports_python_outdated() {
+    let work = WorkDir::new("upgrade-python");
+    let tree = "sample v0.1.0\n\
+                ├── fastapi v0.110.0 (latest: v0.115.0)\n\
+                └── pytest v8.0.0 (group: dev) (latest: v8.3.0)";
+    let tools = report_tools(
+        work.source(),
+        &format!("cat <<'EOF'\n{tree}\nEOF\nexit 0"),
+        "exit 1",
+    );
+    let source = inline_source(&[
+        (
+            "pyproject.toml",
+            "[project]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+        ("uv.lock", UV_LOCK),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::DependencyUpgrade, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks.len(), 1, "{result:?}");
+    let check = &result.checks[0];
+    assert_eq!(check.name, "outdated");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Passed);
+    assert!(result.summary.contains("2 outdated"), "{}", result.summary);
+    let findings = check.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 2);
+    let fastapi = findings
+        .items
+        .iter()
+        .find(|finding| finding.id == "fastapi")
+        .expect("fastapi is outdated");
+    assert_eq!(fastapi.title, "0.110.0 -> 0.115.0");
+    assert_eq!(fastapi.version.as_deref(), Some("0.110.0"));
+    assert_eq!(fastapi.latest_version.as_deref(), Some("0.115.0"));
+    let pytest = findings
+        .items
+        .iter()
+        .find(|finding| finding.id == "pytest")
+        .expect("pytest is outdated");
+    assert_eq!(pytest.latest_version.as_deref(), Some("8.3.0"));
+    // Normal dependencies are listed before dev-group ones.
+    assert_eq!(findings.items[0].id, "fastapi");
+}
+
+#[tokio::test]
+async fn dependency_upgrade_lookup_failure_is_failed() {
+    let work = WorkDir::new("upgrade-lookup-failure");
+    // The workspace resolves `ghost`, but the lock has no version for it: the lookup cannot
+    // name a current version, so the check fails instead of reporting an empty success.
+    let metadata = r#"{"packages":[{"name":"sample","version":"0.1.0","dependencies":[{"name":"ghost","kind":null}]}],"workspace_members":["path+file:///tmp/src#sample@0.1.0"]}"#;
+    let tools = report_tools(
+        work.source(),
+        "exit 1",
+        &format!("cat <<'EOF'\n{metadata}\nEOF\nexit 0"),
+    );
+    let source = inline_source(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nghost = \"1\"\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::DependencyUpgrade, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let check = &result.checks[0];
+    assert_eq!(check.name, "outdated");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Failed);
+    let reason = check.reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("ghost"),
+        "the reason names the package: {reason}"
+    );
 }

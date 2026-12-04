@@ -14,12 +14,15 @@
 //! * **Self-bounded.** The job deadline and SIGTERM (Pod deletion on cancel) both stop the child
 //!   and still produce a result, so a cancelled job is data rather than a missing log.
 
+pub mod crate_map;
 pub mod exec;
 pub mod postgres;
 pub mod redis;
+pub mod reports;
 pub mod result;
 pub mod security;
 pub mod spec;
+pub mod upgrade;
 
 use crate::domain::{JobKind, JobOptions, Profile};
 
