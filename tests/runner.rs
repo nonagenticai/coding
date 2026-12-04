@@ -1149,7 +1149,11 @@ async fn crate_map_maps_direct_pypi_dependencies_from_uv_lock() {
         .expect("pytest is mapped");
     assert!(pytest.dev, "a group dependency is dev");
     assert_eq!(pytest.tools, ["cargo-nextest"]);
-    assert!(pytest.crates.is_empty());
+    assert!(
+        pytest.crates.is_empty(),
+        "pytest maps to a tool, not a crate: {:?}",
+        pytest.crates
+    );
 }
 
 #[tokio::test]
