@@ -211,7 +211,7 @@ async fn scan_secrets(
                     "secret",
                     CheckStatus::Failed,
                     None,
-                    Some(reason),
+                    Some(with_tail(reason, &outcome.tail)),
                     started,
                 )),
             }
@@ -306,6 +306,10 @@ async fn export_requirements(
         &[
             "export",
             "--locked",
+            // pip-audit installs the exported pins into a throwaway venv; hashes and the
+            // project's own editable line are not installable from a requirements file there.
+            "--no-hashes",
+            "--no-emit-project",
             "--format",
             "requirements-txt",
             "--output-file",
@@ -622,7 +626,7 @@ fn classify_report(
                     name,
                     CheckStatus::Failed,
                     None,
-                    Some(reason),
+                    Some(with_tail(reason, &outcome.tail)),
                     started,
                 ),
             }
@@ -647,6 +651,17 @@ fn report_check(
         output_tail: None,
         findings,
         reason: note,
+    }
+}
+
+/// A parse failure's reason, plus the scanner's own last words: an empty report with no
+/// explanation is exactly the evidence hole this service exists to close.
+fn with_tail(reason: String, tail: &str) -> String {
+    let tail = tail.trim();
+    if tail.is_empty() {
+        reason
+    } else {
+        format!("{reason}; scanner said: {}", first_line(tail))
     }
 }
 
@@ -876,6 +891,14 @@ fn parse_clippy(stdout: &str) -> Result<Vec<Finding>, String> {
 mod tests {
     use super::*;
     use crate::runner::result::MAX_FINDING_ITEMS;
+
+    #[test]
+    fn a_parse_failure_keeps_the_scanner_words() {
+        assert_eq!(with_tail("bad json".to_owned(), "  "), "bad json");
+        let reason = with_tail("bad json".to_owned(), "Traceback: boom\nmore");
+        assert!(reason.contains("bad json"), "{reason}");
+        assert!(reason.contains("Traceback: boom"), "{reason}");
+    }
 
     #[test]
     fn a_secret_report_is_parsed_and_a_secret_value_is_not_copied() {
