@@ -1464,20 +1464,19 @@ mod tests {
         }
     }
 
-    /// `lint` is a compile-sized job: it runs `clippy` over the whole workspace, generated code
-    /// included, and `agent`'s lint plan peaks at ~6.1 GiB. Pin the tier so a future refactor
-    /// cannot quietly return it to the 6 GiB Pod the small kata VM OOM-kills.
+    /// `lint` and `analyze` are compile-sized jobs: both run `clippy` over the whole workspace,
+    /// generated code included, and `agent`'s lint plan peaks at ~6.1 GiB. Pin the tier so a
+    /// future refactor cannot quietly return them to the 6 GiB Pod the small kata VM OOM-kills.
     #[test]
-    fn lint_gets_the_large_tier_memory() {
-        let resources = resources_for(JobKind::Lint);
-        assert_eq!(resources["requests"]["memory"], "2Gi");
-        assert_eq!(resources["limits"]["cpu"], "4");
-        assert_eq!(resources["limits"]["memory"], "7168Mi");
+    fn lint_and_analyze_get_the_large_tier_memory() {
+        for kind in [JobKind::Lint, JobKind::Analyze] {
+            let resources = resources_for(kind);
+            assert_eq!(resources["requests"]["memory"], "2Gi");
+            assert_eq!(resources["limits"]["cpu"], "4");
+            assert_eq!(resources["limits"]["memory"], "7168Mi", "{kind:?}");
+        }
         // The single-tool kinds stay where they were.
-        assert_eq!(
-            resources_for(JobKind::Analyze)["limits"]["memory"],
-            "2048Mi"
-        );
+        assert_eq!(resources_for(JobKind::Scan)["limits"]["memory"], "2048Mi");
     }
 
     #[test]
