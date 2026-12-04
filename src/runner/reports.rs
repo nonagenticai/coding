@@ -152,7 +152,7 @@ fn describe_tree(dir: &Path) -> &'static str {
     } else if has_extension(dir, "sh") {
         "a shell tree (no dependency-upgrade lookup for it)"
     } else {
-        "a tree with no uv.lock, pyproject.toml, Cargo.lock or Cargo.toml"
+        "a tree with no resolved uv.lock or Cargo.lock"
     }
 }
 

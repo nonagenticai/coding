@@ -43,20 +43,21 @@ const MAX_TAIL: usize = 2048;
 /// The dependency ecosystem a tree declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ecosystem {
-    /// A tree with a `uv.lock` or `pyproject.toml`.
+    /// A tree with a resolved `uv.lock`.
     Python,
-    /// A tree with a `Cargo.lock` or `Cargo.toml`.
+    /// A tree with a resolved `Cargo.lock`.
     Rust,
 }
 
 impl Ecosystem {
-    /// Detect the ecosystem from the tree's own files. `None` means no lookup is possible here.
+    /// Detect the ecosystem from the tree's own resolved lockfile. `None` means no lookup is
+    /// possible here: a manifest without a lock has no resolved versions to compare.
     #[must_use]
     pub fn detect(dir: &Path) -> Option<Self> {
-        if dir.join("uv.lock").is_file() || dir.join("pyproject.toml").is_file() {
+        if dir.join("uv.lock").is_file() {
             return Some(Self::Python);
         }
-        if dir.join("Cargo.lock").is_file() || dir.join("Cargo.toml").is_file() {
+        if dir.join("Cargo.lock").is_file() {
             return Some(Self::Rust);
         }
         None
@@ -485,9 +486,13 @@ fn direct_dependencies(metadata: &str, lock: &str) -> Result<Vec<(String, String
             .into_iter()
             .flatten()
         {
-            // `kind` is normal (null or absent), `dev` or `build`: all three are direct
-            // dependencies of the repository, so all three get an upgrade hint.
-            let Some(name) = dependency.get("name").and_then(Value::as_str) else {
+            // `name` is the rename in Cargo.toml; `package` is the published crate name. The
+            // lockfile and the crates.io index know the published name only.
+            let Some(name) = dependency
+                .get("package")
+                .and_then(Value::as_str)
+                .or_else(|| dependency.get("name").and_then(Value::as_str))
+            else {
                 continue;
             };
             if !members.contains(name) {
@@ -498,10 +503,15 @@ fn direct_dependencies(metadata: &str, lock: &str) -> Result<Vec<(String, String
     let locked = locked_versions(lock)?;
     let mut direct = Vec::with_capacity(names.len());
     for name in names {
-        let version = locked
-            .get(&name)
-            .ok_or_else(|| format!("Cargo.lock has no resolved version for `{name}`"))?;
-        direct.push((name, version.clone()));
+        let Some(resolved) = locked.get(&name) else {
+            return Err(format!("Cargo.lock has no resolved version for `{name}`"));
+        };
+        // A path or git dependency is not a crates.io release: there is no newer index version
+        // to point at, so it is not an upgrade candidate.
+        if !resolved.crates_io {
+            continue;
+        }
+        direct.push((name, resolved.version.clone()));
     }
     Ok(direct)
 }
@@ -529,33 +539,53 @@ struct CargoLock {
 struct LockedCargoPackage {
     name: String,
     version: String,
+    /// Present for registry and git dependencies; absent for path dependencies.
+    #[serde(default)]
+    source: Option<String>,
+}
+
+/// One resolved version, and whether it came from crates.io.
+struct ResolvedVersion {
+    version: String,
+    crates_io: bool,
 }
 
 /// The version `Cargo.lock` resolved for each package.
 ///
 /// A name locked at several versions keeps the highest, so the report never claims a package is
 /// current while one of its locked versions is not.
-fn locked_versions(text: &str) -> Result<BTreeMap<String, String>, String> {
+fn locked_versions(text: &str) -> Result<BTreeMap<String, ResolvedVersion>, String> {
     let lock: CargoLock =
         toml::from_str(text).map_err(|err| format!("Cargo.lock could not be read: {err}"))?;
-    let mut versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut versions: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
     for package in lock.package {
+        let crates_io = package.source.as_deref().is_some_and(|source| {
+            source.starts_with("registry+https://github.com/rust-lang/crates.io-index")
+        });
         versions
             .entry(package.name)
             .or_default()
-            .push(package.version);
+            .push((package.version, crates_io));
     }
     Ok(versions
         .into_iter()
         .map(|(name, versions)| {
             let highest = versions
                 .into_iter()
-                .max_by(|a, b| match (Version::parse(a), Version::parse(b)) {
-                    (Ok(a), Ok(b)) => a.cmp(&b),
-                    _ => a.cmp(b),
-                })
-                .unwrap_or_default();
-            (name, highest)
+                .max_by(
+                    |(a, _), (b, _)| match (Version::parse(a), Version::parse(b)) {
+                        (Ok(a), Ok(b)) => a.cmp(&b),
+                        _ => a.cmp(b),
+                    },
+                )
+                .unwrap_or_else(|| (String::new(), false));
+            (
+                name,
+                ResolvedVersion {
+                    version: highest.0,
+                    crates_io: highest.1,
+                },
+            )
         })
         .collect())
 }
@@ -762,5 +792,60 @@ mod tests {
         );
         assert!(parse_uv_tree("").is_err(), "no tree is never a pass");
         assert!(parse_uv_tree("error: no solution").is_err());
+    }
+
+    #[test]
+    fn direct_dependencies_use_the_published_package_name() {
+        // A renamed dependency: `name` is the local alias, `package` is the crates.io crate.
+        let metadata = r#"{"packages":[{"name":"sample","version":"0.1.0",
+            "dependencies":[{"name":"alias","package":"real-crate","kind":null}]}],
+            "workspace_members":["path+file:///tmp/src#sample@0.1.0"]}"#;
+        let lock = concat!(
+            "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n\n",
+            "[[package]]\nname = \"real-crate\"\nversion = \"1.2.3\"\n",
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+        );
+        let direct = direct_dependencies(metadata, lock).expect("parses");
+        assert_eq!(direct, vec![("real-crate".to_owned(), "1.2.3".to_owned())]);
+    }
+
+    #[test]
+    fn direct_dependencies_skip_path_and_git_sources() {
+        let metadata = r#"{"packages":[{"name":"sample","version":"0.1.0",
+            "dependencies":[
+                {"name":"local","kind":null},
+                {"name":"from-git","kind":null},
+                {"name":"from-index","kind":null}]}],
+            "workspace_members":["path+file:///tmp/src#sample@0.1.0"]}"#;
+        let lock = concat!(
+            "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n\n",
+            "[[package]]\nname = \"local\"\nversion = \"0.1.0\"\n\n",
+            "[[package]]\nname = \"from-git\"\nversion = \"2.0.0\"\n",
+            "source = \"git+https://example.invalid/repo?rev=abc\"\n\n",
+            "[[package]]\nname = \"from-index\"\nversion = \"3.0.0\"\n",
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+        );
+        let direct = direct_dependencies(metadata, lock).expect("parses");
+        assert_eq!(direct, vec![("from-index".to_owned(), "3.0.0".to_owned())]);
+    }
+
+    #[test]
+    fn ecosystem_detection_needs_a_resolved_lockfile() {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-upgrade-detect-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("pyproject.toml"), "").expect("manifest");
+        std::fs::write(dir.join("Cargo.toml"), "").expect("manifest");
+        assert_eq!(Ecosystem::detect(&dir), None, "a manifest is not a lock");
+        std::fs::write(dir.join("uv.lock"), "").expect("python lock");
+        assert_eq!(Ecosystem::detect(&dir), Some(Ecosystem::Python));
+        let _ = std::fs::remove_file(dir.join("uv.lock"));
+        std::fs::write(dir.join("Cargo.lock"), "").expect("rust lock");
+        assert_eq!(Ecosystem::detect(&dir), Some(Ecosystem::Rust));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
