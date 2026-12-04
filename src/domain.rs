@@ -1117,7 +1117,14 @@ mod tests {
 
     #[test]
     fn test_lint_build_require_a_source() {
-        for kind in [JobKind::Test, JobKind::Lint, JobKind::Build, JobKind::Check] {
+        for kind in [
+            JobKind::Test,
+            JobKind::Lint,
+            JobKind::Build,
+            JobKind::Check,
+            JobKind::Scan,
+            JobKind::Analyze,
+        ] {
             let error = reject(&JobInput::default(), kind);
             assert_eq!(error.code, "invalid_job_input");
             assert_eq!(
@@ -1130,8 +1137,6 @@ mod tests {
         }
         // Every other kind runs without code, so a source is optional there.
         for kind in [
-            JobKind::Analyze,
-            JobKind::Scan,
             JobKind::DependencyUpgrade,
             JobKind::CrateMap,
             JobKind::ParitySchema,
