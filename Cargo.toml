@@ -46,7 +46,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # `toml` parses uv.lock / Cargo.lock and the compiled-in PyPI→crate table;
 # `semver` orders crates.io releases for the outdated lookup.
-toml = "0.9"
+toml = "1.2"
 semver = "1"
 tower-http = { version = "0.7.1", features = ["trace"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
