@@ -87,8 +87,9 @@ pub enum CheckStatus {
     Passed,
     /// Non-zero exit status, or a scanner that could not produce a readable report.
     Failed,
-    /// This check does not apply here (no dependency scanner for the tree's ecosystem). The
-    /// reason is on [`Check::reason`]. An unavailable check never decides the verdict by itself.
+    /// This check did not run: no scanner applies here (no dependency scanner for the tree's
+    /// ecosystem), or the runner image lacks the tool or interpreter it needs. The reason is on
+    /// [`Check::reason`]. An unavailable check never decides the verdict by itself.
     Unavailable,
 }
 

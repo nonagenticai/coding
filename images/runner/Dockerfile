@@ -223,13 +223,17 @@ COPY --from=trivy /out/trivy /usr/local/bin/trivy
 COPY --from=syft /out/syft /usr/local/bin/syft
 COPY --from=semgrep-rules /out/semgrep-rules /opt/semgrep-rules
 
-# The Python profile's toolchain: uv (the public archetype's version) and one CPython it manages.
-# The interpreter is read-only here and `coding-runner` points uv at it
-# (UV_PYTHON_INSTALL_DIR) with downloads off, so a job cannot fetch another interpreter into its
-# 8 GiB scratch; a repository that pins a different Python version fails with uv's own message.
+# The Python profile's toolchain: uv (the public archetype's version) and the CPythons it manages.
+# 3.14 is the runner's own (the analyzers and the audit venv run under it); 3.12 serves a target
+# repository that pins `>=3.12,<3.13`. The interpreters are read-only here and `coding-runner`
+# points uv at them (UV_PYTHON_INSTALL_DIR) with downloads off, so a job cannot fetch another
+# interpreter into its 8 GiB scratch; a repository that pins a version the image does not carry
+# fails with uv's own message. Measured 2026-12-12: a `>=3.12,<3.13` tree failed the dependency
+# export with "No interpreter found for Python ==3.12.*" when only 3.14 was installed.
 COPY --from=ghcr.io/astral-sh/uv:0.13.7 /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
-RUN uv python install 3.14
+RUN uv python install 3.14 \
+    && uv python install 3.12
 
 # The analyzers are baked, never resolved from the scanned tree: `uv run ruff` would build the
 # untrusted project's environment, and a repository that does not pin ruff would fetch it at job
@@ -262,7 +266,9 @@ RUN /opt/cargo/bin/rustc --version \
     && /opt/cargo/bin/cargo clippy --version \
     && uv --version \
     && uv python find 3.14 \
+    && uv python find 3.12 \
     && uv run --no-project python -V \
+    && uv run --no-project --python 3.12 python -V \
     && initdb --version \
     && pg_ctl --version \
     && redis-server --version \
