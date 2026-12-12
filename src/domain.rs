@@ -42,6 +42,10 @@ pub enum JobKind {
     ParityBehaviour,
     /// Rewrite parity: latency/throughput comparison.
     ParityPerf,
+    /// Return a branch's pinned tree: sorted `{path, blob_sha}` entries, capped.
+    RepoTree,
+    /// Return one file's exact UTF-8 text at a full commit, with its blob sha and sha256.
+    RepoFile,
 }
 
 impl JobKind {
@@ -64,6 +68,8 @@ impl JobKind {
             Self::ParitySchema => "parity_schema",
             Self::ParityBehaviour => "parity_behaviour",
             Self::ParityPerf => "parity_perf",
+            Self::RepoTree => "repo_tree",
+            Self::RepoFile => "repo_file",
         }
     }
 
@@ -87,6 +93,8 @@ impl JobKind {
             "parity_schema" => Self::ParitySchema,
             "parity_behaviour" => Self::ParityBehaviour,
             "parity_perf" => Self::ParityPerf,
+            "repo_tree" => Self::RepoTree,
+            "repo_file" => Self::RepoFile,
             _ => return None,
         })
     }
@@ -297,10 +305,52 @@ pub struct JobInput {
     /// (the fixture convention); the runner reads them from the materialised trees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parity: Option<ParitySpec>,
+    /// What a `repo_tree` or `repo_file` job reads. Only those two kinds set it: the WORKER reads
+    /// the repository with the App's installation token, so no Pod is spawned and no source tree
+    /// is materialised. Omitted when absent, for the same mixed-rollout reason as `profile`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<ReadSpec>,
     /// Plan options for this job. Omitted when default, for the same mixed-rollout reason as
     /// `profile`.
     #[serde(default, skip_serializing_if = "JobOptions::is_default")]
     pub options: JobOptions,
+}
+
+/// How many tree entries a read returns when the request does not say.
+pub const DEFAULT_READ_LIMIT: u32 = 5_000;
+/// The largest tree entry count a read may ask for.
+pub const MAX_READ_LIMIT: u32 = 20_000;
+/// A file read is bounded well below the contents API's own limit, so one job returns one file.
+pub const MAX_READ_FILE_BYTES: usize = 512 * 1024;
+
+/// What a `repo_tree` or `repo_file` job reads. Closed and deny-unknown: a caller cannot smuggle a
+/// field this contract does not name into the stored jsonb.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadSpec {
+    /// The repository to read, `owner/name` on github.com.
+    pub repo: String,
+    /// The ref to read: a branch or tag for `repo_tree`, a full 40-hex commit for `repo_file`.
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    /// The file path for `repo_file`; relative to the repository root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Restrict a `repo_tree` to the entries under this relative path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// The most tree entries to return; default [`DEFAULT_READ_LIMIT`], at most
+    /// [`MAX_READ_LIMIT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+impl ReadSpec {
+    /// The effective entry cap: the request's limit, or the default.
+    #[must_use]
+    pub fn limit(&self) -> u32 {
+        self.limit.unwrap_or(DEFAULT_READ_LIMIT).min(MAX_READ_LIMIT)
+    }
 }
 
 /// The parity contract for one `parity_openapi` job.
@@ -468,12 +518,20 @@ fn validate_output(output: &OutputSpec) -> Result<(), InputError> {
 }
 
 fn validate_output_repo(repo: &str) -> Result<(), InputError> {
+    validate_repo_shape("output.repo", repo)
+}
+
+/// The `owner/name` shape a GitHub repository must have, shared by a delivery's target and a
+/// read's source. `field` names the offending field in the error.
+fn validate_repo_shape(field: &str, repo: &str) -> Result<(), InputError> {
     let mut parts = repo.split('/');
     let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
-        return Err(InputError::new("output.repo must be exactly `owner/name`"));
+        return Err(InputError::new(format!(
+            "{field} must be exactly `owner/name`"
+        )));
     };
     if repo.len() > MAX_OUTPUT_REPO_BYTES || repo.contains("..") {
-        return Err(InputError::new("output.repo is malformed"));
+        return Err(InputError::new(format!("{field} is malformed")));
     }
     // GitHub *logins* are alphanumeric + hyphen, 1..=39, and may not begin or end with a
     // hyphen (no dots or underscores). Repository names additionally allow `.` and `_` — and a
@@ -493,10 +551,10 @@ fn validate_output_repo(repo: &str) -> Result<(), InputError> {
         && name != "."
         && name != "..";
     if !owner_ok || !name_ok {
-        return Err(InputError::new(
-            "output.repo must be `owner/name`: the owner is a GitHub login (1..=39 alphanumeric/\
-             hyphen, no leading or trailing hyphen) and the name is 1..=100 of [A-Za-z0-9._-]",
-        ));
+        return Err(InputError::new(format!(
+            "{field} must be `owner/name`: the owner is a GitHub login (1..=39 alphanumeric/\
+             hyphen, no leading or trailing hyphen) and the name is 1..=100 of [A-Za-z0-9._-]"
+        )));
     }
     Ok(())
 }
@@ -617,6 +675,53 @@ fn needs_source(kind: JobKind) -> bool {
     )
 }
 
+/// The two kinds that read a repository through the App instead of running a source tree.
+fn is_read_kind(kind: JobKind) -> bool {
+    matches!(kind, JobKind::RepoTree | JobKind::RepoFile)
+}
+
+/// Why a [`ReadSpec`] was refused. A branch is a moving ref, so `repo_file` demands a full commit;
+/// a `repo_tree` accepts a branch and reports the commit it pinned.
+fn validate_read(read: &ReadSpec, kind: JobKind) -> Result<(), InputError> {
+    validate_repo_shape("input.read.repo", &read.repo)?;
+    if read.git_ref.is_empty() || read.git_ref.len() > 255 {
+        return Err(InputError::new("input.read.ref must be 1..=255 characters"));
+    }
+    if kind == JobKind::RepoFile {
+        let is_commit =
+            read.git_ref.len() == 40 && read.git_ref.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_commit {
+            return Err(InputError::new(
+                "kind repo_file requires input.read.ref to be a full 40-hex commit: a branch is \
+                 a moving ref, so it is refused",
+            ));
+        }
+        let Some(path) = &read.path else {
+            return Err(InputError::new(
+                "kind repo_file requires input.read.path: the file to return",
+            ));
+        };
+        validate_path(path)?;
+    } else {
+        // repo_tree: a branch or tag. The same git-ref grammar a delivery's base uses.
+        validate_output_ref("input.read.ref", &read.git_ref)?;
+        if let Some(path) = &read.path {
+            validate_path(path)?;
+        }
+    }
+    if let Some(prefix) = &read.prefix {
+        validate_path(prefix)?;
+    }
+    if let Some(limit) = read.limit
+        && (limit == 0 || limit > MAX_READ_LIMIT)
+    {
+        return Err(InputError::new(format!(
+            "input.read.limit must be 1..={MAX_READ_LIMIT}"
+        )));
+    }
+    Ok(())
+}
+
 impl JobInput {
     /// Enforce the input contract for `kind`: a source is required for the kinds that run code,
     /// and every source that is present must be materialisable.
@@ -654,6 +759,14 @@ impl JobInput {
         } else if self.output.is_some() {
             return Err(InputError::new(format!(
                 "kind {} must not set input.output; only github_op delivers",
+                kind.as_str()
+            )));
+        }
+        if is_read_kind(kind) {
+            self.validate_read_kind(kind)?;
+        } else if self.read.is_some() {
+            return Err(InputError::new(format!(
+                "kind {} must not set input.read; only repo_tree and repo_file read a repository",
                 kind.as_str()
             )));
         }
@@ -710,6 +823,23 @@ impl JobInput {
             )));
         }
         Ok(())
+    }
+
+    /// The read requirements: a `read` body, no source tree, and a valid [`ReadSpec`].
+    fn validate_read_kind(&self, kind: JobKind) -> Result<(), InputError> {
+        let Some(read) = &self.read else {
+            return Err(InputError::new(format!(
+                "kind {} requires input.read {{repo, ref}}: there is nothing to read without it",
+                kind.as_str()
+            )));
+        };
+        if self.source.is_some() || !self.sources.is_empty() {
+            return Err(InputError::new(format!(
+                "kind {} reads a repository: input.source and input.sources must be omitted",
+                kind.as_str()
+            )));
+        }
+        validate_read(read, kind)
     }
 
     /// Every upload id this input references, in whichever form it uses.
@@ -1125,6 +1255,7 @@ mod tests {
 
     fn inline(files: &[(&str, &str)]) -> JobInput {
         JobInput {
+            read: None,
             options: JobOptions::default(),
             profile: Profile::Rust,
             output: None,
@@ -1145,6 +1276,7 @@ mod tests {
 
     fn git(url: &str, git_ref: &str) -> JobInput {
         JobInput {
+            read: None,
             options: JobOptions::default(),
             profile: Profile::Rust,
             output: None,
@@ -1373,6 +1505,7 @@ mod tests {
     fn git_depth_is_bounded() {
         for depth in [0u32, 1001] {
             let input = JobInput {
+                read: None,
                 options: JobOptions::default(),
                 profile: Profile::Rust,
                 output: None,
@@ -1394,6 +1527,7 @@ mod tests {
 
     fn upload(id: &str) -> JobInput {
         JobInput {
+            read: None,
             options: JobOptions::default(),
             profile: Profile::Rust,
             output: None,
@@ -1421,6 +1555,7 @@ mod tests {
 
     fn deliver(output_spec: Option<OutputSpec>, source: Option<Source>) -> JobInput {
         JobInput {
+            read: None,
             options: JobOptions::default(),
             profile: Profile::Rust,
             output: output_spec,
@@ -1557,6 +1692,7 @@ mod tests {
 
     fn parity_job(spec: Option<ParitySpec>, list: Vec<NamedSource>) -> JobInput {
         JobInput {
+            read: None,
             options: JobOptions::default(),
             profile: Profile::Rust,
             output: None,
@@ -1724,6 +1860,7 @@ mod tests {
     #[test]
     fn a_client_cannot_supply_a_git_token() {
         let input = JobInput {
+            read: None,
             options: JobOptions::default(),
             profile: Profile::Rust,
             output: None,
@@ -1800,6 +1937,7 @@ mod tests {
 
     fn sources(list: Vec<NamedSource>) -> JobInput {
         JobInput {
+            read: None,
             options: JobOptions::default(),
             profile: Profile::Rust,
             output: None,

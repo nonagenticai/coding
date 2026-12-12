@@ -11,6 +11,7 @@ pub mod domain;
 pub mod error;
 pub mod github_app;
 pub mod parity;
+pub mod read;
 pub mod routes;
 pub mod runner;
 pub mod sandbox;
@@ -36,6 +37,10 @@ pub struct AppState {
     /// in-cluster callers that have no trusted edge in front of them (conveyor). Unset is
     /// fail-closed: a missing header is 401.
     pub default_tenant: Option<String>,
+    /// `CODING_OUTPUT_REPOS`, resolved once at startup: the repositories a read job may read. The
+    /// worker re-reads the same variable at claim time, so a read is refused at the earliest
+    /// point that can answer without a Pod.
+    pub output_repos: Vec<String>,
 }
 
 /// Document-level `OpenAPI` metadata. `info` (title, version, description) comes from

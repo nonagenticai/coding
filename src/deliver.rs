@@ -447,13 +447,25 @@ fn output_allowlist() -> Result<Vec<String>, JobError> {
     allowlist_from(&std::env::var(OUTPUT_REPOS_ENV).unwrap_or_default())
 }
 
-fn allowlist_from(raw: &str) -> Result<Vec<String>, JobError> {
-    let repos: Vec<String> = raw
-        .split([',', ' '])
+/// The configured repository allowlist (`CODING_OUTPUT_REPOS`), empty when unset.
+///
+/// The serve role resolves this once at startup so a read job can be refused at create time; the
+/// worker reads it again at claim time, so both roles answer from the same variable.
+#[must_use]
+pub fn configured_output_repos() -> Vec<String> {
+    parse_allowlist(&std::env::var(OUTPUT_REPOS_ENV).unwrap_or_default())
+}
+
+fn parse_allowlist(raw: &str) -> Vec<String> {
+    raw.split([',', ' '])
         .map(str::trim)
         .filter(|repo| !repo.is_empty())
         .map(str::to_owned)
-        .collect();
+        .collect()
+}
+
+fn allowlist_from(raw: &str) -> Result<Vec<String>, JobError> {
+    let repos = parse_allowlist(raw);
     if repos.is_empty() {
         return Err(JobError {
             code: "output_not_configured".to_owned(),
@@ -565,9 +577,9 @@ fn is_executable(_meta: &std::fs::Metadata) -> bool {
 
 /// One GitHub API answer. Transport and parse failures are `Err`; every HTTP status is `Ok` so
 /// the caller decides which statuses are meaningful (404 for the repo, 422 for a taken branch).
-struct Github {
-    status: StatusCode,
-    body: Value,
+pub(crate) struct Github {
+    pub(crate) status: StatusCode,
+    pub(crate) body: Value,
     /// `Retry-After` as GitHub sent it, for the retrying caller.
     retry_after: Option<Duration>,
     /// `403` with the primary rate limit at zero: retry later, not never.
@@ -636,7 +648,13 @@ async fn github_once(
 /// One GitHub call, retried a bounded number of times on a transport failure, a 5xx, a 429 or an
 /// exhausted rate limit. Only use this for requests whose repetition is safe; the PR create uses
 /// [`github_once`] and its own lookup, because a retried POST can open a second PR.
-async fn github(
+///
+/// # Errors
+///
+/// `JobError` with `github_api_error` when the request cannot be sent at all, or when the last
+/// attempt still fails. Every HTTP status, including an error status, returns `Ok` so the caller
+/// decides which statuses are meaningful.
+pub(crate) async fn github(
     client: &reqwest::Client,
     api: &str,
     token: &str,
@@ -709,7 +727,7 @@ fn ensure_time(deadline: tokio::time::Instant) -> Result<(), JobError> {
     Ok(())
 }
 
-fn github_failed(status: StatusCode, body: &Value, path: &str) -> JobError {
+pub(crate) fn github_failed(status: StatusCode, body: &Value, path: &str) -> JobError {
     JobError {
         code: "github_api_error".to_owned(),
         message: format!(

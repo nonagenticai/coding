@@ -973,3 +973,289 @@ async fn fail_job_maps_a_timeout_to_timed_out() {
     assert_eq!(row.0, "timed_out");
     db.finish().await;
 }
+
+/// `repo_tree`/`repo_file` read executor against a stub GitHub API. No database, no Pod. The stub
+/// records every request, so the tests assert what was asked, not only what came back.
+mod read_executor {
+    use std::sync::{Arc, Mutex};
+
+    use axum::Json;
+    use axum::Router;
+    use axum::extract::{Request, State};
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use serde_json::{Value, json};
+
+    use coding::github_app::GitHubApp;
+    use coding::read::execute_with_allowlist;
+    use coding::source_archive::sha256_hex;
+    use coding::store::{JobClaim, LeaseOwner};
+
+    const REPO: &str = "fixture/read";
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const FILE_TEXT: &str = "[package]\nname = \"x\"\n";
+
+    #[derive(Clone, Default)]
+    struct Stub {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn serve(stub: Stub) -> String {
+        let app = Router::new().fallback(api).with_state(stub);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let address = listener.local_addr().expect("stub address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{address}")
+    }
+
+    async fn api(State(stub): State<Stub>, request: Request) -> Response {
+        let method = request.method().clone();
+        let path = request.uri().path().to_owned();
+        let query = request.uri().query().unwrap_or_default().to_owned();
+        stub.seen
+            .lock()
+            .expect("stub lock")
+            .push(format!("{method} {path}?{query}"));
+
+        if path.starts_with("/app/installations/") {
+            return Json(json!({"token": "ghs_read"})).into_response();
+        }
+        match path.as_str() {
+            p if p == format!("/repos/{REPO}/commits/main") => {
+                Json(json!({"sha": "tree-commit"})).into_response()
+            }
+            p if p == format!("/repos/{REPO}/commits/{COMMIT}") => {
+                Json(json!({"sha": COMMIT})).into_response()
+            }
+            p if p == format!("/repos/{REPO}/git/commits/tree-commit") => {
+                Json(json!({"tree": {"sha": "tree-sha"}})).into_response()
+            }
+            p if p == format!("/repos/{REPO}/git/trees/tree-sha") => Json(json!({
+                // Deliberately out of order, with a directory entry that must be filtered out.
+                "tree": [
+                    {"path": "src/b.rs", "type": "blob", "sha": "blob-b"},
+                    {"path": "src/a.rs", "type": "blob", "sha": "blob-a"},
+                    {"path": "Cargo.toml", "type": "blob", "sha": "blob-cargo"},
+                    {"path": "src", "type": "tree", "sha": "tree-src"},
+                ],
+                "truncated": false,
+            }))
+            .into_response(),
+            p if p == format!("/repos/{REPO}/contents/Cargo.toml") => Json(json!({
+                "type": "file",
+                "sha": "blob-cargo",
+                "size": FILE_TEXT.len(),
+                "encoding": "base64",
+                "content": b64(FILE_TEXT.as_bytes()),
+            }))
+            .into_response(),
+            p if p == format!("/repos/{REPO}/contents/too-big.txt") => Json(json!({
+                "type": "file",
+                "sha": "blob-big",
+                "size": 600_000,
+                "encoding": "base64",
+                "content": b64(b"x"),
+            }))
+            .into_response(),
+            p if p == format!("/repos/{REPO}/contents/binary.bin") => Json(json!({
+                "type": "file",
+                "sha": "blob-bin",
+                "size": 2,
+                "encoding": "base64",
+                "content": b64(&[0xff, 0xfe]),
+            }))
+            .into_response(),
+            p if p == format!("/repos/{REPO}/contents/forbidden.txt") => {
+                StatusCode::FORBIDDEN.into_response()
+            }
+            _ => (StatusCode::NOT_FOUND, format!("unexpected {method} {path}")).into_response(),
+        }
+    }
+
+    fn b64(data: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+        for chunk in data.chunks(3) {
+            let first = u32::from(chunk[0]);
+            let second = chunk.get(1).map_or(0, |byte| u32::from(*byte));
+            let third = chunk.get(2).map_or(0, |byte| u32::from(*byte));
+            let triple = (first << 16) | (second << 8) | third;
+            out.push(char::from(ALPHABET[slot(triple >> 18)]));
+            out.push(char::from(ALPHABET[slot(triple >> 12)]));
+            out.push(if chunk.len() > 1 {
+                char::from(ALPHABET[slot(triple >> 6)])
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                char::from(ALPHABET[slot(triple)])
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn slot(triple_shifted: u32) -> usize {
+        usize::try_from(triple_shifted & 0x3f).expect("a 6-bit slot")
+    }
+
+    fn claim(kind: coding::domain::JobKind, read: &Value) -> JobClaim {
+        JobClaim {
+            id: "00000000-0000-0000-0000-000000000053".to_owned(),
+            tenant_id: "read-test".to_owned(),
+            kind,
+            workspace_id: None,
+            input: json!({ "read": read }),
+            timeout_seconds: 60,
+            attempts: 1,
+            lease_owner: LeaseOwner::new("test-worker/read"),
+        }
+    }
+
+    async fn run(
+        api: &str,
+        kind: coding::domain::JobKind,
+        read: &Value,
+    ) -> Result<Value, coding::domain::JobError> {
+        let app = GitHubApp::with_signer("1", "2", api, |_| Ok(vec![1u8; 256]));
+        execute_with_allowlist(Some(&app), claim(kind, read), &[REPO.to_owned()]).await
+    }
+
+    fn repo_requests(stub: &Stub) -> Vec<String> {
+        stub.seen
+            .lock()
+            .expect("stub lock")
+            .iter()
+            .filter(|line| line.contains("/repos/"))
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn tree_is_pinned_sorted_and_capped() {
+        let stub = Stub::default();
+        let api = serve(stub.clone()).await;
+        let result = run(
+            &api,
+            coding::domain::JobKind::RepoTree,
+            &json!({"repo": REPO, "ref": "main", "limit": 2}),
+        )
+        .await
+        .expect("the tree read succeeds");
+
+        // The commit the branch pinned, not the branch name.
+        assert_eq!(result["commit"], "tree-commit", "{result}");
+        // Sorted, capped at the limit, with the directory entry filtered out.
+        assert_eq!(
+            result["entries"].as_array().map(Vec::len),
+            Some(2),
+            "{result}"
+        );
+        assert_eq!(result["entries"][0]["path"], "Cargo.toml", "{result}");
+        assert_eq!(result["entries"][0]["blob_sha"], "blob-cargo", "{result}");
+        assert_eq!(result["entries"][1]["path"], "src/a.rs", "{result}");
+        assert_eq!(result["total"], 3, "{result}");
+        assert_eq!(
+            result["truncated"], true,
+            "the cap must name the truncation"
+        );
+
+        // The stub saw exactly the three requests the design names, in order.
+        assert_eq!(
+            repo_requests(&stub),
+            vec![
+                format!("GET /repos/{REPO}/commits/main?"),
+                format!("GET /repos/{REPO}/git/commits/tree-commit?"),
+                format!("GET /repos/{REPO}/git/trees/tree-sha?recursive=1"),
+            ]
+        );
+
+        // A prefix filters the entries to the subtree.
+        let prefixed = run(
+            &api,
+            coding::domain::JobKind::RepoTree,
+            &json!({"repo": REPO, "ref": "main", "prefix": "src"}),
+        )
+        .await
+        .expect("the prefixed tree read succeeds");
+        let paths: Vec<&str> = prefixed["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|entry| entry["path"].as_str())
+            .collect();
+        assert_eq!(paths, vec!["src/a.rs", "src/b.rs"], "{prefixed}");
+        assert_eq!(prefixed["total"], 2, "{prefixed}");
+    }
+
+    #[tokio::test]
+    async fn file_read_is_exact_and_bounded() {
+        let stub = Stub::default();
+        let api = serve(stub.clone()).await;
+
+        let result = run(
+            &api,
+            coding::domain::JobKind::RepoFile,
+            &json!({"repo": REPO, "ref": COMMIT, "path": "Cargo.toml"}),
+        )
+        .await
+        .expect("the file read succeeds");
+        assert_eq!(result["commit"], COMMIT, "{result}");
+        assert_eq!(result["path"], "Cargo.toml", "{result}");
+        assert_eq!(result["blob_sha"], "blob-cargo", "{result}");
+        assert_eq!(result["content"], FILE_TEXT, "{result}");
+        assert_eq!(
+            result["content_sha256"],
+            sha256_hex(FILE_TEXT.as_bytes()),
+            "{result}"
+        );
+        assert_eq!(
+            result["bytes"],
+            u64::try_from(FILE_TEXT.len()).expect("length"),
+            "{result}"
+        );
+        assert_eq!(
+            repo_requests(&stub),
+            vec![
+                format!("GET /repos/{REPO}/commits/{COMMIT}?"),
+                format!("GET /repos/{REPO}/contents/Cargo.toml?ref={COMMIT}"),
+            ]
+        );
+
+        // A file over the 512 KiB cap is refused before it is decoded.
+        let error = run(
+            &api,
+            coding::domain::JobKind::RepoFile,
+            &json!({"repo": REPO, "ref": COMMIT, "path": "too-big.txt"}),
+        )
+        .await
+        .expect_err("an oversize file is refused");
+        assert_eq!(error.code, "read_too_large", "{}", error.message);
+
+        // A file that is not UTF-8 is refused.
+        let error = run(
+            &api,
+            coding::domain::JobKind::RepoFile,
+            &json!({"repo": REPO, "ref": COMMIT, "path": "binary.bin"}),
+        )
+        .await
+        .expect_err("a non-UTF-8 file is refused");
+        assert_eq!(error.code, "read_not_utf8", "{}", error.message);
+
+        // A 403 is the App missing Contents: read, a typed refusal, not an empty answer.
+        let error = run(
+            &api,
+            coding::domain::JobKind::RepoFile,
+            &json!({"repo": REPO, "ref": COMMIT, "path": "forbidden.txt"}),
+        )
+        .await
+        .expect_err("a 403 is a typed refusal");
+        assert_eq!(error.code, "github_permission_denied", "{}", error.message);
+    }
+}
