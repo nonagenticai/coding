@@ -743,16 +743,19 @@ impl JobInput {
             };
             validate_output(output)?;
             match &self.source {
-                Some(Source::Upload { .. }) => {}
-                Some(_) => {
+                Some(Source::Upload { .. } | Source::Inline { .. }) => {}
+                Some(Source::Git { .. }) => {
                     return Err(InputError::new(
-                        "kind github_op delivers a bounded UPLOAD: input.source must be \
-                         {\"kind\": \"upload\", \"id\": …}",
+                        "kind github_op delivers a bounded tree, not a clone: input.source must \
+                         be {\"kind\": \"upload\", \"id\": …} or {\"kind\": \"inline\", \
+                         \"files\": […]}. A git source is refused because a delivery names the \
+                         files it changes",
                     ));
                 }
                 None => {
                     return Err(InputError::new(
-                        "kind github_op requires input.source (an upload) — the output tree",
+                        "kind github_op requires input.source (an upload or inline tree) — the \
+                         output to deliver",
                     ));
                 }
             }
@@ -1369,7 +1372,7 @@ mod tests {
                 .validate(JobKind::ParityOpenapi)
                 .is_err()
         );
-        // `github_op` is no longer a no-op placeholder: it needs an output spec and an upload.
+        // `github_op` is no longer a no-op placeholder: it needs an output spec and a source.
         assert!(JobInput::default().validate(JobKind::GithubOp).is_err());
     }
 
@@ -1576,8 +1579,21 @@ mod tests {
     }
 
     #[test]
-    fn github_op_requires_an_upload_and_an_output() {
+    fn github_op_requires_a_deliverable_source_and_an_output() {
         let ok = deliver(Some(output("nonagenticai/fixture")), Some(upload_source()));
+        assert!(ok.validate(JobKind::GithubOp).is_ok());
+
+        // An inline source is deliverable too: it carries the files the agent changed.
+        let inline_source = Source::Inline {
+            files: vec![InlineFile {
+                path: "a.rs".to_owned(),
+                text: "x".to_owned(),
+            }],
+        };
+        let ok = deliver(
+            Some(output("nonagenticai/fixture")),
+            Some(inline_source.clone()),
+        );
         assert!(ok.validate(JobKind::GithubOp).is_ok());
 
         let no_output = deliver(None, Some(upload_source()));
@@ -1588,24 +1604,31 @@ mod tests {
         let error = reject(&no_source, JobKind::GithubOp);
         assert!(error.message.contains("input.source"), "{}", error.message);
 
-        for source in [
-            Source::Git {
-                url: "https://github.com/o/r".to_owned(),
-                git_ref: "main".to_owned(),
-                depth: 1,
-                token: None,
-            },
-            Source::Inline {
-                files: vec![InlineFile {
-                    path: "a.rs".to_owned(),
-                    text: "x".to_owned(),
-                }],
-            },
-        ] {
-            let input = deliver(Some(output("nonagenticai/fixture")), Some(source));
-            let error = reject(&input, JobKind::GithubOp);
-            assert!(error.message.contains("UPLOAD"), "{}", error.message);
-        }
+        // A deliverable source still obeys the inline caps.
+        let over = Source::Inline {
+            files: vec![InlineFile {
+                path: "a.rs".to_owned(),
+                text: "x".repeat(MAX_INLINE_BYTES + 1),
+            }],
+        };
+        let error = reject(
+            &deliver(Some(output("nonagenticai/fixture")), Some(over)),
+            JobKind::GithubOp,
+        );
+        assert!(error.message.contains("byte cap"), "{}", error.message);
+
+        // A clone is still refused: a delivery names the files it changes.
+        let clone = Source::Git {
+            url: "https://github.com/o/r".to_owned(),
+            git_ref: "main".to_owned(),
+            depth: 1,
+            token: None,
+        };
+        let error = reject(
+            &deliver(Some(output("nonagenticai/fixture")), Some(clone)),
+            JobKind::GithubOp,
+        );
+        assert!(error.message.contains("git source"), "{}", error.message);
     }
 
     #[test]

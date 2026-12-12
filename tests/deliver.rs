@@ -13,7 +13,7 @@ use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 
@@ -116,6 +116,10 @@ struct StubInner {
     pull_number: Option<u64>,
     pull_gets: usize,
     pull_posts: usize,
+    /// Every request the stub saw, so "no write is made" is provable.
+    requests: usize,
+    /// Every tree POST body, so the overlay (`base_tree` + changed entries) is provable.
+    tree_bodies: Vec<Value>,
 }
 
 async fn serve(stub: Stub) -> String {
@@ -133,6 +137,7 @@ async fn serve(stub: Stub) -> String {
 async fn api(State(stub): State<Stub>, request: Request) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
+    stub.inner.lock().expect("stub lock").requests += 1;
 
     if path.starts_with("/app/installations/") {
         return Json(json!({"token": "ghs_delivery"})).into_response();
@@ -144,10 +149,18 @@ async fn api(State(stub): State<Stub>, request: Request) -> Response {
     if method == Method::GET && path == format!("{base}/git/ref/heads/main") {
         return Json(json!({"object": {"sha": "base-sha"}})).into_response();
     }
+    if method == Method::GET && path == format!("{base}/git/commits/base-sha") {
+        return Json(json!({"sha": "base-sha", "tree": {"sha": "base-tree-sha"}})).into_response();
+    }
     if method == Method::POST && path == format!("{base}/git/blobs") {
         return blob(&stub).await;
     }
     if method == Method::POST && path == format!("{base}/git/trees") {
+        let bytes = axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        stub.inner.lock().expect("stub lock").tree_bodies.push(body);
         return Json(json!({"sha": "tree-sha"})).into_response();
     }
     if method == Method::POST && path == format!("{base}/git/commits") {
@@ -240,14 +253,14 @@ async fn blob(stub: &Stub) -> Response {
 // The test
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn claim(source_id: &str) -> JobClaim {
+fn claim_with(source: &Value) -> JobClaim {
     JobClaim {
         id: JOB_ID.to_owned(),
         tenant_id: TENANT.to_owned(),
         kind: JobKind::GithubOp,
         workspace_id: None,
         input: json!({
-            "source": {"kind": "upload", "id": source_id},
+            "source": source,
             "output": {
                 "repo": REPO,
                 "base": "main",
@@ -260,6 +273,14 @@ fn claim(source_id: &str) -> JobClaim {
         attempts: 1,
         lease_owner: LeaseOwner::new("test-worker/unit"),
     }
+}
+
+fn claim(source_id: &str) -> JobClaim {
+    claim_with(&json!({"kind": "upload", "id": source_id}))
+}
+
+fn claim_inline(files: &Value) -> JobClaim {
+    claim_with(&json!({"kind": "inline", "files": files}))
 }
 
 async fn source(db: &TestDb) -> String {
@@ -336,6 +357,89 @@ async fn delivery_is_concurrent_retried_and_idempotent() {
     assert_eq!(after_second.0, 1, "the existing branch was moved once");
     assert_eq!(after_second.1, 1, "a retry must not open a second PR");
     assert_eq!(after_second.2, 2, "each attempt looked first");
+
+    db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DL.2–DL.4 — the overlay, both source kinds, and the allowlist refusal
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// DL.2: an inline delivery names `base_tree` and only the file it changed.
+#[tokio::test]
+async fn the_tree_post_carries_the_base_tree() {
+    let db = TestDb::new().await;
+    let stub = Stub::default();
+    let api = serve(stub.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
+    let allow = vec![REPO.to_owned()];
+    let claim = claim_inline(&json!([{"path": "changed.txt", "text": "new contents"}]));
+
+    let result = execute_with_allowlist(&db.pool, Some(&app), claim, &allow)
+        .await
+        .expect("an inline delivery succeeds");
+    assert_eq!(result["pr_number"], 7);
+    assert_eq!(result["files"], 1);
+
+    let tree_bodies = stub.inner.lock().expect("stub lock").tree_bodies.clone();
+    let body = tree_bodies.last().expect("one tree POST");
+    assert_eq!(
+        body["base_tree"], "base-tree-sha",
+        "the entries must overlay the base commit's tree"
+    );
+    let paths: Vec<&str> = body["tree"]
+        .as_array()
+        .expect("tree entries")
+        .iter()
+        .map(|entry| entry["path"].as_str().expect("entry path"))
+        .collect();
+    assert_eq!(paths, vec!["changed.txt"], "only the changed file is named");
+
+    db.finish().await;
+}
+
+/// DL.3: an upload source still delivers, and also overlays the base tree.
+#[tokio::test]
+async fn an_upload_source_still_delivers() {
+    let db = TestDb::new().await;
+    let stub = Stub::default();
+    let api = serve(stub.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
+    let allow = vec![REPO.to_owned()];
+    let source_id = source(&db).await;
+
+    execute_with_allowlist(&db.pool, Some(&app), claim(&source_id), &allow)
+        .await
+        .expect("an upload delivery succeeds");
+
+    let tree_bodies = stub.inner.lock().expect("stub lock").tree_bodies.clone();
+    let body = tree_bodies.last().expect("one tree POST");
+    assert_eq!(body["base_tree"], "base-tree-sha");
+    assert_eq!(
+        body["tree"].as_array().expect("tree entries").len(),
+        FILES,
+        "every uploaded file is a tree entry"
+    );
+
+    db.finish().await;
+}
+
+/// DL.4: a repository off the allowlist is refused before any GitHub request.
+#[tokio::test]
+async fn an_off_allowlist_repo_writes_nothing() {
+    let db = TestDb::new().await;
+    let stub = Stub::default();
+    let api = serve(stub.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
+    let allow = vec!["fixture/other".to_owned()];
+    let claim = claim_inline(&json!([{"path": "a.txt", "text": "x"}]));
+
+    let error = execute_with_allowlist(&db.pool, Some(&app), claim, &allow)
+        .await
+        .expect_err("the repository is not allowlisted");
+    assert_eq!(error.code, "output_repo_not_allowed");
+    let requests = stub.inner.lock().expect("stub lock").requests;
+    assert_eq!(requests, 0, "no GitHub request may precede the refusal");
 
     db.finish().await;
 }

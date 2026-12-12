@@ -268,3 +268,39 @@ fn read_is_refused_on_a_non_read_kind() {
         .expect_err("read is required");
     assert!(error.message.contains("input.read"), "{}", error.message);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DL.1 — an inline source is a `github_op` delivery. No database needed.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// DL.1: `github_op` accepts inline files, and still refuses a source over the 48 KiB cap.
+#[test]
+fn inline_source_is_accepted_for_github_op() {
+    let output = serde_json::json!({
+        "repo": "fixture/deliver",
+        "base": "main",
+        "branch_prefix": "coding/deliver",
+        "title": "Deliver the tree"
+    });
+    let inline = input(serde_json::json!({
+        "source": {
+            "kind": "inline",
+            "files": [{"path": "src/lib.rs", "text": "pub fn changed() {}"}]
+        },
+        "output": output.clone(),
+    }));
+    assert_eq!(inline.validate(JobKind::GithubOp), Ok(()));
+
+    let over = input(serde_json::json!({
+        "source": {
+            "kind": "inline",
+            "files": [{"path": "big.txt", "text": "x".repeat(49_153)}]
+        },
+        "output": output,
+    }));
+    let error = over
+        .validate(JobKind::GithubOp)
+        .expect_err("an inline source over the cap is still refused");
+    assert_eq!(error.code, "invalid_job_input");
+    assert!(error.message.contains("49152"), "{}", error.message);
+}
