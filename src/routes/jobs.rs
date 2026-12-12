@@ -7,6 +7,7 @@
 //! service's own contract, frozen by the HTTP tests.
 
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -14,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::AppState;
-use crate::domain::{CreateJobRequest, ErrorBody, ErrorDetail, InputError, Job, JobStatusRequest};
+use crate::domain::{
+    CreateJobRequest, ErrorBody, ErrorDetail, InputError, Job, JobKind, JobStatusRequest,
+};
 use crate::error::AppError;
 use crate::store;
 use crate::tenant::{TenantHeader, TenantId};
@@ -36,14 +39,37 @@ use crate::tenant::{TenantHeader, TenantId};
 pub async fn create_job(
     State(state): State<AppState>,
     tenant: TenantId,
-    Json(req): Json<CreateJobRequest>,
+    payload: Result<Json<CreateJobRequest>, JsonRejection>,
 ) -> Response {
+    // A body that does not deserialize — an unknown field, an invalid enum variant — is a client
+    // input error and answers the service's one 400 envelope, not axum's 422. `read` in
+    // particular is deny-unknown, so a misspelt read field is a 400 that names it.
+    let Json(req) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => return invalid_json(&rejection),
+    };
     if req.timeout_seconds == 0 || req.timeout_seconds > 86_400 {
         return AppError::BadRequest("timeout_seconds must be between 1 and 86400".into())
             .into_response();
     }
     if let Err(error) = req.input.validate(req.kind) {
         return invalid_input(error);
+    }
+    // A read is refused at the earliest point that can answer without a Pod: the repository must
+    // be on the same allowlist a delivery writes to. The worker checks it again at claim time.
+    if matches!(req.kind, JobKind::RepoTree | JobKind::RepoFile) {
+        let repo = req
+            .input
+            .read
+            .as_ref()
+            .map_or("", |read| read.repo.as_str());
+        if !state
+            .output_repos
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(repo))
+        {
+            return output_repo_not_allowed(repo);
+        }
     }
     // Every uploaded source must already belong to this tenant: naming another tenant's id would
     // otherwise let a job read an archive the caller never uploaded. Both the single and the
@@ -88,6 +114,37 @@ fn invalid_input(error: InputError) -> Response {
         error: ErrorDetail {
             code: error.code.to_owned(),
             message: error.message,
+            details: None,
+            retryable: false,
+        },
+    };
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+
+/// A body the JSON extractor refused. Rendered as the service's input-error envelope with a 400,
+/// so an unknown field or a bad enum variant is the same shape a domain validation error is.
+fn invalid_json(rejection: &JsonRejection) -> Response {
+    let body = ErrorBody {
+        error: ErrorDetail {
+            code: "invalid_job_input".to_owned(),
+            message: rejection.body_text(),
+            details: None,
+            retryable: false,
+        },
+    };
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+
+/// Refuse a read whose repository is off `CODING_OUTPUT_REPOS`, before a row exists and before
+/// any GitHub call.
+fn output_repo_not_allowed(repo: &str) -> Response {
+    let body = ErrorBody {
+        error: ErrorDetail {
+            code: "output_repo_not_allowed".to_owned(),
+            message: format!(
+                "{repo} is not on CODING_OUTPUT_REPOS; a read may only read an allowlisted \
+                 repository"
+            ),
             details: None,
             retryable: false,
         },

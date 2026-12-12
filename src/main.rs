@@ -321,6 +321,7 @@ async fn serve() -> Result<(), StartupError> {
         app(AppState {
             pool,
             default_tenant: cfg.default_tenant.clone(),
+            output_repos: coding::deliver::configured_output_repos(),
         }),
     )
     .with_graceful_shutdown(shutdown_signal())

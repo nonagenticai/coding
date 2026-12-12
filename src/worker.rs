@@ -147,9 +147,15 @@ pub fn sandbox_executor(
         let github_app = github_app.clone();
         Box::pin(async move {
             // `github_op` never reaches the sandbox: the worker performs the delivery with the
-            // App's write token, so no Pod ever holds it.
+            // App's write token, so no Pod ever holds it. The read kinds are the same: the worker
+            // reads the repository with the installation token, no Pod and no source tree.
             if claim.kind == crate::domain::JobKind::GithubOp {
                 crate::deliver::execute(&pool, github_app.as_deref(), claim).await
+            } else if matches!(
+                claim.kind,
+                crate::domain::JobKind::RepoTree | crate::domain::JobKind::RepoFile
+            ) {
+                crate::read::execute(github_app.as_deref(), claim).await
             } else {
                 execute_sandbox(
                     &sandbox,

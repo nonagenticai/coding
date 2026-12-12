@@ -14,6 +14,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 use coding::db;
+use coding::domain::{JobInput, JobKind};
 
 struct Server {
     url: String,
@@ -156,4 +157,114 @@ async fn migrations_apply_and_are_idempotent() {
     .execute(&mut admin)
     .await
     .expect("drop test database");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RD.1 — the domain contract admits only a read body. These need no database.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The test commit a `repo_file` read names: a full 40-hex sha.
+const READ_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn input(value: serde_json::Value) -> JobInput {
+    serde_json::from_value(value).expect("a valid JobInput")
+}
+
+#[test]
+fn read_tree_and_file_bodies_validate() {
+    let tree = input(serde_json::json!({
+        "read": {"repo": "fixture/read", "ref": "main"}
+    }));
+    assert_eq!(tree.validate(JobKind::RepoTree), Ok(()));
+    // The default entry cap is 5,000.
+    assert_eq!(tree.read.as_ref().expect("read").limit(), 5_000);
+
+    let file = input(serde_json::json!({
+        "read": {"repo": "fixture/read", "ref": READ_COMMIT, "path": "Cargo.toml"}
+    }));
+    assert_eq!(file.validate(JobKind::RepoFile), Ok(()));
+
+    // A tree may also carry a prefix and an explicit limit.
+    let scoped = input(serde_json::json!({
+        "read": {"repo": "fixture/read", "ref": "feature/x", "prefix": "src/lib", "limit": 20_000}
+    }));
+    assert_eq!(scoped.validate(JobKind::RepoTree), Ok(()));
+}
+
+#[test]
+fn read_file_refuses_a_branch_ref() {
+    let file = input(serde_json::json!({
+        "read": {"repo": "fixture/read", "ref": "main", "path": "Cargo.toml"}
+    }));
+    let error = file
+        .validate(JobKind::RepoFile)
+        .expect_err("a branch is refused");
+    assert_eq!(error.code, "invalid_job_input");
+    assert!(error.message.contains("40-hex"), "{}", error.message);
+
+    // And `path` is required for a file read.
+    let no_path = input(serde_json::json!({
+        "read": {"repo": "fixture/read", "ref": READ_COMMIT}
+    }));
+    let error = no_path
+        .validate(JobKind::RepoFile)
+        .expect_err("path is required");
+    assert!(
+        error.message.contains("input.read.path"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn read_refuses_an_unknown_field() {
+    // `ReadSpec` is deny-unknown: a field the contract does not name fails to deserialize.
+    let parsed: Result<JobInput, _> = serde_json::from_value(serde_json::json!({
+        "read": {"repo": "fixture/read", "ref": "main", "bogus": 1}
+    }));
+    assert!(parsed.is_err(), "an unknown read field must be refused");
+}
+
+#[test]
+fn read_refuses_a_source_and_bad_bounds() {
+    // A read runs no source tree.
+    let with_source = input(serde_json::json!({
+        "read": {"repo": "fixture/read", "ref": "main"},
+        "source": {"kind": "inline", "files": [{"path": "a.txt", "text": "x"}]}
+    }));
+    let error = with_source
+        .validate(JobKind::RepoTree)
+        .expect_err("no source");
+    assert!(error.message.contains("input.source"), "{}", error.message);
+
+    // The prefix must be a relative path; the limit is 1..=20,000.
+    for read in [
+        serde_json::json!({"repo": "fixture/read", "ref": "main", "prefix": "/abs"}),
+        serde_json::json!({"repo": "fixture/read", "ref": "main", "limit": 0}),
+        serde_json::json!({"repo": "fixture/read", "ref": "main", "limit": 20_001}),
+    ] {
+        let value = input(serde_json::json!({ "read": read }));
+        assert!(
+            value.validate(JobKind::RepoTree).is_err(),
+            "must be refused: {value:?}"
+        );
+    }
+}
+
+#[test]
+fn read_is_refused_on_a_non_read_kind() {
+    let value = input(serde_json::json!({
+        "read": {"repo": "fixture/read", "ref": "main"}
+    }));
+    let error = value
+        .validate(JobKind::Test)
+        .expect_err("read only on read kinds");
+    assert!(error.message.contains("input.read"), "{}", error.message);
+
+    // And a read kind without a read body is refused.
+    let empty = input(serde_json::json!({}));
+    let error = empty
+        .validate(JobKind::RepoTree)
+        .expect_err("read is required");
+    assert!(error.message.contains("input.read"), "{}", error.message);
 }

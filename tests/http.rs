@@ -15,6 +15,10 @@ use tower::ServiceExt;
 use coding::tenant::TenantId;
 use coding::{AppState, app, openapi};
 
+/// A repository the read tests allowlist, and a full commit for `repo_file`.
+const READ_REPO: &str = "fixture/read";
+const READ_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
 fn state_with(default_tenant: Option<&str>) -> AppState {
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
@@ -22,11 +26,20 @@ fn state_with(default_tenant: Option<&str>) -> AppState {
     AppState {
         pool,
         default_tenant: default_tenant.map(str::to_owned),
+        output_repos: Vec::new(),
     }
 }
 
 fn state() -> AppState {
     state_with(None)
+}
+
+/// State whose read allowlist is exactly `repos`. The route refuses a read before the store, so a
+/// lazy pool is enough.
+fn state_allowlisting(repos: &[&str]) -> AppState {
+    let mut state = state();
+    state.output_repos = repos.iter().map(|repo| (*repo).to_owned()).collect();
+    state
 }
 
 async fn body_json(resp: axum::response::Response) -> serde_json::Value {
@@ -422,9 +435,83 @@ async fn state_with_db() -> (AppState, sqlx::PgPool) {
         AppState {
             pool: pool.clone(),
             default_tenant: None,
+            output_repos: vec![READ_REPO.to_owned()],
         },
         pool,
     )
+}
+
+/// A read for a repository off the allowlist is refused at create time, before any GitHub call.
+#[tokio::test]
+async fn a_read_job_for_a_non_allowlisted_repo_is_refused() {
+    let resp = post_job(
+        state_allowlisting(&["allowed/repo"]),
+        "contract-tenant",
+        serde_json::json!({
+            "kind": "repo_tree",
+            "input": {"read": {"repo": "evil/repo", "ref": "main"}}
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], "output_repo_not_allowed", "{body}");
+    assert_eq!(body["error"]["retryable"], false, "{body}");
+}
+
+/// A read job for an allowlisted repository is created; an unknown field inside `read` is a 400.
+#[tokio::test]
+async fn a_read_job_is_created() {
+    let (state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-read");
+
+    let resp = post_job(
+        state.clone(),
+        &tenant,
+        serde_json::json!({
+            "kind": "repo_tree",
+            "input": {"read": {"repo": READ_REPO, "ref": "main", "limit": 100}}
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let body = body_json(resp).await;
+    assert_eq!(body["kind"], "repo_tree", "{body}");
+    assert_eq!(body["status"], "queued", "{body}");
+
+    // The typed read survives the trip to jsonb; the branch ref and limit are stored as sent.
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT input FROM jobs WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_one(&pool)
+            .await
+            .expect("stored job");
+    assert_eq!(stored["read"]["repo"], READ_REPO, "{stored}");
+    assert_eq!(stored["read"]["ref"], "main", "{stored}");
+    assert_eq!(stored["read"]["limit"], 100, "{stored}");
+
+    // A misspelt field inside `read` is the service's 400 envelope, not a silent drop.
+    let resp = post_job(
+        state,
+        &tenant,
+        serde_json::json!({
+            "kind": "repo_file",
+            "input": {"read": {
+                "repo": READ_REPO, "ref": READ_COMMIT, "path": "Cargo.toml", "bogus": 1
+            }}
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], "invalid_job_input", "{body}");
+
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    pool.close().await;
 }
 
 #[tokio::test]
@@ -596,7 +683,9 @@ async fn an_unknown_profile_is_rejected_at_the_edge() {
         }),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], "invalid_job_input", "{body}");
 }
 
 /// A small, valid archive: the same packer the client uses.
