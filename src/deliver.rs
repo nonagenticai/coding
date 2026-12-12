@@ -1,19 +1,22 @@
 //! `github_op`: deliver a bounded output tree as a branch and a pull request.
 //!
-//! The tree is the job's uploaded `source` (the same archive a check job sends); the target is
-//! `input.output`. This runs in the WORKER — no Pod is created — so the App's installation token
-//! never reaches untrusted code, and the untrusted tree never reaches a shell. Every check runs
-//! before the first write: the repo must be on `CODING_OUTPUT_REPOS`, the installation must see
-//! it, the base ref must exist, and the archive's own caps bound the tree.
+//! The tree is the job's `source`: an archive uploaded with the job, or the files the agent
+//! produced carried inline. The target is `input.output`. This runs in the WORKER — no Pod is
+//! created — so the App's installation token never reaches untrusted code, and the untrusted
+//! tree never reaches a shell. Every check runs before the first write: the repo must be on
+//! `CODING_OUTPUT_REPOS`, the installation must see it, the base ref must exist, and the source's
+//! own caps bound the tree. The delivery is an overlay: the tree POST names the base commit's
+//! tree as `base_tree` and only the files this job changes, so every other file is preserved.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use crate::domain::{JobError, JobInput, Source};
+use crate::domain::{InlineFile, JobError, JobInput, JobKind, Source};
 use crate::github_app::GitHubApp;
 use crate::source_archive;
 use crate::store::JobClaim;
@@ -34,6 +37,9 @@ const GITHUB_ATTEMPTS: u32 = 3;
 const RETRY_BACKOFF: Duration = Duration::from_millis(500);
 /// The longest wait a retry may take. A `Retry-After` of minutes would outlive the job anyway.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
+/// The temp tree is per attempt, not per job: a lease retry (or a second attempt in the same
+/// worker) must never share, or delete, another attempt's tree.
+static DELIVERY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Deliver one `github_op` claim. Returns the job result (`status`, `pr_number`, `pr_url`,
 /// `branch`, `head_sha`).
@@ -75,14 +81,23 @@ pub async fn execute_with_allowlist(
 ) -> Result<Value, JobError> {
     let input: JobInput = serde_json::from_value(claim.input.clone())
         .map_err(|err| invalid(format!("the job input is not a valid JobInput: {err}")))?;
+    // Re-check the contract the route checked: the inline caps (a bounded file count, relative
+    // unique paths, 49,152 bytes total) bound the tree this worker is about to write and upload.
+    input
+        .validate(JobKind::GithubOp)
+        .map_err(|err| invalid(format!("the job input is invalid: {}", err.message)))?;
     let output = input
         .output
         .clone()
         .ok_or_else(|| invalid("github_op requires input.output".to_owned()))?;
-    let source_id = match &input.source {
-        Some(Source::Upload { id, .. }) => id.clone(),
-        _ => return Err(invalid("github_op requires an upload source".to_owned())),
-    };
+    match &input.source {
+        Some(Source::Upload { .. } | Source::Inline { .. }) => {}
+        _ => {
+            return Err(invalid(
+                "github_op requires an upload or inline source".to_owned(),
+            ));
+        }
+    }
     if !allowlist
         .iter()
         .any(|repo| repo.eq_ignore_ascii_case(&output.repo))
@@ -105,14 +120,36 @@ pub async fn execute_with_allowlist(
         retryable: false,
     })?;
 
-    // The tree: the worker reads the upload straight from the store (the same row and token the
-    // runner would fetch), unpacks it under the archive's caps, and walks it.
-    let blob = fetch_upload(pool, &claim, &source_id).await?;
-    let dir = std::env::temp_dir().join(format!("coding-deliver-{}", claim.id));
+    // The tree: an upload is read straight from the store (the same row and token the runner
+    // would fetch) and unpacked under the archive's caps; an inline source is written into the
+    // same temp tree, skipping the unpack. Both are walked by `collect_files` and bounded by
+    // every cap below.
+    let dir = std::env::temp_dir().join(format!(
+        "coding-deliver-{}-{}-{}",
+        claim.id,
+        std::process::id(),
+        DELIVERY_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let _cleanup = Cleanup(dir.clone());
-    let manifest = source_archive::unpack(&blob, &dir)
-        .map_err(|err| invalid(format!("the output archive is invalid: {err}")))?;
+    let manifest = match &input.source {
+        Some(Source::Upload { id, .. }) => {
+            let blob = fetch_upload(pool, &claim, id).await?;
+            source_archive::unpack(&blob, &dir)
+                .map_err(|err| invalid(format!("the output archive is invalid: {err}")))?
+        }
+        Some(Source::Inline { files }) => {
+            materialize_inline(&dir, files)?;
+            source_archive::Manifest {
+                files: files.len(),
+                bytes: files
+                    .iter()
+                    .map(|file| u64::try_from(file.text.len()).unwrap_or(u64::MAX))
+                    .sum(),
+            }
+        }
+        _ => return Err(invalid("github_op requires a source tree".to_owned())),
+    };
     let files = collect_files(&dir)?;
     if files.is_empty() {
         return Err(invalid("the output archive has no files".to_owned()));
@@ -193,6 +230,24 @@ pub async fn execute_with_allowlist(
         });
     };
 
+    // The base commit's tree: the tree POST names it as `base_tree`, so the entries are an
+    // overlay. Without it GitHub builds a tree of only these entries, and the branch deletes
+    // every file the delivery did not carry. This is a check, and it precedes the first write.
+    let base_commit_path = format!("/repos/{repo}/git/commits/{base_sha}");
+    ensure_time(deadline)?;
+    let base_commit = github(&client, &api, &token, Method::GET, &base_commit_path, None).await?;
+    if !base_commit.status.is_success() {
+        return Err(github_failed(
+            base_commit.status,
+            &base_commit.body,
+            &base_commit_path,
+        ));
+    }
+    let base_tree = base_commit.body["tree"]["sha"]
+        .as_str()
+        .ok_or_else(|| invalid(format!("base commit {base_sha} has no tree")))?
+        .to_owned();
+
     // One blob per file, then one tree, one commit, one branch and one PR. Blobs go out in
     // bounded parallel chunks: the files are independent and each POST is content-addressed, so
     // a repeated request cannot create a different object.
@@ -250,7 +305,7 @@ pub async fn execute_with_allowlist(
             entries.push(entry?);
         }
     }
-    let tree = json!({"tree": entries});
+    let tree = json!({"tree": entries, "base_tree": base_tree});
     ensure_time(deadline)?;
     let tree = github(
         &client,
@@ -517,6 +572,26 @@ async fn fetch_upload(
         });
     }
     Ok(blob)
+}
+
+/// Write an inline source under `dir`, the same tree shape the archive path produces.
+///
+/// [`JobInput::validate`] has already admitted the source: at least one file, every path a safe
+/// relative path, no repeated path, and the total text within the inline cap. The directories
+/// along each path are created here because an inline file names only its own path.
+fn materialize_inline(dir: &Path, files: &[InlineFile]) -> Result<(), JobError> {
+    std::fs::create_dir_all(dir)
+        .map_err(|err| invalid(format!("cannot create {:?}: {err}", dir.display())))?;
+    for file in files {
+        let path = dir.join(&file.path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| invalid(format!("cannot create {:?}: {err}", parent.display())))?;
+        }
+        std::fs::write(&path, file.text.as_bytes())
+            .map_err(|err| invalid(format!("cannot write {:?}: {err}", file.path)))?;
+    }
+    Ok(())
 }
 
 /// One regular file of the unpacked tree.
