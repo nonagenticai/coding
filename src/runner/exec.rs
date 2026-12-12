@@ -917,10 +917,17 @@ fn finish(mut result: RunnerResult) -> RunnerResult {
 
 /// The verdict for a security job, which is not the check-plan rule.
 ///
-/// * any failed scanner → `failed` (the scanner did not produce a readable report);
-/// * no scanner actually ran (every check `unavailable`) → `unsupported`, never green;
-/// * otherwise `succeeded` — and the summary carries the finding counts, so a green job that
-///   found ten advisories cannot read as "clean".
+/// A scan unit's job is to produce a report for every check it can run. One check that could
+/// not produce its report is that check's outcome, not the unit's verdict:
+///
+/// * any check produced a report → `succeeded`, and the summary carries the finding counts and
+///   how many checks failed or did not run, so a green job that found ten advisories cannot
+///   read as "clean" and a lost report cannot read as a clean one either;
+/// * nothing produced a report and a check failed → `failed`;
+/// * no scanner could run at all (every check `unavailable`) → `unsupported`, never green.
+///
+/// Measured 2026-12-12: a dependencies check with no Python 3.12 failed the whole unit and
+/// discarded a passing secret check in the same job.
 fn finish_security(mut result: RunnerResult) -> RunnerResult {
     let total = result.checks.len();
     let failed = result
@@ -945,18 +952,26 @@ fn finish_security(mut result: RunnerResult) -> RunnerResult {
         .iter()
         .filter_map(|check| check.findings.as_ref())
         .any(|findings| findings.truncated);
-    if failed > 0 {
+    if ran > 0 {
+        result.status = Status::Succeeded;
+        result.summary = if failed == 0 {
+            format!(
+                "{ran} of {total} checks ran ({findings} findings{}); {unavailable} unavailable",
+                if truncated { ", list truncated" } else { "" }
+            )
+        } else {
+            format!(
+                "{ran} of {total} checks ran ({findings} findings{}); {failed} failed, \
+                 {unavailable} unavailable",
+                if truncated { ", list truncated" } else { "" }
+            )
+        };
+    } else if failed > 0 {
         result.status = Status::Failed;
         result.summary = format!("{failed} of {total} checks did not produce a report");
-    } else if ran == 0 {
+    } else {
         result.status = Status::Unsupported;
         "no scanner could run on this tree".clone_into(&mut result.summary);
-    } else {
-        result.status = Status::Succeeded;
-        result.summary = format!(
-            "{ran} of {total} checks ran ({findings} findings{}); {unavailable} unavailable",
-            if truncated { ", list truncated" } else { "" }
-        );
     }
     result
 }
@@ -2068,5 +2083,66 @@ mod tests {
                 .died("cargo test")
                 .starts_with("the throwaway Postgres died during `cargo test`")
         );
+    }
+
+    fn security_check(name: &str, status: CheckStatus) -> Check {
+        Check {
+            source: None,
+            name: name.to_owned(),
+            status,
+            exit_code: None,
+            duration_ms: 0,
+            output_tail: None,
+            findings: None,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_check_does_not_discard_a_passing_report() {
+        // The 2026-12-12 live failure: a dependencies check that could not run (no Python 3.12
+        // in the image) failed the whole scan unit and threw away a passing secret check.
+        let mut result = RunnerResult::new(Status::Succeeded, "");
+        result
+            .checks
+            .push(security_check("secret", CheckStatus::Passed));
+        result
+            .checks
+            .push(security_check("dependencies", CheckStatus::Failed));
+        let result = finish_security(result);
+        assert_eq!(result.status, Status::Succeeded, "{result:?}");
+        assert!(
+            result.summary.contains("1 of 2 checks ran") && result.summary.contains("1 failed"),
+            "the summary must not hide the lost report: {}",
+            result.summary
+        );
+        // The unit's verdict does not rewrite the check's own outcome.
+        assert_eq!(result.checks[0].status, CheckStatus::Passed);
+        assert_eq!(result.checks[1].status, CheckStatus::Failed);
+    }
+
+    #[test]
+    fn a_security_unit_with_no_report_and_a_failure_is_failed() {
+        let mut result = RunnerResult::new(Status::Succeeded, "");
+        result
+            .checks
+            .push(security_check("secret", CheckStatus::Failed));
+        let result = finish_security(result);
+        assert_eq!(result.status, Status::Failed, "{result:?}");
+        assert_eq!(result.summary, "1 of 1 checks did not produce a report");
+    }
+
+    #[test]
+    fn a_security_unit_with_only_unavailable_checks_is_unsupported() {
+        let mut result = RunnerResult::new(Status::Succeeded, "");
+        result
+            .checks
+            .push(security_check("dependencies", CheckStatus::Unavailable));
+        result
+            .checks
+            .push(security_check("iac", CheckStatus::Unavailable));
+        let result = finish_security(result);
+        assert_eq!(result.status, Status::Unsupported, "{result:?}");
+        assert_eq!(result.summary, "no scanner could run on this tree");
     }
 }

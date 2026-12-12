@@ -565,17 +565,16 @@ async fn uv_step(
     {
         ToolRun::TimedOut(text) => Err(Verdict::TimedOut(text)),
         ToolRun::Cancelled(text) => Err(Verdict::Cancelled(text)),
-        ToolRun::CouldNotStart(error) => Ok(Some(failed_check(
+        ToolRun::CouldNotStart(error) => Ok(Some(uv_missing_check(
             source,
-            "dependencies",
-            format!("the Python dependency environment could not start: {error}"),
-            "",
+            "the Python dependency environment",
+            &error,
             started,
         ))),
         ToolRun::Exited(outcome) if outcome.stop != Stop::Exited(Some(0)) => {
-            Ok(Some(failed_check(
+            Ok(Some(uv_step_failure(
                 source,
-                "dependencies",
+                "the Python dependency environment",
                 format!(
                     "the Python dependency environment failed: {}",
                     first_line(&outcome.tail)
@@ -623,17 +622,16 @@ async fn export_requirements(
     match outcome {
         ToolRun::TimedOut(text) => Err(Verdict::TimedOut(text)),
         ToolRun::Cancelled(text) => Err(Verdict::Cancelled(text)),
-        ToolRun::CouldNotStart(error) => Err(Verdict::Checks(vec![failed_check(
+        ToolRun::CouldNotStart(error) => Err(Verdict::Checks(vec![uv_missing_check(
             source,
-            "dependencies",
-            format!("the Python dependency export could not start: {error}"),
-            "",
+            "the Python dependency export",
+            &error,
             started,
         )])),
         ToolRun::Exited(outcome) if outcome.stop != Stop::Exited(Some(0)) => {
-            Err(Verdict::Checks(vec![failed_check(
+            Err(Verdict::Checks(vec![uv_step_failure(
                 source,
-                "dependencies",
+                "the Python dependency export",
                 format!(
                     "the Python dependency export failed: {}",
                     first_line(&outcome.tail)
@@ -1296,6 +1294,66 @@ pub(crate) fn first_line(text: &str) -> String {
     }
 }
 
+/// Whether uv failed because no interpreter matching the project's Python requirement is
+/// installed while managed downloads are off (`UV_PYTHON_DOWNLOADS=never`). uv's own wording,
+/// measured 2026-12-12:
+///
+/// ```text
+/// error: No interpreter found for Python ==3.12.* in managed installations or search path
+/// hint: A managed Python download is available for Python ==3.12.*, but Python downloads are set to 'never'
+/// ```
+///
+/// That is a capability gap in the runner image, not a verdict about the scanned tree.
+fn uv_interpreter_unavailable(tail: &str) -> bool {
+    tail.to_ascii_lowercase()
+        .contains("no interpreter found for python")
+}
+
+/// A Python dependency step that did not produce its report. A missing interpreter is recorded
+/// as `unavailable` (not run) on that check; any other failure stays `failed`. The unit's verdict
+/// is decided by [`crate::runner::exec`] from all the checks, so one broken check cannot discard
+/// a report a sibling produced (measured 2026-12-12: a dependencies check with no Python 3.12
+/// took a passing secret check down with it).
+fn uv_step_failure(
+    source: Option<&str>,
+    what: &str,
+    note: String,
+    tail: &str,
+    started: Instant,
+) -> Check {
+    if uv_interpreter_unavailable(tail) {
+        report_check(
+            source,
+            "dependencies",
+            CheckStatus::Unavailable,
+            None,
+            Some(format!(
+                "not run (tool unavailable): {what} found no Python interpreter for this project \
+                 in the runner image (managed downloads are off): {}",
+                first_line(tail)
+            )),
+            started,
+        )
+    } else {
+        failed_check(source, "dependencies", note, tail, started)
+    }
+}
+
+/// A Python dependency step whose tool could not start at all. `uv` is part of the runner image,
+/// so this is the image's gap, not the tree's failure; record it as not run.
+fn uv_missing_check(source: Option<&str>, what: &str, error: &str, started: Instant) -> Check {
+    report_check(
+        source,
+        "dependencies",
+        CheckStatus::Unavailable,
+        None,
+        Some(format!(
+            "not run (tool unavailable): {what} could not start: {error}"
+        )),
+        started,
+    )
+}
+
 // ── parsers ────────────────────────────────────────────────────────────────────────────────
 
 /// betterleaks/gitleaks JSON: an array of `{RuleID, Description, File, StartLine, Secret}`.
@@ -1663,6 +1721,61 @@ fn parse_clippy(stdout: &str) -> Result<Vec<Finding>, String> {
 mod tests {
     use super::*;
     use crate::runner::result::MAX_FINDING_ITEMS;
+
+    #[test]
+    fn a_missing_interpreter_is_a_not_run_check_not_a_failure() {
+        // The exact uv wording from the 2026-12-12 evidence (netcare-openplanner redo).
+        let tail = "error: No interpreter found for Python ==3.12.* in managed installations or \
+                    search path\n\nhint: A managed Python download is available for Python \
+                    ==3.12.*, but Python downloads are set to 'never'";
+        assert!(uv_interpreter_unavailable(tail));
+        let check = uv_step_failure(
+            None,
+            "the Python dependency export",
+            "the Python dependency export failed: error: No interpreter found".to_owned(),
+            tail,
+            Instant::now(),
+        );
+        assert_eq!(check.status, CheckStatus::Unavailable, "{check:?}");
+        let reason = check.reason.as_deref().unwrap_or("");
+        assert!(reason.contains("tool unavailable"), "{reason}");
+        assert!(reason.contains("No interpreter found"), "{reason}");
+    }
+
+    #[test]
+    fn another_uv_failure_stays_failed() {
+        let tail = "error: failed to parse `pyproject.toml`";
+        assert!(!uv_interpreter_unavailable(tail));
+        let check = uv_step_failure(
+            None,
+            "the Python dependency export",
+            format!("the Python dependency export failed: {tail}"),
+            tail,
+            Instant::now(),
+        );
+        assert_eq!(check.status, CheckStatus::Failed, "{check:?}");
+        assert_eq!(check.output_tail.as_deref(), Some(tail));
+    }
+
+    #[test]
+    fn a_uv_binary_that_could_not_start_is_not_run() {
+        let check = uv_missing_check(
+            None,
+            "the Python dependency export",
+            "No such file or directory",
+            Instant::now(),
+        );
+        assert_eq!(check.status, CheckStatus::Unavailable, "{check:?}");
+        assert!(
+            check
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("could not start"),
+            "{:?}",
+            check.reason
+        );
+    }
 
     #[test]
     fn a_parse_failure_keeps_the_scanner_words() {

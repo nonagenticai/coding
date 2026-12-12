@@ -920,6 +920,68 @@ async fn scan_records_unavailable_ecosystem() {
 }
 
 #[tokio::test]
+async fn scan_keeps_a_passing_secret_when_the_python_interpreter_is_missing() {
+    // The 2026-12-12 evidence: a `>=3.12,<3.13` tree in an image with only 3.14. uv refuses to
+    // download (UV_PYTHON_DOWNLOADS=never), and the old unit marked the whole job failed — the
+    // passing secret check in the same job was lost. The dependency check must record not-run.
+    let work = WorkDir::new("scan-missing-python");
+    let tools = tools_with(
+        work.source(),
+        &format!("cat <<'EOF'\n{SECRET_REPORT}\nEOF\nexit 0"),
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    std::fs::write(
+        Path::new(tools.uv),
+        "#!/bin/sh\n\
+         echo 'error: No interpreter found for Python ==3.12.* in managed installations or search path' >&2\n\
+         echo \"hint: A managed Python download is available for Python ==3.12.*, but Python downloads are set to 'never'\" >&2\n\
+         exit 2\n",
+    )
+    .expect("rewrite the uv fixture");
+    let source = inline_source(&[
+        (
+            "pyproject.toml",
+            "[project]\nname=\"x\"\nversion=\"0.1.0\"\nrequires-python=\">=3.12,<3.13\"\n",
+        ),
+        ("config.env", "aws_access_key_id=AKIAIOSFODNN7EXAMPLE\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(
+        result.status,
+        Status::Succeeded,
+        "a passing report must survive an unavailable sibling: {result:?}"
+    );
+    let secret = result
+        .checks
+        .iter()
+        .find(|check| check.name == "secret")
+        .expect("a secret check");
+    assert_eq!(secret.status, coding::runner::result::CheckStatus::Passed);
+    let deps = result
+        .checks
+        .iter()
+        .find(|check| check.name == "dependencies")
+        .expect("a dependencies check");
+    assert_eq!(
+        deps.status,
+        coding::runner::result::CheckStatus::Unavailable,
+        "{deps:?}"
+    );
+    let reason = deps.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("tool unavailable"), "{reason}");
+    assert!(reason.contains("No interpreter found"), "{reason}");
+}
+
+#[tokio::test]
 async fn scan_reports_iac_findings() {
     let work = WorkDir::new("scan-iac");
     let report = r#"{"SchemaVersion":2,"Results":[{"Target":"Dockerfile","Class":"config",
