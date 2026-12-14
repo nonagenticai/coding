@@ -163,6 +163,7 @@ async fn the_route_refuses_a_non_allowlisted_org_without_touching_the_database()
     let state = AppState {
         pool,
         default_tenant: None,
+        source_repos: Vec::new(),
         output_repos: Vec::new(),
         github_app: None,
         create_orgs: vec!["allowed".to_owned()],
