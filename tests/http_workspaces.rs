@@ -530,6 +530,7 @@ fn openapi_documents_the_workspace_surface() {
         "/api/workspaces/search",
         "/api/workspaces/apply",
         "/api/workspaces/diff",
+        "/api/workspaces/symbols",
     ] {
         assert!(
             spec["paths"][path]["post"].is_object(),
@@ -640,5 +641,48 @@ async fn jobs_accept_a_workspace_source_and_reject_foreign_or_stub_kinds() {
             "{kind}"
         );
     }
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn symbols_outline_lists_definitions_for_a_workspace() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({
+            "id": id,
+            "ops": [
+                {"op": "write", "path": "src/lib.rs", "text": "use std::fmt;\npub struct Foo {\n    x: i32,\n}\nimpl Foo {\n    pub fn new() -> Self { Self { x: 1 } }\n}\n"},
+                {"op": "write", "path": "app.py", "text": "class Greeter:\n    def hello(self):\n        return 1\n"},
+                {"op": "write", "path": "README.md", "text": "# ignored\n"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = post_json(&state, TENANT, "/api/workspaces/symbols", json!({"id": id})).await;
+    let status = resp.status();
+    let outline = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{outline}");
+    let names: Vec<(&str, &str)> = outline["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|symbol| {
+            (
+                symbol["name"].as_str().unwrap(),
+                symbol["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert!(names.contains(&("Foo", "struct")), "{names:?}");
+    assert!(names.contains(&("new", "method")), "{names:?}");
+    assert!(names.contains(&("Greeter", "class")), "{names:?}");
+    assert!(names.contains(&("hello", "method")), "{names:?}");
+    assert_eq!(outline["files_parsed"], 2);
     db.finish().await;
 }

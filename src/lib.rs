@@ -18,6 +18,7 @@ pub mod runner;
 pub mod sandbox;
 pub mod source_archive;
 pub mod store;
+pub mod symbols;
 pub mod telemetry;
 pub mod tenant;
 pub mod worker;
@@ -94,6 +95,7 @@ fn workspace_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::workspaces::workspace_search))
         .routes(routes!(routes::workspaces::workspace_apply))
         .routes(routes!(routes::workspaces::workspace_diff))
+        .routes(routes!(routes::workspaces::workspace_symbols))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
 }
 
