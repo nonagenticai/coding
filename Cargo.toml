@@ -55,6 +55,7 @@ tar = "0.4"
 sha2 = "0.11"
 aws-lc-rs = "1.19"
 regex = "1"
+sha1 = "0.11"
 globset = "0.4"
 similar = "2"
 

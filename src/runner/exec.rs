@@ -245,6 +245,7 @@ pub async fn run_in_with(
                     Source::Inline { .. } => "inline".to_owned(),
                     Source::Git { .. } => "git".to_owned(),
                     Source::Upload { .. } => "upload".to_owned(),
+                    Source::Workspace { .. } => "workspace".to_owned(),
                 },
                 files: crate::runner::spec::file_count(source),
                 commit: None,
@@ -1293,6 +1294,7 @@ struct Materialised {
 }
 
 /// Put the source at `dir`.
+#[allow(clippy::too_many_lines)] // reason: one match per source variant; splitting hides the rules.
 async fn materialise(
     source: &Source,
     dir: &Path,
@@ -1398,6 +1400,11 @@ async fn materialise(
                 files: Some(manifest.files),
             })
         }
+        Source::Workspace { .. } => Err(Failure {
+            stop: Stop::Exited(None),
+            message: "a workspace source is resolved by the worker; a runner never receives it"
+                .to_owned(),
+        }),
     }
 }
 

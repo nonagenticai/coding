@@ -10,14 +10,19 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use crate::domain::JobError;
+use crate::domain::{JobError, JobInput, JobKind, Profile, Source};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
 use crate::sandbox::{PodState, Sandbox, SandboxError};
+use crate::source_archive::{self, PackFile};
 use crate::store::{self, JobClaim, LeaseOwner};
+use crate::workspace::{self, Tree};
+use crate::workspace_store;
 
 /// What an executor resolves to. Boxed so the loop can be driven with a substitute in tests and
 /// so each `JobKind` can dispatch to its own implementation from M1 on.
@@ -127,6 +132,10 @@ const LOG_TAIL_LINES: u32 = 2000;
 const API_URL_ENV: &str = "CODING_API_URL";
 /// An upload older than this is deleted unless a queued or running job still references it.
 const SOURCE_RETENTION_SECONDS: i64 = 2 * 60 * 60;
+/// `CODING_WORKSPACE_RETENTION_SECONDS`: default age after which an untouched workspace (and its
+/// blobs) is reaped. Seven days keeps a multi-day agent session alive without unbounded growth.
+const WORKSPACE_RETENTION_ENV: &str = "CODING_WORKSPACE_RETENTION_SECONDS";
+const DEFAULT_WORKSPACE_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 
 /// The production executor, boxed for [`run_with`]. The sandbox is captured, so a test can
 /// inject one pointed at a local stub and the worker loop never learns the difference.
@@ -176,18 +185,33 @@ pub fn sandbox_executor(
 /// capability token minted for this attempt, and the archive's sha256 for the Pod to verify.
 /// A github.com clone gets the App's installation token (the App caches it, so several sources
 /// cost one mint). Everything the request supplied is preserved, and nothing is fetched here.
+struct Prepared {
+    input: Value,
+    /// `{id, revision}` for every workspace the job read, reported on the result.
+    workspaces: Vec<Value>,
+    /// For `evaluate`: the diff of the trial edits and the applied operation outcomes.
+    evaluate: Option<Value>,
+}
+
 async fn prepare_input(
     pool: &PgPool,
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
     claim: &JobClaim,
-) -> Result<Value, JobError> {
+) -> Result<Prepared, JobError> {
     let mut input = claim.input.clone();
+    let mut workspaces: Vec<Value> = Vec::new();
+
+    if claim.kind == JobKind::Evaluate {
+        return prepare_evaluate(pool, api_url, claim, input).await;
+    }
 
     // The pre-multi-source form: one source, prepared exactly as it always was.
     if let Some(source) = input.get("source").cloned() {
         let mut source = source;
-        prepare_source(pool, api_url, github_app, claim, &mut source).await?;
+        if let Some(usage) = prepare_source(pool, api_url, github_app, claim, &mut source).await? {
+            workspaces.push(usage);
+        }
         input["source"] = source;
     }
 
@@ -198,36 +222,204 @@ async fn prepare_input(
             let mut entry = entry;
             if let Some(source) = entry.get("source").cloned() {
                 let mut source = source;
-                prepare_source(pool, api_url, github_app, claim, &mut source).await?;
+                if let Some(usage) =
+                    prepare_source(pool, api_url, github_app, claim, &mut source).await?
+                {
+                    workspaces.push(usage);
+                }
                 entry["source"] = source;
             }
             prepared.push(entry);
         }
         input["sources"] = Value::Array(prepared);
     }
-    Ok(input)
+    Ok(Prepared {
+        input,
+        workspaces,
+        evaluate: None,
+    })
+}
+
+/// Prepare an `evaluate` claim: trial-apply `input.evaluate.changes` to an ephemeral copy of the
+/// workspace tree (never persisted), snapshot the overlaid tree into the upload transport, and
+/// let the Pod run the profile's ordinary check plan.
+async fn prepare_evaluate(
+    pool: &PgPool,
+    api_url: Option<&str>,
+    claim: &JobClaim,
+    mut input: Value,
+) -> Result<Prepared, JobError> {
+    let parsed: JobInput = serde_json::from_value(claim.input.clone())
+        .map_err(|err| invalid_spec(format!("evaluate input is not a valid JobInput: {err}")))?;
+    let spec = parsed.evaluate.clone().unwrap_or_default();
+    let Some(Source::Workspace { id }) = parsed.source.clone() else {
+        return Err(invalid_spec(
+            "kind evaluate requires input.source = {\"kind\": \"workspace\", \"id\": …}".to_owned(),
+        ));
+    };
+    let (meta, original) = workspace_store::load_snapshot(pool, &claim.tenant_id, &id)
+        .await
+        .map_err(app_to_job)?;
+    if let Some(expected) = spec.expected_revision
+        && expected != meta.revision
+    {
+        return Err(JobError {
+            code: "revision_conflict".to_owned(),
+            message: format!(
+                "workspace {id} is at revision {}, not the expected {expected}",
+                meta.revision
+            ),
+            details: Some(json!({"current_revision": meta.revision})),
+            retryable: false,
+        });
+    }
+    let (tree, outcomes) = if spec.changes.is_empty() {
+        (original.clone(), Vec::new())
+    } else {
+        workspace::apply_ops_full(&original, &spec.changes).map_err(|error| JobError {
+            code: error.code().to_owned(),
+            message: error.to_string(),
+            details: None,
+            retryable: false,
+        })?
+    };
+    let to_bytes = |source: &Tree| -> BTreeMap<String, Vec<u8>> {
+        source
+            .iter()
+            .map(|(path, file)| (path.clone(), file.data.clone()))
+            .collect()
+    };
+    let diff = workspace::diff_trees(&to_bytes(&original), &to_bytes(&tree), None);
+    let profile = spec.profile.unwrap_or_else(|| detect_profile(&tree));
+    let source = workspace_upload_source(pool, api_url, claim, &id, &tree).await?;
+    if let Some(object) = input.as_object_mut() {
+        object.remove("evaluate");
+        if profile.is_rust() {
+            object.remove("profile");
+        } else {
+            object.insert(
+                "profile".to_owned(),
+                Value::String(profile.as_str().to_owned()),
+            );
+        }
+        object.insert("source".to_owned(), source);
+    }
+    Ok(Prepared {
+        input,
+        workspaces: vec![json!({"id": id, "revision": meta.revision})],
+        evaluate: Some(json!({"diff": diff, "changes": outcomes})),
+    })
+}
+
+/// Detect a workspace tree's toolchain profile for `evaluate`: `Cargo.toml` wins over Python.
+fn detect_profile(tree: &Tree) -> Profile {
+    if tree.contains_key("Cargo.toml") {
+        Profile::Rust
+    } else if tree.contains_key("pyproject.toml") {
+        Profile::Python
+    } else {
+        Profile::Rust
+    }
 }
 
 /// Give one source whatever only the server can supply: an upload's fetch URL, capability token
-/// and hash, or a github.com clone's installation token.
+/// and hash, a workspace snapshot turned into an upload, or a github.com clone's installation
+/// token. Returns the `{id, revision}` of a workspace source for the job result.
 async fn prepare_source(
     pool: &PgPool,
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
     claim: &JobClaim,
     source: &mut Value,
-) -> Result<(), JobError> {
+) -> Result<Option<Value>, JobError> {
     match source.get("kind").and_then(Value::as_str) {
-        Some("upload") => prepare_upload_source(pool, api_url, claim, source).await,
+        Some("upload") => {
+            prepare_upload_source(pool, api_url, claim, source).await?;
+            Ok(None)
+        }
+        Some("workspace") => {
+            let id = source
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid_spec("a workspace source must name its id".to_owned()))?
+                .to_owned();
+            let (meta, tree) = workspace_store::load_snapshot(pool, &claim.tenant_id, &id)
+                .await
+                .map_err(app_to_job)?;
+            let uploaded = workspace_upload_source(pool, api_url, claim, &id, &tree).await?;
+            *source = uploaded;
+            Ok(Some(json!({"id": id, "revision": meta.revision})))
+        }
         Some("git") => {
             if let Some(token) = git_token(github_app, source).await?
                 && let Some(object) = source.as_object_mut()
             {
                 object.insert("token".to_owned(), Value::String(token));
             }
-            Ok(())
+            Ok(None)
         }
-        _ => Ok(()),
+        _ => Ok(None),
+    }
+}
+
+/// Snapshot a workspace tree as a stored upload source and return its prepared upload value.
+async fn workspace_upload_source(
+    pool: &PgPool,
+    api_url: Option<&str>,
+    claim: &JobClaim,
+    workspace_id: &str,
+    tree: &Tree,
+) -> Result<Value, JobError> {
+    if tree.is_empty() {
+        return Err(invalid_spec(format!(
+            "workspace {workspace_id} is empty; there is nothing to run against"
+        )));
+    }
+    let files: Vec<PackFile> = tree
+        .iter()
+        .map(|(path, file)| PackFile {
+            path: path.clone(),
+            data: file.data.clone(),
+            executable: file.executable,
+        })
+        .collect();
+    let blob = source_archive::pack(&files).map_err(|error| {
+        invalid_spec(format!(
+            "workspace {workspace_id} cannot be packed: {error}"
+        ))
+    })?;
+    let sha256 = source_archive::sha256_hex(&blob);
+    let bytes = i64::try_from(blob.len()).unwrap_or(i64::MAX);
+    let count = i32::try_from(files.len()).unwrap_or(i32::MAX);
+    let source_id = store::create_source(pool, &claim.tenant_id, &sha256, bytes, count, &blob)
+        .await
+        .map_err(app_to_job)?;
+    let mut source = json!({"kind": "upload", "id": source_id});
+    prepare_upload_source(pool, api_url, claim, &mut source).await?;
+    Ok(source)
+}
+
+/// Map a workspace-store refusal onto the job error envelope.
+fn app_to_job(error: AppError) -> JobError {
+    match error {
+        AppError::Coded {
+            code,
+            message,
+            details,
+            retryable,
+            ..
+        } => JobError {
+            code: code.to_owned(),
+            message,
+            details,
+            retryable,
+        },
+        other => JobError {
+            code: "workspace_unavailable".to_owned(),
+            message: other.to_string(),
+            details: None,
+            retryable: true,
+        },
     }
 }
 
@@ -347,14 +539,21 @@ pub async fn execute_sandbox(
     github_app: Option<&GitHubApp>,
     claim: JobClaim,
 ) -> Result<Value, JobError> {
-    let input = prepare_input(pool, api_url, github_app, &claim).await?;
+    let prepared = prepare_input(pool, api_url, github_app, &claim).await?;
+    // `evaluate` runs the profile's ordinary check plan in the Pod: the runner image needs no new
+    // capability, and an old runner image parses a check spec exactly as it always did.
+    let spec_kind = if claim.kind == JobKind::Evaluate {
+        JobKind::Check
+    } else {
+        claim.kind
+    };
     let spec = json!({
         "job_id": &claim.id,
         "tenant_id": &claim.tenant_id,
-        "kind": claim.kind.as_str(),
+        "kind": spec_kind.as_str(),
         "workspace_id": &claim.workspace_id,
         "attempt": claim.attempts,
-        "input": input,
+        "input": prepared.input,
         // The runner self-times-out just before the worker's own poll deadline, so its final
         // result line is still written and readable before the Pod is deleted.
         "deadline_seconds": claim
@@ -364,7 +563,7 @@ pub async fn execute_sandbox(
     });
 
     let pod = sandbox
-        .create_run(&claim.id, &claim.tenant_id, claim.kind, &spec)
+        .create_run(&claim.id, &claim.tenant_id, spec_kind, &spec)
         .await
         .map_err(|error| sandbox_job_error(&error))?;
 
@@ -378,7 +577,27 @@ pub async fn execute_sandbox(
             "sandbox: could not delete the runner pod"
         );
     }
-    outcome
+    Ok(attach_prepared(outcome?, &prepared))
+}
+
+/// Add the worker's workspace usage (and, for `evaluate`, the trial diff and outcomes) to the
+/// runner's result object. Non-objects are returned unchanged.
+fn attach_prepared(result: Value, prepared: &Prepared) -> Value {
+    let Value::Object(mut object) = result else {
+        return result;
+    };
+    if !prepared.workspaces.is_empty() {
+        object.insert(
+            "workspaces".to_owned(),
+            Value::Array(prepared.workspaces.clone()),
+        );
+    }
+    if let Some(Value::Object(extra)) = &prepared.evaluate {
+        for (key, value) in extra {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(object)
 }
 
 /// Poll a Pod to a terminal state. A state-read failure is logged and retried until the
@@ -986,7 +1205,38 @@ async fn reap_loop(pool: PgPool, period: Duration) {
             Ok(_) => {}
             Err(error) => tracing::warn!(error = %error, "reaper: source sweep failed"),
         }
+        let retention = workspace_retention_seconds();
+        match workspace_store::reap_expired(&pool, retention).await {
+            Ok(count) if count > 0 => {
+                tracing::info!(count, "reaper: deleted expired workspaces");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(error = %error, "reaper: workspace sweep failed"),
+        }
     }
+}
+
+/// `CODING_WORKSPACE_RETENTION_SECONDS`, parsed with the same forgiving rule as the other worker
+/// knobs: unset or invalid falls back to the default and logs a warning rather than failing.
+fn workspace_retention_seconds_from(raw: Option<&str>) -> i64 {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return DEFAULT_WORKSPACE_RETENTION_SECONDS;
+    };
+    match raw.parse::<i64>() {
+        Ok(value) if value > 0 => value,
+        _ => {
+            tracing::warn!(
+                env = WORKSPACE_RETENTION_ENV,
+                value = raw,
+                "must be a positive integer; using the default"
+            );
+            DEFAULT_WORKSPACE_RETENTION_SECONDS
+        }
+    }
+}
+
+fn workspace_retention_seconds() -> i64 {
+    workspace_retention_seconds_from(std::env::var(WORKSPACE_RETENTION_ENV).ok().as_deref())
 }
 
 /// Delete runner Pods that outlived the deadline. The executor deletes its own Pod on every
@@ -1124,7 +1374,8 @@ mod tests {
             .expect("lazy pool");
         let input = prepare_input(&pool, None, Some(&app), &claim)
             .await
-            .expect("prepares");
+            .expect("prepares")
+            .input;
         assert_eq!(
             input["sources"][0]["source"]["token"], "ghs_from_the_app",
             "the target's clone is authorised"

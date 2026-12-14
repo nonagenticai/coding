@@ -655,3 +655,45 @@ pub async fn delete(pool: &PgPool, tenant: &str, id: &str) -> Result<bool, AppEr
     .await?;
     Ok(true)
 }
+
+/// Delete workspaces untouched for `older_than_seconds` that no queued or running job references,
+/// then drop blobs no surviving workspace file or base snapshot references.
+///
+/// # Errors
+///
+/// `AppError::Database` when either query fails.
+pub async fn reap_expired(pool: &PgPool, older_than_seconds: i64) -> Result<u64, AppError> {
+    let deleted = sqlx::query(
+        r"
+        DELETE FROM workspaces w
+        WHERE w.updated_at < now() - make_interval(secs => $1::int)
+          AND NOT EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.workspace_id = w.id
+                AND j.status IN ('queued', 'running')
+          )
+        ",
+    )
+    .bind(older_than_seconds)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if deleted > 0 {
+        sqlx::query(
+            r"
+            DELETE FROM workspace_blobs b
+            WHERE NOT EXISTS (
+                SELECT 1 FROM workspace_files f
+                WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
+            )
+              AND NOT EXISTS (
+                SELECT 1 FROM workspace_base_files f
+                WHERE f.tenant_id = b.tenant_id AND f.sha256 = b.sha256
+            )
+            ",
+        )
+        .execute(pool)
+        .await?;
+    }
+    Ok(deleted)
+}

@@ -23,6 +23,17 @@ All notable changes to this project are documented here. The format follows
   `GET /api/openapi.json` (one handler, two paths), so callers fetching the spec from the docs
   location get JSON without a bearer. ARCHITECTURE's HTTP surface also drops the invented
   `/ready` route (the real one is `/api/health/ready`).
+- Workspace-backed jobs: `source: {kind: workspace, id}` snapshots the workspace's current
+  revision into the upload transport at claim time and reports `workspaces: [{id, revision}]` on
+  the result — no runner-image change. New `kind: evaluate` trials `input.evaluate.changes`
+  against a workspace without persisting them, runs the profile's check plan, and returns the
+  trial `diff` and `changes`; `expected_revision` refuses a stale base. `github_op` accepts a
+  workspace source as a full-tree sync (only changed files uploaded, `sha: null` deletions) and
+  gains `output.branch`, `output.commit_message` and `output.draft`; the `JobKind::GithubOp`
+  doc now matches what it does. Top-level `workspace_id`/`workspace` on job create are removed
+  (one way to say it: the workspace source). `parity_schema`/`parity_behaviour`/`parity_perf`
+  are refused at create (`400 unsupported_job_kind`) until implemented. The worker reaps
+  untouched workspaces after `CODING_WORKSPACE_RETENTION_SECONDS` (default 7 days).
 - Workspaces: durable, revisioned, tenant-scoped working trees with `POST /api/workspaces`
   (create empty / from upload / from an allowlisted GitHub repo), `/status`, `/tree`, `/read`
   (single or batch, line ranges), `/search` (literal or regex, globs, context), `/apply`

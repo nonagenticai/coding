@@ -20,6 +20,9 @@ pub enum JobKind {
     Build,
     /// The pre-commit gate: format, clippy and the test suite, in one Pod and one clone.
     Check,
+    /// Trial-evaluate proposed edits against a workspace: apply them to an ephemeral copy, run
+    /// the profile's check plan, and return the diff and checks without touching the workspace.
+    Evaluate,
     /// Static analysis families (structure, complexity, dependencies, quality, hunts).
     Analyze,
     /// Dependency/CVE and secret scanning.
@@ -28,7 +31,7 @@ pub enum JobKind {
     Sbom,
     /// Vulnerability scan of a container image reference; needs no source tree.
     ImageScan,
-    /// A GitHub action: push, create a PR, mark ready, comment.
+    /// Deliver a bounded tree as a branch and a pull request (worker-side; no Pod).
     GithubOp,
     /// Bulk dependency upgrade (replaces coding-repo-jobs).
     DependencyUpgrade,
@@ -57,6 +60,7 @@ impl JobKind {
             Self::Lint => "lint",
             Self::Build => "build",
             Self::Check => "check",
+            Self::Evaluate => "evaluate",
             Self::Analyze => "analyze",
             Self::Scan => "scan",
             Self::Sbom => "sbom",
@@ -82,6 +86,7 @@ impl JobKind {
             "lint" => Self::Lint,
             "build" => Self::Build,
             "check" => Self::Check,
+            "evaluate" => Self::Evaluate,
             "analyze" => Self::Analyze,
             "scan" => Self::Scan,
             "sbom" => Self::Sbom,
@@ -314,6 +319,27 @@ pub struct JobInput {
     /// `profile`.
     #[serde(default, skip_serializing_if = "JobOptions::is_default")]
     pub options: JobOptions,
+    /// Trial-evaluation settings for `evaluate`: the proposed edit batch and the workspace
+    /// revision they were written against. Only `evaluate` may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluate: Option<EvaluateSpec>,
+}
+
+/// The `evaluate` kind's options. `changes` are applied to an ephemeral copy of the workspace
+/// source (never persisted); `expected_revision` refuses a stale base with `revision_conflict`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluateSpec {
+    /// Edit operations to trial (same shape as `POST /api/workspaces/apply` ops).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<crate::workspace::EditOp>,
+    /// When set, the evaluation only proceeds if the workspace is still at this revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<i64>,
+    /// Toolchain to evaluate under; when omitted, detected from the tree
+    /// (`Cargo.toml` → rust, else `pyproject.toml` → python, else rust).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Profile>,
 }
 
 /// How many tree entries a read returns when the request does not say.
@@ -475,6 +501,16 @@ pub struct OutputSpec {
     /// The PR body; default empty, bounded.
     #[serde(default)]
     pub body: String,
+    /// An explicit branch name (create or update); must start with `<branch_prefix>/`. Used to
+    /// keep one branch and one PR across iterative deliveries instead of `<prefix>/<job id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The commit message; default `<title>\n\n<body>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_message: Option<String>,
+    /// Open the PR as a draft.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub draft: bool,
 }
 
 fn default_base() -> String {
@@ -491,6 +527,7 @@ const MAX_OUTPUT_REPO_BYTES: usize = 140;
 const MAX_OUTPUT_REF_BYTES: usize = 200;
 const MAX_OUTPUT_TITLE_BYTES: usize = 200;
 const MAX_OUTPUT_BODY_BYTES: usize = 60_000;
+const MAX_OUTPUT_MESSAGE_BYTES: usize = 10_000;
 
 /// Why an [`OutputSpec`] was refused.
 fn validate_output(output: &OutputSpec) -> Result<(), InputError> {
@@ -512,6 +549,22 @@ fn validate_output(output: &OutputSpec) -> Result<(), InputError> {
         return Err(InputError::new(format!(
             "output.body is {} bytes, over the {MAX_OUTPUT_BODY_BYTES}-byte cap",
             output.body.len()
+        )));
+    }
+    if let Some(branch) = &output.branch {
+        validate_output_ref("output.branch", branch)?;
+        let expected_prefix = format!("{}/", output.branch_prefix);
+        if !branch.starts_with(&expected_prefix) || branch.as_str() == expected_prefix {
+            return Err(InputError::new(format!(
+                "output.branch {branch:?} must start with {expected_prefix:?} followed by a name"
+            )));
+        }
+    }
+    if let Some(message) = &output.commit_message
+        && (message.trim().is_empty() || message.len() > MAX_OUTPUT_MESSAGE_BYTES)
+    {
+        return Err(InputError::new(format!(
+            "output.commit_message must be 1..={MAX_OUTPUT_MESSAGE_BYTES} bytes after trimming"
         )));
     }
     Ok(())
@@ -613,6 +666,11 @@ pub enum Source {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
     },
+    /// A durable workspace tree created through `POST /api/workspaces`.
+    ///
+    /// A request names only `id`: the worker snapshots the workspace's current revision into the
+    /// ordinary upload transport at claim time, so the runner never learns about workspaces.
+    Workspace { id: String },
     /// An archive the client uploaded to `POST /api/sources`.
     ///
     /// A request names only `id`. `url`, `token` and `sha256` are filled in by the worker when it
@@ -667,6 +725,7 @@ fn needs_source(kind: JobKind) -> bool {
             | JobKind::Lint
             | JobKind::Build
             | JobKind::Check
+            | JobKind::Evaluate
             | JobKind::Scan
             | JobKind::Analyze
             | JobKind::CrateMap
@@ -730,6 +789,7 @@ impl JobInput {
     ///
     /// `InputError` naming the first violated rule: a source missing for a code-running kind,
     /// or a source field that is malformed, out of range or not allowed for its variant.
+    #[allow(clippy::too_many_lines)] // reason: one linear contract; order of checks is the message.
     pub fn validate(&self, kind: JobKind) -> Result<(), InputError> {
         // The delivery target is checked BEFORE the whole-input JSON cap: a bounded field must
         // report its own cap, not the generic serialisation one (a 60 KB body is over the body
@@ -743,19 +803,18 @@ impl JobInput {
             };
             validate_output(output)?;
             match &self.source {
-                Some(Source::Upload { .. } | Source::Inline { .. }) => {}
+                Some(Source::Upload { .. } | Source::Inline { .. } | Source::Workspace { .. }) => {}
                 Some(Source::Git { .. }) => {
                     return Err(InputError::new(
                         "kind github_op delivers a bounded tree, not a clone: input.source must \
-                         be {\"kind\": \"upload\", \"id\": …} or {\"kind\": \"inline\", \
-                         \"files\": […]}. A git source is refused because a delivery names the \
-                         files it changes",
+                         be an upload, inline, or workspace source. A git source is refused \
+                         because a delivery names the files it changes",
                     ));
                 }
                 None => {
                     return Err(InputError::new(
-                        "kind github_op requires input.source (an upload or inline tree) — the \
-                         output to deliver",
+                        "kind github_op requires input.source (an upload, inline or workspace \
+                         tree) — the output to deliver",
                     ));
                 }
             }
@@ -819,6 +878,38 @@ impl JobInput {
                 kind.as_str()
             )));
         }
+        if kind == JobKind::Evaluate {
+            let Some(evaluate) = &self.evaluate else {
+                return Err(InputError::new(
+                    "kind evaluate requires input.evaluate {} (it may carry `changes`, \
+                     `expected_revision` and `profile`)",
+                ));
+            };
+            if !matches!(self.source, Some(Source::Workspace { .. })) {
+                return Err(InputError::new(
+                    "kind evaluate runs against a workspace: input.source must be \
+                     {\"kind\": \"workspace\", \"id\": …} and input.sources must be empty",
+                ));
+            }
+            if evaluate.changes.len() > crate::workspace::MAX_APPLY_OPS {
+                return Err(InputError::new(format!(
+                    "input.evaluate.changes carries {} operations, over the {}-operation cap",
+                    evaluate.changes.len(),
+                    crate::workspace::MAX_APPLY_OPS
+                )));
+            }
+            for op in &evaluate.changes {
+                for path in crate::workspace::op_paths(op) {
+                    crate::workspace::validate_path(path)
+                        .map_err(|error| InputError::new(error.to_string()))?;
+                }
+            }
+        } else if self.evaluate.is_some() {
+            return Err(InputError::new(format!(
+                "kind {} must not set input.evaluate; only evaluate trials edits",
+                kind.as_str()
+            )));
+        }
         if self.source.is_none() && self.sources.is_empty() && needs_source(kind) {
             return Err(InputError::new(format!(
                 "kind {} requires input.source or input.sources",
@@ -858,6 +949,21 @@ impl JobInput {
         }
         for named in &self.sources {
             if let Source::Upload { id, .. } = &named.source {
+                ids.push(id.as_str());
+            }
+        }
+        ids
+    }
+
+    /// Every workspace id this input references, in whichever form it uses.
+    #[must_use]
+    pub fn workspace_source_ids(&self) -> Vec<&str> {
+        let mut ids = Vec::new();
+        if let Some(Source::Workspace { id }) = &self.source {
+            ids.push(id.as_str());
+        }
+        for named in &self.sources {
+            if let Source::Workspace { id } = &named.source {
                 ids.push(id.as_str());
             }
         }
@@ -938,7 +1044,7 @@ impl JobInput {
 fn inline_bytes(source: &Source) -> usize {
     match source {
         Source::Inline { files } => files.iter().map(|file| file.text.len()).sum(),
-        Source::Git { .. } | Source::Upload { .. } => 0,
+        Source::Git { .. } | Source::Upload { .. } | Source::Workspace { .. } => 0,
     }
 }
 
@@ -1063,6 +1169,7 @@ fn validate_source(source: &Source) -> Result<(), InputError> {
             }
             Ok(())
         }
+        Source::Workspace { id } => validate_uuid(id, "workspace source id"),
     }
 }
 
@@ -1150,17 +1257,6 @@ pub struct Job {
     pub timings: Timings,
 }
 
-/// Where the work happens. Either reference an existing workspace (`workspace_id`) or ask for a
-/// one-shot one by naming the repository.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct WorkspaceSpec {
-    pub repo_url: String,
-    #[serde(default = "default_ref")]
-    pub git_ref: String,
-    #[serde(default)]
-    pub toolchain: Option<String>,
-}
-
 fn default_ref() -> String {
     "main".to_owned()
 }
@@ -1168,10 +1264,6 @@ fn default_ref() -> String {
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct CreateJobRequest {
     pub kind: JobKind,
-    #[serde(default)]
-    pub workspace_id: Option<String>,
-    #[serde(default)]
-    pub workspace: Option<WorkspaceSpec>,
     #[serde(default)]
     pub input: JobInput,
     /// Caller-supplied dedupe key. Unique per tenant: a replay returns the original job.
@@ -1260,6 +1352,7 @@ mod tests {
         JobInput {
             read: None,
             options: JobOptions::default(),
+            evaluate: None,
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -1281,6 +1374,7 @@ mod tests {
         JobInput {
             read: None,
             options: JobOptions::default(),
+            evaluate: None,
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -1510,6 +1604,7 @@ mod tests {
             let input = JobInput {
                 read: None,
                 options: JobOptions::default(),
+                evaluate: None,
                 profile: Profile::Rust,
                 output: None,
                 parity: None,
@@ -1532,6 +1627,7 @@ mod tests {
         JobInput {
             read: None,
             options: JobOptions::default(),
+            evaluate: None,
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -1553,6 +1649,9 @@ mod tests {
             branch_prefix: "coding/deliver".to_owned(),
             title: "deliver the tree".to_owned(),
             body: String::new(),
+            branch: None,
+            commit_message: None,
+            draft: false,
         }
     }
 
@@ -1560,6 +1659,7 @@ mod tests {
         JobInput {
             read: None,
             options: JobOptions::default(),
+            evaluate: None,
             profile: Profile::Rust,
             output: output_spec,
             parity: None,
@@ -1717,6 +1817,7 @@ mod tests {
         JobInput {
             read: None,
             options: JobOptions::default(),
+            evaluate: None,
             profile: Profile::Rust,
             output: None,
             parity: spec,
@@ -1885,6 +1986,7 @@ mod tests {
         let input = JobInput {
             read: None,
             options: JobOptions::default(),
+            evaluate: None,
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -1962,6 +2064,7 @@ mod tests {
         JobInput {
             read: None,
             options: JobOptions::default(),
+            evaluate: None,
             profile: Profile::Rust,
             output: None,
             parity: None,
