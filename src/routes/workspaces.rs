@@ -20,6 +20,7 @@ use crate::AppState;
 use crate::error::AppError;
 use crate::source_archive;
 use crate::store;
+use crate::symbols::{self, Outline};
 use crate::tenant::{TenantHeader, TenantId};
 use crate::workspace::{
     self, DiffSummary, EditOp, OpOutcome, PathFilter, SearchHit, SearchQuery, Tree, TreeFile,
@@ -869,4 +870,141 @@ pub async fn workspace_diff(
     summary.modified.sort();
     summary.removed.sort();
     Ok(Json(summary))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Symbols / outline
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolsRequest {
+    pub id: String,
+    /// One file to outline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Several files to outline; mutually exclusive with `path`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
+/// Parse Rust and Python files in a workspace into definitions (kind, name, lines, signature)
+/// and imports, using tree-sitter. This is navigation, not a security verdict.
+///
+/// # Errors
+///
+/// `workspace_not_found`, `file_not_found` (404), `path_invalid`/`workspace_invalid` (400).
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/symbols",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = SymbolsRequest,
+    responses(
+        (status = 200, description = "Outline of symbols and imports", body = Outline),
+        (status = 404, description = "Workspace or file not found"),
+    )
+)]
+pub async fn workspace_symbols(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<SymbolsRequest>, JsonRejection>,
+) -> Result<Json<Outline>, AppError> {
+    let req = parse_body(payload)?;
+    let has_path = req.path.is_some();
+    let has_paths = !req.paths.is_empty();
+    if has_path && has_paths {
+        return Err(AppError::BadRequest(
+            "send path or paths, not both".to_owned(),
+        ));
+    }
+    if let Some(path) = &req.path {
+        validate_path(path).map_err(|error| ws_error(&error))?;
+    }
+    for path in &req.paths {
+        validate_path(path).map_err(|error| ws_error(&error))?;
+    }
+    let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
+    let metas = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
+    let by_path: BTreeMap<&str, &FileMeta> = metas
+        .iter()
+        .map(|meta| (meta.path.as_str(), meta))
+        .collect();
+    let selected: Vec<String> = if let Some(path) = &req.path {
+        if !by_path.contains_key(path.as_str()) {
+            return Err(AppError::coded(
+                StatusCode::NOT_FOUND,
+                "file_not_found",
+                format!("{path} is not in workspace {}", req.id),
+            ));
+        }
+        vec![path.clone()]
+    } else if has_paths {
+        for path in &req.paths {
+            if !by_path.contains_key(path.as_str()) {
+                return Err(AppError::coded(
+                    StatusCode::NOT_FOUND,
+                    "file_not_found",
+                    format!("{path} is not in workspace {}", req.id),
+                ));
+            }
+        }
+        req.paths.clone()
+    } else {
+        let filter = PathFilter::new(req.path_prefix.as_deref(), &req.include, &req.exclude)
+            .map_err(|error| ws_error(&error))?;
+        metas
+            .iter()
+            .filter(|meta| {
+                !meta.binary && symbols::supports_path(&meta.path) && filter.matches(&meta.path)
+            })
+            .map(|meta| meta.path.clone())
+            .collect()
+    };
+    let mut outline = Outline::default();
+    let mut truncated_files = false;
+    let mut files = selected;
+    if files.len() > symbols::MAX_FILES {
+        files.truncate(symbols::MAX_FILES);
+        truncated_files = true;
+    }
+    for chunk in files.chunks(BATCH_FILES) {
+        let mut shas: BTreeSet<String> = BTreeSet::new();
+        for path in chunk {
+            if let Some(meta) = by_path.get(path.as_str()) {
+                shas.insert(meta.sha256.clone());
+            }
+        }
+        let blobs = workspace_store::load_blobs(&state.pool, tenant.as_str(), &shas).await?;
+        for path in chunk {
+            let Some(meta) = by_path.get(path.as_str()) else {
+                continue;
+            };
+            if meta.binary {
+                outline.files_skipped += 1;
+                continue;
+            }
+            let Some(data) = blobs.get(&meta.sha256) else {
+                return Err(AppError::Unavailable(format!(
+                    "workspace {}: blob {} for {path} is missing",
+                    req.id, meta.sha256
+                )));
+            };
+            let Ok(text) = std::str::from_utf8(data) else {
+                outline.files_skipped += 1;
+                continue;
+            };
+            symbols::parse_file(path, text, &mut outline);
+        }
+    }
+    if truncated_files {
+        outline.truncated = true;
+    }
+    Ok(Json(outline))
 }

@@ -37,6 +37,9 @@ All notable changes to this project are documented here. The format follows
   (one way to say it: the workspace source). `parity_schema`/`parity_behaviour`/`parity_perf`
   are refused at create (`400 unsupported_job_kind`) until implemented. The worker reaps
   untouched workspaces after `CODING_WORKSPACE_RETENTION_SECONDS` (default 7 days).
+- `POST /api/workspaces/symbols`: tree-sitter outline of Rust and Python workspace files
+  (functions/methods/types/impls/classes with name, parent, line range and signature) plus
+  imports.
 - Workspaces: durable, revisioned, tenant-scoped working trees with `POST /api/workspaces`
   (create empty / from upload / from an allowlisted GitHub repo), `/status`, `/tree`, `/read`
   (single or batch, line ranges), `/search` (literal or regex, globs, context), `/apply`
