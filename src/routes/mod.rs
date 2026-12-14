@@ -5,7 +5,9 @@ pub mod sources;
 use axum::Json;
 
 /// The served `OpenAPI` document. Not registered through `routes!` (that would document the
-/// document endpoint recursively); clients fetch it from here.
+/// document endpoint recursively); clients fetch it from here. Mounted at both
+/// `/api/openapi.json` (the original path) and `/docs/openapi.json` (the docs path the edge
+/// already exempts on internal hosts), one handler so the two can never differ.
 #[utoipa::path(
     get,
     path = "/api/openapi.json",

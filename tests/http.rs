@@ -93,6 +93,33 @@ async fn openapi_documents_the_job_contract() {
 }
 
 #[tokio::test]
+async fn docs_openapi_json_serves_the_same_document() {
+    let expected = serde_json::to_value(openapi()).unwrap();
+    let mut bodies = Vec::new();
+    for path in ["/api/openapi.json", "/docs/openapi.json"] {
+        let resp = app(state())
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            content_type.starts_with("application/json"),
+            "{path}: content-type {content_type:?}"
+        );
+        bodies.push(resp.into_body().collect().await.unwrap().to_bytes());
+    }
+    assert_eq!(bodies[0], bodies[1], "both paths serve one document");
+    let first: serde_json::Value = serde_json::from_slice(&bodies[0]).expect("json body");
+    assert_eq!(first, expected, "the served document is --print-openapi");
+}
+
+#[tokio::test]
 async fn job_routes_reject_a_missing_tenant() {
     for path in ["/api/jobs", "/api/jobs/status"] {
         let resp = app(state())

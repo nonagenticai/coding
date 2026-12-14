@@ -163,10 +163,12 @@ used by the client when none is configured. Every store query is tenant-scoped.
 
 ## HTTP surface
 
-`/health`, `/api/health`, `/ready`, `/api/jobs` (POST), `/api/jobs/status` (POST), `/api/jobs/{id}`
-(GET), `/api/jobs/{id}/cancel` (POST), `/api/jobs/{id}/events` (GET), `/api/sources` (POST),
-`/api/sources/{id}/blob` (GET), `/api/openapi.json`. Every route is registered once, through
-`routes!` in `src/lib.rs`, so the served router and the OpenAPI document cannot drift.
+`/health`, `/api/health`, `/api/health/ready`, `/api/jobs` (POST), `/api/jobs/status` (POST),
+`/api/jobs/{id}` (GET), `/api/jobs/{id}/cancel` (POST), `/api/jobs/{id}/events` (GET),
+`/api/sources` (POST), `/api/sources/{id}/blob` (GET), `/api/openapi.json` and
+`/docs/openapi.json` (the same document, unauthenticated). Every handler is registered once,
+through `routes!` in `src/lib.rs`, so the served router and the OpenAPI document cannot drift; the
+two spec paths are mounted directly beside the router so the document does not document itself.
 
 ## Module map
 
