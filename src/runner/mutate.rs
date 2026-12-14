@@ -1,0 +1,566 @@
+//! The mutating kinds (`format`, `lock`): run a fixed, non-verdict command inside the Pod and
+//! return the files whose bytes changed as gzip+base64, ready to apply to a workspace.
+//!
+//! Both kinds are the missing half of the agent loop: the check plans run `cargo fmt --check`,
+//! `--locked` builds and `uv lock --check`, so a tree with an unformatted file or a stale lockfile
+//! fails before any test runs. Without these kinds an agent with no shell could edit code and a
+//! manifest but never make the gate green again.
+//!
+//! The tree is snapshotted (path → sha256, size) before the command and after it; only files whose
+//! bytes differ are returned. The caller applies them through `POST /api/workspaces/apply` — the
+//! job itself mutates nothing outside its Pod. When the changed files would not fit the result
+//! line budget the check fails (`changed_files_too_large`); a partial file is never returned.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use sha2::{Digest, Sha256};
+use tokio::time::Instant;
+
+use crate::runner::PYTHON_INSTALL_DIR;
+use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, run_child};
+use crate::runner::result::{ChangedFile, Check, CheckStatus, Status};
+use crate::runner::security::Tools;
+use crate::runner::upgrade::Ecosystem;
+
+/// The check name a `format` or `lock` job reports.
+const FORMAT_CHECK: &str = "format";
+const LOCK_CHECK: &str = "lock";
+/// The most compressed+encoded bytes the changed files may occupy in the result line. Leaves
+/// room inside `RESULT_LINE_BUDGET` (192 KiB) for the checks and the rest of the document.
+pub const MAX_FILES_RESULT_BYTES: usize = 96 * 1024;
+/// The most files one mutating job may return.
+pub const MAX_CHANGED_FILES: usize = 64;
+/// The most stderr text a failed check carries.
+const MAX_TAIL: usize = 2048;
+
+/// Directories never snapshotted or returned: build output, environments and VCS metadata.
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".venv",
+    "target",
+    "node_modules",
+    "__pycache__",
+    "dist",
+];
+
+/// What running one mutating unit produced.
+pub enum Outcome {
+    /// The command ran: its checks and any changed files.
+    Changed {
+        checks: Vec<Check>,
+        files: Vec<ChangedFile>,
+        summary: String,
+        status: Status,
+    },
+    /// The tree is not one this kind can handle (no manifest marker).
+    Unsupported(String),
+    /// The job deadline was reached.
+    TimedOut(String),
+    /// SIGTERM arrived (the Pod is being deleted).
+    Cancelled(String),
+}
+
+/// Run one `format` or `lock` unit against one materialised tree.
+// reason: one linear flow — command, stop class, snapshot diff, changed-file encoding.
+#[allow(clippy::too_many_lines)]
+#[must_use]
+pub async fn run_unit(
+    tools: &Tools,
+    kind: crate::domain::JobKind,
+    dir: &Path,
+    source: Option<&str>,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Outcome {
+    let Some(ecosystem) = detect_ecosystem(dir) else {
+        return Outcome::Unsupported(format!(
+            "kind {} has no command for this tree: detected {}",
+            kind.as_str(),
+            describe_tree(dir)
+        ));
+    };
+    let (check_name, program, args, env): (&str, &str, Vec<&str>, Vec<(&str, &str)>) =
+        match (kind, ecosystem) {
+            (crate::domain::JobKind::Format, Ecosystem::Rust) => {
+                (FORMAT_CHECK, tools.cargo, vec!["fmt"], Vec::new())
+            }
+            (crate::domain::JobKind::Format, Ecosystem::Python) => (
+                FORMAT_CHECK,
+                tools.uv,
+                vec![
+                    "run",
+                    "--frozen",
+                    "ruff",
+                    "format",
+                    "--config",
+                    "extend-exclude=['*.md']",
+                    ".",
+                ],
+                python_env(),
+            ),
+            (crate::domain::JobKind::Lock, Ecosystem::Rust) => (
+                LOCK_CHECK,
+                tools.cargo,
+                // No `--locked`: resolving the manifests and writing the lockfile is the job.
+                vec!["metadata", "--format-version", "1"],
+                Vec::new(),
+            ),
+            (crate::domain::JobKind::Lock, Ecosystem::Python) => {
+                (LOCK_CHECK, tools.uv, vec!["lock"], python_env())
+            }
+            _ => {
+                return Outcome::Unsupported(format!(
+                    "kind {} is not a mutating kind",
+                    kind.as_str()
+                ));
+            }
+        };
+
+    let before = snapshot(dir);
+    let started = Instant::now();
+    let outcome = match run_child(
+        Mode::Capture,
+        program,
+        &args,
+        &ChildCtx {
+            dir,
+            target_dir,
+            env: &env,
+        },
+        deadline,
+        cancel,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            return Outcome::Changed {
+                checks: vec![failed(
+                    source,
+                    check_name,
+                    format!("`{program} {}` could not start: {err}", args.join(" ")),
+                    "",
+                    started,
+                )],
+                files: Vec::new(),
+                summary: format!("the {check_name} command could not start"),
+                status: Status::Failed,
+            };
+        }
+    };
+    match outcome.stop {
+        Stop::TimedOut => {
+            return Outcome::TimedOut(format!("the job deadline was reached during {check_name}"));
+        }
+        Stop::Cancelled => {
+            return Outcome::Cancelled(format!("the job was cancelled during {check_name}"));
+        }
+        Stop::Exited(_) => {}
+    }
+    if outcome.stop != Stop::Exited(Some(0)) {
+        return Outcome::Changed {
+            checks: vec![failed(
+                source,
+                check_name,
+                format!(
+                    "`{program} {}` exited {}: {}",
+                    args.join(" "),
+                    exit_text(outcome.stop),
+                    first_line(&outcome.stderr)
+                ),
+                &outcome.stderr,
+                started,
+            )],
+            files: Vec::new(),
+            summary: format!("the {check_name} command failed"),
+            status: Status::Failed,
+        };
+    }
+
+    let after = snapshot(dir);
+    let (changed, deleted) = diff_snapshots(&before, &after);
+    if !deleted.is_empty() {
+        return Outcome::Changed {
+            checks: vec![failed(
+                source,
+                check_name,
+                format!(
+                    "the command removed {} file(s) ({}) — a mutating job may not delete files",
+                    deleted.len(),
+                    deleted.join(", ")
+                ),
+                "",
+                started,
+            )],
+            files: Vec::new(),
+            summary: "the command removed files".to_owned(),
+            status: Status::Failed,
+        };
+    }
+    let mut files = Vec::new();
+    let mut encoded_total = 0usize;
+    for (path, (sha, size)) in &changed {
+        if files.len() >= MAX_CHANGED_FILES {
+            return Outcome::Changed {
+                checks: vec![failed(
+                    source,
+                    check_name,
+                    format!(
+                        "the command changed more than {MAX_CHANGED_FILES} files; the result \
+                         would not fit the result line"
+                    ),
+                    "",
+                    started,
+                )],
+                files: Vec::new(),
+                summary: "too many changed files".to_owned(),
+                status: Status::Failed,
+            };
+        }
+        let bytes = match std::fs::read(dir.join(path)) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Outcome::Changed {
+                    checks: vec![failed(
+                        source,
+                        check_name,
+                        format!("could not read changed file {path}: {err}"),
+                        "",
+                        started,
+                    )],
+                    files: Vec::new(),
+                    summary: "a changed file could not be read".to_owned(),
+                    status: Status::Failed,
+                };
+            }
+        };
+        let data = encode_gzip_base64(&bytes);
+        encoded_total = encoded_total.saturating_add(data.len());
+        if encoded_total > MAX_FILES_RESULT_BYTES {
+            return Outcome::Changed {
+                checks: vec![failed(
+                    source,
+                    check_name,
+                    format!(
+                        "the changed files compress to more than {MAX_FILES_RESULT_BYTES} bytes; \
+                         they cannot travel in the result line"
+                    ),
+                    "",
+                    started,
+                )],
+                files: Vec::new(),
+                summary: "changed files too large for the result".to_owned(),
+                status: Status::Failed,
+            };
+        }
+        files.push(ChangedFile {
+            path: path.clone(),
+            sha256: sha.clone(),
+            size: *size,
+            encoding: "gzip+base64",
+            data,
+        });
+    }
+
+    let count = files.len();
+    let summary = match source {
+        Some(name) => format!("{count} file(s) changed by {check_name} in source {name:?}"),
+        None => format!("{count} file(s) changed by {check_name}"),
+    };
+    Outcome::Changed {
+        checks: vec![Check {
+            source: source.map(str::to_owned),
+            name: check_name.to_owned(),
+            status: CheckStatus::Passed,
+            exit_code: Some(0),
+            duration_ms: elapsed_millis(started),
+            output_tail: None,
+            findings: None,
+            reason: None,
+        }],
+        files,
+        summary,
+        status: Status::Succeeded,
+    }
+}
+
+/// `(path → (sha256, size))` for every regular file under `dir`, skipping the build/VCS/env
+/// directories [`SKIP_DIRS`].
+fn snapshot(dir: &Path) -> BTreeMap<String, (String, u64)> {
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, (String, u64)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            if SKIP_DIRS.contains(&name.as_ref()) {
+                continue;
+            }
+            walk(root, &path, out);
+        } else if file_type.is_file() {
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            let Some(key) = relative.to_str() else {
+                continue;
+            };
+            let key = key.replace('\\', "/");
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            out.insert(key, (sha256_hex(&bytes), size));
+        }
+    }
+}
+
+/// `(changed, deleted)`: files whose bytes differ or that are new, and paths absent afterwards.
+fn diff_snapshots(
+    before: &BTreeMap<String, (String, u64)>,
+    after: &BTreeMap<String, (String, u64)>,
+) -> (BTreeMap<String, (String, u64)>, Vec<String>) {
+    let mut changed = BTreeMap::new();
+    for (path, meta) in after {
+        if before.get(path) != Some(meta) {
+            changed.insert(path.clone(), meta.clone());
+        }
+    }
+    let deleted = before
+        .keys()
+        .filter(|path| !after.contains_key(*path))
+        .cloned()
+        .collect();
+    (changed, deleted)
+}
+
+/// gzip at level 6, then standard base64 (no line breaks).
+#[must_use]
+pub fn encode_gzip_base64(bytes: &[u8]) -> String {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
+    let _ = encoder.write_all(bytes);
+    let compressed = encoder.finish().unwrap_or_default();
+    base64_encode(&compressed)
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).map_or(0, |b| u32::from(*b));
+        let b2 = chunk.get(2).map_or(0, |b| u32::from(*b));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(TABLE[((n >> 18) & 63) as usize]));
+        out.push(char::from(TABLE[((n >> 12) & 63) as usize]));
+        out.push(if chunk.len() > 1 {
+            char::from(TABLE[((n >> 6) & 63) as usize])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(TABLE[(n & 63) as usize])
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest
+        .iter()
+        .fold(String::with_capacity(64), |mut out, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+/// The environment every `uv` step runs with: the image's read-only `CPython`, and no downloads.
+fn python_env() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("HOME", "/tmp"),
+        ("UV_CACHE_DIR", "/tmp/uv-cache"),
+        ("UV_PYTHON_INSTALL_DIR", PYTHON_INSTALL_DIR),
+        ("UV_PYTHON_DOWNLOADS", "never"),
+    ]
+}
+
+/// The ecosystem of a tree for the mutating kinds: the manifest that a formatter or lock
+/// resolver reads. A lockfile is the output these kinds may create, so it is never the detector.
+fn detect_ecosystem(dir: &Path) -> Option<Ecosystem> {
+    if dir.join("Cargo.toml").is_file() {
+        Some(Ecosystem::Rust)
+    } else if dir.join("pyproject.toml").is_file() {
+        Some(Ecosystem::Python)
+    } else {
+        None
+    }
+}
+
+/// A short description of what the tree looks like, for the `unsupported` message.
+fn describe_tree(dir: &Path) -> String {
+    let mut markers = Vec::new();
+    for marker in ["Cargo.toml", "pyproject.toml", "package.json", "go.mod"] {
+        if dir.join(marker).is_file() {
+            markers.push(marker);
+        }
+    }
+    if markers.is_empty() {
+        "no Cargo.toml or pyproject.toml".to_owned()
+    } else {
+        markers.join(", ")
+    }
+}
+
+fn failed(source: Option<&str>, name: &str, reason: String, tail: &str, started: Instant) -> Check {
+    let tail = tail.trim();
+    Check {
+        source: source.map(str::to_owned),
+        name: name.to_owned(),
+        status: CheckStatus::Failed,
+        exit_code: None,
+        duration_ms: elapsed_millis(started),
+        output_tail: if tail.is_empty() {
+            None
+        } else {
+            Some(bounded_tail(tail))
+        },
+        findings: None,
+        reason: Some(reason),
+    }
+}
+
+fn elapsed_millis(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn bounded_tail(text: &str) -> String {
+    if text.len() <= MAX_TAIL {
+        return text.to_owned();
+    }
+    let mut start = text.len() - MAX_TAIL;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &text[start..])
+}
+
+fn exit_text(stop: Stop) -> String {
+    match stop {
+        Stop::Exited(Some(code)) => code.to_string(),
+        Stop::Exited(None) => "by signal".to_owned(),
+        Stop::TimedOut | Stop::Cancelled => "without an exit status".to_owned(),
+    }
+}
+
+fn first_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.is_empty() {
+        "(no output)".to_owned()
+    } else {
+        line.chars().take(400).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_known_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        let compressed = decode_base64(&encode_gzip_base64(b"hello\n"));
+        let mut reader = flate2::read::GzDecoder::new(compressed.as_slice());
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut text).expect("gunzip");
+        assert_eq!(text, "hello\n");
+    }
+
+    #[test]
+    fn gzip_round_trips() {
+        let text = b"fn main() {}\n".repeat(100);
+        let encoded = encode_gzip_base64(&text);
+        let compressed = decode_base64(&encoded);
+        let mut reader = flate2::read::GzDecoder::new(compressed.as_slice());
+        let mut plain = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut plain).expect("gunzip");
+        assert_eq!(plain, text);
+        assert!(encoded.len() < text.len(), "compression shrinks text");
+    }
+
+    fn decode_base64(input: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buffer: u32 = 0;
+        let mut bits = 0u32;
+        for byte in input.bytes() {
+            if byte == b'=' {
+                break;
+            }
+            let value = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => continue,
+            };
+            buffer = (buffer << 6) | u32::from(value);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(u8::try_from((buffer >> bits) & 0xff).unwrap_or(0));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn diff_snapshots_reports_changed_new_and_deleted() {
+        let mut before = BTreeMap::new();
+        before.insert("a.txt".to_owned(), ("one".to_owned(), 3));
+        before.insert("gone.txt".to_owned(), ("x".to_owned(), 1));
+        let mut after = BTreeMap::new();
+        after.insert("a.txt".to_owned(), ("two".to_owned(), 3));
+        after.insert("new.txt".to_owned(), ("n".to_owned(), 1));
+        let (changed, deleted) = diff_snapshots(&before, &after);
+        assert_eq!(changed.keys().collect::<Vec<_>>(), vec!["a.txt", "new.txt"]);
+        assert_eq!(deleted, vec!["gone.txt".to_owned()]);
+    }
+
+    #[test]
+    fn snapshot_skips_build_and_env_dirs() {
+        let root = std::env::temp_dir().join(format!("coding-mutate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(root.join(".venv")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join("target/junk"), "junk").unwrap();
+        std::fs::write(root.join(".venv/junk"), "junk").unwrap();
+        let snap = snapshot(&root);
+        assert_eq!(snap.keys().collect::<Vec<_>>(), vec!["src/lib.rs"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

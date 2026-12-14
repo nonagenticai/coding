@@ -931,6 +931,32 @@ async fn every_named_upload_source_is_prepared_with_its_own_capability() {
 // The report kinds are refused before a Pod unless the image implements them
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// `format` and `lock` are refused before any Pod unless the image implements them.
+#[tokio::test]
+async fn mutate_kinds_are_refused_before_any_pod_when_the_image_lacks_them() {
+    let spec = json!({"input": {"source": {"kind": "git", "url": "https://x/y"}}});
+    for kind in [JobKind::Format, JobKind::Lock] {
+        let stub = stub(StubInner::default());
+        let sandbox = sandbox_with(&stub, |config| config.mutate = false).await;
+        let error = sandbox
+            .create_run("job-1", "tenant-a", kind, &spec)
+            .await
+            .expect_err("a mutating kind the image does not implement must be refused");
+        assert!(
+            matches!(error, SandboxError::MutateNotEnabled),
+            "{kind:?}: unexpected refusal {error:?}"
+        );
+        assert!(
+            error.to_string().contains(coding::sandbox::MUTATE_ENV),
+            "{kind:?}: the refusal must name the flag: {error}"
+        );
+        assert!(
+            stub.inner.lock().expect("stub lock").created.is_empty(),
+            "{kind:?}: no Pod may be created before the refusal"
+        );
+    }
+}
+
 /// The four report kinds and the flag each one is gated on. Turning the flag off must refuse the
 /// kind before any Pod is created — an older image would answer it `unsupported` from inside the
 /// Pod, which reads like a verdict about the tree instead of a deployment mistake.

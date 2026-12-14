@@ -23,6 +23,12 @@ pub enum JobKind {
     /// Trial-evaluate proposed edits against a workspace: apply them to an ephemeral copy, run
     /// the profile's check plan, and return the diff and checks without touching the workspace.
     Evaluate,
+    /// Rewrite the tree with its formatter (`cargo fmt` / `ruff format`) and return the changed
+    /// files as gzip+base64 in the result; the workspace is not touched by the job itself.
+    Format,
+    /// Re-resolve the lockfile (`Cargo.lock` via `cargo metadata`, `uv.lock` via `uv lock`) and
+    /// return the changed lockfile(s) in the result.
+    Lock,
     /// Static analysis families (structure, complexity, dependencies, quality, hunts).
     Analyze,
     /// Dependency/CVE and secret scanning.
@@ -63,6 +69,8 @@ impl JobKind {
             Self::Build => "build",
             Self::Check => "check",
             Self::Evaluate => "evaluate",
+            Self::Format => "format",
+            Self::Lock => "lock",
             Self::Analyze => "analyze",
             Self::Scan => "scan",
             Self::Sbom => "sbom",
@@ -90,6 +98,8 @@ impl JobKind {
             "build" => Self::Build,
             "check" => Self::Check,
             "evaluate" => Self::Evaluate,
+            "format" => Self::Format,
+            "lock" => Self::Lock,
             "analyze" => Self::Analyze,
             "scan" => Self::Scan,
             "sbom" => Self::Sbom,
@@ -751,6 +761,8 @@ fn needs_source(kind: JobKind) -> bool {
             | JobKind::Build
             | JobKind::Check
             | JobKind::Evaluate
+            | JobKind::Format
+            | JobKind::Lock
             | JobKind::Scan
             | JobKind::Analyze
             | JobKind::CrateMap
@@ -914,7 +926,11 @@ impl JobInput {
             )));
         } else if matches!(
             kind,
-            JobKind::CrateMap | JobKind::DependencyUpgrade | JobKind::Sbom
+            JobKind::CrateMap
+                | JobKind::DependencyUpgrade
+                | JobKind::Sbom
+                | JobKind::Format
+                | JobKind::Lock
         ) && !self.sources.is_empty()
         {
             return Err(InputError::new(format!(

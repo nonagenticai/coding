@@ -28,9 +28,12 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
 
 ## Contracts
 
-- `JobKind`: `test`, `lint`, `build`, `check`, `evaluate` (trial edits against a workspace,
-  worker-side overlay + existing check plan), `scan`, `analyze`, `repo_create` (worker-side
-  GitHub repo creation in a `CODING_CREATE_ORGS` organisation, no Pod), `github_op` (worker-side
+- `JobKind`: `test`, `lint`, `build`, `check`, `format` (`cargo fmt` / `ruff format`), `lock`
+  (re-resolve `Cargo.lock` via `cargo update` / `uv lock`) — the two mutating kinds return the
+  changed files gzip+base64 in `result.files` and mutate nothing outside their Pod; the caller
+  applies them to a workspace — `evaluate` (trial edits against a workspace, worker-side overlay
+  + existing check plan), `scan`, `analyze`, `repo_create` (worker-side GitHub repo creation in
+  a `CODING_CREATE_ORGS` organisation, no Pod), `github_op` (worker-side
   delivery, no Pod), `parity_openapi` (in-Pod document comparison), `crate_map` (a Python tree's
   direct `PyPI` dependencies mapped to Rust crates from the compiled-in table, with unknown names
   reported `unmapped` and a tree without `uv.lock` answered `unsupported`), and
@@ -92,7 +95,11 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   credentials the runner does not carry, and that reference is refused as `unsupported`.
 - All four are gated on the worker's runner image and refused **before a Pod exists** when the
   flag is off: `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`,
-  `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN`.
+  `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN`. `format` and `lock` are gated the same way on
+  `CODING_RUNNER_MUTATE`: the result carries `files: [{path, sha256, size, encoding:"gzip+base64",
+  data}]` for every file whose bytes changed (≤ 64 files, ≤ 96 KiB compressed+encoded, else the
+  check fails `changed_files_too_large`); the ecosystem is detected from the manifest
+  (`Cargo.toml` / `pyproject.toml`), never from a lockfile the job may be creating.
 
 ## Security kinds (`scan`, `analyze`)
 
@@ -153,8 +160,8 @@ profile and limits 4 CPU / 7 GiB; everything else 500m / 1 CPU / 2 GiB. Profile 
 capability are refused
 **before a Pod exists** when the pinned runner image predates them (`CODING_RUNNER_PROFILES`,
 `CODING_RUNNER_MULTI_SOURCE`), and so is every kind an image may or may not implement:
-`scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom` and `image_scan` each need their own
-`CODING_RUNNER_*` flag, off by default.
+`scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `image_scan` and the mutating
+`format`/`lock` kinds each need their own `CODING_RUNNER_*` flag, off by default.
 
 A Pod waiting on an image or config reason, or one the scheduler calls `Unschedulable`, is
 `Stuck`: retryable infrastructure reported before the job timeout, never a verdict about the
@@ -264,6 +271,7 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 | `runner/` | the in-Pod executor: materialise, plans, throwaway PG/Redis, result |
 | `runner/security.rs` | `scan`/`analyze`: tree detection, scanner argv, JSON parsers, bounded findings |
 | `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom` and `image_scan` reports |
+| `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
 | `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions) |

@@ -16,6 +16,7 @@
 
 pub mod crate_map;
 pub mod exec;
+pub mod mutate;
 pub mod postgres;
 pub mod redis;
 pub mod reports;
@@ -399,6 +400,8 @@ mod tests {
         );
         for profile in [Profile::Rust, Profile::Python] {
             for kind in [
+                JobKind::Format,
+                JobKind::Lock,
                 JobKind::Analyze,
                 JobKind::Scan,
                 JobKind::GithubOp,
