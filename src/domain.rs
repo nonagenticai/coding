@@ -255,6 +255,9 @@ pub fn valid_source_name(name: &str) -> bool {
 /// not the file text: escaping can make a small tree large.
 const MAX_INPUT_JSON_BYTES: usize = 52 * 1024;
 
+/// The longest `input.options.test_filter` accepted.
+const MAX_TEST_FILTER_BYTES: usize = 512;
+
 /// Per-job plan options. Closed and defaulted, and omitted from the wire when default: a runner
 /// image built before a field existed denies unknown fields, so a mixed rollout must not see it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -264,6 +267,12 @@ pub struct JobOptions {
     /// workspace exceed a 900 s job deadline on a cold cache.
     #[serde(default, skip_serializing_if = "is_false")]
     pub skip_doc_tests: bool,
+    /// Restrict a `test`/`check` run to matching tests: a nextest filter expression (`-E`) for
+    /// Rust, a pytest `-k` expression for Python. When set, the Rust doctest step is skipped.
+    /// Validated as 1..=512 bytes with no control characters; the tool itself rejects a malformed
+    /// expression as a failed check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_filter: Option<String>,
 }
 
 impl JobOptions {
@@ -903,6 +912,7 @@ impl JobInput {
                 kind.as_str()
             )));
         }
+        self.validate_options()?;
         if kind == JobKind::ImageScan {
             match &self.image {
                 Some(image) => validate_image_ref(image)?,
@@ -988,6 +998,21 @@ impl JobInput {
             return Err(InputError::new(format!(
                 "kind {} requires input.source or input.sources",
                 kind.as_str()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The option fields a job may set, checked before a row exists.
+    fn validate_options(&self) -> Result<(), InputError> {
+        if let Some(filter) = &self.options.test_filter
+            && (filter.trim().is_empty()
+                || filter.len() > MAX_TEST_FILTER_BYTES
+                || filter.chars().any(char::is_control))
+        {
+            return Err(InputError::new(format!(
+                "input.options.test_filter must be 1..={MAX_TEST_FILTER_BYTES} bytes with no \
+                 control characters"
             )));
         }
         Ok(())
@@ -1389,6 +1414,48 @@ mod tests {
             serde_json::to_string(&JobKind::DependencyUpgrade).unwrap(),
             "\"dependency_upgrade\""
         );
+    }
+
+    #[test]
+    fn test_filter_is_omitted_when_absent_and_validated_when_set() {
+        let source = Source::Inline {
+            files: vec![InlineFile {
+                path: "Cargo.toml".to_owned(),
+                text: "[package]\nname = \"x\"\n".to_owned(),
+            }],
+        };
+        let default = JobInput {
+            source: Some(source.clone()),
+            ..JobInput::default()
+        };
+        assert!(
+            !serde_json::to_string(&default)
+                .unwrap()
+                .contains("test_filter")
+        );
+        let filtered = JobInput {
+            source: Some(source.clone()),
+            options: JobOptions {
+                test_filter: Some("test(needle)".to_owned()),
+                ..JobOptions::default()
+            },
+            ..JobInput::default()
+        };
+        assert!(filtered.validate(JobKind::Test).is_ok());
+        for bad in ["", "   ", "a\nb", &"x".repeat(513)] {
+            let input = JobInput {
+                source: Some(source.clone()),
+                options: JobOptions {
+                    test_filter: Some(bad.to_owned()),
+                    ..JobOptions::default()
+                },
+                ..JobInput::default()
+            };
+            assert!(
+                input.validate(JobKind::Test).is_err(),
+                "bad filter {bad:?} must be refused"
+            );
+        }
     }
 
     #[test]

@@ -802,6 +802,7 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::SbomNotEnabled
         | SandboxError::ImageScanNotEnabled
         | SandboxError::MutateNotEnabled
+        | SandboxError::TestFilterNotEnabled
         | SandboxError::OptionsNotEnabled => ("sandbox_not_configured", false),
         SandboxError::Manifest(_) | SandboxError::SpecTooLarge { .. } => {
             ("invalid_job_spec", false)

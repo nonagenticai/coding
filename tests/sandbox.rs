@@ -931,6 +931,35 @@ async fn every_named_upload_source_is_prepared_with_its_own_capability() {
 // The report kinds are refused before a Pod unless the image implements them
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// `test_filter` is refused before any Pod unless the image understands it.
+#[tokio::test]
+async fn test_filter_is_refused_before_any_pod_when_the_image_lacks_it() {
+    let spec = json!({
+        "input": {
+            "source": {"kind": "git", "url": "https://x/y"},
+            "options": {"test_filter": "test(needle)"}
+        }
+    });
+    let stub = stub(StubInner::default());
+    let sandbox = sandbox_with(&stub, |config| config.test_filter = false).await;
+    let error = sandbox
+        .create_run("job-1", "tenant-a", JobKind::Test, &spec)
+        .await
+        .expect_err("test_filter the image does not understand must be refused");
+    assert!(
+        matches!(error, SandboxError::TestFilterNotEnabled),
+        "unexpected refusal {error:?}"
+    );
+    assert!(
+        error.to_string().contains(coding::sandbox::TEST_FILTER_ENV),
+        "the refusal must name the flag: {error}"
+    );
+    assert!(
+        stub.inner.lock().expect("stub lock").created.is_empty(),
+        "no Pod may be created before the refusal"
+    );
+}
+
 /// `format` and `lock` are refused before any Pod unless the image implements them.
 #[tokio::test]
 async fn mutate_kinds_are_refused_before_any_pod_when_the_image_lacks_them() {
