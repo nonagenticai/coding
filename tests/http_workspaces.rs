@@ -1,0 +1,558 @@
+//! Workspace HTTP tests: create, read, search, apply, diff, caps and tenancy against a real
+//! Postgres (schema-isolated per test, like `tests/deliver.rs`). `TEST_DATABASE_URL` is REQUIRED:
+//! these tests fail closed, never skip.
+
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool};
+use tower::ServiceExt;
+
+use coding::github_app::GitHubApp;
+use coding::source_archive::{self, PackFile};
+use coding::{AppState, app, db, store};
+
+const TENANT: &str = "workspace-test";
+const OTHER_TENANT: &str = "workspace-other";
+
+struct TestDb {
+    pool: PgPool,
+    admin: PgPool,
+    schema: String,
+}
+
+static SCHEMA_SEQ: AtomicU64 = AtomicU64::new(0);
+
+impl TestDb {
+    async fn new() -> Self {
+        let url = std::env::var("TEST_DATABASE_URL").expect(
+            "TEST_DATABASE_URL must point at a real Postgres 19: workspace tests never skip",
+        );
+        let options = PgConnectOptions::from_str(&url).expect("parse TEST_DATABASE_URL");
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .expect("connect TEST_DATABASE_URL");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let seq = SCHEMA_SEQ.fetch_add(1, Ordering::Relaxed);
+        let schema = format!("workspace_{}_{nanos}_{seq}", std::process::id());
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+            .execute(&admin)
+            .await
+            .expect("create test schema");
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect_with(options.options([("search_path", schema.clone())]))
+            .await
+            .expect("connect test schema");
+        db::migrate(&pool).await.expect("migrate test schema");
+        Self {
+            pool,
+            admin,
+            schema,
+        }
+    }
+
+    async fn finish(self) {
+        let Self {
+            pool,
+            admin,
+            schema,
+        } = self;
+        pool.close().await;
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .execute(&admin)
+            .await
+            .expect("drop test schema");
+        admin.close().await;
+    }
+}
+
+fn state_for(pool: &PgPool) -> AppState {
+    AppState {
+        pool: pool.clone(),
+        default_tenant: None,
+        output_repos: Vec::new(),
+        github_app: None,
+    }
+}
+
+async fn body_json(resp: Response) -> Value {
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    serde_json::from_slice(&bytes).expect("json body")
+}
+
+async fn post_json(state: &AppState, tenant: &str, path: &str, body: Value) -> Response {
+    app(state.clone())
+        .oneshot(
+            Request::post(path)
+                .header("content-type", "application/json")
+                .header("x-tenant-id", tenant)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn create_empty(state: &AppState) -> String {
+    let resp = post_json(
+        state,
+        TENANT,
+        "/api/workspaces",
+        json!({"from": {"kind": "empty"}}),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["revision"], 1);
+    assert_eq!(body["files"], 0);
+    body["id"].as_str().expect("id").to_owned()
+}
+
+#[allow(clippy::too_many_lines)] // reason: one end-to-end HTTP journey over every workspace route.
+#[tokio::test]
+async fn lifecycle_apply_read_tree_search_diff_and_conflicts() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+
+    // Write two files in one atomic batch.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({
+            "id": id,
+            "ops": [
+                {"op": "write", "path": "src/lib.rs", "text": "pub fn needle() -> i32 {\n    1\n}\n"},
+                {"op": "write", "path": "notes.txt", "text": "alpha\nbeta\n"}
+            ]
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let applied = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["revision"], 2);
+    assert_eq!(applied["results"].as_array().unwrap().len(), 2);
+
+    // Read one file and a line range.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "src/lib.rs"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let read = body_json(resp).await;
+    assert_eq!(
+        read["files"][0]["text"],
+        "pub fn needle() -> i32 {\n    1\n}\n"
+    );
+    assert_eq!(read["files"][0]["line_count"], 3);
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "notes.txt", "start_line": 2, "end_line": 2}),
+    )
+    .await;
+    let range = body_json(resp).await;
+    assert_eq!(range["files"][0]["text"], "beta\n");
+    assert_eq!(range["files"][0]["end_line"], 2);
+
+    // Edit, patch, move in one batch.
+    let patch = "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,2 +1,3 @@\n alpha\n beta\n+gamma\n";
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({
+            "id": id,
+            "expected_revision": 2,
+            "ops": [
+                {"op": "edit", "path": "src/lib.rs", "old_text": "1", "new_text": "42"},
+                {"op": "patch", "path": "notes.txt", "diff": patch},
+                {"op": "move", "from": "notes.txt", "to": "docs/notes.txt"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["revision"], 3);
+
+    // A stale revision is a 409 that names the current revision, and nothing is applied.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({
+            "id": id,
+            "expected_revision": 2,
+            "ops": [{"op": "write", "path": "stale.txt", "text": "no"}]
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let conflict = body_json(resp).await;
+    assert_eq!(conflict["error"]["code"], "revision_conflict");
+    assert_eq!(conflict["error"]["details"]["current_revision"], 3);
+
+    // An ambiguous edit is a 409 edit_conflict and the whole batch is rolled back.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({
+            "id": id,
+            "ops": [
+                {"op": "write", "path": "rolled-back.txt", "text": "x"},
+                {"op": "edit", "path": "docs/notes.txt", "old_text": "a", "new_text": "z"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(resp).await["error"]["code"], "edit_conflict");
+
+    // Tree shows the rolled-back file is absent and the moved file is present.
+    let resp = post_json(&state, TENANT, "/api/workspaces/tree", json!({"id": id})).await;
+    let tree = body_json(resp).await;
+    let paths: Vec<&str> = tree["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, vec!["docs/notes.txt", "src/lib.rs"]);
+
+    // Search finds a literal and a regex hit.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/search",
+        json!({"id": id, "pattern": "needle"}),
+    )
+    .await;
+    let found = body_json(resp).await;
+    assert_eq!(found["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(found["hits"][0]["path"], "src/lib.rs");
+    assert_eq!(found["hits"][0]["line"], 1);
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/search",
+        json!({"id": id, "pattern": "gamma$", "regex": true}),
+    )
+    .await;
+    let found = body_json(resp).await;
+    assert_eq!(found["hits"][0]["line"], 3);
+    assert_eq!(found["hits"][0]["path"], "docs/notes.txt");
+
+    // Diff against the base snapshot (empty) lists both files.
+    let resp = post_json(&state, TENANT, "/api/workspaces/diff", json!({"id": id})).await;
+    let diff = body_json(resp).await;
+    assert_eq!(diff["files_changed"], 2);
+    assert_eq!(diff["added"].as_array().unwrap().len(), 2);
+    assert!(diff["diff"].as_str().unwrap().contains("+    42"));
+
+    // A path that escapes the tree is refused.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [{"op": "write", "path": "../escape", "text": "x"}]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["error"]["code"], "path_invalid");
+
+    // Another tenant sees 404, not 403.
+    let resp = post_json(
+        &state,
+        OTHER_TENANT,
+        "/api/workspaces/status",
+        json!({"id": id}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "workspace_not_found"
+    );
+
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn upload_workspace_preserves_binary_and_batches_reads() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let files = vec![
+        PackFile {
+            path: "a.txt".to_owned(),
+            data: b"hello\nworld\n".to_vec(),
+            executable: false,
+        },
+        PackFile {
+            path: "b.txt".to_owned(),
+            data: b"second\n".to_vec(),
+            executable: true,
+        },
+        PackFile {
+            path: "bin.dat".to_owned(),
+            data: vec![0, 1, 2, 3],
+            executable: false,
+        },
+    ];
+    let blob = source_archive::pack(&files).expect("pack");
+    let sha = source_archive::sha256_hex(&blob);
+    let source_id = store::create_source(
+        &db.pool,
+        TENANT,
+        &sha,
+        i64::try_from(blob.len()).unwrap(),
+        3,
+        &blob,
+    )
+    .await
+    .expect("store source");
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces",
+        json!({"name": "from-upload", "from": {"kind": "upload", "id": source_id}}),
+    )
+    .await;
+    let status = resp.status();
+    let created = body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["base_kind"], "upload");
+    assert_eq!(created["files"], 3);
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    // Binary metadata on read; batch read returns text files.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "paths": ["a.txt", "bin.dat"]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let read = body_json(resp).await;
+    assert_eq!(read["files"][0]["text"], "hello\nworld\n");
+    assert_eq!(read["files"][1]["binary"], true);
+    assert!(read["files"][1]["text"].is_null());
+
+    // Search skips the binary file.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/search",
+        json!({"id": id, "pattern": "second"}),
+    )
+    .await;
+    let found = body_json(resp).await;
+    assert_eq!(found["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(found["hits"][0]["path"], "b.txt");
+
+    // Tree records the executable bit.
+    let resp = post_json(&state, TENANT, "/api/workspaces/tree", json!({"id": id})).await;
+    let tree = body_json(resp).await;
+    let b = tree["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == "b.txt")
+        .expect("b.txt");
+    assert_eq!(b["executable"], true);
+
+    db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Git import through a stub GitHub API
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Default)]
+struct GitStub {
+    base: Arc<Mutex<String>>,
+    tarball: Arc<Mutex<Vec<u8>>>,
+}
+
+async fn serve_git_stub(stub: GitStub) -> String {
+    async fn token() -> Json<Value> {
+        Json(json!({"token": "installation-token"}))
+    }
+    async fn commit() -> Json<Value> {
+        Json(json!({"sha": "0123456789abcdef0123456789abcdef01234567"}))
+    }
+    async fn tarball(State(stub): State<GitStub>) -> Response {
+        let base = stub.base.lock().unwrap().clone();
+        let location = format!("{base}/codeload/repo.tar.gz");
+        (StatusCode::FOUND, [("location", location)]).into_response()
+    }
+    async fn codeload(State(stub): State<GitStub>) -> Response {
+        let bytes = stub.tarball.lock().unwrap().clone();
+        let mut response = bytes.into_response();
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/x-gzip"),
+        );
+        response
+    }
+    let stub_clone = stub.clone();
+    let app = Router::new()
+        .route("/app/installations/{id}/access_tokens", post(token))
+        .route("/repos/{owner}/{repo}/commits/{ref}", get(commit))
+        .route("/repos/{owner}/{repo}/tarball/{sha}", get(tarball))
+        .route("/codeload/repo.tar.gz", get(codeload))
+        .with_state(stub_clone);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://{addr}");
+    *stub.base.lock().unwrap() = base.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    base
+}
+
+fn tarball_fixture() -> Vec<u8> {
+    let files = vec![
+        PackFile {
+            path: "repo-0123456/Cargo.toml".to_owned(),
+            data: b"[package]\nname = \"fixture\"\n".to_vec(),
+            executable: false,
+        },
+        PackFile {
+            path: "repo-0123456/src/main.rs".to_owned(),
+            data: b"fn main() {}\n".to_vec(),
+            executable: false,
+        },
+    ];
+    source_archive::pack(&files).expect("pack fixture")
+}
+
+#[tokio::test]
+async fn git_import_snapshots_an_allowlisted_repository() {
+    let db = TestDb::new().await;
+    let stub = GitStub::default();
+    *stub.tarball.lock().unwrap() = tarball_fixture();
+    let api = serve_git_stub(stub).await;
+    let github_app = Arc::new(GitHubApp::with_signer("1", "2", &api, |_| {
+        Ok(vec![1u8; 256])
+    }));
+    let mut state = state_for(&db.pool);
+    state.output_repos = vec!["fixture/repo".to_owned()];
+    state.github_app = Some(github_app);
+
+    // Not allowlisted: refused before any GitHub call.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces",
+        json!({"from": {"kind": "git", "repo": "evil/repo", "ref": "main"}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "output_repo_not_allowed"
+    );
+
+    // Allowlisted: the tree is imported with the tarball's root directory stripped.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces",
+        json!({"from": {"kind": "git", "repo": "fixture/repo", "ref": "main"}}),
+    )
+    .await;
+    let status = resp.status();
+    let created = body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["base_kind"], "git");
+    assert_eq!(created["base_repo"], "fixture/repo");
+    assert_eq!(
+        created["base_commit"],
+        "0123456789abcdef0123456789abcdef01234567"
+    );
+    assert_eq!(created["files"], 2);
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "src/main.rs"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["files"][0]["text"], "fn main() {}\n");
+
+    db.finish().await;
+}
+
+#[test]
+fn openapi_documents_the_workspace_surface() {
+    let spec = serde_json::to_value(coding::openapi()).expect("openapi");
+    for path in [
+        "/api/workspaces",
+        "/api/workspaces/status",
+        "/api/workspaces/tree",
+        "/api/workspaces/read",
+        "/api/workspaces/search",
+        "/api/workspaces/apply",
+        "/api/workspaces/diff",
+    ] {
+        assert!(
+            spec["paths"][path]["post"].is_object(),
+            "{path} is missing from the OpenAPI document"
+        );
+    }
+}
+
+#[tokio::test]
+async fn git_import_without_an_app_is_a_typed_unavailable() {
+    let db = TestDb::new().await;
+    let mut state = state_for(&db.pool);
+    state.output_repos = vec!["fixture/repo".to_owned()];
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces",
+        json!({"from": {"kind": "git", "repo": "fixture/repo", "ref": "main"}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "workspace_git_not_configured"
+    );
+    db.finish().await;
+}

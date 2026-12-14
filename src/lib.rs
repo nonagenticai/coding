@@ -20,6 +20,9 @@ pub mod store;
 pub mod telemetry;
 pub mod tenant;
 pub mod worker;
+pub mod workspace;
+pub mod workspace_git;
+pub mod workspace_store;
 
 use axum::Router;
 use axum::routing::get;
@@ -37,10 +40,13 @@ pub struct AppState {
     /// in-cluster callers that have no trusted edge in front of them (conveyor). Unset is
     /// fail-closed: a missing header is 401.
     pub default_tenant: Option<String>,
-    /// `CODING_OUTPUT_REPOS`, resolved once at startup: the repositories a read job may read. The
-    /// worker re-reads the same variable at claim time, so a read is refused at the earliest
-    /// point that can answer without a Pod.
+    /// `CODING_OUTPUT_REPOS`, resolved once at startup: the repositories a read job may read and
+    /// a workspace may be imported from. The worker re-reads the same variable at claim time, so
+    /// a read is refused at the earliest point that can answer without a Pod.
     pub output_repos: Vec<String>,
+    /// The GitHub App, when configured. Used by workspace git import (and later reads); `None`
+    /// leaves upload/inline paths working and git import answered `workspace_git_not_configured`.
+    pub github_app: Option<std::sync::Arc<crate::github_app::GitHubApp>>,
 }
 
 /// Document-level `OpenAPI` metadata. `info` (title, version, description) comes from
@@ -50,7 +56,8 @@ pub struct AppState {
     tags(
         (name = "health", description = "Liveness and readiness"),
         (name = "jobs", description = "Asynchronous work: create, poll, cancel, follow"),
-        (name = "sources", description = "Upload a working tree a job can run against")
+        (name = "sources", description = "Upload a working tree a job can run against"),
+        (name = "workspaces", description = "Editable working trees: read, search, apply, diff")
     )
 )]
 struct ApiDoc;
@@ -69,6 +76,21 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::jobs::job_events))
         .routes(routes!(routes::sources::create_source))
         .routes(routes!(routes::sources::source_blob))
+        .merge(workspace_router())
+}
+
+/// The workspace routes, wrapped with a larger body limit: an `apply` batch of edits can carry
+/// up to 8 MiB of JSON (the other routes keep axum's 2 MiB default).
+fn workspace_router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(routes::workspaces::create_workspace))
+        .routes(routes!(routes::workspaces::workspace_status))
+        .routes(routes!(routes::workspaces::workspace_tree))
+        .routes(routes!(routes::workspaces::workspace_read))
+        .routes(routes!(routes::workspaces::workspace_search))
+        .routes(routes!(routes::workspaces::workspace_apply))
+        .routes(routes!(routes::workspaces::workspace_diff))
+        .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
 }
 
 /// The `OpenAPI` document of this service (what `--print-openapi` writes). Needs no env and no DB.

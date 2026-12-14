@@ -165,10 +165,37 @@ used by the client when none is configured. Every store query is tenant-scoped.
 
 `/health`, `/api/health`, `/api/health/ready`, `/api/jobs` (POST), `/api/jobs/status` (POST),
 `/api/jobs/{id}` (GET), `/api/jobs/{id}/cancel` (POST), `/api/jobs/{id}/events` (GET),
-`/api/sources` (POST), `/api/sources/{id}/blob` (GET), `/api/openapi.json` and
-`/docs/openapi.json` (the same document, unauthenticated). Every handler is registered once,
-through `routes!` in `src/lib.rs`, so the served router and the OpenAPI document cannot drift; the
-two spec paths are mounted directly beside the router so the document does not document itself.
+`/api/sources` (POST), `/api/sources/{id}/blob` (GET), `/api/openapi.json`,
+`/docs/openapi.json` (the same document, unauthenticated), and the workspace routes (all POST, id
+in the body): `/api/workspaces`, `/api/workspaces/status`, `/api/workspaces/tree`,
+`/api/workspaces/read`, `/api/workspaces/search`, `/api/workspaces/apply`, `/api/workspaces/diff`.
+Every handler is registered once, through `routes!` in `src/lib.rs`, so the served router and the
+OpenAPI document cannot drift; the two spec paths are mounted directly beside the router so the
+document does not document itself.
+
+## Workspaces
+
+A workspace is a durable, revisioned, tenant-scoped working tree stored in Postgres — the
+editable state an agent needs without a container or a shell. It is created empty, from an
+uploaded archive (`POST /api/sources`), or from an allowlisted GitHub repository (a tarball
+fetched with the App installation token, bounded and validated through `source_archive`). Files
+are content-addressed blobs (`workspace_blobs`) plus per-file metadata (`workspace_files`); the
+creation tree is kept as `workspace_base_files` for `/diff`.
+
+- `POST /api/workspaces/apply` takes 1–200 operations (`write`, `edit`, `patch`, `delete`,
+  `move`) in one transaction under the workspace row lock. `expected_revision` turns a lost
+  update into `409 revision_conflict`. `edit` requires a unique anchor unless `replace_all`;
+  `patch` is a strict unified diff with no fuzz. Caps: 20 000 files, 128 MiB total, 4 MiB per
+  file.
+- `search` is literal or Rust-regex (linear time), filtered by path prefix and globs, with
+  default excludes (`target/**`, `node_modules/**`, …) and bounded results/bytes. `read` returns
+  UTF-8 text (optional line range, ≤ 512 KiB per file, batch ≤ 1 MiB) and the metadata of binary
+  files. `diff` compares the current tree with the base snapshot in batches and caps the
+  unified text at 1 MiB.
+- `tree` lists sorted entries with a keyset cursor (`after`).
+
+Workspace routes are a static-path `POST` with JSON body on purpose: conveyor's external action
+engine cannot template a path and sends no body on a GET.
 
 ## Module map
 
@@ -183,6 +210,10 @@ two spec paths are mounted directly beside the router so the document does not d
 | `runner/security.rs` | `scan`/`analyze`: tree detection, scanner argv, JSON parsers, bounded findings |
 | `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom` and `image_scan` reports |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
+| `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
+| `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions) |
+| `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped) |
+| `routes/workspaces.rs` | the workspace HTTP handlers |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |
 | `source_archive.rs` | the gzip-tar packer and the hostile-input validator |
 | `client/` | `coding check` and the generated git hooks |

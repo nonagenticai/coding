@@ -35,6 +35,40 @@ pub enum AppError {
     RequestTimeout(String),
     #[error("database error")]
     Database(#[from] sqlx::Error),
+    /// A typed domain refusal with its own status and stable `code` (workspace conflicts, caps,
+    /// and not-found answers that a caller branches on). The other variants keep their generic
+    /// codes for the legacy contract.
+    #[error("{message}")]
+    Coded {
+        status: StatusCode,
+        code: &'static str,
+        message: String,
+        details: Option<serde_json::Value>,
+        retryable: bool,
+    },
+}
+
+impl AppError {
+    /// Build a [`AppError::Coded`] with a stable code and status.
+    #[must_use]
+    pub fn coded(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self::Coded {
+            status,
+            code,
+            message: message.into(),
+            details: None,
+            retryable: false,
+        }
+    }
+
+    /// Attach structured details to a coded error.
+    #[must_use]
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        if let Self::Coded { details: slot, .. } = &mut self {
+            *slot = Some(details);
+        }
+        self
+    }
 }
 
 impl AppError {
@@ -48,6 +82,7 @@ impl AppError {
             Self::PayloadTooLarge(_) => "payload_too_large",
             Self::RequestTimeout(_) => "request_timeout",
             Self::Database(_) => "internal",
+            Self::Coded { code, .. } => code,
         }
     }
 
@@ -55,6 +90,12 @@ impl AppError {
         matches!(
             self,
             Self::Unavailable(_) | Self::RequestTimeout(_) | Self::Database(_)
+        ) || matches!(
+            self,
+            Self::Coded {
+                retryable: true,
+                ..
+            }
         )
     }
 }
@@ -73,12 +114,17 @@ impl IntoResponse for AppError {
                 tracing::error!(error = %e, "database error");
                 StatusCode::INTERNAL_SERVER_ERROR
             }
+            Self::Coded { status, .. } => *status,
+        };
+        let details = match &self {
+            Self::Coded { details, .. } => details.clone(),
+            _ => None,
         };
         let body = ErrorBody {
             error: ErrorDetail {
                 code: self.code().to_owned(),
                 message: self.to_string(),
-                details: None,
+                details,
                 retryable: self.retryable(),
             },
         };

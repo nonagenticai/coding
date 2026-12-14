@@ -1,6 +1,7 @@
 pub mod health;
 pub mod jobs;
 pub mod sources;
+pub mod workspaces;
 
 use axum::Json;
 

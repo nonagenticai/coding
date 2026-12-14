@@ -1,0 +1,872 @@
+//! Workspace routes: a durable, editable working tree an agent can read, search, mutate and
+//! diff without bash and without uploading a tarball per step.
+//!
+//! Every route is a static-path `POST` with the workspace id in the JSON body. Conveyor's
+//! external action engine cannot template a path and sends no body on a GET, so this is the one
+//! shape every caller can reach (the `/api/jobs/status` precedent). Each route is tenant-scoped:
+//! another tenant's workspace answers `404 workspace_not_found`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use axum::Json;
+use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::AppState;
+use crate::error::AppError;
+use crate::source_archive;
+use crate::store;
+use crate::tenant::{TenantHeader, TenantId};
+use crate::workspace::{
+    self, DiffSummary, EditOp, OpOutcome, PathFilter, SearchHit, SearchQuery, Tree, TreeFile,
+    WorkspaceError, is_binary, validate_path,
+};
+use crate::workspace_git;
+use crate::workspace_store::{self, FileMeta, WorkspaceMeta};
+
+/// Default number of tree entries returned.
+const DEFAULT_TREE_LIMIT: u32 = 1_000;
+/// Largest tree page a request may ask for.
+const MAX_TREE_LIMIT: u32 = 20_000;
+/// Files scanned per blob-fetch batch in search and diff.
+const BATCH_FILES: usize = 64;
+/// The most source bytes one search scans before reporting `truncated`.
+const MAX_SEARCH_BYTES: u64 = 64 * 1024 * 1024;
+
+fn ws_error(error: &WorkspaceError) -> AppError {
+    AppError::coded(error.status(), error.code(), error.to_string())
+}
+
+fn parse_body<T: serde::de::DeserializeOwned>(
+    payload: Result<Json<T>, JsonRejection>,
+) -> Result<T, AppError> {
+    match payload {
+        Ok(Json(body)) => Ok(body),
+        Err(rejection) => Err(AppError::BadRequest(rejection.body_text())),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Create
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Where a new workspace's initial tree comes from.
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkspaceFrom {
+    /// An empty tree.
+    Empty,
+    /// A tree uploaded earlier with `POST /api/sources`.
+    Upload { id: String },
+    /// A GitHub repository at a ref, imported through the App installation.
+    Git {
+        repo: String,
+        #[serde(rename = "ref", default = "default_git_ref")]
+        git_ref: String,
+    },
+}
+
+fn default_git_ref() -> String {
+    "main".to_owned()
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateWorkspaceRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(rename = "from")]
+    pub from: WorkspaceFrom,
+}
+
+/// Create a workspace from an empty tree, an uploaded archive, or an allowlisted GitHub repo.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for an invalid body, `output_repo_not_allowed` for a repo off
+/// `CODING_OUTPUT_REPOS`, `workspace_git_not_configured` when the App is absent, and
+/// `workspace_too_large` for a tree over the caps.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = CreateWorkspaceRequest,
+    responses(
+        (status = 201, description = "Workspace created", body = WorkspaceMeta),
+        (status = 400, description = "Invalid request"),
+        (status = 404, description = "Upload source not found"),
+        (status = 413, description = "Tree over the workspace caps"),
+        (status = 503, description = "GitHub App not configured"),
+    )
+)]
+pub async fn create_workspace(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<CreateWorkspaceRequest>, JsonRejection>,
+) -> Response {
+    match create_workspace_inner(&state, &tenant, payload).await {
+        Ok(meta) => (StatusCode::CREATED, Json(meta)).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn create_workspace_inner(
+    state: &AppState,
+    tenant: &TenantId,
+    payload: Result<Json<CreateWorkspaceRequest>, JsonRejection>,
+) -> Result<WorkspaceMeta, AppError> {
+    let req = parse_body(payload)?;
+    if let Some(name) = &req.name
+        && (name.trim().is_empty() || name.len() > 200)
+    {
+        return Err(AppError::BadRequest(
+            "name must be 1..=200 characters after trimming".to_owned(),
+        ));
+    }
+    let (base_kind, repo, git_ref, commit, tree): (
+        &'static str,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Tree,
+    ) = match req.from {
+        WorkspaceFrom::Empty => ("empty", None, None, None, Tree::new()),
+        WorkspaceFrom::Upload { id } => {
+            let blob = store::source_archive_for_tenant(&state.pool, tenant.as_str(), &id)
+                .await?
+                .ok_or_else(|| {
+                    AppError::coded(
+                        StatusCode::NOT_FOUND,
+                        "source_not_found",
+                        format!("source {id}"),
+                    )
+                })?;
+            let entries = source_archive::read_entries(&blob).map_err(|error| {
+                AppError::BadRequest(format!("source archive is invalid: {error}"))
+            })?;
+            let mut tree = Tree::new();
+            for entry in entries {
+                validate_path(&entry.path).map_err(|error| ws_error(&error))?;
+                tree.insert(
+                    entry.path,
+                    TreeFile {
+                        data: entry.data,
+                        executable: entry.executable,
+                    },
+                );
+            }
+            ("upload", None, None, None, tree)
+        }
+        WorkspaceFrom::Git { repo, git_ref } => {
+            let (commit, tree) = workspace_git::fetch_tree(
+                state.github_app.as_deref(),
+                &state.output_repos,
+                &repo,
+                &git_ref,
+            )
+            .await?;
+            ("git", Some(repo), Some(git_ref), Some(commit), tree)
+        }
+    };
+    workspace_store::create(
+        &state.pool,
+        tenant.as_str(),
+        req.name.as_deref(),
+        workspace_store::NewWorkspaceBase {
+            kind: base_kind,
+            repo: repo.as_deref(),
+            git_ref: git_ref.as_deref(),
+            commit: commit.as_deref(),
+        },
+        &tree,
+    )
+    .await
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Status
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceIdRequest {
+    pub id: String,
+}
+
+/// Read a workspace's metadata and revision.
+///
+/// # Errors
+///
+/// `workspace_not_found` for an unknown or foreign id.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/status",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = WorkspaceIdRequest,
+    responses(
+        (status = 200, description = "Workspace metadata", body = WorkspaceMeta),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn workspace_status(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<WorkspaceIdRequest>, JsonRejection>,
+) -> Result<Json<WorkspaceMeta>, AppError> {
+    let req = parse_body(payload)?;
+    Ok(Json(
+        workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?,
+    ))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tree
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TreeRequest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// Return entries with a path strictly greater than this cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Maximum entries to return; default 1000, at most 20000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TreeEntry {
+    pub path: String,
+    pub bytes: i64,
+    pub sha256: String,
+    pub binary: bool,
+    pub executable: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TreeResponse {
+    pub entries: Vec<TreeEntry>,
+    /// True when more entries exist; pass the last returned path as `after` for the next page.
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// List a workspace's files, optionally filtered by path prefix and globs.
+///
+/// # Errors
+///
+/// `workspace_not_found`, `workspace_invalid` for a bad filter, or a database failure.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/tree",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = TreeRequest,
+    responses(
+        (status = 200, description = "Tree entries", body = TreeResponse),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn workspace_tree(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<TreeRequest>, JsonRejection>,
+) -> Result<Json<TreeResponse>, AppError> {
+    let req = parse_body(payload)?;
+    let limit = req.limit.unwrap_or(DEFAULT_TREE_LIMIT);
+    if limit == 0 || limit > MAX_TREE_LIMIT {
+        return Err(AppError::BadRequest(format!(
+            "limit must be 1..={MAX_TREE_LIMIT}"
+        )));
+    }
+    let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
+    let filter = PathFilter::new(req.prefix.as_deref(), &req.include, &req.exclude)
+        .map_err(|error| ws_error(&error))?;
+    let metas = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    let mut last_path: Option<String> = None;
+    for meta in metas {
+        if let Some(after) = &req.after
+            && meta.path <= *after
+        {
+            continue;
+        }
+        if !filter.matches(&meta.path) {
+            continue;
+        }
+        if entries.len() >= usize::try_from(limit).unwrap_or(usize::MAX) {
+            truncated = true;
+            break;
+        }
+        last_path = Some(meta.path.clone());
+        let executable = meta.executable();
+        entries.push(TreeEntry {
+            path: meta.path,
+            bytes: meta.size,
+            sha256: meta.sha256,
+            binary: meta.binary,
+            executable,
+        });
+    }
+    let next = if truncated { last_path } else { None };
+    Ok(Json(TreeResponse {
+        entries,
+        truncated,
+        next,
+    }))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Read
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadRequest {
+    pub id: String,
+    /// One file to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Several files to read in one response (at most 16); mutually exclusive with `path`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// First line to return, 1-based (single-file form only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u64>,
+    /// Last line to return, 1-based inclusive (single-file form only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReadFile {
+    pub path: String,
+    pub sha256: String,
+    pub size: i64,
+    pub binary: bool,
+    pub executable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u64>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReadResponse {
+    pub files: Vec<ReadFile>,
+}
+
+/// Read one or more files as UTF-8 text, optionally a line range.
+///
+/// # Errors
+///
+/// `workspace_not_found`, `file_not_found` (404), `invalid_request` for a bad range or an
+/// oversized batch response.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/read",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = ReadRequest,
+    responses(
+        (status = 200, description = "File contents", body = ReadResponse),
+        (status = 404, description = "Workspace or file not found"),
+        (status = 413, description = "Batch response over the read cap"),
+    )
+)]
+#[allow(clippy::too_many_lines)] // reason: one linear handler validates, loads, slices and caps a batch.
+pub async fn workspace_read(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<ReadRequest>, JsonRejection>,
+) -> Result<Json<ReadResponse>, AppError> {
+    let req = parse_body(payload)?;
+    let has_path = req.path.is_some();
+    let has_paths = !req.paths.is_empty();
+    if has_path == has_paths {
+        return Err(AppError::BadRequest(
+            "send exactly one of path or paths".to_owned(),
+        ));
+    }
+    if has_paths && (req.start_line.is_some() || req.end_line.is_some()) {
+        return Err(AppError::BadRequest(
+            "start_line/end_line apply to a single path, not to paths".to_owned(),
+        ));
+    }
+    let wanted: Vec<String> = if let Some(path) = &req.path {
+        vec![path.clone()]
+    } else {
+        if req.paths.len() > workspace::MAX_READ_BATCH_FILES {
+            return Err(AppError::BadRequest(format!(
+                "paths carries {} files, over the {}-file batch cap",
+                req.paths.len(),
+                workspace::MAX_READ_BATCH_FILES
+            )));
+        }
+        req.paths.clone()
+    };
+    for path in &wanted {
+        validate_path(path).map_err(|error| ws_error(&error))?;
+    }
+    let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
+    let all_meta = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
+    let by_path: BTreeMap<&str, &FileMeta> = all_meta
+        .iter()
+        .map(|meta| (meta.path.as_str(), meta))
+        .collect();
+    let mut shas: BTreeSet<String> = BTreeSet::new();
+    for path in &wanted {
+        let meta = by_path.get(path.as_str()).ok_or_else(|| {
+            AppError::coded(
+                StatusCode::NOT_FOUND,
+                "file_not_found",
+                format!("{path} is not in workspace {}", req.id),
+            )
+        })?;
+        shas.insert(meta.sha256.clone());
+    }
+    let blobs = workspace_store::load_blobs(&state.pool, tenant.as_str(), &shas).await?;
+    // No pre-allocation from the request's count: the batch cap already bounds `wanted`, and a
+    // capacity argument read straight from a request field is an allocation-size finding.
+    let mut files = Vec::new();
+    let mut total_bytes = 0usize;
+    for path in &wanted {
+        let meta = by_path[path.as_str()];
+        let data = blobs.get(&meta.sha256).ok_or_else(|| {
+            AppError::Unavailable(format!(
+                "workspace {}: blob {} for {path} is missing",
+                req.id, meta.sha256
+            ))
+        })?;
+        let binary = meta.binary || is_binary(data);
+        let executable = meta.executable();
+        let mut file = ReadFile {
+            path: path.clone(),
+            sha256: meta.sha256.clone(),
+            size: meta.size,
+            binary,
+            executable,
+            text: None,
+            line_count: None,
+            start_line: None,
+            end_line: None,
+            truncated: false,
+        };
+        if !binary && let Ok(text) = std::str::from_utf8(data) {
+            if req.path.is_some() {
+                let (slice, start, end, truncated, line_count) = slice_lines(
+                    text,
+                    req.start_line.unwrap_or(1),
+                    req.end_line,
+                    workspace::MAX_READ_FILE_BYTES,
+                )?;
+                total_bytes += slice.len();
+                file.text = Some(slice);
+                file.line_count = Some(line_count);
+                file.start_line = Some(start);
+                file.end_line = Some(end);
+                file.truncated = truncated;
+            } else {
+                // Batch form: the whole file, capped; the batch total is checked below.
+                let (slice, start, end, truncated, line_count) =
+                    slice_lines(text, 1, None, workspace::MAX_READ_FILE_BYTES)?;
+                total_bytes += slice.len();
+                file.text = Some(slice);
+                file.line_count = Some(line_count);
+                file.start_line = Some(start);
+                file.end_line = Some(end);
+                file.truncated = truncated;
+            }
+        }
+        files.push(file);
+    }
+    if total_bytes > workspace::MAX_READ_BATCH_BYTES {
+        return Err(AppError::coded(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "read_batch_too_large",
+            format!(
+                "the batch would return {total_bytes} bytes of text, over the \
+                 {}-byte cap; request fewer files or line ranges",
+                workspace::MAX_READ_BATCH_BYTES
+            ),
+        ));
+    }
+    Ok(Json(ReadResponse { files }))
+}
+
+/// Slice `text` to 1-based inclusive lines, bounded to `max_bytes`.
+///
+/// Returns `(text, actual_start_line, actual_end_line, truncated, total_line_count)`.
+fn slice_lines(
+    text: &str,
+    start_line: u64,
+    end_line: Option<u64>,
+    max_bytes: usize,
+) -> Result<(String, u64, u64, bool, u64), AppError> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let line_count = u64::try_from(lines.len()).unwrap_or(u64::MAX);
+    if lines.is_empty() {
+        if start_line > 1 || end_line.is_some() {
+            return Err(AppError::BadRequest(
+                "the file is empty; start_line must be 1 and end_line omitted".to_owned(),
+            ));
+        }
+        return Ok((String::new(), 0, 0, false, 0));
+    }
+    let start = start_line.max(1);
+    let end = end_line.unwrap_or(line_count);
+    if start > line_count || end < start || end > line_count {
+        return Err(AppError::BadRequest(format!(
+            "line range {start}..={end} is outside the file's {line_count} lines"
+        )));
+    }
+    let mut out = String::new();
+    let mut last = start;
+    let mut truncated = false;
+    for number in start..=end {
+        let line = lines[usize::try_from(number - 1).unwrap_or(0)];
+        if out.len() + line.len() > max_bytes {
+            if out.is_empty() {
+                let mut cut = max_bytes.min(line.len());
+                while cut > 0 && !line.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.push_str(&line[..cut]);
+                last = number;
+            } else {
+                last = number - 1;
+            }
+            truncated = true;
+            break;
+        }
+        out.push_str(line);
+        last = number;
+    }
+    Ok((out, start, last, truncated, line_count))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Search
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchRequest {
+    pub id: String,
+    /// Literal text to find, or a regular expression when `regex` is true.
+    pub pattern: String,
+    #[serde(default)]
+    pub regex: bool,
+    /// Default true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_sensitive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_lines: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_results: Option<usize>,
+}
+
+impl SearchRequest {
+    fn query(&self) -> SearchQuery {
+        SearchQuery {
+            pattern: self.pattern.clone(),
+            regex: self.regex,
+            case_sensitive: self.case_sensitive,
+            path_prefix: self.path_prefix.clone(),
+            include: self.include.clone(),
+            exclude: self.exclude.clone(),
+            context_lines: self.context_lines,
+            max_results: self.max_results,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SearchResponse {
+    pub hits: Vec<SearchHit>,
+    pub files_searched: u64,
+    pub bytes_searched: u64,
+    /// True when the hit cap, the byte cap or the result cap stopped the scan early.
+    pub truncated: bool,
+}
+
+/// Search a workspace's text files for a literal or regular expression.
+///
+/// # Errors
+///
+/// `workspace_not_found`, `workspace_invalid` for an invalid pattern or glob, or a database
+/// failure.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/search",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = SearchRequest,
+    responses(
+        (status = 200, description = "Search hits", body = SearchResponse),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn workspace_search(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<SearchRequest>, JsonRejection>,
+) -> Result<Json<SearchResponse>, AppError> {
+    let req = parse_body(payload)?;
+    let compiled =
+        workspace::CompiledSearch::compile(&req.query()).map_err(|error| ws_error(&error))?;
+    let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
+    let metas = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
+    let candidates: Vec<FileMeta> = metas
+        .into_iter()
+        .filter(|meta| !meta.binary && compiled.matches_path(&meta.path))
+        .collect();
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let mut files_searched: u64 = 0;
+    let mut bytes_searched: u64 = 0;
+    let mut truncated = false;
+
+    'outer: for chunk in candidates.chunks(BATCH_FILES) {
+        let shas: BTreeSet<String> = chunk.iter().map(|meta| meta.sha256.clone()).collect();
+        let blobs = workspace_store::load_blobs(&state.pool, tenant.as_str(), &shas).await?;
+        for meta in chunk {
+            if hits.len() >= compiled.max_results() {
+                truncated = true;
+                break 'outer;
+            }
+            if bytes_searched >= MAX_SEARCH_BYTES {
+                truncated = true;
+                break 'outer;
+            }
+            let data = blobs.get(&meta.sha256).ok_or_else(|| {
+                AppError::Unavailable(format!(
+                    "workspace {}: blob {} for {} is missing",
+                    req.id, meta.sha256, meta.path
+                ))
+            })?;
+            let Ok(text) = std::str::from_utf8(data) else {
+                continue;
+            };
+            files_searched += 1;
+            bytes_searched =
+                bytes_searched.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+            let remaining = compiled.max_results() - hits.len();
+            let found = compiled.search_text(&meta.path, text, remaining);
+            hits.extend(found);
+        }
+    }
+    if hits.len() >= compiled.max_results() {
+        truncated = true;
+    }
+    Ok(Json(SearchResponse {
+        hits,
+        files_searched,
+        bytes_searched,
+        truncated,
+    }))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Apply
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyRequest {
+    pub id: String,
+    /// When supplied, the apply only succeeds if the workspace is still at this revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<i64>,
+    pub ops: Vec<EditOp>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ApplyResponse {
+    pub id: String,
+    pub revision: i64,
+    pub results: Vec<OpOutcome>,
+}
+
+/// Apply a batch of edit operations atomically and advance the revision.
+///
+/// # Errors
+///
+/// `workspace_not_found`, `revision_conflict` (409), `edit_conflict` (409), `patch_invalid`
+/// (409), `path_invalid` / `workspace_invalid` (400), `workspace_too_large` (413).
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/apply",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = ApplyRequest,
+    responses(
+        (status = 200, description = "Operations applied", body = ApplyResponse),
+        (status = 404, description = "Workspace not found"),
+        (status = 409, description = "Revision conflict, edit conflict or patch mismatch"),
+        (status = 413, description = "Workspace would exceed its caps"),
+    )
+)]
+pub async fn workspace_apply(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<ApplyRequest>, JsonRejection>,
+) -> Result<Json<ApplyResponse>, AppError> {
+    let req = parse_body(payload)?;
+    let (revision, results) = workspace_store::apply(
+        &state.pool,
+        tenant.as_str(),
+        &req.id,
+        req.expected_revision,
+        &req.ops,
+    )
+    .await?;
+    Ok(Json(ApplyResponse {
+        id: req.id,
+        revision,
+        results,
+    }))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Diff
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DiffRequest {
+    pub id: String,
+    /// Restrict the diff to these exact paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+}
+
+/// Diff the workspace's current tree against its base snapshot.
+///
+/// # Errors
+///
+/// `workspace_not_found`, `path_invalid` for a malformed filter path, or a database failure.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/diff",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = DiffRequest,
+    responses(
+        (status = 200, description = "Unified diff and stats", body = DiffSummary),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn workspace_diff(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<DiffRequest>, JsonRejection>,
+) -> Result<Json<DiffSummary>, AppError> {
+    let req = parse_body(payload)?;
+    for path in &req.paths {
+        validate_path(path).map_err(|error| ws_error(&error))?;
+    }
+    let filter: Option<BTreeSet<String>> = if req.paths.is_empty() {
+        None
+    } else {
+        Some(req.paths.iter().cloned().collect())
+    };
+    let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
+    let current = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
+    let base = workspace_store::list_base_files(&state.pool, tenant.as_str(), &req.id).await?;
+    let base_map: BTreeMap<&str, &str> = base
+        .iter()
+        .map(|meta| (meta.path.as_str(), meta.sha256.as_str()))
+        .collect();
+    let current_map: BTreeMap<&str, &str> = current
+        .iter()
+        .map(|meta| (meta.path.as_str(), meta.sha256.as_str()))
+        .collect();
+    let mut changed: BTreeSet<String> = BTreeSet::new();
+    for path in base_map.keys().chain(current_map.keys()) {
+        if let Some(filter) = &filter
+            && !filter.contains(*path)
+        {
+            continue;
+        }
+        if base_map.get(path) != current_map.get(path) {
+            changed.insert((*path).to_owned());
+        }
+    }
+    let changed: Vec<String> = changed.into_iter().collect();
+    let mut summary = DiffSummary {
+        files_changed: 0,
+        insertions: 0,
+        deletions: 0,
+        added: Vec::new(),
+        modified: Vec::new(),
+        removed: Vec::new(),
+        diff: String::new(),
+        truncated: false,
+    };
+    for chunk in changed.chunks(BATCH_FILES) {
+        let mut shas: BTreeSet<String> = BTreeSet::new();
+        for path in chunk {
+            if let Some(sha) = base_map.get(path.as_str()) {
+                shas.insert((*sha).to_owned());
+            }
+            if let Some(sha) = current_map.get(path.as_str()) {
+                shas.insert((*sha).to_owned());
+            }
+        }
+        let blobs = workspace_store::load_blobs(&state.pool, tenant.as_str(), &shas).await?;
+        let mut base_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut current_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for path in chunk {
+            if let Some(sha) = base_map.get(path.as_str()) {
+                let data = blobs.get(*sha).cloned().ok_or_else(|| {
+                    AppError::Unavailable(format!(
+                        "workspace {}: base blob {sha} for {path} is missing",
+                        req.id
+                    ))
+                })?;
+                base_files.insert(path.clone(), data);
+            }
+            if let Some(sha) = current_map.get(path.as_str()) {
+                let data = blobs.get(*sha).cloned().ok_or_else(|| {
+                    AppError::Unavailable(format!(
+                        "workspace {}: blob {sha} for {path} is missing",
+                        req.id
+                    ))
+                })?;
+                current_files.insert(path.clone(), data);
+            }
+        }
+        let piece = workspace::diff_trees(&base_files, &current_files, None);
+        workspace::merge_diff(&mut summary, piece);
+    }
+    summary.added.sort();
+    summary.modified.sort();
+    summary.removed.sort();
+    Ok(Json(summary))
+}

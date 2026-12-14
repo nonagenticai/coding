@@ -23,6 +23,12 @@ All notable changes to this project are documented here. The format follows
   `GET /api/openapi.json` (one handler, two paths), so callers fetching the spec from the docs
   location get JSON without a bearer. ARCHITECTURE's HTTP surface also drops the invented
   `/ready` route (the real one is `/api/health/ready`).
+- Workspaces: durable, revisioned, tenant-scoped working trees with `POST /api/workspaces`
+  (create empty / from upload / from an allowlisted GitHub repo), `/status`, `/tree`, `/read`
+  (single or batch, line ranges), `/search` (literal or regex, globs, context), `/apply`
+  (atomic batch of `write`, `edit`, `patch`, `delete`, `move` with optimistic revision
+  checking), and `/diff` against the base snapshot. Stored in Postgres (migration 0005);
+  migration drops the unused placeholder `workspaces` table.
 - `kind: scan` really scans: betterleaks over any tree (the repository's own config, else the
   image's fleet rules, with the config's sha256 on the check) plus a manifest-driven dependency
   audit (cargo-audit for `Cargo.lock`, pip-audit for Python). `kind: analyze` detects the tree's
