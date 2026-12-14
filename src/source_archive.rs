@@ -268,6 +268,16 @@ fn walk<'a>(
         let mut entry =
             entry.map_err(|err| ArchiveError::invalid(format!("corrupt tar entry: {err}")))?;
         let kind = entry.header().entry_type();
+        // GitHub's codeload tarballs carry a pax global header (`pax_global_header`) before the
+        // real entries. It is metadata, not a file: skip it (and any other pax/GNU header entry)
+        // rather than refusing a repository tarball GitHub produced.
+        if kind.is_pax_global_extensions()
+            || kind.is_pax_local_extensions()
+            || kind.is_gnu_longname()
+            || kind.is_gnu_longlink()
+        {
+            continue;
+        }
         if !(kind.is_file() || kind.is_dir()) {
             return Err(ArchiveError::invalid(format!(
                 "source archive carries a {kind:?} entry; only regular files and directories are allowed"
@@ -525,6 +535,17 @@ mod tests {
         )]));
         let error = validate(&blob).expect_err("absolute");
         assert!(error.to_string().contains("relative"), "{error}");
+    }
+
+    #[test]
+    fn a_pax_global_header_is_skipped_not_refused() {
+        let blob = gzip(&hostile_tar(&[
+            ("pax_global_header", tar::EntryType::XGlobalHeader, b""),
+            ("src/lib.rs", tar::EntryType::Regular, b"pub fn f() {}\n"),
+        ]));
+        let entries = read_entries(&blob).expect("a codeload-style tarball is accepted");
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].path, "src/lib.rs");
     }
 
     #[test]
