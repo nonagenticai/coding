@@ -41,6 +41,7 @@ built for.
 | `CODING_SCCACHE_ENDPOINT` | worker | **required** with a bucket; the S3 endpoint (this repo is public, so no default address is compiled in) |
 | `CODING_SCCACHE_KEY_PREFIX` | worker | base prefix, default `coding/`; a job writes `<base>git/` or `<base>uploads/` |
 | `CODING_SCCACHE_WRITE_REPOS` | worker | comma-separated repo URLs that use the trusted `git/` namespace; everything else uses `uploads/` |
+| `CODING_CREATE_ORGS` | api, worker | organisations a `repo_create` job may create repositories in (never implied by `CODING_OUTPUT_REPOS`) |
 | `CODING_WORKSPACE_RETENTION_SECONDS` | worker | age after which an untouched, unreferenced workspace is reaped (default 7 days) |
 | `CODING_JOB_SPEC` | runner | the one-job spec; set by the worker, never by a caller |
 

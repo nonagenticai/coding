@@ -29,7 +29,8 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
 ## Contracts
 
 - `JobKind`: `test`, `lint`, `build`, `check`, `evaluate` (trial edits against a workspace,
-  worker-side overlay + existing check plan), `scan`, `analyze`, `github_op` (worker-side
+  worker-side overlay + existing check plan), `scan`, `analyze`, `repo_create` (worker-side
+  GitHub repo creation in a `CODING_CREATE_ORGS` organisation, no Pod), `github_op` (worker-side
   delivery, no Pod), `parity_openapi` (in-Pod document comparison), `crate_map` (a Python tree's
   direct `PyPI` dependencies mapped to Rust crates from the compiled-in table, with unknown names
   reported `unmapped` and a tree without `uv.lock` answered `unsupported`), and
@@ -229,6 +230,12 @@ under `branch_prefix`, reused across deliveries so one branch/PR serves a lane),
 
 Untouched workspaces are reaped by the worker after `CODING_WORKSPACE_RETENTION_SECONDS`
 (default 7 days) unless a queued or running job references them; orphaned blobs go with them.
+
+`kind: repo_create` creates a new GitHub repository (`input.repo_create: {repo, private?,
+description?}`) with `auto_init: true` in an organisation listed in `CODING_CREATE_ORGS` —
+deliberately separate from `CODING_OUTPUT_REPOS` — and returns `{repo, url, default_branch,
+commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refused at create
+(`400 create_org_not_allowed`) and again at claim time.
 
 ## Module map
 

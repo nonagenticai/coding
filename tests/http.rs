@@ -28,6 +28,7 @@ fn state_with(default_tenant: Option<&str>) -> AppState {
         default_tenant: default_tenant.map(str::to_owned),
         output_repos: Vec::new(),
         github_app: None,
+        create_orgs: Vec::new(),
     }
 }
 
@@ -465,6 +466,7 @@ async fn state_with_db() -> (AppState, sqlx::PgPool) {
             default_tenant: None,
             output_repos: vec![READ_REPO.to_owned()],
             github_app: None,
+            create_orgs: Vec::new(),
         },
         pool,
     )

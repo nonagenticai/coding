@@ -165,6 +165,8 @@ pub fn sandbox_executor(
                 crate::domain::JobKind::RepoTree | crate::domain::JobKind::RepoFile
             ) {
                 crate::read::execute(github_app.as_deref(), claim).await
+            } else if claim.kind == crate::domain::JobKind::RepoCreate {
+                crate::repo_create::execute(github_app.as_deref(), claim).await
             } else {
                 execute_sandbox(
                     &sandbox,
