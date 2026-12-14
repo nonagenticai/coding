@@ -226,6 +226,23 @@ Ordered by "what conveyor can ask for today and gets wrong" first.
    (see the drop verdicts above). If a future consumer appears, reopen per route family with a
    named caller.
 
+## Backlog status (2026-12-14)
+
+The report above is the point-in-time audit; this section records what has since landed.
+
+| # | Item | Status | Evidence |
+|---|---|---|---|
+| 1 | Make parity kinds honest | **done** | `parity_schema`/`parity_behaviour`/`parity_perf` are refused at create (`400 unsupported_job_kind`, PR #62); conveyor's `CodingJobKind` drops them (conveyor #2588) |
+| 2 | Make the workspace fields honest | **done** | top-level `workspace_id`/`workspace` removed, `source: {kind: "workspace", id}` added, workspace routes + `evaluate` + workspace delivery in PRs #61/#62; symbols #64; import/idempotency/split allowlists #65 |
+| 3 | Dependency upgrade apply | **done** | `input.upgrade {apply: true, packages?}` rewrites the lockfile within manifest constraints and returns the changed files (PR #68); manifest edits are applied to the workspace and resolved with `lock` (PR #66) |
+| 4 | `github_op` options | **done** | `JobKind::GithubOp` doc corrected; `output.branch`/`commit_message`/`draft` and workspace full-tree sync with `sha: null` deletions (PR #62) |
+| 5 | Conveyor side | **in progress** | conveyor #2588 (workspace actions, updated create schema, toolkit tools); #2591 (agent grants + `run.external_ref`, blocked on #2588) |
+| 6 | Do not port | unchanged | the drop verdicts stand |
+
+Additional agent-facing gaps closed after the report: the mutating `format` and `lock` kinds returning
+changed files gzip+base64 (#66), `input.options.test_filter` for targeted runs (#67), and the split
+`CODING_SOURCE_REPOS` / `CODING_OUTPUT_REPOS` allowlists with `owner/*` patterns (#65).
+
 ## Method / evidence
 
 - Route inventories read from each repo's `origin/main` at the pinned SHAs (FastAPI decorators in
