@@ -31,15 +31,23 @@ route inspected in that tree; every claim about the Rust side cites this reposit
   gitops for the internal coding host / the public coding route finds only conveyor. Conveyor's own
   surface to this service is two external actions — `coding_jobs.create` (`POST /api/jobs`) and
   `coding_jobs.get` (`POST /api/jobs/status`) — exposed as the `coding` toolkit in
-  `seed/toolkits/coding.json` (tools `jobs_create`, `jobs_get`).
+  `seed/toolkits/coding.json` (tools `jobs_create`, `jobs_get`). Conveyor also has **no wired
+  caller yet**: every seeded process template and agent allows only documents/cards actions; the
+  sole runtime invocation is the manual `scripts/prove-estate.sh` sending `kind: "lint"`. The
+  rewrite/development capabilities are advertised in the create schema and named in process
+  acceptance prose, not executed by a flow.
 - Therefore the useful parity target is **job-shaped capability**, not the ~430 old routes. The
-  gap that matters is inside the job contract: three job kinds conveyor can already ask for are
+  gap that matters is inside the job contract: three job kinds the create schema accepts are
   unimplemented stubs, two request fields are silently discarded, and three kinds are thinner than
   the Python capability they were named after.
 - The large Python route families (gateway graph/cache/grammars/metrics, analysis tree-sitter
   engine, testing orchestration, realtime WS, AI insights) have **no consumer and no live
   successor**. Porting them would rebuild a retired product; the recommendation is to drop them,
   except for the narrow capabilities listed in the backlog below.
+- Conveyor has no local implementation of scan/analyze/sbom/image_scan/crate_map (its `crates/analysis`
+  is a deterministic site/app/content analyser), so the Rust job kinds remain the only route to
+  those capabilities. Its GitHub client covers branches/commits/PRs/checks/compare/contents
+  (never merges) — only the issues API is a gap.
 
 ## Conveyor's contract with `coding`
 
@@ -50,23 +58,30 @@ From `conveyor@origin/main`:
 - Toolkit: `seed/toolkits/coding.json` — key `coding`, two tools: `jobs_create`
   (`coding_jobs.create`, idempotency required, verified by `jobs_get`) and `jobs_get`.
 - Input schema: `CodingJobCreateIn` in `external.rs` mirrors `coding/src/domain.rs`
-  (`JobInput`, `Source`, `NamedSource`, `OutputSpec`, `ParitySpec`, `ReadSpec`) field for field,
-  and `CodingJobKind` lists all 17 kinds. That means **every kind and field this service's API
-  accepts is reachable by a conveyor flow or agent**, whether or not it is implemented.
-- Rewrite processes name the coding capabilities as acceptance checks:
+  (`JobInput`, `Source`, `NamedSource`, `OutputSpec`, `ParitySpec`, `ReadSpec`) field for field.
+  `CodingJobKind` lists **15 of the 17** kinds: it has no `sbom` or `image_scan` variant. Its
+  `parity` input is typed only for `parity_openapi`; `parity_schema`, `parity_behaviour` and
+  `parity_perf` are bare enum values with no input shape.
+- Rewrite process definitions name coding capabilities in acceptance prose only:
   - `seed/processes/types/rewrite_slice.yaml` — `workspace_imported`,
     `workspace_test_run_green` ("the unified workspace run — pytest against the sources and
     nextest against the Rust workspace"), `openapi_diff_slice_routes_present_and_equal`.
   - `seed/processes/types/rewrite_parity_qa.yaml` — `schema_diff_equal`,
     `openapi_diff_equal_to_source_union`, `behaviour_replay_equal` (three comparisons: database
     schema, API against the source union, recorded behaviour).
-  These map one-to-one onto the job kinds `parity_openapi` (implemented, `src/parity.rs`),
-  `parity_schema`, `parity_behaviour` (stubs — see gap 1) and the multi-source `check` kind
-  (pytest + nextest in one Pod).
+  These map onto the job kinds `parity_openapi` (implemented, `src/parity.rs`), `parity_schema`,
+  `parity_behaviour` (stubs — see gap 1) and the multi-source `check` kind (pytest + nextest in
+  one Pod). The templates themselves invoke only `agent.run`/`cards.move` and permit no coding
+  action, so the checks are not wired to a job dispatch.
+- Conveyor never writes the returned coding job id to `run.external_ref` (column
+  `migrations/0002_domain.sql:178`; no writer) — so a conveyor run cannot be traced back to its
+  coding job without a caller-supplied `idempotency_key`.
 - `docs/SPEC_V2.md:914-915, 1483, 2003` — implementation runs "through coding jobs"; the coding
   actions are `coding_jobs.create|get`. The retired n8n coding node's catalogue
   (`docs/design/coding-catalogue.js`) recorded **367 operations** across the Python fleet — the
-  historical size of the surface that is now 11 routes.
+  historical size of the surface that is now 11 routes. The T13 gate ("a development job calls
+  coding through the broker") is recorded closed in the programme file while no seeded flow
+  dispatches one, and T6 is marked "NOT built".
 
 ## Service-by-service map
 
@@ -92,7 +107,7 @@ Status legend: **ported** = a job kind does the work; **partial** = job kind exi
 | Repo read: file/tree/`get-repository`/`get-branch`/`compare*` | **partial** — `repo_tree`, `repo_file` (allowlisted repos, App token); no compare/branch-list/search | **drop** the rest — conveyor's own code paths cover them |
 | Delivery: `fork`, `create-upstream-pr`, `apply-changes`, `create-pull-request`, `mark-pull-request-ready`, `update-pull-request-body` | **partial** — `github_op` creates a branch + PR from an overlay tree (`src/deliver.rs`); no fork, no mark-ready, no body update | **port/fold** only what conveyor flows call (see backlog item 4) |
 | `validate-pull-request` (security/performance/quality/comprehensive), `pr-actions/*` callbacks, `webhooks/webhook` receiver | **absent** | **drop** — orchestration of retired analyzers and webhook-driven automation; conveyor has its own trigger path |
-| Issues/PRs API: get/list/comment/labels/close/merge/pr-checks/list-pr-files/list-workflow-runs | **absent** | **drop** — conveyor owns its GitHub client |
+| Issues/PRs API: get/list/comment/labels/close/merge/pr-checks/list-pr-files/list-workflow-runs | **absent** | **drop** — conveyor owns its GitHub client for branches/commits/PRs/checks/compare/contents (it never merges); the one genuine gap is the GitHub issues API (no method in conveyor's `integrations/github.rs`) — no consumer today |
 | `ci-wait`, `ci-wait/{id}` (durable wait for PR checks) | **absent** | **drop** — conveyor polls checks itself |
 | `internal/github/clone-token` | **absent** — the worker mints installation tokens internally and never exposes one | **drop** |
 | `create-rust-target-repo` | **absent** | **drop** — conveyor's rewrite flow creates repos through its own GitHub integration |
@@ -164,9 +179,10 @@ These are advertised to conveyor and do not work as advertised:
 1. **`parity_schema`, `parity_behaviour`, `parity_perf` are stubs.** Accepted by
    `domain::JobKind::parse` and by `validate` (no rejection), listed in conveyor's `CodingJobKind`,
    but `runner::mod.rs` has no plan and `runner::exec.rs` has no branch → the job is created, a Pod
-   spawns, and the answer is `unsupported`. Conveyor's `rewrite_parity_qa` process type requires
-   the schema and behaviour comparisons by name (`schema_diff_equal`, `behaviour_replay_equal`),
-   so two of the three are asked for by a live process definition and cannot run.
+   spawns, and the answer is `unsupported`. Conveyor's `rewrite_parity_qa` process type names the
+   schema and behaviour comparisons in its acceptance text (`schema_diff_equal`,
+   `behaviour_replay_equal`), and the create schema accepts the corresponding kinds with no typed
+   input; nothing dispatches them yet, so the failure is latent, not observed.
 2. **`workspace` is silently dropped; `workspace_id` has no creator.** `CreateJobRequest` takes
    both (`src/domain.rs`); `routes/jobs.rs` passes only `workspace_id` to `store::create_job` (which
    FK-checks it), so `workspace` never reaches a job. No route creates a workspace, and the runner
@@ -184,24 +200,29 @@ These are advertised to conveyor and do not work as advertised:
 
 Ordered by "what conveyor can ask for today and gets wrong" first.
 
-1. **Make parity kinds honest (coding, one lane).** Either implement `parity_schema`,
-   `parity_behaviour`, `parity_perf` against the inputs `ParitySpec` already names, or reject them
-   at create time (422) and remove them from conveyor's `CodingJobKind`. Decide per kind from what
-   the conveyor rewrite flows actually send; until then a request that cannot succeed must fail at
-   create, not as an `unsupported` job.
-2. **Make the workspace fields honest (coding + conveyor).** Since the job model is one ephemeral
-   Pod per job, `workspace` / `workspace_id` should be rejected in `domain.rs` validation and
-   removed from conveyor's schema — or, if conveyor flows send `workspace`, implement a one-shot
-   workspace (which is what a `git` source with `ref` already does inside the Pod).
+1. **Make parity kinds honest (coding, one lane).** Reject `parity_schema`, `parity_behaviour`,
+   `parity_perf` at create time (422) until an implementation exists, and remove them from
+   conveyor's `CodingJobKind` — a request that cannot succeed must fail at create, not as an
+   `unsupported` job. Implement a comparison only with a concrete consumer: `parity_schema` and
+   `parity_behaviour` are named by `rewrite_parity_qa`'s acceptance text, `parity_perf` by none.
+2. **Make the workspace fields honest (coding + conveyor).** `workspace_id` is stored (FK-checked)
+   and `workspace` is dropped; no route creates a workspace and no conveyor caller sends either.
+   Reject both in `domain.rs` validation and remove them from conveyor's schema (a one-shot
+   checkout is already `source: {kind: git, ref}`).
 3. **Dependency upgrade apply (coding, one lane).** Extend `dependency_upgrade` (or add an
    `apply: true` option) so the runner rewrites the manifest/lockfile in the Pod, re-verifies with
    the profile's install step, and returns the changed files; the caller delivers them with
    `github_op`. That folds `coding-security`'s `dependencies/*` write routes and
    `coding-repo-jobs`' apply step without reviving long-lived workspaces.
-4. **`github_op` options conveyor asks for (coding, one lane).** Only if a conveyor flow needs
-   them: `draft`, `mark_ready`, a PR comment, or a commit-message field. Otherwise fix the
-   `JobKind::GithubOp` doc comment to match `OutputSpec`.
-5. **Do not port**: the code-graph/gateway/analysis/ai/realtime/testing-orchestration surfaces
+4. **`github_op` options (coding, one lane).** Conveyor's `CodingOutputSpec` has only
+   `repo/base/branch_prefix/title/body` and already matches `OutputSpec`; no `draft`, `mark_ready`,
+   comment or commit-message field is asked for anywhere. Fix the `JobKind::GithubOp` doc comment
+   ("mark ready, comment") to match what `src/deliver.rs` does.
+5. **Conveyor side (conveyor repo, not this one).** Wire `coding_jobs.create/get` into the
+   rewrite/development processes (T13's "a development job calls coding through the broker" is
+   not true of any seeded flow) and record the job id in `run.external_ref`; add `sbom` and
+   `image_scan` to `CodingJobKind` only if a flow will call them.
+6. **Do not port**: the code-graph/gateway/analysis/ai/realtime/testing-orchestration surfaces
    (see the drop verdicts above). If a future consumer appears, reopen per route family with a
    named caller.
 
