@@ -1418,7 +1418,12 @@ mod tests {
 
     #[test]
     fn test_filter_is_omitted_when_absent_and_validated_when_set() {
-        let source = inline(&[("Cargo.toml", "[package]\nname = \"x\"\n")]);
+        let source = Source::Inline {
+            files: vec![InlineFile {
+                path: "Cargo.toml".to_owned(),
+                text: "[package]\nname = \"x\"\n".to_owned(),
+            }],
+        };
         let default = JobInput {
             source: Some(source.clone()),
             ..JobInput::default()
