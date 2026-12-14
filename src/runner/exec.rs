@@ -772,10 +772,12 @@ pub async fn run_in_with(
                     env
                 };
                 let started = TokioInstant::now();
+                let argv =
+                    crate::runner::step_argv(step, spec.input.options.test_filter.as_deref());
                 let outcome = run_child(
                     Mode::Stream,
                     step.program,
-                    step.args,
+                    &argv,
                     &ChildCtx {
                         dir: &unit.dir,
                         target_dir: &target_dir,

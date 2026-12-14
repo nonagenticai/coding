@@ -299,6 +299,24 @@ pub fn plan(profile: Profile, kind: JobKind) -> Option<&'static [Planned]> {
     plan_with(profile, kind, &JobOptions::default())
 }
 
+/// The argv a planned step runs with under this job's options: the step's static argv plus the
+/// test filter where the step honours one (`cargo nextest` gets `-E <filter>`; `pytest` gets
+/// `-k <filter>`). The filter is one argv element — no shell is involved.
+#[must_use]
+pub fn step_argv<'a>(step: &'a Planned, test_filter: Option<&'a str>) -> Vec<&'a str> {
+    let mut argv: Vec<&'a str> = step.args.to_vec();
+    if let Some(filter) = test_filter {
+        if step.program == "cargo-nextest" {
+            argv.push("-E");
+            argv.push(filter);
+        } else if step.name == "pytest" {
+            argv.push("-k");
+            argv.push(filter);
+        }
+    }
+    argv
+}
+
 /// The command plan for a `(profile, kind)` pair under this job's options.
 #[must_use]
 pub fn plan_with(
@@ -306,9 +324,12 @@ pub fn plan_with(
     kind: JobKind,
     options: &JobOptions,
 ) -> Option<&'static [Planned]> {
+    // A filtered run skips doctests as well: `cargo test --doc` has no nextest filter, and a
+    // full doctest compile is the cost a targeted run exists to avoid.
+    let skip_doctests = options.skip_doc_tests || options.test_filter.is_some();
     Some(match (profile, kind) {
-        (Profile::Rust, JobKind::Test) if options.skip_doc_tests => RUST_TEST_LITE,
-        (Profile::Rust, JobKind::Check) if options.skip_doc_tests => RUST_CHECK_LITE,
+        (Profile::Rust, JobKind::Test) if skip_doctests => RUST_TEST_LITE,
+        (Profile::Rust, JobKind::Check) if skip_doctests => RUST_CHECK_LITE,
         (Profile::Rust, JobKind::Test) => RUST_TEST,
         (Profile::Rust, JobKind::Lint) => RUST_LINT,
         (Profile::Rust, JobKind::Build) => RUST_BUILD,
@@ -430,6 +451,43 @@ mod tests {
         expected.extend_from_slice(plan(Profile::Rust, JobKind::Lint).expect("runnable kind"));
         expected.extend_from_slice(plan(Profile::Rust, JobKind::Test).expect("runnable kind"));
         assert_eq!(check, expected.as_slice());
+    }
+
+    #[test]
+    fn a_test_filter_narrows_nextest_and_pytest_and_skips_doctests() {
+        let options = JobOptions {
+            test_filter: Some("test(needle)".to_owned()),
+            ..JobOptions::default()
+        };
+        let rust = plan_with(Profile::Rust, JobKind::Check, &options).expect("check");
+        assert!(
+            rust.iter().all(|step| step.name != "cargo test --doc"),
+            "a filtered run skips doctests: {rust:?}"
+        );
+        let nextest = rust
+            .iter()
+            .find(|step| step.program == "cargo-nextest")
+            .expect("nextest step");
+        let argv = step_argv(nextest, options.test_filter.as_deref());
+        let tail: Vec<&str> = argv[argv.len() - 2..].to_vec();
+        assert_eq!(tail, vec!["-E", "test(needle)"]);
+        let python = plan(Profile::Python, JobKind::Test).expect("python test");
+        let pytest = python
+            .iter()
+            .find(|step| step.name == "pytest")
+            .expect("pytest step");
+        let argv = step_argv(pytest, options.test_filter.as_deref());
+        let tail: Vec<&str> = argv[argv.len() - 2..].to_vec();
+        assert_eq!(tail, vec!["-k", "test(needle)"]);
+        let fmt = plan(Profile::Rust, JobKind::Lint)
+            .expect("lint")
+            .first()
+            .expect("fmt step");
+        assert_eq!(
+            step_argv(fmt, options.test_filter.as_deref()),
+            fmt.args.to_vec(),
+            "a lint step ignores the test filter"
+        );
     }
 
     #[test]

@@ -43,6 +43,9 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
   rather than reporting an empty "current" when
   the lookup could not run), `sbom` (a `CycloneDX` catalog of the materialised tree by syft) and
   `image_scan` (trivy over the container image reference in `input.image`; it carries no tree).
+- `input.options.test_filter`: restrict a `test`/`check` run to matching tests (nextest `-E`
+  expression for Rust, pytest `-k` expression for Python; Rust doctests are skipped); gated on the
+  runner image's `CODING_RUNNER_TEST_FILTER` flag.
 - `JobInput`: exactly one of `source` (single) or `sources` (1–8 named sources, each with its own
   `profile`); both together or neither is a 422 `invalid_job_input`.
 - `Source`: `inline` (paths + content, 48 KiB summed), `git` (url, ref, depth), `upload`

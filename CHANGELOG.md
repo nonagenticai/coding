@@ -19,6 +19,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `input.options.test_filter` restricts a `test`/`check` run to matching tests (a nextest filter
+  expression on the Rust test step, a pytest `-k` expression on the Python one) and skips Rust
+  doctests when set; gated on the runner image's `CODING_RUNNER_TEST_FILTER` flag.
 - `format` and `lock` job kinds: a formatter (`cargo fmt`, `ruff format`) and a lockfile
   resolver (`cargo update`, `uv lock`) that return every changed file gzip+base64 in
   `result.files` for the caller to apply to a workspace. Gated on the runner image's

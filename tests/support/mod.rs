@@ -165,6 +165,7 @@ pub fn config(api_url: &str) -> SandboxConfig {
         sbom: true,
         image_scan: true,
         mutate: true,
+        test_filter: true,
         options: true,
         runtime_class: "coding-kata".to_owned(),
         runtime_class_large: Some("coding-kata-large".to_owned()),

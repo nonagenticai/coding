@@ -71,6 +71,9 @@ pub const IMAGE_SCAN_ENV: &str = "CODING_RUNNER_IMAGE_SCAN";
 /// (`format`, `lock`) and returns changed files in the result. Off unless set, same refusal as
 /// [`CRATE_MAP_ENV`]: an older runner would answer the kind `unsupported` from inside the Pod.
 pub const MUTATE_ENV: &str = "CODING_RUNNER_MUTATE";
+/// `CODING_RUNNER_TEST_FILTER`: whether the pinned runner image understands
+/// `input.options.test_filter`. Off unless set: an older runner denies the unknown field.
+pub const TEST_FILTER_ENV: &str = "CODING_RUNNER_TEST_FILTER";
 /// `CODING_RUNNER_OPTIONS`: whether the pinned runner image understands `input.options`
 /// (the lightweight check). Off unless set: an older runner denies the unknown field, which a
 /// hook reads as a request error.
@@ -250,6 +253,12 @@ pub enum SandboxError {
          when it does)"
     )]
     MutateNotEnabled,
+    /// The job carries `input.options.test_filter` and the pinned runner image predates it.
+    #[error(
+        "this worker's runner image does not understand test_filter (set {TEST_FILTER_ENV}=1 \
+         when it does)"
+    )]
+    TestFilterNotEnabled,
     /// The job carries `input.options` and the pinned runner image predates the field.
     #[error(
         "this worker's runner image does not understand input.options (set {OPTIONS_ENV}=1 when \
@@ -335,6 +344,9 @@ pub struct SandboxConfig {
     /// Whether that image implements the mutating `format`/`lock` kinds. `false` unless
     /// `CODING_RUNNER_MUTATE` says so.
     pub mutate: bool,
+    /// Whether that image understands `input.options.test_filter`. `false` unless
+    /// `CODING_RUNNER_TEST_FILTER` says so.
+    pub test_filter: bool,
     /// Whether that image understands `input.options`. `false` unless `CODING_RUNNER_OPTIONS`
     /// says so.
     pub options: bool,
@@ -416,6 +428,7 @@ impl SandboxConfig {
         let sbom = flag_from(get(SBOM_ENV).as_deref());
         let image_scan = flag_from(get(IMAGE_SCAN_ENV).as_deref());
         let mutate = flag_from(get(MUTATE_ENV).as_deref());
+        let test_filter = flag_from(get(TEST_FILTER_ENV).as_deref());
         let options = flag_from(get(OPTIONS_ENV).as_deref());
 
         let api_url = if let Some(url) = get(API_URL_ENV) {
@@ -538,6 +551,7 @@ impl SandboxConfig {
             sbom,
             image_scan,
             mutate,
+            test_filter,
             options,
             runtime_class,
             runtime_class_large,
@@ -1015,6 +1029,13 @@ impl Sandbox {
         }
         if matches!(kind, JobKind::Format | JobKind::Lock) && !self.config.mutate {
             return Err(SandboxError::MutateNotEnabled);
+        }
+        if !self.config.test_filter
+            && spec_json
+                .pointer("/input/options/test_filter")
+                .is_some_and(|filter| !filter.is_null())
+        {
+            return Err(SandboxError::TestFilterNotEnabled);
         }
         if !self.config.options
             && spec_json
