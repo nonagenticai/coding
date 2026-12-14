@@ -185,89 +185,10 @@ pub async fn run_unit(
     }
 
     let after = snapshot(dir);
-    let (changed, deleted) = diff_snapshots(&before, &after);
-    if !deleted.is_empty() {
-        return Outcome::Changed {
-            checks: vec![failed(
-                source,
-                check_name,
-                format!(
-                    "the command removed {} file(s) ({}) — a mutating job may not delete files",
-                    deleted.len(),
-                    deleted.join(", ")
-                ),
-                "",
-                started,
-            )],
-            files: Vec::new(),
-            summary: "the command removed files".to_owned(),
-            status: Status::Failed,
-        };
-    }
-    let mut files = Vec::new();
-    let mut encoded_total = 0usize;
-    for (path, (sha, size)) in &changed {
-        if files.len() >= MAX_CHANGED_FILES {
-            return Outcome::Changed {
-                checks: vec![failed(
-                    source,
-                    check_name,
-                    format!(
-                        "the command changed more than {MAX_CHANGED_FILES} files; the result \
-                         would not fit the result line"
-                    ),
-                    "",
-                    started,
-                )],
-                files: Vec::new(),
-                summary: "too many changed files".to_owned(),
-                status: Status::Failed,
-            };
-        }
-        let bytes = match std::fs::read(dir.join(path)) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return Outcome::Changed {
-                    checks: vec![failed(
-                        source,
-                        check_name,
-                        format!("could not read changed file {path}: {err}"),
-                        "",
-                        started,
-                    )],
-                    files: Vec::new(),
-                    summary: "a changed file could not be read".to_owned(),
-                    status: Status::Failed,
-                };
-            }
-        };
-        let data = encode_gzip_base64(&bytes);
-        encoded_total = encoded_total.saturating_add(data.len());
-        if encoded_total > MAX_FILES_RESULT_BYTES {
-            return Outcome::Changed {
-                checks: vec![failed(
-                    source,
-                    check_name,
-                    format!(
-                        "the changed files compress to more than {MAX_FILES_RESULT_BYTES} bytes; \
-                         they cannot travel in the result line"
-                    ),
-                    "",
-                    started,
-                )],
-                files: Vec::new(),
-                summary: "changed files too large for the result".to_owned(),
-                status: Status::Failed,
-            };
-        }
-        files.push(ChangedFile {
-            path: path.clone(),
-            sha256: sha.clone(),
-            size: *size,
-            encoding: "gzip+base64",
-            data,
-        });
-    }
+    let files = match collect_changed(dir, &before, &after) {
+        Ok(files) => files,
+        Err(reason) => return failed_outcome(source, check_name, reason, started),
+    };
 
     let count = files.len();
     let summary = match source {
@@ -278,6 +199,196 @@ pub async fn run_unit(
         checks: vec![Check {
             source: source.map(str::to_owned),
             name: check_name.to_owned(),
+            status: CheckStatus::Passed,
+            exit_code: Some(0),
+            duration_ms: elapsed_millis(started),
+            output_tail: None,
+            findings: None,
+            reason: None,
+        }],
+        files,
+        summary,
+        status: Status::Succeeded,
+    }
+}
+
+/// A failed mutating job: one failed check, no files, the verdict `failed`.
+fn failed_outcome(source: Option<&str>, name: &str, reason: String, started: Instant) -> Outcome {
+    Outcome::Changed {
+        checks: vec![failed(source, name, reason, "", started)],
+        files: Vec::new(),
+        summary: format!("the {name} job failed"),
+        status: Status::Failed,
+    }
+}
+
+/// Encode the files whose bytes changed between two snapshots as gzip+base64, or name the reason
+/// they cannot travel in the result line. A deletion, too many files or an over-budget change is
+/// an error: a partial file would be a lie.
+fn collect_changed(
+    dir: &Path,
+    before: &BTreeMap<String, (String, u64)>,
+    after: &BTreeMap<String, (String, u64)>,
+) -> Result<Vec<ChangedFile>, String> {
+    let (changed, deleted) = diff_snapshots(before, after);
+    if !deleted.is_empty() {
+        return Err(format!(
+            "the command removed {} file(s) ({}): a mutating job may not delete files",
+            deleted.len(),
+            deleted.join(", ")
+        ));
+    }
+    let mut files = Vec::new();
+    let mut encoded_total = 0usize;
+    for (path, (sha, size)) in &changed {
+        if files.len() >= MAX_CHANGED_FILES {
+            return Err(format!(
+                "the command changed more than {MAX_CHANGED_FILES} files; the result would not \
+                 fit the result line"
+            ));
+        }
+        let bytes = std::fs::read(dir.join(path))
+            .map_err(|err| format!("could not read changed file {path}: {err}"))?;
+        let data = encode_gzip_base64(&bytes);
+        encoded_total = encoded_total.saturating_add(data.len());
+        if encoded_total > MAX_FILES_RESULT_BYTES {
+            return Err(format!(
+                "the changed files compress to more than {MAX_FILES_RESULT_BYTES} bytes; they \
+                 cannot travel in the result line"
+            ));
+        }
+        files.push(ChangedFile {
+            path: path.clone(),
+            sha256: sha.clone(),
+            size: *size,
+            encoding: "gzip+base64",
+            data,
+        });
+    }
+    Ok(files)
+}
+
+/// Apply `dependency_upgrade` with `apply: true`: run the ecosystem's update command within the
+/// manifest's constraints (or for the named packages only) and return the changed lockfile(s)
+/// through the same gzip+base64 channel as `format`/`lock`.
+// reason: one linear flow — commands, stop class, snapshot diff, changed-file encoding.
+#[allow(clippy::too_many_lines)]
+#[must_use]
+pub async fn run_upgrade(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    packages: &[String],
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Outcome {
+    let Some(ecosystem) = detect_ecosystem(dir) else {
+        return Outcome::Unsupported(format!(
+            "dependency_upgrade has no command for this tree: detected {}",
+            describe_tree(dir)
+        ));
+    };
+    let (program, commands, env): (&str, Vec<Vec<&str>>, Vec<(&str, &str)>) = match ecosystem {
+        Ecosystem::Rust => {
+            let commands = if packages.is_empty() {
+                vec![vec!["update"]]
+            } else {
+                packages
+                    .iter()
+                    .map(|package| vec!["update", "-p", package.as_str()])
+                    .collect()
+            };
+            (tools.cargo, commands, Vec::new())
+        }
+        Ecosystem::Python => {
+            let commands = if packages.is_empty() {
+                vec![vec!["lock", "--upgrade"]]
+            } else {
+                packages
+                    .iter()
+                    .map(|package| vec!["lock", "--upgrade-package", package.as_str()])
+                    .collect()
+            };
+            (tools.uv, commands, python_env())
+        }
+    };
+
+    let before = snapshot(dir);
+    let started = Instant::now();
+    for args in &commands {
+        let outcome = match run_child(
+            Mode::Capture,
+            program,
+            args,
+            &ChildCtx {
+                dir,
+                target_dir,
+                env: &env,
+            },
+            deadline,
+            cancel,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                return failed_outcome(
+                    source,
+                    "upgrade",
+                    format!("`{program} {}` could not start: {err}", args.join(" ")),
+                    started,
+                );
+            }
+        };
+        match outcome.stop {
+            Stop::TimedOut => {
+                return Outcome::TimedOut(
+                    "the job deadline was reached during the dependency upgrade".to_owned(),
+                );
+            }
+            Stop::Cancelled => {
+                return Outcome::Cancelled(
+                    "the job was cancelled during the dependency upgrade".to_owned(),
+                );
+            }
+            Stop::Exited(_) => {}
+        }
+        if outcome.stop != Stop::Exited(Some(0)) {
+            return Outcome::Changed {
+                checks: vec![failed(
+                    source,
+                    "upgrade",
+                    format!(
+                        "`{program} {}` exited {}: {}",
+                        args.join(" "),
+                        exit_text(outcome.stop),
+                        first_line(&outcome.stderr)
+                    ),
+                    &outcome.stderr,
+                    started,
+                )],
+                files: Vec::new(),
+                summary: "the upgrade command failed".to_owned(),
+                status: Status::Failed,
+            };
+        }
+    }
+
+    let after = snapshot(dir);
+    let files = match collect_changed(dir, &before, &after) {
+        Ok(files) => files,
+        Err(reason) => return failed_outcome(source, "upgrade", reason, started),
+    };
+    let count = files.len();
+    let summary = match source {
+        Some(name) => format!("{count} file(s) changed by upgrade in source {name:?}"),
+        None => format!("{count} file(s) changed by upgrade"),
+    };
+    Outcome::Changed {
+        checks: vec![Check {
+            source: source.map(str::to_owned),
+            name: "upgrade".to_owned(),
             status: CheckStatus::Passed,
             exit_code: Some(0),
             duration_ms: elapsed_millis(started),

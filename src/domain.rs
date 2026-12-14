@@ -349,6 +349,9 @@ pub struct JobInput {
     /// The repository to create for `repo_create`. Only `repo_create` may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_create: Option<RepoCreateSpec>,
+    /// The upgrade settings for `dependency_upgrade`. Only that kind may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<UpgradeSpec>,
 }
 
 /// The `repo_create` settings: a new repository in an allowlisted organisation.
@@ -384,6 +387,20 @@ pub struct EvaluateSpec {
     /// (`Cargo.toml` → rust, else `pyproject.toml` → python, else rust).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
+}
+
+/// The `dependency_upgrade` settings. Without `apply` the kind is the outdated lookup; with
+/// `apply: true` it rewrites the lockfile (within the manifest's constraints) and returns the
+/// changed files gzip+base64 in `result.files`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpgradeSpec {
+    /// Rewrite the lockfile and return the changed files.
+    #[serde(default)]
+    pub apply: bool,
+    /// Restrict the upgrade to these direct dependency names; empty = every outdated one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<String>,
 }
 
 /// How many tree entries a read returns when the request does not say.
@@ -948,6 +965,7 @@ impl JobInput {
                 kind.as_str()
             )));
         }
+        self.validate_upgrade(kind)?;
         if kind == JobKind::ParityOpenapi {
             let Some(parity) = &self.parity else {
                 return Err(InputError::new(
@@ -1014,6 +1032,41 @@ impl JobInput {
                 "input.options.test_filter must be 1..={MAX_TEST_FILTER_BYTES} bytes with no \
                  control characters"
             )));
+        }
+        Ok(())
+    }
+
+    /// `input.upgrade` is only for `dependency_upgrade`; package names are bounded and simple.
+    fn validate_upgrade(&self, kind: JobKind) -> Result<(), InputError> {
+        if kind != JobKind::DependencyUpgrade {
+            if self.upgrade.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.upgrade; only dependency_upgrade may set it",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        let Some(upgrade) = &self.upgrade else {
+            return Ok(());
+        };
+        if upgrade.packages.len() > 64 {
+            return Err(InputError::new(
+                "input.upgrade.packages carries more than 64 packages",
+            ));
+        }
+        for package in &upgrade.packages {
+            let valid = !package.is_empty()
+                && package.len() <= 128
+                && package
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+            if !valid {
+                return Err(InputError::new(format!(
+                    "input.upgrade.packages entry {package:?} must be 1..=128 characters of \
+                     [A-Za-z0-9_.-]"
+                )));
+            }
         }
         Ok(())
     }
@@ -1456,6 +1509,38 @@ mod tests {
                 "bad filter {bad:?} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn upgrade_spec_is_only_for_dependency_upgrade_and_bounded() {
+        let source = Source::Inline {
+            files: vec![InlineFile {
+                path: "Cargo.toml".to_owned(),
+                text: "[package]\nname = \"x\"\n".to_owned(),
+            }],
+        };
+        let mut input = JobInput {
+            source: Some(source.clone()),
+            ..JobInput::default()
+        };
+        input.upgrade = Some(UpgradeSpec {
+            apply: true,
+            packages: vec!["serde".to_owned()],
+        });
+        assert!(input.validate(JobKind::DependencyUpgrade).is_ok());
+        assert!(
+            input.validate(JobKind::Check).is_err(),
+            "only dependency_upgrade may set input.upgrade"
+        );
+        let mut bad = input.clone();
+        bad.upgrade = Some(UpgradeSpec {
+            apply: true,
+            packages: vec!["has space".to_owned()],
+        });
+        assert!(bad.validate(JobKind::DependencyUpgrade).is_err());
+        let mut good = input;
+        good.upgrade = None;
+        assert!(good.validate(JobKind::DependencyUpgrade).is_ok());
     }
 
     #[test]
