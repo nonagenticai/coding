@@ -1,0 +1,224 @@
+//! `repo_create`: organisation allowlist, GitHub create call, and the HTTP refusal.
+//!
+//! The executor tests use a stub GitHub API (no database); the route test uses a lazy pool
+//! because the allowlist refusal happens before any store query.
+
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sqlx::postgres::PgPoolOptions;
+use tower::ServiceExt;
+
+use coding::domain::JobKind;
+use coding::github_app::GitHubApp;
+use coding::repo_create::execute_with_allowlist;
+use coding::store::{JobClaim, LeaseOwner};
+use coding::{AppState, app};
+
+const REPO: &str = "acme/new-rs";
+
+#[derive(Clone, Default)]
+struct Stub {
+    inner: Arc<Mutex<StubInner>>,
+}
+
+#[derive(Default)]
+struct StubInner {
+    requests: Vec<(String, String)>,
+    create_body: Option<Value>,
+    commit_sha: String,
+    commit_status: u16,
+}
+
+async fn serve(stub: Stub) -> String {
+    async fn api(State(stub): State<Stub>, request: Request) -> Response {
+        let method = request.method().clone();
+        let path = request.uri().path().to_owned();
+        stub.inner
+            .lock()
+            .expect("stub lock")
+            .requests
+            .push((method.to_string(), path.clone()));
+        if path.starts_with("/app/installations/") {
+            return Json(json!({"token": "ghs_create"})).into_response();
+        }
+        if method == Method::POST && path == "/orgs/acme/repos" {
+            let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            stub.inner.lock().expect("stub lock").create_body = Some(body);
+            return (
+                StatusCode::CREATED,
+                Json(json!({
+                    "full_name": REPO,
+                    "html_url": "https://github.com/acme/new-rs",
+                    "default_branch": "main",
+                    "private": true
+                })),
+            )
+                .into_response();
+        }
+        if method == Method::GET && path == format!("/repos/{REPO}/commits/main") {
+            let inner = stub.inner.lock().expect("stub lock");
+            let status = StatusCode::from_u16(inner.commit_status)
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            if inner.commit_status != 0 && !status.is_success() {
+                return (status, "no commit yet").into_response();
+            }
+            return Json(json!({"sha": inner.commit_sha})).into_response();
+        }
+        (StatusCode::NOT_FOUND, format!("unexpected {method} {path}")).into_response()
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, Router::new().fallback(api).with_state(stub)).await;
+    });
+    format!("http://{address}")
+}
+
+fn claim() -> JobClaim {
+    JobClaim {
+        id: "00000000-0000-0000-0000-000000000002".to_owned(),
+        tenant_id: "repo-create-test".to_owned(),
+        kind: JobKind::RepoCreate,
+        workspace_id: None,
+        input: json!({
+            "repo_create": {"repo": REPO, "description": "the rust port"}
+        }),
+        timeout_seconds: 60,
+        attempts: 1,
+        lease_owner: LeaseOwner::new("test-worker/unit"),
+    }
+}
+
+#[tokio::test]
+async fn creates_the_repository_with_auto_init_and_returns_the_commit() {
+    let stub = Stub::default();
+    {
+        let mut inner = stub.inner.lock().unwrap();
+        inner.commit_sha = "0123456789abcdef0123456789abcdef01234567".to_owned();
+    }
+    let api = serve(stub.clone()).await;
+    let github_app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
+    let result = execute_with_allowlist(Some(&github_app), claim(), &["acme".to_owned()])
+        .await
+        .expect("creates the repository");
+
+    assert_eq!(result["status"], "succeeded");
+    assert_eq!(result["repo"], REPO);
+    assert_eq!(result["url"], "https://github.com/acme/new-rs");
+    assert_eq!(result["default_branch"], "main");
+    assert_eq!(result["commit"], "0123456789abcdef0123456789abcdef01234567");
+    let body = stub
+        .inner
+        .lock()
+        .unwrap()
+        .create_body
+        .clone()
+        .expect("create body");
+    assert_eq!(body["name"], "new-rs");
+    assert_eq!(body["private"], true, "private is the default");
+    assert_eq!(
+        body["auto_init"], true,
+        "so a base branch exists for delivery"
+    );
+    assert_eq!(body["description"], "the rust port");
+}
+
+#[tokio::test]
+async fn a_non_allowlisted_org_is_refused_before_any_github_call() {
+    let stub = Stub::default();
+    let api = serve(stub.clone()).await;
+    let github_app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
+    let error = execute_with_allowlist(Some(&github_app), claim(), &["other".to_owned()])
+        .await
+        .expect_err("not allowlisted");
+    assert_eq!(error.code, "create_org_not_allowed");
+    assert_eq!(stub.inner.lock().unwrap().requests.len(), 0);
+}
+
+#[tokio::test]
+async fn a_missing_app_is_a_typed_refusal() {
+    let error = execute_with_allowlist(None, claim(), &["acme".to_owned()])
+        .await
+        .expect_err("no app");
+    assert_eq!(error.code, "repo_create_not_configured");
+}
+
+#[tokio::test]
+async fn the_route_refuses_a_non_allowlisted_org_without_touching_the_database() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+        .expect("lazy pool");
+    let state = AppState {
+        pool,
+        default_tenant: None,
+        output_repos: Vec::new(),
+        github_app: None,
+        create_orgs: vec!["allowed".to_owned()],
+    };
+    let body = json!({"kind": "repo_create", "input": {"repo_create": {"repo": REPO}}});
+    let resp = app(state)
+        .oneshot(
+            Request::post("/api/jobs")
+                .header("content-type", "application/json")
+                .header("x-tenant-id", "tenant")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["error"]["code"], "create_org_not_allowed");
+}
+
+#[test]
+fn repo_create_requires_its_own_input_and_no_source() {
+    use coding::domain::{InlineFile, JobInput, JobOptions, Profile, RepoCreateSpec, Source};
+    let ok = JobInput {
+        profile: Profile::Rust,
+        options: JobOptions::default(),
+        repo_create: Some(RepoCreateSpec {
+            repo: REPO.to_owned(),
+            private: true,
+            description: None,
+        }),
+        ..JobInput::default()
+    };
+    assert!(ok.validate(JobKind::RepoCreate).is_ok());
+    let with_source = JobInput {
+        source: Some(Source::Inline {
+            files: vec![InlineFile {
+                path: "a.txt".to_owned(),
+                text: "x".to_owned(),
+            }],
+        }),
+        ..ok.clone()
+    };
+    assert!(with_source.validate(JobKind::RepoCreate).is_err());
+    assert!(
+        ok.validate(JobKind::Test).is_err(),
+        "only repo_create may set it"
+    );
+    let bad_shape = JobInput {
+        repo_create: Some(RepoCreateSpec {
+            repo: "not a repo".to_owned(),
+            private: true,
+            description: None,
+        }),
+        ..JobInput::default()
+    };
+    assert!(bad_shape.validate(JobKind::RepoCreate).is_err());
+}

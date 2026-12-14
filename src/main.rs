@@ -330,6 +330,7 @@ async fn serve() -> Result<(), StartupError> {
             default_tenant: cfg.default_tenant.clone(),
             output_repos: coding::deliver::configured_output_repos(),
             github_app,
+            create_orgs: coding::repo_create::configured_create_orgs(),
         }),
     )
     .with_graceful_shutdown(shutdown_signal())

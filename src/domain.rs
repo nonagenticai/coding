@@ -37,6 +37,8 @@ pub enum JobKind {
     DependencyUpgrade,
     /// `PyPI` package -> crate mapping for the rewrite capability.
     CrateMap,
+    /// Create a new GitHub repository in an allowlisted organisation (worker-side; no Pod).
+    RepoCreate,
     /// Rewrite parity: `OpenAPI` contract diff.
     ParityOpenapi,
     /// Rewrite parity: database schema diff.
@@ -68,6 +70,7 @@ impl JobKind {
             Self::GithubOp => "github_op",
             Self::DependencyUpgrade => "dependency_upgrade",
             Self::CrateMap => "crate_map",
+            Self::RepoCreate => "repo_create",
             Self::ParityOpenapi => "parity_openapi",
             Self::ParitySchema => "parity_schema",
             Self::ParityBehaviour => "parity_behaviour",
@@ -94,6 +97,7 @@ impl JobKind {
             "github_op" => Self::GithubOp,
             "dependency_upgrade" => Self::DependencyUpgrade,
             "crate_map" => Self::CrateMap,
+            "repo_create" => Self::RepoCreate,
             "parity_openapi" => Self::ParityOpenapi,
             "parity_schema" => Self::ParitySchema,
             "parity_behaviour" => Self::ParityBehaviour,
@@ -323,6 +327,27 @@ pub struct JobInput {
     /// revision they were written against. Only `evaluate` may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluate: Option<EvaluateSpec>,
+    /// The repository to create for `repo_create`. Only `repo_create` may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_create: Option<RepoCreateSpec>,
+}
+
+/// The `repo_create` settings: a new repository in an allowlisted organisation.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepoCreateSpec {
+    /// `org/name`; the organisation must be listed in `CODING_CREATE_ORGS`.
+    pub repo: String,
+    /// Whether the new repository is private; default true.
+    #[serde(default = "default_true")]
+    pub private: bool,
+    /// Optional GitHub description (at most 350 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// The `evaluate` kind's options. `changes` are applied to an ephemeral copy of the workspace
@@ -833,6 +858,39 @@ impl JobInput {
             )));
         }
         self.validate_shape()?;
+        if kind == JobKind::RepoCreate {
+            let Some(spec) = &self.repo_create else {
+                return Err(InputError::new(
+                    "kind repo_create requires input.repo_create {repo, private?, description?}",
+                ));
+            };
+            validate_repo_shape("input.repo_create.repo", &spec.repo)?;
+            if self.source.is_some()
+                || !self.sources.is_empty()
+                || self.image.is_some()
+                || self.output.is_some()
+                || self.read.is_some()
+                || self.parity.is_some()
+                || self.evaluate.is_some()
+            {
+                return Err(InputError::new(
+                    "kind repo_create creates an empty repository: it must not carry a source, \
+                     image, output, read, parity or evaluate field",
+                ));
+            }
+            if let Some(description) = &spec.description
+                && (description.trim().is_empty() || description.len() > 350)
+            {
+                return Err(InputError::new(
+                    "input.repo_create.description must be 1..=350 bytes after trimming",
+                ));
+            }
+        } else if self.repo_create.is_some() {
+            return Err(InputError::new(format!(
+                "kind {} must not set input.repo_create; only repo_create creates a repository",
+                kind.as_str()
+            )));
+        }
         if kind == JobKind::ImageScan {
             match &self.image {
                 Some(image) => validate_image_ref(image)?,
@@ -1353,6 +1411,7 @@ mod tests {
             read: None,
             options: JobOptions::default(),
             evaluate: None,
+            repo_create: None,
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -1375,6 +1434,7 @@ mod tests {
             read: None,
             options: JobOptions::default(),
             evaluate: None,
+            repo_create: None,
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -1605,6 +1665,7 @@ mod tests {
                 read: None,
                 options: JobOptions::default(),
                 evaluate: None,
+                repo_create: None,
                 profile: Profile::Rust,
                 output: None,
                 parity: None,
@@ -1628,6 +1689,7 @@ mod tests {
             read: None,
             options: JobOptions::default(),
             evaluate: None,
+            repo_create: None,
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -1660,6 +1722,7 @@ mod tests {
             read: None,
             options: JobOptions::default(),
             evaluate: None,
+            repo_create: None,
             profile: Profile::Rust,
             output: output_spec,
             parity: None,
@@ -1818,6 +1881,7 @@ mod tests {
             read: None,
             options: JobOptions::default(),
             evaluate: None,
+            repo_create: None,
             profile: Profile::Rust,
             output: None,
             parity: spec,
@@ -1987,6 +2051,7 @@ mod tests {
             read: None,
             options: JobOptions::default(),
             evaluate: None,
+            repo_create: None,
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -2065,6 +2130,7 @@ mod tests {
             read: None,
             options: JobOptions::default(),
             evaluate: None,
+            repo_create: None,
             profile: Profile::Rust,
             output: None,
             parity: None,

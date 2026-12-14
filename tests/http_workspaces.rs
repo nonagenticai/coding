@@ -89,6 +89,7 @@ fn state_for(pool: &PgPool) -> AppState {
         default_tenant: None,
         output_repos: Vec::new(),
         github_app: None,
+        create_orgs: Vec::new(),
     }
 }
 

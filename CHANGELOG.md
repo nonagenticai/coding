@@ -23,6 +23,9 @@ All notable changes to this project are documented here. The format follows
   `GET /api/openapi.json` (one handler, two paths), so callers fetching the spec from the docs
   location get JSON without a bearer. ARCHITECTURE's HTTP surface also drops the invented
   `/ready` route (the real one is `/api/health/ready`).
+- `kind: repo_create` creates a GitHub repository with `auto_init: true` in an organisation
+  listed in `CODING_CREATE_ORGS` (separate from `CODING_OUTPUT_REPOS`) and returns `{repo, url,
+  default_branch, commit}`; worker-side, no Pod.
 - Workspace-backed jobs: `source: {kind: workspace, id}` snapshots the workspace's current
   revision into the upload transport at claim time and reports `workspaces: [{id, revision}]` on
   the result — no runner-image change. New `kind: evaluate` trials `input.evaluate.changes`

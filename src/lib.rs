@@ -12,6 +12,7 @@ pub mod error;
 pub mod github_app;
 pub mod parity;
 pub mod read;
+pub mod repo_create;
 pub mod routes;
 pub mod runner;
 pub mod sandbox;
@@ -47,6 +48,9 @@ pub struct AppState {
     /// The GitHub App, when configured. Used by workspace git import (and later reads); `None`
     /// leaves upload/inline paths working and git import answered `workspace_git_not_configured`.
     pub github_app: Option<std::sync::Arc<crate::github_app::GitHubApp>>,
+    /// `CODING_CREATE_ORGS`: organisations a `repo_create` job may create repositories in. Never
+    /// implied by `CODING_OUTPUT_REPOS`.
+    pub create_orgs: Vec<String>,
 }
 
 /// Document-level `OpenAPI` metadata. `info` (title, version, description) comes from

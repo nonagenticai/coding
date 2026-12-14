@@ -37,6 +37,7 @@ use crate::workspace_store;
         (status = 404, description = "Referenced source or workspace not found"),
     )
 )]
+#[allow(clippy::too_many_lines)] // reason: one linear validation sequence; the order is the contract.
 pub async fn create_job(
     State(state): State<AppState>,
     tenant: TenantId,
@@ -70,6 +71,30 @@ pub async fn create_job(
     }
     if let Err(error) = req.input.validate(req.kind) {
         return invalid_input(error);
+    }
+    // Repository creation is allowlisted by organisation, separately from the delivery/read
+    // repository list: creating a repo is a different authority from writing into one.
+    if req.kind == JobKind::RepoCreate {
+        let org = req
+            .input
+            .repo_create
+            .as_ref()
+            .and_then(|spec| spec.repo.split_once('/'))
+            .map_or("", |(org, _)| org);
+        if !state
+            .create_orgs
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(org))
+        {
+            return AppError::coded(
+                StatusCode::BAD_REQUEST,
+                "create_org_not_allowed",
+                format!(
+                    "organisation {org:?} is not on CODING_CREATE_ORGS; a repo_create job may                      only create repositories in an allowlisted organisation"
+                ),
+            )
+            .into_response();
+        }
     }
     // A read is refused at the earliest point that can answer without a Pod: the repository must
     // be on the same allowlist a delivery writes to. The worker checks it again at claim time.
