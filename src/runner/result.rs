@@ -330,6 +330,22 @@ pub struct CacheStats {
 }
 
 /// The value inside the final `{"coding_result": …}` line.
+/// One file a mutating job changed. The caller decodes `data` (gzip, then base64) and applies
+/// it through `POST /api/workspaces/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChangedFile {
+    /// Path relative to the source root.
+    pub path: String,
+    /// sha256 of the uncompressed bytes, so the caller can verify before applying.
+    pub sha256: String,
+    /// Size of the uncompressed bytes.
+    pub size: u64,
+    /// Always `gzip+base64`.
+    pub encoding: &'static str,
+    /// gzip-compressed bytes, base64-encoded (no line breaks).
+    pub data: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RunnerResult {
     /// The verdict.
@@ -368,6 +384,12 @@ pub struct RunnerResult {
     /// a job carries several reports and overflows.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sboms: Vec<SbomReport>,
+    /// Files a mutating job (`format`, `lock`) changed in the tree, each gzip-compressed and
+    /// base64-encoded so the whole result stays inside [`RESULT_LINE_BUDGET`]. Empty for every
+    /// other kind. Bounded at construction: a job whose changes do not fit fails its check rather
+    /// than returning a partial file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<ChangedFile>,
     /// Log-read metadata.
     pub log: LogInfo,
 }
@@ -386,6 +408,7 @@ impl RunnerResult {
             parity: None,
             crate_maps: Vec::new(),
             sboms: Vec::new(),
+            files: Vec::new(),
             log: LogInfo { truncated: false },
         }
     }
@@ -408,6 +431,13 @@ impl RunnerResult {
     #[must_use]
     pub fn with_crate_maps(mut self, crate_maps: Vec<CrateMapReport>) -> Self {
         self.crate_maps = crate_maps;
+        self
+    }
+
+    /// Attach the changed files of a mutating job.
+    #[must_use]
+    pub fn with_files(mut self, files: Vec<ChangedFile>) -> Self {
+        self.files = files;
         self
     }
 

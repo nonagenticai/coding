@@ -801,6 +801,7 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::DependencyUpgradeNotEnabled
         | SandboxError::SbomNotEnabled
         | SandboxError::ImageScanNotEnabled
+        | SandboxError::MutateNotEnabled
         | SandboxError::OptionsNotEnabled => ("sandbox_not_configured", false),
         SandboxError::Manifest(_) | SandboxError::SpecTooLarge { .. } => {
             ("invalid_job_spec", false)

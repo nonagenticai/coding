@@ -214,6 +214,8 @@ pub async fn run_in_with(
                 | JobKind::DependencyUpgrade
                 | JobKind::Sbom
                 | JobKind::ImageScan
+                | JobKind::Format
+                | JobKind::Lock
         ) && plan(unit.profile, spec.kind).is_none()
         {
             return RunnerResult::new(
@@ -397,6 +399,69 @@ pub async fn run_in_with(
         }
         if summaries.is_empty() {
             // A report kind with no tree at all has nothing to report on: never an empty pass.
+            result.status = Status::Unsupported;
+            result.summary = format!(
+                "kind {} needs a source tree and this job carried none",
+                spec.kind.as_str()
+            );
+            return result;
+        }
+        result.summary = summaries.join("; ");
+        return result;
+    }
+
+    // The mutating kinds (`format`, `lock`) run BEFORE the profile-marker gate and detect their
+    // ecosystem from the tree, like the report kinds: the result carries the changed files as
+    // gzip+base64 for the caller to apply to its workspace.
+    if matches!(spec.kind, JobKind::Format | JobKind::Lock) {
+        let mut summaries: Vec<String> = Vec::new();
+        for unit in &units {
+            if unit.source.is_none() {
+                continue;
+            }
+            let target_dir = target_dir_for(&unit.dir);
+            match crate::runner::mutate::run_unit(
+                tools,
+                spec.kind,
+                &unit.dir,
+                unit.name,
+                &target_dir,
+                deadline,
+                cancel,
+            )
+            .await
+            {
+                crate::runner::mutate::Outcome::Changed {
+                    checks,
+                    files,
+                    summary,
+                    status,
+                } => {
+                    result.checks.extend(checks);
+                    result.files.extend(files);
+                    if status != Status::Succeeded {
+                        result.status = status;
+                    }
+                    summaries.push(summary);
+                }
+                crate::runner::mutate::Outcome::Unsupported(summary) => {
+                    result.status = Status::Unsupported;
+                    result.summary = summary;
+                    return result;
+                }
+                crate::runner::mutate::Outcome::TimedOut(summary) => {
+                    result.status = Status::Timeout;
+                    result.summary = summary;
+                    return result;
+                }
+                crate::runner::mutate::Outcome::Cancelled(summary) => {
+                    result.status = Status::Cancelled;
+                    result.summary = summary;
+                    return result;
+                }
+            }
+        }
+        if summaries.is_empty() {
             result.status = Status::Unsupported;
             result.summary = format!(
                 "kind {} needs a source tree and this job carried none",

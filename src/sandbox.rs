@@ -67,6 +67,10 @@ pub const SBOM_ENV: &str = "CODING_RUNNER_SBOM";
 /// `image_scan` kind scans container image references with. Off unless set, same refusal as
 /// [`CRATE_MAP_ENV`].
 pub const IMAGE_SCAN_ENV: &str = "CODING_RUNNER_IMAGE_SCAN";
+/// `CODING_RUNNER_MUTATE`: whether the pinned runner image implements the mutating kinds
+/// (`format`, `lock`) and returns changed files in the result. Off unless set, same refusal as
+/// [`CRATE_MAP_ENV`]: an older runner would answer the kind `unsupported` from inside the Pod.
+pub const MUTATE_ENV: &str = "CODING_RUNNER_MUTATE";
 /// `CODING_RUNNER_OPTIONS`: whether the pinned runner image understands `input.options`
 /// (the lightweight check). Off unless set: an older runner denies the unknown field, which a
 /// hook reads as a request error.
@@ -240,6 +244,12 @@ pub enum SandboxError {
          when it does)"
     )]
     ImageScanNotEnabled,
+    /// The job asks for `format` or `lock` and the pinned runner image does not implement them.
+    #[error(
+        "this worker's runner image does not implement the mutating kinds (set {MUTATE_ENV}=1 \
+         when it does)"
+    )]
+    MutateNotEnabled,
     /// The job carries `input.options` and the pinned runner image predates the field.
     #[error(
         "this worker's runner image does not understand input.options (set {OPTIONS_ENV}=1 when \
@@ -322,6 +332,9 @@ pub struct SandboxConfig {
     pub sbom: bool,
     /// Whether that image carries `trivy`. `false` unless `CODING_RUNNER_IMAGE_SCAN` says so.
     pub image_scan: bool,
+    /// Whether that image implements the mutating `format`/`lock` kinds. `false` unless
+    /// `CODING_RUNNER_MUTATE` says so.
+    pub mutate: bool,
     /// Whether that image understands `input.options`. `false` unless `CODING_RUNNER_OPTIONS`
     /// says so.
     pub options: bool,
@@ -402,6 +415,7 @@ impl SandboxConfig {
         let dependency_upgrade = flag_from(get(DEPENDENCY_UPGRADE_ENV).as_deref());
         let sbom = flag_from(get(SBOM_ENV).as_deref());
         let image_scan = flag_from(get(IMAGE_SCAN_ENV).as_deref());
+        let mutate = flag_from(get(MUTATE_ENV).as_deref());
         let options = flag_from(get(OPTIONS_ENV).as_deref());
 
         let api_url = if let Some(url) = get(API_URL_ENV) {
@@ -523,6 +537,7 @@ impl SandboxConfig {
             dependency_upgrade,
             sbom,
             image_scan,
+            mutate,
             options,
             runtime_class,
             runtime_class_large,
@@ -997,6 +1012,9 @@ impl Sandbox {
         }
         if kind == JobKind::ImageScan && !self.config.image_scan {
             return Err(SandboxError::ImageScanNotEnabled);
+        }
+        if matches!(kind, JobKind::Format | JobKind::Lock) && !self.config.mutate {
+            return Err(SandboxError::MutateNotEnabled);
         }
         if !self.config.options
             && spec_json

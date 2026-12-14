@@ -34,6 +34,7 @@ built for.
 | `CODING_RUNNER_SCAN`, `CODING_RUNNER_ANALYZE` | worker | `1` enables the `scan`/`analyze` kinds |
 | `CODING_RUNNER_OPTIONS` | worker | `1` enables `input.options` |
 | `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN` | worker | each `1` enables its report kind; all off by default |
+| `CODING_RUNNER_MUTATE` | worker | `1` enables the mutating `format`/`lock` kinds (return changed files); off by default |
 | `CODING_KATA_RUNTIME_CLASS` | worker | `coding-kata` |
 | `CODING_KATA_RUNTIME_CLASS_LARGE` | worker | RuntimeClass for `build`/`test`/`check`/`lint`, whose VM boots at its tier's memory (`coding-kata-large`). Unset → falls back to `CODING_KATA_RUNTIME_CLASS` |
 | `CODING_RUNS_PULL_SECRET` | worker | image pull secret name, when the registry needs one |

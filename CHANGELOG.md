@@ -19,6 +19,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `format` and `lock` job kinds: a formatter (`cargo fmt`, `ruff format`) and a lockfile
+  resolver (`cargo update`, `uv lock`) that return every changed file gzip+base64 in
+  `result.files` for the caller to apply to a workspace. Gated on the runner image's
+  `CODING_RUNNER_MUTATE` flag.
 - `GET /docs/openapi.json` serves the same unauthenticated OpenAPI document as
   `GET /api/openapi.json` (one handler, two paths), so callers fetching the spec from the docs
   location get JSON without a bearer. ARCHITECTURE's HTTP surface also drops the invented
