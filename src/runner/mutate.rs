@@ -106,8 +106,10 @@ pub async fn run_unit(
             (crate::domain::JobKind::Lock, Ecosystem::Rust) => (
                 LOCK_CHECK,
                 tools.cargo,
-                // No `--locked`: resolving the manifests and writing the lockfile is the job.
-                vec!["metadata", "--format-version", "1"],
+                // `cargo update` reconciles Cargo.lock with the manifests within their
+                // constraints; its output is small (Mode::Capture buffers stdout, and
+                // `cargo metadata` prints a multi-megabyte JSON document for a large workspace).
+                vec!["update"],
                 Vec::new(),
             ),
             (crate::domain::JobKind::Lock, Ecosystem::Python) => {
