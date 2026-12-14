@@ -16,11 +16,12 @@ use utoipa::ToSchema;
 
 use crate::AppState;
 use crate::domain::{
-    CreateJobRequest, ErrorBody, ErrorDetail, InputError, Job, JobKind, JobStatusRequest,
+    CreateJobRequest, ErrorBody, ErrorDetail, InputError, Job, JobKind, JobStatusRequest, Source,
 };
 use crate::error::AppError;
 use crate::store;
 use crate::tenant::{TenantHeader, TenantId};
+use crate::workspace_store;
 
 /// Create a job.
 #[utoipa::path(
@@ -33,7 +34,7 @@ use crate::tenant::{TenantHeader, TenantId};
         (status = 202, description = "Job accepted", body = Job),
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Missing or invalid tenant"),
-        (status = 404, description = "Referenced workspace not found"),
+        (status = 404, description = "Referenced source or workspace not found"),
     )
 )]
 pub async fn create_job(
@@ -51,6 +52,21 @@ pub async fn create_job(
     if req.timeout_seconds == 0 || req.timeout_seconds > 86_400 {
         return AppError::BadRequest("timeout_seconds must be between 1 and 86400".into())
             .into_response();
+    }
+    if matches!(
+        req.kind,
+        JobKind::ParitySchema | JobKind::ParityBehaviour | JobKind::ParityPerf
+    ) {
+        return AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "unsupported_job_kind",
+            format!(
+                "kind {} is not implemented: parity_openapi is the only parity kind this \
+                 service runs",
+                req.kind.as_str()
+            ),
+        )
+        .into_response();
     }
     if let Err(error) = req.input.validate(req.kind) {
         return invalid_input(error);
@@ -82,6 +98,22 @@ pub async fn create_job(
             Err(error) => return error.into_response(),
         }
     }
+    // The same rule for a workspace source: a foreign or missing workspace is a 404 before a row
+    // exists, never a 202 that the worker refuses at claim time.
+    for id in req.input.workspace_source_ids() {
+        match workspace_store::exists(&state.pool, tenant.as_str(), id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return AppError::coded(
+                    StatusCode::NOT_FOUND,
+                    "workspace_not_found",
+                    format!("workspace {id}"),
+                )
+                .into_response();
+            }
+            Err(error) => return error.into_response(),
+        }
+    }
     // `JobInput` is a closed shape of strings, integers and vectors, so this cannot fail; it is
     // still handled rather than unwrapped because a panic in a handler is a dropped connection.
     let input = match serde_json::to_value(&req.input) {
@@ -91,11 +123,17 @@ pub async fn create_job(
             return AppError::BadRequest("input is not serializable".into()).into_response();
         }
     };
+    // The jobs column mirrors a single workspace source for observability; the source itself is
+    // the contract (`input.source: {"kind": "workspace", "id": …}`).
+    let workspace_id = match &req.input.source {
+        Some(Source::Workspace { id }) => Some(id.clone()),
+        _ => None,
+    };
     match store::create_job(
         &state.pool,
         tenant.as_str(),
         req.kind,
-        req.workspace_id.as_deref(),
+        workspace_id.as_deref(),
         &input,
         req.idempotency_key.as_deref(),
         req.timeout_seconds,

@@ -23,6 +23,8 @@ use coding::domain::JobKind;
 use coding::github_app::GitHubApp;
 use coding::source_archive::{self, PackFile};
 use coding::store::{self, JobClaim, LeaseOwner};
+use coding::workspace::{EditOp, Tree as WorkspaceTree, TreeFile};
+use coding::workspace_store::{self, NewWorkspaceBase};
 
 const TENANT: &str = "deliver-test";
 const REPO: &str = "fixture/deliver";
@@ -120,6 +122,11 @@ struct StubInner {
     requests: usize,
     /// Every tree POST body, so the overlay (`base_tree` + changed entries) is provable.
     tree_bodies: Vec<Value>,
+    /// The base tree listing returned for a workspace delivery's full-tree sync.
+    base_tree_listing: Vec<Value>,
+    /// Every commit POST body and pull POST body.
+    commit_bodies: Vec<Value>,
+    pull_bodies: Vec<Value>,
 }
 
 async fn serve(stub: Stub) -> String {
@@ -155,6 +162,15 @@ async fn api(State(stub): State<Stub>, request: Request) -> Response {
     if method == Method::POST && path == format!("{base}/git/blobs") {
         return blob(&stub).await;
     }
+    if method == Method::GET && path == format!("{base}/git/trees/base-tree-sha") {
+        let inner = stub.inner.lock().expect("stub lock");
+        return Json(json!({
+            "sha": "base-tree-sha",
+            "tree": inner.base_tree_listing,
+            "truncated": false,
+        }))
+        .into_response();
+    }
     if method == Method::POST && path == format!("{base}/git/trees") {
         let bytes = axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024)
             .await
@@ -164,6 +180,15 @@ async fn api(State(stub): State<Stub>, request: Request) -> Response {
         return Json(json!({"sha": "tree-sha"})).into_response();
     }
     if method == Method::POST && path == format!("{base}/git/commits") {
+        let bytes = axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        stub.inner
+            .lock()
+            .expect("stub lock")
+            .commit_bodies
+            .push(body);
         return Json(json!({"sha": "head-sha"})).into_response();
     }
     if method == Method::POST && path == format!("{base}/git/refs") {
@@ -187,6 +212,10 @@ async fn api(State(stub): State<Stub>, request: Request) -> Response {
         return Json(json!({"object": {"sha": "head-sha"}})).into_response();
     }
     if path == format!("{base}/pulls") {
+        let bytes = axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let mut inner = stub.inner.lock().expect("stub lock");
         if method == Method::GET {
             inner.pull_gets += 1;
@@ -197,6 +226,7 @@ async fn api(State(stub): State<Stub>, request: Request) -> Response {
             .into_response();
         }
         inner.pull_posts += 1;
+        inner.pull_bodies.push(body);
         inner.pull_number = Some(7);
         return (
             StatusCode::CREATED,
@@ -440,6 +470,142 @@ async fn an_off_allowlist_repo_writes_nothing() {
     assert_eq!(error.code, "output_repo_not_allowed");
     let requests = stub.inner.lock().expect("stub lock").requests;
     assert_eq!(requests, 0, "no GitHub request may precede the refusal");
+
+    db.finish().await;
+}
+
+fn workspace_claim(workspace_id: &str) -> JobClaim {
+    JobClaim {
+        id: JOB_ID.to_owned(),
+        tenant_id: TENANT.to_owned(),
+        kind: JobKind::GithubOp,
+        workspace_id: Some(workspace_id.to_owned()),
+        input: json!({
+            "source": {"kind": "workspace", "id": workspace_id},
+            "output": {
+                "repo": REPO,
+                "base": "main",
+                "branch_prefix": "coding/deliver",
+                "branch": "coding/deliver/lane-1",
+                "title": "Deliver the workspace",
+                "body": "Body",
+                "commit_message": "sync the workspace",
+                "draft": true,
+            },
+        }),
+        timeout_seconds: 60,
+        attempts: 1,
+        lease_owner: LeaseOwner::new("test-worker/unit"),
+    }
+}
+
+/// DL.5: a workspace delivery is a full-tree sync against the target base — unchanged files are
+/// not re-uploaded, vanished paths become `sha: null` deletions — and an explicit branch is
+/// reused across deliveries (one branch, one PR).
+#[tokio::test]
+async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
+    let db = TestDb::new().await;
+    let stub = Stub::default();
+    stub.inner.lock().expect("stub lock").base_tree_listing = vec![
+        json!({"path": "keep.txt", "sha": coding::deliver::git_blob_sha1(b"keep\n"), "mode": "100644", "type": "blob"}),
+        json!({"path": "old.txt", "sha": coding::deliver::git_blob_sha1(b"old\n"), "mode": "100644", "type": "blob"}),
+    ];
+    let api = serve(stub.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
+    let allow = vec![REPO.to_owned()];
+
+    let tree: WorkspaceTree = [
+        (
+            "keep.txt".to_owned(),
+            TreeFile {
+                data: b"keep\n".to_vec(),
+                executable: false,
+            },
+        ),
+        (
+            "new.txt".to_owned(),
+            TreeFile {
+                data: b"v1\n".to_vec(),
+                executable: false,
+            },
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let workspace = workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        NewWorkspaceBase {
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
+        },
+        &tree,
+    )
+    .await
+    .expect("create workspace");
+
+    let claim = workspace_claim(&workspace.id);
+    let first = execute_with_allowlist(&db.pool, Some(&app), claim.clone(), &allow)
+        .await
+        .expect("the first workspace delivery succeeds");
+    assert_eq!(first["pr_number"], 7);
+    assert_eq!(first["branch"], "coding/deliver/lane-1");
+    assert_eq!(first["workspaces"][0]["revision"], 1);
+
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        let body = inner.tree_bodies.first().expect("one tree POST");
+        assert_eq!(body["base_tree"], "base-tree-sha");
+        let entries = body["tree"].as_array().expect("entries");
+        let paths: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, vec!["old.txt", "new.txt"], "keep.txt is unchanged");
+        let deletion = entries
+            .iter()
+            .find(|entry| entry["path"] == "old.txt")
+            .unwrap();
+        assert!(deletion["sha"].is_null(), "{deletion}");
+        let added = entries
+            .iter()
+            .find(|entry| entry["path"] == "new.txt")
+            .unwrap();
+        assert!(added["sha"].as_str().unwrap().starts_with("blob-"));
+        assert_eq!(inner.commit_bodies[0]["message"], "sync the workspace");
+        assert_eq!(inner.pull_bodies[0]["draft"], true);
+        assert_eq!(inner.pull_bodies[0]["head"], "coding/deliver/lane-1");
+    }
+
+    // A second delivery on the same explicit branch after an edit reuses the branch and PR.
+    workspace_store::apply(
+        &db.pool,
+        TENANT,
+        &workspace.id,
+        Some(1),
+        &[EditOp::Write {
+            path: "new.txt".to_owned(),
+            text: Some("v2\n".to_owned()),
+            base64: None,
+            executable: None,
+        }],
+    )
+    .await
+    .expect("edit workspace");
+    let second = execute_with_allowlist(&db.pool, Some(&app), claim, &allow)
+        .await
+        .expect("the second workspace delivery succeeds");
+    assert_eq!(second["pr_number"], 7);
+    assert_eq!(second["workspaces"][0]["revision"], 2);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert_eq!(inner.ref_updates, 1, "the existing branch was moved");
+        assert_eq!(inner.pull_posts, 1, "no second PR was opened");
+        assert_eq!(inner.tree_bodies.len(), 2);
+    }
 
     db.finish().await;
 }

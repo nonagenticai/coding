@@ -292,6 +292,9 @@ pub fn validate_source(source: &Source) -> Result<(), String> {
             }
             Ok(())
         }
+        Source::Workspace { .. } => {
+            Err("a workspace source is resolved by the worker before a runner sees it".to_owned())
+        }
     }
 }
 
@@ -339,7 +342,7 @@ pub fn file_count(source: &Source) -> usize {
     match source {
         Source::Inline { files } => files.len(),
         // The archive's real count is known only after it is fetched; `exec` fills it in.
-        Source::Git { .. } | Source::Upload { .. } => 0,
+        Source::Git { .. } | Source::Upload { .. } | Source::Workspace { .. } => 0,
     }
 }
 
@@ -348,7 +351,7 @@ pub fn file_count(source: &Source) -> usize {
 pub fn first_inline_file(source: &Source) -> Option<&InlineFile> {
     match source {
         Source::Inline { files } => files.first(),
-        Source::Git { .. } | Source::Upload { .. } => None,
+        Source::Git { .. } | Source::Upload { .. } | Source::Workspace { .. } => None,
     }
 }
 

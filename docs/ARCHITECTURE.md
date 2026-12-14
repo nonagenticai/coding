@@ -28,7 +28,8 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
 
 ## Contracts
 
-- `JobKind`: `test`, `lint`, `build`, `check`, `scan`, `analyze`, `github_op` (worker-side
+- `JobKind`: `test`, `lint`, `build`, `check`, `evaluate` (trial edits against a workspace,
+  worker-side overlay + existing check plan), `scan`, `analyze`, `github_op` (worker-side
   delivery, no Pod), `parity_openapi` (in-Pod document comparison), `crate_map` (a Python tree's
   direct `PyPI` dependencies mapped to Rust crates from the compiled-in table, with unknown names
   reported `unmapped` and a tree without `uv.lock` answered `unsupported`), and
@@ -41,7 +42,11 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
 - `JobInput`: exactly one of `source` (single) or `sources` (1–8 named sources, each with its own
   `profile`); both together or neither is a 422 `invalid_job_input`.
 - `Source`: `inline` (paths + content, 48 KiB summed), `git` (url, ref, depth), `upload`
-  (`POST /api/sources` first — server fills url/token/sha256; a client-supplied one is refused).
+  (`POST /api/sources` first — server fills url/token/sha256; a client-supplied one is refused),
+  `workspace` (`{"kind": "workspace", "id": …}`; the worker snapshots the workspace's current
+  revision into the upload transport at claim time and reports `workspaces: [{id, revision}]` on
+  the result). `parity_schema`, `parity_behaviour` and `parity_perf` are refused at create
+  (`400 unsupported_job_kind`) until implemented.
 - `Profile`: `rust` (default, omitted on the wire) | `python`.
 
 ## Runner plans
@@ -196,6 +201,34 @@ creation tree is kept as `workspace_base_files` for `/diff`.
 
 Workspace routes are a static-path `POST` with JSON body on purpose: conveyor's external action
 engine cannot template a path and sends no body on a GET.
+
+### Jobs on a workspace
+
+A job whose source is `{"kind": "workspace", "id": …}` resolves the workspace at **claim time**:
+the worker loads a consistent snapshot (row lock `FOR SHARE`), packs it as a gzip tar, stores it
+as an ordinary source upload, and fills the fetch URL/token/hash exactly like a client upload.
+The runner image and its capability flags are unchanged; the job result gains
+`workspaces: [{id, revision}]` so a caller can detect a concurrent edit.
+
+`kind: evaluate` trials proposed edits against a workspace without mutating it. Its input is
+`source: {kind: workspace, id}`, plus `evaluate: {changes: [edit ops], expected_revision?,
+profile?}`. The worker applies `changes` to an in-memory copy (the same op engine as
+`/api/workspaces/apply`), packs the overlay, and sends the Pod an ordinary **check** spec for the
+profile (`Cargo.toml` → rust, else `pyproject.toml` → python). The result merges `diff` (unified
+diff + stats of the trial edits) and `changes` (per-op outcomes) onto the check result; the
+workspace revision never changes. A stale `expected_revision` fails with `revision_conflict`.
+
+### Delivery from a workspace
+
+`github_op` accepts a workspace source. For a workspace it performs a **full-tree sync**: it
+compares the workspace against the target base tree (git blob SHA-1), uploads only changed/added
+files, and emits `sha: null` tree entries for base paths the workspace no longer carries. Upload
+and inline sources keep the original overlay behaviour. `output` adds `branch` (explicit branch
+under `branch_prefix`, reused across deliveries so one branch/PR serves a lane),
+`commit_message` and `draft`.
+
+Untouched workspaces are reaped by the worker after `CODING_WORKSPACE_RETENTION_SECONDS`
+(default 7 days) unless a queued or running job references them; orphaned blobs go with them.
 
 ## Module map
 

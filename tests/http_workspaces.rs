@@ -556,3 +556,88 @@ async fn git_import_without_an_app_is_a_typed_unavailable() {
     );
     db.finish().await;
 }
+
+#[tokio::test]
+async fn jobs_accept_a_workspace_source_and_reject_foreign_or_stub_kinds() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+
+    // A workspace-below job is accepted, and the workspace id mirrors into jobs.workspace_id.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/jobs",
+        json!({
+            "kind": "check",
+            "input": {"source": {"kind": "workspace", "id": id}},
+            "idempotency_key": "ws-job-1"
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let job = body_json(resp).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+    assert_eq!(job["workspace_id"], id);
+
+    // The same workspace id is 404 to another tenant before any row exists.
+    let resp = post_json(
+        &state,
+        OTHER_TENANT,
+        "/api/jobs",
+        json!({"kind": "check", "input": {"source": {"kind": "workspace", "id": id}}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "workspace_not_found"
+    );
+
+    // Evaluate requires a workspace source and an evaluate object.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/jobs",
+        json!({
+            "kind": "evaluate",
+            "input": {"source": {"kind": "workspace", "id": id}, "evaluate": {}}
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/jobs",
+        json!({
+            "kind": "evaluate",
+            "input": {
+                "source": {"kind": "inline", "files": [{"path": "a.txt", "text": "x"}]},
+                "evaluate": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["error"]["code"], "invalid_job_input");
+
+    // The three unimplemented parity kinds are refused at create, not accepted as unsupported jobs.
+    for kind in ["parity_schema", "parity_behaviour", "parity_perf"] {
+        let resp = post_json(
+            &state,
+            TENANT,
+            "/api/jobs",
+            json!({"kind": kind, "input": {"sources": []}}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{kind}");
+        assert_eq!(
+            body_json(resp).await["error"]["code"],
+            "unsupported_job_kind",
+            "{kind}"
+        );
+    }
+    db.finish().await;
+}

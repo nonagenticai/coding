@@ -8,6 +8,7 @@
 //! own caps bound the tree. The delivery is an overlay: the tree POST names the base commit's
 //! tree as `base_tree` and only the files this job changes, so every other file is preserved.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -20,6 +21,8 @@ use crate::domain::{InlineFile, JobError, JobInput, JobKind, Source};
 use crate::github_app::GitHubApp;
 use crate::source_archive;
 use crate::store::JobClaim;
+use crate::workspace::Tree as WorkspaceTree;
+use crate::workspace_store;
 
 /// The repositories a delivery may write to. Unset or empty is a configuration error, never a
 /// silent "allow all": the worker is the one holding the write token.
@@ -27,6 +30,9 @@ const OUTPUT_REPOS_ENV: &str = "CODING_OUTPUT_REPOS";
 /// A delivery is bounded well below the archive caps: every file is one GitHub blob request, so
 /// the count is the API budget, not just the disk.
 const MAX_DELIVER_FILES: usize = 2_000;
+/// A workspace delivery may carry a whole repository (workspace cap), and uploads only the files
+/// whose content differs from the target base tree plus explicit deletions.
+const MAX_DELIVER_WORKSPACE_FILES: usize = crate::workspace::MAX_WORKSPACE_FILES;
 /// How many blob uploads are in flight at once. A serial loop is one round trip per file; eight
 /// keeps GitHub's secondary rate limits and the worker's CPU in view while cutting the window by
 /// nearly an order of magnitude.
@@ -90,11 +96,12 @@ pub async fn execute_with_allowlist(
         .output
         .clone()
         .ok_or_else(|| invalid("github_op requires input.output".to_owned()))?;
+    let workspace_source = matches!(input.source, Some(Source::Workspace { .. }));
     match &input.source {
-        Some(Source::Upload { .. } | Source::Inline { .. }) => {}
+        Some(Source::Upload { .. } | Source::Inline { .. } | Source::Workspace { .. }) => {}
         _ => {
             return Err(invalid(
-                "github_op requires an upload or inline source".to_owned(),
+                "github_op requires an upload, inline or workspace source".to_owned(),
             ));
         }
     }
@@ -132,6 +139,7 @@ pub async fn execute_with_allowlist(
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let _cleanup = Cleanup(dir.clone());
+    let mut workspace_usage: Option<Value> = None;
     let manifest = match &input.source {
         Some(Source::Upload { id, .. }) => {
             let blob = fetch_upload(pool, &claim, id).await?;
@@ -148,15 +156,34 @@ pub async fn execute_with_allowlist(
                     .sum(),
             }
         }
+        Some(Source::Workspace { id }) => {
+            let (meta, tree) = workspace_store::load_snapshot(pool, &claim.tenant_id, id)
+                .await
+                .map_err(deliver_app_error)?;
+            materialize_workspace(&dir, &tree)?;
+            workspace_usage = Some(json!({"id": id, "revision": meta.revision}));
+            source_archive::Manifest {
+                files: tree.len(),
+                bytes: tree
+                    .values()
+                    .map(|file| u64::try_from(file.data.len()).unwrap_or(u64::MAX))
+                    .sum(),
+            }
+        }
         _ => return Err(invalid("github_op requires a source tree".to_owned())),
     };
     let files = collect_files(&dir)?;
     if files.is_empty() {
         return Err(invalid("the output archive has no files".to_owned()));
     }
-    if files.len() > MAX_DELIVER_FILES {
+    let max_files = if workspace_source {
+        MAX_DELIVER_WORKSPACE_FILES
+    } else {
+        MAX_DELIVER_FILES
+    };
+    if files.len() > max_files {
         return Err(invalid(format!(
-            "the output archive has {} files, over the {MAX_DELIVER_FILES}-file delivery cap",
+            "the output archive has {} files, over the {max_files}-file delivery cap",
             files.len()
         )));
     }
@@ -248,10 +275,91 @@ pub async fn execute_with_allowlist(
         .ok_or_else(|| invalid(format!("base commit {base_sha} has no tree")))?
         .to_owned();
 
+    // A workspace delivery is a full-tree sync: compare against the target base tree so only
+    // added/modified files are uploaded, and delete base paths the workspace no longer carries.
+    // Upload/inline sources keep the original overlay semantics (every file they carry).
+    let mut files = files;
+    let mut deletion_entries: Vec<Value> = Vec::new();
+    if workspace_source {
+        ensure_time(deadline)?;
+        let tree_path = format!("/repos/{repo}/git/trees/{base_tree}?recursive=1");
+        let base_tree_response =
+            github(&client, &api, &token, Method::GET, &tree_path, None).await?;
+        if !base_tree_response.status.is_success() {
+            return Err(github_failed(
+                base_tree_response.status,
+                &base_tree_response.body,
+                &tree_path,
+            ));
+        }
+        if base_tree_response.body["truncated"]
+            .as_bool()
+            .unwrap_or(false)
+        {
+            return Err(JobError {
+                code: "output_base_tree_truncated".to_owned(),
+                message: "GitHub truncated the base tree listing; refusing to guess deletions"
+                    .to_owned(),
+                details: None,
+                retryable: false,
+            });
+        }
+        let mut base_entries: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+        if let Some(items) = base_tree_response.body["tree"].as_array() {
+            for item in items {
+                if let (Some(path), Some(sha)) = (item["path"].as_str(), item["sha"].as_str()) {
+                    let mode = item["mode"].as_str().unwrap_or("100644").to_owned();
+                    let kind = item["type"].as_str().unwrap_or("blob").to_owned();
+                    if kind == "blob" || kind == "commit" {
+                        base_entries.insert(path.to_owned(), (sha.to_owned(), mode, kind));
+                    }
+                }
+            }
+        }
+        let mut kept = Vec::with_capacity(files.len());
+        let mut present: BTreeSet<String> = BTreeSet::new();
+        for file in files {
+            present.insert(file.relative.clone());
+            let data = std::fs::read(&file.path)
+                .map_err(|err| invalid(format!("cannot read {}: {err}", file.relative)))?;
+            let sha = git_blob_sha1(&data);
+            let mode = if file.executable { "100755" } else { "100644" };
+            if let Some((base_sha, base_mode, _)) = base_entries.get(&file.relative)
+                && base_sha == &sha
+                && base_mode == mode
+            {
+                continue;
+            }
+            kept.push(file);
+        }
+        for (path, (_, mode, kind)) in &base_entries {
+            if !present.contains(path) {
+                deletion_entries.push(json!({
+                    "path": path,
+                    "mode": mode,
+                    "type": kind,
+                    "sha": Value::Null,
+                }));
+            }
+        }
+        if kept.is_empty() && deletion_entries.is_empty() {
+            return Err(JobError {
+                code: "nothing_to_deliver".to_owned(),
+                message:
+                    "the workspace matches the target base tree; there is no change to deliver"
+                        .to_owned(),
+                details: None,
+                retryable: false,
+            });
+        }
+        files = kept;
+    }
+
     // One blob per file, then one tree, one commit, one branch and one PR. Blobs go out in
     // bounded parallel chunks: the files are independent and each POST is content-addressed, so
     // a repeated request cannot create a different object.
-    let mut entries = Vec::with_capacity(files.len());
+    let mut entries = Vec::with_capacity(files.len() + deletion_entries.len());
+    entries.extend(deletion_entries);
     for chunk in files.chunks(BLOB_CONCURRENCY) {
         ensure_time(deadline)?;
         let mut tasks = Vec::with_capacity(chunk.len());
@@ -328,9 +436,11 @@ pub async fn execute_with_allowlist(
         .ok_or_else(|| invalid("the tree has no sha".to_owned()))?
         .to_owned();
 
-    let message = format!("{}\n\n{}", output.title, output.body)
-        .trim()
-        .to_owned();
+    let message = output.commit_message.clone().unwrap_or_else(|| {
+        format!("{}\n\n{}", output.title, output.body)
+            .trim()
+            .to_owned()
+    });
     let commit = json!({"message": message, "tree": tree_sha, "parents": [base_sha]});
     ensure_time(deadline)?;
     let commit = github(
@@ -354,9 +464,13 @@ pub async fn execute_with_allowlist(
         .ok_or_else(|| invalid("the commit has no sha".to_owned()))?
         .to_owned();
 
-    // The branch: `<prefix>/<job id>`. A lease retry finds it already there; move it to this
+    // The branch: an explicit `output.branch` keeps one branch/PR across iterative deliveries;
+    // otherwise `<prefix>/<job id>`. A lease retry finds it already there; move it to this
     // attempt's commit instead of suffixing a new name, so the PR (and its review) stays put.
-    let branch = format!("{}/{}", output.branch_prefix, claim.id);
+    let branch = output
+        .branch
+        .clone()
+        .unwrap_or_else(|| format!("{}/{}", output.branch_prefix, claim.id));
     ensure_time(deadline)?;
     let ref_path = format!("/repos/{repo}/git/refs");
     let created = github(
@@ -404,15 +518,24 @@ pub async fn execute_with_allowlist(
     ensure_time(deadline)?;
     if let Some((number, url)) = open_pull_request(&client, &api, &token, &pr_path, &head).await? {
         return Ok(delivered(
-            &repo, number, &url, &branch, &head_sha, &manifest,
+            &repo,
+            number,
+            &url,
+            &branch,
+            &head_sha,
+            &manifest,
+            workspace_usage.as_ref(),
         ));
     }
-    let pr_body = json!({
+    let mut pr_body = json!({
         "title": output.title,
         "body": output.body,
         "head": branch,
         "base": output.base,
     });
+    if output.draft {
+        pr_body["draft"] = json!(true);
+    }
     let pr = match github_once(
         &client,
         &api,
@@ -429,7 +552,13 @@ pub async fn execute_with_allowlist(
                 open_pull_request(&client, &api, &token, &pr_path, &head).await?
             {
                 return Ok(delivered(
-                    &repo, number, &url, &branch, &head_sha, &manifest,
+                    &repo,
+                    number,
+                    &url,
+                    &branch,
+                    &head_sha,
+                    &manifest,
+                    workspace_usage.as_ref(),
                 ));
             }
             let retry = github_once(
@@ -452,7 +581,13 @@ pub async fn execute_with_allowlist(
                 open_pull_request(&client, &api, &token, &pr_path, &head).await?
             {
                 return Ok(delivered(
-                    &repo, number, &url, &branch, &head_sha, &manifest,
+                    &repo,
+                    number,
+                    &url,
+                    &branch,
+                    &head_sha,
+                    &manifest,
+                    workspace_usage.as_ref(),
                 ));
             }
             return Err(error);
@@ -463,7 +598,13 @@ pub async fn execute_with_allowlist(
         .ok_or_else(|| invalid("the PR has no number".to_owned()))?;
     let url = pr.body["html_url"].as_str().unwrap_or_default().to_owned();
     Ok(delivered(
-        &repo, number, &url, &branch, &head_sha, &manifest,
+        &repo,
+        number,
+        &url,
+        &branch,
+        &head_sha,
+        &manifest,
+        workspace_usage.as_ref(),
     ))
 }
 
@@ -475,8 +616,9 @@ fn delivered(
     branch: &str,
     head_sha: &str,
     manifest: &source_archive::Manifest,
+    workspace_usage: Option<&Value>,
 ) -> Value {
-    json!({
+    let mut result = json!({
         "status": "succeeded",
         "summary": format!("delivered to PR #{number} in {repo}"),
         "pr_number": number,
@@ -485,7 +627,11 @@ fn delivered(
         "head_sha": head_sha,
         "files": manifest.files,
         "bytes": manifest.bytes,
-    })
+    });
+    if let Some(usage) = workspace_usage {
+        result["workspaces"] = json!([usage]);
+    }
+    result
 }
 
 /// Remove the unpacked tree on every exit path, including an early error.
@@ -592,6 +738,68 @@ fn materialize_inline(dir: &Path, files: &[InlineFile]) -> Result<(), JobError> 
             .map_err(|err| invalid(format!("cannot write {:?}: {err}", file.path)))?;
     }
     Ok(())
+}
+
+/// Write a workspace tree under `dir` with the same layout and executable bits the archive
+/// path produces, so `collect_files` and the GitHub blob loop are shared.
+fn materialize_workspace(dir: &Path, tree: &WorkspaceTree) -> Result<(), JobError> {
+    std::fs::create_dir_all(dir)
+        .map_err(|err| invalid(format!("cannot create {:?}: {err}", dir.display())))?;
+    for (path, file) in tree {
+        let target = dir.join(path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| invalid(format!("cannot create {:?}: {err}", parent.display())))?;
+        }
+        std::fs::write(&target, &file.data)
+            .map_err(|err| invalid(format!("cannot write {path}: {err}")))?;
+        #[cfg(unix)]
+        if file.executable {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    Ok(())
+}
+
+/// The git blob SHA-1 GitHub's tree API uses: sha1("blob <len>\0" + bytes), lowercase hex.
+#[must_use]
+pub fn git_blob_sha1(data: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    use std::fmt::Write as _;
+    let mut hasher = Sha1::new();
+    hasher.update(format!("blob {}\0", data.len()).as_bytes());
+    hasher.update(data);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(40);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Map a workspace-store refusal onto the job error envelope.
+fn deliver_app_error(error: crate::error::AppError) -> JobError {
+    match error {
+        crate::error::AppError::Coded {
+            code,
+            message,
+            details,
+            retryable,
+            ..
+        } => JobError {
+            code: code.to_owned(),
+            message,
+            details,
+            retryable,
+        },
+        other => JobError {
+            code: "source_unavailable".to_owned(),
+            message: other.to_string(),
+            details: None,
+            retryable: true,
+        },
+    }
 }
 
 /// One regular file of the unpacked tree.
