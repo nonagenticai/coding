@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -52,6 +52,132 @@ fn parse_body<T: serde::de::DeserializeOwned>(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Idempotency
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The longest `Idempotency-Key` a mutating workspace route accepts.
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 200;
+
+fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, AppError> {
+    let Some(raw) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    let Ok(value) = raw.to_str() else {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "idempotency_key_invalid",
+            "Idempotency-Key must be printable ASCII",
+        ));
+    };
+    let value = value.trim();
+    if value.is_empty()
+        || value.len() > MAX_IDEMPOTENCY_KEY_BYTES
+        || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "idempotency_key_invalid",
+            format!(
+                "Idempotency-Key must be 1..={MAX_IDEMPOTENCY_KEY_BYTES} printable ASCII bytes \
+                 without spaces"
+            ),
+        ));
+    }
+    Ok(Some(value.to_owned()))
+}
+
+fn request_hash(action: &str, value: &serde_json::Value) -> String {
+    workspace::sha256_hex(format!("{action}\n{value}").as_bytes())
+}
+
+/// Run a mutating handler under its `Idempotency-Key`, when one is supplied: the first call runs
+/// it and stores the response; a replay with the same key and request returns the stored
+/// response and does not run again; the same key with a different request is 409.
+async fn idempotent(
+    state: &AppState,
+    tenant: &TenantId,
+    headers: &HeaderMap,
+    action: &str,
+    request: &serde_json::Value,
+    ok_status: StatusCode,
+    run: impl std::future::Future<Output = Result<serde_json::Value, AppError>>,
+) -> Result<Response, AppError> {
+    let Some(key) = idempotency_key(headers)? else {
+        let body = run.await?;
+        return Ok((ok_status, Json(body)).into_response());
+    };
+    let hash = request_hash(action, request);
+    match workspace_store::idempotency_begin(&state.pool, tenant.as_str(), &key, action, &hash)
+        .await?
+    {
+        workspace_store::IdempotencyState::Replay { status, body } => {
+            let status = u16::try_from(status)
+                .ok()
+                .and_then(|code| StatusCode::from_u16(code).ok())
+                .unwrap_or(StatusCode::OK);
+            Ok((status, Json(body)).into_response())
+        }
+        workspace_store::IdempotencyState::Conflict => Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "idempotency_conflict",
+            "this Idempotency-Key already names a different request".to_owned(),
+        )),
+        workspace_store::IdempotencyState::InFlight => Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "idempotency_in_flight",
+            "a request with this Idempotency-Key is still running".to_owned(),
+        )),
+        workspace_store::IdempotencyState::Fresh => match run.await {
+            Ok(body) => {
+                workspace_store::idempotency_finish(
+                    &state.pool,
+                    tenant.as_str(),
+                    &key,
+                    &hash,
+                    i32::from(ok_status.as_u16()),
+                    &body,
+                )
+                .await?;
+                Ok((ok_status, Json(body)).into_response())
+            }
+            Err(error) => {
+                let _ =
+                    workspace_store::idempotency_release(&state.pool, tenant.as_str(), &key, &hash)
+                        .await;
+                Err(error)
+            }
+        },
+    }
+}
+
+/// Read an uploaded archive into a workspace tree.
+async fn upload_tree(state: &AppState, tenant: &TenantId, id: &str) -> Result<Tree, AppError> {
+    let blob = store::source_archive_for_tenant(&state.pool, tenant.as_str(), id)
+        .await?
+        .ok_or_else(|| {
+            AppError::coded(
+                StatusCode::NOT_FOUND,
+                "source_not_found",
+                format!("source {id}"),
+            )
+        })?;
+    let entries = source_archive::read_entries(&blob)
+        .map_err(|error| AppError::BadRequest(format!("source archive is invalid: {error}")))?;
+    let mut tree = Tree::new();
+    for entry in entries {
+        validate_path(&entry.path).map_err(|error| ws_error(&error))?;
+        tree.insert(
+            entry.path,
+            TreeFile {
+                data: entry.data,
+                executable: entry.executable,
+            },
+        );
+    }
+    Ok(tree)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Create
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -75,7 +201,7 @@ fn default_git_ref() -> String {
     "main".to_owned()
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateWorkspaceRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,9 +214,10 @@ pub struct CreateWorkspaceRequest {
 ///
 /// # Errors
 ///
-/// `AppError::BadRequest` for an invalid body, `output_repo_not_allowed` for a repo off
-/// `CODING_OUTPUT_REPOS`, `workspace_git_not_configured` when the App is absent, and
-/// `workspace_too_large` for a tree over the caps.
+/// `AppError::BadRequest` for an invalid body, `source_repo_not_allowed` for a repo off
+/// `CODING_SOURCE_REPOS`, `workspace_git_not_configured` when the App is absent, and
+/// `workspace_too_large` for a tree over the caps. An `Idempotency-Key` header makes a retry
+/// replay the stored response.
 #[utoipa::path(
     post,
     path = "/api/workspaces",
@@ -108,20 +235,45 @@ pub struct CreateWorkspaceRequest {
 pub async fn create_workspace(
     State(state): State<AppState>,
     tenant: TenantId,
+    headers: HeaderMap,
     payload: Result<Json<CreateWorkspaceRequest>, JsonRejection>,
 ) -> Response {
-    match create_workspace_inner(&state, &tenant, payload).await {
-        Ok(meta) => (StatusCode::CREATED, Json(meta)).into_response(),
+    let result = async {
+        let req = parse_body(payload)?;
+        let request_value = request_value(&req)?;
+        idempotent(
+            &state,
+            &tenant,
+            &headers,
+            "workspace.create",
+            &request_value,
+            StatusCode::CREATED,
+            async {
+                let meta = create_workspace_inner(&state, &tenant, req).await?;
+                serde_json::to_value(meta).map_err(|_| {
+                    AppError::Unavailable("workspace metadata could not be serialised".to_owned())
+                })
+            },
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(response) => response,
         Err(error) => error.into_response(),
     }
+}
+
+fn request_value<T: serde::Serialize>(req: &T) -> Result<serde_json::Value, AppError> {
+    serde_json::to_value(req)
+        .map_err(|error| AppError::BadRequest(format!("invalid request body: {error}")))
 }
 
 async fn create_workspace_inner(
     state: &AppState,
     tenant: &TenantId,
-    payload: Result<Json<CreateWorkspaceRequest>, JsonRejection>,
+    req: CreateWorkspaceRequest,
 ) -> Result<WorkspaceMeta, AppError> {
-    let req = parse_body(payload)?;
     if let Some(name) = &req.name
         && (name.trim().is_empty() || name.len() > 200)
     {
@@ -138,35 +290,13 @@ async fn create_workspace_inner(
     ) = match req.from {
         WorkspaceFrom::Empty => ("empty", None, None, None, Tree::new()),
         WorkspaceFrom::Upload { id } => {
-            let blob = store::source_archive_for_tenant(&state.pool, tenant.as_str(), &id)
-                .await?
-                .ok_or_else(|| {
-                    AppError::coded(
-                        StatusCode::NOT_FOUND,
-                        "source_not_found",
-                        format!("source {id}"),
-                    )
-                })?;
-            let entries = source_archive::read_entries(&blob).map_err(|error| {
-                AppError::BadRequest(format!("source archive is invalid: {error}"))
-            })?;
-            let mut tree = Tree::new();
-            for entry in entries {
-                validate_path(&entry.path).map_err(|error| ws_error(&error))?;
-                tree.insert(
-                    entry.path,
-                    TreeFile {
-                        data: entry.data,
-                        executable: entry.executable,
-                    },
-                );
-            }
+            let tree = upload_tree(state, tenant, &id).await?;
             ("upload", None, None, None, tree)
         }
         WorkspaceFrom::Git { repo, git_ref } => {
             let (commit, tree) = workspace_git::fetch_tree(
                 state.github_app.as_deref(),
-                &state.output_repos,
+                &state.source_repos,
                 &repo,
                 &git_ref,
             )
@@ -697,7 +827,7 @@ pub async fn workspace_search(
 // Apply
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApplyRequest {
     pub id: String,
@@ -736,22 +866,189 @@ pub struct ApplyResponse {
 pub async fn workspace_apply(
     State(state): State<AppState>,
     tenant: TenantId,
+    headers: HeaderMap,
     payload: Result<Json<ApplyRequest>, JsonRejection>,
-) -> Result<Json<ApplyResponse>, AppError> {
+) -> Result<Response, AppError> {
     let req = parse_body(payload)?;
-    let (revision, results) = workspace_store::apply(
-        &state.pool,
-        tenant.as_str(),
-        &req.id,
-        req.expected_revision,
-        &req.ops,
+    let value = request_value(&req)?;
+    idempotent(
+        &state,
+        &tenant,
+        &headers,
+        "workspace.apply",
+        &value,
+        StatusCode::OK,
+        async {
+            let (revision, results) = workspace_store::apply(
+                &state.pool,
+                tenant.as_str(),
+                &req.id,
+                req.expected_revision,
+                &req.ops,
+            )
+            .await?;
+            serde_json::to_value(ApplyResponse {
+                id: req.id,
+                revision,
+                results,
+            })
+            .map_err(|_| AppError::Unavailable("apply response could not be serialised".to_owned()))
+        },
     )
-    .await?;
-    Ok(Json(ApplyResponse {
-        id: req.id,
-        revision,
-        results,
-    }))
+    .await
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Import
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Where an imported tree comes from.
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ImportSource {
+    /// A tree uploaded earlier with `POST /api/sources`.
+    Upload { id: String },
+    /// A GitHub repository at a ref, imported through the App installation.
+    Git {
+        repo: String,
+        #[serde(rename = "ref", default = "default_git_ref")]
+        git_ref: String,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportWorkspaceRequest {
+    pub id: String,
+    #[serde(rename = "from")]
+    pub from: ImportSource,
+    /// Destination directory for the imported files (e.g. `sources/billing`); omitted = root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Import only source paths matching these globs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// Skip source paths matching these globs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// Overwrite existing files at colliding paths instead of skipping them.
+    #[serde(default)]
+    pub replace: bool,
+    /// When supplied, the import only succeeds if the workspace is still at this revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<i64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImportResponse {
+    pub id: String,
+    pub revision: i64,
+    pub imported: usize,
+    pub replaced: usize,
+    pub skipped: usize,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+/// Import a source tree (upload or allowlisted GitHub repo) into an existing workspace, under an
+/// optional destination prefix. Existing paths are skipped unless `replace` is set. An
+/// `Idempotency-Key` header makes a retry replay the stored response.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404), `revision_conflict` (409), `source_not_found` (404),
+/// `source_repo_not_allowed` (400), `workspace_git_not_configured` (503), `path_invalid` (400),
+/// `workspace_too_large` (413).
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/import",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = ImportWorkspaceRequest,
+    responses(
+        (status = 200, description = "Tree imported", body = ImportResponse),
+        (status = 400, description = "Invalid request or malformed filter"),
+        (status = 404, description = "Workspace or upload source not found"),
+        (status = 409, description = "Revision conflict or idempotency conflict"),
+        (status = 413, description = "Workspace would exceed its caps"),
+        (status = 503, description = "GitHub App not configured"),
+    )
+)]
+pub async fn workspace_import(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    headers: HeaderMap,
+    payload: Result<Json<ImportWorkspaceRequest>, JsonRejection>,
+) -> Result<Response, AppError> {
+    let req = parse_body(payload)?;
+    let value = request_value(&req)?;
+    idempotent(
+        &state,
+        &tenant,
+        &headers,
+        "workspace.import",
+        &value,
+        StatusCode::OK,
+        async {
+            let filter = PathFilter::new(None, &req.include, &req.exclude)
+                .map_err(|error| ws_error(&error))?;
+            let prefix = match req.prefix.as_deref() {
+                Some(prefix) if !prefix.trim_matches('/').is_empty() => {
+                    let trimmed = prefix.trim_end_matches('/');
+                    validate_path(trimmed).map_err(|error| ws_error(&error))?;
+                    Some(trimmed.to_owned())
+                }
+                _ => None,
+            };
+            let source = match &req.from {
+                ImportSource::Upload { id } => upload_tree(&state, &tenant, id).await?,
+                ImportSource::Git { repo, git_ref } => {
+                    let (_, tree) = workspace_git::fetch_tree(
+                        state.github_app.as_deref(),
+                        &state.source_repos,
+                        repo,
+                        git_ref,
+                    )
+                    .await?;
+                    tree
+                }
+            };
+            let mut merged = Tree::new();
+            for (path, file) in &source {
+                if !filter.matches(path) {
+                    continue;
+                }
+                let target = match &prefix {
+                    Some(prefix) => format!("{prefix}/{path}"),
+                    None => path.clone(),
+                };
+                validate_path(&target).map_err(|error| ws_error(&error))?;
+                merged.insert(target, file.clone());
+            }
+            let outcome = workspace_store::import(
+                &state.pool,
+                tenant.as_str(),
+                &req.id,
+                req.expected_revision,
+                &merged,
+                req.replace,
+            )
+            .await?;
+            serde_json::to_value(ImportResponse {
+                id: req.id.clone(),
+                revision: outcome.revision,
+                imported: outcome.imported,
+                replaced: outcome.replaced,
+                skipped: outcome.skipped,
+                files: outcome.files,
+                bytes: outcome.bytes,
+            })
+            .map_err(|_| {
+                AppError::Unavailable("import response could not be serialised".to_owned())
+            })
+        },
+    )
+    .await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

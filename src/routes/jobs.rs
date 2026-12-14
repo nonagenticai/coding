@@ -97,19 +97,16 @@ pub async fn create_job(
         }
     }
     // A read is refused at the earliest point that can answer without a Pod: the repository must
-    // be on the same allowlist a delivery writes to. The worker checks it again at claim time.
+    // be on the read allowlist (`CODING_SOURCE_REPOS`), never on the delivery's write list. The
+    // worker checks it again at claim time.
     if matches!(req.kind, JobKind::RepoTree | JobKind::RepoFile) {
         let repo = req
             .input
             .read
             .as_ref()
             .map_or("", |read| read.repo.as_str());
-        if !state
-            .output_repos
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(repo))
-        {
-            return output_repo_not_allowed(repo);
+        if !crate::allowlist::repo_allowed(&state.source_repos, repo) {
+            return source_repo_not_allowed(repo);
         }
     }
     // Every uploaded source must already belong to this tenant: naming another tenant's id would
@@ -198,15 +195,15 @@ fn invalid_json(rejection: &JsonRejection) -> Response {
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
-/// Refuse a read whose repository is off `CODING_OUTPUT_REPOS`, before a row exists and before
+/// Refuse a read whose repository is off `CODING_SOURCE_REPOS`, before a row exists and before
 /// any GitHub call.
-fn output_repo_not_allowed(repo: &str) -> Response {
+fn source_repo_not_allowed(repo: &str) -> Response {
     let body = ErrorBody {
         error: ErrorDetail {
-            code: "output_repo_not_allowed".to_owned(),
+            code: "source_repo_not_allowed".to_owned(),
             message: format!(
-                "{repo} is not on CODING_OUTPUT_REPOS; a read may only read an allowlisted \
-                 repository"
+                "{repo} is not on {}; a read may only read an allowlisted repository",
+                crate::allowlist::SOURCE_REPOS_ENV
             ),
             details: None,
             retryable: false,

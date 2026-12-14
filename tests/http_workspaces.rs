@@ -87,6 +87,7 @@ fn state_for(pool: &PgPool) -> AppState {
     AppState {
         pool: pool.clone(),
         default_tenant: None,
+        source_repos: Vec::new(),
         output_repos: Vec::new(),
         github_app: None,
         create_orgs: Vec::new(),
@@ -109,6 +110,48 @@ async fn post_json(state: &AppState, tenant: &str, path: &str, body: Value) -> R
         )
         .await
         .unwrap()
+}
+
+async fn post_json_headers(
+    state: &AppState,
+    tenant: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Value,
+) -> Response {
+    let mut request = Request::post(path)
+        .header("content-type", "application/json")
+        .header("x-tenant-id", tenant);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    app(state.clone())
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn upload_source(pool: &PgPool, tenant: &str, files: &[(&str, &[u8])]) -> String {
+    let packed: Vec<PackFile> = files
+        .iter()
+        .map(|(path, data)| PackFile {
+            path: (*path).to_owned(),
+            data: data.to_vec(),
+            executable: false,
+        })
+        .collect();
+    let blob = source_archive::pack(&packed).expect("pack");
+    let sha = source_archive::sha256_hex(&blob);
+    store::create_source(
+        pool,
+        tenant,
+        &sha,
+        i64::try_from(blob.len()).unwrap(),
+        i32::try_from(files.len()).unwrap(),
+        &blob,
+    )
+    .await
+    .expect("store source")
 }
 
 async fn create_empty(state: &AppState) -> String {
@@ -469,7 +512,7 @@ async fn git_import_snapshots_an_allowlisted_repository() {
         Ok(vec![1u8; 256])
     }));
     let mut state = state_for(&db.pool);
-    state.output_repos = vec!["fixture/repo".to_owned()];
+    state.source_repos = vec!["fixture/repo".to_owned()];
     state.github_app = Some(github_app);
 
     // Not allowlisted: refused before any GitHub call.
@@ -483,7 +526,7 @@ async fn git_import_snapshots_an_allowlisted_repository() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         body_json(resp).await["error"]["code"],
-        "output_repo_not_allowed"
+        "source_repo_not_allowed"
     );
 
     // Allowlisted: the tree is imported with the tarball's root directory stripped.
@@ -529,6 +572,7 @@ fn openapi_documents_the_workspace_surface() {
         "/api/workspaces/read",
         "/api/workspaces/search",
         "/api/workspaces/apply",
+        "/api/workspaces/import",
         "/api/workspaces/diff",
         "/api/workspaces/symbols",
     ] {
@@ -543,7 +587,7 @@ fn openapi_documents_the_workspace_surface() {
 async fn git_import_without_an_app_is_a_typed_unavailable() {
     let db = TestDb::new().await;
     let mut state = state_for(&db.pool);
-    state.output_repos = vec!["fixture/repo".to_owned()];
+    state.source_repos = vec!["fixture/repo".to_owned()];
     let resp = post_json(
         &state,
         TENANT,
@@ -556,6 +600,290 @@ async fn git_import_without_an_app_is_a_typed_unavailable() {
         body_json(resp).await["error"]["code"],
         "workspace_git_not_configured"
     );
+    db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Import, idempotency, allowlist split
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[allow(clippy::too_many_lines)] // reason: one end-to-end HTTP journey over import.
+#[tokio::test]
+async fn import_merges_sources_with_prefix_filters_replace_and_conflicts() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+
+    let first = upload_source(
+        &db.pool,
+        TENANT,
+        &[("a.txt", b"one\n"), ("sub/b.txt", b"bee\n")],
+    )
+    .await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/import",
+        json!({"id": id, "from": {"kind": "upload", "id": first}, "prefix": "svc"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["imported"], 2, "{body}");
+    assert_eq!(body["skipped"], 0, "{body}");
+    assert_eq!(body["revision"], 2, "{body}");
+    assert_eq!(body["files"], 2, "{body}");
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "svc/a.txt"}),
+    )
+    .await;
+    assert_eq!(body_json(resp).await["files"][0]["text"], "one\n");
+
+    // A second import of the same tree without `replace` skips collisions and does not move
+    // the revision.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/import",
+        json!({"id": id, "from": {"kind": "upload", "id": first}, "prefix": "svc"}),
+    )
+    .await;
+    let body = body_json(resp).await;
+    assert_eq!(body["imported"], 0, "{body}");
+    assert_eq!(body["skipped"], 2, "{body}");
+    assert_eq!(body["revision"], 2, "{body}");
+
+    // A changed tree with `replace` overwrites the collision and adds the new file.
+    let second = upload_source(
+        &db.pool,
+        TENANT,
+        &[("a.txt", b"two\n"), ("c.txt", b"three\n")],
+    )
+    .await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/import",
+        json!({
+            "id": id,
+            "from": {"kind": "upload", "id": second},
+            "prefix": "svc",
+            "replace": true,
+            "expected_revision": 2
+        }),
+    )
+    .await;
+    let body = body_json(resp).await;
+    assert_eq!(body["imported"], 1, "{body}");
+    assert_eq!(body["replaced"], 1, "{body}");
+    assert_eq!(body["skipped"], 0, "{body}");
+    assert_eq!(body["revision"], 3, "{body}");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "svc/a.txt"}),
+    )
+    .await;
+    assert_eq!(body_json(resp).await["files"][0]["text"], "two\n");
+
+    // Include filter: only the named source path is imported.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/import",
+        json!({
+            "id": id,
+            "from": {"kind": "upload", "id": first},
+            "prefix": "only",
+            "include": ["a.txt"]
+        }),
+    )
+    .await;
+    let body = body_json(resp).await;
+    assert_eq!(body["imported"], 1, "{body}");
+    let resp = post_json(&state, TENANT, "/api/workspaces/tree", json!({"id": id})).await;
+    let tree = body_json(resp).await;
+    let paths: Vec<&str> = tree["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["only/a.txt", "svc/a.txt", "svc/c.txt", "svc/sub/b.txt"]
+    );
+
+    // A stale expected_revision is a 409; another tenant cannot see the upload (404) and an
+    // unknown workspace is 404 workspace_not_found.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/import",
+        json!({"id": id, "from": {"kind": "upload", "id": first}, "expected_revision": 1}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(resp).await["error"]["code"], "revision_conflict");
+    let resp = post_json(
+        &state,
+        OTHER_TENANT,
+        "/api/workspaces/import",
+        json!({"id": id, "from": {"kind": "upload", "id": first}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(resp).await["error"]["code"], "source_not_found");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/import",
+        json!({
+            "id": "00000000-0000-0000-0000-000000000000",
+            "from": {"kind": "upload", "id": first}
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "workspace_not_found"
+    );
+
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn workspace_writes_replay_on_idempotency_key() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let create_body = json!({"name": "idem", "from": {"kind": "empty"}});
+    let resp = post_json_headers(
+        &state,
+        TENANT,
+        "/api/workspaces",
+        &[("idempotency-key", "create-1")],
+        create_body.clone(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let first = body_json(resp).await;
+
+    let resp = post_json_headers(
+        &state,
+        TENANT,
+        "/api/workspaces",
+        &[("idempotency-key", "create-1")],
+        create_body.clone(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert_eq!(body_json(resp).await["id"], first["id"]);
+
+    // Same key, different body is a conflict, not a second workspace.
+    let resp = post_json_headers(
+        &state,
+        TENANT,
+        "/api/workspaces",
+        &[("idempotency-key", "create-1")],
+        json!({"name": "other", "from": {"kind": "empty"}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "idempotency_conflict"
+    );
+
+    let id = first["id"].as_str().unwrap().to_owned();
+    let apply_body = json!({
+        "id": id,
+        "ops": [{"op": "write", "path": "a.txt", "text": "hello\n"}]
+    });
+    let resp = post_json_headers(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        &[("idempotency-key", "apply-1")],
+        apply_body.clone(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let applied = body_json(resp).await;
+    assert_eq!(applied["revision"], 2);
+
+    // Replay returns the same response and does not apply a second time.
+    let resp = post_json_headers(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        &[("idempotency-key", "apply-1")],
+        apply_body,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await, applied);
+
+    // A malformed key is refused before anything runs.
+    let resp = post_json_headers(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        &[("idempotency-key", "has space")],
+        json!({"id": id, "ops": []}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "idempotency_key_invalid"
+    );
+
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn workspace_git_import_uses_the_read_allowlist_only() {
+    let db = TestDb::new().await;
+    let stub = GitStub::default();
+    *stub.tarball.lock().unwrap() = tarball_fixture();
+    let api = serve_git_stub(stub).await;
+    let github_app = Arc::new(GitHubApp::with_signer("1", "2", &api, |_| {
+        Ok(vec![1u8; 256])
+    }));
+    let mut state = state_for(&db.pool);
+    state.github_app = Some(github_app);
+
+    // A repository on the delivery (write) allowlist is still refused for import.
+    state.output_repos = vec!["fixture/repo".to_owned()];
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces",
+        json!({"from": {"kind": "git", "repo": "fixture/repo", "ref": "main"}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "source_repo_not_allowed"
+    );
+
+    // An organisation pattern grants the import.
+    state.source_repos = vec!["fixture/*".to_owned()];
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces",
+        json!({"from": {"kind": "git", "repo": "fixture/repo", "ref": "main"}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
     db.finish().await;
 }
 

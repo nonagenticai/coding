@@ -26,6 +26,7 @@ fn state_with(default_tenant: Option<&str>) -> AppState {
     AppState {
         pool,
         default_tenant: default_tenant.map(str::to_owned),
+        source_repos: Vec::new(),
         output_repos: Vec::new(),
         github_app: None,
         create_orgs: Vec::new(),
@@ -40,7 +41,7 @@ fn state() -> AppState {
 /// lazy pool is enough.
 fn state_allowlisting(repos: &[&str]) -> AppState {
     let mut state = state();
-    state.output_repos = repos.iter().map(|repo| (*repo).to_owned()).collect();
+    state.source_repos = repos.iter().map(|repo| (*repo).to_owned()).collect();
     state
 }
 
@@ -464,7 +465,8 @@ async fn state_with_db() -> (AppState, sqlx::PgPool) {
         AppState {
             pool: pool.clone(),
             default_tenant: None,
-            output_repos: vec![READ_REPO.to_owned()],
+            source_repos: vec![READ_REPO.to_owned()],
+            output_repos: Vec::new(),
             github_app: None,
             create_orgs: Vec::new(),
         },
@@ -486,7 +488,7 @@ async fn a_read_job_for_a_non_allowlisted_repo_is_refused() {
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp).await;
-    assert_eq!(body["error"]["code"], "output_repo_not_allowed", "{body}");
+    assert_eq!(body["error"]["code"], "source_repo_not_allowed", "{body}");
     assert_eq!(body["error"]["retryable"], false, "{body}");
 }
 

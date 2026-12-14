@@ -3,6 +3,7 @@
 //! trusted-header tenant extractor. `main.rs` is a thin wrapper so integration tests can
 //! build the exact router the binary serves.
 
+pub mod allowlist;
 pub mod client;
 pub mod config;
 pub mod db;
@@ -42,9 +43,12 @@ pub struct AppState {
     /// in-cluster callers that have no trusted edge in front of them (conveyor). Unset is
     /// fail-closed: a missing header is 401.
     pub default_tenant: Option<String>,
-    /// `CODING_OUTPUT_REPOS`, resolved once at startup: the repositories a read job may read and
-    /// a workspace may be imported from. The worker re-reads the same variable at claim time, so
-    /// a read is refused at the earliest point that can answer without a Pod.
+    /// `CODING_SOURCE_REPOS`, resolved once at startup: the repositories a read job may read and
+    /// a workspace may be imported from (`owner/name` or `owner/*`). The worker re-reads the same
+    /// variable at claim time, so a read is refused at the earliest point that can answer without
+    /// a Pod.
+    pub source_repos: Vec<String>,
+    /// `CODING_OUTPUT_REPOS`: the repositories a `github_op` delivery may write to.
     pub output_repos: Vec<String>,
     /// The GitHub App, when configured. Used by workspace git import (and later reads); `None`
     /// leaves upload/inline paths working and git import answered `workspace_git_not_configured`.
@@ -94,6 +98,7 @@ fn workspace_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::workspaces::workspace_read))
         .routes(routes!(routes::workspaces::workspace_search))
         .routes(routes!(routes::workspaces::workspace_apply))
+        .routes(routes!(routes::workspaces::workspace_import))
         .routes(routes!(routes::workspaces::workspace_diff))
         .routes(routes!(routes::workspaces::workspace_symbols))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))

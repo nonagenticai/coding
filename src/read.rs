@@ -2,8 +2,8 @@
 //!
 //! Like `github_op` ([`crate::deliver`]), this runs in the worker and never creates a Pod, so the
 //! App's installation token never reaches untrusted code. The repository must be on
-//! `CODING_OUTPUT_REPOS` — the same allowlist a delivery writes to — checked before any GitHub
-//! call. A tree returns sorted `{path, blob_sha}` entries with the commit the branch pinned; a
+//! `CODING_SOURCE_REPOS` (the read allowlist, `owner/name` or `owner/*`), checked before any
+//! GitHub call. A read is never authorised by the delivery write list. A tree returns sorted `{path, blob_sha}` entries with the commit the branch pinned; a
 //! file returns exact UTF-8 text with its blob sha and sha256. A 403 is the App missing
 //! Contents: read, reported as a typed refusal rather than a silent empty answer.
 
@@ -21,12 +21,12 @@ use crate::store::JobClaim;
 ///
 /// # Errors
 ///
-/// `JobError` with `output_repo_not_allowed` (the repository is off the allowlist),
+/// `JobError` with `source_repo_not_allowed` (the repository is off the read allowlist),
 /// `read_not_configured` (no App), `github_app_error` (no installation token),
 /// `github_permission_denied` (403: the App lacks Contents: read), `read_not_found` (404),
 /// `read_too_large`/`read_not_utf8`/`read_not_a_file` (file bounds), or `github_api_error`.
 pub async fn execute(github_app: Option<&GitHubApp>, claim: JobClaim) -> Result<Value, JobError> {
-    let allowlist = crate::deliver::configured_output_repos();
+    let allowlist = crate::allowlist::configured_source_repos();
     execute_with_allowlist(github_app, claim, &allowlist).await
 }
 
@@ -50,15 +50,13 @@ pub async fn execute_with_allowlist(
         .read
         .clone()
         .ok_or_else(|| invalid(format!("kind {} requires input.read", claim.kind.as_str())))?;
-    if !allowlist
-        .iter()
-        .any(|repo| repo.eq_ignore_ascii_case(&read.repo))
-    {
+    if !crate::allowlist::repo_allowed(allowlist, &read.repo) {
         return Err(JobError {
-            code: "output_repo_not_allowed".to_owned(),
+            code: "source_repo_not_allowed".to_owned(),
             message: format!(
-                "{} is not on CODING_OUTPUT_REPOS; a read may only read an allowlisted repository",
-                read.repo
+                "{} is not on {}; a read may only read an allowlisted repository",
+                read.repo,
+                crate::allowlist::SOURCE_REPOS_ENV
             ),
             details: None,
             retryable: false,

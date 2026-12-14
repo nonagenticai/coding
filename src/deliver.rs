@@ -105,10 +105,7 @@ pub async fn execute_with_allowlist(
             ));
         }
     }
-    if !allowlist
-        .iter()
-        .any(|repo| repo.eq_ignore_ascii_case(&output.repo))
-    {
+    if !crate::allowlist::repo_allowed(allowlist, &output.repo) {
         return Err(JobError {
             code: "output_repo_not_allowed".to_owned(),
             message: format!(

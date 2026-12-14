@@ -1,0 +1,84 @@
+//! Repository allowlists: exact `owner/name` entries and `owner/*` organisation patterns.
+//!
+//! Two different authorities, two different variables, on purpose:
+//!
+//! * `CODING_SOURCE_REPOS` — repositories a caller may **read**: workspace import from git and
+//!   `repo_tree` / `repo_file`. A source repository is never writable through this service.
+//! * `CODING_OUTPUT_REPOS` — repositories a `github_op` delivery may **write** to (a branch and a
+//!   pull request). `repo_create` has its own organisation allowlist (`CODING_CREATE_ORGS`).
+//!
+//! Sharing one list would make a read-only source repository writable the day it is added for
+//! reading. An entry is either an exact `owner/name` (case-insensitive, like GitHub) or
+//! `owner/*`, matching any repository directly under that owner.
+
+/// Whether `repo` (`owner/name`) is allowed by any entry in `allowlist`.
+#[must_use]
+pub fn repo_allowed(allowlist: &[String], repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    if name.is_empty() || name.contains('/') || owner.is_empty() {
+        return false;
+    }
+    allowlist.iter().any(|allowed| {
+        if let Some(org) = allowed.strip_suffix("/*") {
+            org.eq_ignore_ascii_case(owner)
+        } else {
+            allowed.eq_ignore_ascii_case(repo)
+        }
+    })
+}
+
+/// Parse a comma- or whitespace-separated list, dropping empty entries.
+#[must_use]
+pub fn parse_list(raw: &str) -> Vec<String> {
+    raw.split([',', ' '])
+        .map(str::trim)
+        .filter(|repo| !repo.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The configured read allowlist (`CODING_SOURCE_REPOS`), empty when unset.
+#[must_use]
+pub fn configured_source_repos() -> Vec<String> {
+    parse_list(&std::env::var("CODING_SOURCE_REPOS").unwrap_or_default())
+}
+
+/// The name of the read-allowlist variable, for error messages.
+pub const SOURCE_REPOS_ENV: &str = "CODING_SOURCE_REPOS";
+/// The name of the write-allowlist variable, for error messages.
+pub const OUTPUT_REPOS_ENV: &str = "CODING_OUTPUT_REPOS";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|entry| (*entry).to_owned()).collect()
+    }
+
+    #[test]
+    fn exact_and_org_patterns_match_case_insensitively() {
+        let allowed = list(&["NonAgenticAI/coding", "conveyor-coding/*"]);
+        assert!(repo_allowed(&allowed, "nonagenticai/CODING"));
+        assert!(repo_allowed(&allowed, "conveyor-coding/py2rs-fixture-svc"));
+        assert!(!repo_allowed(&allowed, "conveyor-coding/nested/repo"));
+        assert!(!repo_allowed(&allowed, "conveyor-coding/"));
+        assert!(!repo_allowed(&allowed, "nonagenticai/conveyor"));
+        assert!(!repo_allowed(&allowed, "no-slash"));
+    }
+
+    #[test]
+    fn an_empty_allowlist_allows_nothing() {
+        assert!(!repo_allowed(&[], "owner/repo"));
+    }
+
+    #[test]
+    fn parse_list_splits_on_commas_and_spaces() {
+        assert_eq!(
+            parse_list(" a/b, c/*  ,,d/e "),
+            vec!["a/b".to_owned(), "c/*".to_owned(), "d/e".to_owned()]
+        );
+    }
+}

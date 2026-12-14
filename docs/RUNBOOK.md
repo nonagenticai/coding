@@ -23,6 +23,8 @@ built for.
 | `DATABASE_URL`, `BIND_ADDR` | api, worker | required; no default port |
 | `DATABASE_MIGRATE_URL` | api | direct connection for migrations (session advisory lock) |
 | `CODING_DEFAULT_TENANT` | api | tenant for clients that send no header |
+| `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import/import and `repo_tree`/`repo_file`; `owner/name` or `owner/*`, comma-separated |
+| `CODING_OUTPUT_REPOS` | api, worker | write allowlist for `github_op` delivery; `owner/name` or `owner/*`, comma-separated |
 | `CODING_API_URL` | worker | where the worker reports |
 | `CODING_WORKER_CONCURRENCY` | worker | default 4, max 8 (bounded by the kata quota) |
 | `CODING_RUNS_NAMESPACE` | worker | where job Pods are created (`coding-runs`) |
