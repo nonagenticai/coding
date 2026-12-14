@@ -1,0 +1,227 @@
+# Parity with the retired Python coding fleet
+
+Written 2026-12-14. Answers one question: **what does an application like `conveyor` need from the
+ten retired Python `coding-*` services that this Rust service does not offer today, and which of
+the Python routes are not worth porting?**
+
+Sources are pinned to `origin/main` at the SHAs below. Every claim about the Python side cites a
+route inspected in that tree; every claim about the Rust side cites this repository's `src/`.
+
+| Python repo | pinned SHA (2026-12-14) | routes |
+|---|---|---|
+| `coding-containers` | `8b5ff006` | ~55 |
+| `coding-gateway` | `c0356501` | ~120 |
+| `coding-github` | `9f375bf3` | ~60 |
+| `coding-security` | `97d355cd` | ~50 |
+| `coding-ai` | `c33e5348` | 21 |
+| `coding-analysis` | `6f3a4053` | 77 |
+| `coding-client` | `83e20c04` | library (0) |
+| `coding-realtime` | `5a53f90e` | 22 |
+| `coding-repo-jobs` | `1bd2e057` | 6 |
+| `coding-testing` | `50796857` | 83 |
+
+## Bottom line
+
+- The Python fleet was a **code-graph product**: long-lived workspace containers, a graph database,
+  a grammar/cache subsystem, IDE WebSockets, and n8n/MCP clients. gitops #5340 (2026-11-18) retired
+  all nine deployed services after an audit found nothing running depended on them; the owner ruling
+  in that PR was to forgo the parity oracle and delete.
+- **No application in the estate calls the Python API shapes and no application calls any coding
+  route except conveyor.** Grep over `conveyor`, `agent`, `care-bus-agents`, `commonpractice` and
+  gitops for the internal coding host / the public coding route finds only conveyor. Conveyor's own
+  surface to this service is two external actions — `coding_jobs.create` (`POST /api/jobs`) and
+  `coding_jobs.get` (`POST /api/jobs/status`) — exposed as the `coding` toolkit in
+  `seed/toolkits/coding.json` (tools `jobs_create`, `jobs_get`).
+- Therefore the useful parity target is **job-shaped capability**, not the ~430 old routes. The
+  gap that matters is inside the job contract: three job kinds conveyor can already ask for are
+  unimplemented stubs, two request fields are silently discarded, and three kinds are thinner than
+  the Python capability they were named after.
+- The large Python route families (gateway graph/cache/grammars/metrics, analysis tree-sitter
+  engine, testing orchestration, realtime WS, AI insights) have **no consumer and no live
+  successor**. Porting them would rebuild a retired product; the recommendation is to drop them,
+  except for the narrow capabilities listed in the backlog below.
+
+## Conveyor's contract with `coding`
+
+From `conveyor@origin/main`:
+
+- Actions: `crates/actions/src/integrations/external.rs` — `coding_jobs.create` (`POST /api/jobs`)
+  and `coding_jobs.get` (`POST /api/jobs/status`).
+- Toolkit: `seed/toolkits/coding.json` — key `coding`, two tools: `jobs_create`
+  (`coding_jobs.create`, idempotency required, verified by `jobs_get`) and `jobs_get`.
+- Input schema: `CodingJobCreateIn` in `external.rs` mirrors `coding/src/domain.rs`
+  (`JobInput`, `Source`, `NamedSource`, `OutputSpec`, `ParitySpec`, `ReadSpec`) field for field,
+  and `CodingJobKind` lists all 17 kinds. That means **every kind and field this service's API
+  accepts is reachable by a conveyor flow or agent**, whether or not it is implemented.
+- Rewrite processes name the coding capabilities as acceptance checks:
+  - `seed/processes/types/rewrite_slice.yaml` — `workspace_imported`,
+    `workspace_test_run_green` ("the unified workspace run — pytest against the sources and
+    nextest against the Rust workspace"), `openapi_diff_slice_routes_present_and_equal`.
+  - `seed/processes/types/rewrite_parity_qa.yaml` — `schema_diff_equal`,
+    `openapi_diff_equal_to_source_union`, `behaviour_replay_equal` (three comparisons: database
+    schema, API against the source union, recorded behaviour).
+  These map one-to-one onto the job kinds `parity_openapi` (implemented, `src/parity.rs`),
+  `parity_schema`, `parity_behaviour` (stubs — see gap 1) and the multi-source `check` kind
+  (pytest + nextest in one Pod).
+- `docs/SPEC_V2.md:914-915, 1483, 2003` — implementation runs "through coding jobs"; the coding
+  actions are `coding_jobs.create|get`. The retired n8n coding node's catalogue
+  (`docs/design/coding-catalogue.js`) recorded **367 operations** across the Python fleet — the
+  historical size of the surface that is now 11 routes.
+
+## Service-by-service map
+
+Status legend: **ported** = a job kind does the work; **partial** = job kind exists but does less;
+**stub** = accepted and answers `unsupported`; **absent** = no equivalent; **n/a** = library.
+
+### coding-containers (workspaces, port 8691)
+
+| Family (routes) | Rust status | Verdict |
+|---|---|---|
+| Workspace lifecycle: list/create/get/status/delete, mkdir/touch/write-file/files/search/move/delete (`/api/workspaces/*`) | **absent** — no route creates a workspace; jobs take a source (`git`, `upload`, `inline`) and run in one ephemeral Pod | **drop**; see "dead fields" below |
+| Workspace git: status/diff/commit/restore/branch/fetch/push | **absent** | **drop** — delivery is `github_op`; there is no persistent checkout to diff |
+| `install-dependencies`, `dependency-status`, `package-upgrade`, `package-modify` | **partial** — job kinds `dependency_upgrade` (lookup only), `check` plans install deps | **fold** — see backlog item 3 |
+| `exec`, `exec/async`, `exec/jobs/{id}` (arbitrary allowlisted command) | **absent, by design** — the runner runs compiled-in plans only (`src/runner/mod.rs`) | **drop** |
+| `execute-agent` (Claude Code / Codex), `agent-capabilities` | **absent** | **drop** — conveyor runs agents itself |
+| `repos` (secondary read-only repo) | **ported** — multi-source jobs, 1–8 named sources | **ported** |
+| `services` (background workspace services start/probe/stop), container health routes, `validation/multi-line-code-snippet` | **absent** | **drop** — no long-lived container; the runner starts throwaway PG/Redis for `test`/`check` |
+
+### coding-github (port 8692)
+
+| Family | Rust status | Verdict |
+|---|---|---|
+| Repo read: file/tree/`get-repository`/`get-branch`/`compare*` | **partial** — `repo_tree`, `repo_file` (allowlisted repos, App token); no compare/branch-list/search | **drop** the rest — conveyor's own code paths cover them |
+| Delivery: `fork`, `create-upstream-pr`, `apply-changes`, `create-pull-request`, `mark-pull-request-ready`, `update-pull-request-body` | **partial** — `github_op` creates a branch + PR from an overlay tree (`src/deliver.rs`); no fork, no mark-ready, no body update | **port/fold** only what conveyor flows call (see backlog item 4) |
+| `validate-pull-request` (security/performance/quality/comprehensive), `pr-actions/*` callbacks, `webhooks/webhook` receiver | **absent** | **drop** — orchestration of retired analyzers and webhook-driven automation; conveyor has its own trigger path |
+| Issues/PRs API: get/list/comment/labels/close/merge/pr-checks/list-pr-files/list-workflow-runs | **absent** | **drop** — conveyor owns its GitHub client |
+| `ci-wait`, `ci-wait/{id}` (durable wait for PR checks) | **absent** | **drop** — conveyor polls checks itself |
+| `internal/github/clone-token` | **absent** — the worker mints installation tokens internally and never exposes one | **drop** |
+| `create-rust-target-repo` | **absent** | **drop** — conveyor's rewrite flow creates repos through its own GitHub integration |
+
+### coding-security (port 8693)
+
+| Family | Rust status | Verdict |
+|---|---|---|
+| `scan/{container}` (sync/async/quick/report), `analyze-vulnerabilities`, `sbom/*`, `scan/{container}/image` | **ported** as job kinds `scan`, `analyze`, `sbom`, `image_scan` (async model = the job lifecycle) | **ported** |
+| `dependencies/*` read (inventory, outdated, vulnerable, report) | **ported** — `scan` dependency check, `dependency_upgrade` lookup | **ported** |
+| `dependencies/*` write (`upgrade`, `upgrade-major`, `upgrade-cves`, `add`, `remove`, `replace`) | **absent** — `dependency_upgrade` answers outdated only; it does not edit a manifest | **fold** (backlog item 3) |
+| `validate` snippet, `sandbox-config/*`, `patterns`, `system/*` (detect/generate-script/dockerfile/ci-config/list-known) | **absent, documented as not ported** (`docs/ARCHITECTURE.md`) | **drop** — snippet execution and generated OS manifests were deliberately excluded; the runner toolchain is fixed at image build |
+
+### coding-repo-jobs (port 8695)
+
+| Family | Rust status | Verdict |
+|---|---|---|
+| Durable bulk upgrade queue (`/api/repo-jobs/*`) applying upgrades across owned repos and driving a draft PR | **partial** — `dependency_upgrade` is a per-job lookup; `github_op` delivers a tree as a PR | **fold** into those two kinds (backlog item 3); the queue itself is conveyor's flow orchestration |
+
+### coding-testing (port 8689)
+
+| Family | Rust status | Verdict |
+|---|---|---|
+| Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build` kinds with `rust`/`python` profiles | **ported** |
+| Results store/history/archive, orchestration suites and plans | **absent** | **drop** — conveyor's flow records job ids; `GET /api/jobs/{id}` + events is the durable record |
+| AI test insights (`/api/tests/ai/*`, 26 routes) | **absent** | **drop** |
+| Parity harness (`/api/parity/*`: openapi, schema, behaviour, perf) | **partial** — `parity_openapi` implemented (`src/parity.rs`); `parity_schema`, `parity_behaviour`, `parity_perf` are **stubs** | **fix** — backlog item 1 |
+
+### coding-gateway (port 8687)
+
+`/api/graphs/*` (graph DB `code_graph`), `/api/cache/*`, `/api/grammars/*`, `/api/visualization/*`,
+`/api/health/metrics/*` (centrality, rankings, multi-language parser stats), `/api/validation/*`
+(entity-consistency checks), `/api/jobs` (Kubernetes pytest jobs), reverse proxy and WebSocket proxy
+to the other services, aggregated `/openapi.json` + `/docs`. **All absent; all drop** — the gateway
+aggregated services that no longer exist and owned the code-graph database, which gitops #5340
+dropped. The only useful residue is `/docs/openapi.json`, which this service serves for its own
+single document (PR #59).
+
+### coding-analysis (port 8688)
+
+Tree-sitter static analysis across 8 languages (`/api/analysis/*` 6 sub-routers, `/api/analysis/graphs/*`,
+`/api/analysis/visualization/*`, `/api/bug-hunter/*`, `/api/quality/*` + WS). **Absent except**
+`analyze` (clippy / ruff-S / semgrep community rules). **Drop** — the tree-sitter engine, clone
+detection, contract scanning, bug hunts and quality history were the code-graph product's engine;
+no estate consumer.
+
+### coding-ai (port 8690)
+
+LLM-backed insights, failure analysis, test recommendations, architecture classification
+(`/api/ai/*`, 21 routes; all traffic through `worker_management`). **Absent. Drop** — conveyor and
+inference-router own the estate's LLM path.
+
+### coding-realtime (port 8694)
+
+WebSocket gateway (`/api/realtime/analysis`, `/api/broadcast/subscribe`, presence, rate-limit
+stats). **Absent. Drop** — no IDE client exists; job progress is read by polling
+`GET /api/jobs/{id}/events`.
+
+### coding-client (library)
+
+Python shared library: auth middleware (licence introspection, tenant headers, RBAC), models, DB
+helpers, service clients. **n/a** — this service carries its own `src/tenant.rs` trust-the-edge
+extractor, `src/github_app.rs`, `src/client/`; there is no Python service left to share it with.
+
+## Known correctness gaps in the current contract
+
+These are advertised to conveyor and do not work as advertised:
+
+1. **`parity_schema`, `parity_behaviour`, `parity_perf` are stubs.** Accepted by
+   `domain::JobKind::parse` and by `validate` (no rejection), listed in conveyor's `CodingJobKind`,
+   but `runner::mod.rs` has no plan and `runner::exec.rs` has no branch → the job is created, a Pod
+   spawns, and the answer is `unsupported`. Conveyor's `rewrite_parity_qa` process type requires
+   the schema and behaviour comparisons by name (`schema_diff_equal`, `behaviour_replay_equal`),
+   so two of the three are asked for by a live process definition and cannot run.
+2. **`workspace` is silently dropped; `workspace_id` has no creator.** `CreateJobRequest` takes
+   both (`src/domain.rs`); `routes/jobs.rs` passes only `workspace_id` to `store::create_job` (which
+   FK-checks it), so `workspace` never reaches a job. No route creates a workspace, and the runner
+   has no workspace concept — `worker.rs` only copies the id into the Pod spec. Conveyor's
+   `CodingJobCreateIn` advertises both fields.
+3. **`dependency_upgrade` is a lookup, not an upgrade.** `src/runner/upgrade.rs` runs
+   `uv tree --outdated` / `cargo metadata` + crates.io index; Python `coding-repo-jobs` applied the
+   upgrade and opened a draft PR.
+4. **`github_op` delivers branch + PR only.** `src/deliver.rs` overlays files onto a base commit and
+   opens a PR; `OutputSpec` has `repo/base/branch_prefix/title/body`. The `JobKind::GithubOp` doc
+   comment claims "push, create a PR, mark ready, comment" — that overstates what is implemented.
+5. **`docs/ARCHITECTURE.md` listed a `/ready` route** that never existed (fixed in PR #59).
+
+## Recommended backlog
+
+Ordered by "what conveyor can ask for today and gets wrong" first.
+
+1. **Make parity kinds honest (coding, one lane).** Either implement `parity_schema`,
+   `parity_behaviour`, `parity_perf` against the inputs `ParitySpec` already names, or reject them
+   at create time (422) and remove them from conveyor's `CodingJobKind`. Decide per kind from what
+   the conveyor rewrite flows actually send; until then a request that cannot succeed must fail at
+   create, not as an `unsupported` job.
+2. **Make the workspace fields honest (coding + conveyor).** Since the job model is one ephemeral
+   Pod per job, `workspace` / `workspace_id` should be rejected in `domain.rs` validation and
+   removed from conveyor's schema — or, if conveyor flows send `workspace`, implement a one-shot
+   workspace (which is what a `git` source with `ref` already does inside the Pod).
+3. **Dependency upgrade apply (coding, one lane).** Extend `dependency_upgrade` (or add an
+   `apply: true` option) so the runner rewrites the manifest/lockfile in the Pod, re-verifies with
+   the profile's install step, and returns the changed files; the caller delivers them with
+   `github_op`. That folds `coding-security`'s `dependencies/*` write routes and
+   `coding-repo-jobs`' apply step without reviving long-lived workspaces.
+4. **`github_op` options conveyor asks for (coding, one lane).** Only if a conveyor flow needs
+   them: `draft`, `mark_ready`, a PR comment, or a commit-message field. Otherwise fix the
+   `JobKind::GithubOp` doc comment to match `OutputSpec`.
+5. **Do not port**: the code-graph/gateway/analysis/ai/realtime/testing-orchestration surfaces
+   (see the drop verdicts above). If a future consumer appears, reopen per route family with a
+   named caller.
+
+## Method / evidence
+
+- Route inventories read from each repo's `origin/main` at the pinned SHAs (FastAPI decorators in
+  `src/routers/**`, `src/main.py`, `src/app_factory.py`).
+- Rust status read from `src/domain.rs`, `src/lib.rs`, `src/routes/*`, `src/runner/*`,
+  `src/worker.rs`, `src/deliver.rs`, `src/read.rs`, `src/parity.rs` at `origin/main`.
+- Consumer grep: `conveyor`, `agent`, `care-bus-agents`, `commonpractice`, gitops-production for
+  the internal coding host, `api.nonagentic.ai/coding`, and the Python resource prefixes
+  (`api/workspaces`, `api/graphs`, `api/security/`, `api/repositories`): only conveyor's
+  `coding_jobs.*` actions.
+- Retirement: gitops commit `e4dfe96659` (PR #5340) — the fleet's manifests, namespaces, routes
+  and four databases were deleted; the PR records the owner ruling that the parity oracle is
+  forgone.
+
+## Not this lane
+
+The ten Python repositories are still public and unarchived (dependabot pushes to them on
+2026-12-11/12/14). They should go through the owner's retire procedure
+(`retire-python-repos-archive-and-republish`: rename to `<repo>-archive`, transfer to
+`nonagenticai-archive`, publish a cleaned public repo under the original name).
