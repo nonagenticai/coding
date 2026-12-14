@@ -1,8 +1,9 @@
 //! Seed a workspace from a GitHub repository: one tarball request with the App installation
 //! token, bounded and validated through the same archive rules a Pod uses.
 //!
-//! The repository must be on `CODING_OUTPUT_REPOS` — the same allowlist reading (`repo_tree`,
-//! `repo_file`) and delivery (`github_op`) use, checked before any GitHub call. The tarball is
+//! The repository must be on `CODING_SOURCE_REPOS` — the read allowlist (`owner/name` or
+//! `owner/*`) — checked before any GitHub call. Delivery's write allowlist and the create-org
+//! list are different authorities and are never consulted here. The tarball is
 //! streamed with a hard byte cap; redirects are followed only to GitHub's own hosts, with the
 //! installation token re-attached explicitly (the HTTP client strips credentials across hosts).
 
@@ -63,7 +64,7 @@ fn git_error(code: &'static str, status: StatusCode, message: impl Into<String>)
 ///
 /// # Errors
 ///
-/// `output_repo_not_allowed` (400), `workspace_git_not_configured` (503),
+/// `source_repo_not_allowed` (400), `workspace_git_not_configured` (503),
 /// `workspace_git_not_found` (404), `workspace_git_unavailable` (502), and
 /// `workspace_invalid`/`workspace_too_large` for a tree that breaks a rule.
 pub async fn fetch_tree(
@@ -73,16 +74,13 @@ pub async fn fetch_tree(
     git_ref: &str,
 ) -> Result<(String, Tree), AppError> {
     validate_repo(repo)?;
-    if !allowlist
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(repo))
-    {
+    if !crate::allowlist::repo_allowed(allowlist, repo) {
         return Err(git_error(
-            "output_repo_not_allowed",
+            "source_repo_not_allowed",
             StatusCode::BAD_REQUEST,
             format!(
-                "{repo} is not on CODING_OUTPUT_REPOS; a workspace may only import an allowlisted \
-                 repository"
+                "{repo} is not on {}; a workspace may only import an allowlisted repository",
+                crate::allowlist::SOURCE_REPOS_ENV
             ),
         ));
     }

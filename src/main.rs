@@ -328,6 +328,7 @@ async fn serve() -> Result<(), StartupError> {
         app(AppState {
             pool,
             default_tenant: cfg.default_tenant.clone(),
+            source_repos: coding::allowlist::configured_source_repos(),
             output_repos: coding::deliver::configured_output_repos(),
             github_app,
             create_orgs: coding::repo_create::configured_create_orgs(),

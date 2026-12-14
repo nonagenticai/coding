@@ -174,10 +174,11 @@ used by the client when none is configured. Every store query is tenant-scoped.
 `/api/sources` (POST), `/api/sources/{id}/blob` (GET), `/api/openapi.json`,
 `/docs/openapi.json` (the same document, unauthenticated), and the workspace routes (all POST, id
 in the body): `/api/workspaces`, `/api/workspaces/status`, `/api/workspaces/tree`,
-`/api/workspaces/read`, `/api/workspaces/search`, `/api/workspaces/apply`, `/api/workspaces/diff`,
-`/api/workspaces/symbols`. Every handler is registered once, through `routes!` in `src/lib.rs`,
-so the served router and the OpenAPI document cannot drift; the two spec paths are mounted
-directly beside the router so the document does not document itself.
+`/api/workspaces/read`, `/api/workspaces/search`, `/api/workspaces/apply`,
+`/api/workspaces/import`, `/api/workspaces/diff`, `/api/workspaces/symbols`. Every handler is
+registered once, through `routes!` in `src/lib.rs`, so the served router and the OpenAPI document
+cannot drift; the two spec paths are mounted directly beside the router so the document does not
+document itself.
 
 ## Workspaces
 
@@ -202,6 +203,17 @@ creation tree is kept as `workspace_base_files` for `/diff`.
 - `symbols` parses Rust and Python workspace files with tree-sitter and returns definitions
   (functions, methods, structs, enums, traits, impls, classes; name, kind, parent, line range,
   signature) plus imports — navigation, not a verdict. Bounded at 2 000 symbols / 2 000 files.
+- `POST /api/workspaces/import` merges a second source (an upload or an allowlisted GitHub repo)
+  into an existing workspace, optionally under a destination `prefix` and filtered by
+  `include`/`exclude` globs. Existing paths are skipped unless `replace` is set; the caps and the
+  `expected_revision` check apply to the merged tree, and the revision moves only when a file is
+  written. This is how several repositories share one workspace.
+- `create`, `apply` and `import` accept an `Idempotency-Key` header: a replay with the same key
+  and request returns the stored response without running again; the same key with a different
+  request is `409 idempotency_conflict`.
+- Repository allowlists are split: `CODING_SOURCE_REPOS` authorises reads (`from: git`, `import`,
+  `repo_tree`, `repo_file`); `CODING_OUTPUT_REPOS` authorises `github_op` deliveries. Both accept
+  exact `owner/name` entries and `owner/*` organisation patterns.
 
 Workspace routes are a static-path `POST` with JSON body on purpose: conveyor's external action
 engine cannot template a path and sends no body on a GET.
@@ -256,7 +268,10 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
 | `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions) |
 | `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped) |
+<<<<<<< HEAD
 | `symbols.rs` | tree-sitter outline (Rust/Python definitions and imports) for `/symbols` |
+=======
+| `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |
 | `routes/workspaces.rs` | the workspace HTTP handlers |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |
 | `source_archive.rs` | the gzip-tar packer and the hostile-input validator |

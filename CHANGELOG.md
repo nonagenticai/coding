@@ -45,7 +45,11 @@ All notable changes to this project are documented here. The format follows
   (single or batch, line ranges), `/search` (literal or regex, globs, context), `/apply`
   (atomic batch of `write`, `edit`, `patch`, `delete`, `move` with optimistic revision
   checking), and `/diff` against the base snapshot. Stored in Postgres (migration 0005);
-  migration drops the unused placeholder `workspaces` table.
+  migration drops the unused placeholder `workspaces` table. `POST /api/workspaces/import`
+  merges a second upload/GitHub source into a workspace (optional `prefix`, `include`/`exclude`
+  globs, `replace`, `expected_revision`). `create`/`apply`/`import` honour an `Idempotency-Key`
+  header (migration 0006). Repository allowlists are split: `CODING_SOURCE_REPOS` for reads and
+  `CODING_OUTPUT_REPOS` for deliveries, both accepting `owner/*` patterns.
 - `kind: scan` really scans: betterleaks over any tree (the repository's own config, else the
   image's fleet rules, with the config's sha256 on the check) plus a manifest-driven dependency
   audit (cargo-audit for `Cargo.lock`, pip-audit for Python). `kind: analyze` detects the tree's

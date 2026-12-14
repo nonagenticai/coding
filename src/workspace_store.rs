@@ -621,6 +621,380 @@ pub async fn apply(
     Ok((revision, outcome.outcomes))
 }
 
+/// What importing a source tree into an existing workspace did.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ImportOutcome {
+    /// The workspace revision after the import (unchanged when nothing was written).
+    pub revision: i64,
+    /// Paths that did not exist before and were added.
+    pub imported: usize,
+    /// Existing paths overwritten because `replace` was set.
+    pub replaced: usize,
+    /// Existing paths left untouched because `replace` was unset.
+    pub skipped: usize,
+    /// Total files in the workspace after the import.
+    pub files: i64,
+    /// Total bytes in the workspace after the import.
+    pub bytes: i64,
+}
+
+/// Merge a source tree into an existing workspace under the row lock. Paths in `tree` are the
+/// final target paths (any prefix is already applied by the caller).
+///
+/// Existing paths are left untouched unless `replace` is set. Any cap breach is an error and
+/// nothing is written; when no file is written the revision does not move.
+///
+/// # Errors
+///
+/// `workspace_not_found`, `revision_conflict` (409), `path_invalid` / `workspace_invalid`,
+/// `workspace_too_large` (413), and `AppError::Database` when Postgres fails.
+#[allow(clippy::too_many_lines)] // reason: one transaction; every step must stay in this order.
+pub async fn import(
+    pool: &PgPool,
+    tenant: &str,
+    id: &str,
+    expected_revision: Option<i64>,
+    tree: &Tree,
+    replace: bool,
+) -> Result<ImportOutcome, AppError> {
+    for (path, file) in tree {
+        validate_path(path).map_err(|error| ws_err(&error))?;
+        let size = u64::try_from(file.data.len()).unwrap_or(u64::MAX);
+        if size > crate::workspace::MAX_WORKSPACE_FILE_BYTES as u64 {
+            let error = WorkspaceError::TooLarge(format!(
+                "{path}: {size} bytes is over the {}-byte file cap",
+                crate::workspace::MAX_WORKSPACE_FILE_BYTES
+            ));
+            return Err(ws_err(&error));
+        }
+    }
+
+    let mut tx = pool.begin().await?;
+    let locked: Option<(i64,)> = sqlx::query_as(
+        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| map_uuid(error, "workspace", id))?;
+    let Some((current_revision,)) = locked else {
+        return Err(workspace_not_found(id));
+    };
+    if let Some(expected) = expected_revision
+        && expected != current_revision
+    {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "revision_conflict",
+            format!(
+                "workspace {id} is at revision {current_revision}, not the expected {expected}"
+            ),
+        )
+        .with_details(serde_json::json!({"current_revision": current_revision})));
+    }
+
+    let existing: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT path, size FROM workspace_files WHERE tenant_id = $1 AND workspace_id = $2::uuid",
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let existing_by_path: HashMap<&str, i64> = existing
+        .iter()
+        .map(|(path, size)| (path.as_str(), *size))
+        .collect();
+    let existing_files = i64::try_from(existing.len()).unwrap_or(i64::MAX);
+    let existing_bytes: i64 = existing.iter().map(|(_, size)| *size).sum();
+
+    let mut imported = 0usize;
+    let mut replaced = 0usize;
+    let mut skipped = 0usize;
+    let mut files_delta: i64 = 0;
+    let mut bytes_delta: i64 = 0;
+    let mut writes: Vec<(&str, &TreeFile)> = Vec::new();
+    for (path, file) in tree {
+        let size = i64::try_from(file.data.len()).unwrap_or(i64::MAX);
+        match existing_by_path.get(path.as_str()) {
+            None => {
+                imported += 1;
+                files_delta += 1;
+                bytes_delta = bytes_delta.saturating_add(size);
+                writes.push((path.as_str(), file));
+            }
+            Some(old_size) if replace => {
+                replaced += 1;
+                bytes_delta = bytes_delta.saturating_add(size.saturating_sub(*old_size));
+                writes.push((path.as_str(), file));
+            }
+            Some(_) => skipped += 1,
+        }
+    }
+    let final_files = existing_files.saturating_add(files_delta);
+    let final_bytes = existing_bytes.saturating_add(bytes_delta);
+    let final_files_usize = usize::try_from(final_files).unwrap_or(usize::MAX);
+    if final_files_usize > crate::workspace::MAX_WORKSPACE_FILES {
+        let error = WorkspaceError::TooLarge(format!(
+            "the workspace would carry {final_files} files, over the {}-file cap",
+            crate::workspace::MAX_WORKSPACE_FILES
+        ));
+        return Err(ws_err(&error));
+    }
+    let final_bytes_u64 = u64::try_from(final_bytes).unwrap_or(u64::MAX);
+    if final_bytes < 0 || final_bytes_u64 > crate::workspace::MAX_WORKSPACE_BYTES {
+        let error = WorkspaceError::TooLarge(format!(
+            "the workspace would carry {final_bytes} bytes, over the {}-byte cap",
+            crate::workspace::MAX_WORKSPACE_BYTES
+        ));
+        return Err(ws_err(&error));
+    }
+
+    let mut blob_shas: Vec<String> = Vec::new();
+    let mut blob_bytes: Vec<Vec<u8>> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    let mut shas: Vec<String> = Vec::new();
+    let mut sizes: Vec<i64> = Vec::new();
+    let mut modes: Vec<i32> = Vec::new();
+    let mut binaries: Vec<bool> = Vec::new();
+    for (path, file) in &writes {
+        let sha = sha256_hex(&file.data);
+        if !blob_shas.iter().any(|known| known == &sha) {
+            blob_shas.push(sha.clone());
+            blob_bytes.push(file.data.clone());
+        }
+        paths.push((*path).to_owned());
+        shas.push(sha);
+        sizes.push(i64::try_from(file.data.len()).unwrap_or(i64::MAX));
+        modes.push(if file.executable { 493 } else { 420 });
+        binaries.push(is_binary(&file.data));
+    }
+    if !blob_shas.is_empty() {
+        sqlx::query(
+            r"
+            INSERT INTO workspace_blobs (tenant_id, sha256, bytes)
+            SELECT $1, t.sha256, t.bytes
+            FROM unnest($2::text[], $3::bytea[]) AS t(sha256, bytes)
+            ON CONFLICT (tenant_id, sha256) DO NOTHING
+            ",
+        )
+        .bind(tenant)
+        .bind(&blob_shas)
+        .bind(&blob_bytes)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let revision = if paths.is_empty() {
+        current_revision
+    } else {
+        sqlx::query(
+            r"
+            INSERT INTO workspace_files
+                (tenant_id, workspace_id, path, sha256, size, mode, is_binary)
+            SELECT $1, $2::uuid, t.path, t.sha256, t.size, t.mode, t.is_binary
+            FROM unnest($3::text[], $4::text[], $5::bigint[], $6::integer[], $7::boolean[])
+                 AS t(path, sha256, size, mode, is_binary)
+            ON CONFLICT (workspace_id, path) DO UPDATE SET
+                sha256 = EXCLUDED.sha256, size = EXCLUDED.size, mode = EXCLUDED.mode,
+                is_binary = EXCLUDED.is_binary, updated_at = now()
+            ",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(&paths)
+        .bind(&shas)
+        .bind(&sizes)
+        .bind(&modes)
+        .bind(&binaries)
+        .execute(&mut *tx)
+        .await?;
+        let (revision,): (i64,) = sqlx::query_as(
+            r"
+            UPDATE workspaces SET revision = revision + 1, updated_at = now()
+            WHERE id = $1::uuid AND tenant_id = $2
+            RETURNING revision
+            ",
+        )
+        .bind(id)
+        .bind(tenant)
+        .fetch_one(&mut *tx)
+        .await?;
+        revision
+    };
+    tx.commit().await?;
+    Ok(ImportOutcome {
+        revision,
+        imported,
+        replaced,
+        skipped,
+        files: final_files,
+        bytes: final_bytes,
+    })
+}
+
+/// The state of an idempotency key at the start of a mutating workspace request.
+#[derive(Debug)]
+pub enum IdempotencyState {
+    /// The key was newly claimed (or its stale claim reclaimed); run the request.
+    Fresh,
+    /// The key finished before with the same request: replay this response.
+    Replay {
+        status: i32,
+        body: serde_json::Value,
+    },
+    /// The key already names a different action or request body.
+    Conflict,
+    /// The key is claimed by a request still in flight.
+    InFlight,
+}
+
+#[derive(sqlx::FromRow)]
+struct IdempotencyRow {
+    action: String,
+    request_hash: String,
+    status: Option<i32>,
+    body: Option<serde_json::Value>,
+    stale: bool,
+}
+
+/// Claim `(tenant, key)` for a mutating workspace request, or report what the key already means.
+///
+/// # Errors
+///
+/// `AppError::Database` when Postgres fails.
+pub async fn idempotency_begin(
+    pool: &PgPool,
+    tenant: &str,
+    key: &str,
+    action: &str,
+    request_hash: &str,
+) -> Result<IdempotencyState, AppError> {
+    let mut tx = pool.begin().await?;
+    let inserted: Option<(i32,)> = sqlx::query_as(
+        r"
+        INSERT INTO workspace_idempotency (tenant_id, key, action, request_hash)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (tenant_id, key) DO NOTHING
+        RETURNING 1
+        ",
+    )
+    .bind(tenant)
+    .bind(key)
+    .bind(action)
+    .bind(request_hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if inserted.is_some() {
+        tx.commit().await?;
+        return Ok(IdempotencyState::Fresh);
+    }
+    let row: Option<IdempotencyRow> = sqlx::query_as(
+        r"
+        SELECT action, request_hash, status, body,
+               (body IS NULL AND created_at < now() - interval '2 minutes') AS stale
+        FROM workspace_idempotency
+        WHERE tenant_id = $1 AND key = $2
+        FOR UPDATE
+        ",
+    )
+    .bind(tenant)
+    .bind(key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(IdempotencyRow {
+        action: stored_action,
+        request_hash: stored_hash,
+        status,
+        body,
+        stale,
+    }) = row
+    else {
+        // The row vanished between the two statements (another caller released it): claim anew.
+        tx.commit().await?;
+        return Ok(IdempotencyState::Fresh);
+    };
+    if stored_action != action || stored_hash != request_hash {
+        tx.commit().await?;
+        return Ok(IdempotencyState::Conflict);
+    }
+    if let (Some(status), Some(body)) = (status, body) {
+        tx.commit().await?;
+        return Ok(IdempotencyState::Replay { status, body });
+    }
+    if stale {
+        sqlx::query(
+            r"
+            UPDATE workspace_idempotency
+            SET created_at = now()
+            WHERE tenant_id = $1 AND key = $2
+            ",
+        )
+        .bind(tenant)
+        .bind(key)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(IdempotencyState::Fresh);
+    }
+    tx.commit().await?;
+    Ok(IdempotencyState::InFlight)
+}
+
+/// Record the response for a claimed key, so a replay returns it verbatim.
+///
+/// # Errors
+///
+/// `AppError::Database` when Postgres fails.
+pub async fn idempotency_finish(
+    pool: &PgPool,
+    tenant: &str,
+    key: &str,
+    request_hash: &str,
+    status: i32,
+    body: &serde_json::Value,
+) -> Result<(), AppError> {
+    sqlx::query(
+        r"
+        UPDATE workspace_idempotency
+        SET status = $4, body = $5
+        WHERE tenant_id = $1 AND key = $2 AND request_hash = $3
+        ",
+    )
+    .bind(tenant)
+    .bind(key)
+    .bind(request_hash)
+    .bind(status)
+    .bind(body)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Release a claimed key after a failed request, so the caller can retry.
+///
+/// # Errors
+///
+/// `AppError::Database` when Postgres fails.
+pub async fn idempotency_release(
+    pool: &PgPool,
+    tenant: &str,
+    key: &str,
+    request_hash: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
+        r"
+        DELETE FROM workspace_idempotency
+        WHERE tenant_id = $1 AND key = $2 AND request_hash = $3 AND body IS NULL
+        ",
+    )
+    .bind(tenant)
+    .bind(key)
+    .bind(request_hash)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Delete a workspace and its orphaned blobs. Returns `false` when the tenant does not own it.
 ///
 /// # Errors
