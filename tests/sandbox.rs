@@ -931,7 +931,6 @@ async fn every_named_upload_source_is_prepared_with_its_own_capability() {
 // The report kinds are refused before a Pod unless the image implements them
 // ─────────────────────────────────────────────────────────────────────────────
 
-<<<<<<< HEAD
 /// `test_filter` is refused before any Pod unless the image understands it.
 #[tokio::test]
 async fn test_filter_is_refused_before_any_pod_when_the_image_lacks_it() {
@@ -956,7 +955,11 @@ async fn test_filter_is_refused_before_any_pod_when_the_image_lacks_it() {
         "the refusal must name the flag: {error}"
     );
     assert!(
-=======
+        stub.inner.lock().expect("stub lock").created.is_empty(),
+        "no Pod may be created before the refusal"
+    );
+}
+
 /// `dependency_upgrade` with `apply: true` is refused before any Pod without the mutate flag.
 #[tokio::test]
 async fn dependency_upgrade_apply_is_refused_before_any_pod_without_mutate() {
@@ -977,7 +980,6 @@ async fn dependency_upgrade_apply_is_refused_before_any_pod_without_mutate() {
         "unexpected refusal {error:?}"
     );
     assert!(
->>>>>>> 893d5b0 (feat(runner): dependency_upgrade apply returns the changed lockfile)
         stub.inner.lock().expect("stub lock").created.is_empty(),
         "no Pod may be created before the refusal"
     );
