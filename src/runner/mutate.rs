@@ -268,6 +268,46 @@ fn collect_changed(
     Ok(files)
 }
 
+/// One upgrade run: the tool to spawn, the argv of each step, and the environment they need.
+struct UpgradePlan<'a> {
+    program: &'a str,
+    steps: Vec<Vec<&'a str>>,
+    env: Vec<(&'static str, &'static str)>,
+}
+
+fn upgrade_plan<'a>(
+    tools: &'a Tools,
+    ecosystem: Ecosystem,
+    packages: &'a [String],
+) -> UpgradePlan<'a> {
+    match ecosystem {
+        Ecosystem::Rust => UpgradePlan {
+            program: tools.cargo,
+            steps: if packages.is_empty() {
+                vec![vec!["update"]]
+            } else {
+                packages
+                    .iter()
+                    .map(|package| vec!["update", "-p", package.as_str()])
+                    .collect()
+            },
+            env: Vec::new(),
+        },
+        Ecosystem::Python => UpgradePlan {
+            program: tools.uv,
+            steps: if packages.is_empty() {
+                vec![vec!["lock", "--upgrade"]]
+            } else {
+                packages
+                    .iter()
+                    .map(|package| vec!["lock", "--upgrade-package", package.as_str()])
+                    .collect()
+            },
+            env: python_env(),
+        },
+    }
+}
+
 /// Apply `dependency_upgrade` with `apply: true`: run the ecosystem's update command within the
 /// manifest's constraints (or for the named packages only) and return the changed lockfile(s)
 /// through the same gzip+base64 channel as `format`/`lock`.
@@ -289,47 +329,11 @@ pub async fn run_upgrade(
             describe_tree(dir)
         ));
     };
-    struct Commands<'a> {
-        program: &'a str,
-        commands: Vec<Vec<&'a str>>,
-        env: Vec<(&'static str, &'static str)>,
-    }
-    let Commands {
+    let UpgradePlan {
         program,
-        commands,
+        steps: commands,
         env,
-    } = match ecosystem {
-        Ecosystem::Rust => {
-            let commands = if packages.is_empty() {
-                vec![vec!["update"]]
-            } else {
-                packages
-                    .iter()
-                    .map(|package| vec!["update", "-p", package.as_str()])
-                    .collect()
-            };
-            Commands {
-                program: tools.cargo,
-                commands,
-                env: Vec::new(),
-            }
-        }
-        Ecosystem::Python => {
-            let commands = if packages.is_empty() {
-                vec![vec!["lock", "--upgrade"]]
-            } else {
-                packages
-                    .iter()
-                    .map(|package| vec!["lock", "--upgrade-package", package.as_str()])
-                    .collect()
-            };
-            Commands {
-                program: tools.uv,
-                commands,
-                env: python_env(),
-            }
-        }
-    };
+    } = upgrade_plan(tools, ecosystem, packages);
 
     let before = snapshot(dir);
     let started = Instant::now();
