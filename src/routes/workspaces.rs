@@ -446,7 +446,9 @@ pub async fn workspace_read(
         shas.insert(meta.sha256.clone());
     }
     let blobs = workspace_store::load_blobs(&state.pool, tenant.as_str(), &shas).await?;
-    let mut files = Vec::with_capacity(wanted.len());
+    // No pre-allocation from the request's count: the batch cap already bounds `wanted`, and a
+    // capacity argument read straight from a request field is an allocation-size finding.
+    let mut files = Vec::new();
     let mut total_bytes = 0usize;
     for path in &wanted {
         let meta = by_path[path.as_str()];
