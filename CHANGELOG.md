@@ -19,6 +19,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `GET /docs/openapi.json` serves the same unauthenticated OpenAPI document as
+  `GET /api/openapi.json` (one handler, two paths), so callers fetching the spec from the docs
+  location get JSON without a bearer. ARCHITECTURE's HTTP surface also drops the invented
+  `/ready` route (the real one is `/api/health/ready`).
 - `kind: scan` really scans: betterleaks over any tree (the repository's own config, else the
   image's fleet rules, with the config's sha256 on the check) plus a manifest-driven dependency
   audit (cargo-audit for `Cargo.lock`, pip-audit for Python). `kind: analyze` detects the tree's

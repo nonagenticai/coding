@@ -83,6 +83,7 @@ pub fn app(state: AppState) -> Router {
     let (router, _) = api_router().split_for_parts();
     router
         .route("/api/openapi.json", get(routes::openapi_json))
+        .route("/docs/openapi.json", get(routes::openapi_json))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
