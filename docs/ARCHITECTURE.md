@@ -268,9 +268,7 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
 | `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions) |
 | `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped) |
-<<<<<<< HEAD
 | `symbols.rs` | tree-sitter outline (Rust/Python definitions and imports) for `/symbols` |
-=======
 | `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |
 | `routes/workspaces.rs` | the workspace HTTP handlers |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |
