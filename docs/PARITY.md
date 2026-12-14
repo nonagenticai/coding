@@ -77,7 +77,7 @@ Status legend: **ported** = a job kind does the work; **partial** = job kind exi
 
 | Family (routes) | Rust status | Verdict |
 |---|---|---|
-| Workspace lifecycle: list/create/get/status/delete, mkdir/touch/write-file/files/search/move/delete (`/api/workspaces/*`) | **absent** — no route creates a workspace; jobs take a source (`git`, `upload`, `inline`) and run in one ephemeral Pod | **drop**; see "dead fields" below |
+| Workspace lifecycle: list/create/get/status/delete, mkdir/touch/write-file/files/search/move/delete (`/api/workspaces/*`) | **absent** — no route creates a workspace; jobs take a source (`git`, `upload`, `inline`) and run in one ephemeral Pod | **drop**; see gap 2 below |
 | Workspace git: status/diff/commit/restore/branch/fetch/push | **absent** | **drop** — delivery is `github_op`; there is no persistent checkout to diff |
 | `install-dependencies`, `dependency-status`, `package-upgrade`, `package-modify` | **partial** — job kinds `dependency_upgrade` (lookup only), `check` plans install deps | **fold** — see backlog item 3 |
 | `exec`, `exec/async`, `exec/jobs/{id}` (arbitrary allowlisted command) | **absent, by design** — the runner runs compiled-in plans only (`src/runner/mod.rs`) | **drop** |
@@ -211,10 +211,11 @@ Ordered by "what conveyor can ask for today and gets wrong" first.
   `src/routers/**`, `src/main.py`, `src/app_factory.py`).
 - Rust status read from `src/domain.rs`, `src/lib.rs`, `src/routes/*`, `src/runner/*`,
   `src/worker.rs`, `src/deliver.rs`, `src/read.rs`, `src/parity.rs` at `origin/main`.
-- Consumer grep: `conveyor`, `agent`, `care-bus-agents`, `commonpractice`, gitops-production for
-  the internal coding host, `api.nonagentic.ai/coding`, and the Python resource prefixes
-  (`api/workspaces`, `api/graphs`, `api/security/`, `api/repositories`): only conveyor's
-  `coding_jobs.*` actions.
+- Consumer grep: `conveyor`, `agent`, `care-bus-agents`, `commonpractice` and gitops-production
+  for the service's hostnames (no direct match — conveyor addresses the service through its
+  action engine and an env-configured URL) and for the Python resource prefixes
+  (`api/workspaces`, `api/graphs`, `api/security/`, `api/repositories` — only conveyor's
+  design/parity data). The only caller found is conveyor's `coding_jobs.*` pair.
 - Retirement: gitops commit `e4dfe96659` (PR #5340) — the fleet's manifests, namespaces, routes
   and four databases were deleted; the PR records the owner ruling that the parity oracle is
   forgone.
