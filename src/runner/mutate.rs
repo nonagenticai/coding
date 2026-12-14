@@ -289,7 +289,16 @@ pub async fn run_upgrade(
             describe_tree(dir)
         ));
     };
-    let (program, commands, env): (&str, Vec<Vec<&str>>, Vec<(&str, &str)>) = match ecosystem {
+    struct Commands<'a> {
+        program: &'a str,
+        commands: Vec<Vec<&'a str>>,
+        env: Vec<(&'static str, &'static str)>,
+    }
+    let Commands {
+        program,
+        commands,
+        env,
+    } = match ecosystem {
         Ecosystem::Rust => {
             let commands = if packages.is_empty() {
                 vec![vec!["update"]]
@@ -299,7 +308,11 @@ pub async fn run_upgrade(
                     .map(|package| vec!["update", "-p", package.as_str()])
                     .collect()
             };
-            (tools.cargo, commands, Vec::new())
+            Commands {
+                program: tools.cargo,
+                commands,
+                env: Vec::new(),
+            }
         }
         Ecosystem::Python => {
             let commands = if packages.is_empty() {
@@ -310,7 +323,11 @@ pub async fn run_upgrade(
                     .map(|package| vec!["lock", "--upgrade-package", package.as_str()])
                     .collect()
             };
-            (tools.uv, commands, python_env())
+            Commands {
+                program: tools.uv,
+                commands,
+                env: python_env(),
+            }
         }
     };
 
