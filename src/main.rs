@@ -314,6 +314,13 @@ async fn serve() -> Result<(), StartupError> {
     let cfg = Config::from_env()?;
     let pool = connect_and_migrate(&cfg.database_url, cfg.database_migrate_url.as_deref()).await?;
 
+    let github_app = coding::github_app::GitHubApp::from_env()
+        .map_err(|message| {
+            StartupError::Worker(coding::error::AppError::Unavailable(format!(
+                "github app: {message}"
+            )))
+        })?
+        .map(std::sync::Arc::new);
     let listener = TcpListener::bind(cfg.bind_addr).await?;
     tracing::info!(addr = %listener.local_addr()?, "listening");
     axum::serve(
@@ -322,6 +329,7 @@ async fn serve() -> Result<(), StartupError> {
             pool,
             default_tenant: cfg.default_tenant.clone(),
             output_repos: coding::deliver::configured_output_repos(),
+            github_app,
         }),
     )
     .with_graceful_shutdown(shutdown_signal())

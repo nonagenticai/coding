@@ -186,6 +186,45 @@ pub fn unpack(blob: &[u8], dir: &Path) -> Result<Manifest, ArchiveError> {
     totals.finish()
 }
 
+/// Validate an archive and return every regular file's contents in memory.
+///
+/// Used by the workspace importer (upload and git tarball): the archive stays bounded by the same
+/// caps as [`validate`], and the returned entries are exactly the files a Pod would materialise.
+///
+/// # Errors
+///
+/// The same classes as [`validate`], plus `ArchiveError::Io` when an entry's bytes cannot be read.
+pub fn read_entries(blob: &[u8]) -> Result<Vec<PackFile>, ArchiveError> {
+    if blob.len() > MAX_COMPRESSED_BYTES {
+        return Err(ArchiveError::TooLarge { size: blob.len() });
+    }
+    let mut totals = Totals::default();
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    walk(blob, |entry| {
+        let path = entry_path(entry)?;
+        let is_dir = entry.header().entry_type().is_dir();
+        let size = entry_size(entry)?;
+        totals.record(&path, size, is_dir, &mut seen)?;
+        if is_dir {
+            return Ok(());
+        }
+        let executable = entry.header().mode().unwrap_or(0o644) & 0o111 != 0;
+        let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        entry
+            .read_to_end(&mut data)
+            .map_err(|err| ArchiveError::Io(format!("cannot read {path:?}: {err}")))?;
+        files.push(PackFile {
+            path,
+            data,
+            executable,
+        });
+        Ok(())
+    })?;
+    let _ = totals.finish()?;
+    Ok(files)
+}
+
 /// The sha256 of the archive bytes, as lowercase hex. This is what a Pod verifies before it
 /// unpacks, and what the API reports to the client.
 #[must_use]
