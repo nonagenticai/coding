@@ -1037,6 +1037,12 @@ impl Sandbox {
         {
             return Err(SandboxError::TestFilterNotEnabled);
         }
+        if kind == JobKind::DependencyUpgrade
+            && spec_json.pointer("/input/upgrade/apply") == Some(&serde_json::Value::Bool(true))
+            && !self.config.mutate
+        {
+            return Err(SandboxError::MutateNotEnabled);
+        }
         if !self.config.options
             && spec_json
                 .pointer("/input/options")

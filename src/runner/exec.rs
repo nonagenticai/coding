@@ -344,10 +344,17 @@ pub async fn run_in_with(
     // the materialised trees directly. They run BEFORE the profile-marker gate for the same reason
     // the security kinds do: they detect their ecosystem from the tree, not from
     // `input.profile`, so a Python repository sent as `rust` is still answered.
+    let upgrade_apply = spec.kind == JobKind::DependencyUpgrade
+        && spec
+            .input
+            .upgrade
+            .as_ref()
+            .is_some_and(|upgrade| upgrade.apply);
     if matches!(
         spec.kind,
         JobKind::CrateMap | JobKind::DependencyUpgrade | JobKind::Sbom
-    ) {
+    ) && !upgrade_apply
+    {
         let mut summaries: Vec<String> = Vec::new();
         for unit in &units {
             if unit.source.is_none() {
@@ -413,24 +420,42 @@ pub async fn run_in_with(
     // The mutating kinds (`format`, `lock`) run BEFORE the profile-marker gate and detect their
     // ecosystem from the tree, like the report kinds: the result carries the changed files as
     // gzip+base64 for the caller to apply to its workspace.
-    if matches!(spec.kind, JobKind::Format | JobKind::Lock) {
+    if matches!(spec.kind, JobKind::Format | JobKind::Lock) || upgrade_apply {
         let mut summaries: Vec<String> = Vec::new();
         for unit in &units {
             if unit.source.is_none() {
                 continue;
             }
             let target_dir = target_dir_for(&unit.dir);
-            match crate::runner::mutate::run_unit(
-                tools,
-                spec.kind,
-                &unit.dir,
-                unit.name,
-                &target_dir,
-                deadline,
-                cancel,
-            )
-            .await
-            {
+            let outcome = if upgrade_apply {
+                let packages: &[String] = spec
+                    .input
+                    .upgrade
+                    .as_ref()
+                    .map_or(&[], |upgrade| upgrade.packages.as_slice());
+                crate::runner::mutate::run_upgrade(
+                    tools,
+                    &unit.dir,
+                    unit.name,
+                    packages,
+                    &target_dir,
+                    deadline,
+                    cancel,
+                )
+                .await
+            } else {
+                crate::runner::mutate::run_unit(
+                    tools,
+                    spec.kind,
+                    &unit.dir,
+                    unit.name,
+                    &target_dir,
+                    deadline,
+                    cancel,
+                )
+                .await
+            };
+            match outcome {
                 crate::runner::mutate::Outcome::Changed {
                     checks,
                     files,

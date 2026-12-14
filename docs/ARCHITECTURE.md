@@ -91,7 +91,11 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
 - `dependency_upgrade` asks for the newest release of each direct dependency: `uv tree
   --outdated` for a `uv.lock` tree, `cargo metadata` plus the crates.io sparse index for a
   `Cargo.lock` tree. The check is green only when the lookup completed; an unreachable index is
-  `failed`, never an empty "everything is current".
+  `failed`, never an empty "everything is current". With `input.upgrade.apply: true` it instead
+  runs `cargo update` (optionally `-p <package>`) or `uv lock --upgrade[-package <package>]`
+  within the manifest's constraints and returns the changed files gzip+base64 in `result.files`
+  (gated on `CODING_RUNNER_MUTATE`); crossing a manifest constraint is done by editing the
+  manifest and running a `lock` job.
 - `sbom` runs syft `dir:.` for a `CycloneDX` report; a report that does not parse is `failed`.
 - `image_scan` runs trivy's vulnerability scanner over `input.image` (OS packages only; language
   packages are the dependency scanners' business). Public images only: the estate registry needs

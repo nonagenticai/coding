@@ -960,6 +960,31 @@ async fn test_filter_is_refused_before_any_pod_when_the_image_lacks_it() {
     );
 }
 
+/// `dependency_upgrade` with `apply: true` is refused before any Pod without the mutate flag.
+#[tokio::test]
+async fn dependency_upgrade_apply_is_refused_before_any_pod_without_mutate() {
+    let spec = json!({
+        "input": {
+            "source": {"kind": "git", "url": "https://x/y"},
+            "upgrade": {"apply": true}
+        }
+    });
+    let stub = stub(StubInner::default());
+    let sandbox = sandbox_with(&stub, |config| config.mutate = false).await;
+    let error = sandbox
+        .create_run("job-1", "tenant-a", JobKind::DependencyUpgrade, &spec)
+        .await
+        .expect_err("an upgrade apply the image cannot perform must be refused");
+    assert!(
+        matches!(error, SandboxError::MutateNotEnabled),
+        "unexpected refusal {error:?}"
+    );
+    assert!(
+        stub.inner.lock().expect("stub lock").created.is_empty(),
+        "no Pod may be created before the refusal"
+    );
+}
+
 /// `format` and `lock` are refused before any Pod unless the image implements them.
 #[tokio::test]
 async fn mutate_kinds_are_refused_before_any_pod_when_the_image_lacks_them() {
