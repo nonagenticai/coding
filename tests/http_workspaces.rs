@@ -1165,3 +1165,310 @@ async fn workspace_list_restore_delete_and_static_job_control() {
     assert_eq!(body_json(resp).await["error"]["code"], "invalid_job_input");
     db.finish().await;
 }
+
+#[tokio::test]
+async fn import_keeps_dist_and_include_overrides_defaults() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let source_id = upload_source(&db.pool, TENANT, &[("dist/app.js", b"needle\n")]).await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/import",
+        json!({"id": id, "from": {"kind": "upload", "id": source_id}}),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["imported"], 1, "a committed dist/ file must import");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/search",
+        json!({"id": id, "pattern": "needle", "include": ["dist/**"]}),
+    )
+    .await;
+    let found = body_json(resp).await;
+    assert_eq!(found["hits"].as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(found["hits"][0]["path"], "dist/app.js");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn noop_apply_and_restore_keep_revision() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [{"op": "write", "path": "a.txt", "text": "same\n"}]}),
+    )
+    .await;
+    let body = body_json(resp).await;
+    assert_eq!(body["revision"], 2, "{body}");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [{"op": "write", "path": "a.txt", "text": "same\n"}]}),
+    )
+    .await;
+    let body = body_json(resp).await;
+    assert_eq!(
+        body["revision"], 2,
+        "a no-op apply keeps the revision: {body}"
+    );
+
+    let source_id = upload_source(&db.pool, TENANT, &[("b.txt", b"base\n")]).await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces",
+        json!({"from": {"kind": "upload", "id": source_id}}),
+    )
+    .await;
+    let workspace = body_json(resp).await;
+    let upload_id = workspace["id"].as_str().unwrap();
+    assert_eq!(workspace["revision"], 1, "{workspace}");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/restore",
+        json!({"id": upload_id}),
+    )
+    .await;
+    let body = body_json(resp).await;
+    assert_eq!(
+        body["revision"], 1,
+        "a no-op restore keeps the revision: {body}"
+    );
+    assert_eq!(body["restored"], 0);
+    assert_eq!(body["deleted"], 0);
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn list_exact_last_page_has_no_next() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let _id = create_empty(&state).await;
+    let page =
+        body_json(post_json(&state, TENANT, "/api/workspaces/list", json!({"limit": 1})).await)
+            .await;
+    assert_eq!(page["workspaces"].as_array().unwrap().len(), 1, "{page}");
+    assert!(
+        page.get("next").is_none(),
+        "last exact page has no next: {page}"
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn snapshot_matches_revision_under_apply() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let writer_pool = db.pool.clone();
+    let writer_id = id.clone();
+    let writer = tokio::spawn(async move {
+        for i in 0..25u32 {
+            let resp = post_json(
+                &state_for(&writer_pool),
+                TENANT,
+                "/api/workspaces/apply",
+                json!({"id": writer_id, "ops": [
+                    {"op": "write", "path": "rev.txt", "text": format!("rev-{}\n", i + 2)}
+                ]}),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+    });
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_done = std::sync::Arc::clone(&done);
+    let reader_pool = db.pool.clone();
+    let reader_id = id.clone();
+    let reader = tokio::spawn(async move {
+        while !reader_done.load(Ordering::Relaxed) {
+            if let Ok((meta, tree)) =
+                coding::workspace_store::load_snapshot(&reader_pool, TENANT, &reader_id).await
+                && let Some(file) = tree.get("rev.txt")
+            {
+                assert_eq!(
+                    String::from_utf8_lossy(&file.data),
+                    format!("rev-{}\n", meta.revision),
+                    "snapshot tree and revision must come from one locked revision"
+                );
+            }
+        }
+    });
+    writer.await.expect("writer");
+    done.store(true, Ordering::Relaxed);
+    reader.await.expect("reader");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn gc_keeps_concurrently_referenced_blobs() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let a = create_empty(&state).await;
+    let source_id = upload_source(&db.pool, TENANT, &[("shared.txt", b"shared\n")]).await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces",
+        json!({"from": {"kind": "upload", "id": source_id}}),
+    )
+    .await;
+    let b = body_json(resp).await["id"].as_str().unwrap().to_owned();
+    let sha = coding::workspace::sha256_hex(b"shared\n");
+    let bytes = b"shared\n".to_vec();
+    let mut tx = db.pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(4_204_171_001i64)
+        .execute(&mut *tx)
+        .await
+        .expect("shared blob lock");
+    sqlx::query("INSERT INTO workspace_blobs (tenant_id, sha256, bytes) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
+        .bind(TENANT)
+        .bind(&sha)
+        .bind(&bytes)
+        .execute(&mut *tx)
+        .await
+        .expect("insert blob");
+    sqlx::query("INSERT INTO workspace_files (tenant_id, workspace_id, path, sha256, size, mode, is_binary) VALUES ($1, $2::uuid, 'shared.txt', $3, $4, 420, false)")
+        .bind(TENANT)
+        .bind(&a)
+        .bind(&sha)
+        .bind(i64::try_from(bytes.len()).unwrap())
+        .execute(&mut *tx)
+        .await
+        .expect("insert uncommitted file ref");
+    let delete_pool = db.pool.clone();
+    let delete_id = b.clone();
+    let deleter = tokio::spawn(async move {
+        coding::workspace_store::delete(&delete_pool, TENANT, &delete_id).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !deleter.is_finished(),
+        "GC must wait for a mutation holding the shared blob lock"
+    );
+    tx.commit().await.expect("commit mutation");
+    let deleted = deleter.await.expect("join").expect("delete");
+    assert!(deleted);
+    let (_, tree) = coding::workspace_store::load_snapshot(&db.pool, TENANT, &a)
+        .await
+        .expect("the surviving workspace's blob is readable");
+    assert_eq!(tree.get("shared.txt").expect("file").data, bytes);
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn stale_idempotency_claim_runs_once() {
+    let db = TestDb::new().await;
+    let key = "stale-key-1";
+    let first = coding::workspace_store::idempotency_begin(
+        &db.pool,
+        TENANT,
+        key,
+        "workspace.apply",
+        "hash-1",
+    )
+    .await
+    .expect("begin");
+    assert!(matches!(
+        first,
+        coding::workspace_store::IdempotencyState::Fresh
+    ));
+    sqlx::query("UPDATE workspace_idempotency SET created_at = now() - interval '5 minutes' WHERE tenant_id = $1 AND key = $2")
+        .bind(TENANT)
+        .bind(key)
+        .execute(&db.pool)
+        .await
+        .expect("age claim");
+    let pool_a = db.pool.clone();
+    let pool_b = db.pool.clone();
+    let key_a = key.to_owned();
+    let key_b = key.to_owned();
+    let (a, b) = tokio::join!(
+        async move {
+            coding::workspace_store::idempotency_begin(
+                &pool_a,
+                TENANT,
+                &key_a,
+                "workspace.apply",
+                "hash-1",
+            )
+            .await
+        },
+        async move {
+            coding::workspace_store::idempotency_begin(
+                &pool_b,
+                TENANT,
+                &key_b,
+                "workspace.apply",
+                "hash-1",
+            )
+            .await
+        }
+    );
+    let states = [a.expect("a"), b.expect("b")];
+    let fresh = states
+        .iter()
+        .filter(|s| matches!(s, coding::workspace_store::IdempotencyState::Fresh))
+        .count();
+    let inflight = states
+        .iter()
+        .filter(|s| matches!(s, coding::workspace_store::IdempotencyState::InFlight))
+        .count();
+    assert_eq!(fresh, 1, "exactly one request may reclaim the stale key");
+    assert_eq!(
+        inflight, 1,
+        "the other sees the reclaimed request in flight"
+    );
+
+    // A live request touching its claim keeps it from being reclaimed as stale.
+    let live_key = "live-key-1";
+    let live = coding::workspace_store::idempotency_begin(
+        &db.pool,
+        TENANT,
+        live_key,
+        "workspace.apply",
+        "hash-2",
+    )
+    .await
+    .expect("begin live");
+    assert!(matches!(
+        live,
+        coding::workspace_store::IdempotencyState::Fresh
+    ));
+    sqlx::query("UPDATE workspace_idempotency SET created_at = now() - interval '5 minutes' WHERE tenant_id = $1 AND key = $2")
+        .bind(TENANT)
+        .bind(live_key)
+        .execute(&db.pool)
+        .await
+        .expect("age live claim");
+    coding::workspace_store::idempotency_touch(&db.pool, TENANT, live_key, "hash-2")
+        .await
+        .expect("touch");
+    let again = coding::workspace_store::idempotency_begin(
+        &db.pool,
+        TENANT,
+        live_key,
+        "workspace.apply",
+        "hash-2",
+    )
+    .await
+    .expect("begin again");
+    assert!(matches!(
+        again,
+        coding::workspace_store::IdempotencyState::InFlight
+    ));
+    db.finish().await;
+}

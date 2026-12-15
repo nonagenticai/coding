@@ -211,7 +211,12 @@ creation tree is kept as `workspace_base_files` for `/diff`.
   `patch` is a strict unified diff with no fuzz. Caps: 20 000 files, 128 MiB total, 4 MiB per
   file.
 - `search` is literal or Rust-regex (linear time), filtered by path prefix and globs, with
-  default excludes (`target/**`, `node_modules/**`, …) and bounded results/bytes. `read` returns
+  default excludes (`target/**`, `node_modules/**`, …) that an explicit `include` overrides;
+  import applies caller globs only, so a committed `dist/` imports. Snapshots read metadata and
+  tree inside one locked transaction; mutations and blob GC share an advisory lock; a live
+  idempotency claim is refreshed while its request runs; the reaper counts workspace references
+  in single-source, multi-source and evaluate job inputs; a no-op apply/restore never bumps the
+  revision; unified patches end hunks by line count, not header-looking text. `read` returns
   UTF-8 text (optional line range, ≤ 512 KiB per file, batch ≤ 1 MiB) and the metadata of binary
   files. `diff` compares the current tree with the base snapshot in batches and caps the
   unified text at 1 MiB.
