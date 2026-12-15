@@ -138,6 +138,7 @@ async fn upload_source(pool: &PgPool, tenant: &str, files: &[(&str, &[u8])]) -> 
             path: (*path).to_owned(),
             data: data.to_vec(),
             executable: false,
+            symlink: false,
         })
         .collect();
     let blob = source_archive::pack(&packed).expect("pack");
@@ -152,6 +153,61 @@ async fn upload_source(pool: &PgPool, tenant: &str, files: &[(&str, &[u8])]) -> 
     )
     .await
     .expect("store source")
+}
+
+/// One hand-built tar entry for archive fixtures `pack` would refuse (oversize, hardlink, unsafe
+/// symlink).
+struct RawEntry<'a> {
+    path: &'a str,
+    kind: tar::EntryType,
+    link: Option<&'a str>,
+    data: &'a [u8],
+}
+
+fn raw_gzip_archive(entries: &[RawEntry<'_>]) -> Vec<u8> {
+    use std::io::Write;
+    let mut builder = tar::Builder::new(Vec::new());
+    for entry in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(entry.kind);
+        header.set_size(u64::try_from(entry.data.len()).expect("fits"));
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        {
+            let gnu = header.as_gnu_mut().expect("gnu header");
+            let name = entry.path.as_bytes();
+            assert!(name.len() < 100, "fixture path must fit a gnu name");
+            gnu.name[..name.len()].copy_from_slice(name);
+            if let Some(link) = entry.link {
+                let link = link.as_bytes();
+                assert!(link.len() < 100, "fixture link must fit a gnu name");
+                gnu.linkname[..link.len()].copy_from_slice(link);
+            }
+        }
+        header.set_cksum();
+        builder
+            .append(&header, entry.data)
+            .expect("append raw entry");
+    }
+    let raw = builder.into_inner().expect("tar");
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&raw).expect("gzip raw tar");
+    encoder.finish().expect("finish gzip")
+}
+
+async fn post_upload_archive(state: &AppState, tenant: &str, archive: Vec<u8>) -> Response {
+    app(state.clone())
+        .oneshot(
+            Request::post("/api/sources")
+                .header("content-type", "application/gzip")
+                .header("x-tenant-id", tenant)
+                .body(Body::from(archive))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
 }
 
 async fn create_empty(state: &AppState) -> String {
@@ -357,16 +413,19 @@ async fn upload_workspace_preserves_binary_and_batches_reads() {
             path: "a.txt".to_owned(),
             data: b"hello\nworld\n".to_vec(),
             executable: false,
+            symlink: false,
         },
         PackFile {
             path: "b.txt".to_owned(),
             data: b"second\n".to_vec(),
             executable: true,
+            symlink: false,
         },
         PackFile {
             path: "bin.dat".to_owned(),
             data: vec![0, 1, 2, 3],
             executable: false,
+            symlink: false,
         },
     ];
     let blob = source_archive::pack(&files).expect("pack");
@@ -407,8 +466,17 @@ async fn upload_workspace_preserves_binary_and_batches_reads() {
     assert_eq!(resp.status(), StatusCode::OK);
     let read = body_json(resp).await;
     assert_eq!(read["files"][0]["text"], "hello\nworld\n");
+    assert_eq!(read["files"][0]["encoding"], "utf-8");
     assert_eq!(read["files"][1]["binary"], true);
     assert!(read["files"][1]["text"].is_null());
+    assert_eq!(read["files"][1]["encoding"], "base64");
+    assert_eq!(read["files"][1]["data"], "AAECAw==");
+    assert_eq!(read["files"][1]["truncated"], false);
+    assert_eq!(
+        read["files"][1]["sha256"],
+        coding::workspace::sha256_hex(&[0, 1, 2, 3])
+    );
+    assert_eq!(read["files"][1]["symlink"], false);
 
     // Search skips the binary file.
     let resp = post_json(
@@ -492,11 +560,13 @@ fn tarball_fixture() -> Vec<u8> {
             path: "repo-0123456/Cargo.toml".to_owned(),
             data: b"[package]\nname = \"fixture\"\n".to_vec(),
             executable: false,
+            symlink: false,
         },
         PackFile {
             path: "repo-0123456/src/main.rs".to_owned(),
             data: b"fn main() {}\n".to_vec(),
             executable: false,
+            symlink: false,
         },
     ];
     source_archive::pack(&files).expect("pack fixture")
@@ -570,6 +640,7 @@ fn openapi_documents_the_workspace_surface() {
         "/api/workspaces/status",
         "/api/workspaces/tree",
         "/api/workspaces/read",
+        "/api/workspaces/blob",
         "/api/workspaces/search",
         "/api/workspaces/apply",
         "/api/workspaces/import",
@@ -582,6 +653,13 @@ fn openapi_documents_the_workspace_surface() {
         assert!(
             spec["paths"][path]["post"].is_object(),
             "{path} is missing from the OpenAPI document"
+        );
+    }
+    let document = serde_json::to_string(&spec).expect("openapi text");
+    for field in ["encoding", "symlink", "existing_skipped", "next_offset"] {
+        assert!(
+            document.contains(field),
+            "{field} missing from the OpenAPI document"
         );
     }
 }
@@ -633,7 +711,8 @@ async fn import_merges_sources_with_prefix_filters_replace_and_conflicts() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp).await;
     assert_eq!(body["imported"], 2, "{body}");
-    assert_eq!(body["skipped"], 0, "{body}");
+    assert_eq!(body["existing_skipped"], 0, "{body}");
+    assert_eq!(body["skipped"].as_array().unwrap().len(), 0, "{body}");
     assert_eq!(body["revision"], 2, "{body}");
     assert_eq!(body["files"], 2, "{body}");
 
@@ -657,7 +736,8 @@ async fn import_merges_sources_with_prefix_filters_replace_and_conflicts() {
     .await;
     let body = body_json(resp).await;
     assert_eq!(body["imported"], 0, "{body}");
-    assert_eq!(body["skipped"], 2, "{body}");
+    assert_eq!(body["existing_skipped"], 2, "{body}");
+    assert_eq!(body["skipped"].as_array().unwrap().len(), 0, "{body}");
     assert_eq!(body["revision"], 2, "{body}");
 
     // A changed tree with `replace` overwrites the collision and adds the new file.
@@ -683,7 +763,8 @@ async fn import_merges_sources_with_prefix_filters_replace_and_conflicts() {
     let body = body_json(resp).await;
     assert_eq!(body["imported"], 1, "{body}");
     assert_eq!(body["replaced"], 1, "{body}");
-    assert_eq!(body["skipped"], 0, "{body}");
+    assert_eq!(body["existing_skipped"], 0, "{body}");
+    assert_eq!(body["skipped"].as_array().unwrap().len(), 0, "{body}");
     assert_eq!(body["revision"], 3, "{body}");
     let resp = post_json(
         &state,
@@ -972,6 +1053,377 @@ async fn jobs_accept_a_workspace_source_and_reject_foreign_or_stub_kinds() {
             "{kind}"
         );
     }
+    db.finish().await;
+}
+
+#[allow(clippy::too_many_lines)] // reason: one end-to-end fixture over upload, import report and symlink read.
+#[tokio::test]
+async fn import_skips_oversize_and_unsupported_entries_and_rejects_malformed() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let big = vec![0u8; usize::try_from(coding::limits::MAX_FILE_BYTES).unwrap() + 1];
+    let archive = raw_gzip_archive(&[
+        RawEntry {
+            path: "ok.txt",
+            kind: tar::EntryType::Regular,
+            link: None,
+            data: b"ok\n",
+        },
+        RawEntry {
+            path: "big.bin",
+            kind: tar::EntryType::Regular,
+            link: None,
+            data: &big,
+        },
+        RawEntry {
+            path: "hard.txt",
+            kind: tar::EntryType::Link,
+            link: Some("ok.txt"),
+            data: b"",
+        },
+        RawEntry {
+            path: "link.txt",
+            kind: tar::EntryType::Symlink,
+            link: Some("ok.txt"),
+            data: b"",
+        },
+        RawEntry {
+            path: "escape",
+            kind: tar::EntryType::Symlink,
+            link: Some("../outside"),
+            data: b"",
+        },
+    ]);
+    let resp = post_upload_archive(&state, TENANT, archive).await;
+    let status = resp.status();
+    let created = body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["files"], 2, "ok.txt and link.txt land: {created}");
+    let source_id = created["id"].as_str().expect("source id").to_owned();
+
+    let id = create_empty(&state).await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/import",
+        json!({
+            "id": id,
+            "from": {"kind": "upload", "id": source_id},
+            "prefix": "repo"
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["imported"], 2, "{body}");
+    let skipped = body["skipped"].as_array().expect("skipped array");
+    assert_eq!(skipped.len(), 3, "{body}");
+    assert_eq!(skipped[0]["path"], "repo/big.bin");
+    assert_eq!(skipped[0]["reason"], "too_large");
+    assert_eq!(
+        skipped[0]["size"].as_u64(),
+        Some(coding::limits::MAX_FILE_BYTES + 1)
+    );
+    assert_eq!(skipped[1]["path"], "repo/escape");
+    assert_eq!(skipped[1]["reason"], "unsafe_symlink");
+    assert_eq!(
+        skipped[1]["size"].as_u64(),
+        Some(u64::try_from("../outside".len()).unwrap())
+    );
+    assert_eq!(skipped[2]["path"], "repo/hard.txt");
+    assert_eq!(skipped[2]["reason"], "unsupported_type");
+
+    // The safe relative symlink is stored and read as its target text.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "repo/link.txt"}),
+    )
+    .await;
+    let status = resp.status();
+    let read = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["files"][0]["symlink"], true);
+    assert_eq!(read["files"][0]["binary"], false);
+    assert_eq!(read["files"][0]["text"], "ok.txt");
+    assert_eq!(read["files"][0]["encoding"], "utf-8");
+
+    let resp = post_json(&state, TENANT, "/api/workspaces/tree", json!({"id": id})).await;
+    let tree = body_json(resp).await;
+    let link = tree["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == "repo/link.txt")
+        .expect("link entry");
+    assert_eq!(link["symlink"], true);
+    assert_eq!(link["mode"], "120000");
+    let ok = tree["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == "repo/ok.txt")
+        .expect("ok entry");
+    assert_eq!(ok["mode"], "100644");
+
+    // A malformed archive fails the whole import and leaves the workspace unchanged.
+    let malformed = store::create_source(
+        &db.pool,
+        TENANT,
+        &coding::workspace::sha256_hex(b"not a gzip archive"),
+        18,
+        1,
+        b"not a gzip archive",
+    )
+    .await
+    .expect("store malformed source");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/import",
+        json!({"id": id, "from": {"kind": "upload", "id": malformed}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let status = post_json(&state, TENANT, "/api/workspaces/status", json!({"id": id})).await;
+    let meta = body_json(status).await;
+    assert_eq!(meta["revision"], 2, "{meta}");
+    assert_eq!(meta["files"], 2, "{meta}");
+    db.finish().await;
+}
+
+#[allow(clippy::too_many_lines)] // reason: one end-to-end git tarball fixture with symlinks and skips.
+#[tokio::test]
+async fn git_import_records_safe_symlinks_skips_unsafe_and_keeps_the_job_marker() {
+    let db = TestDb::new().await;
+    let archive = raw_gzip_archive(&[
+        RawEntry {
+            path: "repo-abc/ok.txt",
+            kind: tar::EntryType::Regular,
+            link: None,
+            data: b"ok\n",
+        },
+        RawEntry {
+            path: "repo-abc/dir/link.txt",
+            kind: tar::EntryType::Symlink,
+            link: Some("../ok.txt"),
+            data: b"",
+        },
+        RawEntry {
+            path: "repo-abc/escape",
+            kind: tar::EntryType::Symlink,
+            link: Some("../outside"),
+            data: b"",
+        },
+        RawEntry {
+            path: "repo-abc/hard",
+            kind: tar::EntryType::Link,
+            link: Some("ok.txt"),
+            data: b"",
+        },
+    ]);
+    let stub = GitStub::default();
+    *stub.tarball.lock().unwrap() = archive;
+    let api = serve_git_stub(stub.clone()).await;
+    let github_app = Arc::new(GitHubApp::with_signer("1", "2", &api, |_| {
+        Ok(vec![1u8; 256])
+    }));
+    let mut state = state_for(&db.pool);
+    state.source_repos = vec!["fixture/repo".to_owned()];
+    state.github_app = Some(github_app);
+    let id = create_empty(&state).await;
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/import",
+        json!({"id": id, "from": {"kind": "git", "repo": "fixture/repo", "ref": "main"}}),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["imported"], 2, "{body}");
+    let skipped = body["skipped"].as_array().expect("skipped");
+    assert_eq!(skipped.len(), 2, "{body}");
+    assert_eq!(skipped[0]["path"], "escape");
+    assert_eq!(skipped[0]["reason"], "unsafe_symlink");
+    assert_eq!(skipped[1]["path"], "hard");
+    assert_eq!(skipped[1]["reason"], "unsupported_type");
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "dir/link.txt"}),
+    )
+    .await;
+    let read = body_json(resp).await;
+    assert_eq!(read["files"][0]["text"], "../ok.txt");
+    assert_eq!(read["files"][0]["symlink"], true);
+
+    let resp = post_json(&state, TENANT, "/api/workspaces/diff", json!({"id": id})).await;
+    let diff = body_json(resp).await;
+    let added: Vec<&str> = diff["added"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| path.as_str().unwrap())
+        .collect();
+    assert_eq!(added, vec!["dir/link.txt", "ok.txt"]);
+    assert!(
+        diff["diff"].as_str().unwrap().contains("../ok.txt"),
+        "{diff}"
+    );
+
+    // Malformed git tarball fails whole; the workspace keeps its tree and revision.
+    *stub.tarball.lock().unwrap() = b"not a gzip archive".to_vec();
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/import",
+        json!({"id": id, "from": {"kind": "git", "repo": "fixture/repo", "ref": "main"}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let status = post_json(&state, TENANT, "/api/workspaces/status", json!({"id": id})).await;
+    assert_eq!(body_json(status).await["revision"], 2);
+    db.finish().await;
+}
+
+#[allow(clippy::too_many_lines)] // reason: one sequence over inline-read base64 and chunked blob access.
+#[tokio::test]
+async fn binary_read_and_blob_chunks() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let big_len = coding::workspace::MAX_READ_FILE_BYTES + 100;
+    let big: Vec<u8> = (0..big_len)
+        .map(|index| u8::try_from(index % 251).expect("fits in u8"))
+        .collect();
+    let big_sha = coding::workspace::sha256_hex(&big);
+    let big_b64 = coding::workspace::base64_encode(&big);
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [
+            {"op": "write", "path": "small.bin", "base64": "AAECAw=="},
+            {"op": "write", "path": "big.bin", "base64": big_b64}
+        ]}),
+    )
+    .await;
+    let status = resp.status();
+    let applied = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+
+    // Inline read: binary <= 512 KiB is full base64; larger is the capped prefix with truncated.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "big.bin"}),
+    )
+    .await;
+    let status = resp.status();
+    let read = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    let file = &read["files"][0];
+    assert_eq!(file["binary"], true);
+    assert_eq!(file["encoding"], "base64");
+    assert_eq!(file["truncated"], true);
+    assert_eq!(file["size"].as_u64(), Some(u64::try_from(big_len).unwrap()));
+    assert_eq!(file["sha256"].as_str(), Some(big_sha.as_str()));
+    let prefix = coding::workspace::base64_decode(file["data"].as_str().unwrap()).unwrap();
+    assert_eq!(prefix, &big[..coding::workspace::MAX_READ_FILE_BYTES]);
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "small.bin"}),
+    )
+    .await;
+    let read = body_json(resp).await;
+    assert_eq!(read["files"][0]["encoding"], "base64");
+    assert_eq!(read["files"][0]["data"], "AAECAw==");
+    assert_eq!(read["files"][0]["truncated"], false);
+
+    // Blob route: offset/length chunks with base64 and next_offset.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/blob",
+        json!({"id": id, "path": "big.bin", "offset": 0, "length": 300_000}),
+    )
+    .await;
+    let status = resp.status();
+    let first = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["encoding"], "base64");
+    assert_eq!(first["offset"], 0);
+    assert_eq!(first["length"], 300_000);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["next_offset"], 300_000);
+    let first_bytes = coding::workspace::base64_decode(first["data"].as_str().unwrap()).unwrap();
+    assert_eq!(first_bytes, &big[..300_000]);
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/blob",
+        json!({"id": id, "path": "big.bin", "offset": 300_000, "length": 300_000}),
+    )
+    .await;
+    let last = body_json(resp).await;
+    assert_eq!(last["truncated"], false);
+    assert!(last["next_offset"].is_null());
+    let last_bytes = coding::workspace::base64_decode(last["data"].as_str().unwrap()).unwrap();
+    assert_eq!(last_bytes, &big[300_000..]);
+
+    // Small file chunking and boundary errors.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/blob",
+        json!({"id": id, "path": "small.bin", "offset": 0, "length": 2}),
+    )
+    .await;
+    let chunk = body_json(resp).await;
+    assert_eq!(chunk["data"], "AAE=");
+    assert_eq!(chunk["truncated"], true);
+    assert_eq!(chunk["next_offset"], 2);
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/blob",
+        json!({"id": id, "path": "small.bin", "offset": 2, "length": 2}),
+    )
+    .await;
+    let chunk = body_json(resp).await;
+    assert_eq!(chunk["data"], "AgM=");
+    assert_eq!(chunk["truncated"], false);
+
+    for bad in [
+        json!({"id": id, "path": "small.bin", "offset": 5, "length": 1}),
+        json!({"id": id, "path": "small.bin", "offset": 0, "length": 0}),
+        json!({"id": id, "path": "small.bin", "offset": 0, "length": coding::workspace::MAX_WORKSPACE_FILE_BYTES + 1}),
+    ] {
+        let resp = post_json(&state, TENANT, "/api/workspaces/blob", bad.clone()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(body_json(resp).await["error"]["code"], "workspace_invalid");
+    }
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/blob",
+        json!({"id": id, "path": "missing.bin"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(resp).await["error"]["code"], "file_not_found");
     db.finish().await;
 }
 

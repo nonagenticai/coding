@@ -242,6 +242,9 @@ The report above is the point-in-time audit; this section records what has since
 Additional agent-facing gaps closed after the report: the mutating `format` and `lock` kinds returning
 changed files gzip+base64 (#66), `input.options.test_filter` for targeted runs (#67), and the split
 `CODING_SOURCE_REPOS` / `CODING_OUTPUT_REPOS` allowlists with `owner/*` patterns (#65).
+The workspace surface also has one shared limits table (`src/limits.rs`), per-entry import that
+reports `skipped: [{path, reason, size}]`, safe relative symlink link entries (git mode `120000`)
+with escaping links skipped, base64 binary reads and chunked `POST /api/workspaces/blob`.
 
 ## Method / evidence
 

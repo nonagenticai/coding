@@ -151,6 +151,7 @@ fn tree(files: &[(&str, &str)]) -> Tree {
                 TreeFile {
                     data: text.as_bytes().to_vec(),
                     executable: false,
+                    symlink: false,
                 },
             )
         })

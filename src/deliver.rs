@@ -19,6 +19,7 @@ use sqlx::PgPool;
 
 use crate::domain::{InlineFile, JobError, JobInput, JobKind, Source};
 use crate::github_app::GitHubApp;
+use crate::limits;
 use crate::source_archive;
 use crate::store::JobClaim;
 use crate::workspace::{PathFilter, Tree as WorkspaceTree};
@@ -27,12 +28,9 @@ use crate::workspace_store;
 /// The repositories a delivery may write to. Unset or empty is a configuration error, never a
 /// silent "allow all": the worker is the one holding the write token.
 const OUTPUT_REPOS_ENV: &str = "CODING_OUTPUT_REPOS";
-/// A delivery is bounded well below the archive caps: every file is one GitHub blob request, so
-/// the count is the API budget, not just the disk.
-const MAX_DELIVER_FILES: usize = 2_000;
-/// A workspace delivery may carry a whole repository (workspace cap), and uploads only the files
-/// whose content differs from the target base tree plus explicit deletions.
-const MAX_DELIVER_WORKSPACE_FILES: usize = crate::workspace::MAX_WORKSPACE_FILES;
+/// A delivery carries at most the shared entry cap; per-file and total byte caps come from the
+/// same [`limits`] table.
+const MAX_DELIVER_FILES: usize = limits::MAX_ENTRIES;
 /// How many blob uploads are in flight at once. A serial loop is one round trip per file; eight
 /// keeps GitHub's secondary rate limits and the worker's CPU in view while cutting the window by
 /// nearly an order of magnitude.
@@ -178,15 +176,17 @@ pub async fn execute_with_allowlist(
             "the output tree has no files after include/exclude filtering".to_owned(),
         ));
     }
-    let max_files = if workspace_source {
-        MAX_DELIVER_WORKSPACE_FILES
-    } else {
-        MAX_DELIVER_FILES
-    };
-    if files.len() > max_files {
+    if files.len() > MAX_DELIVER_FILES {
         return Err(invalid(format!(
-            "the output archive has {} files, over the {max_files}-file delivery cap",
+            "the output archive has {} files, over the {MAX_DELIVER_FILES}-file delivery cap",
             files.len()
+        )));
+    }
+    if !limits::workspace_fits(manifest.bytes) {
+        return Err(invalid(format!(
+            "the output tree carries {} bytes, over the {}-byte delivery cap",
+            manifest.bytes,
+            limits::MAX_UNCOMPRESSED_BYTES
         )));
     }
 
@@ -321,10 +321,9 @@ pub async fn execute_with_allowlist(
         let mut present: BTreeSet<String> = BTreeSet::new();
         for file in files {
             present.insert(file.relative.clone());
-            let data = std::fs::read(&file.path)
-                .map_err(|err| invalid(format!("cannot read {}: {err}", file.relative)))?;
+            let data = read_delivered_file(&file)?;
             let sha = git_blob_sha1(&data);
-            let mode = if file.executable { "100755" } else { "100644" };
+            let mode = delivery_git_mode(&file);
             if let Some((base_sha, base_mode, _)) = base_entries.get(&file.relative)
                 && base_sha == &sha
                 && base_mode == mode
@@ -371,10 +370,10 @@ pub async fn execute_with_allowlist(
             let repo = repo.clone();
             let path = file.path.clone();
             let relative = file.relative.clone();
-            let executable = file.executable;
+            let symlink = file.symlink;
+            let mode = delivery_git_mode(&file);
             tasks.push(tokio::spawn(async move {
-                let data = std::fs::read(&path)
-                    .map_err(|err| invalid(format!("cannot read {relative}: {err}")))?;
+                let data = read_file_bytes(&path, &relative, symlink)?;
                 let body = json!({"content": base64_standard(&data), "encoding": "base64"});
                 let blob = github(
                     &client,
@@ -398,7 +397,7 @@ pub async fn execute_with_allowlist(
                     .to_owned();
                 Ok(json!({
                     "path": relative,
-                    "mode": if executable { "100755" } else { "100644" },
+                    "mode": mode,
                     "type": "blob",
                     "sha": sha,
                 }))
@@ -815,8 +814,8 @@ fn materialize_inline(dir: &Path, files: &[InlineFile]) -> Result<(), JobError> 
     Ok(())
 }
 
-/// Write a workspace tree under `dir` with the same layout and executable bits the archive
-/// path produces, so `collect_files` and the GitHub blob loop are shared.
+/// Write a workspace tree under `dir` with the same layout, executable bits and safe relative
+/// symlinks the archive path produces, so `collect_files` and the GitHub blob loop are shared.
 fn materialize_workspace(dir: &Path, tree: &WorkspaceTree) -> Result<(), JobError> {
     std::fs::create_dir_all(dir)
         .map_err(|err| invalid(format!("cannot create {:?}: {err}", dir.display())))?;
@@ -826,12 +825,29 @@ fn materialize_workspace(dir: &Path, tree: &WorkspaceTree) -> Result<(), JobErro
             std::fs::create_dir_all(parent)
                 .map_err(|err| invalid(format!("cannot create {:?}: {err}", parent.display())))?;
         }
-        std::fs::write(&target, &file.data)
-            .map_err(|err| invalid(format!("cannot write {path}: {err}")))?;
-        #[cfg(unix)]
-        if file.executable {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+        if file.symlink {
+            let link_target = std::str::from_utf8(&file.data)
+                .map_err(|_| invalid(format!("symlink {path} has a non-UTF-8 target")))?;
+            if !crate::workspace::safe_symlink_target(path, link_target) {
+                return Err(invalid(format!(
+                    "symlink {path} -> {link_target:?} escapes the tree"
+                )));
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(link_target, &target)
+                .map_err(|err| invalid(format!("cannot link {path}: {err}")))?;
+            #[cfg(not(unix))]
+            return Err(invalid(format!(
+                "symlink {path} cannot be materialised on this platform"
+            )));
+        } else {
+            std::fs::write(&target, &file.data)
+                .map_err(|err| invalid(format!("cannot write {path}: {err}")))?;
+            #[cfg(unix)]
+            if file.executable {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+            }
         }
     }
     Ok(())
@@ -877,13 +893,41 @@ fn deliver_app_error(error: crate::error::AppError) -> JobError {
     }
 }
 
-/// One regular file of the unpacked tree.
+/// One entry of the unpacked tree: a regular file or a symlink link entry.
 struct TreeFile {
     /// Path relative to the unpacked root, `/`-separated.
     relative: String,
     /// Absolute path on the worker's disk.
     path: PathBuf,
     executable: bool,
+    symlink: bool,
+}
+
+fn delivery_git_mode(file: &TreeFile) -> &'static str {
+    if file.symlink {
+        "120000"
+    } else if file.executable {
+        "100755"
+    } else {
+        "100644"
+    }
+}
+
+fn read_file_bytes(path: &Path, relative: &str, symlink: bool) -> Result<Vec<u8>, JobError> {
+    if symlink {
+        let target = std::fs::read_link(path)
+            .map_err(|err| invalid(format!("cannot read symlink {relative}: {err}")))?;
+        let text = target
+            .to_str()
+            .ok_or_else(|| invalid(format!("symlink {relative} has a non-UTF-8 target")))?;
+        Ok(text.as_bytes().to_vec())
+    } else {
+        std::fs::read(path).map_err(|err| invalid(format!("cannot read {relative}: {err}")))
+    }
+}
+
+fn read_delivered_file(file: &TreeFile) -> Result<Vec<u8>, JobError> {
+    read_file_bytes(&file.path, &file.relative, file.symlink)
 }
 
 fn collect_files(root: &Path) -> Result<Vec<TreeFile>, JobError> {
@@ -899,25 +943,58 @@ fn collect_into(root: &Path, dir: &Path, files: &mut Vec<TreeFile>) -> Result<()
     for entry in entries {
         let entry = entry.map_err(|err| invalid(format!("cannot read an entry: {err}")))?;
         let path = entry.path();
-        let meta = entry
-            .metadata()
+        // `symlink_metadata` never follows a link: a symlink is a link entry, not its target.
+        let meta = std::fs::symlink_metadata(&path)
             .map_err(|err| invalid(format!("cannot stat {:?}: {err}", path.display())))?;
         if meta.is_dir() {
             collect_into(root, &path, files)?;
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|err| invalid(format!("path escaped the archive root: {err}")))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&path)
+                .map_err(|err| invalid(format!("cannot read symlink {relative}: {err}")))?;
+            let target = target
+                .to_str()
+                .ok_or_else(|| invalid(format!("symlink {relative} has a non-UTF-8 target")))?;
+            if !crate::workspace::safe_symlink_target(&relative, target) {
+                return Err(invalid(format!(
+                    "symlink {relative} -> {target:?} escapes the tree"
+                )));
+            }
+            let size = u64::try_from(target.len()).unwrap_or(u64::MAX);
+            if !limits::file_fits(size) {
+                return Err(invalid(format!(
+                    "symlink {relative} target is {size} bytes, over the {}-byte per-file cap",
+                    limits::MAX_FILE_BYTES
+                )));
+            }
+            files.push(TreeFile {
+                relative,
+                path,
+                executable: false,
+                symlink: true,
+            });
         } else if meta.is_file() {
-            let relative = path
-                .strip_prefix(root)
-                .map_err(|err| invalid(format!("path escaped the archive root: {err}")))?
-                .to_string_lossy()
-                .replace('\\', "/");
+            if !limits::file_fits(meta.len()) {
+                return Err(invalid(format!(
+                    "{relative} is {} bytes, over the {}-byte per-file cap",
+                    meta.len(),
+                    limits::MAX_FILE_BYTES
+                )));
+            }
             files.push(TreeFile {
                 relative,
                 path,
                 executable: is_executable(&meta),
+                symlink: false,
             });
         }
-        // Anything else (a symlink, a device) is not a file a tree can carry. `unpack` only
-        // ever writes regular files and directories, so this is belt-and-braces.
+        // Devices, sockets and fifos are not carried by a delivery tree.
     }
     Ok(())
 }

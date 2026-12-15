@@ -15,11 +15,20 @@ use serde_json::Value;
 
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
-use crate::source_archive;
+use crate::limits;
+use crate::source_archive::{self, SkippedEntry};
 use crate::workspace::{Tree, TreeFile, validate_path};
 
 /// The largest tarball accepted from GitHub (compressed), matching the upload archive cap.
-pub const MAX_GIT_TARBALL_BYTES: usize = source_archive::MAX_COMPRESSED_BYTES;
+pub const MAX_GIT_TARBALL_BYTES: usize = limits::MAX_COMPRESSED_BYTES;
+
+/// A validated repository tree with the entries skipped per entry (oversize, unsupported, or
+/// unsafe symlinks).
+pub struct FetchedTree {
+    pub commit: String,
+    pub tree: Tree,
+    pub skipped: Vec<SkippedEntry>,
+}
 
 /// Validate an `owner/name` repository shape.
 fn validate_repo(repo: &str) -> Result<(), AppError> {
@@ -60,7 +69,7 @@ fn git_error(code: &'static str, status: StatusCode, message: impl Into<String>)
     AppError::coded(status, code, message)
 }
 
-/// Fetch a repository at a ref and return `(commit_sha, tree)`.
+/// Fetch a repository at a ref and return its commit, tree and skipped-entry report.
 ///
 /// # Errors
 ///
@@ -72,7 +81,7 @@ pub async fn fetch_tree(
     allowlist: &[String],
     repo: &str,
     git_ref: &str,
-) -> Result<(String, Tree), AppError> {
+) -> Result<FetchedTree, AppError> {
     validate_repo(repo)?;
     if !crate::allowlist::repo_allowed(allowlist, repo) {
         return Err(git_error(
@@ -118,8 +127,18 @@ pub async fn fetch_tree(
 
     let commit = resolve_commit(&client, &api, &token, repo, git_ref).await?;
     let tarball = download_tarball(&client, &api, &token, repo, &commit).await?;
-    let tree = tree_from_tarball(&tarball)?;
-    Ok((commit, tree))
+    let imported = tree_from_tarball(&tarball)?;
+    Ok(FetchedTree {
+        commit,
+        tree: imported.tree,
+        skipped: imported.skipped,
+    })
+}
+
+/// The validated result of one repository tarball, before its commit is known.
+pub struct ImportedTarball {
+    pub tree: Tree,
+    pub skipped: Vec<SkippedEntry>,
 }
 
 async fn resolve_commit(
@@ -286,23 +305,28 @@ async fn download_tarball(
     Ok(body)
 }
 
-/// Validate a GitHub tarball and strip its single top-level directory (`owner-repo-sha/`).
+/// Validate a GitHub tarball, strip its single top-level directory (`owner-repo-sha/`), and
+/// return the landed tree with the per-entry skipped report.
 ///
 /// # Errors
 ///
 /// `workspace_invalid` for an archive that breaks the shared archive rules, and
 /// `workspace_too_large` when the tree exceeds the workspace caps.
-pub fn tree_from_tarball(blob: &[u8]) -> Result<Tree, AppError> {
-    let entries = source_archive::read_entries(blob).map_err(|err| {
+pub fn tree_from_tarball(blob: &[u8]) -> Result<ImportedTarball, AppError> {
+    let archive = source_archive::read_tree(blob).map_err(|err| {
         AppError::coded(
             StatusCode::BAD_REQUEST,
             "workspace_invalid",
             format!("the repository tarball is not a valid source archive: {err}"),
         )
     })?;
-    let prefix = entries
+    let first_path = archive
+        .files
         .first()
-        .and_then(|entry| entry.path.split_once('/'))
+        .map(|entry| entry.path.as_str())
+        .or_else(|| archive.skipped.first().map(|entry| entry.path.as_str()));
+    let prefix = first_path
+        .and_then(|path| path.split_once('/'))
         .map(|(prefix, _)| prefix.to_owned());
     let Some(prefix) = prefix else {
         return Err(AppError::coded(
@@ -311,10 +335,11 @@ pub fn tree_from_tarball(blob: &[u8]) -> Result<Tree, AppError> {
             "the repository tarball carries no root directory",
         ));
     };
+    let root = format!("{prefix}/");
     let mut tree = Tree::new();
     let mut total: u64 = 0;
-    for entry in entries {
-        let Some(rest) = entry.path.strip_prefix(&format!("{prefix}/")) else {
+    for entry in archive.files {
+        let Some(rest) = entry.path.strip_prefix(&root) else {
             return Err(AppError::coded(
                 StatusCode::BAD_REQUEST,
                 "workspace_invalid",
@@ -332,36 +357,42 @@ pub fn tree_from_tarball(blob: &[u8]) -> Result<Tree, AppError> {
             TreeFile {
                 data: entry.data,
                 executable: entry.executable,
+                symlink: entry.symlink,
             },
         );
     }
-    if tree.is_empty() {
-        return Err(AppError::coded(
-            StatusCode::BAD_REQUEST,
-            "workspace_invalid",
-            "the repository tarball contains no files",
-        ));
-    }
-    if tree.len() > crate::workspace::MAX_WORKSPACE_FILES {
+    if !crate::limits::entries_fit(tree.len()) {
         return Err(AppError::coded(
             StatusCode::PAYLOAD_TOO_LARGE,
             "workspace_too_large",
             format!(
                 "the repository carries {} files, over the {}-file cap",
                 tree.len(),
-                crate::workspace::MAX_WORKSPACE_FILES
+                limits::MAX_ENTRIES
             ),
         ));
     }
-    if total > crate::workspace::MAX_WORKSPACE_BYTES {
+    if !crate::limits::workspace_fits(total) {
         return Err(AppError::coded(
             StatusCode::PAYLOAD_TOO_LARGE,
             "workspace_too_large",
             format!(
                 "the repository carries {total} bytes, over the {}-byte cap",
-                crate::workspace::MAX_WORKSPACE_BYTES
+                limits::MAX_WORKSPACE_BYTES
             ),
         ));
     }
-    Ok(tree)
+    let mut skipped: Vec<SkippedEntry> = archive
+        .skipped
+        .into_iter()
+        .map(|mut entry| {
+            if let Some(rest) = entry.path.strip_prefix(&root) {
+                entry.path = rest.to_owned();
+            }
+            entry
+        })
+        .collect();
+    skipped.sort_by(|left, right| left.path.cmp(&right.path));
+    skipped.dedup_by(|left, right| left.path == right.path);
+    Ok(ImportedTarball { tree, skipped })
 }
