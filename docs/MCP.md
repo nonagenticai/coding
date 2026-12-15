@@ -21,7 +21,7 @@ cargo build --release --bin coding
 
 | variable | meaning |
 |---|---|
-| `CODING_URL` | Required. Base URL of the coding service (e.g. `http://127.0.0.1:8687` or `https://coding.internal`). |
+| `CODING_URL` | Required. Base URL of the coding service (e.g. `http://127.0.0.1:8687` or `https://coding.example`). |
 | `CODING_TENANT` | Sent as `X-Tenant-Id`; default `local`. |
 | `CODING_TOKEN` | Optional licence bearer sent as `Authorization: Bearer …`. Never written to the journal or logs. |
 | `CODING_MCP_JOURNAL` | Optional journal path. Default `$XDG_STATE_HOME/coding-mcp/journal.ndjson`, then `$HOME/.local/state/coding-mcp/journal.ndjson`. |
@@ -152,7 +152,7 @@ not edit them. The owner applies the two entries below.
     "coding": {
       "command": "/absolute/path/to/coding-mcp",
       "env": {
-        "CODING_URL": "https://coding.internal",
+        "CODING_URL": "https://coding.example",
         "CODING_TENANT": "your-tenant",
         "CODING_TOKEN": "your-licence-token",
         "CODING_MCP_JOURNAL": "/absolute/path/to/coding-mcp.ndjson"
