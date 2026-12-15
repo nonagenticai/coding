@@ -1052,6 +1052,228 @@ pub async fn workspace_import(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// List / delete / restore
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Default number of workspaces one list page returns.
+const DEFAULT_LIST_LIMIT: u32 = 50;
+/// Largest workspaces list page.
+const MAX_LIST_LIMIT: u32 = 200;
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListWorkspacesRequest {
+    /// Maximum workspaces to return; default 50, at most 200.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Return workspaces with an id greater than this cursor (the previous page's `next`).
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WorkspaceListPage {
+    pub workspaces: Vec<WorkspaceMeta>,
+    /// Pass as `after` for the next page; absent when this is the last page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// List the tenant's workspaces in id order.
+///
+/// # Errors
+///
+/// `workspace_invalid` for a bad limit or cursor.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/list",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = ListWorkspacesRequest,
+    responses((status = 200, description = "Workspace page", body = WorkspaceListPage))
+)]
+pub async fn workspace_list(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<ListWorkspacesRequest>, JsonRejection>,
+) -> Result<Json<WorkspaceListPage>, AppError> {
+    let req = parse_body(payload)?;
+    let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT);
+    if limit == 0 || limit > MAX_LIST_LIMIT {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            format!("limit must be 1..={MAX_LIST_LIMIT}"),
+        ));
+    }
+    let workspaces =
+        workspace_store::list(&state.pool, tenant.as_str(), limit, req.after.as_deref()).await?;
+    let next = if workspaces.len() == limit as usize {
+        workspaces.last().map(|meta| meta.id.clone())
+    } else {
+        None
+    };
+    Ok(Json(WorkspaceListPage { workspaces, next }))
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteWorkspaceRequest {
+    pub id: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DeleteWorkspaceResponse {
+    pub id: String,
+    pub deleted: bool,
+}
+
+/// Delete a workspace and blobs no other workspace references.
+///
+/// # Errors
+///
+/// `workspace_not_found` for an unknown or foreign id; `workspace_invalid` for a malformed id.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/delete",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = DeleteWorkspaceRequest,
+    responses(
+        (status = 200, description = "Workspace deleted", body = DeleteWorkspaceResponse),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn workspace_delete(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    headers: HeaderMap,
+    payload: Result<Json<DeleteWorkspaceRequest>, JsonRejection>,
+) -> Response {
+    let result = async {
+        let req = parse_body(payload)?;
+        let value = request_value(&req)?;
+        idempotent(
+            &state,
+            &tenant,
+            &headers,
+            "workspace.delete",
+            &value,
+            StatusCode::OK,
+            async {
+                if workspace_store::delete(&state.pool, tenant.as_str(), &req.id).await? {
+                    serde_json::to_value(DeleteWorkspaceResponse {
+                        id: req.id,
+                        deleted: true,
+                    })
+                    .map_err(|_| AppError::Unavailable("response could not be serialised".into()))
+                } else {
+                    Err(AppError::coded(
+                        StatusCode::NOT_FOUND,
+                        "workspace_not_found",
+                        format!("workspace {}", req.id),
+                    ))
+                }
+            },
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RestoreWorkspaceResponse {
+    pub id: String,
+    pub revision: i64,
+    pub restored: usize,
+    pub deleted: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreWorkspaceRequest {
+    pub id: String,
+    /// Exact paths to restore from the creation snapshot; omitted or empty restores the whole tree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Refuse a stale base with `revision_conflict`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<i64>,
+}
+
+/// Restore a workspace (all paths or the listed ones) to its creation snapshot.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404), `revision_conflict` (409), `path_invalid` (400).
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/restore",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = RestoreWorkspaceRequest,
+    responses(
+        (status = 200, description = "Workspace restored", body = RestoreWorkspaceResponse),
+        (status = 400, description = "Invalid request or path"),
+        (status = 404, description = "Workspace not found"),
+        (status = 409, description = "Revision conflict"),
+    )
+)]
+pub async fn workspace_restore(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    headers: HeaderMap,
+    payload: Result<Json<RestoreWorkspaceRequest>, JsonRejection>,
+) -> Response {
+    let result = async {
+        let req = parse_body(payload)?;
+        let value = request_value(&req)?;
+        idempotent(
+            &state,
+            &tenant,
+            &headers,
+            "workspace.restore",
+            &value,
+            StatusCode::OK,
+            async {
+                let paths = if req.paths.is_empty() {
+                    None
+                } else {
+                    Some(req.paths.as_slice())
+                };
+                let outcome = workspace_store::restore(
+                    &state.pool,
+                    tenant.as_str(),
+                    &req.id,
+                    req.expected_revision,
+                    paths,
+                )
+                .await?;
+                serde_json::to_value(RestoreWorkspaceResponse {
+                    id: req.id.clone(),
+                    revision: outcome.revision,
+                    restored: outcome.restored,
+                    deleted: outcome.deleted,
+                })
+                .map_err(|_| {
+                    AppError::Unavailable("restore response could not be serialised".to_owned())
+                })
+            },
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Diff
 // ─────────────────────────────────────────────────────────────────────────────
 

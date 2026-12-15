@@ -71,6 +71,8 @@ pub const IMAGE_SCAN_ENV: &str = "CODING_RUNNER_IMAGE_SCAN";
 /// (`format`, `lock`) and returns changed files in the result. Off unless set, same refusal as
 /// [`CRATE_MAP_ENV`]: an older runner would answer the kind `unsupported` from inside the Pod.
 pub const MUTATE_ENV: &str = "CODING_RUNNER_MUTATE";
+/// `CODING_RUNNER_ROOTS`: whether the pinned runner image understands a named source's `root`.
+pub const ROOTS_ENV: &str = "CODING_RUNNER_ROOTS";
 /// `CODING_RUNNER_TEST_FILTER`: whether the pinned runner image understands
 /// `input.options.test_filter`. Off unless set: an older runner denies the unknown field.
 pub const TEST_FILTER_ENV: &str = "CODING_RUNNER_TEST_FILTER";
@@ -265,6 +267,12 @@ pub enum SandboxError {
          it does)"
     )]
     OptionsNotEnabled,
+    /// A named source carries `root` and the pinned runner image predates it.
+    #[error(
+        "this worker's runner image does not understand a named source's root (set \
+         {ROOTS_ENV}=1 when it does)"
+    )]
+    RootsNotEnabled,
 }
 
 /// The compilation-cache settings carried into every runner Pod.
@@ -350,6 +358,9 @@ pub struct SandboxConfig {
     /// Whether that image understands `input.options`. `false` unless `CODING_RUNNER_OPTIONS`
     /// says so.
     pub options: bool,
+    /// Whether that image understands a named source's `root`. `false` unless
+    /// `CODING_RUNNER_ROOTS` says so.
+    pub roots: bool,
     /// The `RuntimeClass` that selects the kata runtime.
     pub runtime_class: String,
     /// The `RuntimeClass` for compile kinds and `lint`, whose VMs must boot with their tier's
@@ -430,6 +441,7 @@ impl SandboxConfig {
         let mutate = flag_from(get(MUTATE_ENV).as_deref());
         let test_filter = flag_from(get(TEST_FILTER_ENV).as_deref());
         let options = flag_from(get(OPTIONS_ENV).as_deref());
+        let roots = flag_from(get(ROOTS_ENV).as_deref());
 
         let api_url = if let Some(url) = get(API_URL_ENV) {
             url
@@ -553,6 +565,7 @@ impl SandboxConfig {
             mutate,
             test_filter,
             options,
+            roots,
             runtime_class,
             runtime_class_large,
             api_url,
@@ -985,6 +998,7 @@ impl Sandbox {
     /// `SandboxError::ForeignPod` or `SandboxError::ForeignPodName` when a `409` names a Pod
     /// that is not this job's, and `SandboxError::Transport` or `SandboxError::Api` when the
     /// create request fails.
+    #[allow(clippy::too_many_lines)] // reason: one linear pre-Pod gate over every capability flag.
     pub async fn create_run(
         &self,
         job_id: &str,
@@ -997,6 +1011,18 @@ impl Sandbox {
         // surface as an `invalid job spec` failure for a job that is perfectly well formed.
         if has_sources(spec_json) && !self.config.multi_source {
             return Err(SandboxError::SourcesNotEnabled);
+        }
+        if !self.config.roots
+            && spec_json
+                .pointer("/input/sources")
+                .and_then(Value::as_array)
+                .is_some_and(|sources| {
+                    sources
+                        .iter()
+                        .any(|source| source.get("root").is_some_and(|root| !root.is_null()))
+                })
+        {
+            return Err(SandboxError::RootsNotEnabled);
         }
         // The Rust test plan runs `cargo-nextest`, so an image without it would fail the job on
         // `cargo-nextest: not found` — a failure that reads like the code's. Refuse it here

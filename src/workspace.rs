@@ -103,6 +103,27 @@ impl PathFilter {
         })
     }
 
+    /// Compile a delivery filter: only the caller's `include`/`exclude` globs apply, with no
+    /// search default excludes (a delivered tree may legitimately contain a `target/` or `dist/`
+    /// directory).
+    ///
+    /// # Errors
+    ///
+    /// `WorkspaceError::Invalid` for a malformed glob.
+    pub fn for_delivery(include: &[String], exclude: &[String]) -> Result<Self, WorkspaceError> {
+        let include = if include.is_empty() {
+            None
+        } else {
+            Some(build_glob_set(include)?)
+        };
+        let exclude = build_glob_set(exclude)?;
+        Ok(Self {
+            prefix: None,
+            include,
+            exclude,
+        })
+    }
+
     /// Whether `path` passes the filter.
     #[must_use]
     pub fn matches(&self, path: &str) -> bool {
@@ -276,17 +297,46 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>, WorkspaceError> {
     Ok(out)
 }
 
+/// Decode a `gzip+base64` payload (the encoding a job's `result.files[]` uses) with a bounded
+/// decompressed size, so a compressed bomb cannot exceed [`MAX_WORKSPACE_FILE_BYTES`].
+fn decode_gzip_base64(path: &str, encoded: &str) -> Result<Vec<u8>, WorkspaceError> {
+    use std::io::Read as _;
+    let compressed = base64_decode(encoded)?;
+    let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+    let mut out = Vec::new();
+    let limit = u64::try_from(MAX_WORKSPACE_FILE_BYTES).unwrap_or(u64::MAX) + 1;
+    decoder
+        .by_ref()
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|error| {
+            WorkspaceError::Invalid(format!(
+                "write {path}: gzip+base64 payload is not valid gzip: {error}"
+            ))
+        })?;
+    if out.len() > MAX_WORKSPACE_FILE_BYTES {
+        return Err(WorkspaceError::TooLarge(format!(
+            "write {path}: decoded gzip payload is over the {MAX_WORKSPACE_FILE_BYTES}-byte file cap"
+        )));
+    }
+    Ok(out)
+}
+
 /// One edit operation, tagged by `op` so a typo is a parse error.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditOp {
-    /// Create or replace a file. Exactly one of `text` or `base64` must be supplied.
+    /// Create or replace a file. Exactly one of `text` or `base64` must be supplied. `encoding`
+    /// describes how `base64` is encoded: `base64` (default, raw bytes) or `gzip+base64` (the
+    /// encoding a job's `result.files[]` uses, so a caller can apply those files directly).
     Write {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoding: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         executable: Option<bool>,
     },
@@ -394,11 +444,25 @@ pub fn apply_ops(
                 path,
                 text,
                 base64,
+                encoding,
                 executable,
             } => {
+                if text.is_some() && encoding.is_some() {
+                    return Err(WorkspaceError::Invalid(format!(
+                        "write {path}: encoding is only valid with base64"
+                    )));
+                }
                 let data = match (text, base64) {
                     (Some(text), None) => text.as_bytes().to_vec(),
-                    (None, Some(encoded)) => base64_decode(encoded)?,
+                    (None, Some(encoded)) => match encoding.as_deref().unwrap_or("base64") {
+                        "base64" => base64_decode(encoded)?,
+                        "gzip+base64" => decode_gzip_base64(path, encoded)?,
+                        other => {
+                            return Err(WorkspaceError::Invalid(format!(
+                                "write {path}: encoding {other:?} is not supported (use base64 or gzip+base64)"
+                            )));
+                        }
+                    },
                     (Some(_), Some(_)) => {
                         return Err(WorkspaceError::Invalid(format!(
                             "write {path}: supply text or base64, not both"
@@ -1251,6 +1315,7 @@ mod tests {
                 path: "c.txt".to_owned(),
                 text: Some("new file\n".to_owned()),
                 base64: None,
+                encoding: None,
                 executable: None,
             },
             EditOp::Edit {
@@ -1420,9 +1485,67 @@ mod tests {
             path: "big.txt".to_owned(),
             text: Some("y".repeat(MAX_WORKSPACE_FILE_BYTES + 1)),
             base64: None,
+            encoding: None,
             executable: None,
         }];
         let err = apply_ops(&initial, 1, 1, &ops).unwrap_err();
         assert!(matches!(err, WorkspaceError::TooLarge(_)));
+    }
+
+    #[test]
+    fn write_accepts_gzip_base64_payloads_from_job_results() {
+        use std::io::Write as _;
+        let text = "formatted source\n";
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(text.as_bytes()).unwrap();
+        let compressed = gz.finish().unwrap();
+        let payload = {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in compressed.chunks(3) {
+                let b = [
+                    chunk[0],
+                    *chunk.get(1).unwrap_or(&0),
+                    *chunk.get(2).unwrap_or(&0),
+                ];
+                out.push(TABLE[(b[0] >> 2) as usize] as char);
+                out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TABLE[(b[2] & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        };
+        let ops = vec![EditOp::Write {
+            path: "src/main.rs".to_owned(),
+            text: None,
+            base64: Some(payload.clone()),
+            encoding: Some("gzip+base64".to_owned()),
+            executable: None,
+        }];
+        let outcome = apply_ops(&Tree::new(), 0, 0, &ops).unwrap();
+        assert_eq!(outcome.writes["src/main.rs"].data, text.as_bytes());
+        // A corrupt gzip payload is a workspace_invalid refusal.
+        let bad = vec![EditOp::Write {
+            path: "src/main.rs".to_owned(),
+            text: None,
+            base64: Some("aGk=".to_owned()),
+            encoding: Some("gzip+base64".to_owned()),
+            executable: None,
+        }];
+        assert!(matches!(
+            apply_ops(&Tree::new(), 0, 0, &bad),
+            Err(WorkspaceError::Invalid(_))
+        ));
+        assert!(apply_ops(&Tree::new(), 0, 0, &ops).is_ok());
+        let _ = payload;
     }
 }

@@ -358,3 +358,99 @@ pub async fn job_events(
         next,
     }))
 }
+
+/// The body `POST /api/jobs/cancel` sends: the job id.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CancelJobRequest {
+    pub id: String,
+}
+
+/// Request cancellation by id in a body (the static-path twin of `POST /api/jobs/{id}/cancel`,
+/// for callers whose action engine cannot template a path).
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for an id that is not a UUID, `AppError::NotFound` when the tenant
+/// does not own the job.
+#[utoipa::path(
+    post,
+    path = "/api/jobs/cancel",
+    tag = "jobs",
+    params(TenantHeader),
+    request_body = CancelJobRequest,
+    responses(
+        (status = 200, description = "Job after the cancellation request", body = Job),
+        (status = 404, description = "Job not found for this tenant"),
+    )
+)]
+pub async fn cancel_job_by_id(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<CancelJobRequest>, JsonRejection>,
+) -> Result<Json<Job>, AppError> {
+    let Json(req) = payload.map_err(|rejection| AppError::BadRequest(rejection.body_text()))?;
+    Ok(Json(
+        store::cancel_job(&state.pool, tenant.as_str(), &req.id).await?,
+    ))
+}
+
+/// The body `POST /api/jobs/events` sends: job id plus the event cursor.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EventsRequest {
+    pub id: String,
+    /// Return events with seq greater than this cursor.
+    #[serde(default)]
+    pub after: i64,
+    /// Maximum events to return; default 500, at most 500.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Read the job's event log by id in a body (the static-path twin of
+/// `GET /api/jobs/{id}/events`).
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a bad id/limit, `AppError::NotFound` when the tenant does not own
+/// the job.
+#[utoipa::path(
+    post,
+    path = "/api/jobs/events",
+    tag = "jobs",
+    params(TenantHeader),
+    request_body = EventsRequest,
+    responses(
+        (status = 200, description = "Event page", body = JobEventPage),
+        (status = 404, description = "Job not found for this tenant"),
+    )
+)]
+pub async fn job_events_by_id(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<EventsRequest>, JsonRejection>,
+) -> Result<Json<JobEventPage>, AppError> {
+    let Json(req) = payload.map_err(|rejection| AppError::BadRequest(rejection.body_text()))?;
+    let limit = req.limit.unwrap_or(500);
+    if limit == 0 || limit > 500 {
+        return Err(AppError::BadRequest("limit must be 1..=500".to_owned()));
+    }
+    let _ = store::get_job(&state.pool, tenant.as_str(), &req.id).await?;
+    let rows = store::events_since(
+        &state.pool,
+        tenant.as_str(),
+        &req.id,
+        req.after,
+        i64::from(limit),
+    )
+    .await?;
+    let next = rows.last().map_or(req.after, |(seq, _, _)| *seq);
+    Ok(Json(JobEventPage {
+        events: rows
+            .into_iter()
+            .map(|(seq, kind, payload)| JobEvent { seq, kind, payload })
+            .collect(),
+        next,
+    }))
+}

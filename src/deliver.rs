@@ -21,7 +21,7 @@ use crate::domain::{InlineFile, JobError, JobInput, JobKind, Source};
 use crate::github_app::GitHubApp;
 use crate::source_archive;
 use crate::store::JobClaim;
-use crate::workspace::Tree as WorkspaceTree;
+use crate::workspace::{PathFilter, Tree as WorkspaceTree};
 use crate::workspace_store;
 
 /// The repositories a delivery may write to. Unset or empty is a configuration error, never a
@@ -96,6 +96,8 @@ pub async fn execute_with_allowlist(
         .output
         .clone()
         .ok_or_else(|| invalid("github_op requires input.output".to_owned()))?;
+    let filter = PathFilter::for_delivery(&output.include, &output.exclude)
+        .map_err(|error| invalid(format!("output include/exclude: {error}")))?;
     let workspace_source = matches!(input.source, Some(Source::Workspace { .. }));
     match &input.source {
         Some(Source::Upload { .. } | Source::Inline { .. } | Source::Workspace { .. }) => {}
@@ -169,9 +171,12 @@ pub async fn execute_with_allowlist(
         }
         _ => return Err(invalid("github_op requires a source tree".to_owned())),
     };
-    let files = collect_files(&dir)?;
+    let mut files = collect_files(&dir)?;
+    files.retain(|file| filter.matches(&file.relative));
     if files.is_empty() {
-        return Err(invalid("the output archive has no files".to_owned()));
+        return Err(invalid(
+            "the output tree has no files after include/exclude filtering".to_owned(),
+        ));
     }
     let max_files = if workspace_source {
         MAX_DELIVER_WORKSPACE_FILES
@@ -275,7 +280,6 @@ pub async fn execute_with_allowlist(
     // A workspace delivery is a full-tree sync: compare against the target base tree so only
     // added/modified files are uploaded, and delete base paths the workspace no longer carries.
     // Upload/inline sources keep the original overlay semantics (every file they carry).
-    let mut files = files;
     let mut deletion_entries: Vec<Value> = Vec::new();
     if workspace_source {
         ensure_time(deadline)?;
@@ -330,7 +334,7 @@ pub async fn execute_with_allowlist(
             kept.push(file);
         }
         for (path, (_, mode, kind)) in &base_entries {
-            if !present.contains(path) {
+            if !present.contains(path) && filter.matches(path) {
                 deletion_entries.push(json!({
                     "path": path,
                     "mode": mode,
@@ -513,11 +517,33 @@ pub async fn execute_with_allowlist(
             .map_or(repo.as_str(), |(owner, _)| owner)
     );
     ensure_time(deadline)?;
-    if let Some((number, url)) = open_pull_request(&client, &api, &token, &pr_path, &head).await? {
+    if let Some(open) = open_pull_request(&client, &api, &token, &pr_path, &head).await? {
+        update_pull_request(
+            &client,
+            &api,
+            &token,
+            &repo,
+            open.number,
+            &output.title,
+            &output.body,
+        )
+        .await?;
+        if output.mark_ready {
+            mark_ready(
+                &client,
+                &api,
+                &token,
+                &repo,
+                open.number,
+                open.node_id.as_deref(),
+                open.draft,
+            )
+            .await?;
+        }
         return Ok(delivered(
             &repo,
-            number,
-            &url,
+            open.number,
+            &open.url,
             &branch,
             &head_sha,
             &manifest,
@@ -545,13 +571,33 @@ pub async fn execute_with_allowlist(
     {
         Ok(pr) if pr.status.is_success() => pr,
         Ok(pr) if retryable_response(&pr) => {
-            if let Some((number, url)) =
-                open_pull_request(&client, &api, &token, &pr_path, &head).await?
-            {
+            if let Some(open) = open_pull_request(&client, &api, &token, &pr_path, &head).await? {
+                update_pull_request(
+                    &client,
+                    &api,
+                    &token,
+                    &repo,
+                    open.number,
+                    &output.title,
+                    &output.body,
+                )
+                .await?;
+                if output.mark_ready {
+                    mark_ready(
+                        &client,
+                        &api,
+                        &token,
+                        &repo,
+                        open.number,
+                        open.node_id.as_deref(),
+                        open.draft,
+                    )
+                    .await?;
+                }
                 return Ok(delivered(
                     &repo,
-                    number,
-                    &url,
+                    open.number,
+                    &open.url,
                     &branch,
                     &head_sha,
                     &manifest,
@@ -574,13 +620,33 @@ pub async fn execute_with_allowlist(
         }
         Ok(pr) => return Err(github_failed(pr.status, &pr.body, &pr_path)),
         Err(error) => {
-            if let Some((number, url)) =
-                open_pull_request(&client, &api, &token, &pr_path, &head).await?
-            {
+            if let Some(open) = open_pull_request(&client, &api, &token, &pr_path, &head).await? {
+                update_pull_request(
+                    &client,
+                    &api,
+                    &token,
+                    &repo,
+                    open.number,
+                    &output.title,
+                    &output.body,
+                )
+                .await?;
+                if output.mark_ready {
+                    mark_ready(
+                        &client,
+                        &api,
+                        &token,
+                        &repo,
+                        open.number,
+                        open.node_id.as_deref(),
+                        open.draft,
+                    )
+                    .await?;
+                }
                 return Ok(delivered(
                     &repo,
-                    number,
-                    &url,
+                    open.number,
+                    &open.url,
                     &branch,
                     &head_sha,
                     &manifest,
@@ -594,6 +660,18 @@ pub async fn execute_with_allowlist(
         .as_u64()
         .ok_or_else(|| invalid("the PR has no number".to_owned()))?;
     let url = pr.body["html_url"].as_str().unwrap_or_default().to_owned();
+    if output.mark_ready && output.draft {
+        mark_ready(
+            &client,
+            &api,
+            &token,
+            &repo,
+            number,
+            pr.body["node_id"].as_str(),
+            pr.body["draft"].as_bool(),
+        )
+        .await?;
+    }
     Ok(delivered(
         &repo,
         number,
@@ -967,13 +1045,20 @@ pub(crate) async fn github(
 ///
 /// A retried job must reuse it: a second PR on the same branch is a duplicate a reviewer has to
 /// notice. A failed lookup answers "none"; it must not mask the POST's own error.
+struct OpenPr {
+    number: u64,
+    url: String,
+    node_id: Option<String>,
+    draft: Option<bool>,
+}
+
 async fn open_pull_request(
     client: &reqwest::Client,
     api: &str,
     token: &str,
     pr_path: &str,
     head: &str,
-) -> Result<Option<(u64, String)>, JobError> {
+) -> Result<Option<OpenPr>, JobError> {
     let path = format!("{pr_path}?head={head}&state=open");
     let response = github(client, api, token, Method::GET, &path, None).await?;
     if !response.status.is_success() {
@@ -988,10 +1073,104 @@ async fn open_pull_request(
     let Some(number) = pr["number"].as_u64() else {
         return Ok(None);
     };
-    Ok(Some((
+    Ok(Some(OpenPr {
         number,
-        pr["html_url"].as_str().unwrap_or_default().to_owned(),
-    )))
+        url: pr["html_url"].as_str().unwrap_or_default().to_owned(),
+        node_id: pr["node_id"].as_str().map(str::to_owned),
+        draft: pr["draft"].as_bool(),
+    }))
+}
+
+/// Update an existing open PR's title/body so iterative deliveries refresh the description.
+async fn update_pull_request(
+    client: &reqwest::Client,
+    api: &str,
+    token: &str,
+    repo: &str,
+    number: u64,
+    title: &str,
+    body: &str,
+) -> Result<(), JobError> {
+    let path = format!("/repos/{repo}/pulls/{number}");
+    let response = github(
+        client,
+        api,
+        token,
+        Method::PATCH,
+        &path,
+        Some(&json!({"title": title, "body": body})),
+    )
+    .await?;
+    if !response.status.is_success() {
+        return Err(github_failed(response.status, &response.body, &path));
+    }
+    Ok(())
+}
+
+/// Mark a draft PR ready for review through GitHub's GraphQL mutation.
+async fn mark_ready(
+    client: &reqwest::Client,
+    api: &str,
+    token: &str,
+    repo: &str,
+    number: u64,
+    node_id: Option<&str>,
+    draft: Option<bool>,
+) -> Result<(), JobError> {
+    if draft == Some(false) {
+        return Ok(());
+    }
+    let node_id = if let Some(id) = node_id {
+        id.to_owned()
+    } else {
+        let path = format!("/repos/{repo}/pulls/{number}");
+        let response = github(client, api, token, Method::GET, &path, None).await?;
+        if !response.status.is_success() {
+            return Err(github_failed(response.status, &response.body, &path));
+        }
+        if response.body["draft"].as_bool() == Some(false) {
+            return Ok(());
+        }
+        response.body["node_id"]
+            .as_str()
+            .ok_or_else(|| invalid("the PR has no node_id".to_owned()))?
+            .to_owned()
+    };
+    let graphql = if let Some(base) = api.strip_suffix("/api/v3") {
+        format!("{base}/api/graphql")
+    } else {
+        format!("{}/graphql", api.trim_end_matches('/'))
+    };
+    let query = "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { id isDraft } } }";
+    let response = client
+        .post(&graphql)
+        .bearer_auth(token)
+        .json(&json!({"query": query, "variables": {"id": node_id}}))
+        .send()
+        .await
+        .map_err(|error| JobError {
+            code: "github_api_error".to_owned(),
+            message: format!("mark_ready request failed: {error}"),
+            details: None,
+            retryable: true,
+        })?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(github_failed(status, &body, "/graphql"));
+    }
+    if let Some(errors) = body.get("errors").and_then(Value::as_array)
+        && !errors.is_empty()
+    {
+        return Err(JobError {
+            code: "github_api_error".to_owned(),
+            message: format!("mark_ready returned GraphQL errors: {errors:?}"),
+            details: Some(body),
+            retryable: false,
+        });
+    }
+    Ok(())
 }
 
 /// Refuse to start another step once the job's own timeout has passed.

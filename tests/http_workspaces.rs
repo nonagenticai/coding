@@ -575,6 +575,9 @@ fn openapi_documents_the_workspace_surface() {
         "/api/workspaces/import",
         "/api/workspaces/diff",
         "/api/workspaces/symbols",
+        "/api/workspaces/list",
+        "/api/workspaces/delete",
+        "/api/workspaces/restore",
     ] {
         assert!(
             spec["paths"][path]["post"].is_object(),
@@ -1012,5 +1015,153 @@ async fn symbols_outline_lists_definitions_for_a_workspace() {
     assert!(names.contains(&("Greeter", "class")), "{names:?}");
     assert!(names.contains(&("hello", "method")), "{names:?}");
     assert_eq!(outline["files_parsed"], 2);
+    db.finish().await;
+}
+
+#[allow(clippy::too_many_lines)] // reason: one end-to-end lifecycle journey over the new routes.
+#[tokio::test]
+async fn workspace_list_restore_delete_and_static_job_control() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let first = create_empty(&state).await;
+    let second = create_empty(&state).await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": first, "ops": [
+            {"op": "write", "path": "a.txt", "text": "one\n"},
+            {"op": "write", "path": "b.txt", "text": "two\n"}
+        ]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let page1 =
+        body_json(post_json(&state, TENANT, "/api/workspaces/list", json!({"limit": 1})).await)
+            .await;
+    assert_eq!(page1["workspaces"].as_array().unwrap().len(), 1);
+    let cursor = page1["next"].as_str().expect("next cursor").to_owned();
+    let page2 = body_json(
+        post_json(
+            &state,
+            TENANT,
+            "/api/workspaces/list",
+            json!({"limit": 1, "after": cursor}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(page2["workspaces"].as_array().unwrap().len(), 1);
+    let ids: Vec<&str> = [&page1, &page2]
+        .iter()
+        .map(|page| page["workspaces"][0]["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&first.as_str()) && ids.contains(&second.as_str()));
+
+    // A foreign tenant cannot see or delete the workspace.
+    let resp = post_json(
+        &state,
+        OTHER_TENANT,
+        "/api/workspaces/delete",
+        json!({"id": first}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Partial restore deletes a path that was absent from the empty base snapshot.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/restore",
+        json!({"id": first, "paths": ["a.txt"], "expected_revision": 2}),
+    )
+    .await;
+    let status = resp.status();
+    let restored = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["restored"], 0);
+    assert_eq!(restored["deleted"], 1);
+    assert_eq!(restored["revision"], 3);
+
+    // A stale expected_revision is a 409.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/restore",
+        json!({"id": first, "expected_revision": 1}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(resp).await["error"]["code"], "revision_conflict");
+
+    // Restore-all drops the remaining file; delete then makes the workspace 404.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/restore",
+        json!({"id": first}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/delete",
+        json!({"id": first}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["deleted"], true);
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/status",
+        json!({"id": first}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // A job created with the static cancel/events routes is tenant-scoped and readable.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/jobs",
+        json!({"kind": "check", "input": {"source": {"kind": "workspace", "id": second}}}),
+    )
+    .await;
+    let status = resp.status();
+    let job = body_json(resp).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+    let id = job["id"].as_str().unwrap().to_owned();
+    let events = post_json(
+        &state,
+        TENANT,
+        "/api/jobs/events",
+        json!({"id": id, "after": 0, "limit": 10}),
+    )
+    .await;
+    assert_eq!(events.status(), StatusCode::OK);
+    let cancelled = post_json(&state, TENANT, "/api/jobs/cancel", json!({"id": id})).await;
+    assert_eq!(cancelled.status(), StatusCode::OK);
+    let foreign = post_json(&state, OTHER_TENANT, "/api/jobs/events", json!({"id": id}));
+    assert_eq!(foreign.await.status(), StatusCode::NOT_FOUND);
+
+    // A root that leaves the tree is refused at create.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/jobs",
+        json!({
+            "kind": "check",
+            "input": {"sources": [{
+                "name": "one", "profile": "rust", "root": "../escape",
+                "source": {"kind": "inline", "files": [{"path": "a", "text": "x"}]}
+            }]}
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["error"]["code"], "invalid_job_input");
     db.finish().await;
 }

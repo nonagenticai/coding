@@ -137,6 +137,26 @@ struct Unit<'a> {
     profile: Profile,
     source: Option<&'a Source>,
     dir: PathBuf,
+    /// Subdirectory inside `dir` where this unit's plan runs; `None` means `dir` itself.
+    root: Option<&'a str>,
+}
+
+/// The directory a unit's plan runs in: its materialised tree, rooted at an optional sub-path.
+fn unit_plan_dir(unit: &Unit<'_>) -> PathBuf {
+    match unit.root {
+        Some(root) => unit.dir.join(root),
+        None => unit.dir.clone(),
+    }
+}
+
+/// Prefix changed-file paths with the unit's root so they are relative to the workspace root.
+fn prefix_changed_files(files: &mut [crate::runner::result::ChangedFile], root: Option<&str>) {
+    let Some(root) = root.filter(|root| !root.is_empty()) else {
+        return;
+    };
+    for file in files {
+        file.path = format!("{root}/{}", file.path);
+    }
 }
 
 /// The units of a job: one unnamed source at `<work>/src`, or every named source at
@@ -149,6 +169,7 @@ fn units<'a>(spec: &'a RunnerSpec, work_dir: &Path) -> Vec<Unit<'a>> {
             profile: spec.input.profile,
             source: spec.input.source.as_ref(),
             dir: work_dir.join("src"),
+            root: None,
         }];
     }
     spec.input
@@ -159,6 +180,7 @@ fn units<'a>(spec: &'a RunnerSpec, work_dir: &Path) -> Vec<Unit<'a>> {
             profile: named.profile,
             source: Some(&named.source),
             dir: work_dir.join("sources").join(&named.name),
+            root: named.root.as_deref(),
         })
         .collect()
 }
@@ -304,7 +326,7 @@ pub async fn run_in_with(
     if spec.kind == JobKind::ParityOpenapi {
         let pairs: Vec<(String, PathBuf)> = units
             .iter()
-            .map(|unit| (unit.name.unwrap_or("src").to_owned(), unit.dir.clone()))
+            .map(|unit| (unit.name.unwrap_or("src").to_owned(), unit_plan_dir(unit)))
             .collect();
         return crate::parity::execute(&spec.input, &pairs, deadline, cancel, result).await;
     }
@@ -360,11 +382,12 @@ pub async fn run_in_with(
             if unit.source.is_none() {
                 continue;
             }
-            let target_dir = target_dir_for(&unit.dir);
+            let plan_dir = unit_plan_dir(unit);
+            let target_dir = target_dir_for(&plan_dir);
             match crate::runner::reports::run_unit(
                 tools,
                 spec.kind,
-                &unit.dir,
+                &plan_dir,
                 unit.name,
                 &target_dir,
                 deadline,
@@ -426,7 +449,8 @@ pub async fn run_in_with(
             if unit.source.is_none() {
                 continue;
             }
-            let target_dir = target_dir_for(&unit.dir);
+            let plan_dir = unit_plan_dir(unit);
+            let target_dir = target_dir_for(&plan_dir);
             let outcome = if upgrade_apply {
                 let packages: &[String] = spec
                     .input
@@ -435,7 +459,7 @@ pub async fn run_in_with(
                     .map_or(&[], |upgrade| upgrade.packages.as_slice());
                 crate::runner::mutate::run_upgrade(
                     tools,
-                    &unit.dir,
+                    &plan_dir,
                     unit.name,
                     packages,
                     &target_dir,
@@ -447,7 +471,7 @@ pub async fn run_in_with(
                 crate::runner::mutate::run_unit(
                     tools,
                     spec.kind,
-                    &unit.dir,
+                    &plan_dir,
                     unit.name,
                     &target_dir,
                     deadline,
@@ -458,10 +482,11 @@ pub async fn run_in_with(
             match outcome {
                 crate::runner::mutate::Outcome::Changed {
                     checks,
-                    files,
+                    mut files,
                     summary,
                     status,
                 } => {
+                    prefix_changed_files(&mut files, unit.root);
                     result.checks.extend(checks);
                     result.files.extend(files);
                     if status != Status::Succeeded {
@@ -507,11 +532,12 @@ pub async fn run_in_with(
             if unit.source.is_none() {
                 continue;
             }
-            let target_dir = target_dir_for(&unit.dir);
+            let plan_dir = unit_plan_dir(unit);
+            let target_dir = target_dir_for(&plan_dir);
             match crate::runner::security::run_unit(
                 tools,
                 spec.kind,
-                &unit.dir,
+                &plan_dir,
                 unit.name,
                 &target_dir,
                 deadline,
@@ -548,7 +574,8 @@ pub async fn run_in_with(
     // shape, and this process checks it again because the spec arrives through a Pod env var.
     for unit in &units {
         let marker = unit.profile.marker_file();
-        if unit.dir.join(marker).is_file() {
+        let plan_dir = unit_plan_dir(unit);
+        if plan_dir.join(marker).is_file() {
             continue;
         }
         result.status = Status::Unsupported;
@@ -622,7 +649,8 @@ pub async fn run_in_with(
         // A per-source target dir beside its tree: deterministic, and never the shell's own
         // CARGO_TARGET_DIR (which in CI points at the outer build). Two Rust sources must not
         // share one, or their builds would race in one directory.
-        let target_dir = target_dir_for(&unit.dir);
+        let plan_dir = unit_plan_dir(unit);
+        let target_dir = target_dir_for(&plan_dir);
         let python = unit.profile == Profile::Python;
         for step in planned {
             // Every message about this step names its source when the job has several: one Pod
@@ -633,6 +661,14 @@ pub async fn run_in_with(
             // job's error. The measured failure (a cluster that vanished while the test step was still
             // compiling) is exactly the case this recovers from: the re-run finds the build done and
             // a fresh cluster listening.
+            let unit_tag = unit.name.unwrap_or("src");
+            let junit_report_path = if step.name == "pytest" {
+                Some(work_dir.join(format!("pytest-{unit_tag}.xml")))
+            } else if step.program == "cargo-nextest" {
+                Some(work_dir.join(format!("nextest-{unit_tag}.xml")))
+            } else {
+                None
+            };
             let mut attempt: u32 = 0;
             let mut duration_ms = 0u64;
             'attempt: loop {
@@ -797,14 +833,41 @@ pub async fn run_in_with(
                     env
                 };
                 let started = TokioInstant::now();
-                let argv =
-                    crate::runner::step_argv(step, spec.input.options.test_filter.as_deref());
+                let mut argv: Vec<String> =
+                    crate::runner::step_argv(step, spec.input.options.test_filter.as_deref())
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                let mut nextest_config: Option<PathBuf> = None;
+                if let Some(report_path) = &junit_report_path {
+                    let _ = std::fs::remove_file(report_path);
+                    if step.name == "pytest" {
+                        argv.push(format!("--junitxml={}", report_path.display()));
+                    } else if step.program == "cargo-nextest" {
+                        let config_path = work_dir.join(format!("nextest-{unit_tag}.toml"));
+                        let body = format!(
+                            "[profile.default.junit]\npath = {:?}\n",
+                            report_path.display().to_string()
+                        );
+                        if let Err(error) = std::fs::write(&config_path, body) {
+                            println!(
+                                "== tests: could not write nextest junit config {}: {error}",
+                                config_path.display()
+                            );
+                        } else {
+                            argv.push("--config-file".to_owned());
+                            argv.push(config_path.display().to_string());
+                            nextest_config = Some(config_path);
+                        }
+                    }
+                }
+                let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
                 let outcome = run_child(
                     Mode::Stream,
                     step.program,
-                    &argv,
+                    &argv_refs,
                     &ChildCtx {
-                        dir: &unit.dir,
+                        dir: &plan_dir,
                         target_dir: &target_dir,
                         env: env.as_slice(),
                     },
@@ -812,6 +875,9 @@ pub async fn run_in_with(
                     cancel,
                 )
                 .await;
+                if let Some(config_path) = nextest_config {
+                    let _ = std::fs::remove_file(config_path);
+                }
                 duration_ms += elapsed_millis(started);
                 let outcome = match outcome {
                     Ok(outcome) => outcome,
@@ -915,6 +981,25 @@ pub async fn run_in_with(
                         } else {
                             CheckStatus::Passed
                         };
+                        let mut test_reason: Option<String> = None;
+                        if let Some(report_path) = &junit_report_path {
+                            if report_path.is_file() {
+                                match crate::runner::junit::parse_file(
+                                    report_path,
+                                    unit.name,
+                                    step.name,
+                                ) {
+                                    Ok(report) => result.tests.push(report),
+                                    Err(error) => {
+                                        test_reason = Some(format!(
+                                            "JUnit report could not be parsed: {error}"
+                                        ));
+                                        println!("== tests: {error}");
+                                    }
+                                }
+                            }
+                            let _ = std::fs::remove_file(report_path);
+                        }
                         result.checks.push(Check {
                             source: unit.name.map(str::to_owned),
                             name: step.name.to_owned(),
@@ -927,7 +1012,7 @@ pub async fn run_in_with(
                                 None
                             },
                             findings: None,
-                            reason: None,
+                            reason: test_reason,
                         });
                         break 'attempt;
                     }
@@ -2108,6 +2193,7 @@ mod tests {
             profile: Profile::Rust,
             source: None,
             dir: PathBuf::from("/tmp/sources/source-1"),
+            root: None,
         };
         assert_eq!(
             step_label(&multi, "cargo test"),
@@ -2118,6 +2204,7 @@ mod tests {
             profile: Profile::Rust,
             source: None,
             dir: PathBuf::from("/tmp/src"),
+            root: None,
         };
         assert_eq!(step_label(&single, "cargo test"), "cargo test");
     }

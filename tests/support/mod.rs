@@ -167,6 +167,7 @@ pub fn config(api_url: &str) -> SandboxConfig {
         mutate: true,
         test_filter: true,
         options: true,
+        roots: true,
         runtime_class: "coding-kata".to_owned(),
         runtime_class_large: Some("coding-kata-large".to_owned()),
         api_url: api_url.to_owned(),

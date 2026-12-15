@@ -83,6 +83,8 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::jobs::get_job))
         .routes(routes!(routes::jobs::cancel_job))
         .routes(routes!(routes::jobs::job_events))
+        .routes(routes!(routes::jobs::cancel_job_by_id))
+        .routes(routes!(routes::jobs::job_events_by_id))
         .routes(routes!(routes::sources::create_source))
         .routes(routes!(routes::sources::source_blob))
         .merge(workspace_router())
@@ -101,6 +103,9 @@ fn workspace_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::workspaces::workspace_import))
         .routes(routes!(routes::workspaces::workspace_diff))
         .routes(routes!(routes::workspaces::workspace_symbols))
+        .routes(routes!(routes::workspaces::workspace_list))
+        .routes(routes!(routes::workspaces::workspace_delete))
+        .routes(routes!(routes::workspaces::workspace_restore))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
 }
 

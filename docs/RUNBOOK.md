@@ -36,6 +36,7 @@ built for.
 | `CODING_RUNNER_TEST_FILTER` | worker | `1` enables `input.options.test_filter` (nextest `-E` / pytest `-k`) |
 | `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN` | worker | each `1` enables its report kind; all off by default |
 | `CODING_RUNNER_MUTATE` | worker | `1` enables the mutating `format`/`lock` kinds (return changed files); off by default |
+| `CODING_RUNNER_ROOTS` | worker | `1` enables a named source's `root` subdirectory (multi-project workspaces); off by default |
 | `CODING_KATA_RUNTIME_CLASS` | worker | `coding-kata` |
 | `CODING_KATA_RUNTIME_CLASS_LARGE` | worker | RuntimeClass for `build`/`test`/`check`/`lint`, whose VM boots at its tier's memory (`coding-kata-large`). Unset → falls back to `CODING_KATA_RUNTIME_CLASS` |
 | `CODING_RUNS_PULL_SECRET` | worker | image pull secret name, when the registry needs one |
@@ -105,6 +106,25 @@ external `$ref`, a malformed node), not infrastructure.
 | status `failed` | a check failed, or a scanner could not produce a readable report |
 
 ## Security and report kinds
+
+## Workspace engineering loop
+
+- `POST /api/workspaces/list|delete|restore` list, delete and restore a workspace (paths or the
+  whole tree) from its creation snapshot.
+- `POST /api/jobs/cancel` and `POST /api/jobs/events` are static-POST twins of the path-templated
+  job routes, so callers without path templating can cancel and follow a job.
+- A job's `input.sources[]` entry may carry `root` (a relative subdirectory) so one workspace with
+  several projects (e.g. a Rust target at root and Python services under `sources/...`) runs each
+  profile's plan in its own project root. `format`/`lock`/`dependency_upgrade` accept the same form
+  and return changed files with paths relative to the workspace root.
+- `evaluate` accepts either one workspace source or named workspace slices; `evaluate.kind`
+  (`check` default, `test`, `lint`, `build`) chooses the plan and `evaluate.target` names the slice
+  whose workspace receives the trial changes.
+- Workspace `write` accepts `encoding: "gzip+base64"` with `base64`, so a job result's
+  `files[].data` applies directly.
+- `check`/`test` results include structured `tests[]` parsed from `pytest`/`nextest` JUnit reports.
+- `github_op` `output` accepts `include`/`exclude` path globs and `mark_ready`; an existing open PR
+  has its title/body updated.
 
 `POST /api/jobs` with `kind: scan` runs betterleaks (secrets), a dependency audit chosen by the
 tree's manifest (cargo-audit for `Cargo.lock`, pip-audit for Python, `trivy fs` for any other

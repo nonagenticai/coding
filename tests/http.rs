@@ -85,6 +85,8 @@ async fn openapi_documents_the_job_contract() {
         ("/api/jobs/{id}", "get"),
         ("/api/jobs/{id}/cancel", "post"),
         ("/api/jobs/{id}/events", "get"),
+        ("/api/jobs/cancel", "post"),
+        ("/api/jobs/events", "post"),
         ("/api/sources", "post"),
         ("/api/sources/{id}/blob", "get"),
     ] {
@@ -388,8 +390,16 @@ async fn image_is_refused_on_kinds_that_scan_a_tree() {
 }
 
 #[tokio::test]
-async fn report_kinds_refuse_multi_source() {
-    for kind in ["crate_map", "dependency_upgrade", "sbom"] {
+async fn report_and_mutating_kinds_accept_multi_source_validation() {
+    for kind in [
+        "crate_map",
+        "dependency_upgrade",
+        "sbom",
+        "format",
+        "lock",
+        "analyze",
+        "scan",
+    ] {
         let resp = post_job(
             state(),
             "contract-tenant",
@@ -398,21 +408,22 @@ async fn report_kinds_refuse_multi_source() {
                 "input": {"sources": [
                     {"name": "target", "profile": "rust",
                      "source": {"kind": "git", "url": "https://github.com/o/one"}},
-                    {"name": "origin", "profile": "rust",
+                    {"name": "origin", "profile": "python", "root": "services/one",
                      "source": {"kind": "git", "url": "https://github.com/o/two"}}
                 ]}
             }),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{kind}");
+        let status = resp.status();
         let body = body_json(resp).await;
-        assert_eq!(body["error"]["code"], "invalid_job_input", "{kind}: {body}");
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("takes a single source")),
-            "{kind}: {body}"
+        assert_ne!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{kind} should pass input validation: {body}"
         );
+        if status != StatusCode::ACCEPTED {
+            assert_ne!(body["error"]["code"], "invalid_job_input", "{kind}: {body}");
+        }
     }
 }
 

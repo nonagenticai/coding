@@ -16,6 +16,7 @@
 
 pub mod crate_map;
 pub mod exec;
+pub mod junit;
 pub mod mutate;
 pub mod postgres;
 pub mod redis;

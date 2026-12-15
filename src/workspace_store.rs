@@ -279,6 +279,216 @@ pub async fn get(pool: &PgPool, tenant: &str, id: &str) -> Result<WorkspaceMeta,
         .ok_or_else(|| workspace_not_found(id))
 }
 
+/// List workspaces for a tenant, ordered by id, with an id keyset cursor.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a malformed cursor id and `AppError::Database` on a query failure.
+pub async fn list(
+    pool: &PgPool,
+    tenant: &str,
+    limit: u32,
+    after: Option<&str>,
+) -> Result<Vec<WorkspaceMeta>, AppError> {
+    let sql = r#"
+        SELECT w.id::text AS id,
+               w.name,
+               w.base_kind,
+               w.base_repo,
+               w.base_ref,
+               w.base_commit,
+               w.revision,
+               COALESCE((SELECT count(*) FROM workspace_files f
+                         WHERE f.workspace_id = w.id), 0)::bigint AS files,
+               COALESCE((SELECT sum(f.size) FROM workspace_files f
+                         WHERE f.workspace_id = w.id), 0)::bigint AS bytes,
+               to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
+               to_char(w.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
+        FROM workspaces w
+        WHERE w.tenant_id = $1
+          AND ($3::uuid IS NULL OR w.id > $3::uuid)
+        ORDER BY w.id ASC
+        LIMIT $2
+    "#;
+    let rows: Vec<MetaRow> = sqlx::query_as(sql)
+        .bind(tenant)
+        .bind(i64::from(limit))
+        .bind(after)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| {
+            if let Some(id) = after {
+                map_uuid(error, "workspace cursor", id)
+            } else {
+                AppError::Database(error)
+            }
+        })?;
+    Ok(rows.into_iter().map(WorkspaceMeta::from).collect())
+}
+
+/// What a restore changed.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct RestoreResult {
+    pub revision: i64,
+    pub restored: usize,
+    pub deleted: usize,
+}
+
+/// Restore a workspace (all paths, or only the listed ones) to its immutable creation snapshot.
+///
+/// A path in the snapshot is restored with its snapshot bytes and mode; a path absent from the
+/// snapshot is deleted. The revision advances only when at least one file changed.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404), `revision_conflict` (409), `path_invalid` (400), or a database
+/// error.
+#[allow(clippy::too_many_lines)] // reason: one transaction computing the base/current delta.
+pub async fn restore(
+    pool: &PgPool,
+    tenant: &str,
+    id: &str,
+    expected_revision: Option<i64>,
+    paths: Option<&[String]>,
+) -> Result<RestoreResult, AppError> {
+    let filter: Option<BTreeSet<String>> = match paths {
+        Some(list) if !list.is_empty() => {
+            let mut set = BTreeSet::new();
+            for path in list {
+                validate_path(path).map_err(|error| ws_err(&error))?;
+                set.insert(path.clone());
+            }
+            Some(set)
+        }
+        _ => None,
+    };
+    let mut tx = pool.begin().await?;
+    let locked: Option<(i64,)> = sqlx::query_as(
+        "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| map_uuid(error, "workspace", id))?;
+    let Some((current_revision,)) = locked else {
+        return Err(workspace_not_found(id));
+    };
+    if let Some(expected) = expected_revision
+        && expected != current_revision
+    {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "revision_conflict",
+            format!(
+                "workspace {id} is at revision {current_revision}, not the expected {expected}"
+            ),
+        )
+        .with_details(serde_json::json!({"current_revision": current_revision})));
+    }
+
+    let current_rows: Vec<FileMeta> = sqlx::query_as(
+        r#"SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_files
+           WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY path"#,
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let base_rows: Vec<FileMeta> = sqlx::query_as(
+        r#"SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_base_files
+           WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY path"#,
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let current: HashMap<String, FileMeta> = current_rows
+        .into_iter()
+        .map(|meta| (meta.path.clone(), meta))
+        .collect();
+    let base: HashMap<String, FileMeta> = base_rows
+        .into_iter()
+        .map(|meta| (meta.path.clone(), meta))
+        .collect();
+
+    let targets: BTreeSet<String> = if let Some(filter) = &filter {
+        filter.clone()
+    } else {
+        current.keys().chain(base.keys()).cloned().collect()
+    };
+    let mut to_restore: Vec<String> = Vec::new();
+    let mut to_delete: Vec<String> = Vec::new();
+    for path in &targets {
+        let now = current.get(path);
+        let base_meta = base.get(path);
+        match (now, base_meta) {
+            (Some(cur), Some(b)) => {
+                if cur.sha256 != b.sha256 || cur.mode != b.mode {
+                    to_restore.push(path.clone());
+                }
+            }
+            (None, Some(_)) => to_restore.push(path.clone()),
+            (Some(_), None) => to_delete.push(path.clone()),
+            (None, None) => {}
+        }
+    }
+    if to_restore.is_empty() && to_delete.is_empty() {
+        tx.rollback().await?;
+        return Ok(RestoreResult {
+            revision: current_revision,
+            restored: 0,
+            deleted: 0,
+        });
+    }
+    if !to_delete.is_empty() {
+        sqlx::query(
+            "DELETE FROM workspace_files \
+             WHERE tenant_id = $1 AND workspace_id = $2::uuid AND path = ANY($3)",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(&to_delete)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if !to_restore.is_empty() {
+        sqlx::query(
+            r"
+            INSERT INTO workspace_files (tenant_id, workspace_id, path, sha256, size, mode, is_binary)
+            SELECT b.tenant_id, b.workspace_id, b.path, b.sha256, b.size, b.mode, b.is_binary
+            FROM workspace_base_files b
+            WHERE b.tenant_id = $1 AND b.workspace_id = $2::uuid AND b.path = ANY($3)
+            ON CONFLICT (workspace_id, path) DO UPDATE
+              SET sha256 = EXCLUDED.sha256,
+                  size = EXCLUDED.size,
+                  mode = EXCLUDED.mode,
+                  is_binary = EXCLUDED.is_binary,
+                  updated_at = now()
+            ",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(&to_restore)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let (revision,): (i64,) = sqlx::query_as(
+        "UPDATE workspaces SET revision = revision + 1, updated_at = now() \
+         WHERE id = $2::uuid AND tenant_id = $1 RETURNING revision",
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(RestoreResult {
+        revision,
+        restored: to_restore.len(),
+        deleted: to_delete.len(),
+    })
+}
+
 /// Whether this tenant owns this workspace.
 ///
 /// # Errors
