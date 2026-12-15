@@ -523,11 +523,15 @@ async fn a_job_cancelled_while_running_ends_cancelled_and_discards_its_result() 
 async fn cancel_stops_worker_side_job() {
     let db = TestDb::new().await;
     let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = Arc::clone(&dropped);
+    let started_flag = Arc::clone(&started);
     let executor: Box<JobExecutor> = Box::new(move |_claim: JobClaim| -> ExecutorFuture {
         let flag = Arc::clone(&flag);
+        let started_flag = Arc::clone(&started_flag);
         Box::pin(async move {
             let _guard = Guard(flag);
+            started_flag.store(true, Ordering::SeqCst);
             std::future::pending::<Result<Value, JobError>>().await
         })
     });
@@ -547,7 +551,7 @@ async fn cancel_stops_worker_side_job() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let row = job_summary(&db.pool, std::slice::from_ref(&job.id)).await;
-        if row.contains("running") {
+        if row.contains("running") && started.load(Ordering::SeqCst) {
             break;
         }
         assert!(
