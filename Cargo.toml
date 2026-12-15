@@ -22,6 +22,12 @@ path = "src/main.rs"
 name = "coding-runner"
 path = "src/bin/runner.rs"
 
+# Local stdio MCP adapter over the coding HTTP API (`docs/MCP.md`). It stores no repository
+# content or tokens; it keeps a small append-only journal for aliases, revisions and job ids.
+[[bin]]
+name = "coding-mcp"
+path = "src/bin/coding_mcp.rs"
+
 [dependencies]
 tokio = { version = "1.53.3", features = ["full"] }
 axum = "0.8.9"

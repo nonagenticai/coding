@@ -13,6 +13,7 @@ pub mod error;
 pub mod github;
 pub mod github_app;
 pub mod limits;
+pub mod mcp;
 pub mod parity;
 pub mod read;
 pub mod repo_create;
