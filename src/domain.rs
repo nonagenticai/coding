@@ -352,6 +352,9 @@ pub struct JobInput {
     /// The upgrade settings for `dependency_upgrade`. Only that kind may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<UpgradeSpec>,
+    /// The analysis family selection for `analyze`. Only that kind may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analyze: Option<AnalyzeSpec>,
 }
 
 /// The `repo_create` settings: a new repository in an allowlisted organisation.
@@ -411,6 +414,46 @@ pub struct UpgradeSpec {
     /// Restrict the upgrade to these direct dependency names; empty = every outdated one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packages: Vec<String>,
+}
+
+/// One static-analysis family an `analyze` job may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalyzeFamily {
+    /// Files, symbols and lines of code from the same tree-sitter outline as workspace symbols.
+    Structure,
+    /// Bounded per-function complexity metrics (top-N).
+    Complexity,
+    /// Lockfile/manifest dependency inventory.
+    Dependency,
+    /// Existing linter diagnostics (clippy, ruff, eslint, go vet).
+    Quality,
+    /// Security rules (clippy, ruff `S`, semgrep community rules).
+    Hunts,
+}
+
+impl AnalyzeFamily {
+    /// The wire/result spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Structure => "structure",
+            Self::Complexity => "complexity",
+            Self::Dependency => "dependency",
+            Self::Quality => "quality",
+            Self::Hunts => "hunts",
+        }
+    }
+}
+
+/// The `analyze` family selection. An omitted or empty list means every family applicable to
+/// the tree's detected ecosystem.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnalyzeSpec {
+    /// The families to run; empty/omitted means all applicable ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub families: Vec<AnalyzeFamily>,
 }
 
 /// How many tree entries a read returns when the request does not say.
@@ -949,10 +992,11 @@ impl JobInput {
                 || self.read.is_some()
                 || self.parity.is_some()
                 || self.evaluate.is_some()
+                || self.analyze.is_some()
             {
                 return Err(InputError::new(
                     "kind repo_create creates an empty repository: it must not carry a source, \
-                     image, output, read, parity or evaluate field",
+                     image, output, read, parity, evaluate or analyze field",
                 ));
             }
             if let Some(description) = &spec.description
@@ -992,6 +1036,7 @@ impl JobInput {
             )));
         }
         self.validate_upgrade(kind)?;
+        self.validate_analyze(kind)?;
         if kind == JobKind::ParityOpenapi {
             let Some(parity) = &self.parity else {
                 return Err(InputError::new(
@@ -1146,6 +1191,32 @@ impl JobInput {
                 return Err(InputError::new(format!(
                     "input.upgrade.packages entry {package:?} must be 1..=128 characters of \
                      [A-Za-z0-9_.-]"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `input.analyze` is only for `analyze`; family names are closed and unique.
+    fn validate_analyze(&self, kind: JobKind) -> Result<(), InputError> {
+        if kind != JobKind::Analyze {
+            if self.analyze.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.analyze; only analyze selects families",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        let Some(analyze) = &self.analyze else {
+            return Ok(());
+        };
+        let mut seen = std::collections::HashSet::new();
+        for family in &analyze.families {
+            if !seen.insert(*family) {
+                return Err(InputError::new(format!(
+                    "input.analyze.families repeats {:?}",
+                    family.as_str()
                 )));
             }
         }
@@ -2554,5 +2625,42 @@ mod tests {
         }
         let error = reject(&sources(vec![source]), JobKind::Check);
         assert!(error.message.contains("minted by the server"), "{error:?}");
+    }
+
+    #[test]
+    fn analyze_spec_is_only_for_analyze_and_family_names_are_unique() {
+        let source = Source::Inline {
+            files: vec![InlineFile {
+                path: "Cargo.toml".to_owned(),
+                text: "[package]\nname = \"x\"\n".to_owned(),
+            }],
+        };
+        let mut input = JobInput {
+            source: Some(source),
+            ..JobInput::default()
+        };
+        input.analyze = Some(AnalyzeSpec {
+            families: vec![AnalyzeFamily::Structure, AnalyzeFamily::Hunts],
+        });
+        assert_eq!(input.validate(JobKind::Analyze), Ok(()));
+        let error = reject(&input, JobKind::Check);
+        assert!(error.message.contains("only analyze"), "{error:?}");
+        input.analyze = Some(AnalyzeSpec {
+            families: vec![AnalyzeFamily::Structure, AnalyzeFamily::Structure],
+        });
+        let error = reject(&input, JobKind::Analyze);
+        assert!(error.message.contains("repeats"), "{error:?}");
+        // Input omitting input.analyze keeps the wire shape unchanged, and a family list with no
+        // families is accepted as the default-all form.
+        let default = JobInput::default();
+        assert!(!serde_json::to_string(&default).unwrap().contains("analyze"));
+        input.analyze = Some(AnalyzeSpec {
+            families: Vec::new(),
+        });
+        assert_eq!(input.validate(JobKind::Analyze), Ok(()));
+        assert!(
+            serde_json::from_str::<JobInput>(r#"{"analyze":{"families":["bogus"]}}"#).is_err(),
+            "an unknown family is a parse error"
+        );
     }
 }

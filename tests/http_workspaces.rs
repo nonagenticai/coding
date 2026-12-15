@@ -1165,3 +1165,179 @@ async fn workspace_list_restore_delete_and_static_job_control() {
     assert_eq!(body_json(resp).await["error"]["code"], "invalid_job_input");
     db.finish().await;
 }
+
+#[tokio::test]
+async fn symbols_outline_js_ts_go_c() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({
+            "id": id,
+            "ops": [
+                {"op": "write", "path": "web/app.js", "text": "import x from './x';\nexport function greet(name) { return name; }\nclass Box { get() { return 1; } }\n"},
+                {"op": "write", "path": "web/app.ts", "text": "import { A } from './a';\nexport class Circle { area(): number { return 1; } }\n"},
+                {"op": "write", "path": "cmd/main.go", "text": "package main\nimport \"fmt\"\nfunc main() { fmt.Println(1) }\n"},
+                {"op": "write", "path": "src/math.c", "text": "#include <stdio.h>\nint add(int a, int b) { return a + b; }\n"},
+                {"op": "write", "path": "src/greet.cpp", "text": "class Greeter { public: int greet(int x) { return x; } };\nint helper(int x) { return x + 1; }\n"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = post_json(&state, TENANT, "/api/workspaces/symbols", json!({"id": id})).await;
+    let status = resp.status();
+    let outline = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{outline}");
+    let symbols: Vec<(&str, &str, &str)> = outline["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|symbol| {
+            (
+                symbol["path"].as_str().unwrap(),
+                symbol["name"].as_str().unwrap(),
+                symbol["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert!(
+        symbols.contains(&("web/app.js", "greet", "function")),
+        "{symbols:?}"
+    );
+    assert!(
+        symbols.contains(&("web/app.js", "Box", "class")),
+        "{symbols:?}"
+    );
+    assert!(
+        symbols.contains(&("web/app.js", "get", "method")),
+        "{symbols:?}"
+    );
+    assert!(
+        symbols.contains(&("web/app.ts", "Circle", "class")),
+        "{symbols:?}"
+    );
+    assert!(
+        symbols.contains(&("web/app.ts", "area", "method")),
+        "{symbols:?}"
+    );
+    assert!(
+        symbols.contains(&("cmd/main.go", "main", "function")),
+        "{symbols:?}"
+    );
+    assert!(
+        symbols.contains(&("src/math.c", "add", "function")),
+        "{symbols:?}"
+    );
+    assert!(
+        symbols.contains(&("src/greet.cpp", "Greeter", "class")),
+        "{symbols:?}"
+    );
+    assert!(
+        symbols.contains(&("src/greet.cpp", "helper", "function")),
+        "{symbols:?}"
+    );
+    let imports = outline["imports"].as_array().expect("imports");
+    let import_paths: Vec<&str> = imports
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert!(import_paths.contains(&"web/app.js"), "{import_paths:?}");
+    assert!(import_paths.contains(&"web/app.ts"), "{import_paths:?}");
+    assert!(import_paths.contains(&"cmd/main.go"), "{import_paths:?}");
+    assert!(import_paths.contains(&"src/math.c"), "{import_paths:?}");
+    assert_eq!(outline["files_parsed"], 5, "{outline}");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn symbols_aggregate_caps() {
+    use coding::symbols::{MAX_IMPORTS, MAX_SYMBOLS};
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let mut text = String::new();
+    for _ in 0..MAX_IMPORTS {
+        text.push_str("import x from './x';\n");
+    }
+    for index in 0..MAX_SYMBOLS {
+        text.push_str(&format!("function f{index}() {{}}\n"));
+    }
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [
+            {"op": "write", "path": "big.js", "text": text},
+            {"op": "write", "path": "extra.js", "text": "import y from './y';\nfunction extra() {}\n"}
+        ]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = post_json(&state, TENANT, "/api/workspaces/symbols", json!({"id": id})).await;
+    let status = resp.status();
+    let outline = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{outline}");
+    let symbols = outline["symbols"].as_array().unwrap();
+    let imports: usize = outline["imports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["imports"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(symbols.len(), MAX_SYMBOLS, "aggregate symbol cap");
+    assert!(imports <= MAX_IMPORTS, "aggregate import cap: {imports}");
+    assert_eq!(outline["truncated"], true, "{outline}");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn symbols_names_unsupported_language() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [
+            {"op": "write", "path": "README.md", "text": "# docs\n"},
+            {"op": "write", "path": "app.rb", "text": "def greet; end\n"}
+        ]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/symbols",
+        json!({"id": id, "path": "README.md"}),
+    )
+    .await;
+    let status = resp.status();
+    let outline = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{outline}");
+    assert_eq!(outline["files_parsed"], 0, "{outline}");
+    assert_eq!(outline["files_skipped"], 1, "{outline}");
+    assert_eq!(outline["unsupported"][0]["path"], "README.md", "{outline}");
+    assert_eq!(
+        outline["unsupported"][0]["language"], "Markdown",
+        "{outline}"
+    );
+
+    let resp = post_json(&state, TENANT, "/api/workspaces/symbols", json!({"id": id})).await;
+    let outline = body_json(resp).await;
+    let languages: Vec<&str> = outline["unsupported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["language"].as_str().unwrap())
+        .collect();
+    assert!(languages.contains(&"Markdown"), "{languages:?}");
+    assert!(languages.contains(&"Ruby"), "{languages:?}");
+    db.finish().await;
+}

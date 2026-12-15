@@ -150,9 +150,10 @@ single document (PR #59).
 
 Tree-sitter static analysis across 8 languages (`/api/analysis/*` 6 sub-routers, `/api/analysis/graphs/*`,
 `/api/analysis/visualization/*`, `/api/bug-hunter/*`, `/api/quality/*` + WS). **Absent except**
-`analyze` (clippy / ruff-S / semgrep community rules). **Drop** — the tree-sitter engine, clone
-detection, contract scanning, bug hunts and quality history were the code-graph product's engine;
-no estate consumer.
+`analyze` (bounded `structure`/`complexity`/`dependency`/`quality`/`hunts` families) and the
+workspace tree-sitter symbol outline (Rust, Python, JS/TS, Go, C/C++). **Drop** — the code-graph
+engine, clone detection, contract scanning, bug hunts and quality history were the retired
+product's engine; no estate consumer.
 
 ### coding-ai (port 8690)
 

@@ -46,6 +46,10 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
 - `input.options.test_filter`: restrict a `test`/`check` run to matching tests (nextest `-E`
   expression for Rust, pytest `-k` expression for Python; Rust doctests are skipped); gated on the
   runner image's `CODING_RUNNER_TEST_FILTER` flag.
+- `input.analyze.families`: which static-analysis families an `analyze` job runs — a bounded list
+  of `structure`, `complexity`, `dependency`, `quality` and `hunts`; omitted/empty means every
+  family applicable to the tree's detected ecosystem. Only `analyze` may set it; unknown, repeated
+  or non-`analyze` use is `400 invalid_job_input`.
 - `JobInput`: exactly one of `source` (single) or `sources` (1–8 named sources, each with its own
   `profile`); both together or neither is a 422 `invalid_job_input`.
 - `Source`: `inline` (paths + content, 48 KiB summed), `git` (url, ref, depth), `upload`
@@ -121,15 +125,31 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
   when the tree carries a Dockerfile, compose file, Terraform, Kubernetes manifests or Helm
   (a tree with no IaC marker gets an `iac` check `unavailable`, never a silent pass). An
   ecosystem with no scanner is a check `unavailable` with a reason.
-- `analyze` detects its language from the tree, not from the profile: `Cargo.toml` → clippy
-  (`--message-format=json`); `pyproject.toml` → ruff `--isolated --select S`; every other
-  supported ecosystem (`package.json`/`tsconfig.json`, `go.mod`, `pom.xml`/`build.gradle`,
-  `Gemfile`, `composer.json`, `*.csproj`, `CMakeLists.txt`) → semgrep with the pinned community
-  ruleset for that language. An HTML-only or shell-only tree is `unsupported`, naming what was
-  detected.
-- Findings live on the check (`findings {count, truncated, items}`), bounded at 100 items and by
-  the result-line budget. A scan that ran and found advisories is `succeeded` — green means
-  "the scanner ran", and the summary carries the finding count.
+- `analyze` detects its ecosystem from the tree, not from the profile and runs the requested
+  families (`input.analyze.families`, default all applicable for that ecosystem). Each family is
+  reported in `result.analysis[]` (`{source?, ecosystem, families[]}`) with status
+  `ran|failed|unsupported` and a reason when not ran, and mirrored as a check for the shared
+  verdict:
+  - `structure` — bounded file/symbol/LOC counts and per-language file counts (`structure`).
+  - `complexity` — per-function cyclomatic complexity and line span from the same tree-sitter
+    parse, bounded top-N (`complexity`).
+  - `dependency` — bounded lockfile/manifest inventory (`dependencies`, `items[]` with
+    `{name, version?, kind, path}`) reusing the scan/crate-map manifest detection.
+  - `quality` — clippy (Rust), ruff `--isolated` diagnostics (Python), eslint (JavaScript/
+    TypeScript), `go vet ./...` (Go). A binary the runner image does not carry is `unsupported`
+    with a reason naming the missing tool.
+  - `hunts` — clippy security lints (Rust), ruff `--select S` (Python), semgrep with the pinned
+    community ruleset for the other semgrep languages (JavaScript/TypeScript, Go, Java, Ruby, PHP,
+    C#, C/C++). A missing ruleset is `unsupported`, naming the ecosystem.
+  A family an ecosystem cannot run (C/C++ quality/dependency; tree-sitter-less languages'
+  structure/complexity; HTML/shell) is never in the default set and answers `unsupported` with a
+  reason when requested. An HTML-only or shell-only tree with no default family is `unsupported`,
+  naming what was detected.
+- Findings live on the check and the family report (`findings {count, truncated, items}`); each
+  item carries the rule (`id`), message (`title`), file/target path (`path`, relative to the tree
+  root) and `line` when the tool reports one. Finding, report and inventory lists are bounded, and
+  the result line stays inside its budget. A scan/analyze that ran and found advisories is
+  `succeeded` — green means "the analyzer ran", and the summary carries the finding count.
 - A scanner that could not start, or whose report did not parse, is a `failed` check. A job where
   no scanner could run is `unsupported`. The terminal job status maps the result one-to-one:
   `unsupported` and `timed_out` are terminal non-passes (see the migration `0004`).
@@ -216,9 +236,12 @@ creation tree is kept as `workspace_base_files` for `/diff`.
   files. `diff` compares the current tree with the base snapshot in batches and caps the
   unified text at 1 MiB.
 - `tree` lists sorted entries with a keyset cursor (`after`).
-- `symbols` parses Rust and Python workspace files with tree-sitter and returns definitions
-  (functions, methods, structs, enums, traits, impls, classes; name, kind, parent, line range,
-  signature) plus imports — navigation, not a verdict. Bounded at 2 000 symbols / 2 000 files.
+- `symbols` parses Rust, Python, JavaScript/TypeScript (JS/TS/TSX), Go and C/C++ workspace files
+  with tree-sitter and returns definitions (functions, methods, structs, enums, traits, impls,
+  classes, interfaces, namespaces; name, kind, parent, line range, signature) plus imports —
+  navigation, not a verdict. Caps are aggregate across files (2 000 symbols, 2 000 imports,
+  2 000 files; `truncated` set when any cap binds). A file in a language with no parser is listed
+  in `unsupported[{path, language}]` (bounded) rather than silently returning an empty outline.
 - `POST /api/workspaces/import` merges a second source (an upload or an allowlisted GitHub repo)
   into an existing workspace, optionally under a destination `prefix` and filtered by
   `include`/`exclude` globs. Existing paths are skipped unless `replace` is set; the caps and the
@@ -291,13 +314,14 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |
 | `runner/` | the in-Pod executor: materialise, plans, throwaway PG/Redis, result |
 | `runner/security.rs` | `scan`/`analyze`: tree detection, scanner argv, JSON parsers, bounded findings |
+| `runner/analysis.rs` | `analyze` families: structure, complexity, dependency, quality, hunts |
 | `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom` and `image_scan` reports |
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
 | `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions) |
 | `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped) |
-| `symbols.rs` | tree-sitter outline (Rust/Python definitions and imports) for `/symbols` |
+| `symbols.rs` | tree-sitter outline (Rust/Python/JS/TS/Go/C/C++ definitions and imports) for `/symbols` |
 | `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |
 | `routes/workspaces.rs` | the workspace HTTP handlers |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |
