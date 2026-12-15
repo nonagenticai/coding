@@ -11,6 +11,7 @@ pub mod deliver;
 pub mod domain;
 pub mod error;
 pub mod github_app;
+pub mod github_gateway;
 pub mod parity;
 pub mod read;
 pub mod repo_create;
@@ -56,6 +57,9 @@ pub struct AppState {
     /// `CODING_CREATE_ORGS`: organisations a `repo_create` job may create repositories in. Never
     /// implied by `CODING_OUTPUT_REPOS`.
     pub create_orgs: Vec<String>,
+    /// `CODING_GITHUB_ADMIN_REPOS`: repositories merge and workflow control may touch. When empty,
+    /// those elevated writes fall back to `output_repos`.
+    pub github_admin_repos: Vec<String>,
 }
 
 /// Document-level `OpenAPI` metadata. `info` (title, version, description) comes from
@@ -66,7 +70,8 @@ pub struct AppState {
         (name = "health", description = "Liveness and readiness"),
         (name = "jobs", description = "Asynchronous work: create, poll, cancel, follow"),
         (name = "sources", description = "Upload a working tree a job can run against"),
-        (name = "workspaces", description = "Editable working trees: read, search, apply, diff")
+        (name = "workspaces", description = "Editable working trees: read, search, apply, diff"),
+        (name = "github", description = "Typed server-side GitHub gateway for issues, branches, commits, PRs, Actions and workflows")
     )
 )]
 struct ApiDoc;
@@ -87,6 +92,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::jobs::job_events_by_id))
         .routes(routes!(routes::sources::create_source))
         .routes(routes!(routes::sources::source_blob))
+        .routes(routes!(routes::github::execute))
         .merge(workspace_router())
 }
 

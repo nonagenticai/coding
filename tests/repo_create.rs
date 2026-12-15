@@ -167,6 +167,7 @@ async fn the_route_refuses_a_non_allowlisted_org_without_touching_the_database()
         output_repos: Vec::new(),
         github_app: None,
         create_orgs: vec!["allowed".to_owned()],
+        github_admin_repos: Vec::new(),
     };
     let body = json!({"kind": "repo_create", "input": {"repo_create": {"repo": REPO}}});
     let resp = app(state)

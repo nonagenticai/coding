@@ -1,0 +1,3101 @@
+//! The typed server-side GitHub gateway behind `POST /api/github`.
+//!
+//! One closed `op` enum selects an operation over the GitHub REST API. The caller never supplies
+//! a URL, a token or a host: this module builds the path, validates the bounded inputs, checks the
+//! allowlist before any GitHub call, refuses public-repository writes and default-branch writes,
+//! and authenticates every request with the GitHub App's installation token. The token lives only
+//! in this server process and is never handed to a sandbox.
+//!
+//! Authorities:
+//!
+//! * Reads (`CODING_SOURCE_REPOS`) — the repository must be on the read allowlist.
+//! * Writes (`CODING_OUTPUT_REPOS`) — branch, issue, label, commit and PR writes.
+//! * Elevated writes (`CODING_GITHUB_ADMIN_REPOS`) — merge and workflow control when that list
+//!   is configured; when it is empty they fall back to `CODING_OUTPUT_REPOS`.
+//!
+//! Errors keep the service's one envelope. A GitHub 401/403 is `github_permission_denied` (403),
+//! a GitHub 404 is `github_not_found` (404), and every other upstream failure is
+//! `github_api_error` (retryable on 5xx, 429, transport failures and an exhausted rate limit).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use reqwest::{Method, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use utoipa::ToSchema;
+
+use crate::allowlist::{GITHUB_ADMIN_REPOS_ENV, OUTPUT_REPOS_ENV, SOURCE_REPOS_ENV, repo_allowed};
+use crate::error::AppError;
+use crate::github_app::GitHubApp;
+
+/// Largest issue/PR title accepted.
+pub const MAX_TITLE_BYTES: usize = 256;
+/// Largest issue/PR/comment body accepted (GitHub's own cap).
+pub const MAX_BODY_BYTES: usize = 65_536;
+/// Largest commit message accepted.
+pub const MAX_COMMIT_MESSAGE_BYTES: usize = 10_000;
+/// Largest milestone description accepted.
+pub const MAX_DESCRIPTION_BYTES: usize = 1_000;
+/// Largest ISO-8601 milestone due date accepted.
+pub const MAX_DUE_ON_BYTES: usize = 40;
+/// Largest label set accepted on one request.
+pub const MAX_LABELS: usize = 50;
+/// Largest label name accepted.
+pub const MAX_LABEL_BYTES: usize = 50;
+/// Largest assignee set accepted on one request.
+pub const MAX_ASSIGNEES: usize = 10;
+/// Largest `required_checks` set accepted.
+pub const MAX_REQUIRED_CHECKS: usize = 50;
+/// Largest file-change batch accepted by `commits_create_file_changes`.
+pub const MAX_CHANGES: usize = 100;
+/// Largest relative path accepted in a file change.
+pub const MAX_CHANGE_PATH_BYTES: usize = 512;
+/// Largest single file content accepted in a file change.
+pub const MAX_CHANGE_BYTES: usize = 512 * 1024;
+/// Largest total content accepted across one file-change batch.
+pub const MAX_TOTAL_CHANGE_BYTES: usize = 1024 * 1024;
+/// Largest workflow id / filename accepted.
+pub const MAX_WORKFLOW_ID_BYTES: usize = 200;
+/// Largest workflow dispatch input map accepted.
+pub const MAX_WORKFLOW_INPUTS: usize = 20;
+/// Largest action-log archive accepted and returned (base64 in the JSON response).
+pub const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
+/// Largest `page` number accepted.
+pub const MAX_PAGE: u32 = 10_000;
+/// Largest `per_page` accepted (GitHub's own cap).
+pub const MAX_PER_PAGE: u32 = 100;
+/// Largest `expected_checks` floor accepted.
+pub const MAX_EXPECTED_CHECKS: u32 = 1_000;
+
+const MAX_REPO_BYTES: usize = 140;
+const MAX_REF_BYTES: usize = 255;
+const MAX_LOGIN_BYTES: usize = 39;
+const MAX_FILTER_BYTES: usize = 64;
+const MAX_WORKFLOW_KEY_BYTES: usize = 64;
+const MAX_WORKFLOW_VALUE_BYTES: usize = 256;
+
+const FAILING_CONCLUSIONS: &[&str] = &[
+    "failure",
+    "timed_out",
+    "cancelled",
+    "action_required",
+    "startup_failure",
+    "stale",
+];
+
+/// The closed set of operations `POST /api/github` accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub enum GithubOp {
+    /// Create an issue.
+    #[serde(rename = "issues_create")]
+    IssuesCreate,
+    /// Read one issue (a pull request number is refused).
+    #[serde(rename = "issues_get")]
+    IssuesGet,
+    /// List issues, excluding pull requests.
+    #[serde(rename = "issues_list")]
+    IssuesList,
+    /// Update an issue's title, body, state, labels, assignees or milestone.
+    #[serde(rename = "issues_update")]
+    IssuesUpdate,
+    /// Post a comment on an issue or pull request.
+    #[serde(rename = "issues_comment")]
+    IssuesComment,
+    /// Close an issue, optionally leaving a comment first.
+    #[serde(rename = "issues_close")]
+    IssuesClose,
+    /// Add labels to an issue.
+    #[serde(rename = "issues_labels_add")]
+    IssuesLabelsAdd,
+    /// Remove labels from an issue.
+    #[serde(rename = "issues_labels_remove")]
+    IssuesLabelsRemove,
+    /// Add assignees to an issue.
+    #[serde(rename = "issues_assignees_add")]
+    IssuesAssigneesAdd,
+    /// Remove assignees from an issue.
+    #[serde(rename = "issues_assignees_remove")]
+    IssuesAssigneesRemove,
+    /// List milestones.
+    #[serde(rename = "issues_milestones_list")]
+    IssuesMilestonesList,
+    /// Create a milestone.
+    #[serde(rename = "issues_milestones_create")]
+    IssuesMilestonesCreate,
+    /// List branches.
+    #[serde(rename = "branches_list")]
+    BranchesList,
+    /// Read one branch.
+    #[serde(rename = "branches_get")]
+    BranchesGet,
+    /// Create a branch from a commit or a base branch.
+    #[serde(rename = "branches_create")]
+    BranchesCreate,
+    /// Delete a non-default branch.
+    #[serde(rename = "branches_delete")]
+    BranchesDelete,
+    /// Read one commit.
+    #[serde(rename = "commits_get")]
+    CommitsGet,
+    /// Compare two refs or commits.
+    #[serde(rename = "commits_compare")]
+    CommitsCompare,
+    /// Create or update files in one commit on a non-default branch.
+    #[serde(rename = "commits_create_file_changes")]
+    CommitsCreateFileChanges,
+    /// Open a pull request.
+    #[serde(rename = "pulls_create")]
+    PullsCreate,
+    /// Read one pull request.
+    #[serde(rename = "pulls_get")]
+    PullsGet,
+    /// List pull requests.
+    #[serde(rename = "pulls_list")]
+    PullsList,
+    /// Update a pull request's title, body, state or base.
+    #[serde(rename = "pulls_update")]
+    PullsUpdate,
+    /// Submit a pull request review (approve, request changes, or comment).
+    #[serde(rename = "pulls_review")]
+    PullsReview,
+    /// Comment on a pull request.
+    #[serde(rename = "pulls_comment")]
+    PullsComment,
+    /// Read a pull request's check runs and combined status with a three-valued verdict.
+    #[serde(rename = "pulls_checks")]
+    PullsChecks,
+    /// Merge a pull request.
+    #[serde(rename = "pulls_merge")]
+    PullsMerge,
+    /// List Actions workflow runs.
+    #[serde(rename = "actions_runs_list")]
+    ActionsRunsList,
+    /// Read an Actions run together with its jobs.
+    #[serde(rename = "actions_runs_get")]
+    ActionsRunsGet,
+    /// Read an Actions run's log archive.
+    #[serde(rename = "actions_runs_logs")]
+    ActionsRunsLogs,
+    /// Re-run an Actions workflow run.
+    #[serde(rename = "actions_runs_rerun")]
+    ActionsRunsRerun,
+    /// Cancel an Actions workflow run.
+    #[serde(rename = "actions_runs_cancel")]
+    ActionsRunsCancel,
+    /// List Actions workflows.
+    #[serde(rename = "workflows_list")]
+    WorkflowsList,
+    /// Dispatch a workflow on a ref.
+    #[serde(rename = "workflows_dispatch")]
+    WorkflowsDispatch,
+    /// Enable a workflow.
+    #[serde(rename = "workflows_enable")]
+    WorkflowsEnable,
+    /// Disable a workflow.
+    #[serde(rename = "workflows_disable")]
+    WorkflowsDisable,
+}
+
+/// Every [`GithubOp`], in declaration order.
+pub const ALL_OPS: [GithubOp; 36] = [
+    GithubOp::IssuesCreate,
+    GithubOp::IssuesGet,
+    GithubOp::IssuesList,
+    GithubOp::IssuesUpdate,
+    GithubOp::IssuesComment,
+    GithubOp::IssuesClose,
+    GithubOp::IssuesLabelsAdd,
+    GithubOp::IssuesLabelsRemove,
+    GithubOp::IssuesAssigneesAdd,
+    GithubOp::IssuesAssigneesRemove,
+    GithubOp::IssuesMilestonesList,
+    GithubOp::IssuesMilestonesCreate,
+    GithubOp::BranchesList,
+    GithubOp::BranchesGet,
+    GithubOp::BranchesCreate,
+    GithubOp::BranchesDelete,
+    GithubOp::CommitsGet,
+    GithubOp::CommitsCompare,
+    GithubOp::CommitsCreateFileChanges,
+    GithubOp::PullsCreate,
+    GithubOp::PullsGet,
+    GithubOp::PullsList,
+    GithubOp::PullsUpdate,
+    GithubOp::PullsReview,
+    GithubOp::PullsComment,
+    GithubOp::PullsChecks,
+    GithubOp::PullsMerge,
+    GithubOp::ActionsRunsList,
+    GithubOp::ActionsRunsGet,
+    GithubOp::ActionsRunsLogs,
+    GithubOp::ActionsRunsRerun,
+    GithubOp::ActionsRunsCancel,
+    GithubOp::WorkflowsList,
+    GithubOp::WorkflowsDispatch,
+    GithubOp::WorkflowsEnable,
+    GithubOp::WorkflowsDisable,
+];
+
+/// Which authority an operation needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubAccess {
+    /// Read-only operation, authorised by `CODING_SOURCE_REPOS`.
+    Read,
+    /// Ordinary write, authorised by `CODING_OUTPUT_REPOS`.
+    Write,
+    /// Elevated write (merge and workflow control).
+    Admin,
+}
+
+impl GithubOp {
+    /// The stable wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IssuesCreate => "issues_create",
+            Self::IssuesGet => "issues_get",
+            Self::IssuesList => "issues_list",
+            Self::IssuesUpdate => "issues_update",
+            Self::IssuesComment => "issues_comment",
+            Self::IssuesClose => "issues_close",
+            Self::IssuesLabelsAdd => "issues_labels_add",
+            Self::IssuesLabelsRemove => "issues_labels_remove",
+            Self::IssuesAssigneesAdd => "issues_assignees_add",
+            Self::IssuesAssigneesRemove => "issues_assignees_remove",
+            Self::IssuesMilestonesList => "issues_milestones_list",
+            Self::IssuesMilestonesCreate => "issues_milestones_create",
+            Self::BranchesList => "branches_list",
+            Self::BranchesGet => "branches_get",
+            Self::BranchesCreate => "branches_create",
+            Self::BranchesDelete => "branches_delete",
+            Self::CommitsGet => "commits_get",
+            Self::CommitsCompare => "commits_compare",
+            Self::CommitsCreateFileChanges => "commits_create_file_changes",
+            Self::PullsCreate => "pulls_create",
+            Self::PullsGet => "pulls_get",
+            Self::PullsList => "pulls_list",
+            Self::PullsUpdate => "pulls_update",
+            Self::PullsReview => "pulls_review",
+            Self::PullsComment => "pulls_comment",
+            Self::PullsChecks => "pulls_checks",
+            Self::PullsMerge => "pulls_merge",
+            Self::ActionsRunsList => "actions_runs_list",
+            Self::ActionsRunsGet => "actions_runs_get",
+            Self::ActionsRunsLogs => "actions_runs_logs",
+            Self::ActionsRunsRerun => "actions_runs_rerun",
+            Self::ActionsRunsCancel => "actions_runs_cancel",
+            Self::WorkflowsList => "workflows_list",
+            Self::WorkflowsDispatch => "workflows_dispatch",
+            Self::WorkflowsEnable => "workflows_enable",
+            Self::WorkflowsDisable => "workflows_disable",
+        }
+    }
+
+    /// Parse the wire spelling; `None` for anything outside the closed set.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        ALL_OPS.iter().copied().find(|op| op.as_str() == value)
+    }
+
+    /// The authority this operation requires.
+    #[must_use]
+    pub fn access(self) -> GithubAccess {
+        match self {
+            Self::IssuesGet
+            | Self::IssuesList
+            | Self::IssuesMilestonesList
+            | Self::BranchesList
+            | Self::BranchesGet
+            | Self::CommitsGet
+            | Self::CommitsCompare
+            | Self::PullsGet
+            | Self::PullsList
+            | Self::PullsChecks
+            | Self::ActionsRunsList
+            | Self::ActionsRunsGet
+            | Self::ActionsRunsLogs
+            | Self::WorkflowsList => GithubAccess::Read,
+            Self::PullsMerge
+            | Self::ActionsRunsRerun
+            | Self::ActionsRunsCancel
+            | Self::WorkflowsDispatch
+            | Self::WorkflowsEnable
+            | Self::WorkflowsDisable => GithubAccess::Admin,
+            _ => GithubAccess::Write,
+        }
+    }
+
+    /// Whether the operation mutates GitHub state (ordinary or elevated write).
+    #[must_use]
+    pub fn is_write(self) -> bool {
+        self.access() != GithubAccess::Read
+    }
+}
+
+/// The single closed issue/PR/milestone state filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubState {
+    /// Open items.
+    Open,
+    /// Closed items.
+    Closed,
+    /// Every state (list operations only).
+    All,
+}
+
+impl GithubState {
+    /// The GitHub wire spelling.
+    #[must_use]
+    pub fn as_github(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::All => "all",
+        }
+    }
+}
+
+/// The review action a `pulls_review` request submits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewEvent {
+    /// Approve the pull request.
+    Approve,
+    /// Request changes.
+    RequestChanges,
+    /// Leave a review comment without approving or blocking.
+    Comment,
+}
+
+impl ReviewEvent {
+    /// The GitHub review event spelling.
+    #[must_use]
+    pub fn as_github(self) -> &'static str {
+        match self {
+            Self::Approve => "APPROVE",
+            Self::RequestChanges => "REQUEST_CHANGES",
+            Self::Comment => "COMMENT",
+        }
+    }
+}
+
+/// How a merged pull request lands on the base branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMethod {
+    /// Create a merge commit.
+    Merge,
+    /// Squash into one commit.
+    Squash,
+    /// Rebase and merge.
+    Rebase,
+}
+
+impl MergeMethod {
+    /// The GitHub merge method spelling.
+    #[must_use]
+    pub fn as_github(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+            Self::Rebase => "rebase",
+        }
+    }
+}
+
+/// Encoding of one file change's `content` field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FileEncoding {
+    /// UTF-8 text (the default).
+    #[default]
+    Utf8,
+    /// Base64-encoded bytes.
+    Base64,
+}
+
+impl FileEncoding {
+    /// The GitHub blob encoding spelling.
+    #[must_use]
+    pub fn as_github(self) -> &'static str {
+        match self {
+            Self::Utf8 => "utf-8",
+            Self::Base64 => "base64",
+        }
+    }
+}
+
+/// One file change in a `commits_create_file_changes` batch.
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileChange {
+    /// Repository-relative path of the file.
+    pub path: String,
+    /// File content (empty for a deletion or an empty file).
+    #[serde(default)]
+    pub content: String,
+    /// How `content` is encoded.
+    #[serde(default)]
+    pub encoding: FileEncoding,
+    /// Delete the path instead of writing it.
+    #[serde(default)]
+    pub delete: bool,
+}
+
+/// The typed body of `POST /api/github`. Unknown fields are rejected.
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GithubRequest {
+    /// Which operation to run.
+    pub op: GithubOp,
+    /// Target repository, `owner/name` on github.com.
+    pub repo: String,
+    /// Issue number for issue operations.
+    #[serde(default)]
+    pub issue_number: Option<u32>,
+    /// Pull request number for pull request operations.
+    #[serde(default)]
+    pub pull_number: Option<u32>,
+    /// Milestone number for assignment or list filtering.
+    #[serde(default)]
+    pub milestone_number: Option<u32>,
+    /// Actions workflow run id.
+    #[serde(default)]
+    pub run_id: Option<u64>,
+    /// Actions workflow id or filename.
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    /// Title for an issue, pull request or milestone.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Body text for an issue, pull request, comment, review or closing comment.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Milestone description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Milestone due date (ISO-8601).
+    #[serde(default)]
+    pub due_on: Option<String>,
+    /// Commit message for `commits_create_file_changes`.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Merge commit title.
+    #[serde(default)]
+    pub commit_title: Option<String>,
+    /// Merge commit message.
+    #[serde(default)]
+    pub commit_message: Option<String>,
+    /// State filter or new state.
+    #[serde(default)]
+    pub state: Option<GithubState>,
+    /// Label names to attach, set or remove.
+    #[serde(default)]
+    pub labels: Option<Vec<String>>,
+    /// Assignee logins to attach, set or remove.
+    #[serde(default)]
+    pub assignees: Option<Vec<String>>,
+    /// Single assignee filter for `issues_list`.
+    #[serde(default)]
+    pub assignee: Option<String>,
+    /// Clear the issue milestone (`milestone: null`).
+    #[serde(default)]
+    pub clear_milestone: Option<bool>,
+    /// Branch name for branch and commit operations.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Base ref for pull requests, compare and branch creation.
+    #[serde(default)]
+    pub base: Option<String>,
+    /// Head ref for pull requests and compare.
+    #[serde(default)]
+    pub head: Option<String>,
+    /// Commit sha or ref.
+    #[serde(default)]
+    pub sha: Option<String>,
+    /// Ref for workflow dispatch.
+    #[serde(default, rename = "ref")]
+    pub git_ref: Option<String>,
+    /// Commit sha filter for `actions_runs_list`.
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    /// One-based page number.
+    #[serde(default)]
+    pub page: Option<u32>,
+    /// Page size (1..=100).
+    #[serde(default)]
+    pub per_page: Option<u32>,
+    /// Actions run status filter.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Actions run event filter.
+    #[serde(default)]
+    pub event: Option<String>,
+    /// Open a draft pull request.
+    #[serde(default)]
+    pub draft: Option<bool>,
+    /// Review action for `pulls_review`.
+    #[serde(default)]
+    pub review_event: Option<ReviewEvent>,
+    /// Merge method for `pulls_merge`.
+    #[serde(default)]
+    pub merge_method: Option<MergeMethod>,
+    /// Minimum successful check count for `pulls_checks`.
+    #[serde(default)]
+    pub expected_checks: Option<u32>,
+    /// Check names that must each have a successful latest run for `pulls_checks`.
+    #[serde(default)]
+    pub required_checks: Option<Vec<String>>,
+    /// File changes for `commits_create_file_changes`.
+    #[serde(default)]
+    pub changes: Option<Vec<FileChange>>,
+    /// Workflow dispatch inputs.
+    #[serde(default)]
+    pub inputs: Option<BTreeMap<String, String>>,
+    /// Enable debug logging on a workflow rerun.
+    #[serde(default)]
+    pub enable_debug_logging: Option<bool>,
+}
+
+impl GithubRequest {
+    /// Validate the repository shape, every bounded field and the per-operation required fields.
+    ///
+    /// # Errors
+    ///
+    /// `AppError::BadRequest` (code `invalid_request`) naming the first violated rule.
+    #[allow(clippy::too_many_lines)] // reason: one linear field list followed by one op contract table.
+    pub fn validate(&self) -> Result<(), AppError> {
+        validate_repo(&self.repo)?;
+        for (field, value) in [
+            ("issue_number", self.issue_number),
+            ("pull_number", self.pull_number),
+            ("milestone_number", self.milestone_number),
+        ] {
+            if value == Some(0) {
+                return Err(bad(format!("{field} must be >= 1")));
+            }
+        }
+        if self.run_id == Some(0) {
+            return Err(bad("run_id must be >= 1".to_owned()));
+        }
+        if let Some(expected) = self.expected_checks
+            && (expected == 0 || expected > MAX_EXPECTED_CHECKS)
+        {
+            return Err(bad(format!(
+                "expected_checks must be 1..={MAX_EXPECTED_CHECKS}"
+            )));
+        }
+        if let Some(page) = self.page
+            && !(1..=MAX_PAGE).contains(&page)
+        {
+            return Err(bad(format!("page must be 1..={MAX_PAGE}")));
+        }
+        if let Some(per_page) = self.per_page
+            && !(1..=MAX_PER_PAGE).contains(&per_page)
+        {
+            return Err(bad(format!("per_page must be 1..={MAX_PER_PAGE}")));
+        }
+        optional_text("title", self.title.as_deref(), MAX_TITLE_BYTES)?;
+        optional_text("body", self.body.as_deref(), MAX_BODY_BYTES)?;
+        optional_text(
+            "description",
+            self.description.as_deref(),
+            MAX_DESCRIPTION_BYTES,
+        )?;
+        optional_text("message", self.message.as_deref(), MAX_COMMIT_MESSAGE_BYTES)?;
+        optional_text(
+            "commit_title",
+            self.commit_title.as_deref(),
+            MAX_TITLE_BYTES,
+        )?;
+        optional_text(
+            "commit_message",
+            self.commit_message.as_deref(),
+            MAX_COMMIT_MESSAGE_BYTES,
+        )?;
+        if let Some(assignee) = &self.assignee {
+            validate_login("assignee", assignee)?;
+        }
+        if let Some(status) = &self.status {
+            validate_identifier("status", status)?;
+        }
+        if let Some(event) = &self.event {
+            validate_identifier("event", event)?;
+        }
+        if let Some(due_on) = &self.due_on {
+            validate_due_on(due_on)?;
+        }
+        if let Some(workflow_id) = &self.workflow_id {
+            validate_workflow_id(workflow_id)?;
+        }
+        for (field, value, allow_colon) in [
+            ("branch", self.branch.as_deref(), false),
+            ("base", self.base.as_deref(), false),
+            ("head", self.head.as_deref(), true),
+            ("sha", self.sha.as_deref(), false),
+            ("ref", self.git_ref.as_deref(), false),
+        ] {
+            if let Some(value) = value {
+                validate_ref(field, value, allow_colon)?;
+            }
+        }
+        if let Some(head_sha) = &self.head_sha {
+            validate_hex("head_sha", head_sha)?;
+        }
+        if let Some(labels) = &self.labels {
+            validate_labels(labels)?;
+        }
+        if let Some(assignees) = &self.assignees {
+            validate_assignees(assignees)?;
+        }
+        if let Some(required) = &self.required_checks {
+            validate_required_checks(required)?;
+        }
+        if let Some(changes) = &self.changes {
+            validate_changes(changes)?;
+        }
+        if let Some(inputs) = &self.inputs {
+            validate_inputs(inputs)?;
+        }
+
+        match self.op {
+            GithubOp::IssuesCreate => {
+                required_text("title", self.title.as_deref(), MAX_TITLE_BYTES)?;
+            }
+            GithubOp::IssuesGet => {
+                require_number("issue_number", self.issue_number)?;
+            }
+            GithubOp::IssuesList
+            | GithubOp::IssuesMilestonesList
+            | GithubOp::BranchesList
+            | GithubOp::PullsList
+            | GithubOp::ActionsRunsList
+            | GithubOp::WorkflowsList => {}
+            GithubOp::IssuesUpdate => {
+                require_number("issue_number", self.issue_number)?;
+                reject_all_state(self.state)?;
+                if self.clear_milestone == Some(true) && self.milestone_number.is_some() {
+                    return Err(bad(
+                        "clear_milestone and milestone_number are mutually exclusive".to_owned(),
+                    ));
+                }
+                if self.title.is_none()
+                    && self.body.is_none()
+                    && self.state.is_none()
+                    && self.labels.is_none()
+                    && self.assignees.is_none()
+                    && self.milestone_number.is_none()
+                    && self.clear_milestone != Some(true)
+                {
+                    return Err(bad(
+                        "issues_update requires at least one field to update".to_owned()
+                    ));
+                }
+            }
+            GithubOp::IssuesComment => {
+                require_number("issue_number", self.issue_number)?;
+                required_text("body", self.body.as_deref(), MAX_BODY_BYTES)?;
+            }
+            GithubOp::IssuesClose => {
+                require_number("issue_number", self.issue_number)?;
+                if let Some(comment) = self.body.as_deref() {
+                    required_text("body", Some(comment), MAX_BODY_BYTES)?;
+                }
+            }
+            GithubOp::IssuesLabelsAdd | GithubOp::IssuesLabelsRemove => {
+                require_number("issue_number", self.issue_number)?;
+                require_non_empty_list("labels", self.labels.as_deref())?;
+            }
+            GithubOp::IssuesAssigneesAdd | GithubOp::IssuesAssigneesRemove => {
+                require_number("issue_number", self.issue_number)?;
+                require_non_empty_list("assignees", self.assignees.as_deref())?;
+            }
+            GithubOp::IssuesMilestonesCreate => {
+                required_text("title", self.title.as_deref(), MAX_TITLE_BYTES)?;
+                reject_all_state(self.state)?;
+            }
+            GithubOp::BranchesGet | GithubOp::BranchesDelete => {
+                required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
+            }
+            GithubOp::BranchesCreate => {
+                required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
+                if self.sha.is_some() && self.base.is_some() {
+                    return Err(bad("branches_create takes sha or base, not both".to_owned()));
+                }
+            }
+            GithubOp::CommitsGet => {
+                required_text("sha", self.sha.as_deref(), MAX_REF_BYTES)?;
+            }
+            GithubOp::CommitsCompare => {
+                required_text("base", self.base.as_deref(), MAX_REF_BYTES)?;
+                required_text("head", self.head.as_deref(), MAX_REF_BYTES)?;
+            }
+            GithubOp::CommitsCreateFileChanges => {
+                required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
+                required_text("message", self.message.as_deref(), MAX_COMMIT_MESSAGE_BYTES)?;
+                if self.changes.is_none() {
+                    return Err(bad(
+                        "changes is required for commits_create_file_changes".to_owned()
+                    ));
+                }
+            }
+            GithubOp::PullsCreate => {
+                required_text("title", self.title.as_deref(), MAX_TITLE_BYTES)?;
+                required_text("head", self.head.as_deref(), MAX_REF_BYTES)?;
+            }
+            GithubOp::PullsGet | GithubOp::PullsChecks | GithubOp::PullsMerge => {
+                require_number("pull_number", self.pull_number)?;
+            }
+            GithubOp::PullsUpdate => {
+                require_number("pull_number", self.pull_number)?;
+                reject_all_state(self.state)?;
+                if self.title.is_none()
+                    && self.body.is_none()
+                    && self.state.is_none()
+                    && self.base.is_none()
+                {
+                    return Err(bad(
+                        "pulls_update requires at least one of title, body, state or base"
+                            .to_owned(),
+                    ));
+                }
+            }
+            GithubOp::PullsReview => {
+                require_number("pull_number", self.pull_number)?;
+                let Some(event) = self.review_event else {
+                    return Err(bad("review_event is required for pulls_review".to_owned()));
+                };
+                if event != ReviewEvent::Approve {
+                    required_text("body", self.body.as_deref(), MAX_BODY_BYTES)?;
+                }
+            }
+            GithubOp::PullsComment => {
+                require_number("pull_number", self.pull_number)?;
+                required_text("body", self.body.as_deref(), MAX_BODY_BYTES)?;
+            }
+            GithubOp::ActionsRunsGet
+            | GithubOp::ActionsRunsLogs
+            | GithubOp::ActionsRunsRerun
+            | GithubOp::ActionsRunsCancel => {
+                if self.run_id.is_none_or(|run_id| run_id == 0) {
+                    return Err(bad("run_id is required and must be >= 1".to_owned()));
+                }
+            }
+            GithubOp::WorkflowsDispatch => {
+                required_text(
+                    "workflow_id",
+                    self.workflow_id.as_deref(),
+                    MAX_WORKFLOW_ID_BYTES,
+                )?;
+                required_text("ref", self.git_ref.as_deref(), MAX_REF_BYTES)?;
+            }
+            GithubOp::WorkflowsEnable | GithubOp::WorkflowsDisable => {
+                required_text(
+                    "workflow_id",
+                    self.workflow_id.as_deref(),
+                    MAX_WORKFLOW_ID_BYTES,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The repository allowlists the gateway consults.
+#[derive(Debug, Clone, Copy)]
+pub struct GithubAllowlists<'a> {
+    /// `CODING_SOURCE_REPOS`: repositories that may be read.
+    pub source: &'a [String],
+    /// `CODING_OUTPUT_REPOS`: repositories ordinary writes may target.
+    pub output: &'a [String],
+    /// `CODING_GITHUB_ADMIN_REPOS`: repositories elevated writes (merge/workflow) may target.
+    /// When empty, elevated writes fall back to `output`.
+    pub admin: &'a [String],
+}
+
+/// Authorize `op` on `repo` against the allowlists, before any GitHub call.
+///
+/// # Errors
+///
+/// `AppError::Coded` with status 403 and code `github_permission_denied` when the repository is
+/// not on the required allowlist.
+pub fn authorize(repo: &str, op: GithubOp, lists: &GithubAllowlists<'_>) -> Result<(), AppError> {
+    let (allowlist, env_name) = match op.access() {
+        GithubAccess::Read => (lists.source, SOURCE_REPOS_ENV),
+        GithubAccess::Write => (lists.output, OUTPUT_REPOS_ENV),
+        GithubAccess::Admin => {
+            if lists.admin.is_empty() {
+                (lists.output, OUTPUT_REPOS_ENV)
+            } else {
+                (lists.admin, GITHUB_ADMIN_REPOS_ENV)
+            }
+        }
+    };
+    if repo_allowed(allowlist, repo) {
+        Ok(())
+    } else {
+        Err(permission_denied(format!(
+            "{repo} is not on {env_name}; this operation is refused before any GitHub call"
+        )))
+    }
+}
+
+/// Whether `branch` is a protected target: the repository default branch, `main` or `master`
+/// (normalised across `refs/heads/`, `heads/`, trailing/leading slashes and case).
+#[must_use]
+pub fn is_protected_branch(branch: &str, default_branch: Option<&str>) -> bool {
+    let normalized = normalize_branch(branch).to_ascii_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    if normalized == "main" || normalized == "master" {
+        return true;
+    }
+    default_branch.is_some_and(|default| {
+        let default = normalize_branch(default).to_ascii_lowercase();
+        !default.is_empty() && default == normalized
+    })
+}
+
+/// Execute one gateway request against GitHub using the App installation token.
+///
+/// Validation and allowlist checks run before the token is minted or any GitHub request is sent.
+/// Write operations fetch the repository metadata first and refuse a public repository (or an
+/// unknown visibility) and a protected default-branch target before any mutation.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for an invalid request, `AppError::Coded` 403
+/// `github_permission_denied` for an allowlist/public-repository/default-branch refusal or a
+/// GitHub 401/403, 404 `github_not_found`, `503 github_not_configured` without the App, and
+/// `github_api_error` for other upstream failures (retryable on 5xx, 429 and transport errors).
+#[allow(clippy::too_many_lines)] // reason: one linear request pipeline plus the closed op dispatch.
+pub async fn execute(
+    github_app: Option<&GitHubApp>,
+    lists: &GithubAllowlists<'_>,
+    req: &GithubRequest,
+) -> Result<Value, AppError> {
+    req.validate()?;
+    authorize(&req.repo, req.op, lists)?;
+    let app = github_app.ok_or_else(|| {
+        AppError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "github_not_configured",
+            "the GitHub App is not configured, so no GitHub operation can run".to_owned(),
+        )
+    })?;
+    let token = app.installation_token().await.map_err(|err| {
+        AppError::coded_retryable(
+            StatusCode::BAD_GATEWAY,
+            "github_api_error",
+            format!("the GitHub App installation token could not be obtained: {err}"),
+        )
+    })?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|err| {
+            AppError::coded_retryable(
+                StatusCode::BAD_GATEWAY,
+                "github_api_error",
+                format!("could not build the GitHub client: {err}"),
+            )
+        })?;
+    let api_base = app.api_base().trim_end_matches('/').to_owned();
+    let api = Api {
+        client: &client,
+        api: &api_base,
+        token: &token,
+    };
+
+    let repo_meta = if req.op.is_write() {
+        let path = format!("/repos/{}", req.repo);
+        let meta = api.expect_ok(Method::GET, &path, None).await?;
+        ensure_writable_visibility(&meta, &req.repo)?;
+        Some(meta)
+    } else {
+        None
+    };
+
+    if matches!(
+        req.op,
+        GithubOp::BranchesCreate | GithubOp::BranchesDelete | GithubOp::CommitsCreateFileChanges
+    ) {
+        let meta = repo_meta.as_ref().ok_or_else(|| {
+            AppError::Unavailable("repository metadata is missing for a write".to_owned())
+        })?;
+        enforce_branch_write(req, meta)?;
+    }
+
+    match req.op {
+        GithubOp::IssuesCreate
+        | GithubOp::IssuesGet
+        | GithubOp::IssuesList
+        | GithubOp::IssuesUpdate
+        | GithubOp::IssuesComment
+        | GithubOp::IssuesClose
+        | GithubOp::IssuesLabelsAdd
+        | GithubOp::IssuesLabelsRemove
+        | GithubOp::IssuesAssigneesAdd
+        | GithubOp::IssuesAssigneesRemove
+        | GithubOp::IssuesMilestonesList
+        | GithubOp::IssuesMilestonesCreate => issues_group(&api, req).await,
+        GithubOp::BranchesList
+        | GithubOp::BranchesGet
+        | GithubOp::BranchesCreate
+        | GithubOp::BranchesDelete => branches_group(&api, req, repo_meta.as_ref()).await,
+        GithubOp::CommitsGet | GithubOp::CommitsCompare | GithubOp::CommitsCreateFileChanges => {
+            commits_group(&api, req).await
+        }
+        GithubOp::PullsCreate
+        | GithubOp::PullsGet
+        | GithubOp::PullsList
+        | GithubOp::PullsUpdate
+        | GithubOp::PullsReview
+        | GithubOp::PullsComment
+        | GithubOp::PullsChecks
+        | GithubOp::PullsMerge => pulls_group(&api, req, repo_meta.as_ref()).await,
+        GithubOp::ActionsRunsList
+        | GithubOp::ActionsRunsGet
+        | GithubOp::ActionsRunsLogs
+        | GithubOp::ActionsRunsRerun
+        | GithubOp::ActionsRunsCancel => actions_group(&api, req).await,
+        GithubOp::WorkflowsList
+        | GithubOp::WorkflowsDispatch
+        | GithubOp::WorkflowsEnable
+        | GithubOp::WorkflowsDisable => workflows_group(&api, req).await,
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GitHub HTTP plumbing
+// ─────────────────────────────────────────────────────────────────────────────
+
+struct ApiResponse {
+    status: StatusCode,
+    body: Value,
+    rate_limited: bool,
+}
+
+struct Api<'a> {
+    client: &'a reqwest::Client,
+    api: &'a str,
+    token: &'a str,
+}
+
+impl Api<'_> {
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<ApiResponse, AppError> {
+        let url = format!("{}{path}", self.api);
+        let mut request = self
+            .client
+            .request(method, url)
+            .header("accept", "application/vnd.github+json")
+            .header("x-github-api-version", "2022-11-28")
+            .header("user-agent", "coding-github-gateway")
+            .bearer_auth(self.token);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().await.map_err(|err| {
+            AppError::coded_retryable(
+                StatusCode::BAD_GATEWAY,
+                "github_api_error",
+                format!("the GitHub request failed: {err}"),
+            )
+        })?;
+        let status = response.status();
+        let rate_limited = status == StatusCode::FORBIDDEN
+            && response
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|value| value.to_str().ok())
+                == Some("0");
+        let text = response.text().await.unwrap_or_default();
+        let body = if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text))
+        };
+        Ok(ApiResponse {
+            status,
+            body,
+            rate_limited,
+        })
+    }
+
+    async fn expect_ok(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, AppError> {
+        let response = self.call(method, path, body).await?;
+        if response.status.is_success() {
+            return Ok(response.body);
+        }
+        Err(map_failure(&response, path))
+    }
+
+    async fn download(&self, path: &str) -> Result<(Vec<u8>, String), AppError> {
+        let url = format!("{}{path}", self.api);
+        let response = self
+            .client
+            .get(url)
+            .header("accept", "application/vnd.github+json")
+            .header("x-github-api-version", "2022-11-28")
+            .header("user-agent", "coding-github-gateway")
+            .bearer_auth(self.token)
+            .send()
+            .await
+            .map_err(|err| {
+                AppError::coded_retryable(
+                    StatusCode::BAD_GATEWAY,
+                    "github_api_error",
+                    format!("the GitHub log request failed: {err}"),
+                )
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let rate_limited = status == StatusCode::FORBIDDEN
+                && response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .and_then(|value| value.to_str().ok())
+                    == Some("0");
+            let text = response.text().await.unwrap_or_default();
+            let body = if text.trim().is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_str(&text).unwrap_or(Value::String(text))
+            };
+            return Err(map_failure(
+                &ApiResponse {
+                    status,
+                    body,
+                    rate_limited,
+                },
+                path,
+            ));
+        }
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(length) = response.content_length()
+            && length > u64::try_from(MAX_LOG_BYTES).unwrap_or(u64::MAX)
+        {
+            return Err(AppError::coded(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "github_api_error",
+                format!("the action log is {length} bytes, over the {MAX_LOG_BYTES}-byte cap"),
+            ));
+        }
+        let bytes = response.bytes().await.map_err(|err| {
+            AppError::coded_retryable(
+                StatusCode::BAD_GATEWAY,
+                "github_api_error",
+                format!("the action log could not be read: {err}"),
+            )
+        })?;
+        if bytes.len() > MAX_LOG_BYTES {
+            return Err(AppError::coded(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "github_api_error",
+                format!(
+                    "the action log is {} bytes, over the {MAX_LOG_BYTES}-byte cap",
+                    bytes.len()
+                ),
+            ));
+        }
+        Ok((bytes.to_vec(), content_type))
+    }
+}
+
+fn map_failure(response: &ApiResponse, path: &str) -> AppError {
+    let snippet: String = response.body.to_string().chars().take(300).collect();
+    match response.status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            if response.rate_limited {
+                AppError::coded_retryable(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "github_api_error",
+                    format!("GitHub rate limit exhausted for {path}: {snippet}"),
+                )
+            } else {
+                permission_denied(format!(
+                    "GitHub refused {path} with HTTP {}: {snippet}",
+                    response.status.as_u16()
+                ))
+            }
+        }
+        StatusCode::NOT_FOUND => AppError::coded(
+            StatusCode::NOT_FOUND,
+            "github_not_found",
+            format!("GitHub answered 404 for {path}: {snippet}"),
+        ),
+        StatusCode::TOO_MANY_REQUESTS => AppError::coded_retryable(
+            StatusCode::TOO_MANY_REQUESTS,
+            "github_api_error",
+            format!("GitHub answered 429 for {path}: {snippet}"),
+        ),
+        status if status.is_server_error() => AppError::coded_retryable(
+            StatusCode::BAD_GATEWAY,
+            "github_api_error",
+            format!("GitHub answered {status} for {path}: {snippet}"),
+        ),
+        status => AppError::coded(
+            status,
+            "github_api_error",
+            format!("GitHub answered {status} for {path}: {snippet}"),
+        ),
+    }
+}
+
+fn permission_denied(message: impl Into<String>) -> AppError {
+    AppError::coded(StatusCode::FORBIDDEN, "github_permission_denied", message)
+}
+
+fn bad(message: String) -> AppError {
+    AppError::BadRequest(message)
+}
+
+fn need<T>(value: Option<T>, field: &str) -> Result<T, AppError> {
+    value.ok_or_else(|| bad(format!("{field} is required for this op")))
+}
+
+fn unexpected_op(op: GithubOp) -> AppError {
+    AppError::BadRequest(format!(
+        "{} was routed to the wrong operation group",
+        op.as_str()
+    ))
+}
+
+fn ensure_writable_visibility(meta: &Value, repo: &str) -> Result<(), AppError> {
+    match meta.get("private") {
+        Some(Value::Bool(true)) => Ok(()),
+        Some(Value::Bool(false)) => Err(permission_denied(format!(
+            "{repo} is a public repository; a public repository is never a conveyor write target"
+        ))),
+        _ => Err(AppError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "github_api_error",
+            format!(
+                "could not establish the visibility of {repo}; refusing to write without a \
+                 confirmed private repository"
+            ),
+        )),
+    }
+}
+
+fn default_branch_name(meta: &Value) -> Result<&str, AppError> {
+    meta.get("default_branch")
+        .and_then(Value::as_str)
+        .filter(|branch| !branch.is_empty())
+        .ok_or_else(|| {
+            AppError::coded(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "github_api_error",
+                "GitHub returned no default_branch; refusing a branch write without it".to_owned(),
+            )
+        })
+}
+
+fn enforce_branch_write(req: &GithubRequest, meta: &Value) -> Result<(), AppError> {
+    let default_branch = default_branch_name(meta)?;
+    let branch = need(req.branch.as_deref(), "branch")?;
+    if is_protected_branch(branch, Some(default_branch)) {
+        return Err(permission_denied(format!(
+            "refusing to write to protected/default branch {branch:?} on {} (default branch: \
+             {default_branch})",
+            req.repo
+        )));
+    }
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Operation groups
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[allow(clippy::too_many_lines)] // reason: one flat table of issue operations over the same API.
+async fn issues_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppError> {
+    let repo = req.repo.as_str();
+    match req.op {
+        GithubOp::IssuesCreate => {
+            let title = need(req.title.as_deref(), "title")?;
+            let mut body = Map::new();
+            body.insert("title".to_owned(), json!(title));
+            if let Some(text) = &req.body {
+                body.insert("body".to_owned(), json!(text));
+            }
+            if let Some(labels) = &req.labels {
+                body.insert("labels".to_owned(), json!(labels));
+            }
+            if let Some(assignees) = &req.assignees {
+                body.insert("assignees".to_owned(), json!(assignees));
+            }
+            if let Some(milestone) = req.milestone_number {
+                body.insert("milestone".to_owned(), json!(milestone));
+            }
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/issues"),
+                Some(&Value::Object(body)),
+            )
+            .await
+        }
+        GithubOp::IssuesGet => {
+            let number = need(req.issue_number, "issue_number")?;
+            let issue = api
+                .expect_ok(Method::GET, &format!("/repos/{repo}/issues/{number}"), None)
+                .await?;
+            if issue.get("pull_request").is_some() {
+                return Err(bad(format!("#{number} is a pull request, not an issue")));
+            }
+            Ok(issue)
+        }
+        GithubOp::IssuesList => {
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            if let Some(state) = req.state {
+                pairs.push(("state", state.as_github().to_owned()));
+            }
+            if let Some(labels) = &req.labels {
+                pairs.push(("labels", labels.join(",")));
+            }
+            if let Some(assignee) = &req.assignee {
+                pairs.push(("assignee", assignee.clone()));
+            }
+            if let Some(milestone) = req.milestone_number {
+                pairs.push(("milestone", milestone.to_string()));
+            }
+            push_paging(&mut pairs, req);
+            let path = format!("/repos/{repo}/issues{}", query_string(&pairs));
+            let value = api.expect_ok(Method::GET, &path, None).await?;
+            Ok(strip_pull_requests(value))
+        }
+        GithubOp::IssuesUpdate => {
+            let number = need(req.issue_number, "issue_number")?;
+            let mut body = Map::new();
+            if let Some(title) = &req.title {
+                body.insert("title".to_owned(), json!(title));
+            }
+            if let Some(text) = &req.body {
+                body.insert("body".to_owned(), json!(text));
+            }
+            if let Some(state) = req.state {
+                body.insert("state".to_owned(), json!(state.as_github()));
+            }
+            if let Some(labels) = &req.labels {
+                body.insert("labels".to_owned(), json!(labels));
+            }
+            if let Some(assignees) = &req.assignees {
+                body.insert("assignees".to_owned(), json!(assignees));
+            }
+            if req.clear_milestone == Some(true) {
+                body.insert("milestone".to_owned(), Value::Null);
+            } else if let Some(milestone) = req.milestone_number {
+                body.insert("milestone".to_owned(), json!(milestone));
+            }
+            api.expect_ok(
+                Method::PATCH,
+                &format!("/repos/{repo}/issues/{number}"),
+                Some(&Value::Object(body)),
+            )
+            .await
+        }
+        GithubOp::IssuesComment => {
+            let number = need(req.issue_number, "issue_number")?;
+            let text = need(req.body.as_deref(), "body")?;
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/issues/{number}/comments"),
+                Some(&json!({ "body": text })),
+            )
+            .await
+        }
+        GithubOp::IssuesClose => {
+            let number = need(req.issue_number, "issue_number")?;
+            if let Some(text) = &req.body {
+                api.expect_ok(
+                    Method::POST,
+                    &format!("/repos/{repo}/issues/{number}/comments"),
+                    Some(&json!({ "body": text })),
+                )
+                .await?;
+            }
+            api.expect_ok(
+                Method::PATCH,
+                &format!("/repos/{repo}/issues/{number}"),
+                Some(&json!({ "state": "closed" })),
+            )
+            .await
+        }
+        GithubOp::IssuesLabelsAdd => {
+            let number = need(req.issue_number, "issue_number")?;
+            let labels = need(req.labels.as_ref(), "labels")?;
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/issues/{number}/labels"),
+                Some(&json!({ "labels": labels })),
+            )
+            .await?;
+            read_back_issue(api, repo, number).await
+        }
+        GithubOp::IssuesLabelsRemove => {
+            let number = need(req.issue_number, "issue_number")?;
+            let labels = need(req.labels.as_ref(), "labels")?;
+            for label in labels {
+                let path = format!(
+                    "/repos/{repo}/issues/{number}/labels/{}",
+                    encode_segment(label)
+                );
+                api.expect_ok(Method::DELETE, &path, None).await?;
+            }
+            read_back_issue(api, repo, number).await
+        }
+        GithubOp::IssuesAssigneesAdd => {
+            let number = need(req.issue_number, "issue_number")?;
+            let assignees = need(req.assignees.as_ref(), "assignees")?;
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/issues/{number}/assignees"),
+                Some(&json!({ "assignees": assignees })),
+            )
+            .await?;
+            read_back_issue(api, repo, number).await
+        }
+        GithubOp::IssuesAssigneesRemove => {
+            let number = need(req.issue_number, "issue_number")?;
+            let assignees = need(req.assignees.as_ref(), "assignees")?;
+            api.expect_ok(
+                Method::DELETE,
+                &format!("/repos/{repo}/issues/{number}/assignees"),
+                Some(&json!({ "assignees": assignees })),
+            )
+            .await?;
+            read_back_issue(api, repo, number).await
+        }
+        GithubOp::IssuesMilestonesList => {
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            if let Some(state) = req.state {
+                pairs.push(("state", state.as_github().to_owned()));
+            }
+            push_paging(&mut pairs, req);
+            let path = format!("/repos/{repo}/milestones{}", query_string(&pairs));
+            api.expect_ok(Method::GET, &path, None).await
+        }
+        GithubOp::IssuesMilestonesCreate => {
+            let title = need(req.title.as_deref(), "title")?;
+            let mut body = Map::new();
+            body.insert("title".to_owned(), json!(title));
+            if let Some(state) = req.state {
+                body.insert("state".to_owned(), json!(state.as_github()));
+            }
+            if let Some(description) = &req.description {
+                body.insert("description".to_owned(), json!(description));
+            }
+            if let Some(due_on) = &req.due_on {
+                body.insert("due_on".to_owned(), json!(due_on));
+            }
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/milestones"),
+                Some(&Value::Object(body)),
+            )
+            .await
+        }
+        _ => Err(unexpected_op(req.op)),
+    }
+}
+
+async fn read_back_issue(api: &Api<'_>, repo: &str, number: u32) -> Result<Value, AppError> {
+    api.expect_ok(Method::GET, &format!("/repos/{repo}/issues/{number}"), None)
+        .await
+}
+
+#[allow(clippy::too_many_lines)] // reason: one flat table of branch operations over the same API.
+async fn branches_group(
+    api: &Api<'_>,
+    req: &GithubRequest,
+    repo_meta: Option<&Value>,
+) -> Result<Value, AppError> {
+    let repo = req.repo.as_str();
+    match req.op {
+        GithubOp::BranchesList => {
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            push_paging(&mut pairs, req);
+            let path = format!("/repos/{repo}/branches{}", query_string(&pairs));
+            api.expect_ok(Method::GET, &path, None).await
+        }
+        GithubOp::BranchesGet => {
+            let branch = normalize_branch(need(req.branch.as_deref(), "branch")?);
+            if branch.is_empty() {
+                return Err(bad("branch is empty after normalization".to_owned()));
+            }
+            let path = format!("/repos/{repo}/branches/{}", encode_path(&branch));
+            api.expect_ok(Method::GET, &path, None).await
+        }
+        GithubOp::BranchesCreate => {
+            let branch = normalize_branch(need(req.branch.as_deref(), "branch")?);
+            if branch.is_empty() {
+                return Err(bad("branch is empty after normalization".to_owned()));
+            }
+            let sha = match &req.sha {
+                Some(sha) => sha.clone(),
+                None => {
+                    let base = match &req.base {
+                        Some(base) => normalize_branch(base),
+                        None => {
+                            let meta = repo_meta.ok_or_else(|| {
+                                AppError::Unavailable(
+                                    "repository metadata is missing for a branch create".to_owned(),
+                                )
+                            })?;
+                            default_branch_name(meta)?.to_owned()
+                        }
+                    };
+                    let ref_path = format!("/repos/{repo}/git/ref/heads/{}", encode_path(&base));
+                    let reference = api.expect_ok(Method::GET, &ref_path, None).await?;
+                    reference["object"]["sha"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            AppError::coded(
+                                StatusCode::BAD_GATEWAY,
+                                "github_api_error",
+                                format!("GitHub returned no commit sha for base branch {base:?}"),
+                            )
+                        })?
+                }
+            };
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/git/refs"),
+                Some(&json!({
+                    "ref": format!("refs/heads/{branch}"),
+                    "sha": sha,
+                })),
+            )
+            .await
+        }
+        GithubOp::BranchesDelete => {
+            let branch = normalize_branch(need(req.branch.as_deref(), "branch")?);
+            if branch.is_empty() {
+                return Err(bad("branch is empty after normalization".to_owned()));
+            }
+            let path = format!("/repos/{repo}/git/refs/heads/{}", encode_path(&branch));
+            api.expect_ok(Method::DELETE, &path, None).await?;
+            Ok(json!({ "deleted": true, "repo": repo, "branch": branch }))
+        }
+        _ => Err(unexpected_op(req.op)),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // reason: one flat table of commit operations over the same API.
+async fn commits_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppError> {
+    let repo = req.repo.as_str();
+    match req.op {
+        GithubOp::CommitsGet => {
+            let sha = need(req.sha.as_deref(), "sha")?;
+            let path = format!("/repos/{repo}/commits/{}", encode_path(sha));
+            api.expect_ok(Method::GET, &path, None).await
+        }
+        GithubOp::CommitsCompare => {
+            let base = normalize_branch(need(req.base.as_deref(), "base")?);
+            let head = normalize_branch(need(req.head.as_deref(), "head")?);
+            let path = format!(
+                "/repos/{repo}/compare/{}...{}",
+                encode_path(&base),
+                encode_path(&head)
+            );
+            api.expect_ok(Method::GET, &path, None).await
+        }
+        GithubOp::CommitsCreateFileChanges => {
+            let branch = normalize_branch(need(req.branch.as_deref(), "branch")?);
+            if branch.is_empty() {
+                return Err(bad("branch is empty after normalization".to_owned()));
+            }
+            let message = need(req.message.as_deref(), "message")?;
+            let changes = need(req.changes.as_ref(), "changes")?;
+            let mut entries = Vec::with_capacity(changes.len());
+            for change in changes {
+                if change.delete {
+                    entries.push(json!({
+                        "path": change.path,
+                        "mode": "100644",
+                        "type": "blob",
+                        "sha": Value::Null,
+                    }));
+                    continue;
+                }
+                let blob = api
+                    .expect_ok(
+                        Method::POST,
+                        &format!("/repos/{repo}/git/blobs"),
+                        Some(&json!({
+                            "content": change.content,
+                            "encoding": change.encoding.as_github(),
+                        })),
+                    )
+                    .await?;
+                let blob_sha = blob["sha"].as_str().ok_or_else(|| {
+                    AppError::coded(
+                        StatusCode::BAD_GATEWAY,
+                        "github_api_error",
+                        format!("GitHub returned no blob sha for {}", change.path),
+                    )
+                })?;
+                entries.push(json!({
+                    "path": change.path,
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": blob_sha,
+                }));
+            }
+            let ref_path = format!("/repos/{repo}/git/ref/heads/{}", encode_path(&branch));
+            let reference = api.expect_ok(Method::GET, &ref_path, None).await?;
+            let head_sha = reference["object"]["sha"]
+                .as_str()
+                .ok_or_else(|| {
+                    AppError::coded(
+                        StatusCode::BAD_GATEWAY,
+                        "github_api_error",
+                        format!("GitHub returned no head sha for branch {branch:?}"),
+                    )
+                })?
+                .to_owned();
+            let commit_path = format!("/repos/{repo}/git/commits/{}", encode_path(&head_sha));
+            let commit = api.expect_ok(Method::GET, &commit_path, None).await?;
+            let base_tree = commit["tree"]["sha"]
+                .as_str()
+                .ok_or_else(|| {
+                    AppError::coded(
+                        StatusCode::BAD_GATEWAY,
+                        "github_api_error",
+                        format!("GitHub returned no tree for commit {head_sha}"),
+                    )
+                })?
+                .to_owned();
+            let tree = api
+                .expect_ok(
+                    Method::POST,
+                    &format!("/repos/{repo}/git/trees"),
+                    Some(&json!({
+                        "base_tree": base_tree,
+                        "tree": entries,
+                    })),
+                )
+                .await?;
+            let tree_sha = tree["sha"].as_str().ok_or_else(|| {
+                AppError::coded(
+                    StatusCode::BAD_GATEWAY,
+                    "github_api_error",
+                    "GitHub returned no tree sha".to_owned(),
+                )
+            })?;
+            let new_commit = api
+                .expect_ok(
+                    Method::POST,
+                    &format!("/repos/{repo}/git/commits"),
+                    Some(&json!({
+                        "message": message,
+                        "tree": tree_sha,
+                        "parents": [head_sha],
+                    })),
+                )
+                .await?;
+            let new_sha = new_commit["sha"].as_str().ok_or_else(|| {
+                AppError::coded(
+                    StatusCode::BAD_GATEWAY,
+                    "github_api_error",
+                    "GitHub returned no commit sha".to_owned(),
+                )
+            })?;
+            let updated_ref = api
+                .expect_ok(
+                    Method::PATCH,
+                    &format!("/repos/{repo}/git/refs/heads/{}", encode_path(&branch)),
+                    Some(&json!({
+                        "sha": new_sha,
+                        "force": false,
+                    })),
+                )
+                .await?;
+            Ok(json!({
+                "repo": repo,
+                "branch": branch,
+                "commit": new_commit,
+                "ref": updated_ref,
+            }))
+        }
+        _ => Err(unexpected_op(req.op)),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // reason: one flat table of pull request operations over the same API.
+async fn pulls_group(
+    api: &Api<'_>,
+    req: &GithubRequest,
+    repo_meta: Option<&Value>,
+) -> Result<Value, AppError> {
+    let repo = req.repo.as_str();
+    match req.op {
+        GithubOp::PullsCreate => {
+            let title = need(req.title.as_deref(), "title")?;
+            let head = pr_head_ref(need(req.head.as_deref(), "head")?);
+            let base = match &req.base {
+                Some(base) => normalize_branch(base),
+                None => {
+                    let meta = repo_meta.ok_or_else(|| {
+                        AppError::Unavailable(
+                            "repository metadata is missing for a pull request create".to_owned(),
+                        )
+                    })?;
+                    default_branch_name(meta)?.to_owned()
+                }
+            };
+            let mut body = Map::new();
+            body.insert("title".to_owned(), json!(title));
+            body.insert("head".to_owned(), json!(head));
+            body.insert("base".to_owned(), json!(base));
+            if let Some(text) = &req.body {
+                body.insert("body".to_owned(), json!(text));
+            }
+            if let Some(draft) = req.draft {
+                body.insert("draft".to_owned(), json!(draft));
+            }
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/pulls"),
+                Some(&Value::Object(body)),
+            )
+            .await
+        }
+        GithubOp::PullsGet => {
+            let number = need(req.pull_number, "pull_number")?;
+            api.expect_ok(Method::GET, &format!("/repos/{repo}/pulls/{number}"), None)
+                .await
+        }
+        GithubOp::PullsList => {
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            if let Some(state) = req.state {
+                pairs.push(("state", state.as_github().to_owned()));
+            }
+            if let Some(head) = &req.head {
+                pairs.push(("head", head.trim().to_owned()));
+            }
+            if let Some(base) = &req.base {
+                pairs.push(("base", normalize_branch(base)));
+            }
+            push_paging(&mut pairs, req);
+            let path = format!("/repos/{repo}/pulls{}", query_string(&pairs));
+            api.expect_ok(Method::GET, &path, None).await
+        }
+        GithubOp::PullsUpdate => {
+            let number = need(req.pull_number, "pull_number")?;
+            let mut body = Map::new();
+            if let Some(title) = &req.title {
+                body.insert("title".to_owned(), json!(title));
+            }
+            if let Some(text) = &req.body {
+                body.insert("body".to_owned(), json!(text));
+            }
+            if let Some(state) = req.state {
+                body.insert("state".to_owned(), json!(state.as_github()));
+            }
+            if let Some(base) = &req.base {
+                body.insert("base".to_owned(), json!(normalize_branch(base)));
+            }
+            api.expect_ok(
+                Method::PATCH,
+                &format!("/repos/{repo}/pulls/{number}"),
+                Some(&Value::Object(body)),
+            )
+            .await
+        }
+        GithubOp::PullsReview => {
+            let number = need(req.pull_number, "pull_number")?;
+            let event = need(req.review_event, "review_event")?;
+            let mut body = Map::new();
+            body.insert("event".to_owned(), json!(event.as_github()));
+            if let Some(text) = &req.body {
+                body.insert("body".to_owned(), json!(text));
+            }
+            if let Some(sha) = &req.sha {
+                body.insert("commit_id".to_owned(), json!(sha));
+            }
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/pulls/{number}/reviews"),
+                Some(&Value::Object(body)),
+            )
+            .await
+        }
+        GithubOp::PullsComment => {
+            let number = need(req.pull_number, "pull_number")?;
+            let text = need(req.body.as_deref(), "body")?;
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/issues/{number}/comments"),
+                Some(&json!({ "body": text })),
+            )
+            .await
+        }
+        GithubOp::PullsChecks => {
+            let number = need(req.pull_number, "pull_number")?;
+            let pull = api
+                .expect_ok(Method::GET, &format!("/repos/{repo}/pulls/{number}"), None)
+                .await?;
+            let head_sha = pull["head"]["sha"].as_str().ok_or_else(|| {
+                AppError::coded(
+                    StatusCode::BAD_GATEWAY,
+                    "github_api_error",
+                    format!("GitHub returned no head sha for pull request #{number}"),
+                )
+            })?;
+            let mut check_runs: Vec<Value> = Vec::new();
+            let mut page = 1u32;
+            loop {
+                let path = format!(
+                    "/repos/{repo}/commits/{}/check-runs?per_page=100&page={page}",
+                    encode_path(head_sha)
+                );
+                let body = api.expect_ok(Method::GET, &path, None).await?;
+                let runs = body["check_runs"].as_array().cloned().unwrap_or_default();
+                let count = runs.len();
+                check_runs.extend(runs);
+                let total = body["total_count"]
+                    .as_u64()
+                    .unwrap_or(u64::try_from(check_runs.len()).unwrap_or(u64::MAX));
+                if count < usize::try_from(MAX_PER_PAGE).unwrap_or(usize::MAX)
+                    || u64::try_from(check_runs.len()).unwrap_or(u64::MAX) >= total
+                    || page >= 10
+                {
+                    break;
+                }
+                page += 1;
+            }
+            let combined = api
+                .expect_ok(
+                    Method::GET,
+                    &format!("/repos/{repo}/commits/{}/status", encode_path(head_sha)),
+                    None,
+                )
+                .await?;
+            let mut summary = evaluate_checks(
+                &check_runs,
+                &combined,
+                req.expected_checks,
+                req.required_checks.as_deref().unwrap_or(&[]),
+            );
+            if let Some(object) = summary.as_object_mut() {
+                object.insert("pr_number".to_owned(), json!(number));
+                object.insert("head_sha".to_owned(), json!(head_sha));
+                object.insert("checks".to_owned(), Value::Array(check_runs));
+                object.insert("combined_status".to_owned(), combined);
+            }
+            Ok(summary)
+        }
+        GithubOp::PullsMerge => {
+            let number = need(req.pull_number, "pull_number")?;
+            let mut body = Map::new();
+            if let Some(method) = req.merge_method {
+                body.insert("merge_method".to_owned(), json!(method.as_github()));
+            }
+            if let Some(title) = &req.commit_title {
+                body.insert("commit_title".to_owned(), json!(title));
+            }
+            if let Some(message) = &req.commit_message {
+                body.insert("commit_message".to_owned(), json!(message));
+            }
+            if let Some(sha) = &req.sha {
+                body.insert("sha".to_owned(), json!(sha));
+            }
+            api.expect_ok(
+                Method::PUT,
+                &format!("/repos/{repo}/pulls/{number}/merge"),
+                Some(&Value::Object(body)),
+            )
+            .await
+        }
+        _ => Err(unexpected_op(req.op)),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // reason: one flat table of Actions run operations over the same API.
+async fn actions_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppError> {
+    let repo = req.repo.as_str();
+    match req.op {
+        GithubOp::ActionsRunsList => {
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            if let Some(branch) = &req.branch {
+                pairs.push(("branch", normalize_branch(branch)));
+            }
+            if let Some(status) = &req.status {
+                pairs.push(("status", status.clone()));
+            }
+            if let Some(event) = &req.event {
+                pairs.push(("event", event.clone()));
+            }
+            if let Some(head_sha) = &req.head_sha {
+                pairs.push(("head_sha", head_sha.clone()));
+            }
+            push_paging(&mut pairs, req);
+            let path = format!("/repos/{repo}/actions/runs{}", query_string(&pairs));
+            api.expect_ok(Method::GET, &path, None).await
+        }
+        GithubOp::ActionsRunsGet => {
+            let run_id = need(req.run_id, "run_id")?;
+            let run = api
+                .expect_ok(
+                    Method::GET,
+                    &format!("/repos/{repo}/actions/runs/{run_id}"),
+                    None,
+                )
+                .await?;
+            let mut jobs: Vec<Value> = Vec::new();
+            let mut page = 1u32;
+            let mut total = 0u64;
+            loop {
+                let path =
+                    format!("/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&page={page}");
+                let body = api.expect_ok(Method::GET, &path, None).await?;
+                total = body["total_count"].as_u64().unwrap_or(0);
+                let items = body["jobs"].as_array().cloned().unwrap_or_default();
+                let count = items.len();
+                jobs.extend(items);
+                if count < usize::try_from(MAX_PER_PAGE).unwrap_or(usize::MAX)
+                    || u64::try_from(jobs.len()).unwrap_or(u64::MAX) >= total
+                    || page >= 10
+                {
+                    break;
+                }
+                page += 1;
+            }
+            match run {
+                Value::Object(mut object) => {
+                    object.insert("jobs".to_owned(), Value::Array(jobs));
+                    object.insert("jobs_total_count".to_owned(), json!(total));
+                    Ok(Value::Object(object))
+                }
+                other => Ok(json!({ "run": other, "jobs": jobs, "jobs_total_count": total })),
+            }
+        }
+        GithubOp::ActionsRunsLogs => {
+            let run_id = need(req.run_id, "run_id")?;
+            let path = format!("/repos/{repo}/actions/runs/{run_id}/logs");
+            let (bytes, content_type) = api.download(&path).await?;
+            Ok(json!({
+                "repo": repo,
+                "run_id": run_id,
+                "encoding": "base64",
+                "content_type": content_type,
+                "bytes": bytes.len(),
+                "content": base64_encode(&bytes),
+            }))
+        }
+        GithubOp::ActionsRunsRerun => {
+            let run_id = need(req.run_id, "run_id")?;
+            let body = req
+                .enable_debug_logging
+                .map(|flag| json!({ "enable_debug_logging": flag }));
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/actions/runs/{run_id}/rerun"),
+                body.as_ref(),
+            )
+            .await?;
+            Ok(json!({ "rerun": true, "repo": repo, "run_id": run_id }))
+        }
+        GithubOp::ActionsRunsCancel => {
+            let run_id = need(req.run_id, "run_id")?;
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/actions/runs/{run_id}/cancel"),
+                None,
+            )
+            .await?;
+            Ok(json!({ "cancelled": true, "repo": repo, "run_id": run_id }))
+        }
+        _ => Err(unexpected_op(req.op)),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // reason: one flat table of workflow operations over the same API.
+async fn workflows_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppError> {
+    let repo = req.repo.as_str();
+    match req.op {
+        GithubOp::WorkflowsList => {
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            push_paging(&mut pairs, req);
+            let path = format!("/repos/{repo}/actions/workflows{}", query_string(&pairs));
+            api.expect_ok(Method::GET, &path, None).await
+        }
+        GithubOp::WorkflowsDispatch => {
+            let workflow_id = need(req.workflow_id.as_deref(), "workflow_id")?;
+            let git_ref = need(req.git_ref.as_deref(), "ref")?;
+            let mut body = Map::new();
+            body.insert("ref".to_owned(), json!(git_ref));
+            if let Some(inputs) = &req.inputs
+                && !inputs.is_empty()
+            {
+                body.insert("inputs".to_owned(), json!(inputs));
+            }
+            let path = format!(
+                "/repos/{repo}/actions/workflows/{}/dispatches",
+                encode_segment(workflow_id)
+            );
+            api.expect_ok(Method::POST, &path, Some(&Value::Object(body)))
+                .await?;
+            Ok(json!({
+                "dispatched": true,
+                "repo": repo,
+                "workflow_id": workflow_id,
+                "ref": git_ref,
+            }))
+        }
+        GithubOp::WorkflowsEnable => {
+            let workflow_id = need(req.workflow_id.as_deref(), "workflow_id")?;
+            let path = format!(
+                "/repos/{repo}/actions/workflows/{}/enable",
+                encode_segment(workflow_id)
+            );
+            api.expect_ok(Method::PUT, &path, None).await?;
+            Ok(json!({ "enabled": true, "repo": repo, "workflow_id": workflow_id }))
+        }
+        GithubOp::WorkflowsDisable => {
+            let workflow_id = need(req.workflow_id.as_deref(), "workflow_id")?;
+            let path = format!(
+                "/repos/{repo}/actions/workflows/{}/disable",
+                encode_segment(workflow_id)
+            );
+            api.expect_ok(Method::PUT, &path, None).await?;
+            Ok(json!({ "disabled": true, "repo": repo, "workflow_id": workflow_id }))
+        }
+        _ => Err(unexpected_op(req.op)),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Pure helpers: checks verdict, URLs, validation
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Compute the three-valued verdict for a pull request's head commit.
+///
+/// `passed` requires at least one successful check (or legacy status), every check completed, no
+/// failing conclusion and no pending combined status; `pending` is returned whenever nothing has
+/// run yet or work is still in flight. A required check name must have a latest run concluding
+/// `success`; missing or running is `pending`, any other conclusion is `failed`.
+#[must_use]
+#[allow(clippy::similar_names, clippy::too_many_lines)] // reason: one explicit aggregation, kept linear for auditability.
+pub fn evaluate_checks(
+    check_runs: &[Value],
+    combined: &Value,
+    expected_checks: Option<u32>,
+    required_checks: &[String],
+) -> Value {
+    let mut completed = 0usize;
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut failed_names: Vec<String> = Vec::new();
+    let mut latest: BTreeMap<String, (i64, String, Option<String>)> = BTreeMap::new();
+    for run in check_runs {
+        let name = run.get("name").and_then(Value::as_str).unwrap_or_default();
+        let status = run
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let conclusion = run.get("conclusion").and_then(Value::as_str);
+        if status == "completed" {
+            completed += 1;
+        }
+        if conclusion == Some("success") {
+            succeeded += 1;
+        }
+        if status == "completed"
+            && conclusion.is_some_and(|value| FAILING_CONCLUSIONS.contains(&value))
+        {
+            failed += 1;
+            if !failed_names
+                .iter()
+                .any(|existing| existing.as_str() == name)
+            {
+                failed_names.push(name.to_owned());
+            }
+        }
+        let id = run.get("id").and_then(Value::as_i64).unwrap_or(0);
+        let replace = latest
+            .get(name)
+            .is_none_or(|(previous, _, _)| id >= *previous);
+        if replace {
+            latest.insert(
+                name.to_owned(),
+                (id, status.to_owned(), conclusion.map(str::to_owned)),
+            );
+        }
+    }
+
+    let mut missing_required: Vec<String> = Vec::new();
+    let mut running_required: Vec<String> = Vec::new();
+    let mut unsatisfied_required: Vec<String> = Vec::new();
+    let mut seen_required: BTreeSet<&str> = BTreeSet::new();
+    for name in required_checks {
+        if !seen_required.insert(name.as_str()) {
+            continue;
+        }
+        match latest.get(name) {
+            None => missing_required.push(name.clone()),
+            Some((_, status, _)) if status.as_str() != "completed" => {
+                running_required.push(name.clone());
+            }
+            Some((_, _, conclusion)) if conclusion.as_deref() != Some("success") => {
+                unsatisfied_required.push(name.clone());
+            }
+            Some(_) => {}
+        }
+    }
+
+    let status_state = combined.get("state").and_then(Value::as_str);
+    let statuses = combined.get("statuses").and_then(Value::as_array);
+    let status_count = statuses.map_or(0, Vec::len);
+    let combined_successes = statuses.map_or(0, |items| {
+        items
+            .iter()
+            .filter(|item| item.get("state").and_then(Value::as_str) == Some("success"))
+            .count()
+    });
+    let failed_combined = matches!(status_state, Some("failure" | "error"));
+    let pending_combined = status_state == Some("pending") && status_count > 0;
+    let total = check_runs.len();
+    let floor =
+        expected_checks.map_or(1usize, |value| usize::try_from(value).unwrap_or(usize::MAX));
+    let effective_succeeded = if total == 0 {
+        combined_successes
+    } else {
+        succeeded
+    };
+    let verdict = if failed > 0 || !unsatisfied_required.is_empty() || failed_combined {
+        "failed"
+    } else if total == 0 && combined_successes == 0 {
+        "pending"
+    } else if total > 0 && completed < total {
+        "pending"
+    } else if pending_combined {
+        "pending"
+    } else if !missing_required.is_empty() || !running_required.is_empty() {
+        "pending"
+    } else if effective_succeeded < floor {
+        "pending"
+    } else {
+        "passed"
+    };
+
+    json!({
+        "verdict": verdict,
+        "total": total,
+        "completed": completed,
+        "succeeded": succeeded,
+        "failed": failed,
+        "failed_names": failed_names,
+        "missing_required": missing_required,
+        "running_required": running_required,
+        "unsatisfied_required": unsatisfied_required,
+    })
+}
+
+fn strip_pull_requests(value: Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .filter(|item| item.get("pull_request").is_none())
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn push_paging(pairs: &mut Vec<(&'static str, String)>, req: &GithubRequest) {
+    if let Some(page) = req.page {
+        pairs.push(("page", page.to_string()));
+    }
+    if let Some(per_page) = req.per_page {
+        pairs.push(("per_page", per_page.to_string()));
+    }
+}
+
+fn query_string(pairs: &[(&str, String)]) -> String {
+    let mut out = String::new();
+    for (name, value) in pairs {
+        if value.is_empty() {
+            continue;
+        }
+        out.push(if out.is_empty() { '?' } else { '&' });
+        out.push_str(*name);
+        out.push('=');
+        out.push_str(&encode_segment(value.as_str()));
+    }
+    out
+}
+
+fn percent_encode(input: &str, keep_slash: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~')
+            || (keep_slash && byte == b'/');
+        if unreserved {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
+}
+
+fn encode_path(input: &str) -> String {
+    percent_encode(input, true)
+}
+
+fn encode_segment(input: &str) -> String {
+    percent_encode(input, false)
+}
+
+fn normalize_branch(value: &str) -> String {
+    let mut name = value.trim();
+    if let Some((_, branch)) = name.split_once(':') {
+        name = branch.trim();
+    }
+    loop {
+        let lowered = name.to_ascii_lowercase();
+        let prefix_len = ["refs/heads/", "heads/", "refs/"]
+            .into_iter()
+            .find_map(|prefix| lowered.strip_prefix(prefix).map(|_| prefix.len()));
+        match prefix_len {
+            Some(len) => name = &name[len..],
+            None => match name.strip_prefix('/') {
+                Some(rest) => name = rest,
+                None => break,
+            },
+        }
+    }
+    name.to_owned()
+}
+
+fn pr_head_ref(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.contains(':') {
+        trimmed.to_owned()
+    } else {
+        normalize_branch(trimmed)
+    }
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let first = u32::from(chunk[0]);
+        let second = chunk.get(1).map_or(0, |byte| u32::from(*byte));
+        let third = chunk.get(2).map_or(0, |byte| u32::from(*byte));
+        let packed = (first << 16) | (second << 8) | third;
+        let index = |shift: u32| -> char {
+            let value = (packed >> shift) & 0x3F;
+            char::from(ALPHABET[value as usize])
+        };
+        out.push(index(18));
+        out.push(index(12));
+        out.push(if chunk.len() > 1 { index(6) } else { '=' });
+        out.push(if chunk.len() > 2 { index(0) } else { '=' });
+    }
+    out
+}
+
+fn validate_repo(repo: &str) -> Result<(), AppError> {
+    let mut parts = repo.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(bad(format!("repo {repo:?} must be exactly `owner/name`")));
+    };
+    let owner_ok = !owner.is_empty()
+        && owner.len() <= 39
+        && owner
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && !owner.starts_with('-')
+        && !owner.ends_with('-');
+    let name_ok = !name.is_empty()
+        && name.len() <= 100
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        && name != "."
+        && name != "..";
+    if repo.len() > MAX_REPO_BYTES || repo.contains("..") || !owner_ok || !name_ok {
+        return Err(bad(format!(
+            "repo {repo:?} is not a valid GitHub owner/name"
+        )));
+    }
+    Ok(())
+}
+
+fn optional_text(field: &str, value: Option<&str>, max: usize) -> Result<(), AppError> {
+    if let Some(text) = value {
+        if text.len() > max {
+            return Err(bad(format!(
+                "{field} is {} bytes, over the {max}-byte cap",
+                text.len()
+            )));
+        }
+        if text.contains('\0') {
+            return Err(bad(format!("{field} contains a NUL byte")));
+        }
+    }
+    Ok(())
+}
+
+fn required_text(field: &str, value: Option<&str>, max: usize) -> Result<(), AppError> {
+    let Some(text) = value else {
+        return Err(bad(format!("{field} is required for this op")));
+    };
+    if text.trim().is_empty() {
+        return Err(bad(format!("{field} must not be empty")));
+    }
+    optional_text(field, Some(text), max)
+}
+
+fn require_number(field: &str, value: Option<u32>) -> Result<(), AppError> {
+    match value {
+        Some(0) | None => Err(bad(format!("{field} is required and must be >= 1"))),
+        Some(_) => Ok(()),
+    }
+}
+
+fn require_non_empty_list(field: &str, value: Option<&[String]>) -> Result<(), AppError> {
+    match value {
+        Some(items) if !items.is_empty() => Ok(()),
+        _ => Err(bad(format!(
+            "{field} is required and must not be empty for this op"
+        ))),
+    }
+}
+
+fn reject_all_state(state: Option<GithubState>) -> Result<(), AppError> {
+    if state == Some(GithubState::All) {
+        return Err(bad("state must be open or closed for this op".to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_ref(field: &str, value: &str, allow_colon: bool) -> Result<(), AppError> {
+    let valid = !value.is_empty()
+        && value.len() <= MAX_REF_BYTES
+        && !value.starts_with('-')
+        && !value.starts_with('/')
+        && !value.ends_with('/')
+        && !value.contains("..")
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'_' | b'-' | b'/')
+                || (allow_colon && byte == b':')
+        });
+    if !valid {
+        return Err(bad(format!(
+            "{field} must be a git ref: 1..={MAX_REF_BYTES} characters of [A-Za-z0-9._/-], no \
+             leading '-' or '/', no trailing '/', no '..'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_hex(field: &str, value: &str) -> Result<(), AppError> {
+    let valid = !value.is_empty()
+        && value.len() <= 40
+        && value.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !valid {
+        return Err(bad(format!(
+            "{field} must be 1..=40 hexadecimal characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_login(field: &str, login: &str) -> Result<(), AppError> {
+    let bytes = login.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= MAX_LOGIN_BYTES
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        && bytes.first() != Some(&b'-')
+        && bytes.last() != Some(&b'-');
+    if !valid {
+        return Err(bad(format!(
+            "{field} {login:?} must be a GitHub login: 1..={MAX_LOGIN_BYTES} of [A-Za-z0-9-], no \
+             leading or trailing hyphen"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_labels(labels: &[String]) -> Result<(), AppError> {
+    if labels.len() > MAX_LABELS {
+        return Err(bad(format!(
+            "labels carries {} entries, over the {MAX_LABELS}-label cap",
+            labels.len()
+        )));
+    }
+    for label in labels {
+        if label.is_empty() || label.len() > MAX_LABEL_BYTES {
+            return Err(bad(format!(
+                "label {label:?} must be 1..={MAX_LABEL_BYTES} bytes"
+            )));
+        }
+        if label.chars().any(char::is_control) {
+            return Err(bad(format!("label {label:?} contains control characters")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_assignees(assignees: &[String]) -> Result<(), AppError> {
+    if assignees.len() > MAX_ASSIGNEES {
+        return Err(bad(format!(
+            "assignees carries {} entries, over the {MAX_ASSIGNEES}-assignee cap",
+            assignees.len()
+        )));
+    }
+    for assignee in assignees {
+        validate_login("assignee", assignee)?;
+    }
+    Ok(())
+}
+
+fn validate_required_checks(required: &[String]) -> Result<(), AppError> {
+    if required.len() > MAX_REQUIRED_CHECKS {
+        return Err(bad(format!(
+            "required_checks carries {} entries, over the {MAX_REQUIRED_CHECKS}-check cap",
+            required.len()
+        )));
+    }
+    for name in required {
+        if name.trim().is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
+            return Err(bad(format!(
+                "required_checks entry {name:?} must be 1..=100 bytes without control characters"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_changes(changes: &[FileChange]) -> Result<(), AppError> {
+    if changes.is_empty() {
+        return Err(bad(
+            "changes must contain at least one file change".to_owned()
+        ));
+    }
+    if changes.len() > MAX_CHANGES {
+        return Err(bad(format!(
+            "changes carries {} entries, over the {MAX_CHANGES}-change cap",
+            changes.len()
+        )));
+    }
+    let mut total = 0usize;
+    for change in changes {
+        validate_relative_path(&change.path)?;
+        if change.delete && !change.content.is_empty() {
+            return Err(bad(format!(
+                "change {} sets delete=true and content; they are mutually exclusive",
+                change.path
+            )));
+        }
+        if change.encoding == FileEncoding::Base64
+            && !change.delete
+            && !change.content.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'+' | b'/' | b'=' | b'\n' | b'\r' | b' ')
+            })
+        {
+            return Err(bad(format!(
+                "change {} content is not valid base64",
+                change.path
+            )));
+        }
+        if change.content.len() > MAX_CHANGE_BYTES {
+            return Err(bad(format!(
+                "change {} content is {} bytes, over the {MAX_CHANGE_BYTES}-byte cap",
+                change.path,
+                change.content.len()
+            )));
+        }
+        total = total.saturating_add(change.content.len());
+    }
+    if total > MAX_TOTAL_CHANGE_BYTES {
+        return Err(bad(format!(
+            "changes total {total} bytes, over the {MAX_TOTAL_CHANGE_BYTES}-byte cap"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_relative_path(path: &str) -> Result<(), AppError> {
+    if path.is_empty() || path.len() > MAX_CHANGE_PATH_BYTES {
+        return Err(bad(format!(
+            "change path {path:?} must be 1..={MAX_CHANGE_PATH_BYTES} characters"
+        )));
+    }
+    if path.contains('\0') || path.chars().any(char::is_control) {
+        return Err(bad(format!(
+            "change path {path:?} contains control characters"
+        )));
+    }
+    if path.starts_with('/') || path.contains('\\') || path.ends_with('/') {
+        return Err(bad(format!(
+            "change path {path:?} is not a relative file path"
+        )));
+    }
+    for component in path.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(bad(format!("change path {path:?} escapes the repository")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_inputs(inputs: &BTreeMap<String, String>) -> Result<(), AppError> {
+    if inputs.len() > MAX_WORKFLOW_INPUTS {
+        return Err(bad(format!(
+            "inputs carries {} entries, over the {MAX_WORKFLOW_INPUTS}-input cap",
+            inputs.len()
+        )));
+    }
+    for (key, value) in inputs {
+        let key_ok = !key.is_empty()
+            && key.len() <= MAX_WORKFLOW_KEY_BYTES
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+        if !key_ok {
+            return Err(bad(format!(
+                "workflow input key {key:?} must be 1..={MAX_WORKFLOW_KEY_BYTES} of [A-Za-z0-9_-]"
+            )));
+        }
+        if value.len() > MAX_WORKFLOW_VALUE_BYTES || value.contains('\0') {
+            return Err(bad(format!(
+                "workflow input {key:?} value must be at most {MAX_WORKFLOW_VALUE_BYTES} bytes \
+                 without NUL"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_workflow_id(value: &str) -> Result<(), AppError> {
+    let valid = !value.is_empty()
+        && value.len() <= MAX_WORKFLOW_ID_BYTES
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if !valid {
+        return Err(bad(format!(
+            "workflow_id must be 1..={MAX_WORKFLOW_ID_BYTES} of [A-Za-z0-9._-] without '..'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_identifier(field: &str, value: &str) -> Result<(), AppError> {
+    let valid = !value.is_empty()
+        && value.len() <= MAX_FILTER_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    if !valid {
+        return Err(bad(format!(
+            "{field} must be 1..={MAX_FILTER_BYTES} of [A-Za-z0-9_-]"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_due_on(value: &str) -> Result<(), AppError> {
+    let valid = !value.is_empty()
+        && value.len() <= MAX_DUE_ON_BYTES
+        && value.bytes().all(|byte| {
+            byte.is_ascii_digit() || matches!(byte, b'-' | b':' | b'T' | b'Z' | b'+' | b'.')
+        });
+    if !valid {
+        return Err(bad(format!(
+            "due_on must be an ISO-8601 timestamp of 1..={MAX_DUE_ON_BYTES} characters"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::extract::State;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    use super::*;
+
+    fn parse_request(value: Value) -> GithubRequest {
+        serde_json::from_value(value).expect("request parses")
+    }
+
+    fn bad_message(value: Value) -> String {
+        let request = parse_request(value);
+        match request.validate() {
+            Err(AppError::BadRequest(message)) => message,
+            other => panic!("expected a bad request, got {other:?}"),
+        }
+    }
+
+    fn assert_coded(error: AppError, status: StatusCode, code: &str, retryable: bool) {
+        match error {
+            AppError::Coded {
+                status: actual,
+                code: actual_code,
+                retryable: actual_retryable,
+                ..
+            } => {
+                assert_eq!(actual, status, "status");
+                assert_eq!(actual_code, code, "code");
+                assert_eq!(actual_retryable, retryable, "retryable");
+            }
+            other => panic!("expected a coded error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_op_round_trips_through_its_wire_spelling() {
+        for op in ALL_OPS {
+            assert_eq!(GithubOp::parse(op.as_str()), Some(op));
+            let value = serde_json::to_value(op).expect("serialize op");
+            assert_eq!(value, json!(op.as_str()));
+        }
+        assert_eq!(GithubOp::parse("not_an_op"), None);
+        assert_eq!(GithubOp::parse("issues.create"), None);
+    }
+
+    #[test]
+    fn request_rejects_unknown_fields_and_unknown_ops() {
+        assert!(
+            serde_json::from_value::<GithubRequest>(json!({
+                "op": "issues_get",
+                "repo": "o/r",
+                "bogus": 1
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<GithubRequest>(json!({
+                "op": "issues_destroy",
+                "repo": "o/r"
+            }))
+            .is_err()
+        );
+        let parsed = parse_request(json!({
+            "op": "workflows_dispatch",
+            "repo": "o/r",
+            "workflow_id": "ci.yml",
+            "ref": "main",
+            "inputs": {"target": "x"},
+            "changes": [{"path": "a.txt", "content": "hi"}]
+        }));
+        assert_eq!(parsed.git_ref.as_deref(), Some("main"));
+        assert_eq!(parsed.changes.as_ref().map(Vec::len), Some(1));
+        assert_eq!(parsed.inputs.as_ref().map(BTreeMap::len), Some(1));
+    }
+
+    #[test]
+    fn validation_bounds_text_lists_refs_and_paths() {
+        let long = "x".repeat(MAX_TITLE_BYTES + 1);
+        assert!(
+            bad_message(json!({
+                "op": "issues_create",
+                "repo": "o/r",
+                "title": long
+            }))
+            .contains("title")
+        );
+        assert!(
+            bad_message(json!({
+                "op": "issues_create",
+                "repo": "o/r",
+                "title": "ok",
+                "labels": ["a".repeat(MAX_LABEL_BYTES + 1)]
+            }))
+            .contains("label")
+        );
+        assert!(
+            bad_message(json!({
+                "op": "issues_create",
+                "repo": "o/r",
+                "title": "ok",
+                "assignees": ["-bad"]
+            }))
+            .contains("login")
+        );
+        for repo in ["owner", "a/b/c", "a b/c", "a/..", ".x/y", ""] {
+            assert!(bad_message(json!({"op": "issues_list", "repo": repo})).contains("repo"));
+        }
+        for branch in ["", "/main", "main/", "main..x", "-main", "main x"] {
+            assert!(
+                bad_message(json!({
+                    "op": "branches_get",
+                    "repo": "o/r",
+                    "branch": branch
+                }))
+                .contains("branch")
+            );
+        }
+        assert!(
+            bad_message(json!({
+                "op": "commits_create_file_changes",
+                "repo": "o/r",
+                "branch": "feature/x",
+                "message": "m",
+                "changes": [{"path": "../escape", "content": "x"}]
+            }))
+            .contains("escapes")
+        );
+        assert!(
+            bad_message(json!({
+                "op": "commits_create_file_changes",
+                "repo": "o/r",
+                "branch": "feature/x",
+                "message": "m",
+                "changes": [{"path": "a.txt", "content": "x", "delete": true}]
+            }))
+            .contains("mutually exclusive")
+        );
+        assert!(
+            bad_message(json!({
+                "op": "workflows_dispatch",
+                "repo": "o/r",
+                "workflow_id": "../ci.yml",
+                "ref": "main"
+            }))
+            .contains("workflow_id")
+        );
+        assert!(
+            bad_message(json!({
+                "op": "workflows_dispatch",
+                "repo": "o/r",
+                "workflow_id": "ci.yml",
+                "ref": "main",
+                "inputs": {"bad key": "x"}
+            }))
+            .contains("input key")
+        );
+    }
+
+    #[test]
+    fn validation_requires_the_fields_each_op_needs() {
+        assert!(bad_message(json!({"op": "issues_get", "repo": "o/r"})).contains("issue_number"));
+        assert!(bad_message(json!({"op": "issues_create", "repo": "o/r"})).contains("title"));
+        assert!(
+            bad_message(json!({"op": "issues_update", "repo": "o/r", "issue_number": 1}))
+                .contains("at least one")
+        );
+        assert!(
+            bad_message(json!({
+                "op": "issues_update",
+                "repo": "o/r",
+                "issue_number": 1,
+                "state": "all"
+            }))
+            .contains("state must be open or closed")
+        );
+        assert!(
+            bad_message(json!({
+                "op": "issues_labels_add",
+                "repo": "o/r",
+                "issue_number": 1,
+                "labels": []
+            }))
+            .contains("labels")
+        );
+        assert!(
+            bad_message(json!({
+                "op": "pulls_review",
+                "repo": "o/r",
+                "pull_number": 2,
+                "review_event": "request_changes"
+            }))
+            .contains("body")
+        );
+        assert!(
+            bad_message(json!({
+                "op": "pulls_create",
+                "repo": "o/r",
+                "title": "t"
+            }))
+            .contains("head")
+        );
+        assert!(
+            bad_message(json!({
+                "op": "actions_runs_get",
+                "repo": "o/r"
+            }))
+            .contains("run_id")
+        );
+        assert!(
+            bad_message(json!({
+                "op": "branches_create",
+                "repo": "o/r",
+                "branch": "feature/x",
+                "sha": "0123456789abcdef0123456789abcdef01234567",
+                "base": "main"
+            }))
+            .contains("not both")
+        );
+        assert!(
+            parse_request(json!({
+                "op": "pulls_review",
+                "repo": "o/r",
+                "pull_number": 2,
+                "review_event": "approve"
+            }))
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn allowlists_split_reads_writes_and_elevated_writes() {
+        let source = vec!["acme/src".to_owned()];
+        let output = vec!["acme/out".to_owned()];
+        let admin = vec!["acme/admin".to_owned()];
+        let lists = GithubAllowlists {
+            source: &source,
+            output: &output,
+            admin: &admin,
+        };
+        assert!(authorize("acme/src", GithubOp::IssuesGet, &lists).is_ok());
+        assert!(authorize("acme/out", GithubOp::IssuesCreate, &lists).is_ok());
+        assert!(authorize("acme/admin", GithubOp::PullsMerge, &lists).is_ok());
+        assert!(authorize("acme/out", GithubOp::IssuesGet, &lists).is_err());
+        assert!(authorize("acme/src", GithubOp::IssuesCreate, &lists).is_err());
+        // With an admin list configured, an output-only repo may not merge or control workflows.
+        let error = authorize("acme/out", GithubOp::WorkflowsDispatch, &lists)
+            .expect_err("elevated write needs the admin list");
+        assert_coded(
+            error,
+            StatusCode::FORBIDDEN,
+            "github_permission_denied",
+            false,
+        );
+        // With no admin list, elevated writes fall back to the output allowlist.
+        let fallback = GithubAllowlists {
+            source: &source,
+            output: &output,
+            admin: &[],
+        };
+        assert!(authorize("acme/out", GithubOp::PullsMerge, &fallback).is_ok());
+        let error = authorize("other/repo", GithubOp::IssuesList, &lists)
+            .expect_err("not on the read allowlist");
+        assert_coded(
+            error,
+            StatusCode::FORBIDDEN,
+            "github_permission_denied",
+            false,
+        );
+    }
+
+    #[test]
+    fn protected_branch_comparison_normalises_and_protects_main_and_default() {
+        assert!(is_protected_branch("main", Some("trunk")));
+        assert!(is_protected_branch("Master", Some("trunk")));
+        assert!(is_protected_branch("refs/heads/main", None));
+        assert!(!is_protected_branch("heads/Feature/Main", Some("trunk")));
+        assert!(is_protected_branch("trunk", Some("trunk")));
+        assert!(is_protected_branch("refs/heads/trunk", Some("trunk")));
+        assert!(!is_protected_branch("feature/x", Some("trunk")));
+        assert!(is_protected_branch("", Some("trunk")), "empty fails closed");
+        assert_eq!(normalize_branch("refs/heads/feature/x"), "feature/x");
+        assert_eq!(normalize_branch("owner:refs/heads/main"), "main");
+    }
+
+    #[test]
+    fn encoders_escape_url_syntax() {
+        assert_eq!(encode_path("feature/x y"), "feature/x%20y");
+        assert_eq!(encode_segment("a/b"), "a%2Fb");
+        assert_eq!(encode_segment("bug fix"), "bug%20fix");
+        assert_eq!(
+            query_string(&[("state", "open".to_owned()), ("labels", "a,b".to_owned())]),
+            "?state=open&labels=a%2Cb"
+        );
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn check_verdict_is_three_valued_and_never_green_on_nothing() {
+        let empty = evaluate_checks(&[], &json!({"state": "pending", "statuses": []}), None, &[]);
+        assert_eq!(empty["verdict"], "pending");
+        assert_eq!(empty["total"], 0);
+
+        let running = evaluate_checks(
+            &[json!({"id": 1, "name": "ci", "status": "in_progress", "conclusion": null})],
+            &json!({"state": "pending", "statuses": []}),
+            None,
+            &[],
+        );
+        assert_eq!(running["verdict"], "pending");
+
+        let failed = evaluate_checks(
+            &[json!({"id": 2, "name": "ci", "status": "completed", "conclusion": "failure"})],
+            &json!({"state": "failure", "statuses": []}),
+            None,
+            &[],
+        );
+        assert_eq!(failed["verdict"], "failed");
+        assert_eq!(failed["failed_names"], json!(["ci"]));
+
+        let passed = evaluate_checks(
+            &[
+                json!({"id": 3, "name": "ci", "status": "completed", "conclusion": "success"}),
+                json!({"id": 4, "name": "lint", "status": "completed", "conclusion": "neutral"}),
+            ],
+            &json!({"state": "pending", "statuses": []}),
+            Some(1),
+            &["ci".to_owned()],
+        );
+        assert_eq!(passed["verdict"], "passed");
+        assert_eq!(passed["succeeded"], 1);
+
+        let skipped_only = evaluate_checks(
+            &[json!({"id": 5, "name": "ci", "status": "completed", "conclusion": "skipped"})],
+            &json!({"state": "success", "statuses": []}),
+            None,
+            &[],
+        );
+        assert_eq!(skipped_only["verdict"], "pending");
+
+        let missing_required = evaluate_checks(
+            &[json!({"id": 6, "name": "ci", "status": "completed", "conclusion": "success"})],
+            &json!({"state": "success", "statuses": []}),
+            None,
+            &["audit".to_owned()],
+        );
+        assert_eq!(missing_required["verdict"], "pending");
+        assert_eq!(missing_required["missing_required"], json!(["audit"]));
+    }
+
+    #[test]
+    fn writable_visibility_refuses_public_and_unknown() {
+        let public =
+            ensure_writable_visibility(&json!({"private": false}), "o/r").expect_err("public repo");
+        assert_coded(
+            public,
+            StatusCode::FORBIDDEN,
+            "github_permission_denied",
+            false,
+        );
+        let unknown = ensure_writable_visibility(&json!({}), "o/r").expect_err("unknown");
+        assert_coded(
+            unknown,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "github_api_error",
+            false,
+        );
+        assert!(ensure_writable_visibility(&json!({"private": true}), "o/r").is_ok());
+    }
+
+    #[derive(Clone)]
+    struct StubState {
+        private: bool,
+        unexpected: Arc<AtomicUsize>,
+    }
+
+    async fn stub_token() -> Json<Value> {
+        Json(json!({"token": "ghs_test"}))
+    }
+
+    async fn stub_repo(State(stub): State<StubState>) -> Json<Value> {
+        Json(json!({
+            "full_name": "fixture/gateway",
+            "private": stub.private,
+            "default_branch": "main"
+        }))
+    }
+
+    async fn stub_issue() -> Json<Value> {
+        Json(json!({"number": 1, "title": "hello", "state": "open"}))
+    }
+
+    async fn stub_unexpected(State(stub): State<StubState>) -> (StatusCode, Json<Value>) {
+        stub.unexpected.fetch_add(1, Ordering::Relaxed);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"message": "unexpected"})),
+        )
+    }
+
+    async fn stub_server(private: bool) -> (String, Arc<AtomicUsize>) {
+        let unexpected = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route("/app/installations/{id}/access_tokens", post(stub_token))
+            .route("/repos/{owner}/{repo}", get(stub_repo))
+            .route("/repos/{owner}/{repo}/issues/{number}", get(stub_issue))
+            .fallback(stub_unexpected)
+            .with_state(StubState {
+                private,
+                unexpected: Arc::clone(&unexpected),
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let address = listener.local_addr().expect("stub address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{address}"), unexpected)
+    }
+
+    fn test_app(base: &str) -> GitHubApp {
+        GitHubApp::with_signer("1", "2", base, |_| Ok(vec![1u8; 256]))
+    }
+
+    fn lists_for(repo: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+        (vec![repo.to_owned()], vec![repo.to_owned()], Vec::new())
+    }
+
+    #[tokio::test]
+    async fn read_operation_returns_github_state_through_the_app_token() {
+        let (base, unexpected) = stub_server(true).await;
+        let app = test_app(&base);
+        let (source, output, admin) = lists_for("fixture/gateway");
+        let lists = GithubAllowlists {
+            source: &source,
+            output: &output,
+            admin: &admin,
+        };
+        let req = parse_request(json!({
+            "op": "issues_get",
+            "repo": "fixture/gateway",
+            "issue_number": 1
+        }));
+        let value = execute(Some(&app), &lists, &req).await.expect("issue read");
+        assert_eq!(value["number"], 1);
+        assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn public_repo_write_is_refused_before_any_mutation() {
+        let (base, unexpected) = stub_server(false).await;
+        let app = test_app(&base);
+        let (source, output, admin) = lists_for("fixture/gateway");
+        let lists = GithubAllowlists {
+            source: &source,
+            output: &output,
+            admin: &admin,
+        };
+        let req = parse_request(json!({
+            "op": "issues_create",
+            "repo": "fixture/gateway",
+            "title": "hello"
+        }));
+        let error = execute(Some(&app), &lists, &req)
+            .await
+            .expect_err("public repo writes are refused");
+        assert_coded(
+            error,
+            StatusCode::FORBIDDEN,
+            "github_permission_denied",
+            false,
+        );
+        assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn default_branch_write_is_refused_before_any_mutation() {
+        let (base, unexpected) = stub_server(true).await;
+        let app = test_app(&base);
+        let (source, output, admin) = lists_for("fixture/gateway");
+        let lists = GithubAllowlists {
+            source: &source,
+            output: &output,
+            admin: &admin,
+        };
+        for body in [
+            json!({
+                "op": "commits_create_file_changes",
+                "repo": "fixture/gateway",
+                "branch": "main",
+                "message": "m",
+                "changes": [{"path": "a.txt", "content": "hi"}]
+            }),
+            json!({
+                "op": "branches_delete",
+                "repo": "fixture/gateway",
+                "branch": "refs/heads/main"
+            }),
+            json!({
+                "op": "branches_create",
+                "repo": "fixture/gateway",
+                "branch": "master",
+                "sha": "0123456789abcdef0123456789abcdef01234567"
+            }),
+        ] {
+            let req = parse_request(body);
+            let error = execute(Some(&app), &lists, &req)
+                .await
+                .expect_err("default branch writes are refused");
+            assert_coded(
+                error,
+                StatusCode::FORBIDDEN,
+                "github_permission_denied",
+                false,
+            );
+        }
+        assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn allowlist_is_checked_before_the_app_or_any_github_call() {
+        let (base, unexpected) = stub_server(true).await;
+        let app = test_app(&base);
+        let source: Vec<String> = vec!["fixture/allowed".to_owned()];
+        let output: Vec<String> = vec!["fixture/allowed".to_owned()];
+        let admin: Vec<String> = Vec::new();
+        let lists = GithubAllowlists {
+            source: &source,
+            output: &output,
+            admin: &admin,
+        };
+        let req = parse_request(json!({
+            "op": "issues_list",
+            "repo": "fixture/denied"
+        }));
+        let error = execute(Some(&app), &lists, &req)
+            .await
+            .expect_err("off-allowlist read");
+        assert_coded(
+            error,
+            StatusCode::FORBIDDEN,
+            "github_permission_denied",
+            false,
+        );
+        assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+    }
+}
