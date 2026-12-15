@@ -147,11 +147,7 @@ async fn insert_base(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: &str,
     workspace_id: &str,
-    repo: &str,
-    root: &str,
-    git_ref: Option<&str>,
-    commit: &str,
-    entries: &[String],
+    base: &ImportBase<'_>,
 ) -> Result<(), AppError> {
     sqlx::query(
         r"
@@ -163,10 +159,10 @@ async fn insert_base(
     )
     .bind(tenant)
     .bind(workspace_id)
-    .bind(repo)
-    .bind(root)
-    .bind(git_ref)
-    .bind(commit)
+    .bind(base.repo)
+    .bind(base.root)
+    .bind(base.git_ref)
+    .bind(base.commit)
     .execute(&mut **tx)
     .await?;
     sqlx::query(
@@ -177,11 +173,11 @@ async fn insert_base(
     )
     .bind(tenant)
     .bind(workspace_id)
-    .bind(repo)
-    .bind(root)
+    .bind(base.repo)
+    .bind(base.root)
     .execute(&mut **tx)
     .await?;
-    if !entries.is_empty() {
+    if !base.entries.is_empty() {
         sqlx::query(
             r"
             INSERT INTO workspace_base_entries (tenant_id, workspace_id, repo, root, path)
@@ -192,9 +188,9 @@ async fn insert_base(
         )
         .bind(tenant)
         .bind(workspace_id)
-        .bind(repo)
-        .bind(root)
-        .bind(entries)
+        .bind(base.repo)
+        .bind(base.root)
+        .bind(base.entries)
         .execute(&mut **tx)
         .await?;
     }
@@ -328,17 +324,14 @@ pub async fn create(
         && let (Some(repo), Some(commit)) = (base.repo, base.commit)
     {
         let entries: Vec<String> = rows.iter().map(|row| row.0.clone()).collect();
-        insert_base(
-            &mut tx,
-            tenant,
-            &id,
+        let stored = ImportBase {
             repo,
-            "",
-            base.git_ref,
+            git_ref: base.git_ref,
             commit,
-            &entries,
-        )
-        .await?;
+            root: "",
+            entries: &entries,
+        };
+        insert_base(&mut tx, tenant, &id, &stored).await?;
     }
 
     // Content-addressed blobs: one statement for every distinct sha (array binds, so the
@@ -1187,17 +1180,7 @@ pub async fn import(
     if let Some(base) = base
         && !paths.is_empty()
     {
-        insert_base(
-            &mut tx,
-            tenant,
-            id,
-            base.repo,
-            base.root,
-            base.git_ref,
-            base.commit,
-            base.entries,
-        )
-        .await?;
+        insert_base(&mut tx, tenant, id, base).await?;
     }
     tx.commit().await?;
     Ok(ImportOutcome {

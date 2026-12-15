@@ -198,7 +198,7 @@ pub async fn execute_with_allowlist(
         ensure_time(deadline)?;
         results.push(deliver_one(&context, output).await?);
     }
-    Ok(combine_results(results, workspace_usage.as_ref()))
+    Ok(combine_results(&results, workspace_usage.as_ref()))
 }
 
 /// Shared state for delivering one output target.
@@ -398,8 +398,8 @@ async fn deliver_one(
     // this repository's base: an upstream file the workspace never carried is never deleted.
     // Upload/inline sources keep the original overlay semantics (every file they carry).
     let mut deletion_entries: Vec<Value> = Vec::new();
-    let mut kept_count = 0usize;
-    let mut kept_bytes = 0u64;
+    let kept_count: usize;
+    let kept_bytes: u64;
     if context.workspace_source {
         ensure_time(context.deadline)?;
         let tree_path = format!("/repos/{repo}/git/trees/{base_tree}?recursive=1");
@@ -487,19 +487,23 @@ async fn deliver_one(
             });
         }
         kept_count = kept.len();
+        let mut total_bytes = 0u64;
         for file in &kept {
             let data = std::fs::read(&file.path)
                 .map_err(|err| invalid(format!("cannot read {}: {err}", file.relative)))?;
-            kept_bytes = kept_bytes.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+            total_bytes = total_bytes.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
         }
+        kept_bytes = total_bytes;
         files = kept;
     } else {
         kept_count = files.len();
+        let mut total_bytes = 0u64;
         for file in &files {
             let data = std::fs::read(&file.path)
                 .map_err(|err| invalid(format!("cannot read {}: {err}", file.relative)))?;
-            kept_bytes = kept_bytes.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+            total_bytes = total_bytes.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
         }
+        kept_bytes = total_bytes;
     }
 
     // One blob per file, then one tree, one commit, one branch and one PR. Blobs go out in
@@ -807,6 +811,7 @@ async fn deliver_one(
 }
 
 /// One output's delivery result.
+#[allow(clippy::too_many_arguments)]
 fn output_result(
     output: &OutputSpec,
     number: u64,
@@ -835,7 +840,7 @@ fn output_result(
 
 /// Combine per-output results into the job result. A single output keeps the original top-level
 /// fields and also carries the one-element `outputs` list.
-fn combine_results(results: Vec<Value>, workspace_usage: Option<&Value>) -> Value {
+fn combine_results(results: &[Value], workspace_usage: Option<&Value>) -> Value {
     if results.len() == 1 {
         let mut result = results[0].clone();
         let number = result["pr_number"].as_u64().unwrap_or(0);
