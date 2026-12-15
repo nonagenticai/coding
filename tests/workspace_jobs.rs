@@ -99,7 +99,7 @@ fn fast_settings() -> WorkerSettings {
 }
 
 async fn enqueue(pool: &PgPool, kind: JobKind, input: Value) -> String {
-    store::create_job(pool, TENANT, kind, None, &input, None, 60)
+    store::create_job(pool, TENANT, kind, None, &input, None, 60, "test-hash")
         .await
         .expect("enqueue job")
         .id

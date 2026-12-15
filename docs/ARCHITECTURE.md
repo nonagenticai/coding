@@ -13,7 +13,14 @@ One Rust crate, three faces:
 
 1. `POST /api/jobs` with `X-Tenant-Id` stores a row (tenant-scoped) and returns **202** with the
    job. Input is a closed contract (`deny_unknown_fields`): `kind`, `input`, optional
-   `timeout_seconds` (1–86400), optional `idempotency_key`.
+   `timeout_seconds` (1–86400), optional `idempotency_key`. A key deduplicates a live or
+   succeeded job and stores a request hash (reuse for a different request is `409
+   idempotency_conflict`); once a job ends non-succeeded the key may create a fresh job, and
+   keys on terminal jobs are cleared after 7 days by the reaper. `POST /api/jobs/list` lists the
+   tenant's jobs with a keyset cursor and optional `kind`/`status` filters. The 52 KiB input
+   cap applies only to inputs serialized into a Pod spec: worker-side kinds (`github_op`,
+   `repo_create`, repository reads) are exempt, and `evaluate.changes` is applied in the worker
+   and bounded separately (8 MiB).
 2. The worker claims the row, prepares every source (an uploaded archive gets a capability URL,
    token and sha256; a github.com git source gets one minted App installation token, reused from a
    per-process cache), and creates **one Pod per job** in `coding-runs`.
@@ -23,8 +30,10 @@ One Rust crate, three faces:
 4. The worker reads the result line (bounded at 192 KiB), records the verdict, deletes the Pod.
    A Pod that succeeded without a result line is `runner_failed` — never an invented pass.
 
-State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and the event log at
-`GET /api/jobs/{id}/events`; `POST /api/jobs/{id}/cancel` deletes the Pod and marks the job.
+State is always readable at `GET /api/jobs/{id}`, `POST /api/jobs/status`, `POST /api/jobs/list`,
+and the event log at `GET /api/jobs/{id}/events`; `POST /api/jobs/{id}/cancel` deletes the Pod
+and marks the job, and a worker-side kind (no Pod) has its future dropped within one 200 ms
+cancel poll.
 
 ## Contracts
 
@@ -184,6 +193,7 @@ used by the client when none is configured. Every store query is tenant-scoped.
 ## HTTP surface
 
 `/health`, `/api/health`, `/api/health/ready`, `/api/jobs` (POST), `/api/jobs/status` (POST),
+`/api/jobs/list` (POST),
 `/api/jobs/{id}` (GET), `/api/jobs/{id}/cancel` (POST), `/api/jobs/{id}/events` (GET),
 `/api/sources` (POST), `/api/sources/{id}/blob` (GET), `/api/openapi.json`,
 `/docs/openapi.json` (the same document, unauthenticated), and the workspace routes (all POST, id
@@ -267,14 +277,20 @@ on `result.tests[]` (`total/passed/failed/skipped/failures/truncated`).
 
 ### Delivery from a workspace
 
-`github_op` accepts a workspace source. `output.include`/`exclude` filter the delivered tree and
-full-tree deletions; `output.mark_ready` marks a draft PR ready; an existing open PR for the branch
-has its title/body updated. For a workspace it performs a **full-tree sync**: it
-compares the workspace against the target base tree (git blob SHA-1), uploads only changed/added
-files, and emits `sha: null` tree entries for base paths the workspace no longer carries. Upload
-and inline sources keep the original overlay behaviour. `output` adds `branch` (explicit branch
-under `branch_prefix`, reused across deliveries so one branch/PR serves a lane),
-`commit_message` and `draft`.
+`github_op` accepts a workspace source. Every repository imported into a workspace records its
+pinned base commit (`workspace_bases`) and the repo-relative paths that import carried
+(`workspace_base_entries`). A workspace delivery resolves `output.repo` plus `output.root` (a
+workspace subtree mapped to the repository root) to that base and refuses with
+`workspace_base_stale` when the target branch has moved, before any write. The default is
+**overlay** (add/modify only); `output.prune: true` adds `sha: null` deletions only for paths
+recorded in the base's entries that are absent from the delivered subtree, and requires a base
+(`workspace_base_missing` otherwise). `output.include`/`exclude` filter the delivered tree and
+prune candidates; `output.mark_ready` marks a draft PR ready (an already-ready PR is a no-op); an
+existing open PR for the branch has its title/body updated only when they differ.
+`input.outputs` delivers several targets sequentially with a per-output result; there is no
+cross-repo atomicity claim. `output` also carries `branch` (explicit branch under `branch_prefix`,
+reused across deliveries so one branch/PR serves a lane), `commit_message` and `draft`. Upload and
+inline sources keep the original overlay behaviour.
 
 Untouched workspaces are reaped by the worker after `CODING_WORKSPACE_RETENTION_SECONDS`
 (default 7 days) unless a queued or running job references them; orphaned blobs go with them.
