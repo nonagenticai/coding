@@ -137,6 +137,8 @@ async fn read_tree(
         .map(|(path, blob_sha)| json!({"path": path, "blob_sha": blob_sha}))
         .collect();
     Ok(json!({
+        "status": "succeeded",
+        "summary": format!("read {} entries of {} at {commit}", entries.len(), read.repo),
         "commit": commit,
         "entries": entries,
         "total": total,
@@ -199,6 +201,8 @@ async fn read_file(
     let content_sha256 = crate::source_archive::sha256_hex(&bytes);
     let blob_sha = body["sha"].as_str().unwrap_or_default().to_owned();
     Ok(json!({
+        "status": "succeeded",
+        "summary": format!("read {} ({} bytes) of {} at {commit}", file_path, bytes.len(), read.repo),
         "commit": commit,
         "path": file_path,
         "blob_sha": blob_sha,
