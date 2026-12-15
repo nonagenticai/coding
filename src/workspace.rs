@@ -766,23 +766,30 @@ pub fn apply_unified_patch(text: &str, diff: &str) -> Result<String, String> {
         let mut new_no_newline = false;
         let mut last_side: Option<char> = None;
         while index < diff_lines.len() && !diff_lines[index].starts_with("@@") {
-            if old_block.len() == header.old_count && new_block.len() == header.new_count {
-                break;
-            }
             let raw = diff_lines[index];
-            // No header sniffing inside a hunk: a removed line whose content starts with `--`
-            // is a line of the patch (`--- ...`), not a file header. The hunk's own line counts
-            // say when it ends.
+            let counts_done =
+                old_block.len() == header.old_count && new_block.len() == header.new_count;
+            // A `\ No newline at end of file` marker belongs to the line just before it and may
+            // follow the hunk's last counted line; consume it before stopping at the counts.
             if let Some(marker) = raw.strip_prefix('\\') {
                 if marker.trim().starts_with("No newline at end of file") {
                     if matches!(last_side, Some('+' | ' ')) {
                         new_no_newline = true;
                     }
                     index += 1;
+                    if counts_done {
+                        break;
+                    }
                     continue;
                 }
                 return Err(format!("unknown diff marker line {raw:?}"));
             }
+            if counts_done {
+                break;
+            }
+            // No header sniffing inside a hunk: a removed line whose content starts with `--`
+            // is a line of the patch (`--- ...`), not a file header. The hunk's own line counts
+            // say when it ends.
             let Some(prefix) = raw.chars().next() else {
                 // An empty diff line is only valid as the trailing split artifact.
                 if index + 1 == diff_lines.len() {
