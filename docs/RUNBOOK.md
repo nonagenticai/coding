@@ -134,7 +134,7 @@ with its changed-file apply, a multi-slice evaluate (Rust target + Python slices
 `github_op` delivery and PR feedback through `POST /api/github`. It submits no `command` job.
 
 ```bash
-python3 scripts/live-proof.py --url https://coding.internal \
+CODING_URL=https://<coding-host> python3 scripts/live-proof.py \
     --evidence docs/evidence/no-bash-loop.json
 ```
 

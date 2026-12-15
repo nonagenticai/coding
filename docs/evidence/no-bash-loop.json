@@ -2,7 +2,7 @@
   "scenario": "no-bash multi-Python-source -> single-Rust-repo loop",
   "unit": "nonagenticai/coding#106",
   "run_id": "20261215193110",
-  "url": "https://coding.internal",
+  "url": "<configured coding service url>",
   "tenant": "nonagentic",
   "started_at": "2026-12-15T19:31:10.483554+00:00",
   "openapi": {
@@ -613,7 +613,7 @@
       "status": 200,
       "response": {
         "truncated": true,
-        "preview": "{\"author_association\": \"NONE\", \"body\": \"No-bash proof run 20261215193110: https://coding.internal\", \"created_at\": \"2026-12-15T19:34:51Z\", \"html_url\": \"https://github.com/conveyor-coding/no-bash-proof-20261215193110/pull/1#issuecomment-7747331923\", \"id\": 7747331923, \"issue_url\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/issues/1\", \"minimized\": null, \"node_id\": \"IC_kwDOWU3Iz88AAAABzcbnUw\", \"performed_via_github_app\": {\"created_at\": \"2026-09-22T06:38:53Z\", \"description\": \"public app for coding repo access management\", \"events\": [], \"external_url\": \"https://nonagentic.ai\", \"html_url\": \"https://github.com/apps/nonagenticai\", \"id\": 5029921, \"name\": \"NonagenticAI\", \"node_id\": \"A_kwHODoRPGs4ATMAh\", \"owner\": {\"avatar_url\": \"https://avatars.githubusercontent.com/u/243552026?v=4\", \"events_url\": \"https://api.github.com/users/nonagenticai/events{/privacy}\", \"followers_url\": \"https://api.github.com/users/nonagenticai/followers\", \"following_url\": \"https://api.github.com/users/nonagenticai/following{/other_user}\", \"gists_url\": \"https://api.github.com/users/nonagenticai/gists{/gist_id}\", \"gravatar_id\": \"\", \"html_url\": \"https://github.com/nonagenticai\", \"id\": 2435520"
+        "preview": "{\"author_association\": \"NONE\", \"body\": \"No-bash proof run 20261215193110: <coding-url>\", \"created_at\": \"2026-12-15T19:34:51Z\", \"html_url\": \"https://github.com/conveyor-coding/no-bash-proof-20261215193110/pull/1#issuecomment-7747331923\", \"id\": 7747331923, \"issue_url\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/issues/1\", \"minimized\": null, \"node_id\": \"IC_kwDOWU3Iz88AAAABzcbnUw\", \"performed_via_github_app\": {\"created_at\": \"2026-09-22T06:38:53Z\", \"description\": \"public app for coding repo access management\", \"events\": [], \"external_url\": \"https://nonagentic.ai\", \"html_url\": \"https://github.com/apps/nonagenticai\", \"id\": 5029921, \"name\": \"NonagenticAI\", \"node_id\": \"A_kwHODoRPGs4ATMAh\", \"owner\": {\"avatar_url\": \"https://avatars.githubusercontent.com/u/243552026?v=4\", \"events_url\": \"https://api.github.com/users/nonagenticai/events{/privacy}\", \"followers_url\": \"https://api.github.com/users/nonagenticai/followers\", \"following_url\": \"https://api.github.com/users/nonagenticai/following{/other_user}\", \"gists_url\": \"https://api.github.com/users/nonagenticai/gists{/gist_id}\", \"gravatar_id\": \"\", \"html_url\": \"https://github.com/nonagenticai\", \"id\": 2435520"
       }
     }
   ],

@@ -7,7 +7,7 @@ protected read-only roots, search/symbols/read, analysis, a target edit, the for
 its changed-file apply, a multi-slice evaluate (Rust target + both Python slices), repo_create,
 github_op delivery to the new repository and PR feedback through POST /api/github.
 
-    python3 scripts/live-proof.py --url https://coding.internal \
+    CODING_URL=https://<coding-host> python3 scripts/live-proof.py \
         --evidence docs/evidence/no-bash-loop.json
 
 Exit 0 = every scenario passed; 1 = a scenario failed (evidence is still written).
@@ -89,19 +89,34 @@ class Proof:
             "scenario": "no-bash multi-Python-source -> single-Rust-repo loop",
             "unit": "nonagenticai/coding#106",
             "run_id": self.run_id,
-            "url": args.url,
+            "url": "<configured coding service url>",
             "tenant": args.tenant,
             "started_at": datetime.now(timezone.utc).isoformat(),
         }
 
+    def redact(self, text: str) -> str:
+        base = self.args.url.rstrip("/")
+        if (
+            base
+            and "://" in base
+            and "127.0.0.1" not in base
+            and "localhost" not in base
+        ):
+            return text.replace(base, "<coding-url>").replace(
+                base.split("://", 1)[1], "<coding-host>"
+            )
+        return text
+
     def excerpt(self, value):
         if isinstance(value, (dict, list)):
-            text = json.dumps(value)
+            text = self.redact(json.dumps(value))
             if len(text) > 1200:
                 return {"truncated": True, "preview": text[:1200]}
-            return value
-        if isinstance(value, str) and len(value) > 600:
-            return value[:600]
+            return json.loads(text)
+        if isinstance(value, str):
+            value = self.redact(value)
+            if len(value) > 600:
+                return value[:600]
         return value
 
     def step(
@@ -626,7 +641,7 @@ class Proof:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--url", default=os.environ.get("CODING_URL", "https://coding.internal")
+        "--url", default=os.environ.get("CODING_URL", "http://127.0.0.1:8687")
     )
     parser.add_argument("--tenant", default=os.environ.get("CODING_TENANT", "conveyor"))
     parser.add_argument("--token", default=os.environ.get("CODING_TOKEN"))
