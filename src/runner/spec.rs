@@ -105,6 +105,8 @@ impl RunnerSpec {
     ///
     /// `SpecError::Invalid` naming the first broken rule: an empty job id, a deadline out of
     /// range, mutually exclusive source forms, or a source that fails its own rules.
+    // reason: one linear validation order over every kind-specific rule.
+    #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), SpecError> {
         if self.job_id.trim().is_empty() {
             return Err(SpecError::Invalid("job_id is empty".to_owned()));

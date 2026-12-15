@@ -1170,6 +1170,8 @@ pub struct ImportResponse {
         (status = 503, description = "GitHub App not configured"),
     )
 )]
+// reason: one idempotent import body covers upload/git, protection, filters and skipped entries.
+#[allow(clippy::too_many_lines)]
 pub async fn workspace_import(
     State(state): State<AppState>,
     tenant: TenantId,

@@ -746,10 +746,12 @@ async fn a_workspace_symlink_is_delivered_as_git_mode_120000_with_target_text() 
     )
     .await
     .expect("create workspace");
-    let result =
-        execute_with_allowlist(&db.pool, Some(&app), workspace_claim(&workspace.id), &allow)
-            .await
-            .expect("symlink delivery succeeds");
+    // The workspace has no recorded git base, so this delivery is overlay-only (no prune).
+    let mut claim = workspace_claim(&workspace.id);
+    claim.input["output"]["prune"] = json!(false);
+    let result = execute_with_allowlist(&db.pool, Some(&app), claim, &allow)
+        .await
+        .expect("symlink delivery succeeds");
     assert_eq!(result["pr_number"], 7);
 
     {
