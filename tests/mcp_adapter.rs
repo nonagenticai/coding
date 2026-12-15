@@ -161,7 +161,7 @@ struct Harness {
 }
 
 impl Harness {
-    async fn spawn(url: &str, journal: &Path, token: Option<&str>) -> Self {
+    fn spawn(url: &str, journal: &Path, token: Option<&str>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_coding-mcp"));
         command
             .env("CODING_URL", url)
@@ -371,7 +371,7 @@ fn hook_decision(input: &str) -> String {
 async fn stdio_jsonrpc_and_tools_list() {
     let (_mock, url) = spawn_mock().await;
     let journal = temp_journal("stdio");
-    let mut client = Harness::spawn(&url, &journal, None).await;
+    let mut client = Harness::spawn(&url, &journal, None);
 
     let init = client
         .request(
@@ -493,7 +493,7 @@ async fn workspace_tools_and_journal_aliases() {
     );
 
     let journal = temp_journal("workspace");
-    let mut client = Harness::spawn(&url, &journal, None).await;
+    let mut client = Harness::spawn(&url, &journal, None);
 
     let opened = client
         .ok(
@@ -635,7 +635,7 @@ async fn file_tools_and_revision_pin() {
     mock.push("/api/workspaces/apply", conflict_status, conflict_body);
 
     let journal = temp_journal("files");
-    let mut client = Harness::spawn(&url, &journal, None).await;
+    let mut client = Harness::spawn(&url, &journal, None);
     client.ok("workspace_open", json!({"alias": "w"})).await;
 
     let tree = client
@@ -795,7 +795,7 @@ async fn job_tools_and_bounded_wait() {
     );
 
     let journal = temp_journal("jobs");
-    let mut client = Harness::spawn(&url, &journal, None).await;
+    let mut client = Harness::spawn(&url, &journal, None);
     client.ok("workspace_open", json!({"alias": "w"})).await;
 
     let submitted = client
@@ -939,7 +939,7 @@ async fn run_helpers_cover_gates_and_reports() {
     );
 
     let journal = temp_journal("run");
-    let mut client = Harness::spawn(&url, &journal, None).await;
+    let mut client = Harness::spawn(&url, &journal, None);
     client.ok("workspace_open", json!({"alias": "w"})).await;
 
     client
@@ -1098,7 +1098,7 @@ async fn job_apply_files_is_atomic_and_pinned() {
     mock.push("/api/workspaces/apply", conflict_status, conflict_body);
 
     let journal = temp_journal("apply-files");
-    let mut client = Harness::spawn(&url, &journal, None).await;
+    let mut client = Harness::spawn(&url, &journal, None);
     client.ok("workspace_open", json!({"alias": "w"})).await;
     client
         .ok(
@@ -1206,7 +1206,7 @@ async fn deliver_create_repo_and_error_classes() {
     );
 
     let journal = temp_journal("deliver");
-    let mut client = Harness::spawn(&url, &journal, None).await;
+    let mut client = Harness::spawn(&url, &journal, None);
     client.ok("workspace_open", json!({"alias": "w"})).await;
 
     let delivered = client
@@ -1383,7 +1383,7 @@ async fn journal_is_append_only_locked_and_sanitized() {
         let url = url.clone();
         let journal = journal.clone();
         tasks.push(tokio::spawn(async move {
-            let mut client = Harness::spawn(&url, &journal, Some(TOKEN)).await;
+            let mut client = Harness::spawn(&url, &journal, Some(TOKEN));
             let alias = format!("a{index}");
             client
                 .ok(
@@ -1424,7 +1424,7 @@ async fn journal_is_append_only_locked_and_sanitized() {
         Some("Bearer TOKENSECRET-XYZ")
     );
 
-    let mut client = Harness::spawn(&url, &journal, Some(TOKEN)).await;
+    let mut client = Harness::spawn(&url, &journal, Some(TOKEN));
     client.ok("workspace_use", json!({"workspace": "a0"})).await;
     let grown = std::fs::read_to_string(&journal).expect("journal grown");
     assert!(grown.starts_with(&text), "journal is append-only");
