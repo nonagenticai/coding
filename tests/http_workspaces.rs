@@ -2444,3 +2444,70 @@ async fn symbols_names_unsupported_language() {
     assert!(languages.contains(&"Ruby"), "{languages:?}");
     db.finish().await;
 }
+
+/// Cross-lane: symlinks survive revision history and restore-to-revision (migration 0010 mode
+/// 120000 is accepted by the `workspace_revision_files` manifest constraint).
+#[tokio::test]
+async fn symlink_revision_round_trip_preserves_mode_and_target() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let mut tree = coding::workspace::Tree::new();
+    tree.insert(
+        "target.txt".to_owned(),
+        coding::workspace::TreeFile::regular(b"hello\n".to_vec(), false),
+    );
+    tree.insert(
+        "link.txt".to_owned(),
+        coding::workspace::TreeFile::link("target.txt"),
+    );
+    let workspace = coding::workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        coding::workspace_store::NewWorkspaceBase {
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
+        },
+        &tree,
+    )
+    .await
+    .expect("create workspace");
+    let id = workspace.id;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [{"op": "delete", "path": "target.txt"}]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/restore",
+        json!({"id": id, "revision": 0}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let restored = body_json(resp).await;
+    assert_eq!(restored["changed"], true, "{restored}");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "paths": ["target.txt", "link.txt"]}),
+    )
+    .await;
+    let body = body_json(resp).await;
+    let link = body["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .find(|file| file["path"] == "link.txt")
+        .expect("link.txt read");
+    assert_eq!(link["symlink"], true, "{body}");
+    assert_eq!(link["text"], "target.txt", "{body}");
+    db.finish().await;
+}

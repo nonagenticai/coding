@@ -840,6 +840,7 @@ async fn moved_base_refuses() {
         TreeFile {
             data: b"a\n".to_vec(),
             executable: false,
+
             symlink: false,
         },
     )]
@@ -927,6 +928,7 @@ async fn prune_deletes_only_base_paths() {
             TreeFile {
                 data: b"tracked\n".to_vec(),
                 executable: false,
+
                 symlink: false,
             },
         ),
@@ -935,6 +937,7 @@ async fn prune_deletes_only_base_paths() {
             TreeFile {
                 data: b"keep\n".to_vec(),
                 executable: false,
+
                 symlink: false,
             },
         ),
@@ -1024,6 +1027,7 @@ async fn multi_root_outputs_deliver_per_repo() {
         TreeFile {
             data: b"[package]\nname = \"target\"\n".to_vec(),
             executable: false,
+
             symlink: false,
         },
     )]
@@ -1049,6 +1053,7 @@ async fn multi_root_outputs_deliver_per_repo() {
             TreeFile {
                 data: b"x = 1\n".to_vec(),
                 executable: false,
+
                 symlink: false,
             },
         )]

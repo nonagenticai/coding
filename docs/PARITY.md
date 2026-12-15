@@ -131,7 +131,7 @@ Status legend: **ported** = a job kind does the work; **partial** = job kind exi
 
 | Family | Rust status | Verdict |
 |---|---|---|
-| Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build` kinds with `rust`/`python` profiles | **ported** |
+| Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build` kinds with `rust`/`python`/`js`/`go`/`c` profiles | **ported** |
 | Results store/history/archive, orchestration suites and plans | **absent** | **drop** — conveyor's flow records job ids; `GET /api/jobs/{id}` + events is the durable record |
 | AI test insights (`/api/tests/ai/*`, 26 routes) | **absent** | **drop** |
 | Parity harness (`/api/parity/*`: openapi, schema, behaviour, perf) | **partial** — `parity_openapi` implemented (`src/parity.rs`); `parity_schema`, `parity_behaviour`, `parity_perf` are **stubs** | **fix** — backlog item 1 |

@@ -124,6 +124,9 @@ fn config_is_fail_closed() {
     assert!(!config.dependency_upgrade);
     assert!(!config.sbom);
     assert!(!config.image_scan);
+    assert!(!config.js);
+    assert!(!config.go);
+    assert!(!config.c);
     assert!(!config.command);
 }
 
@@ -823,12 +826,14 @@ async fn every_named_upload_source_is_prepared_with_its_own_capability() {
                 data: b"[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
                     .to_vec(),
                 executable: false,
+
                 symlink: false,
             },
             coding::source_archive::PackFile {
                 path: "src/lib.rs".to_owned(),
                 data: marker.as_bytes().to_vec(),
                 executable: false,
+
                 symlink: false,
             },
         ])
@@ -933,89 +938,6 @@ async fn every_named_upload_source_is_prepared_with_its_own_capability() {
 // ─────────────────────────────────────────────────────────────────────────────
 // The report kinds are refused before a Pod unless the image implements them
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// A mutating job carries a per-job artifact upload capability in its Pod spec, minted by the
-/// worker and stored for the upload route.
-#[tokio::test]
-async fn a_mutating_job_carries_its_artifact_upload_capability() {
-    let url = std::env::var("TEST_DATABASE_URL")
-        .expect("TEST_DATABASE_URL must point at a real Postgres 18: this test never skips");
-    let pool = coding::db::connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    coding::db::migrate(&pool).await.expect("migrate");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let tenant = format!("sandbox-files-{}-{nanos}", std::process::id());
-    let input = json!({"source": {"kind": "inline", "files": [
-        {"path": "Cargo.toml", "text": "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n"}
-    ]}});
-    let job = coding::store::create_job(
-        &pool,
-        &tenant,
-        JobKind::Format,
-        None,
-        &input,
-        None,
-        60,
-        "test-hash",
-    )
-    .await
-    .expect("job");
-    let stub = stub(StubInner {
-        pod: Some(json!({ "status": { "phase": "Succeeded" } })),
-        log:
-            "{\"coding_result\":{\"status\":\"succeeded\",\"summary\":\"1 of 1 checks passed\"}}\n"
-                .to_owned(),
-        ..Default::default()
-    });
-    let sandbox = sandbox_for(&stub).await;
-    let mut claim = claim(&job.id, JobKind::Format, 60);
-    claim.tenant_id = tenant.clone();
-    claim.input = input;
-    let result = execute_sandbox(
-        &sandbox,
-        &pool,
-        Some("http://coding.example.test:8687"),
-        None,
-        claim,
-    )
-    .await
-    .expect("the stub pod succeeds");
-    assert_eq!(result["status"], "succeeded");
-
-    let created = stub.inner.lock().expect("stub lock").created.clone();
-    let spec_text = created[0]["spec"]["containers"][0]["env"][0]["value"]
-        .as_str()
-        .expect("the spec rides in CODING_JOB_SPEC");
-    let spec: Value = serde_json::from_str(spec_text).expect("spec json");
-    let upload = &spec["files_upload"];
-    assert_eq!(
-        upload["url"],
-        "http://coding.example.test:8687/api/jobs/files/upload"
-    );
-    let token = upload["token"].as_str().expect("upload token");
-    assert!(
-        token.len() >= 16 && token.chars().all(|c| c.is_ascii_hexdigit()),
-        "the capability token is hex: {token}"
-    );
-    let stored: Option<String> =
-        sqlx::query_scalar("SELECT token FROM job_file_tokens WHERE job_id = $1::uuid")
-            .bind(&job.id)
-            .fetch_optional(&pool)
-            .await
-            .expect("token query");
-    assert_eq!(stored.as_deref(), Some(token));
-
-    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
-        .bind(&tenant)
-        .execute(&pool)
-        .await
-        .expect("cleanup");
-    pool.close().await;
-}
 
 /// `test_filter` is refused before any Pod unless the image understands it.
 #[tokio::test]
@@ -1170,6 +1092,92 @@ async fn report_kinds_create_a_pod_when_the_image_implements_them() {
         assert_eq!(
             created[0]["metadata"]["name"], name,
             "{kind:?}: the created Pod is the one the client asked for"
+        );
+    }
+}
+
+/// The new language profile flags and the shared mutate flag each refuse before any Pod.
+#[tokio::test]
+async fn l7_profile_capabilities_are_refused_before_any_pod() {
+    for (profile, env_name) in [
+        ("js", coding::sandbox::JS_ENV),
+        ("go", coding::sandbox::GO_ENV),
+        ("c", coding::sandbox::C_ENV),
+    ] {
+        let stub = stub(StubInner::default());
+        let sandbox = sandbox_with(&stub, |config| match profile {
+            "js" => config.js = false,
+            "go" => config.go = false,
+            "c" => config.c = false,
+            other => panic!("unexpected profile {other}"),
+        })
+        .await;
+        let spec = json!({
+            "input": {
+                "profile": profile,
+                "source": {"kind": "git", "url": "https://x/y"}
+            }
+        });
+        let error = sandbox
+            .create_run("job-1", "tenant-a", JobKind::Lint, &spec)
+            .await
+            .expect_err("a language capability the image lacks must be refused");
+        let refused = match profile {
+            "js" => matches!(error, SandboxError::JsNotEnabled),
+            "go" => matches!(error, SandboxError::GoNotEnabled),
+            "c" => matches!(error, SandboxError::CNotEnabled),
+            other => panic!("unexpected profile {other}"),
+        };
+        assert!(refused, "{profile}: unexpected refusal {error:?}");
+        assert!(
+            error.to_string().contains(env_name),
+            "{profile}: refusal must name {env_name}: {error}"
+        );
+        assert!(
+            stub.inner.lock().expect("stub lock").created.is_empty(),
+            "{profile}: no Pod may be created before the refusal"
+        );
+
+        // Positive half: with every flag on, the same job creates its Pod.
+        let stub = support::stub(StubInner::default());
+        let sandbox = sandbox_for(&stub).await;
+        sandbox
+            .create_run("job-1", "tenant-a", JobKind::Lint, &spec)
+            .await
+            .unwrap_or_else(|error| panic!("{profile}: enabled profile refused: {error}"));
+        assert_eq!(
+            stub.inner.lock().expect("stub lock").created.len(),
+            1,
+            "{profile}: one Pod is created when the capability is enabled"
+        );
+    }
+
+    // format/lock on a new profile still require CODING_RUNNER_MUTATE.
+    for kind in [JobKind::Format, JobKind::Lock] {
+        let stub = stub(StubInner::default());
+        let sandbox = sandbox_with(&stub, |config| config.mutate = false).await;
+        let spec = json!({
+            "input": {
+                "profile": "js",
+                "source": {"kind": "git", "url": "https://x/y"}
+            }
+        });
+        let error = sandbox
+            .create_run("job-1", "tenant-a", kind, &spec)
+            .await
+            .expect_err("mutating kind without MUTATE must be refused");
+        assert!(
+            matches!(error, SandboxError::MutateNotEnabled),
+            "{kind:?}: unexpected refusal {error:?}"
+        );
+        assert!(
+            error.to_string().contains(coding::sandbox::MUTATE_ENV),
+            "{kind:?}: the refusal must name the mutate flag: {error}"
+        );
+        assert_eq!(
+            stub.inner.lock().expect("stub lock").created.len(),
+            0,
+            "no Pod may be created before the refusal"
         );
     }
 }

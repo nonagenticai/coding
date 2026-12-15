@@ -85,6 +85,8 @@ async fn openapi_documents_the_job_contract() {
         ("/api/jobs/{id}", "get"),
         ("/api/jobs/{id}/cancel", "post"),
         ("/api/jobs/{id}/events", "get"),
+        ("/api/jobs/list", "post"),
+        ("/api/jobs/files", "post"),
         ("/api/jobs/cancel", "post"),
         ("/api/jobs/events", "post"),
         ("/api/sources", "post"),

@@ -7,19 +7,26 @@
 #   /tmp/cargo   CARGO_HOME                            (must be writable for the registry cache)
 #   /tmp/uv-cache  uv's cache                          (set by coding-runner for Python steps)
 #
-# Two profiles share this image, chosen per job by `coding-runner`:
+# Five profiles share this image, chosen per job by `coding-runner`:
 #   rust    cargo fmt / clippy / build / test (the Rust toolchain below)
 #   python  uv lock / sync, ruff, ty, pytest  (uv + one CPython, installed read-only below)
+#   js      bun, npm or pnpm (lockfile-selected) + the pinned Node.js runtime
+#   go      gofmt / go vet / go build / go test (the pinned Go toolchain)
+#   c       cmake / ctest or make + clang-format (C/C++)
 #
-# No docker, no container runtime, no cluster client: this image runs the fixed check plans and
-# the bounded `command` allowlist (cargo, rustc, rustfmt, uv, ruff, python, pytest, node, bun,
-# npm, pnpm, go, cmake, make, ctest, clang-format, sqlx) on behalf of one job. Its own
-# dependencies are installed from Debian, rustup, python-build-standalone and pinned tool
-# releases; the job's crates and wheels come from crates.io and pypi.org over the sandbox's
-# HTTPS egress.
+# No docker, no container runtime, no cluster client: this image only runs cargo, rustfmt,
+# clippy, uv, ruff, ty, pytest, node/npm/pnpm/bun, go/gofmt, cmake/ctest/make/clang-format and git
+# on behalf of one job. Its own dependencies are installed from Debian, rustup, pinned official
+# images and pinned release packages; the job's dependencies come from their public registries
+# over the sandbox's HTTPS egress.
 #
 # RUST_TOOLCHAIN must equal rust-toolchain.toml and the control-plane Dockerfile.
 ARG RUST_TOOLCHAIN=1.100.0
+# Pinned language toolchains for the js, go and c profiles.
+ARG NODE_VERSION=22.12.0
+ARG PNPM_VERSION=9.15.3
+ARG BUN_VERSION=1.1.38
+ARG GO_VERSION=1.23.4
 
 FROM debian:12-slim AS build
 ARG RUST_TOOLCHAIN
@@ -191,9 +198,17 @@ RUN apt-get update \
     && tar -xzf /tmp/semgrep-rules.tar.gz --strip-components=1 -C /out/semgrep-rules
 
 
-# bun: the JavaScript runtime/toolchain for bounded command jobs. Copied as a single binary so
-# the runtime stage carries no install script or extra base layer.
-FROM oven/bun:1 AS bun
+# node + npm from the official image; pnpm installed at this build's pinned version.
+FROM node:${NODE_VERSION}-bookworm-slim AS node-tools
+ARG PNPM_VERSION
+RUN npm install -g pnpm@${PNPM_VERSION} \
+    && npm cache clean --force
+
+# bun release, pinned by version tag.
+FROM oven/bun:${BUN_VERSION} AS bun
+
+# Go toolchain (go and gofmt), pinned by version tag.
+FROM golang:${GO_VERSION}-bookworm AS go
 
 # The runtime stage is `postgres:19` because the runner starts a throwaway Postgres 19 from it
 # (src/runner/postgres.rs). It has to be THIS base: those binaries are built for the image's
@@ -207,16 +222,10 @@ ARG RUST_TOOLCHAIN
 # redis-server: the throwaway Redis the runner starts for a test step (src/runner/redis.rs);
 # the estate's harnesses fail closed without TEST_REDIS_URL/REDIS_URL, and a kata Pod has no docker.
 # hadolint ignore=DL3008
-# clang-format/golang-go/nodejs/npm/build-essential: the bounded `command` toolchains (go, node,
-# npm, cmake, make, ctest, clang-format). pnpm is pinned through npm; bun and sqlx come from
-# their own stages.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates clang-format cmake git golang-go nodejs npm \
-        perl pkg-config redis-server \
+        build-essential ca-certificates clang-format cmake git perl pkg-config redis-server \
     && rm -rf /var/lib/apt/lists/* \
-    && npm install -g pnpm@9.15.0 \
-    && npm cache clean --force \
     && groupadd --system --gid 65532 app \
     && useradd --system --uid 65532 --gid 65532 --home-dir /tmp --create-home app
 
@@ -226,8 +235,9 @@ RUN apt-get update \
 ENV RUSTUP_HOME=/opt/rustup \
     CARGO_HOME=/tmp/cargo \
     CARGO_NET_GIT_FETCH_WITH_CLI=true \
+    GOTOOLCHAIN=local \
     RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN} \
-    PATH=/opt/cargo/bin:/usr/local/bin:/usr/lib/postgresql/19/bin:/usr/bin:/bin
+    PATH=/opt/cargo/bin:/usr/local/bin:/usr/local/go/bin:/usr/lib/postgresql/19/bin:/usr/bin:/bin
 
 COPY --from=build /opt/rustup /opt/rustup
 # Runtime CARGO_HOME is /tmp/cargo, so the build stage's registry cache is dead weight here; the
@@ -235,7 +245,6 @@ COPY --from=build /opt/rustup /opt/rustup
 COPY --from=build /opt/cargo/bin /opt/cargo/bin
 COPY --from=build /out/coding-runner /usr/local/bin/coding-runner
 COPY --from=build /out/sqlx-bin /usr/local/bin/sqlx
-COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 # The compilation cache's client. Its endpoint and credentials arrive per job, never from here.
 COPY --from=sccache /out/sccache /usr/local/bin/sccache
 COPY --from=nextest /out/cargo-nextest /usr/local/bin/cargo-nextest
@@ -244,6 +253,16 @@ COPY --from=cargo-audit /out/cargo-audit /usr/local/bin/cargo-audit
 COPY --from=trivy /out/trivy /usr/local/bin/trivy
 COPY --from=syft /out/syft /usr/local/bin/syft
 COPY --from=semgrep-rules /out/semgrep-rules /opt/semgrep-rules
+
+# JavaScript/TypeScript toolchain for the js profile: node + npm + pinned pnpm + bun.
+COPY --from=node-tools /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-tools /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && ln -sf ../lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+# Go toolchain for the go profile (go + gofmt).
+COPY --from=go /usr/local/go /usr/local/go
 
 # The Python profile's toolchain: uv (the public archetype's version) and the CPythons it manages.
 # 3.14 is the runner's own (the analyzers and the audit venv run under it); 3.12 serves a target
@@ -290,6 +309,15 @@ COPY images/runner/betterleaks-fleet.toml /opt/betterleaks/fleet.toml
 # discovers the missing binary mid-job reports a setup error for a plan that never ran.
 RUN /opt/cargo/bin/rustc --version \
     && /opt/cargo/bin/cargo --version \
+    && node --version \
+    && npm --version \
+    && pnpm --version \
+    && bun --version \
+    && go version \
+    && test -x /usr/local/go/bin/gofmt \
+    && cmake --version \
+    && ctest --version \
+    && clang-format --version \
     && /opt/cargo/bin/cargo fmt --version \
     && /opt/cargo/bin/cargo clippy --version \
     && uv --version \
@@ -297,15 +325,7 @@ RUN /opt/cargo/bin/rustc --version \
     && python3 --version \
     && pytest --version \
     && ruff --version \
-    && node --version \
-    && npm --version \
-    && pnpm --version \
-    && bun --version \
-    && go version \
-    && cmake --version \
     && make --version \
-    && ctest --version \
-    && clang-format --version \
     && sqlx --version \
     && uv python find 3.14 \
     && uv python find 3.12 \

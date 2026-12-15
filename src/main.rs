@@ -99,7 +99,8 @@ struct CheckCmd {
     #[arg(long, value_enum, value_delimiter = ',')]
     gates: Vec<KindArg>,
     /// The toolchain profile to run. `auto` reads the packed tree: Cargo.toml + Cargo.lock is
-    /// rust; pyproject.toml + uv.lock is python.
+    /// rust; pyproject.toml + uv.lock is python; package.json/tsconfig.json is js; go.mod is go;
+    /// CMakeLists.txt/Makefile is c.
     #[arg(long, value_enum, default_value_t = client::ProfileArg::Auto)]
     profile: client::ProfileArg,
     /// Which snapshot to check: the working tree (default), the index (what a commit would

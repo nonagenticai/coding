@@ -383,7 +383,169 @@ async fn evaluate_trials_edits_without_mutating_the_workspace() {
     db.finish().await;
 }
 
-#[allow(clippy::too_many_lines)] // reason: accept/stale matrix for check and evaluate revision pins.
+#[test]
+fn git_blob_sha_matches_git_for_an_empty_and_a_known_file() {
+    // sha1("blob 0\0") = e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 (git's empty blob).
+    // These values are the same helper deliver.rs uses; keeping the formula pinned here stops a
+    // dependency bump from silently changing which files look "unchanged".
+    assert_eq!(
+        coding::deliver::git_blob_sha1(b""),
+        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    );
+    assert_eq!(
+        coding::deliver::git_blob_sha1(b"hello\n"),
+        "ce013625030ba8dba906f756967f9e9ca394464a"
+    );
+}
+
+#[tokio::test]
+async fn evaluate_multi_slice_runs_the_selected_kind_without_mutating() {
+    let db = TestDb::new().await;
+    let ws_tree = tree(&[
+        ("Cargo.toml", "[package]\nname = \"x\"\n"),
+        ("src/lib.rs", "pub fn f() -> i32 { 1 }\n"),
+        (
+            "sources/billing/pyproject.toml",
+            "[project]\nname = \"billing\"\n",
+        ),
+        (
+            "sources/billing/app.py",
+            "def test_ok():\n    assert True\n",
+        ),
+    ]);
+    let base = NewWorkspaceBase {
+        kind: "empty",
+        repo: None,
+        git_ref: None,
+        commit: None,
+    };
+    let workspace = workspace_store::create(&db.pool, TENANT, None, base, &ws_tree)
+        .await
+        .expect("create workspace");
+    let stub = succeeded_stub();
+    let sandbox = sandbox_for(&stub).await;
+    let executor = worker::sandbox_executor(
+        sandbox,
+        db.pool.clone(),
+        Some("http://api.test".to_owned()),
+        None,
+    );
+    let id = enqueue(
+        &db.pool,
+        JobKind::Evaluate,
+        json!({
+            "sources": [
+                {"name": "target", "profile": "rust", "source": {"kind": "workspace", "id": workspace.id}},
+                {"name": "billing", "profile": "python", "root": "sources/billing", "source": {"kind": "workspace", "id": workspace.id}}
+            ],
+            "evaluate": {
+                "target": "target",
+                "kind": "test",
+                "expected_revision": 1,
+                "changes": [{
+                    "op": "edit",
+                    "path": "src/lib.rs",
+                    "old_text": "1",
+                    "new_text": "2"
+                }]
+            }
+        }),
+    )
+    .await;
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(15)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert_eq!(status, "succeeded", "{result:?}");
+    let result = result.expect("result");
+    assert_eq!(result["diff"]["files_changed"], 1);
+    assert_eq!(result["workspaces"].as_array().unwrap().len(), 1);
+    let spec = first_pod_spec(&stub);
+    assert_eq!(spec["kind"], "test");
+    let sources = spec["input"]["sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0]["source"]["kind"], "upload");
+    assert_eq!(sources[1]["source"]["kind"], "upload");
+    assert_eq!(sources[0]["source"]["id"], sources[1]["source"]["id"]);
+    assert_eq!(sources[1]["root"], "sources/billing");
+    assert!(spec["input"].get("evaluate").is_none(), "{spec}");
+    let (meta, current) = workspace_store::load_snapshot(&db.pool, TENANT, &workspace.id)
+        .await
+        .expect("snapshot");
+    assert_eq!(meta.revision, 1);
+    assert_eq!(current["src/lib.rs"].data, b"pub fn f() -> i32 { 1 }\n");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn l7_evaluate_detects_new_profiles() {
+    let db = TestDb::new().await;
+    for (expected, files) in [
+        (
+            "js",
+            &[
+                ("package.json", "{\"name\":\"x\"}\n"),
+                ("app.js", "export const x = 1;\n"),
+            ][..],
+        ),
+        (
+            "go",
+            &[
+                ("go.mod", "module example/p\n"),
+                ("main.go", "package main\n"),
+            ][..],
+        ),
+        (
+            "c",
+            &[
+                ("CMakeLists.txt", "project(x C)\n"),
+                ("main.c", "int main(void) { return 0; }\n"),
+            ][..],
+        ),
+    ] {
+        let ws_tree = tree(files);
+        let base = NewWorkspaceBase {
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
+        };
+        let workspace = workspace_store::create(&db.pool, TENANT, None, base, &ws_tree)
+            .await
+            .expect("create workspace");
+        let stub = succeeded_stub();
+        let sandbox = sandbox_for(&stub).await;
+        let executor = worker::sandbox_executor(
+            sandbox,
+            db.pool.clone(),
+            Some("http://api.test".to_owned()),
+            None,
+        );
+        let id = enqueue(
+            &db.pool,
+            JobKind::Evaluate,
+            json!({
+                "source": {"kind": "workspace", "id": workspace.id},
+                "evaluate": {"changes": []}
+            }),
+        )
+        .await;
+        let (handle, stop) = spawn_worker(&db.pool, executor);
+        let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(15)).await;
+        let _ = stop.send(());
+        handle.await.expect("worker").expect("loop");
+        assert_eq!(status, "succeeded", "{expected}: {result:?}");
+        let spec = first_pod_spec(&stub);
+        assert_eq!(spec["kind"], "check");
+        assert_eq!(
+            spec["input"]["profile"], expected,
+            "evaluate must detect {expected}: {spec}"
+        );
+    }
+    db.finish().await;
+}
+
+#[allow(clippy::too_many_lines)] // reason: one end-to-end revision pin journey.
 #[tokio::test]
 async fn workspace_source_revision_pin_accepts_current_and_refuses_stale() {
     let db = TestDb::new().await;
@@ -600,100 +762,6 @@ async fn workspace_source_revision_pin_accepts_current_and_refuses_stale() {
     assert_eq!(sources[0]["source"]["kind"], "upload");
     assert_eq!(sources[1]["source"]["kind"], "upload");
 
-    db.finish().await;
-}
-
-#[test]
-fn git_blob_sha_matches_git_for_an_empty_and_a_known_file() {
-    // sha1("blob 0\0") = e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 (git's empty blob).
-    // These values are the same helper deliver.rs uses; keeping the formula pinned here stops a
-    // dependency bump from silently changing which files look "unchanged".
-    assert_eq!(
-        coding::deliver::git_blob_sha1(b""),
-        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
-    );
-    assert_eq!(
-        coding::deliver::git_blob_sha1(b"hello\n"),
-        "ce013625030ba8dba906f756967f9e9ca394464a"
-    );
-}
-
-#[tokio::test]
-async fn evaluate_multi_slice_runs_the_selected_kind_without_mutating() {
-    let db = TestDb::new().await;
-    let ws_tree = tree(&[
-        ("Cargo.toml", "[package]\nname = \"x\"\n"),
-        ("src/lib.rs", "pub fn f() -> i32 { 1 }\n"),
-        (
-            "sources/billing/pyproject.toml",
-            "[project]\nname = \"billing\"\n",
-        ),
-        (
-            "sources/billing/app.py",
-            "def test_ok():\n    assert True\n",
-        ),
-    ]);
-    let base = NewWorkspaceBase {
-        kind: "empty",
-        repo: None,
-        git_ref: None,
-        commit: None,
-    };
-    let workspace = workspace_store::create(&db.pool, TENANT, None, base, &ws_tree)
-        .await
-        .expect("create workspace");
-    let stub = succeeded_stub();
-    let sandbox = sandbox_for(&stub).await;
-    let executor = worker::sandbox_executor(
-        sandbox,
-        db.pool.clone(),
-        Some("http://api.test".to_owned()),
-        None,
-    );
-    let id = enqueue(
-        &db.pool,
-        JobKind::Evaluate,
-        json!({
-            "sources": [
-                {"name": "target", "profile": "rust", "source": {"kind": "workspace", "id": workspace.id}},
-                {"name": "billing", "profile": "python", "root": "sources/billing", "source": {"kind": "workspace", "id": workspace.id}}
-            ],
-            "evaluate": {
-                "target": "target",
-                "kind": "test",
-                "expected_revision": 1,
-                "changes": [{
-                    "op": "edit",
-                    "path": "src/lib.rs",
-                    "old_text": "1",
-                    "new_text": "2"
-                }]
-            }
-        }),
-    )
-    .await;
-    let (handle, stop) = spawn_worker(&db.pool, executor);
-    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(15)).await;
-    let _ = stop.send(());
-    handle.await.expect("worker").expect("loop");
-    assert_eq!(status, "succeeded", "{result:?}");
-    let result = result.expect("result");
-    assert_eq!(result["diff"]["files_changed"], 1);
-    assert_eq!(result["workspaces"].as_array().unwrap().len(), 1);
-    let spec = first_pod_spec(&stub);
-    assert_eq!(spec["kind"], "test");
-    let sources = spec["input"]["sources"].as_array().expect("sources");
-    assert_eq!(sources.len(), 2);
-    assert_eq!(sources[0]["source"]["kind"], "upload");
-    assert_eq!(sources[1]["source"]["kind"], "upload");
-    assert_eq!(sources[0]["source"]["id"], sources[1]["source"]["id"]);
-    assert_eq!(sources[1]["root"], "sources/billing");
-    assert!(spec["input"].get("evaluate").is_none(), "{spec}");
-    let (meta, current) = workspace_store::load_snapshot(&db.pool, TENANT, &workspace.id)
-        .await
-        .expect("snapshot");
-    assert_eq!(meta.revision, 1);
-    assert_eq!(current["src/lib.rs"].data, b"pub fn f() -> i32 { 1 }\n");
     db.finish().await;
 }
 

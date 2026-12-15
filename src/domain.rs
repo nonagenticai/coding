@@ -141,6 +141,12 @@ pub enum Profile {
     Rust,
     /// uv: lock/sync, ruff, ty, pytest.
     Python,
+    /// JavaScript/TypeScript: lockfile-selected bun, npm or pnpm scripts.
+    Js,
+    /// Go: gofmt, go vet, go build, go test.
+    Go,
+    /// C/C++: clang-format with cmake/ctest or make.
+    C,
 }
 
 impl Profile {
@@ -150,6 +156,9 @@ impl Profile {
         match self {
             Self::Rust => "rust",
             Self::Python => "python",
+            Self::Js => "js",
+            Self::Go => "go",
+            Self::C => "c",
         }
     }
 
@@ -158,6 +167,9 @@ impl Profile {
         Some(match value {
             "rust" => Self::Rust,
             "python" => Self::Python,
+            "js" => Self::Js,
+            "go" => Self::Go,
+            "c" => Self::C,
             _ => return None,
         })
     }
@@ -168,13 +180,17 @@ impl Profile {
         matches!(self, Self::Rust)
     }
 
-    /// The file whose presence proves the tree is this profile's, checked by the runner against
-    /// the materialised source. A mismatch is reported as `unsupported`, never as a failing check.
+    /// The files any one of which proves the tree is this profile's, checked by the runner
+    /// against the materialised source. A mismatch is reported as `unsupported`, never as a
+    /// failing check.
     #[must_use]
-    pub fn marker_file(self) -> &'static str {
+    pub fn marker_files(self) -> &'static [&'static str] {
         match self {
-            Self::Rust => "Cargo.toml",
-            Self::Python => "pyproject.toml",
+            Self::Rust => &["Cargo.toml"],
+            Self::Python => &["pyproject.toml"],
+            Self::Js => &["package.json", "tsconfig.json"],
+            Self::Go => &["go.mod"],
+            Self::C => &["CMakeLists.txt", "Makefile"],
         }
     }
 }
@@ -444,8 +460,9 @@ pub struct EvaluateSpec {
     /// When set, the evaluation only proceeds if the workspace is still at this revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<i64>,
-    /// Toolchain to evaluate under; when omitted, detected from the tree
-    /// (`Cargo.toml` → rust, else `pyproject.toml` → python, else rust). Single-source form only.
+    /// Toolchain to evaluate under; when omitted, detected from the tree in precedence order
+    /// (`Cargo.toml` → rust, `pyproject.toml` → python, `package.json`/`tsconfig.json` → js,
+    /// `go.mod` → go, `CMakeLists.txt`/`Makefile` → c, else rust). Single-source form only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
     /// Which runnable plan to evaluate with: `check` (default), `test`, `lint` or `build`.

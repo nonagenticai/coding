@@ -481,12 +481,20 @@ async fn prepare_evaluate(
     })
 }
 
-/// Detect a workspace tree's toolchain profile for `evaluate`: `Cargo.toml` wins over Python.
+/// Detect a workspace tree's toolchain profile for `evaluate` in the documented precedence:
+/// Rust (`Cargo.toml`), Python (`pyproject.toml`), JS (`package.json`/`tsconfig.json`), Go
+/// (`go.mod`), C/C++ (`CMakeLists.txt`/`Makefile`), else Rust (the historical default).
 fn detect_profile(tree: &Tree) -> Profile {
     if tree.contains_key("Cargo.toml") {
         Profile::Rust
     } else if tree.contains_key("pyproject.toml") {
         Profile::Python
+    } else if tree.contains_key("package.json") || tree.contains_key("tsconfig.json") {
+        Profile::Js
+    } else if tree.contains_key("go.mod") {
+        Profile::Go
+    } else if tree.contains_key("CMakeLists.txt") || tree.contains_key("Makefile") {
+        Profile::C
     } else {
         Profile::Rust
     }
@@ -1030,7 +1038,10 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::CommandNotEnabled
         | SandboxError::TestFilterNotEnabled
         | SandboxError::OptionsNotEnabled
-        | SandboxError::RootsNotEnabled => ("sandbox_not_configured", false),
+        | SandboxError::RootsNotEnabled
+        | SandboxError::JsNotEnabled
+        | SandboxError::GoNotEnabled
+        | SandboxError::CNotEnabled => ("sandbox_not_configured", false),
         SandboxError::Manifest(_) | SandboxError::SpecTooLarge { .. } => {
             ("invalid_job_spec", false)
         }
@@ -1679,6 +1690,42 @@ mod tests {
             panic!("non-allowlisted clone is refused");
         };
         assert_eq!(error.code, "source_repo_not_allowed");
+    }
+
+    #[test]
+    fn evaluate_profile_detection_covers_the_language_markers() {
+        let tree = |paths: &[&str]| -> Tree {
+            paths
+                .iter()
+                .map(|path| {
+                    (
+                        (*path).to_owned(),
+                        crate::workspace::TreeFile {
+                            data: Vec::new(),
+                            executable: false,
+                            symlink: false,
+                        },
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(detect_profile(&tree(&["Cargo.toml"])), Profile::Rust);
+        assert_eq!(detect_profile(&tree(&["pyproject.toml"])), Profile::Python);
+        assert_eq!(detect_profile(&tree(&["package.json"])), Profile::Js);
+        assert_eq!(detect_profile(&tree(&["tsconfig.json"])), Profile::Js);
+        assert_eq!(detect_profile(&tree(&["go.mod"])), Profile::Go);
+        assert_eq!(detect_profile(&tree(&["CMakeLists.txt"])), Profile::C);
+        assert_eq!(detect_profile(&tree(&["Makefile"])), Profile::C);
+        assert_eq!(detect_profile(&tree(&["README.md"])), Profile::Rust);
+        // Precedence is stable for multi-toolchain workspace roots.
+        assert_eq!(
+            detect_profile(&tree(&["pyproject.toml", "package.json"])),
+            Profile::Python
+        );
+        assert_eq!(
+            detect_profile(&tree(&["CMakeLists.txt", "go.mod"])),
+            Profile::Go
+        );
     }
 
     #[test]

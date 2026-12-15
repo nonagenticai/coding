@@ -816,7 +816,6 @@ fn tools_with(
         syft: fake_tool(&dir, "syft", "exit 0"),
         trivy: fake_tool(&dir, "trivy", "exit 0"),
         eslint: fake_report(&dir, "eslint", "[]"),
-        go: fake_tool(&dir, "go", "exit 0"),
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("images/runner/betterleaks-fleet.toml")
@@ -824,6 +823,15 @@ fn tools_with(
                 .into_owned()
                 .into_boxed_str(),
         ),
+        bun: "bun",
+        npm: "npm",
+        pnpm: "pnpm",
+        go: fake_tool(&dir, "go", "exit 0"),
+        gofmt: "gofmt",
+        cmake: "cmake",
+        ctest: "ctest",
+        make: "make",
+        clang_format: "clang-format",
     }
 }
 
@@ -1441,7 +1449,6 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
         syft: fake_tool(&dir, "syft", "exit 0"),
         trivy: fake_tool(&dir, "trivy", "exit 0"),
         eslint: fake_report(&dir, "eslint", "[]"),
-        go: fake_tool(&dir, "go", "exit 0"),
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("images/runner/betterleaks-fleet.toml")
@@ -1449,6 +1456,15 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
                 .into_owned()
                 .into_boxed_str(),
         ),
+        bun: "bun",
+        npm: "npm",
+        pnpm: "pnpm",
+        go: "go",
+        gofmt: "gofmt",
+        cmake: "cmake",
+        ctest: "ctest",
+        make: "make",
+        clang_format: "clang-format",
     }
 }
 
@@ -2129,6 +2145,573 @@ async fn dependency_upgrade_apply_uses_the_named_packages_for_python() {
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Failed, "{result:?}");
     assert_eq!(result.files.len(), 0, "{result:?}");
+}
+
+// ── language profiles: js, go, c (L7) ───────────────────────────────────────────────────────
+
+fn log_script(work: &Path, body: &str) -> String {
+    let log = work.join("invocations");
+    format!("printf '%s\\n' \"$*\" >> '{}'\n{body}", log.display())
+}
+
+fn log_lines(work: &Path) -> Vec<String> {
+    std::fs::read_to_string(work.join("invocations"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn language_tools(work: &Path) -> coding::runner::security::Tools {
+    let dir = work.join(".tools");
+    let body = log_script(work, "exit 0");
+    coding::runner::security::Tools {
+        bun: fake_tool(&dir, "bun", &body),
+        npm: fake_tool(&dir, "npm", &body),
+        pnpm: fake_tool(&dir, "pnpm", &body),
+        go: fake_tool(&dir, "go", &body),
+        gofmt: fake_tool(&dir, "gofmt", &body),
+        cmake: fake_tool(&dir, "cmake", &body),
+        ctest: fake_tool(&dir, "ctest", &body),
+        make: fake_tool(&dir, "make", &body),
+        clang_format: fake_tool(&dir, "clang-format", &body),
+        ..coding::runner::security::Tools::default()
+    }
+}
+
+#[tokio::test]
+async fn l7_js_profile_uses_lockfile_toolchain() {
+    for (lockfile, expected_steps, expected_log) in [
+        (
+            "bun.lock",
+            ["bun install", "bun run lint"],
+            ["install --frozen-lockfile", "run lint"],
+        ),
+        (
+            "package-lock.json",
+            ["npm ci", "npm run lint"],
+            ["ci", "run lint"],
+        ),
+        (
+            "pnpm-lock.yaml",
+            ["pnpm install", "pnpm run lint"],
+            ["install --frozen-lockfile", "run lint"],
+        ),
+    ] {
+        let work = WorkDir::new(&format!("js-{lockfile}"));
+        let tools = language_tools(work.source());
+        let source = inline_source(&[("package.json", "{\"name\":\"x\"}\n"), (lockfile, "lock\n")]);
+        let mut request = spec(JobKind::Lint, Some(source));
+        request.input.profile = Profile::Js;
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+        assert_eq!(result.status, Status::Succeeded, "{lockfile}: {result:?}");
+        let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, expected_steps, "{lockfile}");
+        assert_eq!(
+            log_lines(work.source()),
+            expected_log,
+            "{lockfile} picked the wrong package manager"
+        );
+    }
+}
+
+#[tokio::test]
+async fn l7_go_profile_runs_fixed_toolchain_plan() {
+    let work = WorkDir::new("go-plan");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let go_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "test" ]; then
+  echo '{{"Action":"pass","Package":"example/p","Test":"TestOk"}}'
+fi
+exit 0"#,
+        log = log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(&dir, "go", &go_body),
+        gofmt: fake_tool(&dir, "gofmt", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("go.mod", "module example/p\n\ngo 1.23\n"),
+        ("main.go", "package main\n\nfunc main() {}\n"),
+    ]);
+    let mut request = spec(JobKind::Check, Some(source.clone()));
+    request.input.profile = Profile::Go;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["gofmt", "go vet", "go test"]);
+    assert_eq!(
+        log_lines(work.source()),
+        ["-l .", "vet ./...", "test -json ./..."]
+    );
+    let report = result.tests.first().expect("go JSON test report");
+    assert_eq!(report.check, "go test");
+    assert_eq!(report.total, 1);
+    assert_eq!(report.passed, 1);
+
+    let work = WorkDir::new("go-build");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(
+            &dir,
+            "go",
+            &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 0", log.display()),
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = spec(JobKind::Build, Some(source));
+    request.input.profile = Profile::Go;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "go build");
+    assert_eq!(log_lines(work.source()), ["build ./..."]);
+}
+
+#[tokio::test]
+async fn l7_c_profile_runs_cmake_ctest_clang_format() {
+    let work = WorkDir::new("c-cmake");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let ctest_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--output-junit" ]; then
+    printf '%s' '<testsuite name="ctest" tests="2" failures="0"><testcase classname="suite" name="one"/><testcase classname="suite" name="two"/></testsuite>' > "$arg"
+  fi
+  prev="$arg"
+done
+exit 0"#,
+        log = log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        cmake: fake_tool(&dir, "cmake", &log_script(work.source(), "exit 0")),
+        ctest: fake_tool(&dir, "ctest", &ctest_body),
+        clang_format: fake_tool(&dir, "clang-format", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        (
+            "CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.20)\nproject(x C)\n",
+        ),
+        ("main.c", "int main(void) { return 0; }\n"),
+    ]);
+    let mut request = spec(JobKind::Check, Some(source));
+    request.input.profile = Profile::C;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["clang-format", "cmake configure", "cmake build", "ctest"]
+    );
+    let lines = log_lines(work.source());
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(
+        lines[0].starts_with("--dry-run --Werror --style=file --fallback-style=LLVM")
+            && lines[0].ends_with("main.c"),
+        "clang-format argv: {}",
+        lines[0]
+    );
+    assert_eq!(lines[1], "-S . -B .coding-build -DCMAKE_BUILD_TYPE=Debug");
+    assert_eq!(lines[2], "--build .coding-build");
+    assert!(lines[3].starts_with("--test-dir .coding-build --output-on-failure --output-junit"));
+    let report = result.tests.first().expect("ctest JUnit report");
+    assert_eq!(report.check, "ctest");
+    assert_eq!(report.total, 2);
+    assert_eq!(report.passed, 2);
+
+    let work = WorkDir::new("c-make");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let tools = coding::runner::security::Tools {
+        make: fake_tool(
+            &dir,
+            "make",
+            &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 0", log.display()),
+        ),
+        clang_format: fake_tool(&dir, "clang-format", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("Makefile", "all:\n\t@true\n"),
+        ("main.c", "int main(void) { return 0; }\n"),
+    ]);
+    let mut request = spec(JobKind::Check, Some(source));
+    request.input.profile = Profile::C;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["clang-format", "make", "make test"]);
+    assert_eq!(log_lines(work.source())[2], "test");
+}
+
+#[allow(clippy::too_many_lines)] // reason: one fixture matrix over js, go and c mutations.
+#[tokio::test]
+async fn l7_mutating_kinds_cover_new_profiles() {
+    // JS format (bun script) returns the changed source file.
+    let work = WorkDir::new("mutate-js-format");
+    let dir = work.source().join(".tools");
+    let body = "if [ \"$1\" = \"run\" ] && [ \"$2\" = \"format\" ]; then printf 'formatted\\n' > app.js; fi; exit 0";
+    let tools = coding::runner::security::Tools {
+        bun: fake_tool(&dir, "bun", body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("bun.lock", "lock\n"),
+        ("app.js", "const x=1\n"),
+    ]);
+    let mut request = spec(JobKind::Format, Some(source));
+    request.input.profile = Profile::Js;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "format");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "app.js");
+    assert_eq!(
+        result.files[0].sha256,
+        coding::workspace::sha256_hex(b"formatted\n")
+    );
+
+    // JS lock (pnpm) returns the updated lockfile.
+    let work = WorkDir::new("mutate-js-lock");
+    let dir = work.source().join(".tools");
+    let body =
+        "if [ \"$1\" = \"install\" ]; then printf 'updated-lock\\n' > pnpm-lock.yaml; fi; exit 0";
+    let tools = coding::runner::security::Tools {
+        pnpm: fake_tool(&dir, "pnpm", body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("pnpm-lock.yaml", "old-lock\n"),
+    ]);
+    let mut request = spec(JobKind::Lock, Some(source));
+    request.input.profile = Profile::Js;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "pnpm-lock.yaml");
+
+    // Go format rewrites with gofmt -w; Go lock rewrites go.sum with go mod tidy.
+    let work = WorkDir::new("mutate-go-format");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        gofmt: fake_tool(
+            &dir,
+            "gofmt",
+            "if [ \"$1\" = \"-w\" ]; then printf 'package main\\n' > main.go; fi; exit 0",
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("go.mod", "module example/p\n"),
+        ("main.go", "package   main\n"),
+    ]);
+    let mut request = spec(JobKind::Format, Some(source));
+    request.input.profile = Profile::Go;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "main.go");
+
+    let work = WorkDir::new("mutate-go-lock");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(
+            &dir,
+            "go",
+            "if [ \"$1\" = \"mod\" ] && [ \"$2\" = \"tidy\" ]; then printf 'new-sum\\n' > go.sum; fi; exit 0",
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[("go.mod", "module example/p\n"), ("go.sum", "old-sum\n")]);
+    let mut request = spec(JobKind::Lock, Some(source));
+    request.input.profile = Profile::Go;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "go.sum");
+
+    // C format runs clang-format -i over discovered sources; lock is unsupported.
+    let work = WorkDir::new("mutate-c-format");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        clang_format: fake_tool(
+            &dir,
+            "clang-format",
+            "if [ \"$1\" = \"-i\" ]; then printf 'int main(void){return 0;}\\n' > main.c; fi; exit 0",
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("CMakeLists.txt", "project(x C)\n"),
+        ("main.c", "int main( void ) { return 0; }\n"),
+    ]);
+    let mut request = spec(JobKind::Format, Some(source.clone()));
+    request.input.profile = Profile::C;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "main.c");
+
+    let mut request = spec(JobKind::Lock, Some(source));
+    request.input.profile = Profile::C;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert_eq!(result.files.len(), 0, "{result:?}");
+    assert!(result.summary.contains("C/C++"), "{}", result.summary);
+}
+
+#[tokio::test]
+async fn l7_missing_markers_and_unsupported_kinds() {
+    let work = WorkDir::new("l7-missing-go-marker");
+    let tools = language_tools(work.source());
+    let mut request = spec(
+        JobKind::Lint,
+        Some(inline_source(&[("README.md", "hello\n")])),
+    );
+    request.input.profile = Profile::Go;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(result.summary.contains("go.mod"), "{}", result.summary);
+    assert_eq!(result.checks.len(), 0, "{result:?}");
+    assert!(log_lines(work.source()).is_empty(), "no step may run");
+
+    let work = WorkDir::new("l7-missing-c-marker");
+    let tools = language_tools(work.source());
+    let mut request = spec(
+        JobKind::Lint,
+        Some(inline_source(&[("main.c", "int main(void){return 0;}\n")])),
+    );
+    request.input.profile = Profile::C;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains("CMakeLists.txt") && result.summary.contains("Makefile"),
+        "{}",
+        result.summary
+    );
+
+    // tsconfig.json alone is a valid JS marker; no lockfile selects npm by default.
+    let work = WorkDir::new("l7-tsconfig-marker");
+    let tools = language_tools(work.source());
+    let mut request = spec(
+        JobKind::Lint,
+        Some(inline_source(&[
+            ("tsconfig.json", "{}\n"),
+            ("app.ts", "export const x = 1;\n"),
+        ])),
+    );
+    request.input.profile = Profile::Js;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["npm ci", "npm run lint"]);
+}
+
+#[allow(clippy::too_many_lines)] // reason: one fixture matrix over Go, bun and ctest reports.
+#[tokio::test]
+async fn l7_structured_test_failures_are_parsed() {
+    // Go test JSON: pass, fail (with output), skip.
+    let work = WorkDir::new("l7-go-json-fail");
+    let dir = work.source().join(".tools");
+    let go_body = r#"if [ "$1" = "test" ]; then
+  printf '%s\n' '{"Action":"output","Package":"example/p","Test":"TestBad","Output":"boom\n"}'
+  printf '%s\n' '{"Action":"pass","Package":"example/p","Test":"TestOk"}'
+  printf '%s\n' '{"Action":"fail","Package":"example/p","Test":"TestBad"}'
+  printf '%s\n' '{"Action":"skip","Package":"example/p","Test":"TestSkip"}'
+  exit 1
+fi
+exit 0"#;
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(&dir, "go", go_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("go.mod", "module example/p\n"),
+        ("p_test.go", "package p\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Go;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let report = result.tests.first().expect("go report");
+    assert_eq!(report.check, "go test");
+    assert_eq!(report.total, 3);
+    assert_eq!(report.passed, 1);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(report.failures[0].name, "example/p::TestBad");
+    assert!(report.failures[0].message.contains("boom"));
+
+    // Malformed Go JSON is a check reason, not a panic or invented pass.
+    let work = WorkDir::new("l7-go-json-bad");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(
+            &dir,
+            "go",
+            "if [ \"$1\" = \"test\" ]; then echo 'not json'; exit 1; fi; exit 0",
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = spec(
+        JobKind::Test,
+        Some(inline_source(&[
+            ("go.mod", "module example/p\n"),
+            ("p_test.go", "package p\n"),
+        ])),
+    );
+    request.input.profile = Profile::Go;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    assert_eq!(result.tests.len(), 0, "{result:?}");
+    let reason = result.checks[0].reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("Go test JSON could not be parsed"),
+        "{reason}"
+    );
+
+    // Bun JUnit failure report.
+    let work = WorkDir::new("l7-bun-junit-fail");
+    let dir = work.source().join(".tools");
+    let bun_body = r#"if [ "$1" = "test" ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      --reporter-outfile=*)
+        out="${arg#--reporter-outfile=}"
+        printf '%s' '<testsuite name="bun" tests="3" failures="1" skipped="1"><testcase classname="tests" name="ok"/><testcase classname="tests" name="bad"><failure message="expected 1">expected 1</failure></testcase><testcase classname="tests" name="skip"><skipped/></testcase></testsuite>' > "$out"
+        ;;
+    esac
+  done
+  exit 1
+fi
+exit 0"#;
+    let tools = coding::runner::security::Tools {
+        bun: fake_tool(&dir, "bun", bun_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("bun.lock", "lock\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Js;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let report = result
+        .tests
+        .iter()
+        .find(|report| report.check == "bun test")
+        .expect("bun report");
+    assert_eq!(report.total, 3);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(report.failures[0].name, "tests::bad");
+    assert!(report.failures[0].message.contains("expected 1"));
+
+    // ctest JUnit failure report.
+    let work = WorkDir::new("l7-ctest-fail");
+    let dir = work.source().join(".tools");
+    let ctest_body = r#"prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--output-junit" ]; then
+    printf '%s' '<testsuite name="ctest" tests="1" failures="1"><testcase classname="suite" name="bad"><failure message="assert">assert</failure></testcase></testsuite>' > "$arg"
+  fi
+  prev="$arg"
+done
+exit 8"#;
+    let tools = coding::runner::security::Tools {
+        cmake: fake_tool(&dir, "cmake", "exit 0"),
+        ctest: fake_tool(&dir, "ctest", ctest_body),
+        clang_format: fake_tool(&dir, "clang-format", "exit 0"),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("CMakeLists.txt", "project(x C)\n"),
+        ("main.c", "int main(void){return 0;}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::C;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let report = result.tests.first().expect("ctest report");
+    assert_eq!(report.check, "ctest");
+    assert_eq!(report.total, 1);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.failures[0].name, "suite::bad");
+}
+
+#[test]
+fn l7_runner_image_pins_language_toolchains() {
+    let dockerfile = include_str!("../images/runner/Dockerfile");
+    for needle in [
+        "ARG NODE_VERSION=22.12.0",
+        "ARG PNPM_VERSION=9.15.3",
+        "ARG BUN_VERSION=1.1.38",
+        "ARG GO_VERSION=1.23.4",
+        "FROM node:${NODE_VERSION}-bookworm-slim AS node-tools",
+        "FROM oven/bun:${BUN_VERSION} AS bun",
+        "FROM golang:${GO_VERSION}-bookworm AS go",
+        "clang-format",
+        "cmake",
+        "ctest",
+        "node --version",
+        "npm --version",
+        "pnpm --version",
+        "bun --version",
+        "go version",
+        "cmake --version",
+        "clang-format --version",
+    ] {
+        assert!(
+            dockerfile.contains(needle),
+            "runner Dockerfile must pin/smoke-test {needle:?}"
+        );
+    }
+    let architecture = include_str!("../docs/ARCHITECTURE.md");
+    for needle in [
+        "`js`",
+        "`go`",
+        "`c`",
+        "CODING_RUNNER_JS",
+        "CODING_RUNNER_GO",
+        "CODING_RUNNER_C",
+    ] {
+        assert!(
+            architecture.contains(needle),
+            "ARCHITECTURE must document {needle}"
+        );
+    }
+    let runbook = include_str!("../docs/RUNBOOK.md");
+    for needle in ["CODING_RUNNER_JS", "CODING_RUNNER_GO", "CODING_RUNNER_C"] {
+        assert!(runbook.contains(needle), "RUNBOOK must document {needle}");
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

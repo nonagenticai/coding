@@ -30,7 +30,8 @@ use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, run_child};
 use crate::runner::result::{ChangedFile, Check, CheckStatus, FilesArtifact, Status};
 use crate::runner::security::Tools;
 use crate::runner::spec::FilesUpload;
-use crate::runner::upgrade::Ecosystem;
+use crate::runner::upgrade::Ecosystem as UpgradeEcosystem;
+use crate::runner::{CBuild, JsManager, c_source_files, detect_c_build, detect_js_manager};
 
 /// The check name a `format` or `lock` job reports.
 const FORMAT_CHECK: &str = "format";
@@ -51,10 +52,12 @@ const ARTIFACT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const SKIP_DIRS: &[&str] = &[
     ".git",
     ".venv",
+    ".coding-build",
     "target",
     "node_modules",
     "__pycache__",
     "dist",
+    "build",
 ];
 
 /// What running one mutating unit produced.
@@ -220,38 +223,84 @@ pub async fn run_unit(
             describe_tree(dir)
         ));
     };
-    let (check_name, program, args, env): (&str, &str, Vec<&str>, Vec<(&str, &str)>) =
-        match (kind, ecosystem) {
-            (crate::domain::JobKind::Format, Ecosystem::Rust) => {
-                (FORMAT_CHECK, tools.cargo, vec!["fmt"], Vec::new())
-            }
-            (crate::domain::JobKind::Format, Ecosystem::Python) => (
-                FORMAT_CHECK,
-                // The baked ruff tool runs directly: it needs no project environment, no
-                // `uv.lock`, and no network, so a lockless tree formats deterministically.
-                tools.ruff,
-                vec!["format", "--config", "extend-exclude=['*.md']", "."],
-                python_env(),
-            ),
-            (crate::domain::JobKind::Lock, Ecosystem::Rust) => (
-                LOCK_CHECK,
-                tools.cargo,
-                // `cargo update` reconciles Cargo.lock with the manifests within their
-                // constraints; its output is small (Mode::Capture buffers stdout, and
-                // `cargo metadata` prints a multi-megabyte JSON document for a large workspace).
-                vec!["update"],
-                Vec::new(),
-            ),
-            (crate::domain::JobKind::Lock, Ecosystem::Python) => {
-                (LOCK_CHECK, tools.uv, vec!["lock"], python_env())
-            }
-            _ => {
-                return Outcome::Unsupported(format!(
-                    "kind {} is not a mutating kind",
-                    kind.as_str()
-                ));
-            }
-        };
+    let (check_name, program, args, env): (
+        &str,
+        &str,
+        Vec<String>,
+        Vec<(&'static str, &'static str)>,
+    ) = match (kind, ecosystem) {
+        (crate::domain::JobKind::Format, MutateEcosystem::Rust) => (
+            FORMAT_CHECK,
+            tools.cargo,
+            vec!["fmt".to_owned()],
+            Vec::new(),
+        ),
+        (crate::domain::JobKind::Format, MutateEcosystem::Python) => (
+            FORMAT_CHECK,
+            // The baked ruff tool runs directly: it needs no project environment, no
+            // `uv.lock`, and no network, so a lockless tree formats deterministically.
+            tools.ruff,
+            ["format", "--config", "extend-exclude=['*.md']", "."]
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect(),
+            python_env(),
+        ),
+        (crate::domain::JobKind::Format, MutateEcosystem::Js(manager)) => (
+            FORMAT_CHECK,
+            tools.program(manager.as_str()),
+            vec!["run".to_owned(), "format".to_owned()],
+            js_env(),
+        ),
+        (crate::domain::JobKind::Format, MutateEcosystem::Go) => (
+            FORMAT_CHECK,
+            tools.gofmt,
+            vec!["-w".to_owned(), ".".to_owned()],
+            go_env(),
+        ),
+        (crate::domain::JobKind::Format, MutateEcosystem::C(_)) => {
+            let mut args = vec![
+                "-i".to_owned(),
+                "--style=file".to_owned(),
+                "--fallback-style=LLVM".to_owned(),
+            ];
+            args.extend(c_source_files(dir));
+            (FORMAT_CHECK, tools.clang_format, args, c_env())
+        }
+        (crate::domain::JobKind::Lock, MutateEcosystem::Rust) => (
+            LOCK_CHECK,
+            tools.cargo,
+            // `cargo update` reconciles Cargo.lock with the manifests within their
+            // constraints; its output is small (Mode::Capture buffers stdout, and
+            // `cargo metadata` prints a multi-megabyte JSON document for a large workspace).
+            vec!["update".to_owned()],
+            Vec::new(),
+        ),
+        (crate::domain::JobKind::Lock, MutateEcosystem::Python) => {
+            (LOCK_CHECK, tools.uv, vec!["lock".to_owned()], python_env())
+        }
+        (crate::domain::JobKind::Lock, MutateEcosystem::Js(manager)) => (
+            LOCK_CHECK,
+            tools.program(manager.as_str()),
+            vec!["install".to_owned()],
+            js_env(),
+        ),
+        (crate::domain::JobKind::Lock, MutateEcosystem::Go) => (
+            LOCK_CHECK,
+            tools.go,
+            vec!["mod".to_owned(), "tidy".to_owned()],
+            go_env(),
+        ),
+        (crate::domain::JobKind::Lock, MutateEcosystem::C(_)) => {
+            return Outcome::Unsupported(
+                "kind lock is not applicable to C/C++ trees: there is no lockfile to resolve"
+                    .to_owned(),
+            );
+        }
+        _ => {
+            return Outcome::Unsupported(format!("kind {} is not a mutating kind", kind.as_str()));
+        }
+    };
     let selection = match PathSelection::compile(options.paths.as_ref()) {
         Ok(selection) => selection,
         Err(reason) => return failed_outcome(source, check_name, reason, Instant::now()),
@@ -259,10 +308,11 @@ pub async fn run_unit(
 
     let before = snapshot(dir);
     let started = Instant::now();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let outcome = match run_child(
         Mode::Capture,
         program,
-        &args,
+        &arg_refs,
         &ChildCtx {
             dir,
             target_dir,
@@ -425,11 +475,11 @@ struct UpgradePlan<'a> {
 
 fn upgrade_plan<'a>(
     tools: &'a Tools,
-    ecosystem: Ecosystem,
+    ecosystem: UpgradeEcosystem,
     packages: &'a [String],
 ) -> UpgradePlan<'a> {
     match ecosystem {
-        Ecosystem::Rust => UpgradePlan {
+        UpgradeEcosystem::Rust => UpgradePlan {
             program: tools.cargo,
             steps: if packages.is_empty() {
                 vec![vec!["update"]]
@@ -441,7 +491,7 @@ fn upgrade_plan<'a>(
             },
             env: Vec::new(),
         },
-        Ecosystem::Python => UpgradePlan {
+        UpgradeEcosystem::Python => UpgradePlan {
             program: tools.uv,
             steps: if packages.is_empty() {
                 vec![vec!["lock", "--upgrade"]]
@@ -479,6 +529,16 @@ pub async fn run_upgrade(
             describe_tree(dir)
         ));
     };
+    let upgrade_ecosystem = match ecosystem {
+        MutateEcosystem::Rust => UpgradeEcosystem::Rust,
+        MutateEcosystem::Python => UpgradeEcosystem::Python,
+        MutateEcosystem::Js(_) | MutateEcosystem::Go | MutateEcosystem::C(_) => {
+            return Outcome::Unsupported(format!(
+                "dependency_upgrade apply has no command for this tree: detected {}",
+                describe_tree(dir)
+            ));
+        }
+    };
     let selection = match PathSelection::compile(options.paths.as_ref()) {
         Ok(selection) => selection,
         Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
@@ -487,7 +547,7 @@ pub async fn run_upgrade(
         program,
         steps: commands,
         env,
-    } = upgrade_plan(tools, ecosystem, packages);
+    } = upgrade_plan(tools, upgrade_ecosystem, packages);
 
     let before = snapshot(dir);
     let started = Instant::now();
@@ -681,6 +741,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
         })
 }
 
+/// The ecosystem of a tree for the mutating kinds: the manifest that a formatter or lock
+/// resolver reads. A lockfile is the output these kinds may create, so it is never the detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MutateEcosystem {
+    Rust,
+    Python,
+    Js(JsManager),
+    Go,
+    C(CBuild),
+}
+
 /// The environment every `uv` step runs with: the image's read-only `CPython`, and no downloads.
 pub(crate) fn python_env() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -691,28 +762,67 @@ pub(crate) fn python_env() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// The ecosystem of a tree for the mutating kinds: the manifest that a formatter or lock
-/// resolver reads. A lockfile is the output these kinds may create, so it is never the detector.
-fn detect_ecosystem(dir: &Path) -> Option<Ecosystem> {
+/// The environment every JS package-manager step runs with: caches under `/tmp`.
+fn js_env() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("HOME", "/tmp"),
+        ("XDG_CACHE_HOME", "/tmp/.cache"),
+        ("XDG_CONFIG_HOME", "/tmp/.config"),
+        ("XDG_DATA_HOME", "/tmp/.local/share"),
+        ("npm_config_cache", "/tmp/npm-cache"),
+        ("BUN_INSTALL_CACHE_DIR", "/tmp/bun-cache"),
+    ]
+}
+
+/// The environment every Go step runs with: writable caches under `/tmp`, local toolchain only.
+fn go_env() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("HOME", "/tmp"),
+        ("GOCACHE", "/tmp/go-cache"),
+        ("GOPATH", "/tmp/go"),
+        ("GOMODCACHE", "/tmp/go/pkg/mod"),
+        ("GOTOOLCHAIN", "local"),
+    ]
+}
+
+/// The environment `clang-format` runs with.
+fn c_env() -> Vec<(&'static str, &'static str)> {
+    vec![("HOME", "/tmp")]
+}
+
+/// Detect a tree's ecosystem from its manifest markers (never from a lockfile the job creates).
+fn detect_ecosystem(dir: &Path) -> Option<MutateEcosystem> {
     if dir.join("Cargo.toml").is_file() {
-        Some(Ecosystem::Rust)
+        Some(MutateEcosystem::Rust)
     } else if dir.join("pyproject.toml").is_file() {
-        Some(Ecosystem::Python)
+        Some(MutateEcosystem::Python)
+    } else if dir.join("package.json").is_file() || dir.join("tsconfig.json").is_file() {
+        Some(MutateEcosystem::Js(detect_js_manager(dir)))
+    } else if dir.join("go.mod").is_file() {
+        Some(MutateEcosystem::Go)
     } else {
-        None
+        detect_c_build(dir).map(MutateEcosystem::C)
     }
 }
 
 /// A short description of what the tree looks like, for the `unsupported` message.
 fn describe_tree(dir: &Path) -> String {
     let mut markers = Vec::new();
-    for marker in ["Cargo.toml", "pyproject.toml", "package.json", "go.mod"] {
+    for marker in [
+        "Cargo.toml",
+        "pyproject.toml",
+        "package.json",
+        "tsconfig.json",
+        "go.mod",
+        "CMakeLists.txt",
+        "Makefile",
+    ] {
         if dir.join(marker).is_file() {
             markers.push(marker);
         }
     }
     if markers.is_empty() {
-        "no Cargo.toml or pyproject.toml".to_owned()
+        "no supported manifest marker".to_owned()
     } else {
         markers.join(", ")
     }
