@@ -135,7 +135,6 @@ fn effective_path(root: Option<&str>, path: &str) -> String {
 ///
 /// A `String` when the files exceed the inline budget and there is no upload capability, when the
 /// artifact is over the byte cap, or when the upload fails.
-#[must_use]
 pub async fn finalize_files(
     mut files: Vec<ChangedFile>,
     requested: Option<ResultFiles>,
