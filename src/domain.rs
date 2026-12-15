@@ -327,6 +327,10 @@ pub struct JobInput {
     /// App's installation token never reaches untrusted code. Only `github_op` may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<OutputSpec>,
+    /// Several delivery targets processed in order for `github_op`; mutually exclusive with
+    /// `output`. Use for a combined workspace that maps roots to several repositories.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<OutputSpec>,
     /// The parity contract for `parity_openapi`: which named source is the rewrite's contract
     /// (the others are pinned origins) and, optionally, the slice's routes. Only
     /// `parity_openapi` may set it. Every source carries its `OpenAPI` document at `openapi.json`
@@ -585,9 +589,18 @@ pub struct OutputSpec {
     /// Deliver only paths matching these globs (at most 64); empty means every path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<String>,
-    /// Skip paths matching these globs (at most 64), in addition to the workspace default excludes.
+    /// Skip paths matching these globs (at most 64).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    /// A workspace subtree whose contents become the repository root. Omitted = the workspace
+    /// root. A workspace imported under `sources/a` delivers to its repository with `root:
+    /// "sources/a"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// Delete paths that were imported from this repository base and are absent from the
+    /// delivered subtree. Default false: overlay only (add/modify), never delete.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prune: bool,
     /// After creating or updating the PR, mark a draft PR ready for review.
     #[serde(default, skip_serializing_if = "is_false")]
     pub mark_ready: bool,
@@ -608,6 +621,8 @@ const MAX_OUTPUT_REF_BYTES: usize = 200;
 const MAX_OUTPUT_TITLE_BYTES: usize = 200;
 const MAX_OUTPUT_BODY_BYTES: usize = 60_000;
 const MAX_OUTPUT_MESSAGE_BYTES: usize = 10_000;
+/// At most this many delivery targets in one `github_op` job.
+const MAX_DELIVERY_OUTPUTS: usize = 16;
 
 /// Why an [`OutputSpec`] was refused.
 fn validate_output(output: &OutputSpec) -> Result<(), InputError> {
@@ -660,6 +675,10 @@ fn validate_output(output: &OutputSpec) -> Result<(), InputError> {
                 )));
             }
         }
+    }
+    if let Some(root) = &output.root {
+        crate::workspace::validate_path(root)
+            .map_err(|error| InputError::new(format!("output.root: {error}")))?;
     }
     crate::workspace::PathFilter::for_delivery(&output.include, &output.exclude)
         .map_err(|error| InputError::new(format!("output include/exclude: {error}")))?;
@@ -897,13 +916,28 @@ impl JobInput {
         // report its own cap, not the generic serialisation one (a 60 KB body is over the body
         // cap and also over the input cap; the body message is the actionable one).
         if kind == JobKind::GithubOp {
-            let Some(output) = &self.output else {
+            if self.output.is_some() && !self.outputs.is_empty() {
                 return Err(InputError::new(
-                    "kind github_op requires input.output {repo, title}: there is nothing to \
-                     deliver without it",
+                    "input.output and input.outputs are mutually exclusive; send one target with \
+                     output or several with outputs",
                 ));
-            };
-            validate_output(output)?;
+            }
+            let targets = self.delivery_outputs();
+            if targets.is_empty() {
+                return Err(InputError::new(
+                    "kind github_op requires input.output {repo, title} or input.outputs: there \
+                     is nothing to deliver without it",
+                ));
+            }
+            if targets.len() > MAX_DELIVERY_OUTPUTS {
+                return Err(InputError::new(format!(
+                    "input.outputs carries {} targets, over the {MAX_DELIVERY_OUTPUTS}-target cap",
+                    targets.len()
+                )));
+            }
+            for output in targets {
+                validate_output(output)?;
+            }
             match &self.source {
                 Some(Source::Upload { .. } | Source::Inline { .. } | Source::Workspace { .. }) => {}
                 Some(Source::Git { .. }) => {
@@ -920,9 +954,9 @@ impl JobInput {
                     ));
                 }
             }
-        } else if self.output.is_some() {
+        } else if self.output.is_some() || !self.outputs.is_empty() {
             return Err(InputError::new(format!(
-                "kind {} must not set input.output; only github_op delivers",
+                "kind {} must not set input.output or input.outputs; only github_op delivers",
                 kind.as_str()
             )));
         }
@@ -946,6 +980,7 @@ impl JobInput {
                 || !self.sources.is_empty()
                 || self.image.is_some()
                 || self.output.is_some()
+                || !self.outputs.is_empty()
                 || self.read.is_some()
                 || self.parity.is_some()
                 || self.evaluate.is_some()
@@ -1167,6 +1202,15 @@ impl JobInput {
             )));
         }
         validate_read(read, kind)
+    }
+
+    /// The delivery targets of a `github_op` job (`output` or `outputs`), in order.
+    #[must_use]
+    pub fn delivery_outputs(&self) -> Vec<&OutputSpec> {
+        match &self.output {
+            Some(one) => vec![one],
+            None => self.outputs.iter().collect(),
+        }
     }
 
     /// Every upload id this input references, in whichever form it uses.
