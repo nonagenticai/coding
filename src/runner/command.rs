@@ -63,6 +63,119 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "sqlx",
 ];
 
+/// Safe cargo subcommands, including the explicitly listed mutating ones.
+const CARGO_SAFE: &[&str] = &[
+    "add",
+    "remove",
+    "update",
+    "generate-lockfile",
+    "new",
+    "init",
+    "fmt",
+    "check",
+    "test",
+    "build",
+    "clippy",
+    "metadata",
+    "tree",
+    "fetch",
+    "doc",
+    "clean",
+    "run",
+    "bench",
+    "nextest",
+    "search",
+    "info",
+    "locate-project",
+    "verify-project",
+];
+const UV_SAFE: &[&str] = &[
+    "lock", "sync", "run", "venv", "add", "remove", "tree", "init", "pip", "build",
+];
+const UV_PIP_SAFE: &[&str] = &[
+    "install",
+    "sync",
+    "compile",
+    "list",
+    "freeze",
+    "show",
+    "check",
+    "uninstall",
+];
+const RUFF_SAFE: &[&str] = &["check", "format", "rule", "clean"];
+const PYTHON_MODULES_SAFE: &[&str] = &["pytest", "unittest", "ruff", "compileall", "py_compile"];
+const BUN_SAFE: &[&str] = &[
+    "run", "test", "build", "install", "i", "add", "remove", "rm", "update", "upgrade", "outdated",
+    "pm", "audit",
+];
+const NPM_SAFE: &[&str] = &[
+    "test",
+    "t",
+    "run",
+    "run-script",
+    "start",
+    "ci",
+    "install",
+    "i",
+    "add",
+    "uninstall",
+    "un",
+    "remove",
+    "rm",
+    "update",
+    "up",
+    "outdated",
+    "ls",
+    "list",
+    "audit",
+    "view",
+    "info",
+    "pack",
+    "init",
+    "version",
+    "pkg",
+    "explain",
+    "why",
+    "fund",
+    "doctor",
+];
+const PNPM_SAFE: &[&str] = &[
+    "test",
+    "t",
+    "run",
+    "run-script",
+    "start",
+    "install",
+    "i",
+    "add",
+    "update",
+    "up",
+    "remove",
+    "rm",
+    "uninstall",
+    "outdated",
+    "ls",
+    "list",
+    "audit",
+    "why",
+    "view",
+    "info",
+    "pack",
+    "init",
+    "build",
+    "prune",
+];
+const GO_SAFE: &[&str] = &[
+    "build", "test", "vet", "fmt", "run", "generate", "mod", "doc", "list", "version", "env",
+    "clean", "bench",
+];
+const GO_MOD_SAFE: &[&str] = &[
+    "tidy", "download", "verify", "graph", "why", "vendor", "edit",
+];
+const SQLX_SAFE: &[&str] = &["migrate", "database", "prepare"];
+const SQLX_MIGRATE_SAFE: &[&str] = &["run", "add", "revert", "info", "create"];
+const SQLX_DATABASE_SAFE: &[&str] = &["create", "drop", "reset", "setup"];
+
 /// What running one bounded command produced, ready to be attached to a [`RunnerResult`].
 ///
 /// [`RunnerResult`]: crate::runner::result::RunnerResult
@@ -161,26 +274,26 @@ pub fn validate_argv(argv: &[String]) -> Result<(), String> {
              arbitrary binaries are refused"
         ));
     }
-    let args = &argv[1..];
-    reject_remote_specs(program, args)?;
+    let tokens = &argv[1..];
+    reject_remote_specs(program, tokens)?;
     match program {
-        "cargo" => validate_cargo(args),
-        "rustc" => validate_rustc(args),
-        "rustfmt" => validate_rustfmt(args),
-        "uv" => validate_uv(args),
-        "ruff" => validate_ruff(args),
-        "python" | "python3" => validate_python(program, args),
-        "pytest" => validate_pytest(args),
-        "node" => validate_node(args),
-        "bun" => validate_bun(args),
-        "npm" => validate_npm(args),
-        "pnpm" => validate_pnpm(args),
-        "go" => validate_go(args),
-        "cmake" => validate_cmake(args),
-        "make" => validate_make(args),
-        "ctest" => validate_ctest(args),
-        "clang-format" => validate_clang_format(args),
-        "sqlx" => validate_sqlx(args),
+        "cargo" => validate_cargo(tokens),
+        "rustc" => validate_rustc(tokens),
+        "rustfmt" => validate_rustfmt(tokens),
+        "uv" => validate_uv(tokens),
+        "ruff" => validate_ruff(tokens),
+        "python" | "python3" => validate_python(program, tokens),
+        "pytest" => validate_pytest(tokens),
+        "node" => validate_node(tokens),
+        "bun" => validate_bun(tokens),
+        "npm" => validate_npm(tokens),
+        "pnpm" => validate_pnpm(tokens),
+        "go" => validate_go(tokens),
+        "cmake" => validate_cmake(tokens),
+        "make" => validate_make(tokens),
+        "ctest" => validate_ctest(tokens),
+        "clang-format" => validate_clang_format(tokens),
+        "sqlx" => validate_sqlx(tokens),
         _ => Err(format!("program {program:?} is not on the allowlist")),
     }
 }
@@ -524,13 +637,15 @@ fn check_package_args(program: &str, args: &[String]) -> Result<(), String> {
         if arg.starts_with('-') {
             continue;
         }
+        let extension = Path::new(arg)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
         let bad = arg.starts_with("./")
             || arg.starts_with("../")
             || arg.starts_with('/')
             || arg.starts_with('~')
-            || arg.ends_with(".tgz")
-            || arg.ends_with(".tar.gz")
-            || arg.ends_with(".git");
+            || matches!(extension.as_deref(), Some("tgz" | "gz" | "git"));
         if bad {
             return Err(format!(
                 "{program}: package argument {arg:?} is a path or archive; only registry \
@@ -554,32 +669,7 @@ fn validate_cargo(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let sub = subcommand("cargo", args)?;
-    const SAFE: &[&str] = &[
-        "add",
-        "remove",
-        "update",
-        "generate-lockfile",
-        "new",
-        "init",
-        "fmt",
-        "check",
-        "test",
-        "build",
-        "clippy",
-        "metadata",
-        "tree",
-        "fetch",
-        "doc",
-        "clean",
-        "run",
-        "bench",
-        "nextest",
-        "search",
-        "info",
-        "locate-project",
-        "verify-project",
-    ];
-    if !SAFE.contains(&sub) {
+    if !CARGO_SAFE.contains(&sub) {
         return Err(format!(
             "cargo: subcommand {sub:?} is not on the allowlist (publish, login, owner, yank and \
              install are refused)"
@@ -620,10 +710,7 @@ fn validate_uv(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let sub = subcommand("uv", args)?;
-    const SAFE: &[&str] = &[
-        "lock", "sync", "run", "venv", "add", "remove", "tree", "init", "pip", "build",
-    ];
-    if !SAFE.contains(&sub) {
+    if !UV_SAFE.contains(&sub) {
         return Err(format!(
             "uv: subcommand {sub:?} is not on the allowlist (publish, auth and tool installs \
              are refused)"
@@ -636,17 +723,7 @@ fn validate_uv(args: &[String]) -> Result<(), String> {
             .first()
             .filter(|arg| !arg.starts_with('-'))
             .ok_or_else(|| "uv pip: expected a subcommand such as install or compile".to_owned())?;
-        const PIP_SAFE: &[&str] = &[
-            "install",
-            "sync",
-            "compile",
-            "list",
-            "freeze",
-            "show",
-            "check",
-            "uninstall",
-        ];
-        if !PIP_SAFE.contains(&pip_sub.as_str()) {
+        if !UV_PIP_SAFE.contains(&pip_sub.as_str()) {
             return Err(format!(
                 "uv pip: subcommand {pip_sub:?} is not on the allowlist"
             ));
@@ -660,8 +737,7 @@ fn validate_ruff(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let sub = subcommand("ruff", args)?;
-    const SAFE: &[&str] = &["check", "format", "rule", "clean"];
-    if !SAFE.contains(&sub) {
+    if !RUFF_SAFE.contains(&sub) {
         return Err(format!("ruff: subcommand {sub:?} is not on the allowlist"));
     }
     reject_options("ruff", &args[1..], &["-e", "--eval"])?;
@@ -705,8 +781,7 @@ fn validate_python(program: &str, args: &[String]) -> Result<(), String> {
         return Err(format!("{program}: expected a script or -m <module>"));
     };
     if module {
-        const MODULES: &[&str] = &["pytest", "unittest", "ruff", "compileall", "py_compile"];
-        if !MODULES.contains(&target.as_str()) {
+        if !PYTHON_MODULES_SAFE.contains(&target.as_str()) {
             return Err(format!(
                 "{program}: module {target:?} is not on the allowlist"
             ));
@@ -754,11 +829,7 @@ fn validate_bun(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let sub = subcommand("bun", args)?;
-    const SAFE: &[&str] = &[
-        "run", "test", "build", "install", "i", "add", "remove", "rm", "update", "upgrade",
-        "outdated", "pm", "audit",
-    ];
-    if !SAFE.contains(&sub) {
+    if !BUN_SAFE.contains(&sub) {
         return Err(format!(
             "bun: subcommand {sub:?} is not on the allowlist (publish, login and x are refused)"
         ));
@@ -779,38 +850,7 @@ fn validate_npm(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let sub = subcommand("npm", args)?;
-    const SAFE: &[&str] = &[
-        "test",
-        "t",
-        "run",
-        "run-script",
-        "start",
-        "ci",
-        "install",
-        "i",
-        "add",
-        "uninstall",
-        "un",
-        "remove",
-        "rm",
-        "update",
-        "up",
-        "outdated",
-        "ls",
-        "list",
-        "audit",
-        "view",
-        "info",
-        "pack",
-        "init",
-        "version",
-        "pkg",
-        "explain",
-        "why",
-        "fund",
-        "doctor",
-    ];
-    if !SAFE.contains(&sub) {
+    if !NPM_SAFE.contains(&sub) {
         return Err(format!(
             "npm: subcommand {sub:?} is not on the allowlist (publish, login, token, exec and \
              x are refused)"
@@ -829,33 +869,7 @@ fn validate_pnpm(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let sub = subcommand("pnpm", args)?;
-    const SAFE: &[&str] = &[
-        "test",
-        "t",
-        "run",
-        "run-script",
-        "start",
-        "install",
-        "i",
-        "add",
-        "update",
-        "up",
-        "remove",
-        "rm",
-        "uninstall",
-        "outdated",
-        "ls",
-        "list",
-        "audit",
-        "why",
-        "view",
-        "info",
-        "pack",
-        "init",
-        "build",
-        "prune",
-    ];
-    if !SAFE.contains(&sub) {
+    if !PNPM_SAFE.contains(&sub) {
         return Err(format!(
             "pnpm: subcommand {sub:?} is not on the allowlist (publish, login, exec and dlx are \
              refused)"
@@ -874,11 +888,7 @@ fn validate_go(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let sub = subcommand("go", args)?;
-    const SAFE: &[&str] = &[
-        "build", "test", "vet", "fmt", "run", "generate", "mod", "doc", "list", "version", "env",
-        "clean", "bench",
-    ];
-    if !SAFE.contains(&sub) {
+    if !GO_SAFE.contains(&sub) {
         return Err(format!(
             "go: subcommand {sub:?} is not on the allowlist (get and install are refused)"
         ));
@@ -888,10 +898,7 @@ fn validate_go(args: &[String]) -> Result<(), String> {
             .get(1)
             .filter(|arg| !arg.starts_with('-'))
             .ok_or_else(|| "go mod: expected a subcommand such as tidy".to_owned())?;
-        const MOD_SAFE: &[&str] = &[
-            "tidy", "download", "verify", "graph", "why", "vendor", "edit",
-        ];
-        if !MOD_SAFE.contains(&mod_sub.as_str()) {
+        if !GO_MOD_SAFE.contains(&mod_sub.as_str()) {
             return Err(format!(
                 "go mod: subcommand {mod_sub:?} is not on the allowlist"
             ));
@@ -937,14 +944,10 @@ fn validate_cmake(args: &[String]) -> Result<(), String> {
             };
             index += 1;
             Some(value.as_str())
-        } else if let Some(value) = arg
-            .strip_prefix("-S")
-            .or_else(|| arg.strip_prefix("-B"))
-            .filter(|value| !value.is_empty())
-        {
-            Some(value)
         } else {
-            None
+            arg.strip_prefix("-S")
+                .or_else(|| arg.strip_prefix("-B"))
+                .filter(|value| !value.is_empty())
         };
         if let Some(value) = path_value {
             validate_relative_path_arg("cmake", value)?;
@@ -1052,8 +1055,7 @@ fn validate_sqlx(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let sub = subcommand("sqlx", args)?;
-    const SAFE: &[&str] = &["migrate", "database", "prepare"];
-    if !SAFE.contains(&sub) {
+    if !SQLX_SAFE.contains(&sub) {
         return Err(format!("sqlx: subcommand {sub:?} is not on the allowlist"));
     }
     let rest = &args[1..];
@@ -1071,8 +1073,7 @@ fn validate_sqlx(args: &[String]) -> Result<(), String> {
             .first()
             .filter(|arg| !arg.starts_with('-'))
             .ok_or_else(|| "sqlx migrate: expected a subcommand such as run".to_owned())?;
-        const MIGRATE_SAFE: &[&str] = &["run", "add", "revert", "info", "create"];
-        if !MIGRATE_SAFE.contains(&migrate_sub.as_str()) {
+        if !SQLX_MIGRATE_SAFE.contains(&migrate_sub.as_str()) {
             return Err(format!(
                 "sqlx migrate: subcommand {migrate_sub:?} is not on the allowlist"
             ));
@@ -1083,8 +1084,7 @@ fn validate_sqlx(args: &[String]) -> Result<(), String> {
             .first()
             .filter(|arg| !arg.starts_with('-'))
             .ok_or_else(|| "sqlx database: expected a subcommand such as create".to_owned())?;
-        const DATABASE_SAFE: &[&str] = &["create", "drop", "reset", "setup"];
-        if !DATABASE_SAFE.contains(&database_sub.as_str()) {
+        if !SQLX_DATABASE_SAFE.contains(&database_sub.as_str()) {
             return Err(format!(
                 "sqlx database: subcommand {database_sub:?} is not on the allowlist"
             ));

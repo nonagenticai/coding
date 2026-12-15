@@ -1118,6 +1118,19 @@ fn finish(mut result: RunnerResult) -> RunnerResult {
     result
 }
 
+/// Mark a `command` job failed/invalid with one summary and optional error.
+fn command_failed(
+    mut result: RunnerResult,
+    status: Status,
+    summary: impl Into<String>,
+    error: Option<String>,
+) -> RunnerResult {
+    result.status = status;
+    result.summary = summary.into();
+    result.error = error;
+    result
+}
+
 /// Run one bounded `command` job: lazily start only the requested services, hand their URLs to
 /// the command environment, and attach the command's result (including changed files) to the
 /// job result.
@@ -1133,29 +1146,35 @@ async fn run_command_kind(
     mut result: RunnerResult,
 ) -> RunnerResult {
     let Some(command) = spec.input.command.as_ref() else {
-        result.status = Status::InvalidSpec;
-        result.summary = "kind command requires input.command".to_owned();
-        result.error = Some(result.summary.clone());
-        return result;
+        return command_failed(
+            result,
+            Status::InvalidSpec,
+            "kind command requires input.command",
+            Some("kind command requires input.command".to_owned()),
+        );
     };
     if let Err(message) = crate::runner::command::validate_spec(command) {
-        result.status = Status::InvalidSpec;
-        result.summary = message.clone();
-        result.error = Some(message);
-        return result;
+        let error = message.clone();
+        return command_failed(result, Status::InvalidSpec, message, Some(error));
     }
     if units.len() != 1 || !spec.input.sources.is_empty() {
-        result.status = Status::InvalidSpec;
-        result.summary =
-            "kind command runs against one input.source; input.sources is not supported".to_owned();
-        result.error = Some(result.summary.clone());
-        return result;
+        return command_failed(
+            result,
+            Status::InvalidSpec,
+            "kind command runs against one input.source; input.sources is not supported",
+            Some(
+                "kind command runs against one input.source; input.sources is not supported"
+                    .to_owned(),
+            ),
+        );
     }
     let Some(unit) = units.first() else {
-        result.status = Status::InvalidSpec;
-        result.summary = "kind command has no source tree".to_owned();
-        result.error = Some(result.summary.clone());
-        return result;
+        return command_failed(
+            result,
+            Status::InvalidSpec,
+            "kind command has no source tree",
+            Some("kind command has no source tree".to_owned()),
+        );
     };
     let mut deadline = job_deadline;
     if let Some(seconds) = command.timeout {
@@ -1170,28 +1189,33 @@ async fn run_command_kind(
     let services = command.services.as_ref();
     if services.is_some_and(|services| services.postgres) {
         if !database.available() {
-            result.status = Status::Failed;
-            result.summary = "the throwaway Postgres is not available for command".to_owned();
-            result.error = Some(
-                "no TEST_DATABASE_URL was exported and this host has no PostgreSQL 19 binaries"
-                    .to_owned(),
+            return command_failed(
+                result,
+                Status::Failed,
+                "the throwaway Postgres is not available for command",
+                Some(
+                    "no TEST_DATABASE_URL was exported and this host has no PostgreSQL 19 binaries"
+                        .to_owned(),
+                ),
             );
-            return result;
         }
         let ensured = tokio::select! {
             ensured = database.ensure() => ensured,
             () = tokio::time::sleep_until(deadline) => {
-                result.status = Status::Timeout;
-                result.summary =
-                    "the command deadline was reached while the throwaway Postgres was starting"
-                        .to_owned();
-                return result;
+                return command_failed(
+                    result,
+                    Status::Timeout,
+                    "the command deadline was reached while the throwaway Postgres was starting",
+                    None,
+                );
             }
             _ = cancel.signal.recv() => {
-                result.status = Status::Cancelled;
-                result.summary =
-                    "the job was cancelled while the throwaway Postgres was starting".to_owned();
-                return result;
+                return command_failed(
+                    result,
+                    Status::Cancelled,
+                    "the job was cancelled while the throwaway Postgres was starting",
+                    None,
+                );
             }
         };
         match ensured {
@@ -1204,37 +1228,44 @@ async fn run_command_kind(
                 env_owned.push(("DATABASE_URL".to_owned(), url));
             }
             Err(error) => {
-                result.status = Status::Failed;
-                result.summary = "the throwaway Postgres is not usable for command".to_owned();
-                result.error = Some(error);
-                return result;
+                return command_failed(
+                    result,
+                    Status::Failed,
+                    "the throwaway Postgres is not usable for command",
+                    Some(error),
+                );
             }
         }
     }
     if services.is_some_and(|services| services.redis) {
         if !redis.available() {
-            result.status = Status::Failed;
-            result.summary = "the throwaway Redis is not available for command".to_owned();
-            result.error = Some(
-                "no TEST_REDIS_URL/REDIS_URL was exported and this host has no redis-server"
-                    .to_owned(),
+            return command_failed(
+                result,
+                Status::Failed,
+                "the throwaway Redis is not available for command",
+                Some(
+                    "no TEST_REDIS_URL/REDIS_URL was exported and this host has no redis-server"
+                        .to_owned(),
+                ),
             );
-            return result;
         }
         let ensured = tokio::select! {
             ensured = redis.ensure() => ensured,
             () = tokio::time::sleep_until(deadline) => {
-                result.status = Status::Timeout;
-                result.summary =
-                    "the command deadline was reached while the throwaway Redis was starting"
-                        .to_owned();
-                return result;
+                return command_failed(
+                    result,
+                    Status::Timeout,
+                    "the command deadline was reached while the throwaway Redis was starting",
+                    None,
+                );
             }
             _ = cancel.signal.recv() => {
-                result.status = Status::Cancelled;
-                result.summary =
-                    "the job was cancelled while the throwaway Redis was starting".to_owned();
-                return result;
+                return command_failed(
+                    result,
+                    Status::Cancelled,
+                    "the job was cancelled while the throwaway Redis was starting",
+                    None,
+                );
             }
         };
         match ensured {
@@ -1251,10 +1282,12 @@ async fn run_command_kind(
                 env_owned.push(("REDIS_PORT".to_owned(), port.to_string()));
             }
             Err(error) => {
-                result.status = Status::Failed;
-                result.summary = "the throwaway Redis is not usable for command".to_owned();
-                result.error = Some(error);
-                return result;
+                return command_failed(
+                    result,
+                    Status::Failed,
+                    "the throwaway Redis is not usable for command",
+                    Some(error),
+                );
             }
         }
     }
