@@ -52,7 +52,7 @@ enum Command {
     Check(CheckCmd),
     /// Install or remove a git hook that runs `coding check`.
     Hook(HookCmd),
-    /// Fail-closed Claude Code PreToolUse hook: allow only mcp__coding__* tools.
+    /// Fail-closed Claude Code `PreToolUse` hook: allow only `mcp__coding__*` tools.
     McpHook,
 }
 
