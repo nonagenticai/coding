@@ -356,8 +356,7 @@ pub fn tree_from_tarball(blob: &[u8]) -> Result<ImportedTarball, AppError> {
             // The archive's top-level directory is stripped here, which changes the link's
             // depth in the workspace: re-check the target against its final path.
             let safe = std::str::from_utf8(&entry.data)
-                .ok()
-                .is_some_and(|target| crate::workspace::safe_symlink_target(rest, target));
+                .is_ok_and(|target| crate::workspace::safe_symlink_target(rest, target));
             if !safe {
                 extra_skipped.push(SkippedEntry {
                     path: rest.to_owned(),
