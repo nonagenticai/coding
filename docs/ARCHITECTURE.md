@@ -369,9 +369,12 @@ blobs referenced by revision manifests as well as by the current tree and base s
   /api/workspaces` and `/api/workspaces/import` accept `read_only: true`; `/api/workspaces/status`
   returns `roots: [{root, origin_kind, origin_repo?, origin_ref?, origin_commit?, read_only}]`.
   A read-only root is enforced before any write: `apply` (all ops), `evaluate.changes`,
-  `restore` deltas, workspace `github_op` delivery (output root/files/prune) and another
-  `import` into it are refused `409 path_protected`, with no revision bump. Checkpoint/restore
-  preserve the roots table unchanged.
+  `restore` deltas, another `import` into it and a `github_op` delivery whose `output.root`
+  resolves to it are refused `409 path_protected`, with no revision bump. A file belongs to its
+  **owning root** — the longest matching root prefix — so delivering a writable root (including
+  root `""` beside imported `sources/<name>` roots) selects only files owned by writable roots
+  and excludes files under protected descendant roots instead of refusing the whole delivery.
+  Checkpoint/restore preserve the roots table unchanged.
 - `POST /api/workspaces/revisions` lists a workspace's immutable history in ascending revision
   order (`revisions: [{revision, label?, cause, files, bytes, created_at}]`), with a `limit`
   (default 50, max 200) and an `after` revision cursor; `next` is omitted on the last page.

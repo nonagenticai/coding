@@ -362,7 +362,7 @@ async fn delivery_and_import_refuse_protected_roots() {
         attempts: 1,
         lease_owner: LeaseOwner::new("test-worker/unit"),
     };
-    for output_root in [Some("sources/a"), Some("sources/a/app.py"), None] {
+    for output_root in [Some("sources/a"), Some("sources/a/app.py")] {
         let error = execute_with_allowlist(
             &db.pool,
             Some(&app),
