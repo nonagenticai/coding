@@ -79,6 +79,7 @@ const JOB_COLUMNS: &str = r#"
 /// `AppError::NotFound` when `workspace_id` is not owned by the tenant, `AppError::Conflict`
 /// when the insert conflicts but no `idempotency_key` was supplied, `AppError::Unavailable`
 /// when the stored row cannot be decoded, and `AppError::Database` when Postgres fails.
+#[allow(clippy::too_many_arguments)] // reason: one insert contract; callers pass the job fields.
 pub async fn create_job(
     pool: &PgPool,
     tenant: &str,
@@ -87,6 +88,7 @@ pub async fn create_job(
     input: &Value,
     idempotency_key: Option<&str>,
     timeout_seconds: u32,
+    request_hash: &str,
 ) -> Result<Job, AppError> {
     if let Some(ws) = workspace_id {
         let owned: Option<(String,)> = sqlx::query_as(
@@ -101,39 +103,93 @@ pub async fn create_job(
         }
     }
 
+    let mut tx = pool.begin().await?;
+    if let Some(key) = idempotency_key {
+        // Serialise concurrent creates with the same tenant+key in this transaction.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)")
+            .bind(format!("{tenant}:{key}"))
+            .execute(&mut *tx)
+            .await?;
+        let existing: Option<(String, Option<String>)> = sqlx::query_as(
+            r"
+            SELECT id::text, request_hash FROM jobs
+            WHERE tenant_id = $1 AND idempotency_key = $2
+              AND status IN ('queued', 'running', 'succeeded')
+            ORDER BY queued_at DESC
+            LIMIT 1
+            ",
+        )
+        .bind(tenant)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((id, stored_hash)) = existing {
+            if let Some(stored) = stored_hash
+                && stored != request_hash
+            {
+                return Err(AppError::coded(
+                    axum::http::StatusCode::CONFLICT,
+                    "idempotency_conflict",
+                    format!("idempotency_key {key:?} was already used for a different request"),
+                ));
+            }
+            let sql =
+                format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = $2::uuid AND tenant_id = $1");
+            let row: JobRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(tenant)
+                .bind(&id)
+                .fetch_one(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            return Job::try_from(row);
+        }
+    }
+
     let sql = format!(
         r"
-        INSERT INTO jobs (tenant_id, kind, workspace_id, input, idempotency_key, timeout_seconds)
-        VALUES ($1, $2, $3::uuid, $4, $5, $6)
-        ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+        INSERT INTO jobs
+            (tenant_id, kind, workspace_id, input, idempotency_key, request_hash, timeout_seconds)
+        VALUES ($1, $2, $3::uuid, $4, $5, $6, $7)
         RETURNING {JOB_COLUMNS}
         "
     );
-    let inserted: Option<JobRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let row: JobRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(tenant)
         .bind(kind.as_str())
         .bind(workspace_id)
         .bind(input)
         .bind(idempotency_key)
+        .bind(request_hash)
         .bind(i64::from(timeout_seconds))
-        .fetch_optional(pool)
+        .fetch_one(&mut *tx)
         .await?;
-
-    let row = if let Some(row) = inserted {
-        row
-    } else {
-        let key = idempotency_key.ok_or_else(|| {
-            AppError::Conflict("insert conflicted but no idempotency_key was supplied".into())
-        })?;
-        let sql =
-            format!("SELECT {JOB_COLUMNS} FROM jobs WHERE tenant_id = $1 AND idempotency_key = $2");
-        sqlx::query_as::<_, JobRow>(sqlx::AssertSqlSafe(sql))
-            .bind(tenant)
-            .bind(key)
-            .fetch_one(pool)
-            .await?
-    };
+    tx.commit().await?;
     Job::try_from(row)
+}
+
+/// Clear idempotency keys on terminal jobs older than the retention window, so a key is reused
+/// after retention without a unique-index conflict.
+///
+/// # Errors
+///
+/// `AppError::Database` when the update fails.
+pub async fn expire_idempotency_keys(
+    pool: &PgPool,
+    older_than_seconds: i64,
+) -> Result<u64, AppError> {
+    let outcome = sqlx::query(
+        r"
+        UPDATE jobs SET idempotency_key = NULL, request_hash = NULL
+        WHERE idempotency_key IS NOT NULL
+          AND status NOT IN ('queued', 'running')
+          AND finished_at IS NOT NULL
+          AND finished_at < now() - make_interval(secs => $1)
+        ",
+    )
+    .bind(older_than_seconds)
+    .execute(pool)
+    .await?;
+    Ok(outcome.rows_affected())
 }
 
 /// Read one job, tenant-scoped.
@@ -158,6 +214,56 @@ pub async fn get_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, AppEr
         })?
         .ok_or_else(|| AppError::NotFound(format!("job {id}")))?;
     Job::try_from(row)
+}
+
+/// List jobs for a tenant with an id keyset cursor and optional kind/status filters.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a malformed `after` id, `AppError::Unavailable` when a stored row
+/// cannot be decoded, and `AppError::Database` when the query fails.
+pub async fn list_jobs(
+    pool: &PgPool,
+    tenant: &str,
+    limit: u32,
+    after: Option<&str>,
+    kind: Option<JobKind>,
+    status: Option<JobStatus>,
+) -> Result<(Vec<Job>, bool), AppError> {
+    let sql = format!(
+        r"
+        SELECT {JOB_COLUMNS} FROM jobs
+        WHERE tenant_id = $1
+          AND ($3::uuid IS NULL OR id > $3::uuid)
+          AND ($4::text IS NULL OR kind = $4)
+          AND ($5::text IS NULL OR status = $5)
+        ORDER BY id ASC
+        LIMIT $2
+        "
+    );
+    let rows: Vec<JobRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(tenant)
+        .bind(i64::from(limit) + 1)
+        .bind(after)
+        .bind(kind.map(JobKind::as_str))
+        .bind(status.map(JobStatus::as_str))
+        .fetch_all(pool)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref db)
+                if db.code().as_deref() == Some("22P02") && after.is_some() =>
+            {
+                AppError::BadRequest(format!("invalid job cursor: {}", after.unwrap_or_default()))
+            }
+            other => AppError::Database(other),
+        })?;
+    let has_more = rows.len() > limit as usize;
+    let jobs: Vec<Job> = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(Job::try_from)
+        .collect::<Result<_, _>>()?;
+    Ok((jobs, has_more))
 }
 
 /// Ask a queued job to stop. Terminal jobs are returned unchanged.
