@@ -389,16 +389,11 @@ fn pr_state(pr: &Value) -> Value {
 }
 
 fn issue_state(issue: &Value) -> Value {
-    let labels: Vec<Value> = issue["labels"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .take(MAX_ITEMS)
-                .map(|label| label["name"].clone())
-                .collect()
-        })
-        .unwrap_or_default();
+    let labels: Vec<Value> = items(&issue["labels"])
+        .iter()
+        .take(MAX_ITEMS)
+        .map(|label| label["name"].clone())
+        .collect();
     json!({
         "number": issue["number"],
         "state": issue["state"],
