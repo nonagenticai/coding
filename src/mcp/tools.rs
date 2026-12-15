@@ -898,12 +898,13 @@ async fn workspace_open(ctx: &Context, map: &Map<String, Value>) -> Result<Value
     let mut body = Map::new();
     body.insert("from".to_owned(), from);
     insert_str(&mut body, "name", name);
-    let payload = Value::Object(body.clone());
+    let payload = Value::Object(body);
+    let fingerprint = json!({"payload": payload, "alias": alias});
     let key = idempotency_key(
         opt_str(map, "idempotency_key")?,
         &ctx.tenant,
         "workspace.open",
-        &payload,
+        &fingerprint,
     )?;
     ctx.journal
         .record_idempotency(&key, "workspace.open", None, None)?;
