@@ -30,13 +30,13 @@ use std::net::TcpStream;
 use std::process::ExitCode;
 use std::time::Duration;
 
-fn db_host_port(url: &str) -> (String, String) {
+fn db_host_port(url: &str) -> (String, u16) {
     let rest = url.strip_prefix("postgres://").unwrap_or(url);
     let authority = rest.split('/').next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     match host_port.split_once(':') {
-        Some((host, port)) => (host.to_owned(), port.to_owned()),
-        None => (host_port.to_owned(), "5432".to_owned()),
+        Some((host, port)) => (host.to_owned(), port.parse::<u16>().unwrap_or(5432)),
+        None => (host_port.to_owned(), 5432),
     }
 }
 
@@ -69,7 +69,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             let (host, port) = db_host_port(&url);
-            if TcpStream::connect((host.as_str(), port.as_str())).is_err() {
+            if TcpStream::connect((host.as_str(), port)).is_err() {
                 eprintln!("cannot connect to {host}:{port}");
                 return ExitCode::from(4);
             }
@@ -81,7 +81,7 @@ fn main() -> ExitCode {
         Some("migrate-fail") => {
             let url = env::var("DATABASE_URL").unwrap_or_default();
             let (host, port) = db_host_port(&url);
-            if TcpStream::connect((host.as_str(), port.as_str())).is_err() {
+            if TcpStream::connect((host.as_str(), port)).is_err() {
                 eprintln!("cannot connect to {host}:{port}");
                 return ExitCode::from(4);
             }
