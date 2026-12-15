@@ -128,8 +128,11 @@ external `$ref`, a malformed node), not infrastructure.
 - Workspace `write` accepts `encoding: "gzip+base64"` with `base64`, so a job result's
   `files[].data` applies directly.
 - `check`/`test` results include structured `tests[]` parsed from `pytest`/`nextest` JUnit reports.
-- `github_op` `output` accepts `include`/`exclude` path globs and `mark_ready`; an existing open PR
-  has its title/body updated.
+- `github_op` `output` accepts `include`/`exclude` path globs, `root` (workspace subtree mapped
+  to the repo root), `prune` (opt-in deletions limited to the recorded import base), and
+  `mark_ready`; an existing open PR has its title/body updated only when changed and an
+  already-ready PR is a no-op. `outputs[]` delivers several repositories in one job. A workspace
+  delivery whose base branch moved is refused (`workspace_base_stale`) before any write.
 
 `POST /api/jobs` with `kind: scan` runs betterleaks (secrets), a dependency audit chosen by the
 tree's manifest (cargo-audit for `Cargo.lock`, pip-audit for Python, `trivy fs` for any other

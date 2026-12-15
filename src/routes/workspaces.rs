@@ -1000,20 +1000,21 @@ pub async fn workspace_import(
                 }
                 _ => None,
             };
-            let source = match &req.from {
-                ImportSource::Upload { id } => upload_tree(&state, &tenant, id).await?,
+            let (source, git_base) = match &req.from {
+                ImportSource::Upload { id } => (upload_tree(&state, &tenant, id).await?, None),
                 ImportSource::Git { repo, git_ref } => {
-                    let (_, tree) = workspace_git::fetch_tree(
+                    let (commit, tree) = workspace_git::fetch_tree(
                         state.github_app.as_deref(),
                         &state.source_repos,
                         repo,
                         git_ref,
                     )
                     .await?;
-                    tree
+                    (tree, Some((repo.clone(), git_ref.clone(), commit)))
                 }
             };
             let mut merged = Tree::new();
+            let mut base_entries: Vec<String> = Vec::new();
             for (path, file) in &source {
                 if !filter.matches(path) {
                     continue;
@@ -1024,7 +1025,19 @@ pub async fn workspace_import(
                 };
                 validate_path(&target).map_err(|error| ws_error(&error))?;
                 merged.insert(target, file.clone());
+                base_entries.push(path.clone());
             }
+            let base_root = prefix.clone().unwrap_or_default();
+            let base =
+                git_base
+                    .as_ref()
+                    .map(|(repo, git_ref, commit)| workspace_store::ImportBase {
+                        repo,
+                        git_ref: Some(git_ref),
+                        commit,
+                        root: &base_root,
+                        entries: &base_entries,
+                    });
             let outcome = workspace_store::import(
                 &state.pool,
                 tenant.as_str(),
@@ -1032,6 +1045,7 @@ pub async fn workspace_import(
                 req.expected_revision,
                 &merged,
                 req.replace,
+                base.as_ref(),
             )
             .await?;
             serde_json::to_value(ImportResponse {

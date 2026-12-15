@@ -120,6 +120,138 @@ pub struct NewWorkspaceBase<'a> {
     pub commit: Option<&'a str>,
 }
 
+/// Where an imported subtree came from, so delivery can pin and prune against it.
+pub struct ImportBase<'a> {
+    /// `owner/name` of the repository the source tree was copied from.
+    pub repo: &'a str,
+    pub git_ref: Option<&'a str>,
+    /// The commit the source tree was resolved at.
+    pub commit: &'a str,
+    /// The workspace prefix the subtree was written under (`""` for the root).
+    pub root: &'a str,
+    /// Repo-relative paths the import carried; they are the only deletion candidates.
+    pub entries: &'a [String],
+}
+
+/// One repository base stored for a workspace.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct WorkspaceBase {
+    pub repo: String,
+    pub root: String,
+    pub git_ref: Option<String>,
+    pub commit: String,
+}
+
+/// Insert (or refresh) the base record for one repository/root pair.
+async fn insert_base(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+    base: &ImportBase<'_>,
+) -> Result<(), AppError> {
+    sqlx::query(
+        r"
+        INSERT INTO workspace_bases (tenant_id, workspace_id, repo, root, git_ref, commit)
+        VALUES ($1, $2::uuid, $3, $4, $5, $6)
+        ON CONFLICT (workspace_id, repo, root) DO UPDATE
+          SET git_ref = EXCLUDED.git_ref, commit = EXCLUDED.commit, created_at = now()
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(base.repo)
+    .bind(base.root)
+    .bind(base.git_ref)
+    .bind(base.commit)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        r"
+        DELETE FROM workspace_base_entries
+        WHERE tenant_id = $1 AND workspace_id = $2::uuid AND repo = $3 AND root = $4
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(base.repo)
+    .bind(base.root)
+    .execute(&mut **tx)
+    .await?;
+    if !base.entries.is_empty() {
+        sqlx::query(
+            r"
+            INSERT INTO workspace_base_entries (tenant_id, workspace_id, repo, root, path)
+            SELECT $1, $2::uuid, $3, $4, p
+            FROM unnest($5::text[]) AS p
+            ON CONFLICT (workspace_id, repo, root, path) DO NOTHING
+            ",
+        )
+        .bind(tenant)
+        .bind(workspace_id)
+        .bind(base.repo)
+        .bind(base.root)
+        .bind(base.entries)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The stored base for one repository/root pair, if the workspace has one.
+///
+/// # Errors
+///
+/// `AppError::Database` when the query fails.
+pub async fn base_for(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    repo: &str,
+    root: &str,
+) -> Result<Option<WorkspaceBase>, AppError> {
+    sqlx::query_as(
+        r"
+        SELECT repo, root, git_ref, commit FROM workspace_bases
+        WHERE tenant_id = $1 AND workspace_id = $2::uuid AND repo = $3 AND root = $4
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(repo)
+    .bind(root)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| map_uuid(error, "workspace", workspace_id))
+}
+
+/// The repo-relative paths recorded as imported from one base; delivery deletion candidates.
+///
+/// # Errors
+///
+/// `AppError::Database` when the query fails.
+pub async fn base_entries(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    repo: &str,
+    root: &str,
+) -> Result<BTreeSet<String>, AppError> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        r"
+        SELECT path FROM workspace_base_entries
+        WHERE tenant_id = $1 AND workspace_id = $2::uuid AND repo = $3 AND root = $4
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(repo)
+    .bind(root)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| map_uuid(error, "workspace", workspace_id))?;
+    Ok(rows.into_iter().map(|(path,)| path).collect())
+}
+
 /// Create a workspace with its base snapshot. `tree` is inserted both as the current files and
 /// as the immutable base the diff compares against.
 ///
@@ -188,6 +320,19 @@ pub async fn create(
     .bind(base.commit)
     .fetch_one(&mut *tx)
     .await?;
+    if base.kind == "git"
+        && let (Some(repo), Some(commit)) = (base.repo, base.commit)
+    {
+        let entries: Vec<String> = rows.iter().map(|row| row.0.clone()).collect();
+        let stored = ImportBase {
+            repo,
+            git_ref: base.git_ref,
+            commit,
+            root: "",
+            entries: &entries,
+        };
+        insert_base(&mut tx, tenant, &id, &stored).await?;
+    }
 
     // Content-addressed blobs: one statement for every distinct sha (array binds, so the
     // workspace id and sha list never go through a per-row string/uuid cast).
@@ -866,6 +1011,7 @@ pub async fn import(
     expected_revision: Option<i64>,
     tree: &Tree,
     replace: bool,
+    base: Option<&ImportBase<'_>>,
 ) -> Result<ImportOutcome, AppError> {
     for (path, file) in tree {
         validate_path(path).map_err(|error| ws_err(&error))?;
@@ -1031,6 +1177,11 @@ pub async fn import(
         .await?;
         revision
     };
+    if let Some(base) = base
+        && !paths.is_empty()
+    {
+        insert_base(&mut tx, tenant, id, base).await?;
+    }
     tx.commit().await?;
     Ok(ImportOutcome {
         revision,

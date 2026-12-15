@@ -272,14 +272,20 @@ on `result.tests[]` (`total/passed/failed/skipped/failures/truncated`).
 
 ### Delivery from a workspace
 
-`github_op` accepts a workspace source. `output.include`/`exclude` filter the delivered tree and
-full-tree deletions; `output.mark_ready` marks a draft PR ready; an existing open PR for the branch
-has its title/body updated. For a workspace it performs a **full-tree sync**: it
-compares the workspace against the target base tree (git blob SHA-1), uploads only changed/added
-files, and emits `sha: null` tree entries for base paths the workspace no longer carries. Upload
-and inline sources keep the original overlay behaviour. `output` adds `branch` (explicit branch
-under `branch_prefix`, reused across deliveries so one branch/PR serves a lane),
-`commit_message` and `draft`.
+`github_op` accepts a workspace source. Every repository imported into a workspace records its
+pinned base commit (`workspace_bases`) and the repo-relative paths that import carried
+(`workspace_base_entries`). A workspace delivery resolves `output.repo` plus `output.root` (a
+workspace subtree mapped to the repository root) to that base and refuses with
+`workspace_base_stale` when the target branch has moved, before any write. The default is
+**overlay** (add/modify only); `output.prune: true` adds `sha: null` deletions only for paths
+recorded in the base's entries that are absent from the delivered subtree, and requires a base
+(`workspace_base_missing` otherwise). `output.include`/`exclude` filter the delivered tree and
+prune candidates; `output.mark_ready` marks a draft PR ready (an already-ready PR is a no-op); an
+existing open PR for the branch has its title/body updated only when they differ.
+`input.outputs` delivers several targets sequentially with a per-output result; there is no
+cross-repo atomicity claim. `output` also carries `branch` (explicit branch under `branch_prefix`,
+reused across deliveries so one branch/PR serves a lane), `commit_message` and `draft`. Upload and
+inline sources keep the original overlay behaviour.
 
 Untouched workspaces are reaped by the worker after `CODING_WORKSPACE_RETENTION_SECONDS`
 (default 7 days) unless a queued or running job references them; orphaned blobs go with them.
