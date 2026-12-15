@@ -1470,4 +1470,61 @@ mod tests {
         let err = apply_ops(&initial, 1, 1, &ops).unwrap_err();
         assert!(matches!(err, WorkspaceError::TooLarge(_)));
     }
+
+    #[test]
+    fn write_accepts_gzip_base64_payloads_from_job_results() {
+        use std::io::Write as _;
+        let text = "formatted source\n";
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(text.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let encoded = {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in compressed.chunks(3) {
+                let b = [
+                    chunk[0],
+                    *chunk.get(1).unwrap_or(&0),
+                    *chunk.get(2).unwrap_or(&0),
+                ];
+                out.push(TABLE[(b[0] >> 2) as usize] as char);
+                out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TABLE[(b[2] & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        };
+        let ops = vec![EditOp::Write {
+            path: "src/main.rs".to_owned(),
+            text: None,
+            base64: Some(encoded.clone()),
+            encoding: Some("gzip+base64".to_owned()),
+            executable: None,
+        }];
+        let outcome = apply_ops(&Tree::new(), 0, 0, &ops).unwrap();
+        assert_eq!(outcome.writes["src/main.rs"].data, text.as_bytes());
+        // A corrupt gzip payload is a workspace_invalid refusal.
+        let bad = vec![EditOp::Write {
+            path: "src/main.rs".to_owned(),
+            text: None,
+            base64: Some("aGk=".to_owned()),
+            encoding: Some("gzip+base64".to_owned()),
+            executable: None,
+        }];
+        assert!(matches!(
+            apply_ops(&Tree::new(), 0, 0, &bad),
+            Err(WorkspaceError::Invalid(_))
+        ));
+        assert!(apply_ops(&Tree::new(), 0, 0, &ops).is_ok());
+        let _ = encoded;
+    }
 }

@@ -118,6 +118,8 @@ struct StubInner {
     pull_number: Option<u64>,
     pull_gets: usize,
     pull_posts: usize,
+    pull_patches: usize,
+    graphql_calls: usize,
     /// Every request the stub saw, so "no write is made" is provable.
     requests: usize,
     /// Every tree POST body, so the overlay (`base_tree` + changed entries) is provable.
@@ -230,9 +232,23 @@ async fn api(State(stub): State<Stub>, request: Request) -> Response {
         inner.pull_number = Some(7);
         return (
             StatusCode::CREATED,
-            Json(json!({"number": 7, "html_url": pr_url(7)})),
+            Json(json!({"number": 7, "html_url": pr_url(7), "node_id": "PR_node", "draft": true})),
         )
             .into_response();
+    }
+    if method == Method::PATCH && path.starts_with(&format!("{base}/pulls/")) {
+        stub.inner.lock().expect("stub lock").pull_patches += 1;
+        return Json(json!({"number": 7, "html_url": pr_url(7)})).into_response();
+    }
+    if method == Method::POST && path == "/graphql" {
+        stub.inner.lock().expect("stub lock").graphql_calls += 1;
+        return Json(json!({"data": {"markPullRequestReadyForReview": {"pullRequest": {"id": "PR_node", "isDraft": false}}}})).into_response();
+    }
+    if method == Method::GET && path == format!("{base}/pulls/7") {
+        return Json(
+            json!({"number": 7, "html_url": pr_url(7), "node_id": "PR_node", "draft": true}),
+        )
+        .into_response();
     }
     (StatusCode::NOT_FOUND, format!("unexpected {method} {path}")).into_response()
 }
@@ -608,5 +624,39 @@ async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
         assert_eq!(inner.tree_bodies.len(), 2);
     }
 
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn delivery_filters_paths_and_marks_a_draft_ready() {
+    let db = TestDb::new().await;
+    let stub = Stub::default();
+    let api = serve(stub.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
+    let allow = vec![REPO.to_owned()];
+    let mut claim = claim_inline(&json!([
+        {"path": "target/src/main.rs", "text": "fn main() {}\n"},
+        {"path": "sources/billing/app.py", "text": "x = 1\n"}
+    ]));
+    claim.input["output"]["exclude"] = json!(["sources/**"]);
+    claim.input["output"]["draft"] = json!(true);
+    claim.input["output"]["mark_ready"] = json!(true);
+    let result = execute_with_allowlist(&db.pool, Some(&app), claim, &allow)
+        .await
+        .expect("filtered delivery succeeds");
+    assert_eq!(result["pr_number"], 7);
+    let inner = stub.inner.lock().expect("stub lock");
+    let entries = inner.tree_bodies[0]["tree"].as_array().expect("entries");
+    let paths: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert!(paths.contains(&"target/src/main.rs"), "{paths:?}");
+    assert!(
+        !paths.iter().any(|p| p.starts_with("sources/")),
+        "{paths:?}"
+    );
+    assert_eq!(inner.graphql_calls, 1, "mark_ready called GraphQL once");
+    drop(inner);
     db.finish().await;
 }

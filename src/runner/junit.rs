@@ -125,7 +125,8 @@ pub fn parse(text: &str, source: Option<&str>, check: &str) -> Result<TestReport
     })
 }
 
-/// Find the first `<tag ...>` or `<tag .../>` element inside `body`.
+/// Find the first `<tag ...>` or `<tag .../>` element inside `body`, including its body text
+/// and closing tag when it is not self-closing.
 fn child_element<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
     let needle = format!("<{tag}");
     let start = body.find(&needle)?;
@@ -137,7 +138,11 @@ fn child_element<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
         return None;
     }
     let end = find_tag_end(body, start)?;
-    Some(&body[start..end])
+    if body[start..end].trim_end().ends_with("/>") {
+        return Some(&body[start..end]);
+    }
+    let (_, close_end) = find_matching_close(body, end, tag)?;
+    Some(&body[start..close_end])
 }
 
 fn find_tag_end(text: &str, start: usize) -> Option<usize> {
