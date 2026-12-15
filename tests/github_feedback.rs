@@ -149,7 +149,7 @@ fn claim(spec: Value) -> JobClaim {
         tenant_id: "github-test".to_owned(),
         kind: JobKind::Github,
         workspace_id: None,
-        input: json!({"github": spec}),
+        input: Value::Object([("github".to_owned(), spec)].into_iter().collect()),
         timeout_seconds: 60,
         attempts: 1,
         lease_owner: LeaseOwner::new("test-worker/unit"),
