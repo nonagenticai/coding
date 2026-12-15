@@ -103,6 +103,27 @@ impl PathFilter {
         })
     }
 
+    /// Compile a delivery filter: only the caller's `include`/`exclude` globs apply, with no
+    /// search default excludes (a delivered tree may legitimately contain a `target/` or `dist/`
+    /// directory).
+    ///
+    /// # Errors
+    ///
+    /// `WorkspaceError::Invalid` for a malformed glob.
+    pub fn for_delivery(include: &[String], exclude: &[String]) -> Result<Self, WorkspaceError> {
+        let include = if include.is_empty() {
+            None
+        } else {
+            Some(build_glob_set(include)?)
+        };
+        let exclude = build_glob_set(exclude)?;
+        Ok(Self {
+            prefix: None,
+            include,
+            exclude,
+        })
+    }
+
     /// Whether `path` passes the filter.
     #[must_use]
     pub fn matches(&self, path: &str) -> bool {

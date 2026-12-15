@@ -96,7 +96,7 @@ pub async fn execute_with_allowlist(
         .output
         .clone()
         .ok_or_else(|| invalid("github_op requires input.output".to_owned()))?;
-    let filter = PathFilter::new(None, &output.include, &output.exclude)
+    let filter = PathFilter::for_delivery(&output.include, &output.exclude)
         .map_err(|error| invalid(format!("output include/exclude: {error}")))?;
     let workspace_source = matches!(input.source, Some(Source::Workspace { .. }));
     match &input.source {

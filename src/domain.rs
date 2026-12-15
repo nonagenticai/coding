@@ -661,7 +661,7 @@ fn validate_output(output: &OutputSpec) -> Result<(), InputError> {
             }
         }
     }
-    crate::workspace::PathFilter::new(None, &output.include, &output.exclude)
+    crate::workspace::PathFilter::for_delivery(&output.include, &output.exclude)
         .map_err(|error| InputError::new(format!("output include/exclude: {error}")))?;
     Ok(())
 }
