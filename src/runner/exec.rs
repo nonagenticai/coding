@@ -1381,7 +1381,24 @@ async fn run_command_kind(
     result.status = outcome.status;
     result.summary = outcome.summary;
     result.error = outcome.error;
-    result.files = outcome.files;
+    match crate::runner::mutate::finalize_files(
+        outcome.files,
+        spec.input.options.result_files,
+        spec.files_upload.as_ref(),
+    )
+    .await
+    {
+        Ok(finalized) => {
+            result.files = finalized.files;
+            result.files_artifact = finalized.artifact;
+        }
+        Err(reason) => {
+            result.status = Status::Failed;
+            result.summary =
+                format!("the command changed files could not be transported: {reason}");
+            result.error = Some(reason);
+        }
+    }
     if let Some(check) = outcome.check {
         result.checks.push(check);
     }
