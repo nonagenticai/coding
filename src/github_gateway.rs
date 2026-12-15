@@ -1526,7 +1526,7 @@ async fn commits_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
             }
             let message = need(req.message.as_deref(), "message")?;
             let changes = need(req.changes.as_ref(), "changes")?;
-            let mut entries = Vec::with_capacity(changes.len());
+            let mut entries = Vec::new();
             for change in changes {
                 if change.delete {
                     entries.push(json!({
