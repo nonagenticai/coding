@@ -36,6 +36,7 @@ built for.
 | `CODING_RUNNER_TEST_FILTER` | worker | `1` enables `input.options.test_filter` (nextest `-E` / pytest `-k`) |
 | `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN` | worker | each `1` enables its report kind; all off by default |
 | `CODING_RUNNER_MUTATE` | worker | `1` enables the mutating `format`/`lock` kinds (return changed files); off by default |
+| `CODING_RUNNER_COMMAND` | worker | `1` enables the bounded `command` kind (allowlisted argv, no shell, lazy services, optional changed files); off by default |
 | `CODING_RUNNER_ROOTS` | worker | `1` enables a named source's `root` subdirectory (multi-project workspaces); off by default |
 | `CODING_KATA_RUNTIME_CLASS` | worker | `coding-kata` |
 | `CODING_KATA_RUNTIME_CLASS_LARGE` | worker | RuntimeClass for `build`/`test`/`check`/`lint`, whose VM boots at its tier's memory (`coding-kata-large`). Unset → falls back to `CODING_KATA_RUNTIME_CLASS` |
@@ -104,6 +105,8 @@ external `$ref`, a malformed node), not infrastructure.
 | status `unsupported` | the runner has no plan for this kind or tree (scan/analyze name why); nothing ran |
 | check `unavailable` | nothing for that scanner to do (no IaC marker, no auditor for the lockfile); not a pass claim |
 | status `failed` | a check failed, or a scanner could not produce a readable report |
+| `400 invalid_job_input` on `command` | argv named a program/subcommand/flag outside the compiled-in allowlist, carried a URL, or exceeded the argument caps |
+| `command` `timeout` / `cancelled` | the `CommandSpec.timeout` (or job deadline) expired, or the Pod received SIGTERM from cancel |
 
 ## Security and report kinds
 
@@ -125,6 +128,15 @@ external `$ref`, a malformed node), not infrastructure.
 - `check`/`test` results include structured `tests[]` parsed from `pytest`/`nextest` JUnit reports.
 - `github_op` `output` accepts `include`/`exclude` path globs and `mark_ready`; an existing open PR
   has its title/body updated.
+- `command` runs one bounded, allowlisted argv directly in the Pod (no shell): `input.command:
+  {argv, cwd?, mutates?, services?: {postgres, redis}, timeout?}`. Example codegen/migration:
+  `{"kind":"command","input":{"source":{"kind":"workspace","id":"…"},"command":{"argv":["sqlx","migrate","run"],"mutates":true,"services":{"postgres":true},"timeout":300}}}`.
+  `argv` is validated against the compiled-in allowlist at create and in the Pod; `mutates: true`
+  returns changed files gzip+base64 in `result.files`, applyable with `POST /api/workspaces/apply`.
+  Lazy throwaway Postgres/Redis export `TEST_DATABASE_URL` / `DATABASE_URL` and
+  `TEST_REDIS_URL` / `REDIS_URL` to that child only. Roll the image digest and
+  `CODING_RUNNER_COMMAND=1` together; without the flag a command job is refused
+  `sandbox_not_configured` before any Pod.
 
 `POST /api/jobs` with `kind: scan` runs betterleaks (secrets), a dependency audit chosen by the
 tree's manifest (cargo-audit for `Cargo.lock`, pip-audit for Python, `trivy fs` for any other

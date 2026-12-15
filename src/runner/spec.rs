@@ -100,6 +100,25 @@ impl RunnerSpec {
                 "deadline_seconds must be between 1 and {MAX_DEADLINE_SECONDS}"
             )));
         }
+        if self.kind == JobKind::Command {
+            if !self.input.sources.is_empty() {
+                return Err(SpecError::Invalid(
+                    "kind command runs against one input.source; input.sources is not supported"
+                        .to_owned(),
+                ));
+            }
+            let Some(command) = &self.input.command else {
+                return Err(SpecError::Invalid(
+                    "kind command requires input.command {argv, ...}".to_owned(),
+                ));
+            };
+            crate::runner::command::validate_spec(command).map_err(SpecError::Invalid)?;
+        } else if self.input.command.is_some() {
+            return Err(SpecError::Invalid(format!(
+                "kind {} must not set input.command; only command runs one bounded argv",
+                self.kind.as_str()
+            )));
+        }
         if self.input.source.is_some() && !self.input.sources.is_empty() {
             return Err(SpecError::Invalid(
                 "input.source and input.sources are mutually exclusive".to_owned(),
@@ -169,7 +188,7 @@ impl RunnerSpec {
     pub fn needs_source(&self) -> bool {
         matches!(
             self.kind,
-            JobKind::Test | JobKind::Lint | JobKind::Build | JobKind::Check
+            JobKind::Test | JobKind::Lint | JobKind::Build | JobKind::Check | JobKind::Command
         )
     }
 }

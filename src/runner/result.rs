@@ -428,8 +428,26 @@ pub struct RunnerResult {
     /// than returning a partial file.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ChangedFile>,
+    /// Bounded stdout of a `command` job; absent for every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    /// Bounded stderr of a `command` job; absent for every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+    /// Whether the captured stdout hit [`crate::runner::command::MAX_STDOUT_BYTES`].
+    #[serde(skip_serializing_if = "is_false")]
+    pub stdout_truncated: bool,
+    /// Whether the captured stderr hit [`crate::runner::command::MAX_STDERR_BYTES`].
+    #[serde(skip_serializing_if = "is_false")]
+    pub stderr_truncated: bool,
     /// Log-read metadata.
     pub log: LogInfo,
+}
+
+/// Serde's `skip_serializing_if` for a bool field.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl RunnerResult {
@@ -448,6 +466,10 @@ impl RunnerResult {
             sboms: Vec::new(),
             tests: Vec::new(),
             files: Vec::new(),
+            stdout: None,
+            stderr: None,
+            stdout_truncated: false,
+            stderr_truncated: false,
             log: LogInfo { truncated: false },
         }
     }

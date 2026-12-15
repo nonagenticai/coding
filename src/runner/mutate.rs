@@ -225,7 +225,7 @@ fn failed_outcome(source: Option<&str>, name: &str, reason: String, started: Ins
 /// Encode the files whose bytes changed between two snapshots as gzip+base64, or name the reason
 /// they cannot travel in the result line. A deletion, too many files or an over-budget change is
 /// an error: a partial file would be a lie.
-fn collect_changed(
+pub(crate) fn collect_changed(
     dir: &Path,
     before: &BTreeMap<String, (String, u64)>,
     after: &BTreeMap<String, (String, u64)>,
@@ -425,7 +425,7 @@ pub async fn run_upgrade(
 
 /// `(path → (sha256, size))` for every regular file under `dir`, skipping the build/VCS/env
 /// directories [`SKIP_DIRS`].
-fn snapshot(dir: &Path) -> BTreeMap<String, (String, u64)> {
+pub(crate) fn snapshot(dir: &Path) -> BTreeMap<String, (String, u64)> {
     let mut out = BTreeMap::new();
     walk(dir, dir, &mut out);
     out
@@ -528,7 +528,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// The environment every `uv` step runs with: the image's read-only `CPython`, and no downloads.
-fn python_env() -> Vec<(&'static str, &'static str)> {
+pub(crate) fn python_env() -> Vec<(&'static str, &'static str)> {
     vec![
         ("HOME", "/tmp"),
         ("UV_CACHE_DIR", "/tmp/uv-cache"),

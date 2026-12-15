@@ -20,6 +20,8 @@ pub enum JobKind {
     Build,
     /// The pre-commit gate: format, clippy and the test suite, in one Pod and one clone.
     Check,
+    /// Execute one bounded, allowlisted argv directly in the Pod (no shell).
+    Command,
     /// Trial-evaluate proposed edits against a workspace: apply them to an ephemeral copy, run
     /// the profile's check plan, and return the diff and checks without touching the workspace.
     Evaluate,
@@ -68,6 +70,7 @@ impl JobKind {
             Self::Lint => "lint",
             Self::Build => "build",
             Self::Check => "check",
+            Self::Command => "command",
             Self::Evaluate => "evaluate",
             Self::Format => "format",
             Self::Lock => "lock",
@@ -97,6 +100,7 @@ impl JobKind {
             "lint" => Self::Lint,
             "build" => Self::Build,
             "check" => Self::Check,
+            "command" => Self::Command,
             "evaluate" => Self::Evaluate,
             "format" => Self::Format,
             "lock" => Self::Lock,
@@ -352,6 +356,9 @@ pub struct JobInput {
     /// The upgrade settings for `dependency_upgrade`. Only that kind may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<UpgradeSpec>,
+    /// The bounded argv for `command`. Only `command` may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<CommandSpec>,
 }
 
 /// The `repo_create` settings: a new repository in an allowlisted organisation.
@@ -411,6 +418,41 @@ pub struct UpgradeSpec {
     /// Restrict the upgrade to these direct dependency names; empty = every outdated one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packages: Vec<String>,
+}
+
+/// One bounded, allowlisted command for the `command` kind. Closed and `deny_unknown_fields`:
+/// a caller supplies argv, cwd, whether to return changed files, lazy services and a timeout;
+/// it never supplies a shell string, environment variable or image.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommandSpec {
+    /// The program and arguments, executed directly with exec (never through a shell).
+    /// `argv[0]` and its subcommand are checked against the compiled-in allowlist.
+    pub argv: Vec<String>,
+    /// A relative directory inside the source tree to run in; omitted means the tree root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Snapshot the source tree before and after and return changed files gzip+base64.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mutates: bool,
+    /// Throwaway services started lazily in the Pod before the command runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<CommandServices>,
+    /// Maximum seconds for this command; omitted uses the job deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+}
+
+/// Which throwaway services a `command` asks the Pod to start before running.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommandServices {
+    /// Start the throwaway PostgreSQL 19 and export `TEST_DATABASE_URL` / `DATABASE_URL`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub postgres: bool,
+    /// Start the throwaway Redis and export `TEST_REDIS_URL` / `REDIS_URL`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub redis: bool,
 }
 
 /// How many tree entries a read returns when the request does not say.
@@ -825,6 +867,7 @@ fn needs_source(kind: JobKind) -> bool {
             | JobKind::Lint
             | JobKind::Build
             | JobKind::Check
+            | JobKind::Command
             | JobKind::Evaluate
             | JobKind::Format
             | JobKind::Lock
@@ -935,6 +978,7 @@ impl JobInput {
             )));
         }
         self.validate_shape()?;
+        self.validate_command(kind)?;
         if kind == JobKind::RepoCreate {
             let Some(spec) = &self.repo_create else {
                 return Err(InputError::new(
@@ -1114,6 +1158,32 @@ impl JobInput {
                  control characters"
             )));
         }
+        Ok(())
+    }
+
+    /// `input.command` is only for `command`: one bounded, allowlisted argv on one source.
+    fn validate_command(&self, kind: JobKind) -> Result<(), InputError> {
+        if kind != JobKind::Command {
+            if self.command.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.command; only command runs one bounded argv",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        let Some(command) = &self.command else {
+            return Err(InputError::new(
+                "kind command requires input.command {argv, cwd?, mutates?, services?, timeout?}",
+            ));
+        };
+        if !self.sources.is_empty() {
+            return Err(InputError::new(
+                "kind command runs against one source: input.sources is not supported; send \
+                 input.source",
+            ));
+        }
+        crate::runner::command::validate_spec(command).map_err(InputError::new)?;
         Ok(())
     }
 
@@ -1667,6 +1737,7 @@ mod tests {
             evaluate: None,
             repo_create: None,
             upgrade: None,
+            command: None,
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -1691,6 +1762,7 @@ mod tests {
             evaluate: None,
             repo_create: None,
             upgrade: None,
+            command: None,
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -1923,6 +1995,7 @@ mod tests {
                 evaluate: None,
                 repo_create: None,
                 upgrade: None,
+                command: None,
                 profile: Profile::Rust,
                 output: None,
                 parity: None,
@@ -1948,6 +2021,7 @@ mod tests {
             evaluate: None,
             repo_create: None,
             upgrade: None,
+            command: None,
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -1985,6 +2059,7 @@ mod tests {
             evaluate: None,
             repo_create: None,
             upgrade: None,
+            command: None,
             profile: Profile::Rust,
             output: output_spec,
             parity: None,
@@ -2145,6 +2220,7 @@ mod tests {
             evaluate: None,
             repo_create: None,
             upgrade: None,
+            command: None,
             profile: Profile::Rust,
             output: None,
             parity: spec,
@@ -2316,6 +2392,7 @@ mod tests {
             evaluate: None,
             repo_create: None,
             upgrade: None,
+            command: None,
             profile: Profile::Rust,
             output: None,
             parity: None,
@@ -2397,6 +2474,7 @@ mod tests {
             evaluate: None,
             repo_create: None,
             upgrade: None,
+            command: None,
             profile: Profile::Rust,
             output: None,
             parity: None,
