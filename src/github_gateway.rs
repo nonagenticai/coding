@@ -908,7 +908,7 @@ pub async fn execute(
     let api_base = app.api_base().trim_end_matches('/').to_owned();
     let api = Api {
         client: &client,
-        api: &api_base,
+        base: &api_base,
         token: &token,
     };
 
@@ -983,7 +983,7 @@ struct ApiResponse {
 
 struct Api<'a> {
     client: &'a reqwest::Client,
-    api: &'a str,
+    base: &'a str,
     token: &'a str,
 }
 
@@ -994,7 +994,7 @@ impl Api<'_> {
         path: &str,
         body: Option<&Value>,
     ) -> Result<ApiResponse, AppError> {
-        let url = format!("{}{path}", self.api);
+        let url = format!("{}{path}", self.base);
         let mut request = self
             .client
             .request(method, url)
@@ -1023,7 +1023,7 @@ impl Api<'_> {
         let body = if text.trim().is_empty() {
             Value::Null
         } else {
-            serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text))
+            serde_json::from_str(&text).unwrap_or(Value::String(text))
         };
         Ok(ApiResponse {
             status,
@@ -1046,7 +1046,7 @@ impl Api<'_> {
     }
 
     async fn download(&self, path: &str) -> Result<(Vec<u8>, String), AppError> {
-        let url = format!("{}{path}", self.api);
+        let url = format!("{}{path}", self.base);
         let response = self
             .client
             .get(url)
@@ -1451,33 +1451,31 @@ async fn branches_group(
             if branch.is_empty() {
                 return Err(bad("branch is empty after normalization".to_owned()));
             }
-            let sha = match &req.sha {
-                Some(sha) => sha.clone(),
-                None => {
-                    let base = match &req.base {
-                        Some(base) => normalize_branch(base),
-                        None => {
-                            let meta = repo_meta.ok_or_else(|| {
-                                AppError::Unavailable(
-                                    "repository metadata is missing for a branch create".to_owned(),
-                                )
-                            })?;
-                            default_branch_name(meta)?.to_owned()
-                        }
-                    };
-                    let ref_path = format!("/repos/{repo}/git/ref/heads/{}", encode_path(&base));
-                    let reference = api.expect_ok(Method::GET, &ref_path, None).await?;
-                    reference["object"]["sha"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| {
-                            AppError::coded(
-                                StatusCode::BAD_GATEWAY,
-                                "github_api_error",
-                                format!("GitHub returned no commit sha for base branch {base:?}"),
-                            )
-                        })?
-                }
+            let sha = if let Some(sha) = &req.sha {
+                sha.clone()
+            } else {
+                let base = if let Some(base) = &req.base {
+                    normalize_branch(base)
+                } else {
+                    let meta = repo_meta.ok_or_else(|| {
+                        AppError::Unavailable(
+                            "repository metadata is missing for a branch create".to_owned(),
+                        )
+                    })?;
+                    default_branch_name(meta)?.to_owned()
+                };
+                let ref_path = format!("/repos/{repo}/git/ref/heads/{}", encode_path(&base));
+                let reference = api.expect_ok(Method::GET, &ref_path, None).await?;
+                reference["object"]["sha"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            StatusCode::BAD_GATEWAY,
+                            "github_api_error",
+                            format!("GitHub returned no commit sha for base branch {base:?}"),
+                        )
+                    })?
             };
             api.expect_ok(
                 Method::POST,
@@ -1654,16 +1652,15 @@ async fn pulls_group(
         GithubOp::PullsCreate => {
             let title = need(req.title.as_deref(), "title")?;
             let head = pr_head_ref(need(req.head.as_deref(), "head")?);
-            let base = match &req.base {
-                Some(base) => normalize_branch(base),
-                None => {
-                    let meta = repo_meta.ok_or_else(|| {
-                        AppError::Unavailable(
-                            "repository metadata is missing for a pull request create".to_owned(),
-                        )
-                    })?;
-                    default_branch_name(meta)?.to_owned()
-                }
+            let base = if let Some(base) = &req.base {
+                normalize_branch(base)
+            } else {
+                let meta = repo_meta.ok_or_else(|| {
+                    AppError::Unavailable(
+                        "repository metadata is missing for a pull request create".to_owned(),
+                    )
+                })?;
+                default_branch_name(meta)?.to_owned()
             };
             let mut body = Map::new();
             body.insert("title".to_owned(), json!(title));
@@ -1866,12 +1863,11 @@ async fn actions_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
                 .await?;
             let mut jobs: Vec<Value> = Vec::new();
             let mut page = 1u32;
-            let mut total = 0u64;
-            loop {
+            let total = loop {
                 let path =
                     format!("/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&page={page}");
                 let body = api.expect_ok(Method::GET, &path, None).await?;
-                total = body["total_count"].as_u64().unwrap_or(0);
+                let total = body["total_count"].as_u64().unwrap_or(0);
                 let items = body["jobs"].as_array().cloned().unwrap_or_default();
                 let count = items.len();
                 jobs.extend(items);
@@ -1879,10 +1875,10 @@ async fn actions_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
                     || u64::try_from(jobs.len()).unwrap_or(u64::MAX) >= total
                     || page >= 10
                 {
-                    break;
+                    break total;
                 }
                 page += 1;
-            }
+            };
             match run {
                 Value::Object(mut object) => {
                     object.insert("jobs".to_owned(), Value::Array(jobs));
@@ -2085,17 +2081,15 @@ pub fn evaluate_checks(
     } else {
         succeeded
     };
+    let pending = (total == 0 && combined_successes == 0)
+        || (total > 0 && completed < total)
+        || pending_combined
+        || !missing_required.is_empty()
+        || !running_required.is_empty()
+        || effective_succeeded < floor;
     let verdict = if failed > 0 || !unsatisfied_required.is_empty() || failed_combined {
         "failed"
-    } else if total == 0 && combined_successes == 0 {
-        "pending"
-    } else if total > 0 && completed < total {
-        "pending"
-    } else if pending_combined {
-        "pending"
-    } else if !missing_required.is_empty() || !running_required.is_empty() {
-        "pending"
-    } else if effective_succeeded < floor {
+    } else if pending {
         "pending"
     } else {
         "passed"
@@ -2142,7 +2136,7 @@ fn query_string(pairs: &[(&str, String)]) -> String {
             continue;
         }
         out.push(if out.is_empty() { '?' } else { '&' });
-        out.push_str(*name);
+        out.push_str(name);
         out.push('=');
         out.push_str(&encode_segment(value.as_str()));
     }
