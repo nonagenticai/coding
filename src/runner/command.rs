@@ -393,7 +393,7 @@ pub async fn run_unit(
                 match before.as_ref() {
                     Some(before) => {
                         let after = mutate::snapshot(dir);
-                        match mutate::collect_changed(dir, before, &after) {
+                        match mutate::collect_changed_command(dir, before, &after) {
                             Ok(files) => files,
                             Err(reason) => {
                                 let check = Check {

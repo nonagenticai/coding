@@ -158,16 +158,6 @@ fn unit_plan_dir(unit: &Unit<'_>) -> PathBuf {
     }
 }
 
-/// Prefix changed-file paths with the unit's root so they are relative to the workspace root.
-fn prefix_changed_files(files: &mut [crate::runner::result::ChangedFile], root: Option<&str>) {
-    let Some(root) = root.filter(|root| !root.is_empty()) else {
-        return;
-    };
-    for file in files {
-        file.path = format!("{root}/{}", file.path);
-    }
-}
-
 /// The units of a job: one unnamed source at `<work>/src`, or every named source at
 /// `<work>/sources/<name>`. Names and count were validated by the API and again by [`RunnerSpec`];
 /// this only maps them onto the filesystem.
@@ -199,6 +189,16 @@ fn step_label(unit: &Unit<'_>, step: &str) -> String {
     match unit.name {
         Some(name) => format!("{step} on source {name:?}"),
         None => step.to_owned(),
+    }
+}
+
+/// Join earlier per-source summaries with a final stop message, so a timeout on source 2 keeps
+/// what source 1 already reported.
+fn merge_summary(earlier: &[String], last: String) -> String {
+    if earlier.is_empty() {
+        last
+    } else {
+        format!("{}; {last}", earlier.join("; "))
     }
 }
 
@@ -388,6 +388,8 @@ pub async fn run_in_with(
     ) && !upgrade_apply
     {
         let mut summaries: Vec<String> = Vec::new();
+        let mut any_failed = false;
+        let mut any_unsupported = false;
         for unit in &units {
             if unit.source.is_none() {
                 continue;
@@ -415,24 +417,25 @@ pub async fn run_in_with(
                     result.checks.extend(checks);
                     result.crate_maps.extend(crate_maps);
                     result.sboms.extend(sboms);
-                    if status != Status::Succeeded {
-                        result.status = status;
+                    if status == Status::Failed {
+                        any_failed = true;
+                    } else if status == Status::Unsupported {
+                        any_unsupported = true;
                     }
                     summaries.push(summary);
                 }
                 crate::runner::reports::Outcome::Unsupported(summary) => {
-                    result.status = Status::Unsupported;
-                    result.summary = summary;
-                    return result;
+                    any_unsupported = true;
+                    summaries.push(summary);
                 }
                 crate::runner::reports::Outcome::TimedOut(summary) => {
                     result.status = Status::Timeout;
-                    result.summary = summary;
+                    result.summary = merge_summary(&summaries, summary);
                     return result;
                 }
                 crate::runner::reports::Outcome::Cancelled(summary) => {
                     result.status = Status::Cancelled;
-                    result.summary = summary;
+                    result.summary = merge_summary(&summaries, summary);
                     return result;
                 }
             }
@@ -446,15 +449,26 @@ pub async fn run_in_with(
             );
             return result;
         }
+        result.status = if any_failed {
+            Status::Failed
+        } else if any_unsupported {
+            Status::Unsupported
+        } else {
+            Status::Succeeded
+        };
         result.summary = summaries.join("; ");
         return result;
     }
 
     // The mutating kinds (`format`, `lock`) run BEFORE the profile-marker gate and detect their
     // ecosystem from the tree, like the report kinds: the result carries the changed files as
-    // gzip+base64 for the caller to apply to its workspace.
+    // gzip+base64 for the caller to apply to its workspace, or uploads them as an artifact when
+    // they exceed the inline result-line budget.
     if matches!(spec.kind, JobKind::Format | JobKind::Lock) || upgrade_apply {
         let mut summaries: Vec<String> = Vec::new();
+        let mut collected_files: Vec<crate::runner::result::ChangedFile> = Vec::new();
+        let mut any_failed = false;
+        let mut any_unsupported = false;
         for unit in &units {
             if unit.source.is_none() {
                 continue;
@@ -472,6 +486,8 @@ pub async fn run_in_with(
                     &plan_dir,
                     unit.name,
                     packages,
+                    unit.root,
+                    &spec.input.options,
                     &target_dir,
                     deadline,
                     cancel,
@@ -483,6 +499,8 @@ pub async fn run_in_with(
                     spec.kind,
                     &plan_dir,
                     unit.name,
+                    unit.root,
+                    &spec.input.options,
                     &target_dir,
                     deadline,
                     cancel,
@@ -492,31 +510,29 @@ pub async fn run_in_with(
             match outcome {
                 crate::runner::mutate::Outcome::Changed {
                     checks,
-                    mut files,
+                    files,
                     summary,
                     status,
                 } => {
-                    prefix_changed_files(&mut files, unit.root);
                     result.checks.extend(checks);
-                    result.files.extend(files);
-                    if status != Status::Succeeded {
-                        result.status = status;
+                    collected_files.extend(files);
+                    if status == Status::Failed {
+                        any_failed = true;
                     }
                     summaries.push(summary);
                 }
                 crate::runner::mutate::Outcome::Unsupported(summary) => {
-                    result.status = Status::Unsupported;
-                    result.summary = summary;
-                    return result;
+                    any_unsupported = true;
+                    summaries.push(summary);
                 }
                 crate::runner::mutate::Outcome::TimedOut(summary) => {
                     result.status = Status::Timeout;
-                    result.summary = summary;
+                    result.summary = merge_summary(&summaries, summary);
                     return result;
                 }
                 crate::runner::mutate::Outcome::Cancelled(summary) => {
                     result.status = Status::Cancelled;
-                    result.summary = summary;
+                    result.summary = merge_summary(&summaries, summary);
                     return result;
                 }
             }
@@ -529,7 +545,43 @@ pub async fn run_in_with(
             );
             return result;
         }
+        result.status = if any_failed {
+            Status::Failed
+        } else if any_unsupported {
+            Status::Unsupported
+        } else {
+            Status::Succeeded
+        };
         result.summary = summaries.join("; ");
+        match crate::runner::mutate::finalize_files(
+            collected_files,
+            spec.input.options.result_files,
+            spec.files_upload.as_ref(),
+        )
+        .await
+        {
+            Ok(finalized) => {
+                result.files = finalized.files;
+                result.files_artifact = finalized.artifact;
+            }
+            Err(reason) => {
+                result.checks.push(Check {
+                    source: None,
+                    name: "files".to_owned(),
+                    status: CheckStatus::Failed,
+                    exit_code: None,
+                    duration_ms: 0,
+                    output_tail: None,
+                    findings: None,
+                    reason: Some(reason.clone()),
+                });
+                result.status = Status::Failed;
+                result.summary = merge_summary(
+                    &summaries,
+                    format!("changed files could not be transported: {reason}"),
+                );
+            }
+        }
         return result;
     }
 
@@ -538,6 +590,7 @@ pub async fn run_in_with(
     // the tree because a caller that sends no profile defaults to `rust` even for a Python
     // repository. A tree with no analyzer is answered `unsupported` by the module itself.
     if matches!(spec.kind, JobKind::Scan | JobKind::Analyze) {
+        let mut summaries: Vec<String> = Vec::new();
         for unit in &units {
             if unit.source.is_none() {
                 continue;
@@ -559,18 +612,31 @@ pub async fn run_in_with(
                     result.checks.extend(checks);
                 }
                 crate::runner::security::Verdict::Unsupported(summary) => {
-                    result.status = Status::Unsupported;
-                    result.summary = summary;
-                    return result;
+                    if result.checks.is_empty() {
+                        result.status = Status::Unsupported;
+                        result.summary = summary;
+                        return result;
+                    }
+                    summaries.push(summary.clone());
+                    result.checks.push(Check {
+                        source: unit.name.map(str::to_owned),
+                        name: "unsupported".to_owned(),
+                        status: CheckStatus::Unavailable,
+                        exit_code: None,
+                        duration_ms: 0,
+                        output_tail: None,
+                        findings: None,
+                        reason: Some(summary),
+                    });
                 }
                 crate::runner::security::Verdict::TimedOut(summary) => {
                     result.status = Status::Timeout;
-                    result.summary = summary;
+                    result.summary = merge_summary(&summaries, summary);
                     return result;
                 }
                 crate::runner::security::Verdict::Cancelled(summary) => {
                     result.status = Status::Cancelled;
-                    result.summary = summary;
+                    result.summary = merge_summary(&summaries, summary);
                     return result;
                 }
             }

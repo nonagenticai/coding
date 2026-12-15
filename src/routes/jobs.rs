@@ -9,14 +9,15 @@
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::AppState;
 use crate::domain::{
-    CreateJobRequest, ErrorBody, ErrorDetail, InputError, Job, JobKind, JobStatusRequest, Source,
+    CreateJobRequest, ErrorBody, ErrorDetail, InputError, Job, JobKind, JobStatus,
+    JobStatusRequest, Source,
 };
 use crate::error::AppError;
 use crate::store;
@@ -109,6 +110,38 @@ pub async fn create_job(
             return source_repo_not_allowed(repo);
         }
     }
+    // A git clone from github.com may reach a private repository with the App's installation
+    // token, so the repository must be on `CODING_SOURCE_REPOS`. The worker checks it again at
+    // claim time before minting a token.
+    for url in req.input.git_source_urls() {
+        if let Some(repo) = crate::github_app::github_repo_from_url(url)
+            && !crate::allowlist::repo_allowed(&state.source_repos, &repo)
+        {
+            return source_repo_not_allowed(&repo);
+        }
+    }
+    // A `github` read uses the read allowlist and a comment uses the write allowlist, refused
+    // at create time and checked again in the worker before any GitHub call.
+    if req.kind == JobKind::Github
+        && let Some(spec) = &req.input.github
+    {
+        if spec.operation.is_write() {
+            if !crate::allowlist::repo_allowed(&state.output_repos, &spec.repo) {
+                return AppError::coded(
+                    StatusCode::BAD_REQUEST,
+                    "output_repo_not_allowed",
+                    format!(
+                        "{} is not on {}; a comment may only target an allowlisted repository",
+                        spec.repo,
+                        crate::allowlist::OUTPUT_REPOS_ENV
+                    ),
+                )
+                .into_response();
+            }
+        } else if !crate::allowlist::repo_allowed(&state.source_repos, &spec.repo) {
+            return source_repo_not_allowed(&spec.repo);
+        }
+    }
     // Every uploaded source must already belong to this tenant: naming another tenant's id would
     // otherwise let a job read an archive the caller never uploaded. Both the single and the
     // multi-source form are checked here, so a bad id is a 404 at create time — never a 202
@@ -148,9 +181,12 @@ pub async fn create_job(
     // The jobs column mirrors a single workspace source for observability; the source itself is
     // the contract (`input.source: {"kind": "workspace", "id": …}`).
     let workspace_id = match &req.input.source {
-        Some(Source::Workspace { id }) => Some(id.clone()),
+        Some(Source::Workspace { id, .. }) => Some(id.clone()),
         _ => None,
     };
+    let request_hash = crate::workspace::sha256_hex(
+        format!("{}\n{}\n{}", req.kind.as_str(), input, req.timeout_seconds).as_bytes(),
+    );
     match store::create_job(
         &state.pool,
         tenant.as_str(),
@@ -159,6 +195,7 @@ pub async fn create_job(
         &input,
         req.idempotency_key.as_deref(),
         req.timeout_seconds,
+        &request_hash,
     )
     .await
     {
@@ -202,7 +239,7 @@ fn source_repo_not_allowed(repo: &str) -> Response {
         error: ErrorDetail {
             code: "source_repo_not_allowed".to_owned(),
             message: format!(
-                "{repo} is not on {}; a read may only read an allowlisted repository",
+                "{repo} is not on {}; a job may only read or clone an allowlisted repository",
                 crate::allowlist::SOURCE_REPOS_ENV
             ),
             details: None,
@@ -236,11 +273,16 @@ fn source_repo_not_allowed(repo: &str) -> Response {
 pub async fn job_status(
     State(state): State<AppState>,
     tenant: TenantId,
-    Json(req): Json<JobStatusRequest>,
-) -> Result<Json<Job>, AppError> {
-    Ok(Json(
-        store::get_job(&state.pool, tenant.as_str(), &req.id).await?,
-    ))
+    payload: Result<Json<JobStatusRequest>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => return invalid_json(&rejection),
+    };
+    match store::get_job(&state.pool, tenant.as_str(), &req.id).await {
+        Ok(job) => Json(job).into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
 /// Read a job by path id (human/UI use; same body as `/api/jobs/status`).
@@ -359,6 +401,95 @@ pub async fn job_events(
     }))
 }
 
+/// Default number of jobs one list page returns.
+const DEFAULT_LIST_LIMIT: u32 = 50;
+/// Largest jobs list page.
+const MAX_LIST_LIMIT: u32 = 200;
+
+/// List the tenant's jobs in id order, optionally filtered by kind or status.
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListJobsRequest {
+    /// Maximum jobs to return; default 50, at most 200.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Return jobs with an id greater than this cursor (the previous page's `next`).
+    #[serde(default)]
+    pub after: Option<String>,
+    /// Only jobs of this kind.
+    #[serde(default)]
+    pub kind: Option<JobKind>,
+    /// Only jobs in this status.
+    #[serde(default)]
+    pub status: Option<JobStatus>,
+}
+
+/// One page of jobs.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct JobListPage {
+    pub jobs: Vec<Job>,
+    /// Pass as `after` for the next page; absent when this is the last page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// List jobs for the tenant with a keyset cursor and optional kind/status filters.
+///
+/// # Errors
+///
+/// `invalid_job_input` for a malformed body or limit; a malformed cursor id is a 400.
+#[utoipa::path(
+    post,
+    path = "/api/jobs/list",
+    tag = "jobs",
+    params(TenantHeader),
+    request_body = ListJobsRequest,
+    responses(
+        (status = 200, description = "Job page", body = JobListPage),
+        (status = 400, description = "Invalid request"),
+        (status = 401, description = "Missing or invalid tenant"),
+    )
+)]
+pub async fn list_jobs(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<ListJobsRequest>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => return invalid_json(&rejection),
+    };
+    let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT);
+    if limit == 0 || limit > MAX_LIST_LIMIT {
+        return AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_job_input",
+            format!("limit must be 1..={MAX_LIST_LIMIT}"),
+        )
+        .into_response();
+    }
+    match store::list_jobs(
+        &state.pool,
+        tenant.as_str(),
+        limit,
+        req.after.as_deref(),
+        req.kind,
+        req.status,
+    )
+    .await
+    {
+        Ok((jobs, has_more)) => {
+            let next = if has_more {
+                jobs.last().map(|job| job.id.clone())
+            } else {
+                None
+            };
+            Json(JobListPage { jobs, next }).into_response()
+        }
+        Err(error) => error.into_response(),
+    }
+}
+
 /// The body `POST /api/jobs/cancel` sends: the job id.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -452,5 +583,210 @@ pub async fn job_events_by_id(
             .map(|(seq, kind, payload)| JobEvent { seq, kind, payload })
             .collect(),
         next,
+    }))
+}
+
+/// One changed file in the job artifact transport, the same shape as `result.files[]` so a paged
+/// item is decodable by `POST /api/workspaces/apply`.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobFile {
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
+    pub encoding: String,
+    pub data: String,
+}
+
+/// The upload body a runner Pod sends for its changed files.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobFilesUpload {
+    pub files: Vec<JobFile>,
+}
+
+/// What the artifact upload stored.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct JobFilesUploaded {
+    pub count: usize,
+    pub total_bytes: u64,
+}
+
+/// The body `POST /api/jobs/files` sends: job id plus the file cursor.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobFilesRequest {
+    pub id: String,
+    /// Return files after this ordinal (exclusive).
+    #[serde(default)]
+    pub after: Option<i64>,
+    /// Maximum files to return; default 100, at most 500.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// One page of a job's stored changed files.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct JobFilesPage {
+    pub files: Vec<JobFile>,
+    /// Pass as `after` for the next page; absent when no file follows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<i64>,
+    /// Total number of files the job stored for the artifact transport.
+    pub total: usize,
+}
+
+/// Store the changed files a runner uploaded with its per-job capability token.
+///
+/// # Errors
+///
+/// `AppError::NotFound` for a missing, wrong or expired token, `AppError::BadRequest` for an
+/// invalid file item, and `AppError::PayloadTooLarge` when the artifact exceeds the byte cap.
+#[utoipa::path(
+    post,
+    path = "/api/jobs/files/upload",
+    tag = "jobs",
+    request_body = JobFilesUpload,
+    responses(
+        (status = 200, description = "Changed files stored", body = JobFilesUploaded),
+        (status = 400, description = "Invalid changed-file item"),
+        (status = 404, description = "Unknown or expired capability token"),
+        (status = 413, description = "Artifact too large"),
+    )
+)]
+#[allow(clippy::too_many_lines)] // reason: one linear token-check/validate/store flow.
+pub async fn job_files_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<JobFilesUpload>, JsonRejection>,
+) -> Result<Json<JobFilesUploaded>, AppError> {
+    let token = headers
+        .get("x-files-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if token.is_empty() {
+        return Err(AppError::NotFound("job files token".to_owned()));
+    }
+    let Json(body) = payload.map_err(|rejection| AppError::BadRequest(rejection.body_text()))?;
+    let Some((job_id, tenant_id)) = store::job_files_token(&state.pool, token).await? else {
+        return Err(AppError::NotFound("job files token".to_owned()));
+    };
+    if body.files.is_empty() {
+        return Err(AppError::BadRequest(
+            "files must carry at least one changed file".to_owned(),
+        ));
+    }
+    if body.files.len() > crate::workspace::MAX_WORKSPACE_FILES {
+        return Err(AppError::BadRequest(format!(
+            "files carries {} entries, over the {}-file cap",
+            body.files.len(),
+            crate::workspace::MAX_WORKSPACE_FILES
+        )));
+    }
+    let max_size = u64::try_from(crate::workspace::MAX_WORKSPACE_FILE_BYTES).unwrap_or(u64::MAX);
+    let mut total_encoded = 0usize;
+    let mut total_bytes = 0u64;
+    let mut files = Vec::with_capacity(body.files.len());
+    for file in body.files {
+        crate::workspace::validate_path(&file.path)
+            .map_err(|error| AppError::BadRequest(error.to_string()))?;
+        if file.sha256.len() != 64 || !file.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(AppError::BadRequest(format!(
+                "{}: sha256 must be 64 hex characters",
+                file.path
+            )));
+        }
+        if file.encoding != "gzip+base64" {
+            return Err(AppError::BadRequest(format!(
+                "{}: encoding must be gzip+base64",
+                file.path
+            )));
+        }
+        if file.size > max_size {
+            return Err(AppError::BadRequest(format!(
+                "{}: size {} is over the {max_size}-byte file cap",
+                file.path, file.size
+            )));
+        }
+        total_encoded = total_encoded.saturating_add(file.data.len());
+        if total_encoded > crate::domain::MAX_ARTIFACT_BYTES {
+            return Err(AppError::PayloadTooLarge(format!(
+                "files encode to more than the {}-byte artifact cap",
+                crate::domain::MAX_ARTIFACT_BYTES
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(file.size);
+        let size = i64::try_from(file.size).map_err(|_| {
+            AppError::BadRequest(format!("{}: size does not fit in the store", file.path))
+        })?;
+        files.push(store::NewJobFile {
+            path: file.path,
+            sha256: file.sha256.to_lowercase(),
+            size,
+            encoding: file.encoding,
+            data: file.data,
+        });
+    }
+    let count = files.len();
+    store::replace_job_files(&state.pool, &job_id, &tenant_id, &files).await?;
+    Ok(Json(JobFilesUploaded { count, total_bytes }))
+}
+
+/// Read one page of a job's artifact-transported changed files.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a bad id, cursor or limit, and `AppError::NotFound` when the
+/// tenant does not own the job.
+#[utoipa::path(
+    post,
+    path = "/api/jobs/files",
+    tag = "jobs",
+    params(TenantHeader),
+    request_body = JobFilesRequest,
+    responses(
+        (status = 200, description = "Changed-file page", body = JobFilesPage),
+        (status = 400, description = "Invalid request"),
+        (status = 404, description = "Job not found for this tenant"),
+    )
+)]
+pub async fn job_files(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<JobFilesRequest>, JsonRejection>,
+) -> Result<Json<JobFilesPage>, AppError> {
+    let Json(req) = payload.map_err(|rejection| AppError::BadRequest(rejection.body_text()))?;
+    let limit = req.limit.unwrap_or(100);
+    if limit == 0 || limit > 500 {
+        return Err(AppError::BadRequest("limit must be 1..=500".to_owned()));
+    }
+    let after = req.after.unwrap_or(0);
+    if after < 0 {
+        return Err(AppError::BadRequest(
+            "after must be a non-negative ordinal".to_owned(),
+        ));
+    }
+    let _ = store::get_job(&state.pool, tenant.as_str(), &req.id).await?;
+    let (rows, has_more, total) =
+        store::job_files_page(&state.pool, tenant.as_str(), &req.id, after, limit).await?;
+    let next = if has_more {
+        rows.last().map(|row| row.0)
+    } else {
+        None
+    };
+    let files = rows
+        .into_iter()
+        .map(|(_, path, sha256, size, encoding, data)| JobFile {
+            path,
+            sha256,
+            size: u64::try_from(size).unwrap_or(0),
+            encoding,
+            data,
+        })
+        .collect();
+    Ok(Json(JobFilesPage {
+        files,
+        next,
+        total: usize::try_from(total).unwrap_or(usize::MAX),
     }))
 }

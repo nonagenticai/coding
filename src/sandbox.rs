@@ -1043,15 +1043,10 @@ impl Sandbox {
         {
             return Err(SandboxError::RootsNotEnabled);
         }
-        // The Rust test plan runs `cargo-nextest`, so an image without it would fail the job on
-        // `cargo-nextest: not found` — a failure that reads like the code's. Refuse it here
-        // instead, before a Pod exists.
-        if kind == JobKind::Test
-            && profiles_of_spec(spec_json)?.contains(&Profile::Rust)
-            && !self.config.nextest
-        {
-            return Err(SandboxError::TestRunnerNotEnabled);
-        }
+        // The Rust `check` plan runs test after lint, and both `test` and `check` run
+        // `cargo-nextest`, so an image without it would fail the job on
+        // `cargo-nextest: not found` — a failure that reads like the code's. Refuse it before a
+        // Pod exists; see the check after the profile gate below.
         if kind == JobKind::Scan && !self.config.scan {
             return Err(SandboxError::ScanNotEnabled);
         }
@@ -1098,8 +1093,9 @@ impl Sandbox {
         {
             return Err(SandboxError::OptionsNotEnabled);
         }
-        for profile in profiles_of_spec(spec_json)? {
-            if !self.config.profiles.contains(&profile) {
+        let profiles = profiles_of_spec(spec_json)?;
+        for profile in &profiles {
+            if !self.config.profiles.contains(profile) {
                 return Err(SandboxError::ProfileNotEnabled {
                     requested: profile.as_str().to_owned(),
                     enabled: self
@@ -1111,6 +1107,13 @@ impl Sandbox {
                         .join(","),
                 });
             }
+        }
+        // Both `test` and `check` run `cargo-nextest` for a Rust tree.
+        if matches!(kind, JobKind::Test | JobKind::Check)
+            && profiles.contains(&Profile::Rust)
+            && !self.config.nextest
+        {
+            return Err(SandboxError::TestRunnerNotEnabled);
         }
         let manifest = self.pod_manifest(job_id, tenant, kind, spec_json)?;
         let name = Self::pod_name(job_id);
@@ -1751,6 +1754,20 @@ mod tests {
         let spec = serde_json::json!({"input": {"profile": "rust"}});
         match sandbox
             .create_run("job-1", "tenant", JobKind::Test, &spec)
+            .await
+        {
+            Err(SandboxError::TestRunnerNotEnabled) => {}
+            other => panic!("expected TestRunnerNotEnabled, got {other:?}"),
+        }
+    }
+
+    /// `check` runs the same nextest suite after lint, so it needs the same pre-Pod gate.
+    #[tokio::test]
+    async fn a_rust_check_job_is_refused_before_any_pod_when_the_image_has_no_nextest() {
+        let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
+        let spec = serde_json::json!({"input": {"profile": "rust"}});
+        match sandbox
+            .create_run("job-2", "tenant", JobKind::Check, &spec)
             .await
         {
             Err(SandboxError::TestRunnerNotEnabled) => {}

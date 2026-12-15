@@ -8,34 +8,44 @@
 //!
 //! The tree is snapshotted (path → sha256, size) before the command and after it; only files whose
 //! bytes differ are returned. The caller applies them through `POST /api/workspaces/apply` — the
-//! job itself mutates nothing outside its Pod. When the changed files would not fit the result
-//! line budget the check fails (`changed_files_too_large`); a partial file is never returned.
+//! job itself mutates nothing outside its Pod. Small results travel inline in the result line;
+//! larger results are uploaded to the job artifact transport (`POST /api/jobs/files/upload`) and
+//! paged back through `POST /api/jobs/files`, so a partial file is never returned and the NDJSON
+//! result line stays bounded.
 
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
+use crate::domain::{JobOptions, PathOptions, ResultFiles};
 use crate::runner::PYTHON_INSTALL_DIR;
 use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, run_child};
-use crate::runner::result::{ChangedFile, Check, CheckStatus, Status};
+use crate::runner::result::{ChangedFile, Check, CheckStatus, FilesArtifact, Status};
 use crate::runner::security::Tools;
+use crate::runner::spec::FilesUpload;
 use crate::runner::upgrade::Ecosystem;
 
 /// The check name a `format` or `lock` job reports.
 const FORMAT_CHECK: &str = "format";
 const LOCK_CHECK: &str = "lock";
-/// The most compressed+encoded bytes the changed files may occupy in the result line. Leaves
-/// room inside `RESULT_LINE_BUDGET` (192 KiB) for the checks and the rest of the document.
+/// The most compressed+encoded bytes kept inline in the result line. Leaves room inside
+/// `RESULT_LINE_BUDGET` (192 KiB) for the checks and the rest of the document; larger results
+/// use the artifact transport.
 pub const MAX_FILES_RESULT_BYTES: usize = 96 * 1024;
-/// The most files one mutating job may return.
+/// The most changed files kept inline in the result line; larger results use the artifact
+/// transport.
 pub const MAX_CHANGED_FILES: usize = 64;
 /// The most stderr text a failed check carries.
 const MAX_TAIL: usize = 2048;
+/// How long one artifact upload may take.
+const ARTIFACT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Directories never snapshotted or returned: build output, environments and VCS metadata.
 const SKIP_DIRS: &[&str] = &[
@@ -64,15 +74,141 @@ pub enum Outcome {
     Cancelled(String),
 }
 
+/// The changed files of one mutating job, transported either inline or through the artifact
+/// channel.
+pub struct FinalFiles {
+    /// Inline files, empty when the artifact transport was used.
+    pub files: Vec<ChangedFile>,
+    /// The artifact manifest when the files were uploaded server-side.
+    pub artifact: Option<FilesArtifact>,
+}
+
+/// Compile the caller's path filters for a mutating job.
+struct PathSelection {
+    prefix: Option<String>,
+    globs: crate::workspace::PathFilter,
+}
+
+impl PathSelection {
+    fn compile(paths: Option<&PathOptions>) -> Result<Self, String> {
+        let Some(paths) = paths else {
+            let globs = crate::workspace::PathFilter::for_delivery(&[], &[])
+                .map_err(|error| format!("path filter: {error}"))?;
+            return Ok(Self {
+                prefix: None,
+                globs,
+            });
+        };
+        let prefix = paths
+            .prefix
+            .as_deref()
+            .map(|prefix| prefix.trim_end_matches('/'))
+            .filter(|prefix| !prefix.is_empty())
+            .map(str::to_owned);
+        let globs = crate::workspace::PathFilter::for_delivery(&paths.include, &paths.exclude)
+            .map_err(|error| format!("path filter: {error}"))?;
+        Ok(Self { prefix, globs })
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        if let Some(prefix) = &self.prefix
+            && !(path == prefix || path.starts_with(&format!("{prefix}/")))
+        {
+            return false;
+        }
+        self.globs.matches(path)
+    }
+}
+
+/// Prefix a changed-file path with its source root, so result paths are workspace-relative.
+fn effective_path(root: Option<&str>, path: &str) -> String {
+    match root.filter(|root| !root.is_empty()) {
+        Some(root) => format!("{root}/{path}"),
+        None => path.to_owned(),
+    }
+}
+
+/// Transport changed files according to the caller's option: small results stay inline, larger
+/// results are uploaded and represented by a bounded manifest.
+///
+/// # Errors
+///
+/// A `String` when the files exceed the inline budget and there is no upload capability, when the
+/// artifact is over the byte cap, or when the upload fails.
+pub async fn finalize_files(
+    mut files: Vec<ChangedFile>,
+    requested: Option<ResultFiles>,
+    upload: Option<&FilesUpload>,
+) -> Result<FinalFiles, String> {
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    let encoded_bytes = files.iter().map(|file| file.data.len()).sum::<usize>();
+    let fits_inline = files.len() <= MAX_CHANGED_FILES && encoded_bytes <= MAX_FILES_RESULT_BYTES;
+    let force_artifact = requested == Some(ResultFiles::Artifact);
+    if files.is_empty() || (!force_artifact && fits_inline) {
+        return Ok(FinalFiles {
+            files,
+            artifact: None,
+        });
+    }
+    if encoded_bytes > crate::domain::MAX_ARTIFACT_BYTES {
+        return Err(format!(
+            "the changed files encode to {encoded_bytes} bytes, over the {}-byte artifact cap",
+            crate::domain::MAX_ARTIFACT_BYTES
+        ));
+    }
+    let Some(upload) = upload else {
+        return Err(format!(
+            "the command changed {} file(s) ({encoded_bytes} encoded bytes), which does not fit \
+             the inline result line, and this job has no artifact upload configured",
+            files.len()
+        ));
+    };
+    upload_artifact(upload, &files).await?;
+    let total_bytes = files.iter().map(|file| file.size).sum::<u64>();
+    Ok(FinalFiles {
+        files: Vec::new(),
+        artifact: Some(FilesArtifact {
+            count: files.len(),
+            total_bytes,
+        }),
+    })
+}
+
+async fn upload_artifact(upload: &FilesUpload, files: &[ChangedFile]) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(ARTIFACT_UPLOAD_TIMEOUT)
+        .user_agent(concat!("coding-runner/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| format!("the artifact upload client could not be built: {err}"))?;
+    let response = client
+        .post(&upload.url)
+        .header("x-files-token", &upload.token)
+        .json(&json!({ "files": files }))
+        .send()
+        .await
+        .map_err(|err| format!("the changed files could not be uploaded: {err}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        let tail: String = body.chars().take(512).collect();
+        return Err(format!(
+            "the changed files upload answered {status}: {tail}"
+        ));
+    }
+    Ok(())
+}
+
 /// Run one `format` or `lock` unit against one materialised tree.
 // reason: one linear flow — command, stop class, snapshot diff, changed-file encoding.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 #[must_use]
 pub async fn run_unit(
     tools: &Tools,
     kind: crate::domain::JobKind,
     dir: &Path,
     source: Option<&str>,
+    root: Option<&str>,
+    options: &JobOptions,
     target_dir: &Path,
     deadline: Instant,
     cancel: &mut Cancellation,
@@ -91,16 +227,10 @@ pub async fn run_unit(
             }
             (crate::domain::JobKind::Format, Ecosystem::Python) => (
                 FORMAT_CHECK,
-                tools.uv,
-                vec![
-                    "run",
-                    "--frozen",
-                    "ruff",
-                    "format",
-                    "--config",
-                    "extend-exclude=['*.md']",
-                    ".",
-                ],
+                // The baked ruff tool runs directly: it needs no project environment, no
+                // `uv.lock`, and no network, so a lockless tree formats deterministically.
+                tools.ruff,
+                vec!["format", "--config", "extend-exclude=['*.md']", "."],
                 python_env(),
             ),
             (crate::domain::JobKind::Lock, Ecosystem::Rust) => (
@@ -122,6 +252,10 @@ pub async fn run_unit(
                 ));
             }
         };
+    let selection = match PathSelection::compile(options.paths.as_ref()) {
+        Ok(selection) => selection,
+        Err(reason) => return failed_outcome(source, check_name, reason, Instant::now()),
+    };
 
     let before = snapshot(dir);
     let started = Instant::now();
@@ -185,7 +319,7 @@ pub async fn run_unit(
     }
 
     let after = snapshot(dir);
-    let files = match collect_changed(dir, &before, &after) {
+    let files = match collect_changed(dir, &before, &after, root, &selection) {
         Ok(files) => files,
         Err(reason) => return failed_outcome(source, check_name, reason, started),
     };
@@ -222,13 +356,15 @@ fn failed_outcome(source: Option<&str>, name: &str, reason: String, started: Ins
     }
 }
 
-/// Encode the files whose bytes changed between two snapshots as gzip+base64, or name the reason
-/// they cannot travel in the result line. A deletion, too many files or an over-budget change is
-/// an error: a partial file would be a lie.
+/// Encode the files whose bytes changed between two snapshots as gzip+base64, applying the
+/// caller's path filters. A deletion is still an error (a mutating job may not remove files); the
+/// count/byte limits are transport thresholds handled by [`finalize_files`], not failures here.
 pub(crate) fn collect_changed(
     dir: &Path,
     before: &BTreeMap<String, (String, u64)>,
     after: &BTreeMap<String, (String, u64)>,
+    root: Option<&str>,
+    selection: &PathSelection,
 ) -> Result<Vec<ChangedFile>, String> {
     let (changed, deleted) = diff_snapshots(before, after);
     if !deleted.is_empty() {
@@ -241,24 +377,22 @@ pub(crate) fn collect_changed(
     let mut files = Vec::new();
     let mut encoded_total = 0usize;
     for (path, (sha, size)) in &changed {
-        if files.len() >= MAX_CHANGED_FILES {
-            return Err(format!(
-                "the command changed more than {MAX_CHANGED_FILES} files; the result would not \
-                 fit the result line"
-            ));
+        let target = effective_path(root, path);
+        if !selection.matches(&target) {
+            continue;
         }
         let bytes = std::fs::read(dir.join(path))
             .map_err(|err| format!("could not read changed file {path}: {err}"))?;
         let data = encode_gzip_base64(&bytes);
         encoded_total = encoded_total.saturating_add(data.len());
-        if encoded_total > MAX_FILES_RESULT_BYTES {
+        if encoded_total > crate::domain::MAX_ARTIFACT_BYTES {
             return Err(format!(
-                "the changed files compress to more than {MAX_FILES_RESULT_BYTES} bytes; they \
-                 cannot travel in the result line"
+                "the changed files encode to {encoded_total} bytes, over the {}-byte artifact cap",
+                crate::domain::MAX_ARTIFACT_BYTES
             ));
         }
         files.push(ChangedFile {
-            path: path.clone(),
+            path: target,
             sha256: sha.clone(),
             size: *size,
             encoding: "gzip+base64",
@@ -266,6 +400,20 @@ pub(crate) fn collect_changed(
         });
     }
     Ok(files)
+}
+
+/// Collect all changed files for a mutating command (no path filter, no root prefix).
+///
+/// # Errors
+///
+/// The same reasons as [`collect_changed`].
+pub(crate) fn collect_changed_command(
+    dir: &Path,
+    before: &BTreeMap<String, (String, u64)>,
+    after: &BTreeMap<String, (String, u64)>,
+) -> Result<Vec<ChangedFile>, String> {
+    let selection = PathSelection::compile(None)?;
+    collect_changed(dir, before, after, None, &selection)
 }
 
 /// One upgrade run: the tool to spawn, the argv of each step, and the environment they need.
@@ -312,13 +460,15 @@ fn upgrade_plan<'a>(
 /// manifest's constraints (or for the named packages only) and return the changed lockfile(s)
 /// through the same gzip+base64 channel as `format`/`lock`.
 // reason: one linear flow — commands, stop class, snapshot diff, changed-file encoding.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 #[must_use]
 pub async fn run_upgrade(
     tools: &Tools,
     dir: &Path,
     source: Option<&str>,
     packages: &[String],
+    root: Option<&str>,
+    options: &JobOptions,
     target_dir: &Path,
     deadline: Instant,
     cancel: &mut Cancellation,
@@ -328,6 +478,10 @@ pub async fn run_upgrade(
             "dependency_upgrade has no command for this tree: detected {}",
             describe_tree(dir)
         ));
+    };
+    let selection = match PathSelection::compile(options.paths.as_ref()) {
+        Ok(selection) => selection,
+        Err(reason) => return failed_outcome(source, "upgrade", reason, Instant::now()),
     };
     let UpgradePlan {
         program,
@@ -397,7 +551,7 @@ pub async fn run_upgrade(
     }
 
     let after = snapshot(dir);
-    let files = match collect_changed(dir, &before, &after) {
+    let files = match collect_changed(dir, &before, &after, root, &selection) {
         Ok(files) => files,
         Err(reason) => return failed_outcome(source, "upgrade", reason, started),
     };

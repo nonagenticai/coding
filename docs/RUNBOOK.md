@@ -23,9 +23,9 @@ built for.
 | `DATABASE_URL`, `BIND_ADDR` | api, worker | required; no default port |
 | `DATABASE_MIGRATE_URL` | api | direct connection for migrations (session advisory lock) |
 | `CODING_DEFAULT_TENANT` | api | tenant for clients that send no header |
-| `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import/import and `repo_tree`/`repo_file`; `owner/name` or `owner/*`, comma-separated |
+| `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import, github.com git job sources and `repo_tree`/`repo_file`; `owner/name` or `owner/*`, comma-separated |
 | `CODING_OUTPUT_REPOS` | api, worker | write allowlist for `github_op` delivery; `owner/name` or `owner/*`, comma-separated |
-| `CODING_API_URL` | worker | where the worker reports |
+| `CODING_API_URL` | worker | where the worker reports; also the base for the runner's changed-file artifact upload |
 | `CODING_WORKER_CONCURRENCY` | worker | default 4, max 8 (bounded by the kata quota) |
 | `CODING_RUNS_NAMESPACE` | worker | where job Pods are created (`coding-runs`) |
 | `CODING_RUNNER_IMAGE` | worker | the pinned runner digest |
@@ -35,7 +35,7 @@ built for.
 | `CODING_RUNNER_OPTIONS` | worker | `1` enables `input.options` |
 | `CODING_RUNNER_TEST_FILTER` | worker | `1` enables `input.options.test_filter` (nextest `-E` / pytest `-k`) |
 | `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN` | worker | each `1` enables its report kind; all off by default |
-| `CODING_RUNNER_MUTATE` | worker | `1` enables the mutating `format`/`lock` kinds (return changed files); off by default |
+| `CODING_RUNNER_MUTATE` | worker | `1` enables the mutating `format`/`lock` kinds (return changed files inline or via `POST /api/jobs/files`); off by default |
 | `CODING_RUNNER_COMMAND` | worker | `1` enables the bounded `command` kind (allowlisted argv, no shell, lazy services, optional changed files); off by default |
 | `CODING_RUNNER_ROOTS` | worker | `1` enables a named source's `root` subdirectory (multi-project workspaces); off by default |
 | `CODING_KATA_RUNTIME_CLASS` | worker | `coding-kata` |
@@ -113,9 +113,25 @@ external `$ref`, a malformed node), not infrastructure.
 ## Workspace engineering loop
 
 - `POST /api/workspaces/list|delete|restore` list, delete and restore a workspace (paths or the
-  whole tree) from its creation snapshot.
+  whole tree). `restore` takes an optional `revision` (default: the creation/base snapshot,
+  revision 0) and reports `changed: false` without bumping the revision when the tree already
+  matches; an unknown revision is `404 revision_not_found`.
+- `POST /api/workspaces/revisions` lists the immutable revision history (`limit`, `after`
+  cursor; entries carry `revision`, optional `label`, `cause`, `files`, `bytes`, `created_at`).
+  Revision 0 is the creation/base snapshot and every apply/import/restore records its resulting
+  revision. `POST /api/workspaces/checkpoint` labels a revision (`label` or `name`, default the
+  current revision) without moving it.
+- A job source `{"kind": "workspace", "id": …}` (and every workspace slice in `evaluate.sources`,
+  plus `github_op` workspace delivery) may pin `revision: N`. The worker checks the pin at claim
+  time before snapshot/Pod; a stale pin fails the job with `revision_conflict` naming
+  `details.current_revision`.
 - `POST /api/jobs/cancel` and `POST /api/jobs/events` are static-POST twins of the path-templated
-  job routes, so callers without path templating can cancel and follow a job.
+  job routes, so callers without path templating can cancel and follow a job. `POST /api/jobs/list`
+  lists a tenant's jobs (id cursor, optional kind/status filters).
+- Worker-side kinds (`github_op`, `repo_create`, repo reads) are not subject to the 52 KiB Pod-spec
+  cap; `evaluate.changes` is bounded separately at 8 MiB because the worker applies it before the
+  Pod spec. Idempotency keys compare a request hash (`409 idempotency_conflict` on mismatch) and
+  a key becomes reusable once its job ends non-succeeded.
 - A job's `input.sources[]` entry may carry `root` (a relative subdirectory) so one workspace with
   several projects (e.g. a Rust target at root and Python services under `sources/...`) runs each
   profile's plan in its own project root. `format`/`lock`/`dependency_upgrade` accept the same form
@@ -126,8 +142,11 @@ external `$ref`, a malformed node), not infrastructure.
 - Workspace `write` accepts `encoding: "gzip+base64"` with `base64`, so a job result's
   `files[].data` applies directly.
 - `check`/`test` results include structured `tests[]` parsed from `pytest`/`nextest` JUnit reports.
-- `github_op` `output` accepts `include`/`exclude` path globs and `mark_ready`; an existing open PR
-  has its title/body updated.
+- `github_op` `output` accepts `include`/`exclude` path globs, `root` (workspace subtree mapped
+  to the repo root), `prune` (opt-in deletions limited to the recorded import base), and
+  `mark_ready`; an existing open PR has its title/body updated only when changed and an
+  already-ready PR is a no-op. `outputs[]` delivers several repositories in one job. A workspace
+  delivery whose base branch moved is refused (`workspace_base_stale`) before any write.
 - `command` runs one bounded, allowlisted argv directly in the Pod (no shell): `input.command:
   {argv, cwd?, mutates?, services?: {postgres, redis}, timeout?}`. Example codegen/migration:
   `{"kind":"command","input":{"source":{"kind":"workspace","id":"…"},"command":{"argv":["sqlx","migrate","run"],"mutates":true,"services":{"postgres":true},"timeout":300}}}`.
