@@ -247,6 +247,10 @@ The bounded `command` kind (lane `lane/command-kind`) closes the codegen/migrati
 shell: a compiled-in toolchain/subcommand allowlist, direct argv exec, argument/output caps,
 lazy throwaway Postgres/Redis and gzip+base64 changed files — not arbitrary shell execution.
 
+Protected read-only workspace roots landed in `lane/protected-workspace-roots` (migration
+`0012_workspace_roots.sql`): `read_only` on create/import, `roots[]` on status, and
+`409 path_protected` refusals for apply/evaluate/restore/import/delivery.
+
 The workspace surface also has one shared limits table (`src/limits.rs`), per-entry import that
 reports `skipped: [{path, reason, size}]`, safe relative symlink link entries (git mode `120000`)
 with escaping links skipped, base64 binary reads and chunked `POST /api/workspaces/blob`.

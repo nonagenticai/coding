@@ -17,8 +17,8 @@ use utoipa::ToSchema;
 
 use crate::error::AppError;
 use crate::workspace::{
-    EditOp, OpOutcome, Tree, TreeFile, WorkspaceError, apply_ops, is_binary, op_paths, sha256_hex,
-    validate_path,
+    EditOp, OpOutcome, Tree, TreeFile, WorkspaceError, apply_ops, is_binary, op_paths,
+    path_under_root, sha256_hex, validate_path,
 };
 
 /// Metadata of one workspace as the API returns it.
@@ -39,6 +39,132 @@ pub struct WorkspaceMeta {
     pub bytes: i64,
     pub created_at: String,
     pub updated_at: String,
+    /// The workspace's roots with their origin and protection; populated by
+    /// [`get`], empty on list pages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<WorkspaceRoot>,
+}
+
+/// One root of a workspace: its prefix, where its tree came from, and whether it is read-only.
+#[derive(Debug, Clone, Serialize, ToSchema, sqlx::FromRow)]
+pub struct WorkspaceRoot {
+    /// Prefix without a trailing slash; `""` covers the whole workspace.
+    pub root: String,
+    /// `empty`, `upload` or `git`.
+    pub origin_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_commit: Option<String>,
+    pub read_only: bool,
+}
+
+/// The read-only root covering `path`, if any.
+#[must_use]
+pub fn protected_root<'a>(roots: &'a [WorkspaceRoot], path: &str) -> Option<&'a WorkspaceRoot> {
+    roots
+        .iter()
+        .find(|root| root.read_only && path_under_root(path, &root.root))
+}
+
+/// Refuse a path that lies inside a read-only root.
+///
+/// # Errors
+///
+/// `WorkspaceError::PathProtected` naming the path and the protecting root.
+pub fn check_writable(roots: &[WorkspaceRoot], path: &str) -> Result<(), WorkspaceError> {
+    if let Some(root) = protected_root(roots, path) {
+        return Err(WorkspaceError::PathProtected(format!(
+            "path {path:?} is inside the read-only workspace root {:?}",
+            root.root
+        )));
+    }
+    Ok(())
+}
+
+/// Load a workspace's roots.
+///
+/// # Errors
+///
+/// `AppError::Database` when the query fails.
+pub async fn roots(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+) -> Result<Vec<WorkspaceRoot>, AppError> {
+    let rows: Vec<WorkspaceRoot> = sqlx::query_as(
+        r"
+        SELECT root, origin_kind, origin_repo, origin_ref, origin_commit, read_only
+        FROM workspace_roots
+        WHERE tenant_id = $1 AND workspace_id = $2::uuid
+        ORDER BY root
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+async fn roots_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+) -> Result<Vec<WorkspaceRoot>, AppError> {
+    let rows: Vec<WorkspaceRoot> = sqlx::query_as(
+        r"
+        SELECT root, origin_kind, origin_repo, origin_ref, origin_commit, read_only
+        FROM workspace_roots
+        WHERE tenant_id = $1 AND workspace_id = $2::uuid
+        ORDER BY root
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upsert_root(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    workspace_id: &str,
+    root: &str,
+    origin_kind: &str,
+    origin_repo: Option<&str>,
+    origin_ref: Option<&str>,
+    origin_commit: Option<&str>,
+    read_only: bool,
+) -> Result<(), AppError> {
+    sqlx::query(
+        r"
+        INSERT INTO workspace_roots
+            (tenant_id, workspace_id, root, origin_kind, origin_repo, origin_ref, origin_commit, read_only)
+        VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8)
+        ON CONFLICT (workspace_id, root) DO UPDATE SET
+            origin_kind = EXCLUDED.origin_kind,
+            origin_repo = EXCLUDED.origin_repo,
+            origin_ref = EXCLUDED.origin_ref,
+            origin_commit = EXCLUDED.origin_commit,
+            read_only = EXCLUDED.read_only
+        ",
+    )
+    .bind(tenant)
+    .bind(workspace_id)
+    .bind(root)
+    .bind(origin_kind)
+    .bind(origin_repo)
+    .bind(origin_ref)
+    .bind(origin_commit)
+    .bind(read_only)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -70,6 +196,7 @@ impl From<MetaRow> for WorkspaceMeta {
             bytes: row.bytes,
             created_at: row.created_at,
             updated_at: row.updated_at,
+            roots: Vec::new(),
         }
     }
 }
@@ -311,6 +438,23 @@ pub async fn create(
     base: NewWorkspaceBase<'_>,
     tree: &Tree,
 ) -> Result<WorkspaceMeta, AppError> {
+    create_with_read_only(pool, tenant, name, base, tree, false).await
+}
+
+/// Like [`create`], marking the workspace's whole-tree root (root `""`) read-only when asked.
+///
+/// # Errors
+///
+/// The same classes as [`create`].
+#[allow(clippy::too_many_lines)] // reason: one creation transaction over blobs, files, revision and root.
+pub async fn create_with_read_only(
+    pool: &PgPool,
+    tenant: &str,
+    name: Option<&str>,
+    base: NewWorkspaceBase<'_>,
+    tree: &Tree,
+    read_only: bool,
+) -> Result<WorkspaceMeta, AppError> {
     let mut rows: Vec<(String, String, i64, i32, bool)> = Vec::with_capacity(tree.len());
     let mut total_bytes: u64 = 0;
     for (path, file) in tree {
@@ -378,6 +522,18 @@ pub async fn create(
         };
         insert_base(&mut tx, tenant, &id, &stored).await?;
     }
+    upsert_root(
+        &mut tx,
+        tenant,
+        &id,
+        "",
+        base.kind,
+        base.repo,
+        base.git_ref,
+        base.commit,
+        read_only,
+    )
+    .await?;
 
     // Content-addressed blobs: one statement for every distinct sha (array binds, so the
     // workspace id and sha list never go through a per-row string/uuid cast).
@@ -507,8 +663,11 @@ pub async fn get(pool: &PgPool, tenant: &str, id: &str) -> Result<WorkspaceMeta,
         .fetch_optional(pool)
         .await
         .map_err(|error| map_uuid(error, "workspace", id))?;
-    row.map(WorkspaceMeta::from)
-        .ok_or_else(|| workspace_not_found(id))
+    let Some(mut meta) = row.map(WorkspaceMeta::from) else {
+        return Err(workspace_not_found(id));
+    };
+    meta.roots = roots(pool, tenant, id).await?;
+    Ok(meta)
 }
 
 /// List workspaces for a tenant, ordered by id, with an id keyset cursor.
@@ -724,6 +883,14 @@ pub async fn restore(
             deleted: 0,
             changed: false,
         });
+    }
+    let workspace_roots = roots_in_tx(&mut tx, tenant, id).await?;
+    for path in to_restore
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .chain(to_delete.iter().map(String::as_str))
+    {
+        check_writable(&workspace_roots, path).map_err(|error| ws_err(&error))?;
     }
     if !to_delete.is_empty() {
         sqlx::query(
@@ -1184,6 +1351,13 @@ pub async fn apply(
         .with_details(serde_json::json!({"current_revision": current_revision})));
     }
 
+    let workspace_roots = roots_in_tx(&mut tx, tenant, id).await?;
+    for op in ops {
+        for path in op_paths(op) {
+            check_writable(&workspace_roots, path).map_err(|error| ws_err(&error))?;
+        }
+    }
+
     let paths: Vec<String> = referenced.into_iter().collect();
     let metas: Vec<FileMeta> = if paths.is_empty() {
         Vec::new()
@@ -1371,6 +1545,47 @@ pub async fn import(
     replace: bool,
     base: Option<&ImportBase<'_>>,
 ) -> Result<ImportOutcome, AppError> {
+    import_with_root(
+        pool,
+        tenant,
+        id,
+        expected_revision,
+        tree,
+        replace,
+        base,
+        None,
+    )
+    .await
+}
+
+/// Where an imported root came from and whether it is read-only.
+#[derive(Debug, Clone)]
+pub struct ImportRoot<'a> {
+    pub root: &'a str,
+    pub origin_kind: &'a str,
+    pub repo: Option<&'a str>,
+    pub git_ref: Option<&'a str>,
+    pub commit: Option<&'a str>,
+    pub read_only: bool,
+}
+
+/// Like [`import`], recording the imported root's origin/read-only flag and refusing any path
+/// inside an existing read-only root.
+///
+/// # Errors
+///
+/// The same classes as [`import`], plus `path_protected` (409) for a path in a read-only root.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub async fn import_with_root(
+    pool: &PgPool,
+    tenant: &str,
+    id: &str,
+    expected_revision: Option<i64>,
+    tree: &Tree,
+    replace: bool,
+    base: Option<&ImportBase<'_>>,
+    root_meta: Option<&ImportRoot<'_>>,
+) -> Result<ImportOutcome, AppError> {
     for (path, file) in tree {
         validate_path(path).map_err(|error| ws_err(&error))?;
         let size = u64::try_from(file.data.len()).unwrap_or(u64::MAX);
@@ -1407,6 +1622,11 @@ pub async fn import(
             ),
         )
         .with_details(serde_json::json!({"current_revision": current_revision})));
+    }
+
+    let existing_roots = roots_in_tx(&mut tx, tenant, id).await?;
+    for path in tree.keys() {
+        check_writable(&existing_roots, path).map_err(|error| ws_err(&error))?;
     }
 
     let existing: Vec<(String, i64)> = sqlx::query_as(
@@ -1541,6 +1761,20 @@ pub async fn import(
         && !paths.is_empty()
     {
         insert_base(&mut tx, tenant, id, base).await?;
+    }
+    if let Some(root) = root_meta {
+        upsert_root(
+            &mut tx,
+            tenant,
+            id,
+            root.root,
+            root.origin_kind,
+            root.repo,
+            root.git_ref,
+            root.commit,
+            root.read_only,
+        )
+        .await?;
     }
     tx.commit().await?;
     Ok(ImportOutcome {

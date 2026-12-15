@@ -363,6 +363,15 @@ blobs referenced by revision manifests as well as by the current tree and base s
   whole import. In-tree relative symlinks are recorded as link entries (target text, git mode
   `120000`) and an escaping link is skipped and reported. This is how several repositories share
   one workspace.
+- Workspace roots (`migration 0012_workspace_roots.sql`): every workspace has a root `""`
+  (whole tree) for its creation base, and each `import` adds a root at its destination prefix
+  with `origin_kind` (`empty|upload|git`), `origin_repo/ref/commit` and `read_only`. `POST
+  /api/workspaces` and `/api/workspaces/import` accept `read_only: true`; `/api/workspaces/status`
+  returns `roots: [{root, origin_kind, origin_repo?, origin_ref?, origin_commit?, read_only}]`.
+  A read-only root is enforced before any write: `apply` (all ops), `evaluate.changes`,
+  `restore` deltas, workspace `github_op` delivery (output root/files/prune) and another
+  `import` into it are refused `409 path_protected`, with no revision bump. Checkpoint/restore
+  preserve the roots table unchanged.
 - `POST /api/workspaces/revisions` lists a workspace's immutable history in ascending revision
   order (`revisions: [{revision, label?, cause, files, bytes, created_at}]`), with a `limit`
   (default 50, max 200) and an `after` revision cursor; `next` is omitted on the last page.

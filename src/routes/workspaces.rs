@@ -241,6 +241,10 @@ pub struct CreateWorkspaceRequest {
     pub name: Option<String>,
     #[serde(rename = "from")]
     pub from: WorkspaceFrom,
+    /// Mark the workspace's whole-tree root `""` read-only: every later mutation under it is
+    /// refused with `path_protected`.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// Create a workspace from an empty tree, an uploaded archive, or an allowlisted GitHub repo.
@@ -343,7 +347,7 @@ async fn create_workspace_inner(
             )
         }
     };
-    workspace_store::create(
+    workspace_store::create_with_read_only(
         &state.pool,
         tenant.as_str(),
         req.name.as_deref(),
@@ -354,6 +358,7 @@ async fn create_workspace_inner(
             commit: commit.as_deref(),
         },
         &tree,
+        req.read_only,
     )
     .await
 }
@@ -1129,6 +1134,10 @@ pub struct ImportWorkspaceRequest {
     /// When supplied, the import only succeeds if the workspace is still at this revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<i64>,
+    /// Mark the imported root read-only: every later mutation or import under it is refused with
+    /// `path_protected`.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -1265,7 +1274,18 @@ pub async fn workspace_import(
                 });
             }
             skipped_entries.sort_by(|left, right| left.path.cmp(&right.path));
-            let outcome = workspace_store::import(
+            let root_meta = workspace_store::ImportRoot {
+                root: &base_root,
+                origin_kind: match &req.from {
+                    ImportSource::Upload { .. } => "upload",
+                    ImportSource::Git { .. } => "git",
+                },
+                repo: git_base.as_ref().map(|(repo, _, _)| repo.as_str()),
+                git_ref: git_base.as_ref().map(|(_, git_ref, _)| git_ref.as_str()),
+                commit: git_base.as_ref().map(|(_, _, commit)| commit.as_str()),
+                read_only: req.read_only,
+            };
+            let outcome = workspace_store::import_with_root(
                 &state.pool,
                 tenant.as_str(),
                 &req.id,
@@ -1273,6 +1293,7 @@ pub async fn workspace_import(
                 &merged,
                 req.replace,
                 base.as_ref(),
+                Some(&root_meta),
             )
             .await?;
             serde_json::to_value(ImportResponse {

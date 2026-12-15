@@ -204,6 +204,8 @@ pub enum WorkspaceError {
     EditConflict(String),
     #[error("{0}")]
     PatchInvalid(String),
+    #[error("{0}")]
+    PathProtected(String),
 }
 
 impl WorkspaceError {
@@ -216,6 +218,7 @@ impl WorkspaceError {
             Self::TooLarge(_) => "workspace_too_large",
             Self::EditConflict(_) => "edit_conflict",
             Self::PatchInvalid(_) => "patch_invalid",
+            Self::PathProtected(_) => "path_protected",
         }
     }
 
@@ -225,9 +228,21 @@ impl WorkspaceError {
         match self {
             Self::PathInvalid(_) | Self::Invalid(_) => axum::http::StatusCode::BAD_REQUEST,
             Self::TooLarge(_) => axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            Self::EditConflict(_) | Self::PatchInvalid(_) => axum::http::StatusCode::CONFLICT,
+            Self::EditConflict(_) | Self::PatchInvalid(_) | Self::PathProtected(_) => {
+                axum::http::StatusCode::CONFLICT
+            }
         }
     }
+}
+
+/// Whether `path` names `root` itself or a file beneath it. An empty root covers the whole tree.
+#[must_use]
+pub fn path_under_root(path: &str, root: &str) -> bool {
+    root.is_empty()
+        || path == root
+        || (path.len() > root.len()
+            && path.starts_with(root)
+            && path.as_bytes().get(root.len()) == Some(&b'/'))
 }
 
 /// Validate a relative path inside a workspace tree.
