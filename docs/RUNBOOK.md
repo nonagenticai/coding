@@ -42,7 +42,9 @@ built for.
 | `CODING_KATA_RUNTIME_CLASS` | worker | `coding-kata` |
 | `CODING_KATA_RUNTIME_CLASS_LARGE` | worker | RuntimeClass for `build`/`test`/`check`/`lint`, whose VM boots at its tier's memory (`coding-kata-large`). Unset → falls back to `CODING_KATA_RUNTIME_CLASS` |
 | `CODING_RUNS_PULL_SECRET` | worker | image pull secret name, when the registry needs one |
-| `CODING_GITHUB_APP_ID`, `CODING_GITHUB_APP_INSTALLATION_ID`, `CODING_GITHUB_APP_PRIVATE_KEY_PATH` | worker | App identity for private clones |
+| `CODING_GITHUB_APP_ID`, `CODING_GITHUB_APP_INSTALLATION_ID`, `CODING_GITHUB_APP_PRIVATE_KEY_PATH` | api, worker | primary App identity (installed on `nonagenticai`) |
+| `CODING_GITHUB_PUBLIC_APP_ID`, `CODING_GITHUB_PUBLIC_APP_INSTALLATION_ID`, `CODING_GITHUB_PUBLIC_APP_PRIVATE_KEY_PATH` | api, worker | public App identity for sandbox-org repositories (installed on `conveyor-coding` with `administration: write`); all three set together |
+| `CODING_GITHUB_PUBLIC_APP_OWNERS` | api, worker | comma/space-separated repository owners routed to the public App (e.g. `conveyor-coding`); all other owners keep the primary App |
 | `CODING_GITHUB_API_BASE` | worker | optional; GitHub Enterprise API base |
 | `CODING_SCCACHE_BUCKET` | worker | unset/empty disables the compilation cache |
 | `CODING_SCCACHE_ENDPOINT` | worker | **required** with a bucket; the S3 endpoint (this repo is public, so no default address is compiled in) |

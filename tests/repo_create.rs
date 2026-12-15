@@ -37,7 +37,14 @@ struct StubInner {
 }
 
 async fn serve(stub: Stub) -> String {
-    async fn api(State(stub): State<Stub>, request: Request) -> Response {
+    serve_for(stub, "acme", "new-rs").await
+}
+
+async fn serve_for(stub: Stub, org: &'static str, name: &'static str) -> String {
+    async fn api(
+        State((stub, org, name)): State<(Stub, &'static str, &'static str)>,
+        request: Request,
+    ) -> Response {
         let method = request.method().clone();
         let path = request.uri().path().to_owned();
         stub.inner
@@ -45,27 +52,29 @@ async fn serve(stub: Stub) -> String {
             .expect("stub lock")
             .requests
             .push((method.to_string(), path.clone()));
+        let repo = format!("{org}/{name}");
         if path.starts_with("/app/installations/") {
-            return Json(json!({"token": "ghs_create"})).into_response();
+            return Json(json!({"token": format!("ghs_{org}")})).into_response();
         }
-        if method == Method::POST && path == "/orgs/acme/repos" {
+        if method == Method::POST && path == format!("/orgs/{org}/repos") {
             let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
                 .await
                 .unwrap_or_default();
             let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             stub.inner.lock().expect("stub lock").create_body = Some(body);
+            let html_url = format!("https://github.com/{repo}");
             return (
                 StatusCode::CREATED,
                 Json(json!({
-                    "full_name": REPO,
-                    "html_url": "https://github.com/acme/new-rs",
+                    "full_name": repo,
+                    "html_url": html_url,
                     "default_branch": "main",
                     "private": true
                 })),
             )
                 .into_response();
         }
-        if method == Method::GET && path == format!("/repos/{REPO}/commits/main") {
+        if method == Method::GET && path == format!("/repos/{repo}/commits/main") {
             let inner = stub.inner.lock().expect("stub lock");
             let status = StatusCode::from_u16(inner.commit_status)
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -81,7 +90,11 @@ async fn serve(stub: Stub) -> String {
         .expect("bind");
     let address = listener.local_addr().expect("address");
     tokio::spawn(async move {
-        let _ = axum::serve(listener, Router::new().fallback(api).with_state(stub)).await;
+        let _ = axum::serve(
+            listener,
+            Router::new().fallback(api).with_state((stub, org, name)),
+        )
+        .await;
     });
     format!("http://{address}")
 }
@@ -153,6 +166,51 @@ async fn a_missing_app_is_a_typed_refusal() {
         .await
         .expect_err("no app");
     assert_eq!(error.code, "repo_create_not_configured");
+}
+
+#[tokio::test]
+async fn a_sandbox_org_repo_is_created_with_the_public_app_token() {
+    let primary = Stub::default();
+    let public = Stub::default();
+    {
+        let mut inner = public.inner.lock().unwrap();
+        inner.commit_sha = "89abcdef0123456789abcdef0123456789abcdef".to_owned();
+    }
+    let primary_api = serve_for(primary.clone(), "nonagenticai", "unused").await;
+    let public_api = serve_for(public.clone(), "conveyor-coding", "new-rs").await;
+    let github_app =
+        GitHubApp::with_signer("2333879", "131797507", &primary_api, |_| Ok(vec![1u8; 256]))
+            .with_public_signer(
+                &["conveyor-coding"],
+                "5029921",
+                "170529260",
+                &public_api,
+                |_| Ok(vec![1u8; 256]),
+            );
+    let sandbox_claim = JobClaim {
+        input: json!({"repo_create": {"repo": "conveyor-coding/new-rs"}}),
+        ..claim()
+    };
+    let result = execute_with_allowlist(
+        Some(&github_app),
+        sandbox_claim,
+        &["conveyor-coding".to_owned()],
+    )
+    .await
+    .expect("creates the repository");
+    assert_eq!(result["status"], "succeeded");
+    assert_eq!(result["repo"], "conveyor-coding/new-rs");
+    let public_requests = public.inner.lock().unwrap().requests.clone();
+    assert!(
+        public_requests
+            .iter()
+            .any(|(_, path)| path == "/app/installations/170529260/access_tokens"),
+        "the public App installation mints for conveyor-coding: {public_requests:?}"
+    );
+    assert!(
+        primary.inner.lock().unwrap().requests.is_empty(),
+        "the primary App must not be used for a sandbox repository"
+    );
 }
 
 #[tokio::test]

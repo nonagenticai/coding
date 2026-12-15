@@ -446,6 +446,18 @@ deliberately separate from `CODING_OUTPUT_REPOS` — and returns `{repo, url, de
 commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refused at create
 (`400 create_org_not_allowed`) and again at claim time.
 
+### GitHub App identities
+
+Every GitHub call that mints an installation token — git clone, `repo_tree`/`repo_file`, workspace
+git import, `github_op` delivery and `repo_create` — selects the App identity by the target
+repository's owner. The primary App (`CODING_GITHUB_APP_*`, installed on `nonagenticai`) serves
+every owner not named in `CODING_GITHUB_PUBLIC_APP_OWNERS`; owners listed there (the
+`conveyor-coding` sandbox) use the public App (`CODING_GITHUB_PUBLIC_APP_*`, installation
+`170529260` of App `5029921`, which carries `administration: write` for repository creation).
+Each identity keeps its own installation token cache. The public trio and the owner list are
+all-or-nothing: a partial configuration or an owner list without the App refuses startup rather
+than silently downgrading to the primary identity.
+
 ## Module map
 
 | module | role |
