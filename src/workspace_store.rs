@@ -446,6 +446,7 @@ pub async fn create(
 /// # Errors
 ///
 /// The same classes as [`create`].
+#[allow(clippy::too_many_lines)] // reason: one creation transaction over blobs, files, revision and root.
 pub async fn create_with_read_only(
     pool: &PgPool,
     tenant: &str,

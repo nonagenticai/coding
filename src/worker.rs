@@ -334,6 +334,7 @@ async fn check_evaluate_writable(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)] // reason: one evaluate preparation over the single- and multi-slice forms.
 async fn prepare_evaluate(
     pool: &PgPool,
     api_url: Option<&str>,
