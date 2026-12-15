@@ -39,6 +39,8 @@ pub enum JobKind {
     ImageScan,
     /// Deliver a bounded tree as a branch and a pull request (worker-side; no Pod).
     GithubOp,
+    /// Read PR state/checks/files/comments or post a comment (worker-side; no Pod).
+    Github,
     /// Bulk dependency upgrade (replaces coding-repo-jobs).
     DependencyUpgrade,
     /// `PyPI` package -> crate mapping for the rewrite capability.
@@ -76,6 +78,7 @@ impl JobKind {
             Self::Sbom => "sbom",
             Self::ImageScan => "image_scan",
             Self::GithubOp => "github_op",
+            Self::Github => "github",
             Self::DependencyUpgrade => "dependency_upgrade",
             Self::CrateMap => "crate_map",
             Self::RepoCreate => "repo_create",
@@ -105,6 +108,7 @@ impl JobKind {
             "sbom" => Self::Sbom,
             "image_scan" => Self::ImageScan,
             "github_op" => Self::GithubOp,
+            "github" => Self::Github,
             "dependency_upgrade" => Self::DependencyUpgrade,
             "crate_map" => Self::CrateMap,
             "repo_create" => Self::RepoCreate,
@@ -334,6 +338,10 @@ pub struct JobInput {
     /// `output`. Use for a combined workspace that maps roots to several repositories.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<OutputSpec>,
+    /// The GitHub read/comment operation for kind `github` (worker-side; no Pod). Omitted for
+    /// every other kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GithubSpec>,
     /// The parity contract for `parity_openapi`: which named source is the rewrite's contract
     /// (the others are pinned origins) and, optionally, the slice's routes. Only
     /// `parity_openapi` may set it. Every source carries its `OpenAPI` document at `openapi.json`
@@ -556,6 +564,158 @@ fn validate_parity(parity: &ParitySpec, sources: &[NamedSource]) -> Result<(), I
                 route.path
             )));
         }
+    }
+    Ok(())
+}
+
+/// What a `github` job does: one bounded GitHub API operation, worker-side with no Pod.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubOperation {
+    PrState,
+    PrChecks,
+    PrFiles,
+    PrComments,
+    Issue,
+    IssueComments,
+    Branch,
+    Compare,
+    PrComment,
+    IssueComment,
+}
+
+impl GithubOperation {
+    /// Stable wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PrState => "pr_state",
+            Self::PrChecks => "pr_checks",
+            Self::PrFiles => "pr_files",
+            Self::PrComments => "pr_comments",
+            Self::Issue => "issue",
+            Self::IssueComments => "issue_comments",
+            Self::Branch => "branch",
+            Self::Compare => "compare",
+            Self::PrComment => "pr_comment",
+            Self::IssueComment => "issue_comment",
+        }
+    }
+
+    /// Whether this operation writes (on `CODING_OUTPUT_REPOS`) rather than reads.
+    #[must_use]
+    pub fn is_write(self) -> bool {
+        matches!(self, Self::PrComment | Self::IssueComment)
+    }
+
+    /// Whether the operation addresses a numbered PR/issue.
+    #[must_use]
+    pub fn needs_number(self) -> bool {
+        !matches!(self, Self::Branch | Self::Compare)
+    }
+}
+
+/// The closed input of a `github` job.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GithubSpec {
+    pub operation: GithubOperation,
+    /// `owner/name` on github.com.
+    pub repo: String,
+    /// PR or issue number for the numbered operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+    /// Branch/ref for `branch` and `compare` (the head ref).
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+    /// Base ref for `compare`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Comment body for `pr_comment`/`issue_comment` (at most 65,536 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// List page (default 1) for the paged read operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    /// Items per page (default 100, at most 100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_page: Option<u32>,
+}
+
+/// The longest comment body accepted.
+pub const MAX_GITHUB_COMMENT_BYTES: usize = 65_536;
+
+fn validate_github(spec: &GithubSpec) -> Result<(), InputError> {
+    validate_repo_shape("input.github.repo", &spec.repo)?;
+    if spec.operation.needs_number() {
+        if spec.number.is_none_or(|number| number == 0) {
+            return Err(InputError::new(format!(
+                "input.github.number must be a positive PR or issue number for {}",
+                spec.operation.as_str()
+            )));
+        }
+    } else if spec.number.is_some() {
+        return Err(InputError::new(format!(
+            "input.github.number is not used by {}",
+            spec.operation.as_str()
+        )));
+    }
+    match spec.operation {
+        GithubOperation::Branch | GithubOperation::Compare => {
+            let Some(git_ref) = &spec.git_ref else {
+                return Err(InputError::new(format!(
+                    "input.github.ref is required for {}",
+                    spec.operation.as_str()
+                )));
+            };
+            validate_output_ref("input.github.ref", git_ref)?;
+        }
+        _ if spec.git_ref.is_some() => {
+            return Err(InputError::new(format!(
+                "input.github.ref is not used by {}",
+                spec.operation.as_str()
+            )));
+        }
+        _ => {}
+    }
+    if spec.operation == GithubOperation::Compare {
+        let Some(base) = &spec.base else {
+            return Err(InputError::new("input.github.base is required for compare"));
+        };
+        validate_output_ref("input.github.base", base)?;
+    } else if spec.base.is_some() {
+        return Err(InputError::new(format!(
+            "input.github.base is not used by {}",
+            spec.operation.as_str()
+        )));
+    }
+    if spec.operation.is_write() {
+        let Some(body) = &spec.body else {
+            return Err(InputError::new(format!(
+                "input.github.body is required for {}",
+                spec.operation.as_str()
+            )));
+        };
+        if body.trim().is_empty() || body.len() > MAX_GITHUB_COMMENT_BYTES {
+            return Err(InputError::new(format!(
+                "input.github.body must be 1..={MAX_GITHUB_COMMENT_BYTES} bytes after trimming"
+            )));
+        }
+    } else if spec.body.is_some() {
+        return Err(InputError::new(format!(
+            "input.github.body is only valid for pr_comment or issue_comment, not {}",
+            spec.operation.as_str()
+        )));
+    }
+    if let Some(page) = spec.page
+        && (page == 0 || page > 1000)
+    {
+        return Err(InputError::new("input.github.page must be 1..=1000"));
+    }
+    if let Some(per_page) = spec.per_page
+        && !(1..=100).contains(&per_page)
+    {
+        return Err(InputError::new("input.github.per_page must be 1..=100"));
     }
     Ok(())
 }
@@ -971,7 +1131,7 @@ impl JobInput {
                 kind.as_str()
             )));
         }
-        self.validate_shape()?;
+        self.validate_shape(kind)?;
         if kind == JobKind::RepoCreate {
             let Some(spec) = &self.repo_create else {
                 return Err(InputError::new(
@@ -984,6 +1144,7 @@ impl JobInput {
                 || self.image.is_some()
                 || self.output.is_some()
                 || !self.outputs.is_empty()
+                || self.github.is_some()
                 || self.read.is_some()
                 || self.parity.is_some()
                 || self.evaluate.is_some()
@@ -1030,6 +1191,35 @@ impl JobInput {
             )));
         }
         self.validate_upgrade(kind)?;
+        if kind == JobKind::Github {
+            let Some(spec) = &self.github else {
+                return Err(InputError::new(
+                    "kind github requires input.github {operation, repo}: there is nothing to do \
+                     without it",
+                ));
+            };
+            if self.source.is_some()
+                || !self.sources.is_empty()
+                || self.image.is_some()
+                || self.output.is_some()
+                || self.read.is_some()
+                || self.parity.is_some()
+                || self.evaluate.is_some()
+                || self.repo_create.is_some()
+                || self.upgrade.is_some()
+            {
+                return Err(InputError::new(
+                    "kind github carries only input.github; it must not set a source, image, \
+                     output, read, parity, evaluate, repo_create or upgrade field",
+                ));
+            }
+            validate_github(spec)?;
+        } else if self.github.is_some() {
+            return Err(InputError::new(format!(
+                "kind {} must not set input.github; only github reads or comments",
+                kind.as_str()
+            )));
+        }
         if kind == JobKind::ParityOpenapi {
             let Some(parity) = &self.parity else {
                 return Err(InputError::new(
@@ -1319,7 +1509,7 @@ impl JobInput {
     }
 
     /// The rules that hold for every kind, including the ones that run no code.
-    fn validate_shape(&self) -> Result<(), InputError> {
+    fn validate_shape(&self, _kind: JobKind) -> Result<(), InputError> {
         if self.source.is_some() && !self.sources.is_empty() {
             return Err(InputError::new(
                 "input.source and input.sources are mutually exclusive; send exactly one form",
@@ -1769,6 +1959,7 @@ mod tests {
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
+            github: None,
             parity: None,
             image: None,
             sources: Vec::new(),
@@ -1794,6 +1985,7 @@ mod tests {
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
+            github: None,
             parity: None,
             image: None,
             sources: Vec::new(),
@@ -2027,6 +2219,7 @@ mod tests {
                 profile: Profile::Rust,
                 output: None,
                 outputs: Vec::new(),
+                github: None,
                 parity: None,
                 image: None,
                 sources: Vec::new(),
@@ -2053,6 +2246,7 @@ mod tests {
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
+            github: None,
             parity: None,
             image: None,
             sources: Vec::new(),
@@ -2093,6 +2287,7 @@ mod tests {
             profile: Profile::Rust,
             output: output_spec,
             outputs: Vec::new(),
+            github: None,
             parity: None,
             image: None,
             source,
@@ -2254,6 +2449,7 @@ mod tests {
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
+            github: None,
             parity: spec,
             image: None,
             sources: list,
@@ -2426,6 +2622,7 @@ mod tests {
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
+            github: None,
             parity: None,
             image: None,
             sources: Vec::new(),
@@ -2508,6 +2705,7 @@ mod tests {
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
+            github: None,
             parity: None,
             image: None,
             source: None,
@@ -2663,5 +2861,29 @@ mod tests {
         }
         let error = reject(&sources(vec![source]), JobKind::Check);
         assert!(error.message.contains("minted by the server"), "{error:?}");
+    }
+    #[test]
+    fn a_github_job_refuses_unknown_or_merge_operation() {
+        let merge: Result<JobInput, _> = serde_json::from_value(serde_json::json!({
+            "github": {"operation": "merge", "repo": "fixture/repo", "number": 1}
+        }));
+        assert!(
+            merge.is_err(),
+            "merge is not part of the closed operation set"
+        );
+        let bad = JobInput {
+            github: Some(crate::domain::GithubSpec {
+                operation: crate::domain::GithubOperation::PrState,
+                repo: "fixture/repo".to_owned(),
+                number: None,
+                git_ref: None,
+                base: None,
+                body: None,
+                page: None,
+                per_page: None,
+            }),
+            ..JobInput::default()
+        };
+        assert!(bad.validate(JobKind::Github).is_err());
     }
 }

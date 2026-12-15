@@ -120,6 +120,28 @@ pub async fn create_job(
             return source_repo_not_allowed(&repo);
         }
     }
+    // A `github` read uses the read allowlist and a comment uses the write allowlist, refused
+    // at create time and checked again in the worker before any GitHub call.
+    if req.kind == JobKind::Github
+        && let Some(spec) = &req.input.github
+    {
+        if spec.operation.is_write() {
+            if !crate::allowlist::repo_allowed(&state.output_repos, &spec.repo) {
+                return AppError::coded(
+                    StatusCode::BAD_REQUEST,
+                    "output_repo_not_allowed",
+                    format!(
+                        "{} is not on {}; a comment may only target an allowlisted repository",
+                        spec.repo,
+                        crate::allowlist::OUTPUT_REPOS_ENV
+                    ),
+                )
+                .into_response();
+            }
+        } else if !crate::allowlist::repo_allowed(&state.source_repos, &spec.repo) {
+            return source_repo_not_allowed(&spec.repo);
+        }
+    }
     // Every uploaded source must already belong to this tenant: naming another tenant's id would
     // otherwise let a job read an archive the caller never uploaded. Both the single and the
     // multi-source form are checked here, so a bad id is a 404 at create time — never a 202

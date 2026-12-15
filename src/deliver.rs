@@ -1109,7 +1109,7 @@ fn retryable_response(response: &Github) -> bool {
 }
 
 /// One attempt. Every HTTP status is `Ok` so the caller decides which are meaningful.
-async fn github_once(
+pub(crate) async fn github_once(
     client: &reqwest::Client,
     api: &str,
     token: &str,
