@@ -1238,7 +1238,7 @@ async fn execute_claim(
             | crate::domain::JobKind::RepoFile
             | crate::domain::JobKind::RepoCreate
     );
-    let mut exec_future = Box::pin(executor(claim.clone()));
+    let mut exec_future = executor(claim.clone());
     let outcome = if worker_side {
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1252,7 +1252,7 @@ async fn execute_claim(
                     );
                     return Ok(());
                 }
-                () = tick.tick() => {
+                _ = tick.tick() => {
                     if store::cancel_requested(pool, &owner, &claim.id).await? {
                         store::cancel_claimed(pool, &owner, &claim.id).await?;
                         tracing::info!(job_id = %claim.id, "worker-side job cancelled while it ran");
@@ -1597,9 +1597,10 @@ mod tests {
         let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
             .expect("lazy pool");
         let allowed = vec!["allowed/*".to_owned()];
-        let error = prepare_input(&pool, None, Some(&app), &allowed, &claim)
-            .await
-            .expect_err("non-allowlisted clone is refused");
+        let error = match prepare_input(&pool, None, Some(&app), &allowed, &claim).await {
+            Ok(_) => panic!("non-allowlisted clone is refused"),
+            Err(error) => error,
+        };
         assert_eq!(error.code, "source_repo_not_allowed");
     }
 
