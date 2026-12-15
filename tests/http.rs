@@ -1349,6 +1349,7 @@ async fn job_files_pages_artifact_and_rejects_wrong_token() {
         &serde_json::json!({}),
         None,
         900,
+        "test-hash",
     )
     .await
     .expect("job");
