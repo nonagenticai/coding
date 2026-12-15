@@ -30,6 +30,16 @@ pub enum SpecError {
     Invalid(String),
 }
 
+/// Where a mutating job uploads changed files that do not fit its inline result line.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesUpload {
+    /// The API route that stores the artifact (`POST /api/jobs/files/upload`).
+    pub url: String,
+    /// The per-job capability token, sent as `x-files-token`.
+    pub token: String,
+}
+
 /// One job as the worker hands it to a Pod.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +64,10 @@ pub struct RunnerSpec {
     /// Where the code comes from.
     #[serde(default)]
     pub input: JobInput,
+    /// Where a mutating job uploads changed files over the inline result-line budget. The worker
+    /// mints it; a caller never supplies it, and it is absent on jobs that cannot mutate files.
+    #[serde(default)]
+    pub files_upload: Option<FilesUpload>,
 }
 
 fn default_deadline() -> u64 {
@@ -98,6 +112,48 @@ impl RunnerSpec {
         if self.deadline_seconds == 0 || self.deadline_seconds > MAX_DEADLINE_SECONDS {
             return Err(SpecError::Invalid(format!(
                 "deadline_seconds must be between 1 and {MAX_DEADLINE_SECONDS}"
+            )));
+        }
+        if let Some(upload) = &self.files_upload {
+            if upload.url.len() < 8
+                || upload.url.len() > 2048
+                || !(upload.url.starts_with("http://") || upload.url.starts_with("https://"))
+                || upload
+                    .url
+                    .chars()
+                    .any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+            {
+                return Err(SpecError::Invalid(
+                    "files_upload.url must be an http(s) URL of 8..=2048 characters with no \
+                     whitespace or control characters"
+                        .to_owned(),
+                ));
+            }
+            if !(16..=256).contains(&upload.token.len())
+                || !upload.token.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Err(SpecError::Invalid(
+                    "files_upload.token must be 16..=256 hex characters".to_owned(),
+                ));
+            }
+        }
+        if self.kind == JobKind::Command {
+            if !self.input.sources.is_empty() {
+                return Err(SpecError::Invalid(
+                    "kind command runs against one input.source; input.sources is not supported"
+                        .to_owned(),
+                ));
+            }
+            let Some(command) = &self.input.command else {
+                return Err(SpecError::Invalid(
+                    "kind command requires input.command {argv, ...}".to_owned(),
+                ));
+            };
+            crate::runner::command::validate_spec(command).map_err(SpecError::Invalid)?;
+        } else if self.input.command.is_some() {
+            return Err(SpecError::Invalid(format!(
+                "kind {} must not set input.command; only command runs one bounded argv",
+                self.kind.as_str()
             )));
         }
         if self.input.source.is_some() && !self.input.sources.is_empty() {
@@ -169,7 +225,7 @@ impl RunnerSpec {
     pub fn needs_source(&self) -> bool {
         matches!(
             self.kind,
-            JobKind::Test | JobKind::Lint | JobKind::Build | JobKind::Check
+            JobKind::Test | JobKind::Lint | JobKind::Build | JobKind::Check | JobKind::Command
         )
     }
 }
@@ -386,6 +442,7 @@ mod tests {
                 source,
                 ..Default::default()
             },
+            files_upload: None,
         }
     }
 

@@ -124,6 +124,7 @@ fn config_is_fail_closed() {
     assert!(!config.dependency_upgrade);
     assert!(!config.sbom);
     assert!(!config.image_scan);
+    assert!(!config.command);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -822,11 +823,13 @@ async fn every_named_upload_source_is_prepared_with_its_own_capability() {
                 data: b"[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
                     .to_vec(),
                 executable: false,
+                symlink: false,
             },
             coding::source_archive::PackFile {
                 path: "src/lib.rs".to_owned(),
                 data: marker.as_bytes().to_vec(),
                 executable: false,
+                symlink: false,
             },
         ])
         .expect("pack");
@@ -930,6 +933,80 @@ async fn every_named_upload_source_is_prepared_with_its_own_capability() {
 // ─────────────────────────────────────────────────────────────────────────────
 // The report kinds are refused before a Pod unless the image implements them
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// A mutating job carries a per-job artifact upload capability in its Pod spec, minted by the
+/// worker and stored for the upload route.
+#[tokio::test]
+async fn a_mutating_job_carries_its_artifact_upload_capability() {
+    let url = std::env::var("TEST_DATABASE_URL")
+        .expect("TEST_DATABASE_URL must point at a real Postgres 18: this test never skips");
+    let pool = coding::db::connect(&url)
+        .await
+        .expect("connect TEST_DATABASE_URL");
+    coding::db::migrate(&pool).await.expect("migrate");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let tenant = format!("sandbox-files-{}-{nanos}", std::process::id());
+    let input = json!({"source": {"kind": "inline", "files": [
+        {"path": "Cargo.toml", "text": "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n"}
+    ]}});
+    let job = coding::store::create_job(&pool, &tenant, JobKind::Format, None, &input, None, 60)
+        .await
+        .expect("job");
+    let stub = stub(StubInner {
+        pod: Some(json!({ "status": { "phase": "Succeeded" } })),
+        log:
+            "{\"coding_result\":{\"status\":\"succeeded\",\"summary\":\"1 of 1 checks passed\"}}\n"
+                .to_owned(),
+        ..Default::default()
+    });
+    let sandbox = sandbox_for(&stub).await;
+    let mut claim = claim(&job.id, JobKind::Format, 60);
+    claim.tenant_id = tenant.clone();
+    claim.input = input;
+    let result = execute_sandbox(
+        &sandbox,
+        &pool,
+        Some("http://coding.example.test:8687"),
+        None,
+        claim,
+    )
+    .await
+    .expect("the stub pod succeeds");
+    assert_eq!(result["status"], "succeeded");
+
+    let created = stub.inner.lock().expect("stub lock").created.clone();
+    let spec_text = created[0]["spec"]["containers"][0]["env"][0]["value"]
+        .as_str()
+        .expect("the spec rides in CODING_JOB_SPEC");
+    let spec: Value = serde_json::from_str(spec_text).expect("spec json");
+    let upload = &spec["files_upload"];
+    assert_eq!(
+        upload["url"],
+        "http://coding.example.test:8687/api/jobs/files/upload"
+    );
+    let token = upload["token"].as_str().expect("upload token");
+    assert!(
+        token.len() >= 16 && token.chars().all(|c| c.is_ascii_hexdigit()),
+        "the capability token is hex: {token}"
+    );
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT token FROM job_file_tokens WHERE job_id = $1::uuid")
+            .bind(&job.id)
+            .fetch_optional(&pool)
+            .await
+            .expect("token query");
+    assert_eq!(stored.as_deref(), Some(token));
+
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    pool.close().await;
+}
 
 /// `test_filter` is refused before any Pod unless the image understands it.
 #[tokio::test]
@@ -1086,4 +1163,66 @@ async fn report_kinds_create_a_pod_when_the_image_implements_them() {
             "{kind:?}: the created Pod is the one the client asked for"
         );
     }
+}
+
+/// `command` is refused before any Pod unless the image carries the bounded command executor;
+/// with the flag on, its Pod keeps the Restricted-PSS isolation and carries no extra credentials.
+#[tokio::test]
+async fn l10_8_command_capability_is_gated_before_a_pod() {
+    let spec = json!({
+        "input": {
+            "source": {"kind": "git", "url": "https://x/y"},
+            "command": {"argv": ["cargo", "test", "--locked"]}
+        }
+    });
+    let stub_off = stub(StubInner::default());
+    let sandbox = sandbox_with(&stub_off, |config| config.command = false).await;
+    let error = sandbox
+        .create_run("job-1", "tenant-a", JobKind::Command, &spec)
+        .await
+        .expect_err("a command job the image does not implement must be refused");
+    assert!(
+        matches!(error, SandboxError::CommandNotEnabled),
+        "unexpected refusal {error:?}"
+    );
+    assert!(
+        error.to_string().contains(coding::sandbox::COMMAND_ENV),
+        "the refusal must name the flag: {error}"
+    );
+    assert!(
+        stub_off.inner.lock().expect("stub lock").created.is_empty(),
+        "no Pod may be created before the refusal"
+    );
+
+    let stub_on = stub(StubInner::default());
+    let sandbox = sandbox_for(&stub_on).await;
+    let name = sandbox
+        .create_run("job-1", "tenant-a", JobKind::Command, &spec)
+        .await
+        .expect("command with the flag on must create a Pod");
+    let created = stub_on.inner.lock().expect("stub lock").created.clone();
+    assert_eq!(created.len(), 1, "exactly one Pod is created");
+    let manifest = &created[0];
+    assert_eq!(manifest["metadata"]["name"], name);
+    let pod = &manifest["spec"];
+    assert_eq!(pod["automountServiceAccountToken"], false);
+    assert_eq!(pod["enableServiceLinks"], false);
+    assert_eq!(
+        pod["securityContext"]["seccompProfile"]["type"],
+        "RuntimeDefault"
+    );
+    let container = &pod["containers"][0];
+    assert_eq!(
+        container["securityContext"]["allowPrivilegeEscalation"],
+        false
+    );
+    assert_eq!(container["securityContext"]["readOnlyRootFilesystem"], true);
+    assert_eq!(
+        container["securityContext"]["capabilities"]["drop"],
+        json!(["ALL"])
+    );
+    let env = container["env"].as_array().expect("env array");
+    assert_eq!(env.len(), 1, "no extra credentials in the command Pod env");
+    assert_eq!(env[0]["name"], "CODING_JOB_SPEC");
+    assert_eq!(pod["runtimeClassName"], "coding-kata-large");
 }

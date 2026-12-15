@@ -1,12 +1,14 @@
 //! `github_op`: deliver a bounded output tree as a branch and a pull request.
 //!
 //! The tree is the job's `source`: an archive uploaded with the job, or the files the agent
-//! produced carried inline. The target is `input.output`. This runs in the WORKER — no Pod is
-//! created — so the App's installation token never reaches untrusted code, and the untrusted
-//! tree never reaches a shell. Every check runs before the first write: the repo must be on
-//! `CODING_OUTPUT_REPOS`, the installation must see it, the base ref must exist, and the source's
-//! own caps bound the tree. The delivery is an overlay: the tree POST names the base commit's
-//! tree as `base_tree` and only the files this job changes, so every other file is preserved.
+//! produced carried inline. The targets are `input.output` or `input.outputs`. This runs in the
+//! WORKER — no Pod is created — so the App's installation token never reaches untrusted code,
+//! and the untrusted tree never reaches a shell. Every check runs before the first write: the
+//! repo must be on `CODING_OUTPUT_REPOS`, the installation must see it, the base ref must exist,
+//! and the source's own caps bound the tree. The delivery is an overlay: the tree POST names the
+//! base commit's tree as `base_tree` and only the files this job changes, so every other file is
+//! preserved. A workspace delivery pins its repository base commit and only prunes paths that
+//! were imported from that base.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -17,8 +19,9 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use crate::domain::{InlineFile, JobError, JobInput, JobKind, Source};
+use crate::domain::{InlineFile, JobError, JobInput, JobKind, OutputSpec, Source};
 use crate::github_app::GitHubApp;
+use crate::limits;
 use crate::source_archive;
 use crate::store::JobClaim;
 use crate::workspace::{PathFilter, Tree as WorkspaceTree};
@@ -27,12 +30,9 @@ use crate::workspace_store;
 /// The repositories a delivery may write to. Unset or empty is a configuration error, never a
 /// silent "allow all": the worker is the one holding the write token.
 const OUTPUT_REPOS_ENV: &str = "CODING_OUTPUT_REPOS";
-/// A delivery is bounded well below the archive caps: every file is one GitHub blob request, so
-/// the count is the API budget, not just the disk.
-const MAX_DELIVER_FILES: usize = 2_000;
-/// A workspace delivery may carry a whole repository (workspace cap), and uploads only the files
-/// whose content differs from the target base tree plus explicit deletions.
-const MAX_DELIVER_WORKSPACE_FILES: usize = crate::workspace::MAX_WORKSPACE_FILES;
+/// A delivery carries at most the shared entry cap; per-file and total byte caps come from the
+/// same [`limits`] table.
+const MAX_DELIVER_FILES: usize = limits::MAX_ENTRIES;
 /// How many blob uploads are in flight at once. A serial loop is one round trip per file; eight
 /// keeps GitHub's secondary rate limits and the worker's CPU in view while cutting the window by
 /// nearly an order of magnitude.
@@ -53,8 +53,9 @@ static DELIVERY_SEQ: AtomicU64 = AtomicU64::new(0);
 /// # Errors
 ///
 /// `JobError` with `output_not_configured` (no allowlist / no App), `output_repo_not_allowed`,
-/// `output_repo_not_visible`, `output_base_missing`, `source_unavailable`, `output_invalid` (the
-/// archive), `github_app_error` or `github_api_error` (retryable on 5xx/429).
+/// `output_repo_not_visible`, `output_base_missing`, `workspace_base_missing`,
+/// `workspace_base_stale`, `source_unavailable`, `output_invalid` (the archive),
+/// `github_app_error` or `github_api_error` (retryable on 5xx/429).
 // One linear write sequence: every check precedes the first write, and splitting the steps into
 // helpers would scatter that order across call sites — the order IS the safety argument.
 #[allow(clippy::too_many_lines)]
@@ -92,12 +93,7 @@ pub async fn execute_with_allowlist(
     input
         .validate(JobKind::GithubOp)
         .map_err(|err| invalid(format!("the job input is invalid: {}", err.message)))?;
-    let output = input
-        .output
-        .clone()
-        .ok_or_else(|| invalid("github_op requires input.output".to_owned()))?;
-    let filter = PathFilter::for_delivery(&output.include, &output.exclude)
-        .map_err(|error| invalid(format!("output include/exclude: {error}")))?;
+    let outputs: Vec<OutputSpec> = input.delivery_outputs().into_iter().cloned().collect();
     let workspace_source = matches!(input.source, Some(Source::Workspace { .. }));
     match &input.source {
         Some(Source::Upload { .. } | Source::Inline { .. } | Source::Workspace { .. }) => {}
@@ -107,17 +103,19 @@ pub async fn execute_with_allowlist(
             ));
         }
     }
-    if !crate::allowlist::repo_allowed(allowlist, &output.repo) {
-        return Err(JobError {
-            code: "output_repo_not_allowed".to_owned(),
-            message: format!(
-                "{} is not on {OUTPUT_REPOS_ENV}; a delivery may only write to an allowlisted \
-                 repository",
-                output.repo
-            ),
-            details: None,
-            retryable: false,
-        });
+    for output in &outputs {
+        if !crate::allowlist::repo_allowed(allowlist, &output.repo) {
+            return Err(JobError {
+                code: "output_repo_not_allowed".to_owned(),
+                message: format!(
+                    "{} is not on {OUTPUT_REPOS_ENV}; a delivery may only write to an allowlisted \
+                     repository",
+                    output.repo
+                ),
+                details: None,
+                retryable: false,
+            });
+        }
     }
     let app = github_app.ok_or_else(|| JobError {
         code: "output_not_configured".to_owned(),
@@ -128,8 +126,8 @@ pub async fn execute_with_allowlist(
 
     // The tree: an upload is read straight from the store (the same row and token the runner
     // would fetch) and unpacked under the archive's caps; an inline source is written into the
-    // same temp tree, skipping the unpack. Both are walked by `collect_files` and bounded by
-    // every cap below.
+    // same temp tree, skipping the unpack; a workspace is snapshotted once. Both are walked by
+    // `collect_files` and bounded by every cap below.
     let dir = std::env::temp_dir().join(format!(
         "coding-deliver-{}-{}-{}",
         claim.id,
@@ -139,55 +137,38 @@ pub async fn execute_with_allowlist(
     let _ = std::fs::remove_dir_all(&dir);
     let _cleanup = Cleanup(dir.clone());
     let mut workspace_usage: Option<Value> = None;
-    let manifest = match &input.source {
+    let mut workspace_id: Option<String> = None;
+    match &input.source {
         Some(Source::Upload { id, .. }) => {
             let blob = fetch_upload(pool, &claim, id).await?;
             source_archive::unpack(&blob, &dir)
-                .map_err(|err| invalid(format!("the output archive is invalid: {err}")))?
+                .map_err(|err| invalid(format!("the output archive is invalid: {err}")))?;
         }
         Some(Source::Inline { files }) => {
             materialize_inline(&dir, files)?;
-            source_archive::Manifest {
-                files: files.len(),
-                bytes: files
-                    .iter()
-                    .map(|file| u64::try_from(file.text.len()).unwrap_or(u64::MAX))
-                    .sum(),
-            }
         }
-        Some(Source::Workspace { id }) => {
+        Some(Source::Workspace { id, revision }) => {
             let (meta, tree) = workspace_store::load_snapshot(pool, &claim.tenant_id, id)
                 .await
                 .map_err(deliver_app_error)?;
+            if let Some(expected) = *revision
+                && expected != meta.revision
+            {
+                return Err(JobError {
+                    code: "revision_conflict".to_owned(),
+                    message: format!(
+                        "workspace {id} is at revision {}, not the expected {expected}",
+                        meta.revision
+                    ),
+                    details: Some(json!({"current_revision": meta.revision})),
+                    retryable: false,
+                });
+            }
             materialize_workspace(&dir, &tree)?;
             workspace_usage = Some(json!({"id": id, "revision": meta.revision}));
-            source_archive::Manifest {
-                files: tree.len(),
-                bytes: tree
-                    .values()
-                    .map(|file| u64::try_from(file.data.len()).unwrap_or(u64::MAX))
-                    .sum(),
-            }
+            workspace_id = Some(id.clone());
         }
         _ => return Err(invalid("github_op requires a source tree".to_owned())),
-    };
-    let mut files = collect_files(&dir)?;
-    files.retain(|file| filter.matches(&file.relative));
-    if files.is_empty() {
-        return Err(invalid(
-            "the output tree has no files after include/exclude filtering".to_owned(),
-        ));
-    }
-    let max_files = if workspace_source {
-        MAX_DELIVER_WORKSPACE_FILES
-    } else {
-        MAX_DELIVER_FILES
-    };
-    if files.len() > max_files {
-        return Err(invalid(format!(
-            "the output archive has {} files, over the {max_files}-file delivery cap",
-            files.len()
-        )));
     }
 
     let token = app.installation_token().await.map_err(|err| JobError {
@@ -211,14 +192,76 @@ pub async fn execute_with_allowlist(
             details: None,
             retryable: true,
         })?;
-    let repo = output.repo.clone();
 
-    // Visible to the installation? A 404 here is about the repo, not the ref.
-    ensure_time(deadline)?;
+    let context = DeliveryContext {
+        pool,
+        claim: &claim,
+        workspace_id: workspace_id.as_deref(),
+        workspace_source,
+        dir: &dir,
+        client: &client,
+        api: &api,
+        token: &token,
+        deadline,
+    };
+    let mut results = Vec::with_capacity(outputs.len());
+    for output in &outputs {
+        ensure_time(deadline)?;
+        results.push(deliver_one(&context, output).await?);
+    }
+    Ok(combine_results(&results, workspace_usage.as_ref()))
+}
+
+/// Shared state for delivering one output target.
+struct DeliveryContext<'a> {
+    pool: &'a PgPool,
+    claim: &'a JobClaim,
+    workspace_id: Option<&'a str>,
+    workspace_source: bool,
+    dir: &'a Path,
+    client: &'a reqwest::Client,
+    api: &'a str,
+    token: &'a str,
+    deadline: tokio::time::Instant,
+}
+
+/// Deliver one output target: pin its base, select its subtree, upload blobs, create the commit,
+/// branch and pull request (reusing an open PR on the same head).
+// One linear write sequence: every check precedes the first write, and splitting the steps into
+// helpers would scatter that order across call sites — the order IS the safety argument.
+#[allow(clippy::too_many_lines)]
+async fn deliver_one(
+    context: &DeliveryContext<'_>,
+    output: &OutputSpec,
+) -> Result<Value, JobError> {
+    let filter = PathFilter::for_delivery(&output.include, &output.exclude)
+        .map_err(|error| invalid(format!("output include/exclude: {error}")))?;
+    let dir = context.dir;
+    let subdir = match output.root.as_deref() {
+        Some(root) => dir.join(root),
+        None => dir.to_path_buf(),
+    };
+    if !subdir.is_dir() {
+        return Err(invalid(format!(
+            "output.root {:?} is not a directory in the delivered tree",
+            output.root.as_deref().unwrap_or("")
+        )));
+    }
+    let mut files = collect_files(&subdir)?;
+    files.retain(|file| filter.matches(&file.relative));
+    if files.len() > MAX_DELIVER_FILES {
+        return Err(invalid(format!(
+            "the output archive has {} files, over the {MAX_DELIVER_FILES}-file delivery cap",
+            files.len()
+        )));
+    }
+
+    let repo = output.repo.clone();
+    ensure_time(context.deadline)?;
     let visible = github(
-        &client,
-        &api,
-        &token,
+        context.client,
+        context.api,
+        context.token,
         Method::GET,
         &format!("/repos/{repo}"),
         None,
@@ -240,8 +283,16 @@ pub async fn execute_with_allowlist(
     }
 
     let base_path = format!("/repos/{repo}/git/ref/heads/{}", output.base);
-    ensure_time(deadline)?;
-    let base_ref = github(&client, &api, &token, Method::GET, &base_path, None).await?;
+    ensure_time(context.deadline)?;
+    let base_ref = github(
+        context.client,
+        context.api,
+        context.token,
+        Method::GET,
+        &base_path,
+        None,
+    )
+    .await?;
     let base_sha = if base_ref.status.is_success() {
         base_ref.body["object"]["sha"]
             .as_str()
@@ -259,12 +310,78 @@ pub async fn execute_with_allowlist(
         });
     };
 
+    // Workspace deliveries pin the base recorded when the subtree was imported. A moved base is
+    // refused before any write: the workspace cannot know what changed upstream, so syncing or
+    // pruning against it could delete another change. An empty/upload workspace has no base;
+    // overlay is allowed, prune is not.
+    let base_root = output.root.as_deref().unwrap_or("");
+    let mut tracked: BTreeSet<String> = BTreeSet::new();
+    let mut pinned_base: Option<String> = None;
+    if let Some(workspace_id) = context.workspace_id {
+        let stored = workspace_store::base_for(
+            context.pool,
+            &context.claim.tenant_id,
+            workspace_id,
+            &repo,
+            base_root,
+        )
+        .await
+        .map_err(deliver_app_error)?;
+        if let Some(base) = &stored {
+            if base.commit != base_sha {
+                return Err(JobError {
+                    code: "workspace_base_stale".to_owned(),
+                    message: format!(
+                        "workspace base for {repo} at root {base_root:?} is commit {}, but {} \
+                         now points at {base_sha}; refusing a delivery against a moved base",
+                        base.commit, output.base
+                    ),
+                    details: Some(json!({
+                        "workspace_base": base.commit,
+                        "remote_base": base_sha,
+                    })),
+                    retryable: false,
+                });
+            }
+            pinned_base = Some(base.commit.clone());
+        } else if output.prune {
+            return Err(JobError {
+                code: "workspace_base_missing".to_owned(),
+                message: format!(
+                    "workspace has no recorded base for {repo} at root {base_root:?}; prune \
+                     needs a base imported from that repository"
+                ),
+                details: None,
+                retryable: false,
+            });
+        }
+        if output.prune {
+            tracked = workspace_store::base_entries(
+                context.pool,
+                &context.claim.tenant_id,
+                workspace_id,
+                &repo,
+                base_root,
+            )
+            .await
+            .map_err(deliver_app_error)?;
+        }
+    }
+
     // The base commit's tree: the tree POST names it as `base_tree`, so the entries are an
     // overlay. Without it GitHub builds a tree of only these entries, and the branch deletes
     // every file the delivery did not carry. This is a check, and it precedes the first write.
     let base_commit_path = format!("/repos/{repo}/git/commits/{base_sha}");
-    ensure_time(deadline)?;
-    let base_commit = github(&client, &api, &token, Method::GET, &base_commit_path, None).await?;
+    ensure_time(context.deadline)?;
+    let base_commit = github(
+        context.client,
+        context.api,
+        context.token,
+        Method::GET,
+        &base_commit_path,
+        None,
+    )
+    .await?;
     if !base_commit.status.is_success() {
         return Err(github_failed(
             base_commit.status,
@@ -277,15 +394,25 @@ pub async fn execute_with_allowlist(
         .ok_or_else(|| invalid(format!("base commit {base_sha} has no tree")))?
         .to_owned();
 
-    // A workspace delivery is a full-tree sync: compare against the target base tree so only
-    // added/modified files are uploaded, and delete base paths the workspace no longer carries.
+    // A workspace delivery compares against the target base tree so only added/modified files
+    // are uploaded. Deletions are opt-in (`prune`) and limited to paths recorded as imported from
+    // this repository's base: an upstream file the workspace never carried is never deleted.
     // Upload/inline sources keep the original overlay semantics (every file they carry).
     let mut deletion_entries: Vec<Value> = Vec::new();
-    if workspace_source {
-        ensure_time(deadline)?;
+    let kept_count: usize;
+    let kept_bytes: u64;
+    if context.workspace_source {
+        ensure_time(context.deadline)?;
         let tree_path = format!("/repos/{repo}/git/trees/{base_tree}?recursive=1");
-        let base_tree_response =
-            github(&client, &api, &token, Method::GET, &tree_path, None).await?;
+        let base_tree_response = github(
+            context.client,
+            context.api,
+            context.token,
+            Method::GET,
+            &tree_path,
+            None,
+        )
+        .await?;
         if !base_tree_response.status.is_success() {
             return Err(github_failed(
                 base_tree_response.status,
@@ -321,10 +448,9 @@ pub async fn execute_with_allowlist(
         let mut present: BTreeSet<String> = BTreeSet::new();
         for file in files {
             present.insert(file.relative.clone());
-            let data = std::fs::read(&file.path)
-                .map_err(|err| invalid(format!("cannot read {}: {err}", file.relative)))?;
+            let data = read_delivered_file(&file)?;
             let sha = git_blob_sha1(&data);
-            let mode = if file.executable { "100755" } else { "100644" };
+            let mode = delivery_git_mode(&file);
             if let Some((base_sha, base_mode, _)) = base_entries.get(&file.relative)
                 && base_sha == &sha
                 && base_mode == mode
@@ -333,8 +459,14 @@ pub async fn execute_with_allowlist(
             }
             kept.push(file);
         }
-        for (path, (_, mode, kind)) in &base_entries {
-            if !present.contains(path) && filter.matches(path) {
+        if output.prune {
+            for path in &tracked {
+                if present.contains(path) || !filter.matches(path) {
+                    continue;
+                }
+                let Some((_, mode, kind)) = base_entries.get(path) else {
+                    continue;
+                };
                 deletion_entries.push(json!({
                     "path": path,
                     "mode": mode,
@@ -346,14 +478,41 @@ pub async fn execute_with_allowlist(
         if kept.is_empty() && deletion_entries.is_empty() {
             return Err(JobError {
                 code: "nothing_to_deliver".to_owned(),
-                message:
-                    "the workspace matches the target base tree; there is no change to deliver"
-                        .to_owned(),
+                message: format!(
+                    "the workspace matches the target base tree for {repo}; there is no change to \
+                     deliver"
+                ),
                 details: None,
                 retryable: false,
             });
         }
+        kept_count = kept.len();
+        let mut total_bytes = 0u64;
+        for file in &kept {
+            let data = read_delivered_file(file)?;
+            total_bytes = total_bytes.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+        }
+        kept_bytes = total_bytes;
         files = kept;
+    } else {
+        if files.is_empty() {
+            return Err(invalid(
+                "the output tree has no files after include/exclude filtering".to_owned(),
+            ));
+        }
+        kept_count = files.len();
+        let mut total_bytes = 0u64;
+        for file in &files {
+            let data = read_delivered_file(file)?;
+            total_bytes = total_bytes.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+        }
+        kept_bytes = total_bytes;
+    }
+    if !limits::workspace_fits(kept_bytes) {
+        return Err(invalid(format!(
+            "the output tree carries {kept_bytes} bytes, over the {}-byte delivery cap",
+            limits::MAX_WORKSPACE_BYTES
+        )));
     }
 
     // One blob per file, then one tree, one commit, one branch and one PR. Blobs go out in
@@ -362,19 +521,19 @@ pub async fn execute_with_allowlist(
     let mut entries = Vec::with_capacity(files.len() + deletion_entries.len());
     entries.extend(deletion_entries);
     for chunk in files.chunks(BLOB_CONCURRENCY) {
-        ensure_time(deadline)?;
+        ensure_time(context.deadline)?;
         let mut tasks = Vec::with_capacity(chunk.len());
         for file in chunk {
-            let client = client.clone();
-            let api = api.clone();
-            let token = token.clone();
+            let client = context.client.clone();
+            let api = context.api.to_owned();
+            let token = context.token.to_owned();
             let repo = repo.clone();
             let path = file.path.clone();
             let relative = file.relative.clone();
-            let executable = file.executable;
+            let symlink = file.symlink;
+            let mode = delivery_git_mode(file);
             tasks.push(tokio::spawn(async move {
-                let data = std::fs::read(&path)
-                    .map_err(|err| invalid(format!("cannot read {relative}: {err}")))?;
+                let data = read_file_bytes(&path, &relative, symlink)?;
                 let body = json!({"content": base64_standard(&data), "encoding": "base64"});
                 let blob = github(
                     &client,
@@ -398,7 +557,7 @@ pub async fn execute_with_allowlist(
                     .to_owned();
                 Ok(json!({
                     "path": relative,
-                    "mode": if executable { "100755" } else { "100644" },
+                    "mode": mode,
                     "type": "blob",
                     "sha": sha,
                 }))
@@ -415,11 +574,11 @@ pub async fn execute_with_allowlist(
         }
     }
     let tree = json!({"tree": entries, "base_tree": base_tree});
-    ensure_time(deadline)?;
+    ensure_time(context.deadline)?;
     let tree = github(
-        &client,
-        &api,
-        &token,
+        context.client,
+        context.api,
+        context.token,
         Method::POST,
         &format!("/repos/{repo}/git/trees"),
         Some(&tree),
@@ -443,11 +602,11 @@ pub async fn execute_with_allowlist(
             .to_owned()
     });
     let commit = json!({"message": message, "tree": tree_sha, "parents": [base_sha]});
-    ensure_time(deadline)?;
+    ensure_time(context.deadline)?;
     let commit = github(
-        &client,
-        &api,
-        &token,
+        context.client,
+        context.api,
+        context.token,
         Method::POST,
         &format!("/repos/{repo}/git/commits"),
         Some(&commit),
@@ -471,13 +630,13 @@ pub async fn execute_with_allowlist(
     let branch = output
         .branch
         .clone()
-        .unwrap_or_else(|| format!("{}/{}", output.branch_prefix, claim.id));
-    ensure_time(deadline)?;
+        .unwrap_or_else(|| format!("{}/{}", output.branch_prefix, context.claim.id));
+    ensure_time(context.deadline)?;
     let ref_path = format!("/repos/{repo}/git/refs");
     let created = github(
-        &client,
-        &api,
-        &token,
+        context.client,
+        context.api,
+        context.token,
         Method::POST,
         &ref_path,
         Some(&json!({"ref": format!("refs/heads/{branch}"), "sha": head_sha})),
@@ -488,15 +647,23 @@ pub async fn execute_with_allowlist(
             return Err(github_failed(created.status, &created.body, &ref_path));
         }
         let branch_path = format!("/repos/{repo}/git/ref/heads/{branch}");
-        let existing = github(&client, &api, &token, Method::GET, &branch_path, None).await?;
+        let existing = github(
+            context.client,
+            context.api,
+            context.token,
+            Method::GET,
+            &branch_path,
+            None,
+        )
+        .await?;
         if !existing.status.is_success() {
             return Err(github_failed(created.status, &created.body, &ref_path));
         }
         let patched_path = format!("/repos/{repo}/git/refs/heads/{branch}");
         let patched = github(
-            &client,
-            &api,
-            &token,
+            context.client,
+            context.api,
+            context.token,
             Method::PATCH,
             &patched_path,
             Some(&json!({"sha": head_sha, "force": true})),
@@ -516,23 +683,12 @@ pub async fn execute_with_allowlist(
         repo.split_once('/')
             .map_or(repo.as_str(), |(owner, _)| owner)
     );
-    ensure_time(deadline)?;
-    if let Some(open) = open_pull_request(&client, &api, &token, &pr_path, &head).await? {
-        update_pull_request(
-            &client,
-            &api,
-            &token,
-            &repo,
-            open.number,
-            &output.title,
-            &output.body,
-        )
-        .await?;
+    ensure_time(context.deadline)?;
+    if let Some(open) = open_pull_request(context, &pr_path, &head).await? {
+        update_pull_request(context, &repo, open.number, &open, output).await?;
         if output.mark_ready {
             mark_ready(
-                &client,
-                &api,
-                &token,
+                context,
                 &repo,
                 open.number,
                 open.node_id.as_deref(),
@@ -540,14 +696,15 @@ pub async fn execute_with_allowlist(
             )
             .await?;
         }
-        return Ok(delivered(
-            &repo,
+        return Ok(output_result(
+            output,
             open.number,
             &open.url,
             &branch,
             &head_sha,
-            &manifest,
-            workspace_usage.as_ref(),
+            kept_count,
+            kept_bytes,
+            pinned_base.as_deref(),
         ));
     }
     let mut pr_body = json!({
@@ -560,9 +717,9 @@ pub async fn execute_with_allowlist(
         pr_body["draft"] = json!(true);
     }
     let pr = match github_once(
-        &client,
-        &api,
-        &token,
+        context.client,
+        context.api,
+        context.token,
         Method::POST,
         &pr_path,
         Some(&pr_body),
@@ -571,22 +728,11 @@ pub async fn execute_with_allowlist(
     {
         Ok(pr) if pr.status.is_success() => pr,
         Ok(pr) if retryable_response(&pr) => {
-            if let Some(open) = open_pull_request(&client, &api, &token, &pr_path, &head).await? {
-                update_pull_request(
-                    &client,
-                    &api,
-                    &token,
-                    &repo,
-                    open.number,
-                    &output.title,
-                    &output.body,
-                )
-                .await?;
+            if let Some(open) = open_pull_request(context, &pr_path, &head).await? {
+                update_pull_request(context, &repo, open.number, &open, output).await?;
                 if output.mark_ready {
                     mark_ready(
-                        &client,
-                        &api,
-                        &token,
+                        context,
                         &repo,
                         open.number,
                         open.node_id.as_deref(),
@@ -594,20 +740,21 @@ pub async fn execute_with_allowlist(
                     )
                     .await?;
                 }
-                return Ok(delivered(
-                    &repo,
+                return Ok(output_result(
+                    output,
                     open.number,
                     &open.url,
                     &branch,
                     &head_sha,
-                    &manifest,
-                    workspace_usage.as_ref(),
+                    kept_count,
+                    kept_bytes,
+                    pinned_base.as_deref(),
                 ));
             }
             let retry = github_once(
-                &client,
-                &api,
-                &token,
+                context.client,
+                context.api,
+                context.token,
                 Method::POST,
                 &pr_path,
                 Some(&pr_body),
@@ -620,22 +767,11 @@ pub async fn execute_with_allowlist(
         }
         Ok(pr) => return Err(github_failed(pr.status, &pr.body, &pr_path)),
         Err(error) => {
-            if let Some(open) = open_pull_request(&client, &api, &token, &pr_path, &head).await? {
-                update_pull_request(
-                    &client,
-                    &api,
-                    &token,
-                    &repo,
-                    open.number,
-                    &output.title,
-                    &output.body,
-                )
-                .await?;
+            if let Some(open) = open_pull_request(context, &pr_path, &head).await? {
+                update_pull_request(context, &repo, open.number, &open, output).await?;
                 if output.mark_ready {
                     mark_ready(
-                        &client,
-                        &api,
-                        &token,
+                        context,
                         &repo,
                         open.number,
                         open.node_id.as_deref(),
@@ -643,14 +779,15 @@ pub async fn execute_with_allowlist(
                     )
                     .await?;
                 }
-                return Ok(delivered(
-                    &repo,
+                return Ok(output_result(
+                    output,
                     open.number,
                     &open.url,
                     &branch,
                     &head_sha,
-                    &manifest,
-                    workspace_usage.as_ref(),
+                    kept_count,
+                    kept_bytes,
+                    pinned_base.as_deref(),
                 ));
             }
             return Err(error);
@@ -662,9 +799,7 @@ pub async fn execute_with_allowlist(
     let url = pr.body["html_url"].as_str().unwrap_or_default().to_owned();
     if output.mark_ready && output.draft {
         mark_ready(
-            &client,
-            &api,
-            &token,
+            context,
             &repo,
             number,
             pr.body["node_id"].as_str(),
@@ -672,36 +807,66 @@ pub async fn execute_with_allowlist(
         )
         .await?;
     }
-    Ok(delivered(
-        &repo,
+    Ok(output_result(
+        output,
         number,
         &url,
         &branch,
         &head_sha,
-        &manifest,
-        workspace_usage.as_ref(),
+        kept_count,
+        kept_bytes,
+        pinned_base.as_deref(),
     ))
 }
 
-/// The job result for a delivered tree, whether the PR was opened now or reused.
-fn delivered(
-    repo: &str,
+/// One output's delivery result.
+#[allow(clippy::too_many_arguments)]
+fn output_result(
+    output: &OutputSpec,
     number: u64,
     url: &str,
     branch: &str,
     head_sha: &str,
-    manifest: &source_archive::Manifest,
-    workspace_usage: Option<&Value>,
+    files: usize,
+    bytes: u64,
+    base_commit: Option<&str>,
 ) -> Value {
     let mut result = json!({
-        "status": "succeeded",
-        "summary": format!("delivered to PR #{number} in {repo}"),
+        "repo": output.repo,
+        "root": output.root,
         "pr_number": number,
         "pr_url": url,
         "branch": branch,
         "head_sha": head_sha,
-        "files": manifest.files,
-        "bytes": manifest.bytes,
+        "files": files,
+        "bytes": bytes,
+    });
+    if let Some(base) = base_commit {
+        result["base_commit"] = json!(base);
+    }
+    result
+}
+
+/// Combine per-output results into the job result. A single output keeps the original top-level
+/// fields and also carries the one-element `outputs` list.
+fn combine_results(results: &[Value], workspace_usage: Option<&Value>) -> Value {
+    if results.len() == 1 {
+        let mut result = results[0].clone();
+        let number = result["pr_number"].as_u64().unwrap_or(0);
+        let repo = result["repo"].as_str().unwrap_or_default().to_owned();
+        result["status"] = json!("succeeded");
+        result["summary"] = json!(format!("delivered to PR #{} in {repo}", number));
+        result["outputs"] = json!(results);
+        if let Some(usage) = workspace_usage {
+            result["workspaces"] = json!([usage]);
+        }
+        return result;
+    }
+    let count = results.len();
+    let mut result = json!({
+        "status": "succeeded",
+        "summary": format!("delivered {count} outputs"),
+        "outputs": results,
     });
     if let Some(usage) = workspace_usage {
         result["workspaces"] = json!([usage]);
@@ -815,8 +980,8 @@ fn materialize_inline(dir: &Path, files: &[InlineFile]) -> Result<(), JobError> 
     Ok(())
 }
 
-/// Write a workspace tree under `dir` with the same layout and executable bits the archive
-/// path produces, so `collect_files` and the GitHub blob loop are shared.
+/// Write a workspace tree under `dir` with the same layout, executable bits and safe relative
+/// symlinks the archive path produces, so `collect_files` and the GitHub blob loop are shared.
 fn materialize_workspace(dir: &Path, tree: &WorkspaceTree) -> Result<(), JobError> {
     std::fs::create_dir_all(dir)
         .map_err(|err| invalid(format!("cannot create {:?}: {err}", dir.display())))?;
@@ -826,12 +991,29 @@ fn materialize_workspace(dir: &Path, tree: &WorkspaceTree) -> Result<(), JobErro
             std::fs::create_dir_all(parent)
                 .map_err(|err| invalid(format!("cannot create {:?}: {err}", parent.display())))?;
         }
-        std::fs::write(&target, &file.data)
-            .map_err(|err| invalid(format!("cannot write {path}: {err}")))?;
-        #[cfg(unix)]
-        if file.executable {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+        if file.symlink {
+            let link_target = std::str::from_utf8(&file.data)
+                .map_err(|_| invalid(format!("symlink {path} has a non-UTF-8 target")))?;
+            if !crate::workspace::safe_symlink_target(path, link_target) {
+                return Err(invalid(format!(
+                    "symlink {path} -> {link_target:?} escapes the tree"
+                )));
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(link_target, &target)
+                .map_err(|err| invalid(format!("cannot link {path}: {err}")))?;
+            #[cfg(not(unix))]
+            return Err(invalid(format!(
+                "symlink {path} cannot be materialised on this platform"
+            )));
+        } else {
+            std::fs::write(&target, &file.data)
+                .map_err(|err| invalid(format!("cannot write {path}: {err}")))?;
+            #[cfg(unix)]
+            if file.executable {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+            }
         }
     }
     Ok(())
@@ -877,13 +1059,41 @@ fn deliver_app_error(error: crate::error::AppError) -> JobError {
     }
 }
 
-/// One regular file of the unpacked tree.
+/// One entry of the unpacked tree: a regular file or a symlink link entry.
 struct TreeFile {
     /// Path relative to the unpacked root, `/`-separated.
     relative: String,
     /// Absolute path on the worker's disk.
     path: PathBuf,
     executable: bool,
+    symlink: bool,
+}
+
+fn delivery_git_mode(file: &TreeFile) -> &'static str {
+    if file.symlink {
+        "120000"
+    } else if file.executable {
+        "100755"
+    } else {
+        "100644"
+    }
+}
+
+fn read_file_bytes(path: &Path, relative: &str, symlink: bool) -> Result<Vec<u8>, JobError> {
+    if symlink {
+        let target = std::fs::read_link(path)
+            .map_err(|err| invalid(format!("cannot read symlink {relative}: {err}")))?;
+        let text = target
+            .to_str()
+            .ok_or_else(|| invalid(format!("symlink {relative} has a non-UTF-8 target")))?;
+        Ok(text.as_bytes().to_vec())
+    } else {
+        std::fs::read(path).map_err(|err| invalid(format!("cannot read {relative}: {err}")))
+    }
+}
+
+fn read_delivered_file(file: &TreeFile) -> Result<Vec<u8>, JobError> {
+    read_file_bytes(&file.path, &file.relative, file.symlink)
 }
 
 fn collect_files(root: &Path) -> Result<Vec<TreeFile>, JobError> {
@@ -899,25 +1109,58 @@ fn collect_into(root: &Path, dir: &Path, files: &mut Vec<TreeFile>) -> Result<()
     for entry in entries {
         let entry = entry.map_err(|err| invalid(format!("cannot read an entry: {err}")))?;
         let path = entry.path();
-        let meta = entry
-            .metadata()
+        // `symlink_metadata` never follows a link: a symlink is a link entry, not its target.
+        let meta = std::fs::symlink_metadata(&path)
             .map_err(|err| invalid(format!("cannot stat {:?}: {err}", path.display())))?;
         if meta.is_dir() {
             collect_into(root, &path, files)?;
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|err| invalid(format!("path escaped the archive root: {err}")))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&path)
+                .map_err(|err| invalid(format!("cannot read symlink {relative}: {err}")))?;
+            let target = target
+                .to_str()
+                .ok_or_else(|| invalid(format!("symlink {relative} has a non-UTF-8 target")))?;
+            if !crate::workspace::safe_symlink_target(&relative, target) {
+                return Err(invalid(format!(
+                    "symlink {relative} -> {target:?} escapes the tree"
+                )));
+            }
+            let size = u64::try_from(target.len()).unwrap_or(u64::MAX);
+            if !limits::file_fits(size) {
+                return Err(invalid(format!(
+                    "symlink {relative} target is {size} bytes, over the {}-byte per-file cap",
+                    limits::MAX_FILE_BYTES
+                )));
+            }
+            files.push(TreeFile {
+                relative,
+                path,
+                executable: false,
+                symlink: true,
+            });
         } else if meta.is_file() {
-            let relative = path
-                .strip_prefix(root)
-                .map_err(|err| invalid(format!("path escaped the archive root: {err}")))?
-                .to_string_lossy()
-                .replace('\\', "/");
+            if !limits::file_fits(meta.len()) {
+                return Err(invalid(format!(
+                    "{relative} is {} bytes, over the {}-byte per-file cap",
+                    meta.len(),
+                    limits::MAX_FILE_BYTES
+                )));
+            }
             files.push(TreeFile {
                 relative,
                 path,
                 executable: is_executable(&meta),
+                symlink: false,
             });
         }
-        // Anything else (a symlink, a device) is not a file a tree can carry. `unpack` only
-        // ever writes regular files and directories, so this is belt-and-braces.
+        // Devices, sockets and fifos are not carried by a delivery tree.
     }
     Ok(())
 }
@@ -953,7 +1196,7 @@ fn retryable_response(response: &Github) -> bool {
 }
 
 /// One attempt. Every HTTP status is `Ok` so the caller decides which are meaningful.
-async fn github_once(
+pub(crate) async fn github_once(
     client: &reqwest::Client,
     api: &str,
     token: &str,
@@ -1050,17 +1293,25 @@ struct OpenPr {
     url: String,
     node_id: Option<String>,
     draft: Option<bool>,
+    title: Option<String>,
+    body: Option<String>,
 }
 
 async fn open_pull_request(
-    client: &reqwest::Client,
-    api: &str,
-    token: &str,
+    context: &DeliveryContext<'_>,
     pr_path: &str,
     head: &str,
 ) -> Result<Option<OpenPr>, JobError> {
     let path = format!("{pr_path}?head={head}&state=open");
-    let response = github(client, api, token, Method::GET, &path, None).await?;
+    let response = github(
+        context.client,
+        context.api,
+        context.token,
+        Method::GET,
+        &path,
+        None,
+    )
+    .await?;
     if !response.status.is_success() {
         return Ok(None);
     }
@@ -1078,27 +1329,33 @@ async fn open_pull_request(
         url: pr["html_url"].as_str().unwrap_or_default().to_owned(),
         node_id: pr["node_id"].as_str().map(str::to_owned),
         draft: pr["draft"].as_bool(),
+        title: pr["title"].as_str().map(str::to_owned),
+        body: pr["body"].as_str().map(str::to_owned),
     }))
 }
 
-/// Update an existing open PR's title/body so iterative deliveries refresh the description.
+/// Update an existing open PR's title/body when either changed, so iterative deliveries refresh
+/// the description without a no-op PATCH on every retry.
 async fn update_pull_request(
-    client: &reqwest::Client,
-    api: &str,
-    token: &str,
+    context: &DeliveryContext<'_>,
     repo: &str,
     number: u64,
-    title: &str,
-    body: &str,
+    open: &OpenPr,
+    output: &OutputSpec,
 ) -> Result<(), JobError> {
+    if open.title.as_deref() == Some(output.title.as_str())
+        && open.body.as_deref() == Some(output.body.as_str())
+    {
+        return Ok(());
+    }
     let path = format!("/repos/{repo}/pulls/{number}");
     let response = github(
-        client,
-        api,
-        token,
+        context.client,
+        context.api,
+        context.token,
         Method::PATCH,
         &path,
-        Some(&json!({"title": title, "body": body})),
+        Some(&json!({"title": output.title, "body": output.body})),
     )
     .await?;
     if !response.status.is_success() {
@@ -1107,11 +1364,10 @@ async fn update_pull_request(
     Ok(())
 }
 
-/// Mark a draft PR ready for review through GitHub's GraphQL mutation.
+/// Mark a draft PR ready for review through GitHub's GraphQL mutation. An already-ready PR is a
+/// no-op, including when the list response omitted `draft` and the state has to be read first.
 async fn mark_ready(
-    client: &reqwest::Client,
-    api: &str,
-    token: &str,
+    context: &DeliveryContext<'_>,
     repo: &str,
     number: u64,
     node_id: Option<&str>,
@@ -1120,31 +1376,41 @@ async fn mark_ready(
     if draft == Some(false) {
         return Ok(());
     }
-    let node_id = if let Some(id) = node_id {
-        id.to_owned()
-    } else {
+    let mut node_id = node_id.map(str::to_owned);
+    if draft.is_none() || node_id.is_none() {
         let path = format!("/repos/{repo}/pulls/{number}");
-        let response = github(client, api, token, Method::GET, &path, None).await?;
+        let response = github(
+            context.client,
+            context.api,
+            context.token,
+            Method::GET,
+            &path,
+            None,
+        )
+        .await?;
         if !response.status.is_success() {
             return Err(github_failed(response.status, &response.body, &path));
         }
         if response.body["draft"].as_bool() == Some(false) {
             return Ok(());
         }
-        response.body["node_id"]
-            .as_str()
-            .ok_or_else(|| invalid("the PR has no node_id".to_owned()))?
-            .to_owned()
+        if node_id.is_none() {
+            node_id = response.body["node_id"].as_str().map(str::to_owned);
+        }
+    }
+    let Some(node_id) = node_id else {
+        return Err(invalid("the PR has no node_id".to_owned()));
     };
-    let graphql = if let Some(base) = api.strip_suffix("/api/v3") {
+    let graphql = if let Some(base) = context.api.strip_suffix("/api/v3") {
         format!("{base}/api/graphql")
     } else {
-        format!("{}/graphql", api.trim_end_matches('/'))
+        format!("{}/graphql", context.api.trim_end_matches('/'))
     };
     let query = "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { id isDraft } } }";
-    let response = client
+    let response = context
+        .client
         .post(&graphql)
-        .bearer_auth(token)
+        .bearer_auth(context.token)
         .json(&json!({"query": query, "variables": {"id": node_id}}))
         .send()
         .await

@@ -8,6 +8,7 @@
 //! process therefore means the runner itself crashed, and the worker reports `runner_failed`
 //! instead of inventing a verdict.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 
 use serde::Serialize;
@@ -225,6 +226,120 @@ impl CrateMapReport {
     }
 }
 
+/// How many dependency inventory entries one analyze family report carries.
+pub const MAX_DEPENDENCY_ITEMS: usize = 200;
+/// How many top-complexity function entries one analyze family report carries.
+pub const MAX_COMPLEXITY_TOP: usize = 20;
+/// How many distinct languages one structure summary names.
+pub const MAX_STRUCTURE_LANGUAGES: usize = 32;
+
+/// A static-analysis family's outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FamilyStatus {
+    /// The family ran to completion (findings are data, not a failure).
+    Ran,
+    /// The tool started but failed or produced an unreadable report.
+    Failed,
+    /// The family cannot run for this ecosystem or the tool is absent; see `reason`.
+    Unsupported,
+}
+
+/// The `structure` family's bounded summary of the tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StructureSummary {
+    /// Files read (bounded by the analysis file cap).
+    pub files: u64,
+    /// Symbols found by the same tree-sitter outline as `/api/workspaces/symbols`.
+    pub symbols: u64,
+    /// Lines of code across the files read.
+    pub loc: u64,
+    /// File counts per detected language (bounded).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub languages: BTreeMap<String, u64>,
+    /// Whether a cap cut the walk short.
+    pub truncated: bool,
+}
+
+/// One function's bounded complexity entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FunctionComplexity {
+    /// Target path relative to the tree root.
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub line: u32,
+    pub lines: u32,
+    pub complexity: u32,
+}
+
+/// The `complexity` family's bounded top-N report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ComplexityReport {
+    /// Functions analyzed (bounded by the analysis function cap).
+    pub functions: usize,
+    /// Highest-complexity functions first, at most [`MAX_COMPLEXITY_TOP`].
+    pub top: Vec<FunctionComplexity>,
+    /// Whether a cap cut the function set or top list.
+    pub truncated: bool,
+}
+
+/// One dependency found in a lockfile or manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DependencyItem {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// `locked`, `direct`, `dev`, `build`, `optional`, `peer`, `indirect`, `requirement`, …
+    pub kind: String,
+    /// The target path (lockfile or manifest) that declares it.
+    pub path: String,
+}
+
+/// The `dependency` family's bounded lockfile/manifest inventory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DependencyInventory {
+    pub ecosystem: String,
+    /// Target paths that were read, e.g. `["Cargo.lock"]`.
+    pub sources: Vec<String>,
+    /// True entry total before the bound.
+    pub count: usize,
+    pub truncated: bool,
+    pub items: Vec<DependencyItem>,
+}
+
+/// One static-analysis family's report inside an `analyze` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FamilyReport {
+    /// `structure`, `complexity`, `dependency`, `quality` or `hunts`.
+    pub family: String,
+    pub status: FamilyStatus,
+    /// Why the family failed or is unsupported; never a silent status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Bounded findings for `quality`, `hunts` and `dependency`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub findings: Option<Findings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structure: Option<StructureSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complexity: Option<ComplexityReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dependencies: Option<DependencyInventory>,
+    pub duration_ms: u64,
+}
+
+/// One source tree's `analyze` report: its detected ecosystem and every requested family.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AnalysisReport {
+    /// Named source, for a multi-source job; absent for a single-source job.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The detected ecosystem (`rust`, `python`, `typescript`, `javascript`, `go`, `c`, …).
+    pub ecosystem: String,
+    pub families: Vec<FamilyReport>,
+}
+
 /// How many components one SBOM report carries. A catalog for a large image tree is thousands of
 /// components; the result line would otherwise be dominated by the SBOM alone.
 pub const MAX_SBOM_COMPONENTS: usize = 100;
@@ -346,6 +461,16 @@ pub struct ChangedFile {
     pub data: String,
 }
 
+/// The manifest of changed files stored through the job artifact transport instead of inline in
+/// the result line. The caller pages them through `POST /api/jobs/files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FilesArtifact {
+    /// Number of changed files stored for this job.
+    pub count: usize,
+    /// Sum of the changed files' uncompressed sizes, in bytes.
+    pub total_bytes: u64,
+}
+
 /// One failing test named in a structured [`TestReport`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TestFailure {
@@ -419,17 +544,41 @@ pub struct RunnerResult {
     /// a job carries several reports and overflows.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sboms: Vec<SbomReport>,
+    /// Static-analysis family reports, for `analyze` only, one entry per source tree.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub analysis: Vec<AnalysisReport>,
     /// Structured test results parsed from the `JUnit` reports of `pytest`/`nextest` steps.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<TestReport>,
     /// Files a mutating job (`format`, `lock`) changed in the tree, each gzip-compressed and
     /// base64-encoded so the whole result stays inside [`RESULT_LINE_BUDGET`]. Empty for every
-    /// other kind. Bounded at construction: a job whose changes do not fit fails its check rather
-    /// than returning a partial file.
+    /// other kind, and empty when the changes were stored through the artifact transport.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ChangedFile>,
+    /// The manifest of changed files stored through the job artifact transport when they do not
+    /// fit the inline result line (or were requested as an artifact).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_artifact: Option<FilesArtifact>,
+    /// Bounded stdout of a `command` job; absent for every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    /// Bounded stderr of a `command` job; absent for every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+    /// Whether the captured stdout hit [`crate::runner::command::MAX_STDOUT_BYTES`].
+    #[serde(skip_serializing_if = "is_false")]
+    pub stdout_truncated: bool,
+    /// Whether the captured stderr hit [`crate::runner::command::MAX_STDERR_BYTES`].
+    #[serde(skip_serializing_if = "is_false")]
+    pub stderr_truncated: bool,
     /// Log-read metadata.
     pub log: LogInfo,
+}
+
+/// Serde's `skip_serializing_if` for a bool field.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl RunnerResult {
@@ -446,8 +595,14 @@ impl RunnerResult {
             parity: None,
             crate_maps: Vec::new(),
             sboms: Vec::new(),
+            analysis: Vec::new(),
             tests: Vec::new(),
             files: Vec::new(),
+            files_artifact: None,
+            stdout: None,
+            stderr: None,
+            stdout_truncated: false,
+            stderr_truncated: false,
             log: LogInfo { truncated: false },
         }
     }
@@ -480,10 +635,24 @@ impl RunnerResult {
         self
     }
 
+    /// Attach the artifact manifest of a mutating job whose files were uploaded server-side.
+    #[must_use]
+    pub fn with_files_artifact(mut self, artifact: Option<FilesArtifact>) -> Self {
+        self.files_artifact = artifact;
+        self
+    }
+
     /// Attach the bounded SBOM reports of an `sbom` job.
     #[must_use]
     pub fn with_sboms(mut self, sboms: Vec<SbomReport>) -> Self {
         self.sboms = sboms;
+        self
+    }
+
+    /// Attach the static-analysis family reports of an `analyze` job.
+    #[must_use]
+    pub fn with_analysis(mut self, analysis: Vec<AnalysisReport>) -> Self {
+        self.analysis = analysis;
         self
     }
 
@@ -520,6 +689,7 @@ pub fn emit(result: &RunnerResult) -> bool {
 /// pass. So the producer bounds its own line: output tails are replaced by a marker, newest
 /// first, until the line fits; then the parity report, findings, crate maps and SBOMs are halved.
 /// Checks, names and the verdict always survive.
+#[allow(clippy::too_many_lines)] // reason: one bounded trim sequence; order is the budget contract.
 fn bounded_line(result: &RunnerResult) -> Option<String> {
     let mut result = result.clone();
     let mut line = serialise(&result)?;
@@ -605,6 +775,41 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
                 report.components.truncate(report.components.len() / 2);
                 report.truncated = true;
                 trimmed = true;
+            }
+        }
+        if !trimmed {
+            break;
+        }
+        line = serialise(&result)?;
+    }
+    // Analysis family reports carry bounded findings, dependency inventories and top complexity
+    // lists; several sources can still overflow. Halve those lists, keeping the true counts and
+    // truncation flags, until the line fits.
+    while line.len() > RESULT_LINE_BUDGET {
+        let mut trimmed = false;
+        for report in &mut result.analysis {
+            for family in &mut report.families {
+                if let Some(findings) = family.findings.as_mut()
+                    && findings.items.len() > 1
+                {
+                    findings.items.truncate(findings.items.len() / 2);
+                    findings.truncated = true;
+                    trimmed = true;
+                }
+                if let Some(dependencies) = family.dependencies.as_mut()
+                    && !dependencies.items.is_empty()
+                {
+                    dependencies.items.truncate(dependencies.items.len() / 2);
+                    dependencies.truncated = true;
+                    trimmed = true;
+                }
+                if let Some(complexity) = family.complexity.as_mut()
+                    && complexity.top.len() > 1
+                {
+                    complexity.top.truncate(complexity.top.len() / 2);
+                    complexity.truncated = true;
+                    trimmed = true;
+                }
             }
         }
         if !trimmed {

@@ -803,6 +803,7 @@ mod tests {
                     path: (*path).to_owned(),
                     data: Vec::new(),
                     executable: false,
+                    symlink: false,
                 })
                 .collect(),
             head: None,
