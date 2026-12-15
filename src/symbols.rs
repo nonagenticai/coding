@@ -152,8 +152,7 @@ pub fn language_name(path: &str) -> String {
     }
     let ext = path
         .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default();
+        .map_or_else(String::default, |(_, ext)| ext.to_ascii_lowercase());
     match ext.as_str() {
         "md" | "markdown" => "Markdown".to_owned(),
         "json" => "JSON".to_owned(),
@@ -377,10 +376,8 @@ fn walk(node: Node<'_>, ctx: &mut Walk<'_>, parent: Option<&str>) {
             "type_alias_declaration" => ctx.push_named(node, "type", parent),
             "enum_declaration" => ctx.push_named(node, "enum", parent),
             "import_statement" => ctx.push_import(node),
-            "export_statement" => {
-                if node.child_by_field_name("source").is_some() {
-                    ctx.push_import(node);
-                }
+            "export_statement" if node.child_by_field_name("source").is_some() => {
+                ctx.push_import(node);
             }
             _ => {}
         },
@@ -745,8 +742,8 @@ fn function_name(lang: Lang, node: Node<'_>, source: &[u8]) -> String {
 fn function_kind(lang: Lang, node: Node<'_>) -> &'static str {
     let parent = node.parent().map(|parent| parent.kind());
     match (lang, node.kind()) {
-        (Lang::JavaScript | Lang::TypeScript | Lang::Tsx, "method_definition") => "method",
-        (Lang::Go, "method_declaration") => "method",
+        (Lang::JavaScript | Lang::TypeScript | Lang::Tsx, "method_definition")
+        | (Lang::Go, "method_declaration") => "method",
         (Lang::Rust, "function_item") if matches!(parent, Some("impl_item" | "trait_item")) => {
             "method"
         }

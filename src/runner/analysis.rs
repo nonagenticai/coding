@@ -147,10 +147,10 @@ impl AnalyzeEcosystem {
             (Self::C, AnalyzeFamily::Dependency) => {
                 "no dependency lockfile or manifest inventory for C/C++ trees".to_owned()
             }
-            (Self::Java | Self::Ruby | Self::Php | Self::CSharp, AnalyzeFamily::Structure)
-            | (Self::Java | Self::Ruby | Self::Php | Self::CSharp, AnalyzeFamily::Complexity) => {
-                format!("no tree-sitter grammar for {} trees", self.display())
-            }
+            (
+                Self::Java | Self::Ruby | Self::Php | Self::CSharp,
+                AnalyzeFamily::Structure | AnalyzeFamily::Complexity,
+            ) => format!("no tree-sitter grammar for {} trees", self.display()),
             (
                 Self::Java | Self::Ruby | Self::Php | Self::CSharp,
                 AnalyzeFamily::Quality | AnalyzeFamily::Dependency,
@@ -722,6 +722,7 @@ struct UvPackage {
     source: Option<BTreeMap<String, toml::Value>>,
 }
 
+#[allow(clippy::too_many_lines)] // reason: one manifest/lockfile parser family per ecosystem.
 fn python_dependencies(
     dir: &Path,
     ecosystem: AnalyzeEcosystem,
@@ -865,9 +866,7 @@ fn parse_requirement(text: &str) -> Option<(String, Option<String>)> {
     let version = if rest.is_empty() {
         None
     } else {
-        let cleaned = rest
-            .trim_start_matches(|character| matches!(character, '=' | '!' | '>' | '<' | '~'))
-            .trim();
+        let cleaned = rest.trim_start_matches(['=', '!', '>', '<', '~']).trim();
         let first = cleaned.split(',').next().unwrap_or(cleaned).trim();
         (!first.is_empty()).then(|| first.to_owned())
     };
@@ -1345,7 +1344,7 @@ async fn run_semgrep(
         ToolRun::CouldNotStart(error) => Ok(FamilyRun::unsupported(format!(
             "semgrep could not start: {error}"
         ))),
-        outcome => {
+        outcome @ ToolRun::Exited(_) => {
             let check = security::classify_semgrep(source, outcome, started);
             let mut findings = check.findings.clone().map(|mut findings| {
                 for item in &mut findings.items {
@@ -1391,7 +1390,7 @@ fn finish_findings_run(
         ToolRun::CouldNotStart(error) => Ok(FamilyRun::unsupported(format!(
             "{name} could not start: {error}"
         ))),
-        outcome => {
+        outcome @ ToolRun::Exited(_) => {
             let mut check =
                 security::classify_report(source, name, outcome, parse, ran_codes, started);
             if let Some(findings) = check.findings.as_mut() {
@@ -1442,7 +1441,7 @@ fn finish_go_vet(outcome: ToolRun, dir: &Path) -> Result<FamilyRun, security::Ve
                     unreachable!("run_tool maps those stops to separate variants")
                 }
             };
-            if !matches!(code, Some(0) | Some(1)) {
+            if !matches!(code, Some(0 | 1)) {
                 return Ok(FamilyRun::failed(format!(
                     "go vet exited {}: {}",
                     code.map_or_else(|| "by signal".to_owned(), |code| code.to_string()),

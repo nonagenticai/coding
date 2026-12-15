@@ -1205,13 +1205,13 @@ fn finish_analysis(mut result: RunnerResult) -> RunnerResult {
                 crate::runner::result::FamilyStatus::Failed => {
                     failed += 1;
                     if first_reason.is_none() {
-                        first_reason = family.reason.clone();
+                        first_reason.clone_from(&family.reason);
                     }
                 }
                 crate::runner::result::FamilyStatus::Unsupported => {
                     unsupported += 1;
                     if first_reason.is_none() {
-                        first_reason = family.reason.clone();
+                        first_reason.clone_from(&family.reason);
                     }
                 }
             }
