@@ -115,6 +115,13 @@ async fn a_passing_crate_reports_succeeded_with_an_exit_code() {
     assert_eq!(result.checks[1].name, "cargo nextest");
     assert_eq!(result.checks[1].exit_code, Some(0));
     assert!(result.source.is_some());
+    let report = result
+        .tests
+        .iter()
+        .find(|r| r.check == "cargo nextest")
+        .expect("structured test report");
+    assert!(report.total >= 1, "{report:?}");
+    assert_eq!(report.failed, 0, "{report:?}");
 }
 
 #[tokio::test]
