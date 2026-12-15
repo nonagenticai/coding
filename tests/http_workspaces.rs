@@ -575,6 +575,9 @@ fn openapi_documents_the_workspace_surface() {
         "/api/workspaces/import",
         "/api/workspaces/diff",
         "/api/workspaces/symbols",
+        "/api/workspaces/list",
+        "/api/workspaces/delete",
+        "/api/workspaces/restore",
     ] {
         assert!(
             spec["paths"][path]["post"].is_object(),
