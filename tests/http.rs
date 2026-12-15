@@ -391,6 +391,9 @@ async fn image_is_refused_on_kinds_that_scan_a_tree() {
 
 #[tokio::test]
 async fn report_and_mutating_kinds_accept_multi_source_validation() {
+    let (mut state, pool) = state_with_db().await;
+    state.source_repos = vec!["o/*".to_owned()];
+    let tenant = unique_tenant("http-multi-validate");
     for kind in [
         "crate_map",
         "dependency_upgrade",
@@ -401,8 +404,8 @@ async fn report_and_mutating_kinds_accept_multi_source_validation() {
         "scan",
     ] {
         let resp = post_job(
-            state_allowlisting(&["o/*"]),
-            "contract-tenant",
+            state.clone(),
+            &tenant,
             serde_json::json!({
                 "kind": kind,
                 "input": {"sources": [
@@ -425,6 +428,12 @@ async fn report_and_mutating_kinds_accept_multi_source_validation() {
             assert_ne!(body["error"]["code"], "invalid_job_input", "{kind}: {body}");
         }
     }
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    pool.close().await;
 }
 
 #[tokio::test]
@@ -1441,6 +1450,7 @@ async fn job_files_pages_artifact_and_rejects_wrong_token() {
         &serde_json::json!({}),
         None,
         900,
+        "test-hash",
     )
     .await
     .expect("job");
