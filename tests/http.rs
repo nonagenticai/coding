@@ -608,7 +608,8 @@ async fn create_job_with_an_inline_source_is_202_and_stores_the_typed_input() {
 
 #[tokio::test]
 async fn a_multi_source_job_is_202_and_stores_every_named_source() {
-    let (state, pool) = state_with_db().await;
+    let (mut state, pool) = state_with_db().await;
+    state.source_repos.push("o/*".to_owned());
     let tenant = unique_tenant("http-sources");
 
     let resp = post_job(
