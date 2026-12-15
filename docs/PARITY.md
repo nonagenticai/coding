@@ -131,7 +131,7 @@ Status legend: **ported** = a job kind does the work; **partial** = job kind exi
 
 | Family | Rust status | Verdict |
 |---|---|---|
-| Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build` kinds with `rust`/`python` profiles | **ported** |
+| Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build` kinds with `rust`/`python`/`js`/`go`/`c` profiles | **ported** |
 | Results store/history/archive, orchestration suites and plans | **absent** | **drop** — conveyor's flow records job ids; `GET /api/jobs/{id}` + events is the durable record |
 | AI test insights (`/api/tests/ai/*`, 26 routes) | **absent** | **drop** |
 | Parity harness (`/api/parity/*`: openapi, schema, behaviour, perf) | **partial** — `parity_openapi` implemented (`src/parity.rs`); `parity_schema`, `parity_behaviour`, `parity_perf` are **stubs** | **fix** — backlog item 1 |
@@ -150,9 +150,10 @@ single document (PR #59).
 
 Tree-sitter static analysis across 8 languages (`/api/analysis/*` 6 sub-routers, `/api/analysis/graphs/*`,
 `/api/analysis/visualization/*`, `/api/bug-hunter/*`, `/api/quality/*` + WS). **Absent except**
-`analyze` (clippy / ruff-S / semgrep community rules). **Drop** — the tree-sitter engine, clone
-detection, contract scanning, bug hunts and quality history were the code-graph product's engine;
-no estate consumer.
+`analyze` (bounded `structure`/`complexity`/`dependency`/`quality`/`hunts` families) and the
+workspace tree-sitter symbol outline (Rust, Python, JS/TS, Go, C/C++). **Drop** — the code-graph
+engine, clone detection, contract scanning, bug hunts and quality history were the retired
+product's engine; no estate consumer.
 
 ### coding-ai (port 8690)
 
@@ -242,6 +243,13 @@ The report above is the point-in-time audit; this section records what has since
 Additional agent-facing gaps closed after the report: the mutating `format` and `lock` kinds returning
 changed files gzip+base64 (#66), `input.options.test_filter` for targeted runs (#67), and the split
 `CODING_SOURCE_REPOS` / `CODING_OUTPUT_REPOS` allowlists with `owner/*` patterns (#65).
+The bounded `command` kind (lane `lane/command-kind`) closes the codegen/migration gap without a
+shell: a compiled-in toolchain/subcommand allowlist, direct argv exec, argument/output caps,
+lazy throwaway Postgres/Redis and gzip+base64 changed files — not arbitrary shell execution.
+
+The workspace surface also has one shared limits table (`src/limits.rs`), per-entry import that
+reports `skipped: [{path, reason, size}]`, safe relative symlink link entries (git mode `120000`)
+with escaping links skipped, base64 binary reads and chunked `POST /api/workspaces/blob`.
 
 ## Method / evidence
 

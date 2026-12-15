@@ -71,6 +71,10 @@ pub const IMAGE_SCAN_ENV: &str = "CODING_RUNNER_IMAGE_SCAN";
 /// (`format`, `lock`) and returns changed files in the result. Off unless set, same refusal as
 /// [`CRATE_MAP_ENV`]: an older runner would answer the kind `unsupported` from inside the Pod.
 pub const MUTATE_ENV: &str = "CODING_RUNNER_MUTATE";
+/// `CODING_RUNNER_COMMAND`: whether the pinned runner image implements the bounded `command`
+/// kind (fixed argv, no shell, allowlisted toolchains). Off unless set, so a worker rolled ahead
+/// of its image refuses the job before a Pod exists.
+pub const COMMAND_ENV: &str = "CODING_RUNNER_COMMAND";
 /// `CODING_RUNNER_ROOTS`: whether the pinned runner image understands a named source's `root`.
 pub const ROOTS_ENV: &str = "CODING_RUNNER_ROOTS";
 /// `CODING_RUNNER_TEST_FILTER`: whether the pinned runner image understands
@@ -80,6 +84,16 @@ pub const TEST_FILTER_ENV: &str = "CODING_RUNNER_TEST_FILTER";
 /// (the lightweight check). Off unless set: an older runner denies the unknown field, which a
 /// hook reads as a request error.
 pub const OPTIONS_ENV: &str = "CODING_RUNNER_OPTIONS";
+/// `CODING_RUNNER_JS`: whether the pinned runner image carries the JavaScript/TypeScript
+/// toolchain (node, npm, pnpm, bun). Off unless set, so a worker rolled ahead of its image
+/// refuses a `js` job before a Pod exists.
+pub const JS_ENV: &str = "CODING_RUNNER_JS";
+/// `CODING_RUNNER_GO`: whether the pinned runner image carries the Go toolchain (go, gofmt).
+/// Off unless set, same refusal as [`JS_ENV`].
+pub const GO_ENV: &str = "CODING_RUNNER_GO";
+/// `CODING_RUNNER_C`: whether the pinned runner image carries the C/C++ toolchain (cmake,
+/// ctest, make, clang-format). Off unless set, same refusal as [`JS_ENV`].
+pub const C_ENV: &str = "CODING_RUNNER_C";
 /// `CODING_KATA_RUNTIME_CLASS`: the `RuntimeClass` that puts the Pod on the kata runtime.
 pub const RUNTIME_CLASS_ENV: &str = "CODING_KATA_RUNTIME_CLASS";
 /// `CODING_KATA_RUNTIME_CLASS_LARGE`: the `RuntimeClass` used for the compile kinds (`build`,
@@ -255,6 +269,12 @@ pub enum SandboxError {
          when it does)"
     )]
     MutateNotEnabled,
+    /// The job asks for `command` and the pinned runner image predates the bounded kind.
+    #[error(
+        "this worker's runner image does not execute bounded command jobs (set {COMMAND_ENV}=1 \
+         when it does)"
+    )]
+    CommandNotEnabled,
     /// The job carries `input.options.test_filter` and the pinned runner image predates it.
     #[error(
         "this worker's runner image does not understand test_filter (set {TEST_FILTER_ENV}=1 \
@@ -273,6 +293,23 @@ pub enum SandboxError {
          {ROOTS_ENV}=1 when it does)"
     )]
     RootsNotEnabled,
+    /// The job asks for the `js` profile and the pinned runner image has no JS toolchain.
+    #[error(
+        "this worker's runner image does not carry the JavaScript toolchain (set {JS_ENV}=1 \
+         when it does)"
+    )]
+    JsNotEnabled,
+    /// The job asks for the `go` profile and the pinned runner image has no Go toolchain.
+    #[error(
+        "this worker's runner image does not carry the Go toolchain (set {GO_ENV}=1 when it does)"
+    )]
+    GoNotEnabled,
+    /// The job asks for the `c` profile and the pinned runner image has no C/C++ toolchain.
+    #[error(
+        "this worker's runner image does not carry the C/C++ toolchain (set {C_ENV}=1 when it \
+         does)"
+    )]
+    CNotEnabled,
 }
 
 /// The compilation-cache settings carried into every runner Pod.
@@ -352,6 +389,9 @@ pub struct SandboxConfig {
     /// Whether that image implements the mutating `format`/`lock` kinds. `false` unless
     /// `CODING_RUNNER_MUTATE` says so.
     pub mutate: bool,
+    /// Whether that image implements the bounded `command` kind. `false` unless
+    /// `CODING_RUNNER_COMMAND` says so.
+    pub command: bool,
     /// Whether that image understands `input.options.test_filter`. `false` unless
     /// `CODING_RUNNER_TEST_FILTER` says so.
     pub test_filter: bool,
@@ -361,6 +401,13 @@ pub struct SandboxConfig {
     /// Whether that image understands a named source's `root`. `false` unless
     /// `CODING_RUNNER_ROOTS` says so.
     pub roots: bool,
+    /// Whether that image carries the JavaScript/TypeScript toolchain. `false` unless
+    /// `CODING_RUNNER_JS` says so.
+    pub js: bool,
+    /// Whether that image carries the Go toolchain. `false` unless `CODING_RUNNER_GO` says so.
+    pub go: bool,
+    /// Whether that image carries the C/C++ toolchain. `false` unless `CODING_RUNNER_C` says so.
+    pub c: bool,
     /// The `RuntimeClass` that selects the kata runtime.
     pub runtime_class: String,
     /// The `RuntimeClass` for compile kinds and `lint`, whose VMs must boot with their tier's
@@ -439,9 +486,13 @@ impl SandboxConfig {
         let sbom = flag_from(get(SBOM_ENV).as_deref());
         let image_scan = flag_from(get(IMAGE_SCAN_ENV).as_deref());
         let mutate = flag_from(get(MUTATE_ENV).as_deref());
+        let command = flag_from(get(COMMAND_ENV).as_deref());
         let test_filter = flag_from(get(TEST_FILTER_ENV).as_deref());
         let options = flag_from(get(OPTIONS_ENV).as_deref());
         let roots = flag_from(get(ROOTS_ENV).as_deref());
+        let js = flag_from(get(JS_ENV).as_deref());
+        let go = flag_from(get(GO_ENV).as_deref());
+        let c = flag_from(get(C_ENV).as_deref());
 
         let api_url = if let Some(url) = get(API_URL_ENV) {
             url
@@ -563,9 +614,13 @@ impl SandboxConfig {
             sbom,
             image_scan,
             mutate,
+            command,
             test_filter,
             options,
             roots,
+            js,
+            go,
+            c,
             runtime_class,
             runtime_class_large,
             api_url,
@@ -592,7 +647,7 @@ fn profiles_from(value: Option<&str>) -> Result<Vec<Profile>, SandboxError> {
     {
         let profile = Profile::parse(name).ok_or_else(|| SandboxError::Invalid {
             name: PROFILES_ENV,
-            reason: format!("unknown profile {name:?} (known: rust, python)"),
+            reason: format!("unknown profile {name:?} (known: rust, python, js, go, c)"),
         })?;
         if !profiles.contains(&profile) {
             profiles.push(profile);
@@ -785,12 +840,16 @@ impl Sandbox {
     /// accepted but does not move the boot size on kata 3.31.0.
     fn runtime_class_for(&self, kind: JobKind) -> &str {
         match kind {
-            JobKind::Build | JobKind::Test | JobKind::Check | JobKind::Lint | JobKind::Analyze => {
-                self.config
-                    .runtime_class_large
-                    .as_deref()
-                    .unwrap_or(&self.config.runtime_class)
-            }
+            JobKind::Build
+            | JobKind::Test
+            | JobKind::Check
+            | JobKind::Command
+            | JobKind::Lint
+            | JobKind::Analyze => self
+                .config
+                .runtime_class_large
+                .as_deref()
+                .unwrap_or(&self.config.runtime_class),
             _ => &self.config.runtime_class,
         }
     }
@@ -1024,15 +1083,11 @@ impl Sandbox {
         {
             return Err(SandboxError::RootsNotEnabled);
         }
-        // The Rust test plan runs `cargo-nextest`, so an image without it would fail the job on
-        // `cargo-nextest: not found` — a failure that reads like the code's. Refuse it here
-        // instead, before a Pod exists.
-        if kind == JobKind::Test
-            && profiles_of_spec(spec_json)?.contains(&Profile::Rust)
-            && !self.config.nextest
-        {
-            return Err(SandboxError::TestRunnerNotEnabled);
-        }
+        let requested_profiles = profiles_of_spec(spec_json)?;
+        // The Rust `check` plan runs test after lint, and both `test` and `check` run
+        // `cargo-nextest`, so an image without it would fail the job on
+        // `cargo-nextest: not found` — a failure that reads like the code's. Refuse it before a
+        // Pod exists; see the check after the profile gate below.
         if kind == JobKind::Scan && !self.config.scan {
             return Err(SandboxError::ScanNotEnabled);
         }
@@ -1056,6 +1111,9 @@ impl Sandbox {
         if matches!(kind, JobKind::Format | JobKind::Lock) && !self.config.mutate {
             return Err(SandboxError::MutateNotEnabled);
         }
+        if kind == JobKind::Command && !self.config.command {
+            return Err(SandboxError::CommandNotEnabled);
+        }
         if !self.config.test_filter
             && spec_json
                 .pointer("/input/options/test_filter")
@@ -1069,6 +1127,14 @@ impl Sandbox {
         {
             return Err(SandboxError::MutateNotEnabled);
         }
+        for profile in &requested_profiles {
+            match profile {
+                Profile::Js if !self.config.js => return Err(SandboxError::JsNotEnabled),
+                Profile::Go if !self.config.go => return Err(SandboxError::GoNotEnabled),
+                Profile::C if !self.config.c => return Err(SandboxError::CNotEnabled),
+                _ => {}
+            }
+        }
         if !self.config.options
             && spec_json
                 .pointer("/input/options")
@@ -1076,8 +1142,8 @@ impl Sandbox {
         {
             return Err(SandboxError::OptionsNotEnabled);
         }
-        for profile in profiles_of_spec(spec_json)? {
-            if !self.config.profiles.contains(&profile) {
+        for profile in &requested_profiles {
+            if !self.config.profiles.contains(profile) {
                 return Err(SandboxError::ProfileNotEnabled {
                     requested: profile.as_str().to_owned(),
                     enabled: self
@@ -1089,6 +1155,13 @@ impl Sandbox {
                         .join(","),
                 });
             }
+        }
+        // Both `test` and `check` run `cargo-nextest` for a Rust tree.
+        if matches!(kind, JobKind::Test | JobKind::Check)
+            && requested_profiles.contains(&Profile::Rust)
+            && !self.config.nextest
+        {
+            return Err(SandboxError::TestRunnerNotEnabled);
         }
         let manifest = self.pod_manifest(job_id, tenant, kind, spec_json)?;
         let name = Self::pod_name(job_id);
@@ -1390,7 +1463,7 @@ impl Sandbox {
 pub fn resources_for(kind: JobKind) -> Value {
     let (request_cpu, request_memory, limit_cpu, limit_memory_mib) = match kind {
         JobKind::Build | JobKind::Test | JobKind::Check => ("1", "2Gi", "4", 10_240),
-        JobKind::Lint | JobKind::Analyze => ("1", "2Gi", "4", 7_168),
+        JobKind::Lint | JobKind::Analyze | JobKind::Command => ("1", "2Gi", "4", 7_168),
         _ => ("500m", "1Gi", "1", 2_048),
     };
     let limit_memory = format!("{limit_memory_mib}Mi");
@@ -1729,6 +1802,20 @@ mod tests {
         let spec = serde_json::json!({"input": {"profile": "rust"}});
         match sandbox
             .create_run("job-1", "tenant", JobKind::Test, &spec)
+            .await
+        {
+            Err(SandboxError::TestRunnerNotEnabled) => {}
+            other => panic!("expected TestRunnerNotEnabled, got {other:?}"),
+        }
+    }
+
+    /// `check` runs the same nextest suite after lint, so it needs the same pre-Pod gate.
+    #[tokio::test]
+    async fn a_rust_check_job_is_refused_before_any_pod_when_the_image_has_no_nextest() {
+        let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
+        let spec = serde_json::json!({"input": {"profile": "rust"}});
+        match sandbox
+            .create_run("job-2", "tenant", JobKind::Check, &spec)
             .await
         {
             Err(SandboxError::TestRunnerNotEnabled) => {}

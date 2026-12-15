@@ -40,7 +40,7 @@ every tracked file plus untracked-not-ignored files as they are on disk; `--snap
 exactly what `git commit` would record; `--snapshot head` sends exactly what is committed, i.e.
 what a push sends. `target/` and `.env` never travel, and a fixed set of secret-shaped names
 (`*.pem`, `*.key`, `id_rsa*`, …) is skipped with a warning. Caps: 32 MiB compressed, 128 MiB
-uncompressed, 100 000 files, 32 MiB per file. The archive is stored once (tenant-scoped) and the
+uncompressed, 100 000 entries, 8 MiB per file. The archive is stored once (tenant-scoped) and the
 Pod fetches it back with a capability token minted per attempt, verifying its sha256.
 
 Exit codes are the contract a hook branches on:
@@ -89,10 +89,13 @@ The tree decides the toolchain; there is no language-specific job kind.
 |---|---|---|
 | `rust` | `Cargo.toml` + `Cargo.lock` | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked` |
 | `python` | `pyproject.toml` + `uv.lock` | `uv lock --check`, `uv sync --all-extras --locked`, `ruff check`, `ruff format --check`, `ty check src`, `pytest -v --tb=short` |
+| `js` | `package.json` or `tsconfig.json` | lockfile-selected bun/npm/pnpm install, `<pm> run lint`, `<pm> test` (bun emits JUnit), `<pm> run build` |
+| `go` | `go.mod` | `gofmt -l .`, `go vet ./...`, `go test -json ./...` (JSON parsed), `go build ./...` |
+| `c` | `CMakeLists.txt` or `Makefile` | `clang-format --dry-run --Werror`, `cmake` configure/build + `ctest` (JUnit) or `make` + `make test` |
 
 `--profile auto` (the default) detects the profile from the packed tree; a repository carrying
-both toolchains must choose with `--profile rust|python`, and a tree without either pair is a
-usage error before anything is uploaded. `rust` is the server-side default and the field is
+several toolchains must choose with `--profile rust|python|js|go|c`, and a tree without any
+recognised marker is a usage error before anything is uploaded. `rust` is the server-side default and the field is
 omitted from the request for it, so a Rust job sends exactly the body it sent before profiles
 existed. The runner checks the same marker again against the materialised tree and answers
 `unsupported` (exit 2), never a failing check.

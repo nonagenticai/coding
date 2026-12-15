@@ -28,15 +28,23 @@ use serde_json::{Value, json};
 use crate::domain::{JobKind, JobStatus, Profile};
 
 /// The `--profile` the caller asked for. `auto` is resolved from the packed tree; the explicit
-/// values exist for the one layout auto cannot decide (a repository that carries both toolchains).
+/// values exist for the one layout auto cannot decide (a repository that carries several
+/// toolchains).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum ProfileArg {
-    /// Detect from the tree: Cargo.toml + Cargo.lock is rust; pyproject.toml + uv.lock is python.
+    /// Detect from the tree: Cargo.toml + Cargo.lock, pyproject.toml + uv.lock,
+    /// package.json/tsconfig.json, go.mod, or CMakeLists.txt/Makefile.
     Auto,
     /// Require Cargo.toml + Cargo.lock.
     Rust,
     /// Require pyproject.toml + uv.lock.
     Python,
+    /// Require package.json or tsconfig.json.
+    Js,
+    /// Require go.mod.
+    Go,
+    /// Require CMakeLists.txt or Makefile.
+    C,
 }
 
 /// The tree, check names and verdict are all in order.
@@ -761,31 +769,77 @@ fn print_verdict(job: &Value) {
 fn detect_profile(tree: &pack::Tree, requested: ProfileArg) -> Result<Profile, ClientError> {
     let has_rust = tree.has("Cargo.toml") && tree.has("Cargo.lock");
     let has_python = tree.has("pyproject.toml") && tree.has("uv.lock");
-    match requested {
-        ProfileArg::Rust if has_rust => Ok(Profile::Rust),
-        ProfileArg::Python if has_python => Ok(Profile::Python),
-        ProfileArg::Rust | ProfileArg::Python => {
-            let (flag, files) = if requested == ProfileArg::Rust {
-                ("rust", "Cargo.toml and Cargo.lock")
-            } else {
-                ("python", "pyproject.toml and uv.lock")
-            };
-            Err(ClientError::Usage(format!(
-                "--profile {flag} needs {files} at the root of {}",
-                tree.root.display()
-            )))
+    let has_js = tree.has("package.json") || tree.has("tsconfig.json");
+    let has_go = tree.has("go.mod");
+    let has_c = tree.has("CMakeLists.txt") || tree.has("Makefile");
+    let present = |profile: Profile| match profile {
+        Profile::Rust => has_rust,
+        Profile::Python => has_python,
+        Profile::Js => has_js,
+        Profile::Go => has_go,
+        Profile::C => has_c,
+    };
+    let files_for = |profile: Profile| match profile {
+        Profile::Rust => "Cargo.toml and Cargo.lock",
+        Profile::Python => "pyproject.toml and uv.lock",
+        Profile::Js => "package.json or tsconfig.json",
+        Profile::Go => "go.mod",
+        Profile::C => "CMakeLists.txt or Makefile",
+    };
+    let explicit = match requested {
+        ProfileArg::Auto => None,
+        ProfileArg::Rust => Some(Profile::Rust),
+        ProfileArg::Python => Some(Profile::Python),
+        ProfileArg::Js => Some(Profile::Js),
+        ProfileArg::Go => Some(Profile::Go),
+        ProfileArg::C => Some(Profile::C),
+    };
+    if let Some(profile) = explicit {
+        if present(profile) {
+            return Ok(profile);
         }
-        ProfileArg::Auto if has_rust && has_python => Err(ClientError::Usage(format!(
-            "{} carries both Cargo.toml/Cargo.lock and pyproject.toml/uv.lock; choose with \
-             --profile rust|python",
+        return Err(ClientError::Usage(format!(
+            "--profile {} needs {} at the root of {}",
+            profile.as_str(),
+            files_for(profile),
             tree.root.display()
+        )));
+    }
+    let matches: Vec<Profile> = [
+        Profile::Rust,
+        Profile::Python,
+        Profile::Js,
+        Profile::Go,
+        Profile::C,
+    ]
+    .into_iter()
+    .filter(|profile| present(*profile))
+    .collect();
+    match matches.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(ClientError::Usage(format!(
+            "{} has no recognised toolchain marker ({}); choose with \
+             --profile rust|python|js|go|c",
+            tree.root.display(),
+            [
+                Profile::Rust,
+                Profile::Python,
+                Profile::Js,
+                Profile::Go,
+                Profile::C
+            ]
+            .iter()
+            .map(|profile| format!("{}: {}", profile.as_str(), files_for(*profile)))
+            .collect::<Vec<_>>()
+            .join(", ")
         ))),
-        ProfileArg::Auto if has_python => Ok(Profile::Python),
-        ProfileArg::Auto if has_rust => Ok(Profile::Rust),
-        ProfileArg::Auto => Err(ClientError::Usage(format!(
-            "{} has neither Cargo.toml + Cargo.lock (rust) nor pyproject.toml + uv.lock (python); \
-             the gate runs one of those toolchains",
-            tree.root.display()
+        many => Err(ClientError::Usage(format!(
+            "{} carries several toolchains ({}); choose with --profile rust|python|js|go|c",
+            tree.root.display(),
+            many.iter()
+                .map(|profile| profile.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         ))),
     }
 }
@@ -803,6 +857,7 @@ mod tests {
                     path: (*path).to_owned(),
                     data: Vec::new(),
                     executable: false,
+                    symlink: false,
                 })
                 .collect(),
             head: None,

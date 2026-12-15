@@ -6,8 +6,16 @@
 //! broken runner.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use coding::domain::{InlineFile, JobInput, JobKind, NamedSource, Profile, Source};
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
+
+use coding::domain::{
+    AnalyzeFamily, AnalyzeSpec, InlineFile, JobInput, JobKind, NamedSource, Profile, Source,
+};
 use coding::runner::exec::{self, Cancellation};
 use coding::runner::result::{MAX_SBOM_COMPONENTS, Status};
 use coding::runner::spec::RunnerSpec;
@@ -25,6 +33,7 @@ fn spec(kind: JobKind, source: Option<Source>) -> RunnerSpec {
             source,
             ..Default::default()
         },
+        files_upload: None,
     }
 }
 
@@ -481,6 +490,7 @@ fn archived_crate(failing: bool) -> Vec<u8> {
             path: file.path,
             data: file.text.into_bytes(),
             executable: false,
+            symlink: false,
         })
         .collect();
     coding::source_archive::pack(&packed).expect("pack")
@@ -805,6 +815,7 @@ fn tools_with(
         semgrep_rules: fake_dir(&dir, "semgrep-rules"),
         syft: fake_tool(&dir, "syft", "exit 0"),
         trivy: fake_tool(&dir, "trivy", "exit 0"),
+        eslint: fake_report(&dir, "eslint", "[]"),
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("images/runner/betterleaks-fleet.toml")
@@ -812,6 +823,15 @@ fn tools_with(
                 .into_owned()
                 .into_boxed_str(),
         ),
+        bun: "bun",
+        npm: "npm",
+        pnpm: "pnpm",
+        go: fake_tool(&dir, "go", "exit 0"),
+        gofmt: "gofmt",
+        cmake: "cmake",
+        ctest: "ctest",
+        make: "make",
+        clang_format: "clang-format",
     }
 }
 
@@ -1227,14 +1247,12 @@ async fn analyze_without_semgrep_rules_is_unsupported() {
         ("package.json", "{\"name\":\"x\"}\n"),
         ("app.ts", "export const x = 1;\n"),
     ]);
+    let mut runner_spec = spec(JobKind::Analyze, Some(source));
+    runner_spec.input.analyze = Some(AnalyzeSpec {
+        families: vec![AnalyzeFamily::Hunts],
+    });
     let mut cancel = Cancellation::new().expect("signal handler");
-    let result = exec::run_in_with(
-        &tools,
-        &spec(JobKind::Analyze, Some(source)),
-        &mut cancel,
-        work.source(),
-    )
-    .await;
+    let result = exec::run_in_with(&tools, &runner_spec, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Unsupported, "{result:?}");
     assert!(result.summary.contains("JavaScript"), "{}", result.summary);
 }
@@ -1430,6 +1448,7 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
         semgrep_rules: fake_dir(&dir, "semgrep-rules"),
         syft: fake_tool(&dir, "syft", "exit 0"),
         trivy: fake_tool(&dir, "trivy", "exit 0"),
+        eslint: fake_report(&dir, "eslint", "[]"),
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("images/runner/betterleaks-fleet.toml")
@@ -1437,6 +1456,15 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
                 .into_owned()
                 .into_boxed_str(),
         ),
+        bun: "bun",
+        npm: "npm",
+        pnpm: "pnpm",
+        go: "go",
+        gofmt: "gofmt",
+        cmake: "cmake",
+        ctest: "ctest",
+        make: "make",
+        clang_format: "clang-format",
     }
 }
 
@@ -1981,10 +2009,12 @@ async fn lock_returns_the_reconciled_lockfile() {
 }
 
 #[tokio::test]
-async fn python_format_uses_uv_run_frozen_ruff() {
-    let work = WorkDir::new("format-python");
-    let body = "if [ \"$1\" = \"run\" ] && [ \"$2\" = \"--frozen\" ] && [ \"$3\" = \"ruff\" ]; then printf 'x = 1\\n' > app.py; exit 0; fi; echo bad-args >&2; exit 9";
-    let tools = report_tools(work.source(), body, "exit 1");
+async fn python_format_works_without_a_lockfile() {
+    let work = WorkDir::new("format-python-lockless");
+    // The baked ruff tool formats the lockless tree; any uv invocation is a failure.
+    let ruff = "if [ \"$1\" = \"format\" ] && [ \"$2\" = \"--config\" ] && [ \"$3\" = \"extend-exclude=['*.md']\" ] && [ \"$4\" = \".\" ]; then printf 'x = 1\\n' > app.py; exit 0; fi; echo bad-args >&2; exit 9";
+    let mut tools = report_tools(work.source(), "echo uv-must-not-run >&2; exit 9", "exit 1");
+    tools.ruff = fake_tool(&work.source().join(".tools"), "ruff", ruff);
     let source = inline_source(&[
         (
             "pyproject.toml",
@@ -2115,4 +2145,1417 @@ async fn dependency_upgrade_apply_uses_the_named_packages_for_python() {
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Failed, "{result:?}");
     assert_eq!(result.files.len(), 0, "{result:?}");
+}
+
+// ── language profiles: js, go, c (L7) ───────────────────────────────────────────────────────
+
+fn log_script(work: &Path, body: &str) -> String {
+    let log = work.join("invocations");
+    format!("printf '%s\\n' \"$*\" >> '{}'\n{body}", log.display())
+}
+
+fn log_lines(work: &Path) -> Vec<String> {
+    std::fs::read_to_string(work.join("invocations"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn language_tools(work: &Path) -> coding::runner::security::Tools {
+    let dir = work.join(".tools");
+    let body = log_script(work, "exit 0");
+    coding::runner::security::Tools {
+        bun: fake_tool(&dir, "bun", &body),
+        npm: fake_tool(&dir, "npm", &body),
+        pnpm: fake_tool(&dir, "pnpm", &body),
+        go: fake_tool(&dir, "go", &body),
+        gofmt: fake_tool(&dir, "gofmt", &body),
+        cmake: fake_tool(&dir, "cmake", &body),
+        ctest: fake_tool(&dir, "ctest", &body),
+        make: fake_tool(&dir, "make", &body),
+        clang_format: fake_tool(&dir, "clang-format", &body),
+        ..coding::runner::security::Tools::default()
+    }
+}
+
+#[tokio::test]
+async fn l7_js_profile_uses_lockfile_toolchain() {
+    for (lockfile, expected_steps, expected_log) in [
+        (
+            "bun.lock",
+            ["bun install", "bun run lint"],
+            ["install --frozen-lockfile", "run lint"],
+        ),
+        (
+            "package-lock.json",
+            ["npm ci", "npm run lint"],
+            ["ci", "run lint"],
+        ),
+        (
+            "pnpm-lock.yaml",
+            ["pnpm install", "pnpm run lint"],
+            ["install --frozen-lockfile", "run lint"],
+        ),
+    ] {
+        let work = WorkDir::new(&format!("js-{lockfile}"));
+        let tools = language_tools(work.source());
+        let source = inline_source(&[("package.json", "{\"name\":\"x\"}\n"), (lockfile, "lock\n")]);
+        let mut request = spec(JobKind::Lint, Some(source));
+        request.input.profile = Profile::Js;
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+        assert_eq!(result.status, Status::Succeeded, "{lockfile}: {result:?}");
+        let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, expected_steps, "{lockfile}");
+        assert_eq!(
+            log_lines(work.source()),
+            expected_log,
+            "{lockfile} picked the wrong package manager"
+        );
+    }
+}
+
+#[tokio::test]
+async fn l7_go_profile_runs_fixed_toolchain_plan() {
+    let work = WorkDir::new("go-plan");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let go_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "test" ]; then
+  echo '{{"Action":"pass","Package":"example/p","Test":"TestOk"}}'
+fi
+exit 0"#,
+        log = log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(&dir, "go", &go_body),
+        gofmt: fake_tool(&dir, "gofmt", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("go.mod", "module example/p\n\ngo 1.23\n"),
+        ("main.go", "package main\n\nfunc main() {}\n"),
+    ]);
+    let mut request = spec(JobKind::Check, Some(source.clone()));
+    request.input.profile = Profile::Go;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["gofmt", "go vet", "go test"]);
+    assert_eq!(
+        log_lines(work.source()),
+        ["-l .", "vet ./...", "test -json ./..."]
+    );
+    let report = result.tests.first().expect("go JSON test report");
+    assert_eq!(report.check, "go test");
+    assert_eq!(report.total, 1);
+    assert_eq!(report.passed, 1);
+
+    let work = WorkDir::new("go-build");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(
+            &dir,
+            "go",
+            &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 0", log.display()),
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = spec(JobKind::Build, Some(source));
+    request.input.profile = Profile::Go;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "go build");
+    assert_eq!(log_lines(work.source()), ["build ./..."]);
+}
+
+#[tokio::test]
+async fn l7_c_profile_runs_cmake_ctest_clang_format() {
+    let work = WorkDir::new("c-cmake");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let ctest_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--output-junit" ]; then
+    printf '%s' '<testsuite name="ctest" tests="2" failures="0"><testcase classname="suite" name="one"/><testcase classname="suite" name="two"/></testsuite>' > "$arg"
+  fi
+  prev="$arg"
+done
+exit 0"#,
+        log = log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        cmake: fake_tool(&dir, "cmake", &log_script(work.source(), "exit 0")),
+        ctest: fake_tool(&dir, "ctest", &ctest_body),
+        clang_format: fake_tool(&dir, "clang-format", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        (
+            "CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.20)\nproject(x C)\n",
+        ),
+        ("main.c", "int main(void) { return 0; }\n"),
+    ]);
+    let mut request = spec(JobKind::Check, Some(source));
+    request.input.profile = Profile::C;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["clang-format", "cmake configure", "cmake build", "ctest"]
+    );
+    let lines = log_lines(work.source());
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(
+        lines[0].starts_with("--dry-run --Werror --style=file --fallback-style=LLVM")
+            && lines[0].ends_with("main.c"),
+        "clang-format argv: {}",
+        lines[0]
+    );
+    assert_eq!(lines[1], "-S . -B .coding-build -DCMAKE_BUILD_TYPE=Debug");
+    assert_eq!(lines[2], "--build .coding-build");
+    assert!(lines[3].starts_with("--test-dir .coding-build --output-on-failure --output-junit"));
+    let report = result.tests.first().expect("ctest JUnit report");
+    assert_eq!(report.check, "ctest");
+    assert_eq!(report.total, 2);
+    assert_eq!(report.passed, 2);
+
+    let work = WorkDir::new("c-make");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let tools = coding::runner::security::Tools {
+        make: fake_tool(
+            &dir,
+            "make",
+            &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 0", log.display()),
+        ),
+        clang_format: fake_tool(&dir, "clang-format", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("Makefile", "all:\n\t@true\n"),
+        ("main.c", "int main(void) { return 0; }\n"),
+    ]);
+    let mut request = spec(JobKind::Check, Some(source));
+    request.input.profile = Profile::C;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["clang-format", "make", "make test"]);
+    assert_eq!(log_lines(work.source())[2], "test");
+}
+
+#[allow(clippy::too_many_lines)] // reason: one fixture matrix over js, go and c mutations.
+#[tokio::test]
+async fn l7_mutating_kinds_cover_new_profiles() {
+    // JS format (bun script) returns the changed source file.
+    let work = WorkDir::new("mutate-js-format");
+    let dir = work.source().join(".tools");
+    let body = "if [ \"$1\" = \"run\" ] && [ \"$2\" = \"format\" ]; then printf 'formatted\\n' > app.js; fi; exit 0";
+    let tools = coding::runner::security::Tools {
+        bun: fake_tool(&dir, "bun", body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("bun.lock", "lock\n"),
+        ("app.js", "const x=1\n"),
+    ]);
+    let mut request = spec(JobKind::Format, Some(source));
+    request.input.profile = Profile::Js;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "format");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "app.js");
+    assert_eq!(
+        result.files[0].sha256,
+        coding::workspace::sha256_hex(b"formatted\n")
+    );
+
+    // JS lock (pnpm) returns the updated lockfile.
+    let work = WorkDir::new("mutate-js-lock");
+    let dir = work.source().join(".tools");
+    let body =
+        "if [ \"$1\" = \"install\" ]; then printf 'updated-lock\\n' > pnpm-lock.yaml; fi; exit 0";
+    let tools = coding::runner::security::Tools {
+        pnpm: fake_tool(&dir, "pnpm", body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("pnpm-lock.yaml", "old-lock\n"),
+    ]);
+    let mut request = spec(JobKind::Lock, Some(source));
+    request.input.profile = Profile::Js;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "pnpm-lock.yaml");
+
+    // Go format rewrites with gofmt -w; Go lock rewrites go.sum with go mod tidy.
+    let work = WorkDir::new("mutate-go-format");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        gofmt: fake_tool(
+            &dir,
+            "gofmt",
+            "if [ \"$1\" = \"-w\" ]; then printf 'package main\\n' > main.go; fi; exit 0",
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("go.mod", "module example/p\n"),
+        ("main.go", "package   main\n"),
+    ]);
+    let mut request = spec(JobKind::Format, Some(source));
+    request.input.profile = Profile::Go;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "main.go");
+
+    let work = WorkDir::new("mutate-go-lock");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(
+            &dir,
+            "go",
+            "if [ \"$1\" = \"mod\" ] && [ \"$2\" = \"tidy\" ]; then printf 'new-sum\\n' > go.sum; fi; exit 0",
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[("go.mod", "module example/p\n"), ("go.sum", "old-sum\n")]);
+    let mut request = spec(JobKind::Lock, Some(source));
+    request.input.profile = Profile::Go;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "go.sum");
+
+    // C format runs clang-format -i over discovered sources; lock is unsupported.
+    let work = WorkDir::new("mutate-c-format");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        clang_format: fake_tool(
+            &dir,
+            "clang-format",
+            "if [ \"$1\" = \"-i\" ]; then printf 'int main(void){return 0;}\\n' > main.c; fi; exit 0",
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("CMakeLists.txt", "project(x C)\n"),
+        ("main.c", "int main( void ) { return 0; }\n"),
+    ]);
+    let mut request = spec(JobKind::Format, Some(source.clone()));
+    request.input.profile = Profile::C;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "main.c");
+
+    let mut request = spec(JobKind::Lock, Some(source));
+    request.input.profile = Profile::C;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert_eq!(result.files.len(), 0, "{result:?}");
+    assert!(result.summary.contains("C/C++"), "{}", result.summary);
+}
+
+#[tokio::test]
+async fn l7_missing_markers_and_unsupported_kinds() {
+    let work = WorkDir::new("l7-missing-go-marker");
+    let tools = language_tools(work.source());
+    let mut request = spec(
+        JobKind::Lint,
+        Some(inline_source(&[("README.md", "hello\n")])),
+    );
+    request.input.profile = Profile::Go;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(result.summary.contains("go.mod"), "{}", result.summary);
+    assert_eq!(result.checks.len(), 0, "{result:?}");
+    assert!(log_lines(work.source()).is_empty(), "no step may run");
+
+    let work = WorkDir::new("l7-missing-c-marker");
+    let tools = language_tools(work.source());
+    let mut request = spec(
+        JobKind::Lint,
+        Some(inline_source(&[("main.c", "int main(void){return 0;}\n")])),
+    );
+    request.input.profile = Profile::C;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains("CMakeLists.txt") && result.summary.contains("Makefile"),
+        "{}",
+        result.summary
+    );
+
+    // tsconfig.json alone is a valid JS marker; no lockfile selects npm by default.
+    let work = WorkDir::new("l7-tsconfig-marker");
+    let tools = language_tools(work.source());
+    let mut request = spec(
+        JobKind::Lint,
+        Some(inline_source(&[
+            ("tsconfig.json", "{}\n"),
+            ("app.ts", "export const x = 1;\n"),
+        ])),
+    );
+    request.input.profile = Profile::Js;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["npm ci", "npm run lint"]);
+}
+
+#[allow(clippy::too_many_lines)] // reason: one fixture matrix over Go, bun and ctest reports.
+#[tokio::test]
+async fn l7_structured_test_failures_are_parsed() {
+    // Go test JSON: pass, fail (with output), skip.
+    let work = WorkDir::new("l7-go-json-fail");
+    let dir = work.source().join(".tools");
+    let go_body = r#"if [ "$1" = "test" ]; then
+  printf '%s\n' '{"Action":"output","Package":"example/p","Test":"TestBad","Output":"boom\n"}'
+  printf '%s\n' '{"Action":"pass","Package":"example/p","Test":"TestOk"}'
+  printf '%s\n' '{"Action":"fail","Package":"example/p","Test":"TestBad"}'
+  printf '%s\n' '{"Action":"skip","Package":"example/p","Test":"TestSkip"}'
+  exit 1
+fi
+exit 0"#;
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(&dir, "go", go_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("go.mod", "module example/p\n"),
+        ("p_test.go", "package p\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Go;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let report = result.tests.first().expect("go report");
+    assert_eq!(report.check, "go test");
+    assert_eq!(report.total, 3);
+    assert_eq!(report.passed, 1);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(report.failures[0].name, "example/p::TestBad");
+    assert!(report.failures[0].message.contains("boom"));
+
+    // Malformed Go JSON is a check reason, not a panic or invented pass.
+    let work = WorkDir::new("l7-go-json-bad");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(
+            &dir,
+            "go",
+            "if [ \"$1\" = \"test\" ]; then echo 'not json'; exit 1; fi; exit 0",
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = spec(
+        JobKind::Test,
+        Some(inline_source(&[
+            ("go.mod", "module example/p\n"),
+            ("p_test.go", "package p\n"),
+        ])),
+    );
+    request.input.profile = Profile::Go;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    assert_eq!(result.tests.len(), 0, "{result:?}");
+    let reason = result.checks[0].reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("Go test JSON could not be parsed"),
+        "{reason}"
+    );
+
+    // Bun JUnit failure report.
+    let work = WorkDir::new("l7-bun-junit-fail");
+    let dir = work.source().join(".tools");
+    let bun_body = r#"if [ "$1" = "test" ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      --reporter-outfile=*)
+        out="${arg#--reporter-outfile=}"
+        printf '%s' '<testsuite name="bun" tests="3" failures="1" skipped="1"><testcase classname="tests" name="ok"/><testcase classname="tests" name="bad"><failure message="expected 1">expected 1</failure></testcase><testcase classname="tests" name="skip"><skipped/></testcase></testsuite>' > "$out"
+        ;;
+    esac
+  done
+  exit 1
+fi
+exit 0"#;
+    let tools = coding::runner::security::Tools {
+        bun: fake_tool(&dir, "bun", bun_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("bun.lock", "lock\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Js;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let report = result
+        .tests
+        .iter()
+        .find(|report| report.check == "bun test")
+        .expect("bun report");
+    assert_eq!(report.total, 3);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(report.failures[0].name, "tests::bad");
+    assert!(report.failures[0].message.contains("expected 1"));
+
+    // ctest JUnit failure report.
+    let work = WorkDir::new("l7-ctest-fail");
+    let dir = work.source().join(".tools");
+    let ctest_body = r#"prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--output-junit" ]; then
+    printf '%s' '<testsuite name="ctest" tests="1" failures="1"><testcase classname="suite" name="bad"><failure message="assert">assert</failure></testcase></testsuite>' > "$arg"
+  fi
+  prev="$arg"
+done
+exit 8"#;
+    let tools = coding::runner::security::Tools {
+        cmake: fake_tool(&dir, "cmake", "exit 0"),
+        ctest: fake_tool(&dir, "ctest", ctest_body),
+        clang_format: fake_tool(&dir, "clang-format", "exit 0"),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("CMakeLists.txt", "project(x C)\n"),
+        ("main.c", "int main(void){return 0;}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::C;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let report = result.tests.first().expect("ctest report");
+    assert_eq!(report.check, "ctest");
+    assert_eq!(report.total, 1);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.failures[0].name, "suite::bad");
+}
+
+#[test]
+fn l7_runner_image_pins_language_toolchains() {
+    let dockerfile = include_str!("../images/runner/Dockerfile");
+    for needle in [
+        "ARG NODE_VERSION=22.12.0",
+        "ARG PNPM_VERSION=9.15.3",
+        "ARG BUN_VERSION=1.1.38",
+        "ARG GO_VERSION=1.23.4",
+        "FROM node:${NODE_VERSION}-bookworm-slim AS node-tools",
+        "FROM oven/bun:${BUN_VERSION} AS bun",
+        "FROM golang:${GO_VERSION}-bookworm AS go",
+        "clang-format",
+        "cmake",
+        "ctest",
+        "node --version",
+        "npm --version",
+        "pnpm --version",
+        "bun --version",
+        "go version",
+        "cmake --version",
+        "clang-format --version",
+    ] {
+        assert!(
+            dockerfile.contains(needle),
+            "runner Dockerfile must pin/smoke-test {needle:?}"
+        );
+    }
+    let architecture = include_str!("../docs/ARCHITECTURE.md");
+    for needle in [
+        "`js`",
+        "`go`",
+        "`c`",
+        "CODING_RUNNER_JS",
+        "CODING_RUNNER_GO",
+        "CODING_RUNNER_C",
+    ] {
+        assert!(
+            architecture.contains(needle),
+            "ARCHITECTURE must document {needle}"
+        );
+    }
+    let runbook = include_str!("../docs/RUNBOOK.md");
+    for needle in ["CODING_RUNNER_JS", "CODING_RUNNER_GO", "CODING_RUNNER_C"] {
+        assert!(runbook.contains(needle), "RUNBOOK must document {needle}");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Mutating artifact transport, path filters and runner P2 fixes
+// ─────────────────────────────────────────────────────────────────────────────
+
+type CapturedRequests = Arc<Mutex<Vec<(String, Vec<serde_json::Value>)>>>;
+
+#[derive(Clone, Default)]
+struct UploadStub {
+    requests: CapturedRequests,
+}
+
+async fn capture_upload(
+    State(stub): State<UploadStub>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> StatusCode {
+    let token = headers
+        .get("x-files-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let files = body
+        .get("files")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    stub.requests
+        .lock()
+        .expect("stub lock")
+        .push((token, files));
+    StatusCode::OK
+}
+
+async fn start_upload_stub() -> (String, UploadStub) {
+    let stub = UploadStub::default();
+    let app = Router::new()
+        .route("/api/jobs/files/upload", post(capture_upload))
+        .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+        .with_state(stub.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upload stub");
+    let address = listener.local_addr().expect("stub address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}/api/jobs/files/upload"), stub)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: both inline thresholds and the apply round trip.
+async fn large_mutation_uploads_artifact_and_pages_apply_roundtrip() {
+    let (url, stub) = start_upload_stub().await;
+    let token = "ab".repeat(16);
+    let files_upload = coding::runner::spec::FilesUpload {
+        url,
+        token: token.clone(),
+    };
+
+    // 80 tiny files: over the 64-file inline threshold, under the byte threshold.
+    let work = WorkDir::new("format-artifact-count");
+    let body = "if [ \"$1\" = \"fmt\" ]; then mkdir -p src; i=1; while [ $i -le 80 ]; do printf 'fn f_%s() {}\\n' \"$i\" > \"src/f_$i.rs\"; i=$((i+1)); done; exit 0; fi; exit 9";
+    let tools = report_tools(work.source(), "exit 1", body);
+    let source = inline_source(&[(
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )]);
+    let mut request = spec(JobKind::Format, Some(source));
+    request.files_upload = Some(files_upload.clone());
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert!(result.files.is_empty(), "{result:?}");
+    let artifact = result.files_artifact.as_ref().expect("artifact manifest");
+    assert_eq!(artifact.count, 80);
+    assert!(artifact.total_bytes > 0);
+    let line = serde_json::to_string(&result).expect("serialises");
+    assert!(
+        line.len() <= coding::runner::result::RESULT_LINE_BUDGET,
+        "the NDJSON result line is {} bytes",
+        line.len()
+    );
+    let captured = stub.requests.lock().expect("stub lock").clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0].0, token,
+        "the upload carries the capability token"
+    );
+    assert_eq!(captured[0].1.len(), 80);
+    let ops: Vec<coding::workspace::EditOp> = captured[0]
+        .1
+        .iter()
+        .map(|file| coding::workspace::EditOp::Write {
+            path: file["path"].as_str().expect("path").to_owned(),
+            text: None,
+            base64: Some(file["data"].as_str().expect("data").to_owned()),
+            encoding: Some(file["encoding"].as_str().expect("encoding").to_owned()),
+            executable: None,
+        })
+        .collect();
+    let applied = coding::workspace::apply_ops(&coding::workspace::Tree::new(), 0, 0, &ops)
+        .expect("every uploaded file applies");
+    assert_eq!(applied.outcomes.len(), 80);
+
+    // One incompressible file whose gzip+base64 exceeds the 96 KiB inline budget.
+    let work = WorkDir::new("format-artifact-bytes");
+    let body = "if [ \"$1\" = \"fmt\" ]; then mkdir -p src; head -c 200000 /dev/urandom > src/big.bin; exit 0; fi; exit 9";
+    let tools = report_tools(work.source(), "exit 1", body);
+    let source = inline_source(&[(
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )]);
+    let mut request = spec(JobKind::Format, Some(source));
+    request.files_upload = Some(files_upload);
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert!(result.files.is_empty(), "{result:?}");
+    let artifact = result.files_artifact.as_ref().expect("artifact manifest");
+    assert_eq!(artifact.count, 1);
+    assert_eq!(artifact.total_bytes, 200_000);
+    let captured = stub.requests.lock().expect("stub lock").clone();
+    assert_eq!(captured.len(), 2);
+    assert!(
+        captured[1].1[0]["data"].as_str().expect("data").len()
+            > coding::runner::mutate::MAX_FILES_RESULT_BYTES
+    );
+}
+
+#[tokio::test]
+async fn format_path_filters_narrow_changed_files() {
+    let body = "if [ \"$1\" = \"fmt\" ]; then mkdir -p src/gen docs; printf 'a' > src/a.rs; printf 'b' > src/gen/b.rs; printf 'c' > docs/c.md; exit 0; fi; exit 9";
+    let work = WorkDir::new("format-filter");
+    let tools = report_tools(work.source(), "exit 1", body);
+    let source = inline_source(&[(
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )]);
+    let mut request = spec(JobKind::Format, Some(source));
+    request.input.options.paths = Some(coding::domain::PathOptions {
+        prefix: Some("src".to_owned()),
+        include: vec!["src/**".to_owned()],
+        exclude: vec!["src/gen/**".to_owned()],
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, ["src/a.rs"]);
+
+    let work = WorkDir::new("format-filter-include");
+    let tools = report_tools(work.source(), "exit 1", body);
+    let source = inline_source(&[(
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )]);
+    let mut request = spec(JobKind::Format, Some(source));
+    request.input.options.paths = Some(coding::domain::PathOptions {
+        prefix: None,
+        include: vec!["docs/**".to_owned()],
+        exclude: Vec::new(),
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, ["docs/c.md"]);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one linear test over the three multi-source loops.
+async fn multi_source_unsupported_merges_earlier_results() {
+    let plain = inline_source(&[("README.md", "hello\n")]);
+
+    // Report loop: crate_map first source mapped, second source unsupported.
+    let work = WorkDir::new("multi-report");
+    let uv_source = inline_source(&[
+        ("uv.lock", UV_LOCK),
+        (
+            "pyproject.toml",
+            "[project]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+    ]);
+    let report_spec = sources_spec(
+        JobKind::CrateMap,
+        &[
+            ("one", Profile::Python, uv_source),
+            ("two", Profile::Python, plain.clone()),
+        ],
+    );
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&report_spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert_eq!(result.crate_maps.len(), 1, "{result:?}");
+    assert_eq!(result.crate_maps[0].source.as_deref(), Some("one"));
+    assert!(
+        result.summary.contains("mapped") && result.summary.contains("uv.lock"),
+        "{}",
+        result.summary
+    );
+
+    // Format loop: first source changed a file, second source unsupported.
+    let work = WorkDir::new("multi-format");
+    let body =
+        "if [ \"$1\" = \"fmt\" ]; then printf 'fn main() {}\\n' > src/main.rs; exit 0; fi; exit 9";
+    let tools = report_tools(work.source(), "exit 1", body);
+    let rust_source = inline_source(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/main.rs", "fn main(){}\n"),
+    ]);
+    let format_spec = sources_spec(
+        JobKind::Format,
+        &[
+            ("one", Profile::Rust, rust_source.clone()),
+            ("two", Profile::Rust, plain.clone()),
+        ],
+    );
+    let result = exec::run_in_with(&tools, &format_spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert_eq!(result.checks.len(), 1, "{result:?}");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "src/main.rs");
+    assert!(
+        result.summary.contains("1 file(s) changed") && result.summary.contains("no command"),
+        "{}",
+        result.summary
+    );
+
+    // Upgrade loop: first source rewrote Cargo.lock, second source unsupported.
+    let work = WorkDir::new("multi-upgrade");
+    let body =
+        "if [ \"$1\" = \"update\" ]; then printf 'version = 4\\n' > Cargo.lock; exit 0; fi; exit 9";
+    let tools = report_tools(work.source(), "exit 1", body);
+    let rust_source = inline_source(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("Cargo.lock", "version = 3\n"),
+    ]);
+    let mut upgrade_spec = sources_spec(
+        JobKind::DependencyUpgrade,
+        &[
+            ("one", Profile::Rust, rust_source),
+            ("two", Profile::Rust, plain),
+        ],
+    );
+    upgrade_spec.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: Vec::new(),
+    });
+    let result = exec::run_in_with(&tools, &upgrade_spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert_eq!(result.checks.len(), 1, "{result:?}");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "Cargo.lock");
+    assert!(
+        result.summary.contains("1 file(s) changed by upgrade")
+            && result.summary.contains("no command"),
+        "{}",
+        result.summary
+    );
+}
+
+#[tokio::test]
+async fn trivy_findings_carry_the_target_path() {
+    let work = WorkDir::new("trivy-target-path");
+    let report = r#"{"SchemaVersion":2,"Results":[{"Target":"app/requirements.txt","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-0001","Title":"x","Severity":"HIGH","PkgName":"pkg","InstalledVersion":"1.0","FixedVersion":"1.1"}]}]}"#;
+    let tools = image_tools(
+        work.source(),
+        &format!("cat <<'EOF'\n{report}\nEOF\nexit 0"),
+    );
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &image_scan_spec("alpine:3.20"),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let findings = result.checks[0].findings.as_ref().expect("findings");
+    assert_eq!(
+        findings.items[0].path.as_deref(),
+        Some("app/requirements.txt")
+    );
+}
+
+// ── analyze families (L8) ──────────────────────────────────────────────────────────────────
+
+fn analyze_spec(source: Source, families: Vec<AnalyzeFamily>) -> RunnerSpec {
+    let mut runner_spec = spec(JobKind::Analyze, Some(source));
+    runner_spec.input.analyze = Some(AnalyzeSpec { families });
+    runner_spec
+}
+
+fn clippy_report() -> String {
+    r#"{"reason":"compiler-message","message":{"level":"warning","code":{"code":"clippy::unwrap_used"},"message":"used unwrap","spans":[{"file_name":"src/lib.rs","line_start":3,"is_primary":true}]}}"#.to_owned()
+}
+
+fn rewrite_tool(tool: &str, body: &str) {
+    std::fs::write(Path::new(tool), format!("#!/bin/sh\n{body}\n")).expect("rewrite fixture tool");
+}
+
+#[tokio::test]
+async fn analyze_families_select_and_default() {
+    use coding::runner::result::FamilyStatus;
+    let work = WorkDir::new("analyze-select-default");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    rewrite_tool(
+        tools.cargo,
+        &format!("cat <<'EOF2'\n{}\nEOF2\nexit 0", clippy_report()),
+    );
+    let source = inline_source(&[("Cargo.toml", "[package]\nname=\"x\"\nversion=\"0.1.0\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Analyze, Some(source.clone())),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.analysis.len(), 1, "{result:?}");
+    let report = &result.analysis[0];
+    assert_eq!(report.ecosystem, "rust");
+    let families: Vec<&str> = report
+        .families
+        .iter()
+        .map(|family| family.family.as_str())
+        .collect();
+    assert_eq!(
+        families,
+        vec!["structure", "complexity", "dependency", "quality", "hunts"],
+        "default is every applicable family for the detected ecosystem"
+    );
+    for family in &report.families {
+        assert_eq!(family.status, FamilyStatus::Ran, "{family:?}");
+    }
+
+    // A requested subset runs only those families.
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let selected = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Structure]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(selected.status, Status::Succeeded, "{selected:?}");
+    assert_eq!(selected.analysis[0].families.len(), 1);
+    assert_eq!(selected.analysis[0].families[0].family, "structure");
+    assert_eq!(selected.checks.len(), 1);
+    assert_eq!(selected.checks[0].name, "analysis:structure");
+}
+
+#[tokio::test]
+async fn analyze_structure_reports_bounded_counts() {
+    let work = WorkDir::new("analyze-structure");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        (
+            "pyproject.toml",
+            "[project]\nname = \"x\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "app.py",
+            "class Greeter:\n    def hello(self):\n        return 1\n\ndef top():\n    return 2\n",
+        ),
+        ("README.md", "# hi\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Structure]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    let structure = family.structure.as_ref().expect("structure summary");
+    assert!(structure.files >= 3, "{structure:?}");
+    assert!(structure.symbols >= 3, "{structure:?}");
+    assert!(structure.loc >= 9, "{structure:?}");
+    assert_eq!(structure.languages.get("Python"), Some(&1), "{structure:?}");
+    assert!(
+        structure.languages.contains_key("Markdown"),
+        "{structure:?}"
+    );
+}
+
+#[tokio::test]
+async fn analyze_complexity_reports_bounded_top_n() {
+    let work = WorkDir::new("analyze-complexity");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        ("Cargo.toml", "[package]\nname=\"x\"\nversion=\"0.1.0\"\n"),
+        (
+            "src/lib.rs",
+            "pub fn simple() -> i32 { 1 }\npub fn branchy(x: i32) -> i32 {\n    if x > 0 && x < 10 {\n        for _ in 0..x {\n            let _ = x;\n        }\n        x\n    } else {\n        0\n    }\n}\n",
+        ),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Complexity]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.analysis[0].families[0]
+        .complexity
+        .as_ref()
+        .expect("complexity report");
+    assert!(report.functions >= 2, "{report:?}");
+    assert!(report.top.len() <= coding::runner::result::MAX_COMPLEXITY_TOP);
+    let first = &report.top[0];
+    assert_eq!(first.name, "branchy", "{report:?}");
+    assert_eq!(first.path, "src/lib.rs");
+    assert!(first.complexity >= 4, "{first:?}");
+    assert!(first.lines >= 8, "{first:?}");
+}
+
+#[tokio::test]
+async fn analyze_dependency_inventory_is_bounded() {
+    use coding::runner::result::{MAX_DEPENDENCY_ITEMS, MAX_FINDING_ITEMS};
+    use std::fmt::Write as _;
+    let work = WorkDir::new("analyze-deps");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let mut lock = String::from("version = 4\n");
+    for index in 0..(MAX_DEPENDENCY_ITEMS + 20) {
+        let _ = write!(
+            lock,
+            "\n[[package]]\nname = \"dep-{index}\"\nversion = \"1.0.{index}\"\n"
+        );
+    }
+    let source = inline_source(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("Cargo.lock", &lock),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Dependency]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    let inventory = family.dependencies.as_ref().expect("dependency inventory");
+    assert_eq!(inventory.ecosystem, "rust");
+    assert_eq!(inventory.sources, vec!["Cargo.lock".to_owned()]);
+    assert_eq!(inventory.count, MAX_DEPENDENCY_ITEMS + 20);
+    assert!(inventory.truncated);
+    assert_eq!(inventory.items.len(), MAX_DEPENDENCY_ITEMS);
+    assert_eq!(inventory.items[0].path, "Cargo.lock");
+    assert_eq!(inventory.items[0].kind, "locked");
+    let findings = family.findings.as_ref().expect("dependency findings");
+    assert_eq!(findings.count, MAX_DEPENDENCY_ITEMS + 20);
+    assert_eq!(findings.items.len(), MAX_FINDING_ITEMS);
+    assert!(findings.truncated);
+    assert_eq!(findings.items[0].path.as_deref(), Some("Cargo.lock"));
+    assert_eq!(findings.items[0].id, "dependency:locked");
+    // The check carries the same bounded findings.
+    let check = result
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis:dependency")
+        .expect("dependency check");
+    assert_eq!(
+        check.findings.as_ref().unwrap().items.len(),
+        MAX_FINDING_ITEMS
+    );
+}
+
+#[allow(clippy::too_many_lines)] // reason: one case per quality tool in a single contract test.
+#[tokio::test]
+async fn analyze_quality_reports_each_tool() {
+    // Rust: clippy diagnostics.
+    let work = WorkDir::new("analyze-quality-rust");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    rewrite_tool(
+        tools.cargo,
+        &format!("cat <<'EOF2'\n{}\nEOF2\nexit 0", clippy_report()),
+    );
+    let source = inline_source(&[("Cargo.toml", "[package]\nname=\"x\"\nversion=\"0.1.0\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Quality]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.family, "quality");
+    let item = &family.findings.as_ref().expect("findings").items[0];
+    assert_eq!(item.id, "clippy::unwrap_used");
+    assert_eq!(item.title, "used unwrap");
+    assert_eq!(item.path.as_deref(), Some("src/lib.rs"));
+    assert_eq!(item.line, Some(3));
+
+    // Python: ruff diagnostics.
+    let work = WorkDir::new("analyze-quality-python");
+    let ruff = r#"[{"code":"E501","message":"line too long","filename":"app.py","location":{"row":4,"column":1}}]"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        &format!("cat <<'EOF2'\n{ruff}\nEOF2\nexit 1"),
+    );
+    let source = inline_source(&[
+        ("pyproject.toml", "[project]\nname=\"x\"\n"),
+        ("app.py", "x = 1\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Quality]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let item = &result.analysis[0].families[0]
+        .findings
+        .as_ref()
+        .expect("findings")
+        .items[0];
+    assert_eq!(item.id, "E501");
+    assert_eq!(item.path.as_deref(), Some("app.py"));
+    assert_eq!(item.line, Some(4));
+
+    // JavaScript/TypeScript: eslint diagnostics.
+    let work = WorkDir::new("analyze-quality-eslint");
+    let eslint = r#"[{"filePath":"web/app.js","messages":[{"ruleId":"no-eval","message":"eval is unsafe","line":2,"severity":2}]}]"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    rewrite_tool(
+        tools.eslint,
+        &format!("cat <<'EOF2'\n{eslint}\nEOF2\nexit 1"),
+    );
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("web/app.js", "export function f() { eval('x'); }\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Quality]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let item = &result.analysis[0].families[0]
+        .findings
+        .as_ref()
+        .expect("findings")
+        .items[0];
+    assert_eq!(item.id, "no-eval");
+    assert_eq!(item.title, "eval is unsafe");
+    assert_eq!(item.path.as_deref(), Some("web/app.js"));
+    assert_eq!(item.line, Some(2));
+
+    // Go: go vet diagnostics.
+    let work = WorkDir::new("analyze-quality-go");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    rewrite_tool(
+        tools.go,
+        "printf './main.go:7:2: fmt.Printf call has arguments but no formatting directives\\n'; exit 1",
+    );
+    let source = inline_source(&[
+        ("go.mod", "module example.com/x\n\ngo 1.23\n"),
+        ("main.go", "package main\nfunc main() {}\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Quality]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let item = &result.analysis[0].families[0]
+        .findings
+        .as_ref()
+        .expect("findings")
+        .items[0];
+    assert_eq!(item.id, "go-vet");
+    assert_eq!(item.path.as_deref(), Some("main.go"));
+    assert_eq!(item.line, Some(7));
+    assert!(item.title.contains("fmt.Printf"), "{}", item.title);
+}
+
+#[tokio::test]
+async fn analyze_hunts_reports_security_findings() {
+    let work = WorkDir::new("analyze-hunts-python");
+    let ruff = r#"[{"code":"S105","message":"hardcoded password","filename":"app.py","location":{"row":7,"column":1}}]"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        &format!("cat <<'EOF2'\n{ruff}\nEOF2\nexit 1"),
+    );
+    let source = inline_source(&[
+        ("pyproject.toml", "[project]\nname=\"x\"\n"),
+        ("app.py", "password = 'x'\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Hunts]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.family, "hunts");
+    let item = &family.findings.as_ref().expect("findings").items[0];
+    assert_eq!(item.id, "S105");
+    assert_eq!(item.title, "hardcoded password");
+    assert_eq!(item.path.as_deref(), Some("app.py"));
+    assert_eq!(item.line, Some(7));
+    // The hunts check keeps the legacy `analysis` name for existing callers.
+    let check = result
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis")
+        .expect("hunts check");
+    assert_eq!(check.findings.as_ref().unwrap().items[0].id, "S105");
+}
+
+#[allow(clippy::too_many_lines)] // reason: one status case per outcome in a single contract test.
+#[tokio::test]
+async fn analyze_family_statuses_ran_failed_unsupported() {
+    use coding::runner::result::FamilyStatus;
+
+    // Unsupported ecosystem/family: C/C++ has no quality analyzer and the default set does not
+    // advertise it.
+    let work = WorkDir::new("analyze-status-c");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        ("CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n"),
+        ("main.c", "int main(void) { return 0; }\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Analyze, Some(source.clone())),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.analysis[0]
+        .families
+        .iter()
+        .map(|family| family.family.as_str())
+        .collect();
+    assert_eq!(names, vec!["structure", "complexity", "hunts"], "{names:?}");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let requested = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Quality]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(requested.status, Status::Unsupported, "{requested:?}");
+    let family = &requested.analysis[0].families[0];
+    assert_eq!(family.status, FamilyStatus::Unsupported);
+    let reason = family.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("C/C++"), "{reason}");
+    assert!(reason.contains("quality"), "{reason}");
+
+    // Unsupported tool: removing the cargo binary makes the Rust family report unsupported.
+    let work = WorkDir::new("analyze-status-missing-tool");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    std::fs::remove_file(tools.cargo).expect("remove cargo fixture");
+    let source = inline_source(&[("Cargo.toml", "[package]\nname=\"x\"\nversion=\"0.1.0\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Quality]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.status, FamilyStatus::Unsupported);
+    assert!(
+        family.reason.as_deref().unwrap_or("").contains("cargo"),
+        "{:?}",
+        family.reason
+    );
+
+    // Failed tool: a crashing compiler produces `failed` with the tool's words.
+    let work = WorkDir::new("analyze-status-failed");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    rewrite_tool(
+        tools.cargo,
+        "echo 'error[E0425]: cannot find value' >&2; exit 101",
+    );
+    let source = inline_source(&[("Cargo.toml", "[package]\nname=\"x\"\nversion=\"0.1.0\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Quality]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.status, FamilyStatus::Failed);
+    let reason = family.reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("101") || reason.contains("E0425"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn analyze_output_is_bounded() {
+    use coding::runner::result::{MAX_FINDING_ITEMS, RESULT_LINE_BUDGET};
+    let work = WorkDir::new("analyze-bounded");
+    let items: Vec<String> = (0..150)
+        .map(|index| {
+            format!(
+                "{{\"code\":\"S105\",\"message\":\"hardcoded password {index}\",\"filename\":\"app.py\",\"location\":{{\"row\":{},\"column\":1}}}}",
+                index + 1
+            )
+        })
+        .collect();
+    let report = format!("[{}]", items.join(","));
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        &format!("cat <<'EOF2'\n{report}\nEOF2\nexit 1"),
+    );
+    let source = inline_source(&[
+        ("pyproject.toml", "[project]\nname=\"x\"\n"),
+        ("app.py", "password = 'x'\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Hunts]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    let findings = family.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 150);
+    assert_eq!(findings.items.len(), MAX_FINDING_ITEMS);
+    assert!(findings.truncated);
+    let check = result
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis")
+        .expect("check");
+    assert_eq!(
+        check.findings.as_ref().unwrap().items.len(),
+        MAX_FINDING_ITEMS
+    );
+    assert!(serde_json::to_string(&result).unwrap().len() <= RESULT_LINE_BUDGET + 64);
 }
