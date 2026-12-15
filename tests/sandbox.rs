@@ -127,6 +127,7 @@ fn config_is_fail_closed() {
     assert!(!config.js);
     assert!(!config.go);
     assert!(!config.c);
+    assert!(!config.command);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -825,11 +826,15 @@ async fn every_named_upload_source_is_prepared_with_its_own_capability() {
                 data: b"[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
                     .to_vec(),
                 executable: false,
+
+                symlink: false,
             },
             coding::source_archive::PackFile {
                 path: "src/lib.rs".to_owned(),
                 data: marker.as_bytes().to_vec(),
                 executable: false,
+
+                symlink: false,
             },
         ])
         .expect("pack");
@@ -1175,4 +1180,66 @@ async fn l7_profile_capabilities_are_refused_before_any_pod() {
             "no Pod may be created before the refusal"
         );
     }
+}
+
+/// `command` is refused before any Pod unless the image carries the bounded command executor;
+/// with the flag on, its Pod keeps the Restricted-PSS isolation and carries no extra credentials.
+#[tokio::test]
+async fn l10_8_command_capability_is_gated_before_a_pod() {
+    let spec = json!({
+        "input": {
+            "source": {"kind": "git", "url": "https://x/y"},
+            "command": {"argv": ["cargo", "test", "--locked"]}
+        }
+    });
+    let stub_off = stub(StubInner::default());
+    let sandbox = sandbox_with(&stub_off, |config| config.command = false).await;
+    let error = sandbox
+        .create_run("job-1", "tenant-a", JobKind::Command, &spec)
+        .await
+        .expect_err("a command job the image does not implement must be refused");
+    assert!(
+        matches!(error, SandboxError::CommandNotEnabled),
+        "unexpected refusal {error:?}"
+    );
+    assert!(
+        error.to_string().contains(coding::sandbox::COMMAND_ENV),
+        "the refusal must name the flag: {error}"
+    );
+    assert!(
+        stub_off.inner.lock().expect("stub lock").created.is_empty(),
+        "no Pod may be created before the refusal"
+    );
+
+    let stub_on = stub(StubInner::default());
+    let sandbox = sandbox_for(&stub_on).await;
+    let name = sandbox
+        .create_run("job-1", "tenant-a", JobKind::Command, &spec)
+        .await
+        .expect("command with the flag on must create a Pod");
+    let created = stub_on.inner.lock().expect("stub lock").created.clone();
+    assert_eq!(created.len(), 1, "exactly one Pod is created");
+    let manifest = &created[0];
+    assert_eq!(manifest["metadata"]["name"], name);
+    let pod = &manifest["spec"];
+    assert_eq!(pod["automountServiceAccountToken"], false);
+    assert_eq!(pod["enableServiceLinks"], false);
+    assert_eq!(
+        pod["securityContext"]["seccompProfile"]["type"],
+        "RuntimeDefault"
+    );
+    let container = &pod["containers"][0];
+    assert_eq!(
+        container["securityContext"]["allowPrivilegeEscalation"],
+        false
+    );
+    assert_eq!(container["securityContext"]["readOnlyRootFilesystem"], true);
+    assert_eq!(
+        container["securityContext"]["capabilities"]["drop"],
+        json!(["ALL"])
+    );
+    let env = container["env"].as_array().expect("env array");
+    assert_eq!(env.len(), 1, "no extra credentials in the command Pod env");
+    assert_eq!(env[0]["name"], "CODING_JOB_SPEC");
+    assert_eq!(pod["runtimeClassName"], "coding-kata-large");
 }

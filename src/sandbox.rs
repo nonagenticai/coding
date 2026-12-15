@@ -71,6 +71,10 @@ pub const IMAGE_SCAN_ENV: &str = "CODING_RUNNER_IMAGE_SCAN";
 /// (`format`, `lock`) and returns changed files in the result. Off unless set, same refusal as
 /// [`CRATE_MAP_ENV`]: an older runner would answer the kind `unsupported` from inside the Pod.
 pub const MUTATE_ENV: &str = "CODING_RUNNER_MUTATE";
+/// `CODING_RUNNER_COMMAND`: whether the pinned runner image implements the bounded `command`
+/// kind (fixed argv, no shell, allowlisted toolchains). Off unless set, so a worker rolled ahead
+/// of its image refuses the job before a Pod exists.
+pub const COMMAND_ENV: &str = "CODING_RUNNER_COMMAND";
 /// `CODING_RUNNER_ROOTS`: whether the pinned runner image understands a named source's `root`.
 pub const ROOTS_ENV: &str = "CODING_RUNNER_ROOTS";
 /// `CODING_RUNNER_TEST_FILTER`: whether the pinned runner image understands
@@ -265,6 +269,12 @@ pub enum SandboxError {
          when it does)"
     )]
     MutateNotEnabled,
+    /// The job asks for `command` and the pinned runner image predates the bounded kind.
+    #[error(
+        "this worker's runner image does not execute bounded command jobs (set {COMMAND_ENV}=1 \
+         when it does)"
+    )]
+    CommandNotEnabled,
     /// The job carries `input.options.test_filter` and the pinned runner image predates it.
     #[error(
         "this worker's runner image does not understand test_filter (set {TEST_FILTER_ENV}=1 \
@@ -379,6 +389,9 @@ pub struct SandboxConfig {
     /// Whether that image implements the mutating `format`/`lock` kinds. `false` unless
     /// `CODING_RUNNER_MUTATE` says so.
     pub mutate: bool,
+    /// Whether that image implements the bounded `command` kind. `false` unless
+    /// `CODING_RUNNER_COMMAND` says so.
+    pub command: bool,
     /// Whether that image understands `input.options.test_filter`. `false` unless
     /// `CODING_RUNNER_TEST_FILTER` says so.
     pub test_filter: bool,
@@ -473,6 +486,7 @@ impl SandboxConfig {
         let sbom = flag_from(get(SBOM_ENV).as_deref());
         let image_scan = flag_from(get(IMAGE_SCAN_ENV).as_deref());
         let mutate = flag_from(get(MUTATE_ENV).as_deref());
+        let command = flag_from(get(COMMAND_ENV).as_deref());
         let test_filter = flag_from(get(TEST_FILTER_ENV).as_deref());
         let options = flag_from(get(OPTIONS_ENV).as_deref());
         let roots = flag_from(get(ROOTS_ENV).as_deref());
@@ -600,6 +614,7 @@ impl SandboxConfig {
             sbom,
             image_scan,
             mutate,
+            command,
             test_filter,
             options,
             roots,
@@ -825,12 +840,16 @@ impl Sandbox {
     /// accepted but does not move the boot size on kata 3.31.0.
     fn runtime_class_for(&self, kind: JobKind) -> &str {
         match kind {
-            JobKind::Build | JobKind::Test | JobKind::Check | JobKind::Lint | JobKind::Analyze => {
-                self.config
-                    .runtime_class_large
-                    .as_deref()
-                    .unwrap_or(&self.config.runtime_class)
-            }
+            JobKind::Build
+            | JobKind::Test
+            | JobKind::Check
+            | JobKind::Command
+            | JobKind::Lint
+            | JobKind::Analyze => self
+                .config
+                .runtime_class_large
+                .as_deref()
+                .unwrap_or(&self.config.runtime_class),
             _ => &self.config.runtime_class,
         }
     }
@@ -1065,15 +1084,10 @@ impl Sandbox {
             return Err(SandboxError::RootsNotEnabled);
         }
         let requested_profiles = profiles_of_spec(spec_json)?;
-        // The Rust test plan runs `cargo-nextest`, so an image without it would fail the job on
-        // `cargo-nextest: not found` — a failure that reads like the code's. Refuse it here
-        // instead, before a Pod exists.
-        if kind == JobKind::Test
-            && requested_profiles.contains(&Profile::Rust)
-            && !self.config.nextest
-        {
-            return Err(SandboxError::TestRunnerNotEnabled);
-        }
+        // The Rust `check` plan runs test after lint, and both `test` and `check` run
+        // `cargo-nextest`, so an image without it would fail the job on
+        // `cargo-nextest: not found` — a failure that reads like the code's. Refuse it before a
+        // Pod exists; see the check after the profile gate below.
         if kind == JobKind::Scan && !self.config.scan {
             return Err(SandboxError::ScanNotEnabled);
         }
@@ -1096,6 +1110,9 @@ impl Sandbox {
         }
         if matches!(kind, JobKind::Format | JobKind::Lock) && !self.config.mutate {
             return Err(SandboxError::MutateNotEnabled);
+        }
+        if kind == JobKind::Command && !self.config.command {
+            return Err(SandboxError::CommandNotEnabled);
         }
         if !self.config.test_filter
             && spec_json
@@ -1138,6 +1155,13 @@ impl Sandbox {
                         .join(","),
                 });
             }
+        }
+        // Both `test` and `check` run `cargo-nextest` for a Rust tree.
+        if matches!(kind, JobKind::Test | JobKind::Check)
+            && requested_profiles.contains(&Profile::Rust)
+            && !self.config.nextest
+        {
+            return Err(SandboxError::TestRunnerNotEnabled);
         }
         let manifest = self.pod_manifest(job_id, tenant, kind, spec_json)?;
         let name = Self::pod_name(job_id);
@@ -1439,7 +1463,7 @@ impl Sandbox {
 pub fn resources_for(kind: JobKind) -> Value {
     let (request_cpu, request_memory, limit_cpu, limit_memory_mib) = match kind {
         JobKind::Build | JobKind::Test | JobKind::Check => ("1", "2Gi", "4", 10_240),
-        JobKind::Lint | JobKind::Analyze => ("1", "2Gi", "4", 7_168),
+        JobKind::Lint | JobKind::Analyze | JobKind::Command => ("1", "2Gi", "4", 7_168),
         _ => ("500m", "1Gi", "1", 2_048),
     };
     let limit_memory = format!("{limit_memory_mib}Mi");
@@ -1778,6 +1802,20 @@ mod tests {
         let spec = serde_json::json!({"input": {"profile": "rust"}});
         match sandbox
             .create_run("job-1", "tenant", JobKind::Test, &spec)
+            .await
+        {
+            Err(SandboxError::TestRunnerNotEnabled) => {}
+            other => panic!("expected TestRunnerNotEnabled, got {other:?}"),
+        }
+    }
+
+    /// `check` runs the same nextest suite after lint, so it needs the same pre-Pod gate.
+    #[tokio::test]
+    async fn a_rust_check_job_is_refused_before_any_pod_when_the_image_has_no_nextest() {
+        let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
+        let spec = serde_json::json!({"input": {"profile": "rust"}});
+        match sandbox
+            .create_run("job-2", "tenant", JobKind::Check, &spec)
             .await
         {
             Err(SandboxError::TestRunnerNotEnabled) => {}

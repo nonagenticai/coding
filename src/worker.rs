@@ -136,6 +136,8 @@ const SOURCE_RETENTION_SECONDS: i64 = 2 * 60 * 60;
 /// blobs) is reaped. Seven days keeps a multi-day agent session alive without unbounded growth.
 const WORKSPACE_RETENTION_ENV: &str = "CODING_WORKSPACE_RETENTION_SECONDS";
 const DEFAULT_WORKSPACE_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
+/// Terminal jobs keep their idempotency key this long, then the reaper clears it.
+const IDEMPOTENCY_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 
 /// The production executor, boxed for [`run_with`]. The sandbox is captured, so a test can
 /// inject one pointed at a local stub and the worker loop never learns the difference.
@@ -160,6 +162,8 @@ pub fn sandbox_executor(
             // reads the repository with the installation token, no Pod and no source tree.
             if claim.kind == crate::domain::JobKind::GithubOp {
                 crate::deliver::execute(&pool, github_app.as_deref(), claim).await
+            } else if claim.kind == crate::domain::JobKind::Github {
+                crate::github::execute(github_app.as_deref(), claim).await
             } else if matches!(
                 claim.kind,
                 crate::domain::JobKind::RepoTree | crate::domain::JobKind::RepoFile
@@ -202,6 +206,7 @@ async fn prepare_input(
     pool: &PgPool,
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
+    source_repos: &[String],
     claim: &JobClaim,
 ) -> Result<Prepared, JobError> {
     let mut input = claim.input.clone();
@@ -214,7 +219,9 @@ async fn prepare_input(
     // The pre-multi-source form: one source, prepared exactly as it always was.
     if let Some(source) = input.get("source").cloned() {
         let mut source = source;
-        if let Some(usage) = prepare_source(pool, api_url, github_app, claim, &mut source).await? {
+        if let Some(usage) =
+            prepare_source(pool, api_url, github_app, source_repos, claim, &mut source).await?
+        {
             workspaces.push(usage);
         }
         input["source"] = source;
@@ -228,7 +235,8 @@ async fn prepare_input(
             if let Some(source) = entry.get("source").cloned() {
                 let mut source = source;
                 if let Some(usage) =
-                    prepare_source(pool, api_url, github_app, claim, &mut source).await?
+                    prepare_source(pool, api_url, github_app, source_repos, claim, &mut source)
+                        .await?
                 {
                     workspaces.push(usage);
                 }
@@ -244,6 +252,50 @@ async fn prepare_input(
         evaluate: None,
         kind: None,
     })
+}
+
+/// A workspace revision conflict: the workspace moved past the revision the caller pinned.
+fn revision_conflict(id: &str, current_revision: i64, expected: i64) -> JobError {
+    JobError {
+        code: "revision_conflict".to_owned(),
+        message: format!(
+            "workspace {id} is at revision {current_revision}, not the expected {expected}"
+        ),
+        details: Some(json!({"current_revision": current_revision})),
+        retryable: false,
+    }
+}
+
+/// Refuse a stale workspace revision pin before any snapshot upload or Pod creation.
+fn check_revision_pin(
+    id: &str,
+    current_revision: i64,
+    pinned: Option<i64>,
+) -> Result<(), JobError> {
+    match pinned {
+        Some(expected) if expected != current_revision => {
+            Err(revision_conflict(id, current_revision, expected))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Read the optional `revision` pin from a workspace source JSON value.
+fn parse_revision_pin(source: &Value) -> Result<Option<i64>, JobError> {
+    match source.get("revision") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let revision = value.as_i64().ok_or_else(|| {
+                invalid_spec("workspace source revision must be a non-negative integer".to_owned())
+            })?;
+            if revision < 0 {
+                return Err(invalid_spec(
+                    "workspace source revision must be a non-negative integer".to_owned(),
+                ));
+            }
+            Ok(Some(revision))
+        }
+    }
 }
 
 /// Prepare an `evaluate` claim: trial-apply `input.evaluate.changes` to an ephemeral copy of the
@@ -269,7 +321,7 @@ async fn prepare_evaluate(
     };
 
     if parsed.sources.is_empty() {
-        let Some(Source::Workspace { id }) = parsed.source.clone() else {
+        let Some(Source::Workspace { id, revision }) = parsed.source.clone() else {
             return Err(invalid_spec(
                 "kind evaluate requires input.source = {\"kind\": \"workspace\", \"id\": …}"
                     .to_owned(),
@@ -278,19 +330,8 @@ async fn prepare_evaluate(
         let (meta, original) = workspace_store::load_snapshot(pool, &claim.tenant_id, &id)
             .await
             .map_err(app_to_job)?;
-        if let Some(expected) = spec.expected_revision
-            && expected != meta.revision
-        {
-            return Err(JobError {
-                code: "revision_conflict".to_owned(),
-                message: format!(
-                    "workspace {id} is at revision {}, not the expected {expected}",
-                    meta.revision
-                ),
-                details: Some(json!({"current_revision": meta.revision})),
-                retryable: false,
-            });
-        }
+        check_revision_pin(&id, meta.revision, revision)?;
+        check_revision_pin(&id, meta.revision, spec.expected_revision)?;
         let (tree, outcomes) = if spec.changes.is_empty() {
             (original.clone(), Vec::new())
         } else {
@@ -353,19 +394,30 @@ async fn prepare_evaluate(
                 "input.evaluate.target {target_name:?} names no source in input.sources"
             ))
         })?;
-    let Source::Workspace { id: target_id } = target_slice.source.clone() else {
+    let Source::Workspace { id: target_id, .. } = target_slice.source.clone() else {
         return Err(invalid_spec(format!(
             "evaluate target slice {target_name:?} is not a workspace source"
         )));
     };
     let mut ids: Vec<String> = Vec::new();
+    let mut pins: BTreeMap<String, Option<i64>> = BTreeMap::new();
     for named in &parsed.sources {
-        let Source::Workspace { id } = &named.source else {
+        let Source::Workspace { id, revision } = &named.source else {
             return Err(invalid_spec(
                 "kind evaluate with input.sources requires every source to be a workspace"
                     .to_owned(),
             ));
         };
+        let slot = pins.entry(id.clone()).or_insert(*revision);
+        match (*slot, *revision) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(invalid_spec(format!(
+                    "source slices for workspace {id} pin different revisions {a} and {b}"
+                )));
+            }
+            (None, Some(b)) => *slot = Some(b),
+            _ => {}
+        }
         if !ids.contains(id) {
             ids.push(id.clone());
         }
@@ -377,20 +429,10 @@ async fn prepare_evaluate(
         let (meta, original) = workspace_store::load_snapshot(pool, &claim.tenant_id, id)
             .await
             .map_err(app_to_job)?;
+        let pinned = pins.get(id).copied().flatten();
+        check_revision_pin(id, meta.revision, pinned)?;
         let tree = if *id == target_id {
-            if let Some(expected) = spec.expected_revision
-                && expected != meta.revision
-            {
-                return Err(JobError {
-                    code: "revision_conflict".to_owned(),
-                    message: format!(
-                        "workspace {id} is at revision {}, not the expected {expected}",
-                        meta.revision
-                    ),
-                    details: Some(json!({"current_revision": meta.revision})),
-                    retryable: false,
-                });
-            }
+            check_revision_pin(id, meta.revision, spec.expected_revision)?;
             let (tree, outcomes) = if spec.changes.is_empty() {
                 (original.clone(), Vec::new())
             } else {
@@ -465,6 +507,7 @@ async fn prepare_source(
     pool: &PgPool,
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
+    source_repos: &[String],
     claim: &JobClaim,
     source: &mut Value,
 ) -> Result<Option<Value>, JobError> {
@@ -479,14 +522,34 @@ async fn prepare_source(
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid_spec("a workspace source must name its id".to_owned()))?
                 .to_owned();
+            let revision = parse_revision_pin(source)?;
             let (meta, tree) = workspace_store::load_snapshot(pool, &claim.tenant_id, &id)
                 .await
                 .map_err(app_to_job)?;
+            check_revision_pin(&id, meta.revision, revision)?;
             let uploaded = workspace_upload_source(pool, api_url, claim, &id, &tree).await?;
             *source = uploaded;
             Ok(Some(json!({"id": id, "revision": meta.revision})))
         }
         Some("git") => {
+            let url = source
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if let Some(repo) = crate::github_app::github_repo_from_url(url)
+                && !crate::allowlist::repo_allowed(source_repos, &repo)
+            {
+                return Err(JobError {
+                    code: "source_repo_not_allowed".to_owned(),
+                    message: format!(
+                        "{repo} is not on {}; a git source may only clone an allowlisted \
+                         repository",
+                        crate::allowlist::SOURCE_REPOS_ENV
+                    ),
+                    details: None,
+                    retryable: false,
+                });
+            }
             if let Some(token) = git_token(github_app, source).await?
                 && let Some(object) = source.as_object_mut()
             {
@@ -517,6 +580,7 @@ async fn workspace_upload_source(
             path: path.clone(),
             data: file.data.clone(),
             executable: file.executable,
+            symlink: file.symlink,
         })
         .collect();
     let blob = source_archive::pack(&files).map_err(|error| {
@@ -675,11 +739,35 @@ pub async fn execute_sandbox(
     github_app: Option<&GitHubApp>,
     claim: JobClaim,
 ) -> Result<Value, JobError> {
-    let prepared = prepare_input(pool, api_url, github_app, &claim).await?;
+    let source_repos = crate::allowlist::configured_source_repos();
+    let prepared = prepare_input(pool, api_url, github_app, &source_repos, &claim).await?;
     // `evaluate` runs a runnable plan (default `check`, or `test`/`lint`/`build` when asked) for
     // every slice in the Pod; the runner never sees the `evaluate` object or a workspace source.
     let spec_kind = prepared.kind.unwrap_or(claim.kind);
-    let spec = json!({
+    let files_upload = if needs_files_transport(spec_kind, &prepared.input) {
+        match api_url {
+            Some(base) => {
+                let ttl = claim.timeout_seconds.saturating_add(300).clamp(60, 90_000);
+                let token = store::mint_job_files_token(pool, &claim.tenant_id, &claim.id, ttl)
+                    .await
+                    .map_err(app_to_job)?
+                    .ok_or_else(|| {
+                        invalid_spec(format!(
+                            "job {} has no row for an artifact upload token",
+                            claim.id
+                        ))
+                    })?;
+                Some(json!({
+                    "url": format!("{}/api/jobs/files/upload", base.trim_end_matches('/')),
+                    "token": token,
+                }))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let mut spec = json!({
         "job_id": &claim.id,
         "tenant_id": &claim.tenant_id,
         "kind": spec_kind.as_str(),
@@ -693,6 +781,9 @@ pub async fn execute_sandbox(
             .saturating_sub(RUNNER_DEADLINE_MARGIN_SECONDS)
             .max(1),
     });
+    if let Some(upload) = files_upload {
+        spec["files_upload"] = upload;
+    }
 
     let pod = sandbox
         .create_run(&claim.id, &claim.tenant_id, spec_kind, &spec)
@@ -710,6 +801,18 @@ pub async fn execute_sandbox(
         );
     }
     Ok(attach_prepared(outcome?, &prepared))
+}
+
+/// Whether this job kind can return changed files and therefore needs an artifact upload
+/// capability in its Pod spec.
+fn needs_files_transport(kind: JobKind, input: &Value) -> bool {
+    matches!(kind, JobKind::Format | JobKind::Lock)
+        || (kind == JobKind::DependencyUpgrade
+            && input
+                .get("upgrade")
+                .and_then(|upgrade| upgrade.get("apply"))
+                .and_then(Value::as_bool)
+                == Some(true))
 }
 
 /// Add the worker's workspace usage (and, for `evaluate`, the trial diff and outcomes) to the
@@ -932,6 +1035,7 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::SbomNotEnabled
         | SandboxError::ImageScanNotEnabled
         | SandboxError::MutateNotEnabled
+        | SandboxError::CommandNotEnabled
         | SandboxError::TestFilterNotEnabled
         | SandboxError::OptionsNotEnabled
         | SandboxError::RootsNotEnabled
@@ -1213,16 +1317,52 @@ async fn execute_claim(
     )));
     let mut lease_lost = lease_lost_rx;
 
-    let outcome = tokio::select! {
-        biased;
-        _ = &mut lease_lost => {
-            tracing::warn!(
-                job_id = %claim.id,
-                "lease lost while the job ran; abandoning it rather than duplicating work"
-            );
-            return Ok(());
+    // Worker-side kinds (no Pod) are dropped the moment a cancel is observed: their executor
+    // has no Pod poll of its own, so without this a GitHub delivery would run to completion.
+    // Sandbox kinds keep their own poll, which deletes the Pod before returning `cancelled`.
+    let worker_side = matches!(
+        claim.kind,
+        crate::domain::JobKind::GithubOp
+            | crate::domain::JobKind::RepoTree
+            | crate::domain::JobKind::RepoFile
+            | crate::domain::JobKind::RepoCreate
+    );
+    let mut exec_future = executor(claim.clone());
+    let outcome = if worker_side {
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut lease_lost => {
+                    tracing::warn!(
+                        job_id = %claim.id,
+                        "lease lost while the job ran; abandoning it rather than duplicating work"
+                    );
+                    return Ok(());
+                }
+                _ = tick.tick() => {
+                    if store::cancel_requested(pool, &owner, &claim.id).await? {
+                        store::cancel_claimed(pool, &owner, &claim.id).await?;
+                        tracing::info!(job_id = %claim.id, "worker-side job cancelled while it ran");
+                        return Ok(());
+                    }
+                }
+                outcome = &mut exec_future => break outcome,
+            }
         }
-        outcome = executor(claim.clone()) => outcome,
+    } else {
+        tokio::select! {
+            biased;
+            _ = &mut lease_lost => {
+                tracing::warn!(
+                    job_id = %claim.id,
+                    "lease lost while the job ran; abandoning it rather than duplicating work"
+                );
+                return Ok(());
+            }
+            outcome = &mut exec_future => outcome,
+        }
     };
 
     // Re-check before recording an outcome: a cancel that arrived while the job ran wins, and
@@ -1342,6 +1482,13 @@ async fn reap_loop(pool: PgPool, period: Duration) {
             }
             Ok(_) => {}
             Err(error) => tracing::warn!(error = %error, "reaper: source sweep failed"),
+        }
+        match store::expire_idempotency_keys(&pool, IDEMPOTENCY_RETENTION_SECONDS).await {
+            Ok(count) if count > 0 => {
+                tracing::info!(count, "reaper: cleared expired job idempotency keys");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(error = %error, "reaper: idempotency sweep failed"),
         }
         let retention = workspace_retention_seconds();
         match workspace_store::reap_expired(&pool, retention).await {
@@ -1510,7 +1657,8 @@ mod tests {
         // The upload path needs a pool; this job has none, and a lazy pool never connects.
         let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
             .expect("lazy pool");
-        let input = prepare_input(&pool, None, Some(&app), &claim)
+        let allowed = vec!["o/*".to_owned()];
+        let input = prepare_input(&pool, None, Some(&app), &allowed, &claim)
             .await
             .expect("prepares")
             .input;
@@ -1528,6 +1676,22 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_non_allowlisted_github_clone_is_refused_before_minting() {
+        let app = GitHubApp::with_signer("1", "2", "http://127.0.0.1:1", |_| Ok(vec![1u8; 256]));
+        let claim = claim_with(&json!({
+            "kind": "git",
+            "url": "https://github.com/evil/repo.git"
+        }));
+        let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
+            .expect("lazy pool");
+        let allowed = vec!["allowed/*".to_owned()];
+        let Err(error) = prepare_input(&pool, None, Some(&app), &allowed, &claim).await else {
+            panic!("non-allowlisted clone is refused");
+        };
+        assert_eq!(error.code, "source_repo_not_allowed");
+    }
+
     #[test]
     fn evaluate_profile_detection_covers_the_language_markers() {
         let tree = |paths: &[&str]| -> Tree {
@@ -1539,6 +1703,7 @@ mod tests {
                         crate::workspace::TreeFile {
                             data: Vec::new(),
                             executable: false,
+                            symlink: false,
                         },
                     )
                 })

@@ -20,6 +20,8 @@ pub enum JobKind {
     Build,
     /// The pre-commit gate: format, clippy and the test suite, in one Pod and one clone.
     Check,
+    /// Execute one bounded, allowlisted argv directly in the Pod (no shell).
+    Command,
     /// Trial-evaluate proposed edits against a workspace: apply them to an ephemeral copy, run
     /// the profile's check plan, and return the diff and checks without touching the workspace.
     Evaluate,
@@ -39,6 +41,8 @@ pub enum JobKind {
     ImageScan,
     /// Deliver a bounded tree as a branch and a pull request (worker-side; no Pod).
     GithubOp,
+    /// Read PR state/checks/files/comments or post a comment (worker-side; no Pod).
+    Github,
     /// Bulk dependency upgrade (replaces coding-repo-jobs).
     DependencyUpgrade,
     /// `PyPI` package -> crate mapping for the rewrite capability.
@@ -68,6 +72,7 @@ impl JobKind {
             Self::Lint => "lint",
             Self::Build => "build",
             Self::Check => "check",
+            Self::Command => "command",
             Self::Evaluate => "evaluate",
             Self::Format => "format",
             Self::Lock => "lock",
@@ -76,6 +81,7 @@ impl JobKind {
             Self::Sbom => "sbom",
             Self::ImageScan => "image_scan",
             Self::GithubOp => "github_op",
+            Self::Github => "github",
             Self::DependencyUpgrade => "dependency_upgrade",
             Self::CrateMap => "crate_map",
             Self::RepoCreate => "repo_create",
@@ -97,6 +103,7 @@ impl JobKind {
             "lint" => Self::Lint,
             "build" => Self::Build,
             "check" => Self::Check,
+            "command" => Self::Command,
             "evaluate" => Self::Evaluate,
             "format" => Self::Format,
             "lock" => Self::Lock,
@@ -105,6 +112,7 @@ impl JobKind {
             "sbom" => Self::Sbom,
             "image_scan" => Self::ImageScan,
             "github_op" => Self::GithubOp,
+            "github" => Self::Github,
             "dependency_upgrade" => Self::DependencyUpgrade,
             "crate_map" => Self::CrateMap,
             "repo_create" => Self::RepoCreate,
@@ -270,9 +278,42 @@ pub fn valid_source_name(name: &str) -> bool {
 /// adds afterwards (an upload's url/token/sha256, an installation token). Counted on the JSON,
 /// not the file text: escaping can make a small tree large.
 const MAX_INPUT_JSON_BYTES: usize = 52 * 1024;
+/// `evaluate.changes` is applied in the worker and never rides in the Pod env; it is bounded on
+/// its own (matching the workspace apply request cap) instead of the 52 KiB transport cap.
+const MAX_EVALUATE_CHANGES_BYTES: usize = 8 * 1024 * 1024;
 
 /// The longest `input.options.test_filter` accepted.
 const MAX_TEST_FILTER_BYTES: usize = 512;
+
+/// The most encoded bytes one job's changed-file artifact may carry.
+pub const MAX_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Path filters for the changed files a mutating job returns. `prefix` matches a directory
+/// (`src` matches `src/a.rs` and not `src2/a.rs`); `include`/`exclude` are globs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PathOptions {
+    /// Restrict changed files to this relative directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Keep only matching globs (at most 64); empty means every path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// Skip matching globs (at most 64).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
+/// How a mutating job should return its changed files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultFiles {
+    /// Keep small results inline in the result line; fall back to the artifact transport when
+    /// they exceed the line budget.
+    Inline,
+    /// Always store changed files through the job artifact transport.
+    Artifact,
+}
 
 /// Per-job plan options. Closed and defaulted, and omitted from the wire when default: a runner
 /// image built before a field existed denies unknown fields, so a mixed rollout must not see it.
@@ -289,6 +330,12 @@ pub struct JobOptions {
     /// expression as a failed check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_filter: Option<String>,
+    /// Restrict the changed files returned by `format`, `lock` and `dependency_upgrade` apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<PathOptions>,
+    /// Where a mutating job should return its changed files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_files: Option<ResultFiles>,
 }
 
 impl JobOptions {
@@ -343,6 +390,14 @@ pub struct JobInput {
     /// App's installation token never reaches untrusted code. Only `github_op` may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<OutputSpec>,
+    /// Several delivery targets processed in order for `github_op`; mutually exclusive with
+    /// `output`. Use for a combined workspace that maps roots to several repositories.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<OutputSpec>,
+    /// The GitHub read/comment operation for kind `github` (worker-side; no Pod). Omitted for
+    /// every other kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GithubSpec>,
     /// The parity contract for `parity_openapi`: which named source is the rewrite's contract
     /// (the others are pinned origins) and, optionally, the slice's routes. Only
     /// `parity_openapi` may set it. Every source carries its `OpenAPI` document at `openapi.json`
@@ -368,6 +423,12 @@ pub struct JobInput {
     /// The upgrade settings for `dependency_upgrade`. Only that kind may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<UpgradeSpec>,
+    /// The bounded argv for `command`. Only `command` may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<CommandSpec>,
+    /// The analysis family selection for `analyze`. Only that kind may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analyze: Option<AnalyzeSpec>,
 }
 
 /// The `repo_create` settings: a new repository in an allowlisted organisation.
@@ -428,6 +489,81 @@ pub struct UpgradeSpec {
     /// Restrict the upgrade to these direct dependency names; empty = every outdated one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packages: Vec<String>,
+}
+
+/// One bounded, allowlisted command for the `command` kind. Closed and `deny_unknown_fields`:
+/// a caller supplies argv, cwd, whether to return changed files, lazy services and a timeout;
+/// it never supplies a shell string, environment variable or image.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommandSpec {
+    /// The program and arguments, executed directly with exec (never through a shell).
+    /// `argv[0]` and its subcommand are checked against the compiled-in allowlist.
+    pub argv: Vec<String>,
+    /// A relative directory inside the source tree to run in; omitted means the tree root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Snapshot the source tree before and after and return changed files gzip+base64.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mutates: bool,
+    /// Throwaway services started lazily in the Pod before the command runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<CommandServices>,
+    /// Maximum seconds for this command; omitted uses the job deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+}
+
+/// Which throwaway services a `command` asks the Pod to start before running.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommandServices {
+    /// Start the throwaway PostgreSQL 19 and export `TEST_DATABASE_URL` / `DATABASE_URL`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub postgres: bool,
+    /// Start the throwaway Redis and export `TEST_REDIS_URL` / `REDIS_URL`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub redis: bool,
+}
+
+/// One static-analysis family an `analyze` job may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalyzeFamily {
+    /// Files, symbols and lines of code from the same tree-sitter outline as workspace symbols.
+    Structure,
+    /// Bounded per-function complexity metrics (top-N).
+    Complexity,
+    /// Lockfile/manifest dependency inventory.
+    Dependency,
+    /// Existing linter diagnostics (clippy, ruff, eslint, go vet).
+    Quality,
+    /// Security rules (clippy, ruff `S`, semgrep community rules).
+    Hunts,
+}
+
+impl AnalyzeFamily {
+    /// The wire/result spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Structure => "structure",
+            Self::Complexity => "complexity",
+            Self::Dependency => "dependency",
+            Self::Quality => "quality",
+            Self::Hunts => "hunts",
+        }
+    }
+}
+
+/// The `analyze` family selection. An omitted or empty list means every family applicable to
+/// the tree's detected ecosystem.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnalyzeSpec {
+    /// The families to run; empty/omitted means all applicable ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub families: Vec<AnalyzeFamily>,
 }
 
 /// How many tree entries a read returns when the request does not say.
@@ -570,6 +706,158 @@ fn validate_parity(parity: &ParitySpec, sources: &[NamedSource]) -> Result<(), I
     Ok(())
 }
 
+/// What a `github` job does: one bounded GitHub API operation, worker-side with no Pod.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubOperation {
+    PrState,
+    PrChecks,
+    PrFiles,
+    PrComments,
+    Issue,
+    IssueComments,
+    Branch,
+    Compare,
+    PrComment,
+    IssueComment,
+}
+
+impl GithubOperation {
+    /// Stable wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PrState => "pr_state",
+            Self::PrChecks => "pr_checks",
+            Self::PrFiles => "pr_files",
+            Self::PrComments => "pr_comments",
+            Self::Issue => "issue",
+            Self::IssueComments => "issue_comments",
+            Self::Branch => "branch",
+            Self::Compare => "compare",
+            Self::PrComment => "pr_comment",
+            Self::IssueComment => "issue_comment",
+        }
+    }
+
+    /// Whether this operation writes (on `CODING_OUTPUT_REPOS`) rather than reads.
+    #[must_use]
+    pub fn is_write(self) -> bool {
+        matches!(self, Self::PrComment | Self::IssueComment)
+    }
+
+    /// Whether the operation addresses a numbered PR/issue.
+    #[must_use]
+    pub fn needs_number(self) -> bool {
+        !matches!(self, Self::Branch | Self::Compare)
+    }
+}
+
+/// The closed input of a `github` job.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GithubSpec {
+    pub operation: GithubOperation,
+    /// `owner/name` on github.com.
+    pub repo: String,
+    /// PR or issue number for the numbered operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+    /// Branch/ref for `branch` and `compare` (the head ref).
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+    /// Base ref for `compare`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Comment body for `pr_comment`/`issue_comment` (at most 65,536 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// List page (default 1) for the paged read operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    /// Items per page (default 100, at most 100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_page: Option<u32>,
+}
+
+/// The longest comment body accepted.
+pub const MAX_GITHUB_COMMENT_BYTES: usize = 65_536;
+
+fn validate_github(spec: &GithubSpec) -> Result<(), InputError> {
+    validate_repo_shape("input.github.repo", &spec.repo)?;
+    if spec.operation.needs_number() {
+        if spec.number.is_none_or(|number| number == 0) {
+            return Err(InputError::new(format!(
+                "input.github.number must be a positive PR or issue number for {}",
+                spec.operation.as_str()
+            )));
+        }
+    } else if spec.number.is_some() {
+        return Err(InputError::new(format!(
+            "input.github.number is not used by {}",
+            spec.operation.as_str()
+        )));
+    }
+    match spec.operation {
+        GithubOperation::Branch | GithubOperation::Compare => {
+            let Some(git_ref) = &spec.git_ref else {
+                return Err(InputError::new(format!(
+                    "input.github.ref is required for {}",
+                    spec.operation.as_str()
+                )));
+            };
+            validate_output_ref("input.github.ref", git_ref)?;
+        }
+        _ if spec.git_ref.is_some() => {
+            return Err(InputError::new(format!(
+                "input.github.ref is not used by {}",
+                spec.operation.as_str()
+            )));
+        }
+        _ => {}
+    }
+    if spec.operation == GithubOperation::Compare {
+        let Some(base) = &spec.base else {
+            return Err(InputError::new("input.github.base is required for compare"));
+        };
+        validate_output_ref("input.github.base", base)?;
+    } else if spec.base.is_some() {
+        return Err(InputError::new(format!(
+            "input.github.base is not used by {}",
+            spec.operation.as_str()
+        )));
+    }
+    if spec.operation.is_write() {
+        let Some(body) = &spec.body else {
+            return Err(InputError::new(format!(
+                "input.github.body is required for {}",
+                spec.operation.as_str()
+            )));
+        };
+        if body.trim().is_empty() || body.len() > MAX_GITHUB_COMMENT_BYTES {
+            return Err(InputError::new(format!(
+                "input.github.body must be 1..={MAX_GITHUB_COMMENT_BYTES} bytes after trimming"
+            )));
+        }
+    } else if spec.body.is_some() {
+        return Err(InputError::new(format!(
+            "input.github.body is only valid for pr_comment or issue_comment, not {}",
+            spec.operation.as_str()
+        )));
+    }
+    if let Some(page) = spec.page
+        && (page == 0 || page > 1000)
+    {
+        return Err(InputError::new("input.github.page must be 1..=1000"));
+    }
+    if let Some(per_page) = spec.per_page
+        && !(1..=100).contains(&per_page)
+    {
+        return Err(InputError::new("input.github.per_page must be 1..=100"));
+    }
+    Ok(())
+}
+
 /// Where a `github_op` delivery writes. Bounds are enforced before a row exists, because the
 /// worker performs this with the App's write token: a caller must not be able to choose an
 /// arbitrary host, ref or unbounded text.
@@ -602,9 +890,18 @@ pub struct OutputSpec {
     /// Deliver only paths matching these globs (at most 64); empty means every path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<String>,
-    /// Skip paths matching these globs (at most 64), in addition to the workspace default excludes.
+    /// Skip paths matching these globs (at most 64).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    /// A workspace subtree whose contents become the repository root. Omitted = the workspace
+    /// root. A workspace imported under `sources/a` delivers to its repository with `root:
+    /// "sources/a"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// Delete paths that were imported from this repository base and are absent from the
+    /// delivered subtree. Default false: overlay only (add/modify), never delete.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prune: bool,
     /// After creating or updating the PR, mark a draft PR ready for review.
     #[serde(default, skip_serializing_if = "is_false")]
     pub mark_ready: bool,
@@ -625,6 +922,8 @@ const MAX_OUTPUT_REF_BYTES: usize = 200;
 const MAX_OUTPUT_TITLE_BYTES: usize = 200;
 const MAX_OUTPUT_BODY_BYTES: usize = 60_000;
 const MAX_OUTPUT_MESSAGE_BYTES: usize = 10_000;
+/// At most this many delivery targets in one `github_op` job.
+const MAX_DELIVERY_OUTPUTS: usize = 16;
 
 /// Why an [`OutputSpec`] was refused.
 fn validate_output(output: &OutputSpec) -> Result<(), InputError> {
@@ -677,6 +976,10 @@ fn validate_output(output: &OutputSpec) -> Result<(), InputError> {
                 )));
             }
         }
+    }
+    if let Some(root) = &output.root {
+        crate::workspace::validate_path(root)
+            .map_err(|error| InputError::new(format!("output.root: {error}")))?;
     }
     crate::workspace::PathFilter::for_delivery(&output.include, &output.exclude)
         .map_err(|error| InputError::new(format!("output include/exclude: {error}")))?;
@@ -785,9 +1088,15 @@ pub enum Source {
     },
     /// A durable workspace tree created through `POST /api/workspaces`.
     ///
-    /// A request names only `id`: the worker snapshots the workspace's current revision into the
-    /// ordinary upload transport at claim time, so the runner never learns about workspaces.
-    Workspace { id: String },
+    /// A request names `id` and optionally `revision`: the worker snapshots the workspace's
+    /// tree into the ordinary upload transport at claim time, so the runner never learns about
+    /// workspaces. When `revision` is set, the worker refuses a workspace that has moved with
+    /// `revision_conflict` before creating any snapshot or Pod.
+    Workspace {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
+    },
     /// An archive the client uploaded to `POST /api/sources`.
     ///
     /// A request names only `id`. `url`, `token` and `sha256` are filled in by the worker when it
@@ -842,6 +1151,7 @@ fn needs_source(kind: JobKind) -> bool {
             | JobKind::Lint
             | JobKind::Build
             | JobKind::Check
+            | JobKind::Command
             | JobKind::Evaluate
             | JobKind::Format
             | JobKind::Lock
@@ -914,13 +1224,28 @@ impl JobInput {
         // report its own cap, not the generic serialisation one (a 60 KB body is over the body
         // cap and also over the input cap; the body message is the actionable one).
         if kind == JobKind::GithubOp {
-            let Some(output) = &self.output else {
+            if self.output.is_some() && !self.outputs.is_empty() {
                 return Err(InputError::new(
-                    "kind github_op requires input.output {repo, title}: there is nothing to \
-                     deliver without it",
+                    "input.output and input.outputs are mutually exclusive; send one target with \
+                     output or several with outputs",
                 ));
-            };
-            validate_output(output)?;
+            }
+            let targets = self.delivery_outputs();
+            if targets.is_empty() {
+                return Err(InputError::new(
+                    "kind github_op requires input.output {repo, title} or input.outputs: there \
+                     is nothing to deliver without it",
+                ));
+            }
+            if targets.len() > MAX_DELIVERY_OUTPUTS {
+                return Err(InputError::new(format!(
+                    "input.outputs carries {} targets, over the {MAX_DELIVERY_OUTPUTS}-target cap",
+                    targets.len()
+                )));
+            }
+            for output in targets {
+                validate_output(output)?;
+            }
             match &self.source {
                 Some(Source::Upload { .. } | Source::Inline { .. } | Source::Workspace { .. }) => {}
                 Some(Source::Git { .. }) => {
@@ -937,9 +1262,9 @@ impl JobInput {
                     ));
                 }
             }
-        } else if self.output.is_some() {
+        } else if self.output.is_some() || !self.outputs.is_empty() {
             return Err(InputError::new(format!(
-                "kind {} must not set input.output; only github_op delivers",
+                "kind {} must not set input.output or input.outputs; only github_op delivers",
                 kind.as_str()
             )));
         }
@@ -951,7 +1276,8 @@ impl JobInput {
                 kind.as_str()
             )));
         }
-        self.validate_shape()?;
+        self.validate_shape(kind)?;
+        self.validate_command(kind)?;
         if kind == JobKind::RepoCreate {
             let Some(spec) = &self.repo_create else {
                 return Err(InputError::new(
@@ -963,13 +1289,16 @@ impl JobInput {
                 || !self.sources.is_empty()
                 || self.image.is_some()
                 || self.output.is_some()
+                || !self.outputs.is_empty()
+                || self.github.is_some()
                 || self.read.is_some()
                 || self.parity.is_some()
                 || self.evaluate.is_some()
+                || self.analyze.is_some()
             {
                 return Err(InputError::new(
                     "kind repo_create creates an empty repository: it must not carry a source, \
-                     image, output, read, parity or evaluate field",
+                     image, output, read, parity, evaluate or analyze field",
                 ));
             }
             if let Some(description) = &spec.description
@@ -1009,6 +1338,37 @@ impl JobInput {
             )));
         }
         self.validate_upgrade(kind)?;
+        self.validate_analyze(kind)?;
+        if kind == JobKind::Github {
+            let Some(spec) = &self.github else {
+                return Err(InputError::new(
+                    "kind github requires input.github {operation, repo}: there is nothing to do \
+                     without it",
+                ));
+            };
+            if self.source.is_some()
+                || !self.sources.is_empty()
+                || self.image.is_some()
+                || self.output.is_some()
+                || self.read.is_some()
+                || self.parity.is_some()
+                || self.evaluate.is_some()
+                || self.repo_create.is_some()
+                || self.upgrade.is_some()
+            {
+                return Err(InputError::new(
+                    "kind github carries only input.github; it must not set a source, image, \
+                     output, read, parity, evaluate, repo_create or upgrade field",
+                ));
+            }
+            validate_github(spec)?;
+        } else if self.github.is_some() {
+            return Err(InputError::new(format!(
+                "kind {} must not set input.github; only github reads or comments",
+                kind.as_str()
+            )));
+        }
+        self.validate_analyze(kind)?;
         if kind == JobKind::ParityOpenapi {
             let Some(parity) = &self.parity else {
                 return Err(InputError::new(
@@ -1116,7 +1476,75 @@ impl JobInput {
                 kind.as_str()
             )));
         }
+        self.validate_transport(kind)?;
         Ok(())
+    }
+
+    /// Bound the input only where the Pod env transport actually carries it. Worker-side kinds
+    /// (`github_op`, `repo_create`, repository reads) spawn no Pod and are bounded by their own
+    /// field caps; `evaluate` applies `changes` in the worker and strips them before the spec is
+    /// sent, so only the prepared input is capped and the changes have their own larger cap.
+    fn validate_transport(&self, kind: JobKind) -> Result<(), InputError> {
+        let to_bytes = |value: &Self| {
+            serde_json::to_string(value)
+                .map(|json| json.len())
+                .map_err(|err| InputError::new(format!("input could not be serialised: {err}")))
+        };
+        if kind == JobKind::Evaluate {
+            let mut prepared = self.clone();
+            let changes_bytes = match prepared.evaluate.as_ref() {
+                Some(evaluate) => serde_json::to_string(&evaluate.changes)
+                    .map(|json| json.len())
+                    .map_err(|err| {
+                        InputError::new(format!("changes could not be serialised: {err}"))
+                    })?,
+                None => 0,
+            };
+            if changes_bytes > MAX_EVALUATE_CHANGES_BYTES {
+                return Err(InputError::new(format!(
+                    "input.evaluate.changes serialises to {changes_bytes} bytes, over the \
+                     {MAX_EVALUATE_CHANGES_BYTES}-byte cap"
+                )));
+            }
+            prepared.evaluate = None;
+            let bytes = to_bytes(&prepared)?;
+            if bytes > MAX_INPUT_JSON_BYTES {
+                return Err(InputError::new(format!(
+                    "the prepared evaluate input serialises to {bytes} bytes, over the \
+                     {MAX_INPUT_JSON_BYTES}-byte cap"
+                )));
+            }
+            return Ok(());
+        }
+        if matches!(
+            kind,
+            JobKind::GithubOp | JobKind::RepoCreate | JobKind::RepoTree | JobKind::RepoFile
+        ) {
+            return Ok(());
+        }
+        let bytes = to_bytes(self)?;
+        if bytes > MAX_INPUT_JSON_BYTES {
+            return Err(InputError::new(format!(
+                "input serialises to {bytes} bytes, over the {MAX_INPUT_JSON_BYTES}-byte cap \
+                 (escaping counts against it)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The URLs of every `git` source in whichever form this input uses, for the allowlist check.
+    #[must_use]
+    pub fn git_source_urls(&self) -> Vec<&str> {
+        let mut urls = Vec::new();
+        if let Some(Source::Git { url, .. }) = &self.source {
+            urls.push(url.as_str());
+        }
+        for named in &self.sources {
+            if let Source::Git { url, .. } = &named.source {
+                urls.push(url.as_str());
+            }
+        }
+        urls
     }
 
     /// The option fields a job may set, checked before a row exists.
@@ -1131,6 +1559,62 @@ impl JobInput {
                  control characters"
             )));
         }
+        if let Some(paths) = &self.options.paths {
+            if let Some(prefix) = &paths.prefix {
+                let trimmed = prefix.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    return Err(InputError::new(
+                        "input.options.paths.prefix must be a non-empty relative path",
+                    ));
+                }
+                crate::workspace::validate_path(trimmed).map_err(|error| {
+                    InputError::new(format!("input.options.paths.prefix: {error}"))
+                })?;
+            }
+            for (field, globs) in [("include", &paths.include), ("exclude", &paths.exclude)] {
+                if globs.len() > 64 {
+                    return Err(InputError::new(format!(
+                        "input.options.paths.{field} carries more than 64 globs"
+                    )));
+                }
+                for glob in globs {
+                    if glob.is_empty() || glob.len() > 256 {
+                        return Err(InputError::new(format!(
+                            "input.options.paths.{field} entry must be 1..=256 bytes"
+                        )));
+                    }
+                }
+            }
+            crate::workspace::PathFilter::for_delivery(&paths.include, &paths.exclude).map_err(
+                |error| InputError::new(format!("input.options.paths include/exclude: {error}")),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `input.command` is only for `command`: one bounded, allowlisted argv on one source.
+    fn validate_command(&self, kind: JobKind) -> Result<(), InputError> {
+        if kind != JobKind::Command {
+            if self.command.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.command; only command runs one bounded argv",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        let Some(command) = &self.command else {
+            return Err(InputError::new(
+                "kind command requires input.command {argv, cwd?, mutates?, services?, timeout?}",
+            ));
+        };
+        if !self.sources.is_empty() {
+            return Err(InputError::new(
+                "kind command runs against one source: input.sources is not supported; send \
+                 input.source",
+            ));
+        }
+        crate::runner::command::validate_spec(command).map_err(InputError::new)?;
         Ok(())
     }
 
@@ -1169,6 +1653,32 @@ impl JobInput {
         Ok(())
     }
 
+    /// `input.analyze` is only for `analyze`; family names are closed and unique.
+    fn validate_analyze(&self, kind: JobKind) -> Result<(), InputError> {
+        if kind != JobKind::Analyze {
+            if self.analyze.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.analyze; only analyze selects families",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        let Some(analyze) = &self.analyze else {
+            return Ok(());
+        };
+        let mut seen = std::collections::HashSet::new();
+        for family in &analyze.families {
+            if !seen.insert(*family) {
+                return Err(InputError::new(format!(
+                    "input.analyze.families repeats {:?}",
+                    family.as_str()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The read requirements: a `read` body, no source tree, and a valid [`ReadSpec`].
     fn validate_read_kind(&self, kind: JobKind) -> Result<(), InputError> {
         let Some(read) = &self.read else {
@@ -1184,6 +1694,15 @@ impl JobInput {
             )));
         }
         validate_read(read, kind)
+    }
+
+    /// The delivery targets of a `github_op` job (`output` or `outputs`), in order.
+    #[must_use]
+    pub fn delivery_outputs(&self) -> Vec<&OutputSpec> {
+        match &self.output {
+            Some(one) => vec![one],
+            None => self.outputs.iter().collect(),
+        }
     }
 
     /// Every upload id this input references, in whichever form it uses.
@@ -1209,11 +1728,11 @@ impl JobInput {
     #[must_use]
     pub fn workspace_source_ids(&self) -> Vec<&str> {
         let mut ids = Vec::new();
-        if let Some(Source::Workspace { id }) = &self.source {
+        if let Some(Source::Workspace { id, .. }) = &self.source {
             ids.push(id.as_str());
         }
         for named in &self.sources {
-            if let Source::Workspace { id } = &named.source {
+            if let Source::Workspace { id, .. } = &named.source {
                 ids.push(id.as_str());
             }
         }
@@ -1221,7 +1740,7 @@ impl JobInput {
     }
 
     /// The rules that hold for every kind, including the ones that run no code.
-    fn validate_shape(&self) -> Result<(), InputError> {
+    fn validate_shape(&self, _kind: JobKind) -> Result<(), InputError> {
         if self.source.is_some() && !self.sources.is_empty() {
             return Err(InputError::new(
                 "input.source and input.sources are mutually exclusive; send exactly one form",
@@ -1275,22 +1794,6 @@ impl JobInput {
                 )));
             }
         }
-        // The spec is serialised into a Pod env var; refuse here what the sandbox would reject
-        // later, before a row exists and a caller waits on it.
-        let bytes = match serde_json::to_string(self) {
-            Ok(json) => json.len(),
-            Err(err) => {
-                return Err(InputError::new(format!(
-                    "input could not be serialised: {err}"
-                )));
-            }
-        };
-        if bytes > MAX_INPUT_JSON_BYTES {
-            return Err(InputError::new(format!(
-                "input serialises to {bytes} bytes, over the {MAX_INPUT_JSON_BYTES}-byte cap \
-                 (escaping counts against it)"
-            )));
-        }
         Ok(())
     }
 }
@@ -1331,6 +1834,7 @@ fn validate_image_ref(image: &str) -> Result<(), InputError> {
 
 /// The source rules. The runner enforces the same rules again on the spec it is handed, so keep
 /// the two in step: whatever this function admits must be something the runner can materialise.
+#[allow(clippy::too_many_lines)] // reason: one closed match over every source variant.
 fn validate_source(source: &Source) -> Result<(), InputError> {
     match source {
         Source::Inline { files } => {
@@ -1424,7 +1928,15 @@ fn validate_source(source: &Source) -> Result<(), InputError> {
             }
             Ok(())
         }
-        Source::Workspace { id } => validate_uuid(id, "workspace source id"),
+        Source::Workspace { id, revision } => {
+            validate_uuid(id, "workspace source id")?;
+            if let Some(revision) = revision
+                && *revision < 0
+            {
+                return Err(InputError::new("workspace source revision must be >= 0"));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1615,6 +2127,72 @@ mod tests {
     }
 
     #[test]
+    fn mutation_path_options_are_validated_and_result_files_round_trip() {
+        let source = Source::Inline {
+            files: vec![InlineFile {
+                path: "Cargo.toml".to_owned(),
+                text: "[package]\nname = \"x\"\n".to_owned(),
+            }],
+        };
+        let valid = JobInput {
+            source: Some(source.clone()),
+            options: JobOptions {
+                paths: Some(PathOptions {
+                    prefix: Some("src/".to_owned()),
+                    include: vec!["src/**".to_owned()],
+                    exclude: vec!["src/gen/**".to_owned()],
+                }),
+                result_files: Some(ResultFiles::Artifact),
+                ..JobOptions::default()
+            },
+            ..JobInput::default()
+        };
+        assert!(valid.validate(JobKind::Format).is_ok());
+        let json = serde_json::to_string(&valid).unwrap();
+        assert!(json.contains("\"result_files\":\"artifact\""), "{json}");
+        assert!(json.contains("\"prefix\":\"src/\""), "{json}");
+        for paths in [
+            PathOptions {
+                prefix: Some("../escape".to_owned()),
+                include: Vec::new(),
+                exclude: Vec::new(),
+            },
+            PathOptions {
+                prefix: None,
+                include: vec!["[".to_owned()],
+                exclude: Vec::new(),
+            },
+            PathOptions {
+                prefix: None,
+                include: Vec::new(),
+                exclude: vec![String::new()],
+            },
+        ] {
+            let input = JobInput {
+                source: Some(source.clone()),
+                options: JobOptions {
+                    paths: Some(paths),
+                    ..JobOptions::default()
+                },
+                ..JobInput::default()
+            };
+            assert!(
+                input.validate(JobKind::Format).is_err(),
+                "invalid paths must be refused"
+            );
+        }
+        let omitted = JobInput {
+            source: Some(source),
+            ..JobInput::default()
+        };
+        let json = serde_json::to_string(&omitted).unwrap();
+        assert!(
+            !json.contains("result_files") && !json.contains("\"paths\""),
+            "{json}"
+        );
+    }
+
+    #[test]
     fn upgrade_spec_is_only_for_dependency_upgrade_and_bounded() {
         let source = Source::Inline {
             files: vec![InlineFile {
@@ -1684,8 +2262,12 @@ mod tests {
             evaluate: None,
             repo_create: None,
             upgrade: None,
+            command: None,
+            analyze: None,
             profile: Profile::Rust,
             output: None,
+            outputs: Vec::new(),
+            github: None,
             parity: None,
             image: None,
             sources: Vec::new(),
@@ -1708,8 +2290,12 @@ mod tests {
             evaluate: None,
             repo_create: None,
             upgrade: None,
+            command: None,
+            analyze: None,
             profile: Profile::Rust,
             output: None,
+            outputs: Vec::new(),
+            github: None,
             parity: None,
             image: None,
             sources: Vec::new(),
@@ -1940,8 +2526,12 @@ mod tests {
                 evaluate: None,
                 repo_create: None,
                 upgrade: None,
+                command: None,
+                analyze: None,
                 profile: Profile::Rust,
                 output: None,
+                outputs: Vec::new(),
+                github: None,
                 parity: None,
                 image: None,
                 sources: Vec::new(),
@@ -1965,8 +2555,12 @@ mod tests {
             evaluate: None,
             repo_create: None,
             upgrade: None,
+            command: None,
+            analyze: None,
             profile: Profile::Rust,
             output: None,
+            outputs: Vec::new(),
+            github: None,
             parity: None,
             image: None,
             sources: Vec::new(),
@@ -1991,6 +2585,8 @@ mod tests {
             draft: false,
             include: Vec::new(),
             exclude: Vec::new(),
+            root: None,
+            prune: false,
             mark_ready: false,
         }
     }
@@ -2002,8 +2598,12 @@ mod tests {
             evaluate: None,
             repo_create: None,
             upgrade: None,
+            command: None,
+            analyze: None,
             profile: Profile::Rust,
             output: output_spec,
+            outputs: Vec::new(),
+            github: None,
             parity: None,
             image: None,
             source,
@@ -2162,8 +2762,12 @@ mod tests {
             evaluate: None,
             repo_create: None,
             upgrade: None,
+            command: None,
+            analyze: None,
             profile: Profile::Rust,
             output: None,
+            outputs: Vec::new(),
+            github: None,
             parity: spec,
             image: None,
             sources: list,
@@ -2333,8 +2937,12 @@ mod tests {
             evaluate: None,
             repo_create: None,
             upgrade: None,
+            command: None,
+            analyze: None,
             profile: Profile::Rust,
             output: None,
+            outputs: Vec::new(),
+            github: None,
             parity: None,
             image: None,
             sources: Vec::new(),
@@ -2414,8 +3022,12 @@ mod tests {
             evaluate: None,
             repo_create: None,
             upgrade: None,
+            command: None,
+            analyze: None,
             profile: Profile::Rust,
             output: None,
+            outputs: Vec::new(),
+            github: None,
             parity: None,
             image: None,
             source: None,
@@ -2571,5 +3183,66 @@ mod tests {
         }
         let error = reject(&sources(vec![source]), JobKind::Check);
         assert!(error.message.contains("minted by the server"), "{error:?}");
+    }
+    #[test]
+    fn a_github_job_refuses_unknown_or_merge_operation() {
+        let merge: Result<JobInput, _> = serde_json::from_value(serde_json::json!({
+            "github": {"operation": "merge", "repo": "fixture/repo", "number": 1}
+        }));
+        assert!(
+            merge.is_err(),
+            "merge is not part of the closed operation set"
+        );
+        let bad = JobInput {
+            github: Some(crate::domain::GithubSpec {
+                operation: crate::domain::GithubOperation::PrState,
+                repo: "fixture/repo".to_owned(),
+                number: None,
+                git_ref: None,
+                base: None,
+                body: None,
+                page: None,
+                per_page: None,
+            }),
+            ..JobInput::default()
+        };
+        assert!(bad.validate(JobKind::Github).is_err());
+    }
+
+    #[test]
+    fn analyze_spec_is_only_for_analyze_and_family_names_are_unique() {
+        let source = Source::Inline {
+            files: vec![InlineFile {
+                path: "Cargo.toml".to_owned(),
+                text: "[package]\nname = \"x\"\n".to_owned(),
+            }],
+        };
+        let mut input = JobInput {
+            source: Some(source),
+            ..JobInput::default()
+        };
+        input.analyze = Some(AnalyzeSpec {
+            families: vec![AnalyzeFamily::Structure, AnalyzeFamily::Hunts],
+        });
+        assert_eq!(input.validate(JobKind::Analyze), Ok(()));
+        let error = reject(&input, JobKind::Check);
+        assert!(error.message.contains("only analyze"), "{error:?}");
+        input.analyze = Some(AnalyzeSpec {
+            families: vec![AnalyzeFamily::Structure, AnalyzeFamily::Structure],
+        });
+        let error = reject(&input, JobKind::Analyze);
+        assert!(error.message.contains("repeats"), "{error:?}");
+        // Input omitting input.analyze keeps the wire shape unchanged, and a family list with no
+        // families is accepted as the default-all form.
+        let default = JobInput::default();
+        assert!(!serde_json::to_string(&default).unwrap().contains("analyze"));
+        input.analyze = Some(AnalyzeSpec {
+            families: Vec::new(),
+        });
+        assert_eq!(input.validate(JobKind::Analyze), Ok(()));
+        assert!(
+            serde_json::from_str::<JobInput>(r#"{"analyze":{"families":["bogus"]}}"#).is_err(),
+            "an unknown family is a parse error"
+        );
     }
 }

@@ -246,6 +246,29 @@ pub fn is_github_url(url: &str) -> bool {
         && matches!(parsed.port(), None | Some(443))
 }
 
+/// The `owner/name` a github.com clone URL names, for allowlist checks. `None` for any URL
+/// [`is_github_url`] refuses or a path that is not exactly two segments.
+#[must_use]
+pub fn github_repo_from_url(url: &str) -> Option<String> {
+    if !is_github_url(url) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let segments: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() != 2 {
+        return None;
+    }
+    let owner = segments[0];
+    let name = segments[1].strip_suffix(".git").unwrap_or(segments[1]);
+    if owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
+}
+
 /// The `AUTHORIZATION` header value a git client needs for an installation token.
 ///
 /// GitHub accepts the token as the password of the `x-access-token` user; the value goes in a
@@ -488,6 +511,24 @@ mod tests {
         ] {
             assert!(!is_github_url(url), "{url}");
         }
+    }
+
+    #[test]
+    fn a_github_url_names_exactly_one_repo() {
+        assert_eq!(
+            github_repo_from_url("https://github.com/nonagenticai/coding.git").as_deref(),
+            Some("nonagenticai/coding")
+        );
+        assert_eq!(
+            github_repo_from_url("https://github.com/o/r/").as_deref(),
+            Some("o/r")
+        );
+        assert_eq!(github_repo_from_url("https://github.com/o"), None);
+        assert_eq!(
+            github_repo_from_url("https://github.com/o/r/tree/main"),
+            None
+        );
+        assert_eq!(github_repo_from_url("https://gitlab.com/o/r"), None);
     }
 
     #[test]

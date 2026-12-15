@@ -59,6 +59,14 @@ RUN --mount=type=cache,target=/opt/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked --bin coding-runner \
     && install -D -m 0755 target/release/coding-runner /out/coding-runner
+# sqlx-cli: the migration runner the `command` allowlist names. Installed here so the runtime
+# image carries one pinned binary; it talks only to the throwaway Postgres the job Pod starts.
+ARG SQLX_CLI_VERSION=0.8.6
+RUN --mount=type=cache,target=/opt/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo install sqlx-cli --version "${SQLX_CLI_VERSION}" \
+        --no-default-features --features postgres,rustls --root /out/sqlx \
+    && install -D -m 0755 /out/sqlx/bin/sqlx /out/sqlx-bin
 
 # sccache: the client side of the compilation cache. A static musl binary, fetched and
 # sha256-verified from the release's own asset exactly as `.github/workflows/rust-library.yml`
@@ -236,6 +244,7 @@ COPY --from=build /opt/rustup /opt/rustup
 # toolchain lives in /opt/rustup and only the shims in /opt/cargo/bin are needed beside it.
 COPY --from=build /opt/cargo/bin /opt/cargo/bin
 COPY --from=build /out/coding-runner /usr/local/bin/coding-runner
+COPY --from=build /out/sqlx-bin /usr/local/bin/sqlx
 # The compilation cache's client. Its endpoint and credentials arrive per job, never from here.
 COPY --from=sccache /out/sccache /usr/local/bin/sccache
 COPY --from=nextest /out/cargo-nextest /usr/local/bin/cargo-nextest
@@ -265,7 +274,10 @@ COPY --from=go /usr/local/go /usr/local/go
 COPY --from=ghcr.io/astral-sh/uv:0.13.7 /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
 RUN uv python install 3.14 \
-    && uv python install 3.12
+    && uv python install 3.12 \
+    && ln -sf "$(uv python find 3.14)" /usr/local/bin/python3.14 \
+    && ln -sf /usr/local/bin/python3.14 /usr/local/bin/python3 \
+    && ln -sf /usr/local/bin/python3 /usr/local/bin/python
 
 # The analyzers are baked, never resolved from the scanned tree: `uv run ruff` would build the
 # untrusted project's environment, and a repository that does not pin ruff would fetch it at job
@@ -278,7 +290,10 @@ RUN uv python install 3.14 \
 # uv-managed CPython (measured 2026-12-04 on portal-bff).
 ENV UV_TOOL_DIR=/opt/uv/tools
 RUN uv tool install --python 3.14 ruff==0.17.6 \
-    && uv tool install --python 3.14 pip-audit==2.10.1
+    && uv tool install --python 3.14 pip-audit==2.10.1 \
+    && uv tool install --python 3.14 pytest==8.3.0 \
+    && ln -sf /opt/uv/tools/ruff/bin/ruff /usr/local/bin/ruff \
+    && ln -sf /opt/uv/tools/pytest/bin/pytest /usr/local/bin/pytest
 # semgrep 1.188.0 requires Python >=3.10; installed under its own uv-managed 3.13 so it cannot
 # disturb the 3.14 environment ruff/pip-audit use. The ruleset is the pinned copy above.
 RUN uv python install 3.13 \
@@ -306,6 +321,12 @@ RUN /opt/cargo/bin/rustc --version \
     && /opt/cargo/bin/cargo fmt --version \
     && /opt/cargo/bin/cargo clippy --version \
     && uv --version \
+    && python --version \
+    && python3 --version \
+    && pytest --version \
+    && ruff --version \
+    && make --version \
+    && sqlx --version \
     && uv python find 3.14 \
     && uv python find 3.12 \
     && uv run --no-project python -V \

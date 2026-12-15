@@ -18,7 +18,7 @@ use utoipa::ToSchema;
 
 use crate::AppState;
 use crate::error::AppError;
-use crate::source_archive;
+use crate::source_archive::{self, SkippedEntry};
 use crate::store;
 use crate::symbols::{self, Outline};
 use crate::tenant::{TenantHeader, TenantId};
@@ -27,7 +27,7 @@ use crate::workspace::{
     WorkspaceError, is_binary, validate_path,
 };
 use crate::workspace_git;
-use crate::workspace_store::{self, FileMeta, WorkspaceMeta};
+use crate::workspace_store::{self, FileMeta, WorkspaceMeta, WorkspaceRevision};
 
 /// Default number of tree entries returned.
 const DEFAULT_TREE_LIMIT: u32 = 1_000;
@@ -127,31 +127,63 @@ async fn idempotent(
             "idempotency_in_flight",
             "a request with this Idempotency-Key is still running".to_owned(),
         )),
-        workspace_store::IdempotencyState::Fresh => match run.await {
-            Ok(body) => {
-                workspace_store::idempotency_finish(
-                    &state.pool,
-                    tenant.as_str(),
-                    &key,
-                    &hash,
-                    i32::from(ok_status.as_u16()),
-                    &body,
-                )
-                .await?;
-                Ok((ok_status, Json(body)).into_response())
+        workspace_store::IdempotencyState::Fresh => {
+            // Keep the claim fresh while a long mutation is still running, so a live request is
+            // never reclaimed as stale (only a crashed one stops touching and is reclaimed).
+            let pool = state.pool.clone();
+            let beat_tenant = tenant.as_str().to_owned();
+            let beat_key = key.clone();
+            let beat_hash = hash.clone();
+            let beat = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let _ = workspace_store::idempotency_touch(
+                        &pool,
+                        &beat_tenant,
+                        &beat_key,
+                        &beat_hash,
+                    )
+                    .await;
+                }
+            });
+            let result = run.await;
+            beat.abort();
+            match result {
+                Ok(body) => {
+                    workspace_store::idempotency_finish(
+                        &state.pool,
+                        tenant.as_str(),
+                        &key,
+                        &hash,
+                        i32::from(ok_status.as_u16()),
+                        &body,
+                    )
+                    .await?;
+                    Ok((ok_status, Json(body)).into_response())
+                }
+                Err(error) => {
+                    let _ = workspace_store::idempotency_release(
+                        &state.pool,
+                        tenant.as_str(),
+                        &key,
+                        &hash,
+                    )
+                    .await;
+                    Err(error)
+                }
             }
-            Err(error) => {
-                let _ =
-                    workspace_store::idempotency_release(&state.pool, tenant.as_str(), &key, &hash)
-                        .await;
-                Err(error)
-            }
-        },
+        }
     }
 }
 
-/// Read an uploaded archive into a workspace tree.
-async fn upload_tree(state: &AppState, tenant: &TenantId, id: &str) -> Result<Tree, AppError> {
+/// Read an uploaded archive into a workspace tree, with the per-entry skipped report.
+async fn upload_tree(
+    state: &AppState,
+    tenant: &TenantId,
+    id: &str,
+) -> Result<(Tree, Vec<SkippedEntry>), AppError> {
     let blob = store::source_archive_for_tenant(&state.pool, tenant.as_str(), id)
         .await?
         .ok_or_else(|| {
@@ -161,20 +193,21 @@ async fn upload_tree(state: &AppState, tenant: &TenantId, id: &str) -> Result<Tr
                 format!("source {id}"),
             )
         })?;
-    let entries = source_archive::read_entries(&blob)
+    let archive = source_archive::read_tree(&blob)
         .map_err(|error| AppError::BadRequest(format!("source archive is invalid: {error}")))?;
     let mut tree = Tree::new();
-    for entry in entries {
+    for entry in archive.files {
         validate_path(&entry.path).map_err(|error| ws_error(&error))?;
         tree.insert(
             entry.path,
             TreeFile {
                 data: entry.data,
                 executable: entry.executable,
+                symlink: entry.symlink,
             },
         );
     }
-    Ok(tree)
+    Ok((tree, archive.skipped))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -290,18 +323,24 @@ async fn create_workspace_inner(
     ) = match req.from {
         WorkspaceFrom::Empty => ("empty", None, None, None, Tree::new()),
         WorkspaceFrom::Upload { id } => {
-            let tree = upload_tree(state, tenant, &id).await?;
+            let (tree, _skipped) = upload_tree(state, tenant, &id).await?;
             ("upload", None, None, None, tree)
         }
         WorkspaceFrom::Git { repo, git_ref } => {
-            let (commit, tree) = workspace_git::fetch_tree(
+            let fetched = workspace_git::fetch_tree(
                 state.github_app.as_deref(),
                 &state.source_repos,
                 &repo,
                 &git_ref,
             )
             .await?;
-            ("git", Some(repo), Some(git_ref), Some(commit), tree)
+            (
+                "git",
+                Some(repo),
+                Some(git_ref),
+                Some(fetched.commit),
+                fetched.tree,
+            )
         }
     };
     workspace_store::create(
@@ -385,6 +424,9 @@ pub struct TreeEntry {
     pub sha256: String,
     pub binary: bool,
     pub executable: bool,
+    pub symlink: bool,
+    /// Git-style mode string: `100644`, `100755` or `120000` for a symlink.
+    pub mode: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -446,12 +488,22 @@ pub async fn workspace_tree(
         }
         last_path = Some(meta.path.clone());
         let executable = meta.executable();
+        let symlink = meta.is_symlink();
+        let mode = if symlink {
+            "120000"
+        } else if executable {
+            "100755"
+        } else {
+            "100644"
+        };
         entries.push(TreeEntry {
             path: meta.path,
             bytes: meta.size,
             sha256: meta.sha256,
             binary: meta.binary,
             executable,
+            symlink,
+            mode: mode.to_owned(),
         });
     }
     let next = if truncated { last_path } else { None };
@@ -484,6 +536,7 @@ pub struct ReadRequest {
     pub end_line: Option<u64>,
 }
 
+#[allow(clippy::struct_excessive_bools)] // reason: the read payload carries independent file flags.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ReadFile {
     pub path: String,
@@ -491,8 +544,15 @@ pub struct ReadFile {
     pub size: i64,
     pub binary: bool,
     pub executable: bool,
+    /// True for a symlink entry; `text` then carries the link target text.
+    pub symlink: bool,
+    /// `utf-8` for text (including a symlink target) or `base64` for a binary file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -589,7 +649,8 @@ pub async fn workspace_read(
                 req.id, meta.sha256
             ))
         })?;
-        let binary = meta.binary || is_binary(data);
+        let symlink = meta.is_symlink();
+        let binary = !symlink && (meta.binary || is_binary(data));
         let executable = meta.executable();
         let mut file = ReadFile {
             path: path.clone(),
@@ -597,13 +658,17 @@ pub async fn workspace_read(
             size: meta.size,
             binary,
             executable,
+            symlink,
+            encoding: None,
             text: None,
+            data: None,
             line_count: None,
             start_line: None,
             end_line: None,
             truncated: false,
         };
         if !binary && let Ok(text) = std::str::from_utf8(data) {
+            file.encoding = Some("utf-8".to_owned());
             if req.path.is_some() {
                 let (slice, start, end, truncated, line_count) = slice_lines(
                     text,
@@ -628,6 +693,13 @@ pub async fn workspace_read(
                 file.end_line = Some(end);
                 file.truncated = truncated;
             }
+        } else if binary {
+            let inline = data.len().min(workspace::MAX_READ_FILE_BYTES);
+            let encoded = workspace::base64_encode(&data[..inline]);
+            total_bytes += encoded.len();
+            file.encoding = Some("base64".to_owned());
+            file.data = Some(encoded);
+            file.truncated = data.len() > inline;
         }
         files.push(file);
     }
@@ -643,6 +715,126 @@ pub async fn workspace_read(
         ));
     }
     Ok(Json(ReadResponse { files }))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Blob chunks
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlobRequest {
+    pub id: String,
+    pub path: String,
+    /// Byte offset to start from; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// Bytes to return; default and inline chunk cap 512 KiB, at most the 8 MiB file cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<u64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BlobResponse {
+    pub path: String,
+    pub sha256: String,
+    pub size: i64,
+    pub offset: u64,
+    /// Number of bytes carried in `data`.
+    pub length: u64,
+    pub encoding: String,
+    pub data: String,
+    /// True when more bytes follow; pass `next_offset` as the next `offset`.
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
+}
+
+/// Read a byte range of one workspace file as base64, for binaries larger than the inline read
+/// cap. Static-path `POST` with the id in the body, like every workspace route.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404), `file_not_found` (404), `path_invalid` or `workspace_invalid`
+/// (400) for an invalid path, offset or length.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/blob",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = BlobRequest,
+    responses(
+        (status = 200, description = "Base64 byte chunk", body = BlobResponse),
+        (status = 400, description = "Invalid path, offset or length"),
+        (status = 404, description = "Workspace or file not found"),
+    )
+)]
+pub async fn workspace_blob(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<BlobRequest>, JsonRejection>,
+) -> Result<Json<BlobResponse>, AppError> {
+    let req = parse_body(payload)?;
+    validate_path(&req.path).map_err(|error| ws_error(&error))?;
+    let path = req.path.as_str();
+    let offset = req.offset.unwrap_or(0);
+    let length = req
+        .length
+        .unwrap_or(u64::try_from(workspace::MAX_READ_FILE_BYTES).unwrap_or(u64::MAX));
+    let max_length = u64::try_from(workspace::MAX_WORKSPACE_FILE_BYTES).unwrap_or(u64::MAX);
+    if length == 0 || length > max_length {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            format!("length must be 1..={max_length}"),
+        ));
+    }
+    let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
+    let metas = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
+    let meta = metas
+        .into_iter()
+        .find(|meta| meta.path == path)
+        .ok_or_else(|| {
+            AppError::coded(
+                StatusCode::NOT_FOUND,
+                "file_not_found",
+                format!("{path} is not in workspace {}", req.id),
+            )
+        })?;
+    let shas: BTreeSet<String> = std::iter::once(meta.sha256.clone()).collect();
+    let blobs = workspace_store::load_blobs(&state.pool, tenant.as_str(), &shas).await?;
+    let data = blobs.get(&meta.sha256).ok_or_else(|| {
+        AppError::Unavailable(format!(
+            "workspace {}: blob {} for {path} is missing",
+            req.id, meta.sha256
+        ))
+    })?;
+    let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+    if offset > size {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            format!("offset {offset} is past the {size}-byte size of {path}"),
+        ));
+    }
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    let want = usize::try_from(length).unwrap_or(usize::MAX);
+    let end = start.saturating_add(want).min(data.len());
+    let slice = &data[start..end];
+    let returned = u64::try_from(slice.len()).unwrap_or(u64::MAX);
+    let truncated = end < data.len();
+    let next_offset = truncated.then_some(u64::try_from(end).unwrap_or(u64::MAX));
+    Ok(Json(BlobResponse {
+        path: req.path,
+        sha256: meta.sha256,
+        size: i64::try_from(data.len()).unwrap_or(i64::MAX),
+        offset,
+        length: returned,
+        encoding: "base64".to_owned(),
+        data: workspace::base64_encode(slice),
+        truncated,
+        next_offset,
+    }))
 }
 
 /// Slice `text` to 1-based inclusive lines, bounded to `max_bytes`.
@@ -776,7 +968,7 @@ pub async fn workspace_search(
     let metas = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
     let candidates: Vec<FileMeta> = metas
         .into_iter()
-        .filter(|meta| !meta.binary && compiled.matches_path(&meta.path))
+        .filter(|meta| !meta.binary && !meta.is_symlink() && compiled.matches_path(&meta.path))
         .collect();
     let mut hits: Vec<SearchHit> = Vec::new();
     let mut files_searched: u64 = 0;
@@ -945,7 +1137,11 @@ pub struct ImportResponse {
     pub revision: i64,
     pub imported: usize,
     pub replaced: usize,
-    pub skipped: usize,
+    /// Existing workspace paths left untouched because `replace` was unset.
+    pub existing_skipped: usize,
+    /// Source entries that could not be imported (over the per-file cap, unsupported type, or
+    /// an escaping symlink), each with its path, reason and declared size.
+    pub skipped: Vec<SkippedEntry>,
     pub files: i64,
     pub bytes: i64,
 }
@@ -974,6 +1170,8 @@ pub struct ImportResponse {
         (status = 503, description = "GitHub App not configured"),
     )
 )]
+// reason: one idempotent import body covers upload/git, protection, filters and skipped entries.
+#[allow(clippy::too_many_lines)]
 pub async fn workspace_import(
     State(state): State<AppState>,
     tenant: TenantId,
@@ -990,7 +1188,7 @@ pub async fn workspace_import(
         &value,
         StatusCode::OK,
         async {
-            let filter = PathFilter::new(None, &req.include, &req.exclude)
+            let filter = PathFilter::for_explicit(&req.include, &req.exclude)
                 .map_err(|error| ws_error(&error))?;
             let prefix = match req.prefix.as_deref() {
                 Some(prefix) if !prefix.trim_matches('/').is_empty() => {
@@ -1000,20 +1198,32 @@ pub async fn workspace_import(
                 }
                 _ => None,
             };
-            let source = match &req.from {
-                ImportSource::Upload { id } => upload_tree(&state, &tenant, id).await?,
+            let (source, source_skipped, git_base): (
+                Tree,
+                Vec<SkippedEntry>,
+                Option<(String, String, String)>,
+            ) = match &req.from {
+                ImportSource::Upload { id } => {
+                    let (tree, skipped) = upload_tree(&state, &tenant, id).await?;
+                    (tree, skipped, None)
+                }
                 ImportSource::Git { repo, git_ref } => {
-                    let (_, tree) = workspace_git::fetch_tree(
+                    let fetched = workspace_git::fetch_tree(
                         state.github_app.as_deref(),
                         &state.source_repos,
                         repo,
                         git_ref,
                     )
                     .await?;
-                    tree
+                    (
+                        fetched.tree,
+                        fetched.skipped,
+                        Some((repo.clone(), git_ref.clone(), fetched.commit)),
+                    )
                 }
             };
             let mut merged = Tree::new();
+            let mut base_entries: Vec<String> = Vec::new();
             for (path, file) in &source {
                 if !filter.matches(path) {
                     continue;
@@ -1024,7 +1234,37 @@ pub async fn workspace_import(
                 };
                 validate_path(&target).map_err(|error| ws_error(&error))?;
                 merged.insert(target, file.clone());
+                base_entries.push(path.clone());
             }
+            let base_root = prefix.clone().unwrap_or_default();
+            let base =
+                git_base
+                    .as_ref()
+                    .map(|(repo, git_ref, commit)| workspace_store::ImportBase {
+                        repo,
+                        git_ref: Some(git_ref),
+                        commit,
+                        root: &base_root,
+                        entries: &base_entries,
+                    });
+            let mut skipped_entries = Vec::new();
+            for entry in source_skipped {
+                if !filter.matches(&entry.path) {
+                    continue;
+                }
+                let path = entry.path.as_str();
+                let target = match &prefix {
+                    Some(prefix) => format!("{prefix}/{path}"),
+                    None => path.to_owned(),
+                };
+                validate_path(&target).map_err(|error| ws_error(&error))?;
+                skipped_entries.push(SkippedEntry {
+                    path: target,
+                    reason: entry.reason,
+                    size: entry.size,
+                });
+            }
+            skipped_entries.sort_by(|left, right| left.path.cmp(&right.path));
             let outcome = workspace_store::import(
                 &state.pool,
                 tenant.as_str(),
@@ -1032,6 +1272,7 @@ pub async fn workspace_import(
                 req.expected_revision,
                 &merged,
                 req.replace,
+                base.as_ref(),
             )
             .await?;
             serde_json::to_value(ImportResponse {
@@ -1039,7 +1280,8 @@ pub async fn workspace_import(
                 revision: outcome.revision,
                 imported: outcome.imported,
                 replaced: outcome.replaced,
-                skipped: outcome.skipped,
+                existing_skipped: outcome.existing_skipped,
+                skipped: skipped_entries,
                 files: outcome.files,
                 bytes: outcome.bytes,
             })
@@ -1106,9 +1348,9 @@ pub async fn workspace_list(
             format!("limit must be 1..={MAX_LIST_LIMIT}"),
         ));
     }
-    let workspaces =
+    let (workspaces, has_more) =
         workspace_store::list(&state.pool, tenant.as_str(), limit, req.after.as_deref()).await?;
-    let next = if workspaces.len() == limit as usize {
+    let next = if has_more {
         workspaces.last().map(|meta| meta.id.clone())
     } else {
         None
@@ -1191,25 +1433,32 @@ pub struct RestoreWorkspaceResponse {
     pub revision: i64,
     pub restored: usize,
     pub deleted: usize,
+    /// False when the tree already matched the target (no-op: the revision did not move).
+    pub changed: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RestoreWorkspaceRequest {
     pub id: String,
-    /// Exact paths to restore from the creation snapshot; omitted or empty restores the whole tree.
+    /// Exact paths to restore from the target snapshot; omitted or empty restores the whole tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// Refuse a stale base with `revision_conflict`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<i64>,
+    /// Revision to restore to; omitted restores the immutable creation/base snapshot (revision 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
 }
 
-/// Restore a workspace (all paths or the listed ones) to its creation snapshot.
+/// Restore a workspace (all paths or the listed ones) to a recorded revision, or to its creation
+/// snapshot when `revision` is omitted.
 ///
 /// # Errors
 ///
-/// `workspace_not_found` (404), `revision_conflict` (409), `path_invalid` (400).
+/// `workspace_not_found` (404), `revision_not_found` (404), `revision_conflict` (409),
+/// `path_invalid` (400).
 #[utoipa::path(
     post,
     path = "/api/workspaces/restore",
@@ -1219,7 +1468,7 @@ pub struct RestoreWorkspaceRequest {
     responses(
         (status = 200, description = "Workspace restored", body = RestoreWorkspaceResponse),
         (status = 400, description = "Invalid request or path"),
-        (status = 404, description = "Workspace not found"),
+        (status = 404, description = "Workspace or revision not found"),
         (status = 409, description = "Revision conflict"),
     )
 )]
@@ -1250,6 +1499,7 @@ pub async fn workspace_restore(
                     tenant.as_str(),
                     &req.id,
                     req.expected_revision,
+                    req.revision,
                     paths,
                 )
                 .await?;
@@ -1258,9 +1508,184 @@ pub async fn workspace_restore(
                     revision: outcome.revision,
                     restored: outcome.restored,
                     deleted: outcome.deleted,
+                    changed: outcome.changed,
                 })
                 .map_err(|_| {
                     AppError::Unavailable("restore response could not be serialised".to_owned())
+                })
+            },
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Revision history / checkpoint
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevisionsRequest {
+    pub id: String,
+    /// Maximum revisions to return; default 50, at most 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Return revisions strictly greater than this revision cursor (the previous page's `next`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<i64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WorkspaceRevisionsPage {
+    pub revisions: Vec<WorkspaceRevision>,
+    /// Pass as `after` for the next page; absent when this is the last page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<i64>,
+}
+
+/// List a workspace's immutable revision history in ascending revision order.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404) for an unknown or foreign workspace, `workspace_invalid` for a bad
+/// limit or cursor.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/revisions",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = RevisionsRequest,
+    responses(
+        (status = 200, description = "Revision page", body = WorkspaceRevisionsPage),
+        (status = 400, description = "Invalid limit or cursor"),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn workspace_revisions(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<RevisionsRequest>, JsonRejection>,
+) -> Result<Json<WorkspaceRevisionsPage>, AppError> {
+    let req = parse_body(payload)?;
+    let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT);
+    if limit == 0 || limit > MAX_LIST_LIMIT {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            format!("limit must be 1..={MAX_LIST_LIMIT}"),
+        ));
+    }
+    if let Some(after) = req.after
+        && after < 0
+    {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            "after must be >= 0".to_owned(),
+        ));
+    }
+    let mut revisions = workspace_store::list_revisions(
+        &state.pool,
+        tenant.as_str(),
+        &req.id,
+        limit.saturating_add(1),
+        req.after,
+    )
+    .await?;
+    let next = if revisions.len() > limit as usize {
+        revisions.truncate(limit as usize);
+        revisions.last().map(|entry| entry.revision)
+    } else {
+        None
+    };
+    Ok(Json(WorkspaceRevisionsPage { revisions, next }))
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointWorkspaceRequest {
+    pub id: String,
+    /// Revision to label; omitted labels the workspace's current revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+    /// Label to attach to the revision; `name` is accepted as an alias.
+    #[serde(default, alias = "name", skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CheckpointWorkspaceResponse {
+    pub id: String,
+    pub revision: i64,
+    pub label: String,
+    pub cause: String,
+    pub created_at: String,
+}
+
+/// Label a recorded revision (default: the current revision) without moving it.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404), `revision_not_found` (404), `workspace_invalid` (400) for a missing
+/// or invalid label.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/checkpoint",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = CheckpointWorkspaceRequest,
+    responses(
+        (status = 200, description = "Revision labelled", body = CheckpointWorkspaceResponse),
+        (status = 400, description = "Invalid label or revision"),
+        (status = 404, description = "Workspace or revision not found"),
+    )
+)]
+pub async fn workspace_checkpoint(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    headers: HeaderMap,
+    payload: Result<Json<CheckpointWorkspaceRequest>, JsonRejection>,
+) -> Response {
+    let result = async {
+        let req = parse_body(payload)?;
+        let value = request_value(&req)?;
+        idempotent(
+            &state,
+            &tenant,
+            &headers,
+            "workspace.checkpoint",
+            &value,
+            StatusCode::OK,
+            async {
+                let label = req.label.as_deref().ok_or_else(|| {
+                    AppError::coded(
+                        StatusCode::BAD_REQUEST,
+                        "workspace_invalid",
+                        "checkpoint requires a label (or name)".to_owned(),
+                    )
+                })?;
+                let entry = workspace_store::checkpoint(
+                    &state.pool,
+                    tenant.as_str(),
+                    &req.id,
+                    req.revision,
+                    label,
+                )
+                .await?;
+                serde_json::to_value(CheckpointWorkspaceResponse {
+                    id: req.id.clone(),
+                    revision: entry.revision,
+                    label: entry.label.unwrap_or_default(),
+                    cause: entry.cause,
+                    created_at: entry.created_at,
+                })
+                .map_err(|_| {
+                    AppError::Unavailable("checkpoint response could not be serialised".to_owned())
                 })
             },
         )
@@ -1413,8 +1838,9 @@ pub struct SymbolsRequest {
     pub exclude: Vec<String>,
 }
 
-/// Parse Rust and Python files in a workspace into definitions (kind, name, lines, signature)
-/// and imports, using tree-sitter. This is navigation, not a security verdict.
+/// Parse Rust, Python, JavaScript/TypeScript, Go and C/C++ files in a workspace into definitions
+/// (kind, name, lines, signature) and imports, using tree-sitter. Files in a language without a
+/// parser are named in `unsupported`; this is navigation, not a security verdict.
 ///
 /// # Errors
 ///
@@ -1481,7 +1907,10 @@ pub async fn workspace_symbols(
         metas
             .iter()
             .filter(|meta| {
-                !meta.binary && symbols::supports_path(&meta.path) && filter.matches(&meta.path)
+                !meta.binary
+                    && !meta.is_symlink()
+                    && symbols::supports_path(&meta.path)
+                    && filter.matches(&meta.path)
             })
             .map(|meta| meta.path.clone())
             .collect()

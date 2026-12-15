@@ -168,6 +168,7 @@ pub fn config(api_url: &str) -> SandboxConfig {
         sbom: true,
         image_scan: true,
         mutate: true,
+        command: true,
         test_filter: true,
         options: true,
         roots: true,

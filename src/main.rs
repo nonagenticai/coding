@@ -52,6 +52,8 @@ enum Command {
     Check(CheckCmd),
     /// Install or remove a git hook that runs `coding check`.
     Hook(HookCmd),
+    /// Fail-closed Claude Code `PreToolUse` hook: allow only `mcp__coding__*` tools.
+    McpHook,
 }
 
 /// The job kinds a check can ask for. All four are executable by the runner today; anything else
@@ -221,13 +223,16 @@ async fn main() -> ExitCode {
             return ExitCode::from(code);
         }
         Command::Hook(cmd) => return run_hook(cmd),
+        Command::McpHook => return coding::mcp::hook::run(),
         other => other,
     };
     telemetry::init_tracing();
     let result = match command {
         Command::Serve => serve().await,
         Command::Worker => worker_main().await,
-        Command::Check(_) | Command::Hook(_) => unreachable!("handled before telemetry"),
+        Command::Check(_) | Command::Hook(_) | Command::McpHook => {
+            unreachable!("handled before telemetry")
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

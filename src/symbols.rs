@@ -1,27 +1,40 @@
 //! Code-structure outline over workspace text: definitions (functions, methods, types, classes)
-//! and imports for Rust and Python files, parsed with tree-sitter.
+//! and imports for Rust, Python, JavaScript/TypeScript, Go and C/C++ files, parsed with tree-sitter.
 //!
 //! This is the navigation half of the agent surface: `search` finds text, `symbols` names the
 //! definitions in a file (or a subtree of a workspace) with line ranges and their one-line
 //! signature, so an agent can jump straight to the right lines with `/read`.
+//!
+//! Caps are **aggregate** across every file of one request: at most [`MAX_SYMBOLS`] symbols,
+//! [`MAX_IMPORTS`] imports and [`MAX_FILES`] files, with `truncated` set when a cap was reached.
+//! A path no parser understands is reported in `unsupported` with its language name — never
+//! silently dropped as an empty outline.
 
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Language, Node, Parser};
 use utoipa::ToSchema;
 
-/// The most symbols one request returns.
+/// The most symbols one request returns (aggregate across all files).
 pub const MAX_SYMBOLS: usize = 2_000;
+/// The most symbols one file contributes.
+pub const MAX_SYMBOLS_PER_FILE: usize = 1_000;
+/// The most import statements one request returns (aggregate across all files).
+pub const MAX_IMPORTS: usize = 2_000;
+/// The longest import entry one file carries.
+pub const MAX_IMPORT_BYTES: usize = 500;
 /// The longest signature line a symbol carries.
 pub const MAX_SIGNATURE_BYTES: usize = 200;
 /// The most files one request parses.
 pub const MAX_FILES: usize = 2_000;
+/// The most unsupported-file names one request reports.
+pub const MAX_UNSUPPORTED: usize = 200;
 
 /// One definition found in a file.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 pub struct Symbol {
     pub name: String,
     /// `function`, `method`, `struct`, `enum`, `trait`, `impl`, `const`, `static`, `type`,
-    /// `mod`, `class`, `macro`.
+    /// `mod`, `class`, `interface`, `namespace`, `union`, `var`, `macro`.
     pub kind: String,
     pub path: String,
     pub start_line: u32,
@@ -38,37 +51,93 @@ pub struct FileImports {
     pub imports: Vec<String>,
 }
 
+/// A workspace file whose language this outline has no parser for.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct UnsupportedFile {
+    pub path: String,
+    /// The language the file's extension names, e.g. `Markdown`, `Ruby` or `unknown (.xyz)`.
+    pub language: String,
+}
+
 /// The outline result for a set of files.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
 pub struct Outline {
     pub symbols: Vec<Symbol>,
     pub imports: Vec<FileImports>,
+    /// Files whose language has no symbol parser; named rather than silently skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported: Vec<UnsupportedFile>,
     pub files_parsed: u64,
     pub files_skipped: u64,
     pub truncated: bool,
+}
+
+/// One function's bounded complexity metric.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct FunctionMetric {
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub lines: u32,
+    /// Cyclomatic complexity: 1 plus the number of branch points in the function.
+    pub complexity: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lang {
     Rust,
     Python,
+    JavaScript,
+    TypeScript,
+    Tsx,
+    Go,
+    C,
+    Cpp,
+}
+
+impl Lang {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::Python => "Python",
+            Self::JavaScript => "JavaScript",
+            Self::TypeScript => "TypeScript",
+            Self::Tsx => "TSX",
+            Self::Go => "Go",
+            Self::C => "C",
+            Self::Cpp => "C++",
+        }
+    }
 }
 
 fn language_for(path: &str) -> Option<Lang> {
     let ext = path.rsplit_once('.').map(|(_, ext)| ext)?;
-    if ext.eq_ignore_ascii_case("rs") {
-        Some(Lang::Rust)
-    } else if ext.eq_ignore_ascii_case("py") {
-        Some(Lang::Python)
-    } else {
-        None
-    }
+    let ext = ext.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "rs" => Lang::Rust,
+        "py" => Lang::Python,
+        "js" | "jsx" | "mjs" | "cjs" => Lang::JavaScript,
+        "ts" | "mts" | "cts" => Lang::TypeScript,
+        "tsx" => Lang::Tsx,
+        "go" => Lang::Go,
+        "c" | "h" => Lang::C,
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Lang::Cpp,
+        _ => return None,
+    })
 }
 
 fn ts_language(lang: Lang) -> Language {
     match lang {
         Lang::Rust => Language::new(tree_sitter_rust::LANGUAGE),
         Lang::Python => Language::new(tree_sitter_python::LANGUAGE),
+        Lang::JavaScript => Language::new(tree_sitter_javascript::LANGUAGE),
+        Lang::TypeScript => Language::new(tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
+        Lang::Tsx => Language::new(tree_sitter_typescript::LANGUAGE_TSX),
+        Lang::Go => Language::new(tree_sitter_go::LANGUAGE),
+        Lang::C => Language::new(tree_sitter_c::LANGUAGE),
+        Lang::Cpp => Language::new(tree_sitter_cpp::LANGUAGE),
     }
 }
 
@@ -78,13 +147,54 @@ pub fn supports_path(path: &str) -> bool {
     language_for(path).is_some()
 }
 
-/// Parse one file and append its symbols and imports to `outline`, stopping at [`MAX_SYMBOLS`].
+/// The language name for a path: the supported language's canonical name, or the name its
+/// extension implies for an unsupported file.
+#[must_use]
+pub fn language_name(path: &str) -> String {
+    if let Some(lang) = language_for(path) {
+        return lang.name().to_owned();
+    }
+    let ext = path
+        .rsplit_once('.')
+        .map_or_else(String::default, |(_, ext)| ext.to_ascii_lowercase());
+    match ext.as_str() {
+        "md" | "markdown" => "Markdown".to_owned(),
+        "json" => "JSON".to_owned(),
+        "jsonl" => "JSON Lines".to_owned(),
+        "yaml" | "yml" => "YAML".to_owned(),
+        "toml" => "TOML".to_owned(),
+        "xml" => "XML".to_owned(),
+        "html" | "htm" => "HTML".to_owned(),
+        "css" | "scss" | "sass" | "less" => "CSS".to_owned(),
+        "sh" | "bash" | "zsh" | "fish" => "Shell".to_owned(),
+        "rb" => "Ruby".to_owned(),
+        "java" => "Java".to_owned(),
+        "kt" | "kts" => "Kotlin".to_owned(),
+        "php" => "PHP".to_owned(),
+        "cs" => "C#".to_owned(),
+        "swift" => "Swift".to_owned(),
+        "scala" => "Scala".to_owned(),
+        "lua" => "Lua".to_owned(),
+        "dart" => "Dart".to_owned(),
+        "sql" => "SQL".to_owned(),
+        "proto" => "Protocol Buffers".to_owned(),
+        "tf" | "hcl" => "HCL".to_owned(),
+        "" if !path.contains('.') => "Unknown".to_owned(),
+        "txt" => "Text".to_owned(),
+        other => format!("unknown (.{other})"),
+    }
+}
+
+/// Parse one file and append its symbols and imports to `outline`, stopping at the aggregate
+/// [`MAX_SYMBOLS`]/[`MAX_IMPORTS`] caps.
 ///
-/// `truncated` is set when the symbol cap is reached. A file whose language is unsupported is
-/// skipped (counted in `files_skipped`).
+/// `truncated` is set when a cap is reached. A file whose language is unsupported is counted in
+/// `files_skipped` and named in `outline.unsupported`.
+#[allow(clippy::too_many_lines)] // reason: per-language node tables read clearer together.
 pub fn parse_file(path: &str, text: &str, outline: &mut Outline) {
     let Some(lang) = language_for(path) else {
         outline.files_skipped += 1;
+        note_unsupported(outline, path);
         return;
     };
     let mut parser = Parser::new();
@@ -98,12 +208,18 @@ pub fn parse_file(path: &str, text: &str, outline: &mut Outline) {
         return;
     };
     outline.files_parsed += 1;
+    let max_symbols = MAX_SYMBOLS
+        .saturating_sub(outline.symbols.len())
+        .min(MAX_SYMBOLS_PER_FILE);
+    let max_imports = MAX_IMPORTS.saturating_sub(import_count(outline));
     let mut ctx = Walk {
         source: text.as_bytes(),
         path,
         lang,
         imports: Vec::new(),
         symbols: Vec::new(),
+        max_symbols,
+        max_imports,
         truncated: false,
     };
     walk(tree.root_node(), &mut ctx, None);
@@ -117,23 +233,49 @@ pub fn parse_file(path: &str, text: &str, outline: &mut Outline) {
     }
 }
 
+fn import_count(outline: &Outline) -> usize {
+    outline.imports.iter().map(|file| file.imports.len()).sum()
+}
+
+fn note_unsupported(outline: &mut Outline, path: &str) {
+    if outline.unsupported.len() >= MAX_UNSUPPORTED {
+        outline.truncated = true;
+        return;
+    }
+    let language = language_name(path);
+    if outline
+        .unsupported
+        .iter()
+        .any(|entry| entry.path == path && entry.language == language)
+    {
+        return;
+    }
+    outline.unsupported.push(UnsupportedFile {
+        path: path.to_owned(),
+        language,
+    });
+}
+
 struct Walk<'a> {
     source: &'a [u8],
     path: &'a str,
     lang: Lang,
     imports: Vec<String>,
     symbols: Vec<Symbol>,
+    max_symbols: usize,
+    max_imports: usize,
     truncated: bool,
 }
 
 #[allow(clippy::too_many_lines)] // reason: one per-language dispatch; splitting hides the node table.
 fn walk(node: Node<'_>, ctx: &mut Walk<'_>, parent: Option<&str>) {
-    if ctx.truncated {
+    if ctx.truncated && ctx.symbols.len() >= ctx.max_symbols && ctx.imports.len() >= ctx.max_imports
+    {
         return;
     }
     let kind = node.kind();
     let mut next_parent: Option<String> = parent.map(str::to_owned);
-    let mut container = false;
+    let mut skip_children = false;
 
     match ctx.lang {
         Lang::Rust => match kind {
@@ -147,6 +289,7 @@ fn walk(node: Node<'_>, ctx: &mut Walk<'_>, parent: Option<&str>) {
                     "function"
                 };
                 ctx.push(node, &name, symbol_kind, parent);
+                skip_children = true;
             }
             "struct_item" => ctx.push_named(node, "struct", parent),
             "enum_item" => ctx.push_named(node, "enum", parent),
@@ -164,13 +307,8 @@ fn walk(node: Node<'_>, ctx: &mut Walk<'_>, parent: Option<&str>) {
                 let title = truncate_signature(&format!("impl {target}"));
                 ctx.push(node, &title, "impl", parent);
                 next_parent = Some(title);
-                container = true;
             }
-            "use_declaration" | "extern_crate_declaration" => {
-                if let Ok(text) = node.utf8_text(ctx.source) {
-                    ctx.imports.push(collapse(text));
-                }
-            }
+            "use_declaration" | "extern_crate_declaration" => ctx.push_import(node),
             _ => {}
         },
         Lang::Python => match kind {
@@ -184,42 +322,259 @@ fn walk(node: Node<'_>, ctx: &mut Walk<'_>, parent: Option<&str>) {
                     "function"
                 };
                 ctx.push(node, &name, symbol_kind, parent);
+                skip_children = true;
             }
             "class_definition" => {
                 let name = ctx
                     .field(node, "name")
                     .unwrap_or_else(|| "<anonymous>".to_owned());
                 ctx.push(node, &name, "class", parent);
-                let qualified = match parent {
-                    Some(prefix) => format!("{prefix}.{name}"),
-                    None => name,
-                };
-                next_parent = Some(qualified);
-                container = true;
+                next_parent = Some(qualified(parent, &name));
             }
-            "import_statement" | "import_from_statement" => {
-                if let Ok(text) = node.utf8_text(ctx.source) {
-                    ctx.imports.push(collapse(text));
+            "import_statement" | "import_from_statement" => ctx.push_import(node),
+            _ => {}
+        },
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => match kind {
+            "class_declaration" | "abstract_class_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "class", parent);
+                next_parent = Some(qualified(parent, &name));
+            }
+            "function_declaration" | "generator_function_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                let symbol_kind = if parent.is_some() {
+                    "method"
+                } else {
+                    "function"
+                };
+                ctx.push(node, &name, symbol_kind, parent);
+                skip_children = true;
+            }
+            "method_definition" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "method", parent);
+                skip_children = true;
+            }
+            "variable_declarator" => {
+                if let Some(value) = node.child_by_field_name("value")
+                    && matches!(
+                        value.kind(),
+                        "arrow_function"
+                            | "function_expression"
+                            | "function"
+                            | "generator_function"
+                    )
+                {
+                    let name = ctx
+                        .field(node, "name")
+                        .unwrap_or_else(|| "<anonymous>".to_owned());
+                    ctx.push(value, &name, "function", parent);
+                    skip_children = true;
                 }
+            }
+            "interface_declaration" => ctx.push_named(node, "interface", parent),
+            "type_alias_declaration" => ctx.push_named(node, "type", parent),
+            "enum_declaration" => ctx.push_named(node, "enum", parent),
+            "import_statement" => ctx.push_import(node),
+            "export_statement" if node.child_by_field_name("source").is_some() => {
+                ctx.push_import(node);
             }
             _ => {}
         },
+        Lang::Go => match kind {
+            "function_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                let base = parent.map(str::to_owned);
+                ctx.push(node, &name, "function", base.as_deref());
+                skip_children = true;
+            }
+            "method_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                let receiver = go_receiver(ctx, node);
+                ctx.push(node, &name, "method", receiver.as_deref());
+                skip_children = true;
+            }
+            "type_spec" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                let symbol_kind = match node.child_by_field_name("type").map(|node| node.kind()) {
+                    Some("struct_type") => "struct",
+                    Some("interface_type") => "interface",
+                    _ => "type",
+                };
+                ctx.push(node, &name, symbol_kind, parent);
+            }
+            "const_spec" => ctx.push_named(node, "const", parent),
+            "var_spec" => ctx.push_named(node, "var", parent),
+            "import_declaration" => ctx.push_import(node),
+            _ => {}
+        },
+        Lang::C | Lang::Cpp => match kind {
+            "function_definition" => {
+                let name = node
+                    .child_by_field_name("declarator")
+                    .and_then(|declarator| c_declarator_name(declarator, ctx.source))
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                // A function inside a C++ class/struct is a method; one inside a namespace is
+                // still a free function with the namespace as its parent.
+                let symbol_kind = if ctx.lang == Lang::Cpp && inside_class(node) {
+                    "method"
+                } else {
+                    "function"
+                };
+                ctx.push(node, &name, symbol_kind, parent);
+                skip_children = true;
+            }
+            "struct_specifier" | "class_specifier" | "union_specifier" | "enum_specifier" => {
+                if let Some(name) = ctx.field(node, "name") {
+                    ctx.push(node, &name, aggregate_kind(kind), parent);
+                    if ctx.lang == Lang::Cpp && kind != "enum_specifier" {
+                        next_parent = Some(qualified(parent, &name));
+                    }
+                }
+            }
+            "field_declaration" => {
+                if ctx.lang == Lang::Cpp
+                    && inside_class(node)
+                    && let Some(declarator) = node.child_by_field_name("declarator")
+                    && is_function_declarator(declarator)
+                {
+                    let name = c_declarator_name(declarator, ctx.source)
+                        .unwrap_or_else(|| "<anonymous>".to_owned());
+                    ctx.push(node, &name, "method", parent);
+                    skip_children = true;
+                }
+            }
+            "namespace_definition" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "namespace", parent);
+                next_parent = Some(qualified(parent, &name));
+            }
+            "type_definition" => {
+                let name = node
+                    .child_by_field_name("declarator")
+                    .and_then(|declarator| c_declarator_name(declarator, ctx.source))
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "type", parent);
+                skip_children = true;
+            }
+            "preproc_include" | "using_declaration" => ctx.push_import(node),
+            _ => {}
+        },
     }
+    if skip_children {
+        return;
+    }
+    for index in 0..node.named_child_count() {
+        if let Some(child) = node.named_child(index) {
+            walk(child, ctx, next_parent.as_deref());
+        }
+    }
+}
 
-    // Containers (impl blocks, classes) pass themselves as the parent; every other node passes
-    // the parent through. Function bodies are not descended into: nested definitions are not
-    // part of the file's outline.
-    let is_function = matches!(
-        kind,
-        "function_definition" | "async_function_definition" | "function_item"
-    );
-    if !is_function || container {
-        for index in 0..node.named_child_count() {
-            if let Some(child) = node.named_child(index) {
-                walk(child, ctx, next_parent.as_deref());
+fn aggregate_kind(node_kind: &str) -> &'static str {
+    match node_kind {
+        "struct_specifier" => "struct",
+        "class_specifier" => "class",
+        "union_specifier" => "union",
+        "enum_specifier" => "enum",
+        _ => "type",
+    }
+}
+
+fn qualified(parent: Option<&str>, name: &str) -> String {
+    match parent {
+        Some(prefix) => format!("{prefix}.{name}"),
+        None => name.to_owned(),
+    }
+}
+
+fn go_receiver(ctx: &Walk<'_>, node: Node<'_>) -> Option<String> {
+    let receiver = node.child_by_field_name("receiver")?;
+    let text = node_text(receiver, ctx.source)?;
+    let inner = text.trim().trim_start_matches('(').trim_end_matches(')');
+    let token = inner.split_whitespace().last()?;
+    let name = token.trim_start_matches('*').trim_start_matches('&');
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Walk a C/C++ declarator chain down to its identifier.
+fn c_declarator_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut current = node;
+    for _ in 0..32 {
+        match current.kind() {
+            "identifier" | "field_identifier" | "type_identifier" | "destructor_name"
+            | "operator_name" => {
+                return node_text(current, source).map(collapse);
+            }
+            "qualified_identifier" => {
+                let name = current
+                    .child_by_field_name("name")
+                    .and_then(|name| node_text(name, source))
+                    .or_else(|| node_text(current, source))?;
+                return Some(collapse(name));
+            }
+            _ => {
+                let next = current.child_by_field_name("declarator").or_else(|| {
+                    (current.named_child_count() == 1)
+                        .then(|| current.named_child(0))
+                        .flatten()
+                })?;
+                current = next;
             }
         }
     }
+    None
+}
+
+/// Whether a C++ function is lexically inside a class/struct/union body (a method) rather
+/// than a namespace or the file scope.
+fn inside_class(node: Node<'_>) -> bool {
+    let mut current = node.parent();
+    let mut depth = 0;
+    while let Some(ancestor) = current {
+        if matches!(
+            ancestor.kind(),
+            "class_specifier" | "struct_specifier" | "union_specifier"
+        ) {
+            return true;
+        }
+        depth += 1;
+        if depth > 64 {
+            return false;
+        }
+        current = ancestor.parent();
+    }
+    false
+}
+
+fn is_function_declarator(node: Node<'_>) -> bool {
+    let mut current = Some(node);
+    let mut depth = 0;
+    while let Some(node) = current {
+        if node.kind() == "function_declarator" {
+            return true;
+        }
+        depth += 1;
+        if depth > 32 {
+            return false;
+        }
+        current = node.child_by_field_name("declarator");
+    }
+    false
 }
 
 impl Walk<'_> {
@@ -238,8 +593,20 @@ impl Walk<'_> {
         self.push(node, &name, kind, parent);
     }
 
+    fn push_import(&mut self, node: Node<'_>) {
+        if self.imports.len() >= self.max_imports {
+            self.truncated = true;
+            return;
+        }
+        if let Ok(text) = node.utf8_text(self.source) {
+            let collapsed = collapse(text);
+            self.imports
+                .push(truncate_line(&collapsed, MAX_IMPORT_BYTES));
+        }
+    }
+
     fn push(&mut self, node: Node<'_>, name: &str, kind: &str, parent: Option<&str>) {
-        if self.symbols.len() >= MAX_SYMBOLS {
+        if self.symbols.len() >= self.max_symbols {
             self.truncated = true;
             return;
         }
@@ -255,6 +622,231 @@ impl Walk<'_> {
             parent: parent.map(str::to_owned),
             signature,
         });
+    }
+}
+
+fn is_function_node(lang: Lang, kind: &str) -> bool {
+    match lang {
+        Lang::Rust => kind == "function_item",
+        Lang::Python => kind == "function_definition" || kind == "async_function_definition",
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => matches!(
+            kind,
+            "function_declaration"
+                | "generator_function_declaration"
+                | "method_definition"
+                | "arrow_function"
+                | "function_expression"
+                | "function"
+                | "generator_function"
+        ),
+        Lang::Go => kind == "function_declaration" || kind == "method_declaration",
+        Lang::C | Lang::Cpp => kind == "function_definition",
+    }
+}
+
+fn is_branch(lang: Lang, node: Node<'_>, source: &[u8]) -> bool {
+    let kind = node.kind();
+    let logical = matches!(
+        (lang, kind),
+        (
+            Lang::Rust
+                | Lang::JavaScript
+                | Lang::TypeScript
+                | Lang::Tsx
+                | Lang::Go
+                | Lang::C
+                | Lang::Cpp,
+            "binary_expression"
+        )
+    ) && operator_is_logical(node, source);
+    if logical {
+        return true;
+    }
+    match lang {
+        Lang::Rust => matches!(
+            kind,
+            "if_expression"
+                | "match_arm"
+                | "while_expression"
+                | "loop_expression"
+                | "for_expression"
+                | "try_expression"
+        ),
+        Lang::Python => {
+            kind == "boolean_operator"
+                || matches!(
+                    kind,
+                    "if_statement"
+                        | "for_statement"
+                        | "while_statement"
+                        | "except_clause"
+                        | "conditional_expression"
+                        | "case_clause"
+                )
+        }
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => matches!(
+            kind,
+            "if_statement"
+                | "for_statement"
+                | "for_in_statement"
+                | "while_statement"
+                | "do_statement"
+                | "switch_case"
+                | "catch_clause"
+                | "ternary_expression"
+                | "conditional_expression"
+        ),
+        Lang::Go => matches!(
+            kind,
+            "if_statement"
+                | "for_statement"
+                | "expression_case"
+                | "type_case"
+                | "communication_case"
+                | "select_statement"
+        ),
+        Lang::C | Lang::Cpp => matches!(
+            kind,
+            "if_statement"
+                | "for_statement"
+                | "while_statement"
+                | "do_statement"
+                | "case_statement"
+                | "catch_clause"
+                | "conditional_expression"
+        ),
+    }
+}
+
+fn operator_is_logical(node: Node<'_>, source: &[u8]) -> bool {
+    let operator = node
+        .child_by_field_name("operator")
+        .and_then(|operator| node_text(operator, source))
+        .or_else(|| node_text(node, source).and_then(first_token));
+    matches!(operator, Some("&&" | "||" | "and" | "or"))
+}
+
+fn first_token(text: &str) -> Option<&str> {
+    text.split_whitespace()
+        .find(|token| matches!(*token, "&&" | "||" | "and" | "or" | "&" | "|"))
+}
+
+fn branch_count(node: Node<'_>, lang: Lang, source: &[u8]) -> u32 {
+    let mut count: u32 = 0;
+    for index in 0..node.named_child_count() {
+        let Some(child) = node.named_child(index) else {
+            continue;
+        };
+        if is_function_node(lang, child.kind()) {
+            continue;
+        }
+        if is_branch(lang, child, source) {
+            count = count.saturating_add(1);
+        }
+        count = count.saturating_add(branch_count(child, lang, source));
+    }
+    count
+}
+
+fn function_name(lang: Lang, node: Node<'_>, source: &[u8]) -> String {
+    if let Some(name) = field_text(node, source, "name") {
+        return name;
+    }
+    if matches!(lang, Lang::C | Lang::Cpp)
+        && let Some(declarator) = node.child_by_field_name("declarator")
+        && let Some(name) = c_declarator_name(declarator, source)
+    {
+        return name;
+    }
+    if matches!(lang, Lang::JavaScript | Lang::TypeScript | Lang::Tsx)
+        && matches!(
+            node.kind(),
+            "arrow_function" | "function_expression" | "function"
+        )
+        && let Some(parent) = node.parent()
+        && parent.kind() == "variable_declarator"
+        && let Some(name) = field_text(parent, source, "name")
+    {
+        return name;
+    }
+    "<anonymous>".to_owned()
+}
+
+fn function_kind(lang: Lang, node: Node<'_>) -> &'static str {
+    let parent = node.parent().map(|parent| parent.kind());
+    match (lang, node.kind()) {
+        (Lang::JavaScript | Lang::TypeScript | Lang::Tsx, "method_definition")
+        | (Lang::Go, "method_declaration") => "method",
+        (Lang::Rust, "function_item") if matches!(parent, Some("impl_item" | "trait_item")) => {
+            "method"
+        }
+        (Lang::Python, "function_definition" | "async_function_definition")
+            if matches!(parent, Some("class_definition")) =>
+        {
+            "method"
+        }
+        _ => "function",
+    }
+}
+
+/// Per-function complexity metrics for one file, bounded at `limit` functions.
+///
+/// The same tree-sitter parse rules as [`parse_file`] are used: a function's metric is its
+/// line span and cyclomatic complexity (1 + branch points in its body, nested functions
+/// excluded).
+#[must_use]
+pub fn function_metrics(path: &str, text: &str, limit: usize) -> Vec<FunctionMetric> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Some(lang) = language_for(path) else {
+        return Vec::new();
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&ts_language(lang)).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(text, None) else {
+        return Vec::new();
+    };
+    let source = text.as_bytes();
+    let mut metrics = Vec::new();
+    collect_metrics(tree.root_node(), lang, source, path, limit, &mut metrics);
+    metrics
+}
+
+fn collect_metrics(
+    node: Node<'_>,
+    lang: Lang,
+    source: &[u8],
+    path: &str,
+    limit: usize,
+    metrics: &mut Vec<FunctionMetric>,
+) {
+    if metrics.len() >= limit {
+        return;
+    }
+    if is_function_node(lang, node.kind()) {
+        let start_line = u32::try_from(node.start_position().row + 1).unwrap_or(u32::MAX);
+        let end_line = u32::try_from(node.end_position().row + 1).unwrap_or(u32::MAX);
+        metrics.push(FunctionMetric {
+            path: path.to_owned(),
+            name: function_name(lang, node, source),
+            kind: function_kind(lang, node).to_owned(),
+            start_line,
+            end_line,
+            lines: end_line.saturating_sub(start_line).saturating_add(1),
+            complexity: 1u32.saturating_add(branch_count(node, lang, source)),
+        });
+        return;
+    }
+    for index in 0..node.named_child_count() {
+        if metrics.len() >= limit {
+            return;
+        }
+        if let Some(child) = node.named_child(index) {
+            collect_metrics(child, lang, source, path, limit, metrics);
+        }
     }
 }
 
@@ -278,10 +870,14 @@ fn collapse(text: &str) -> String {
 }
 
 fn truncate_signature(line: &str) -> String {
-    if line.len() <= MAX_SIGNATURE_BYTES {
+    truncate_line(line, MAX_SIGNATURE_BYTES)
+}
+
+fn truncate_line(line: &str, limit: usize) -> String {
+    if line.len() <= limit {
         return line.to_owned();
     }
-    let mut cut = MAX_SIGNATURE_BYTES;
+    let mut cut = limit;
     while cut > 0 && !line.is_char_boundary(cut) {
         cut -= 1;
     }
@@ -354,16 +950,198 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_and_malformed_input_is_bounded() {
+    fn javascript_and_typescript_outline_definitions_and_imports() {
+        let js = "import x from './x';\nexport function greet(name) {\n  return name;\n}\nclass Box {\n  get() { return 1; }\n}\nconst arrow = (a) => a + 1;\n";
         let mut outline = Outline::default();
-        parse_file("data.json", "{}", &mut outline);
+        parse_file("web/app.js", js, &mut outline);
+        let names: Vec<(&str, &str)> = outline
+            .symbols
+            .iter()
+            .map(|symbol| (symbol.name.as_str(), symbol.kind.as_str()))
+            .collect();
+        assert!(names.contains(&("greet", "function")), "{names:?}");
+        assert!(names.contains(&("Box", "class")), "{names:?}");
+        assert!(names.contains(&("get", "method")), "{names:?}");
+        assert!(names.contains(&("arrow", "function")), "{names:?}");
+        assert_eq!(outline.imports[0].imports.len(), 1);
+
+        let ts = "import { A } from './a';\ninterface Shape {\n  area(): number;\n}\ntype Flag = boolean;\nenum Color { Red }\nexport class Circle implements Shape {\n  area(): number { return 1; }\n}\n";
+        let mut outline = Outline::default();
+        parse_file("web/app.ts", ts, &mut outline);
+        let names: Vec<(&str, &str)> = outline
+            .symbols
+            .iter()
+            .map(|symbol| (symbol.name.as_str(), symbol.kind.as_str()))
+            .collect();
+        assert!(names.contains(&("Shape", "interface")), "{names:?}");
+        assert!(names.contains(&("Flag", "type")), "{names:?}");
+        assert!(names.contains(&("Color", "enum")), "{names:?}");
+        assert!(names.contains(&("Circle", "class")), "{names:?}");
+        assert!(names.contains(&("area", "method")), "{names:?}");
+    }
+
+    #[test]
+    fn go_outline_lists_functions_methods_types_and_imports() {
+        let source = "package main\n\nimport (\n\t\"fmt\"\n)\n\ntype Server struct {\n\taddr string\n}\n\nfunc New() *Server {\n\treturn &Server{}\n}\n\nfunc (s *Server) Run() error {\n\tfmt.Println(s.addr)\n\treturn nil\n}\n";
+        let mut outline = Outline::default();
+        parse_file("cmd/main.go", source, &mut outline);
+        let names: Vec<(&str, &str, Option<&str>)> = outline
+            .symbols
+            .iter()
+            .map(|symbol| {
+                (
+                    symbol.name.as_str(),
+                    symbol.kind.as_str(),
+                    symbol.parent.as_deref(),
+                )
+            })
+            .collect();
+        assert!(names.contains(&("Server", "struct", None)), "{names:?}");
+        assert!(names.contains(&("New", "function", None)), "{names:?}");
+        assert!(
+            names.contains(&("Run", "method", Some("Server"))),
+            "{names:?}"
+        );
+        assert_eq!(outline.imports[0].imports.len(), 1);
+        assert!(outline.imports[0].imports[0].contains("fmt"));
+    }
+
+    #[test]
+    fn c_and_cpp_outline_functions_types_imports_and_methods() {
+        let c = "#include <stdio.h>\n\nstruct Point {\n  int x;\n};\n\nint add(int a, int b) {\n  if (a > b) {\n    return a;\n  }\n  return a + b;\n}\n";
+        let mut outline = Outline::default();
+        parse_file("src/math.c", c, &mut outline);
+        let names: Vec<(&str, &str)> = outline
+            .symbols
+            .iter()
+            .map(|symbol| (symbol.name.as_str(), symbol.kind.as_str()))
+            .collect();
+        assert!(names.contains(&("Point", "struct")), "{names:?}");
+        assert!(names.contains(&("add", "function")), "{names:?}");
+        assert_eq!(outline.imports[0].imports.len(), 1);
+
+        let cpp = "#include <vector>\nnamespace app {\nclass Greeter {\npublic:\n  int greet(int x) { return x; }\n};\nint helper(int x) {\n  return x + 1;\n}\n}\n";
+        let mut outline = Outline::default();
+        parse_file("src/greet.cpp", cpp, &mut outline);
+        let names: Vec<(&str, &str, Option<&str>)> = outline
+            .symbols
+            .iter()
+            .map(|symbol| {
+                (
+                    symbol.name.as_str(),
+                    symbol.kind.as_str(),
+                    symbol.parent.as_deref(),
+                )
+            })
+            .collect();
+        assert!(names.contains(&("app", "namespace", None)), "{names:?}");
+        assert!(
+            names.contains(&("Greeter", "class", Some("app"))),
+            "{names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|(name, kind, _)| *name == "helper" && *kind == "function"),
+            "{names:?}"
+        );
+        assert_eq!(outline.imports[0].imports.len(), 1);
+    }
+
+    #[test]
+    fn symbol_and_import_caps_are_aggregate_across_files() {
+        use std::fmt::Write as _;
+        let mut outline = Outline::default();
+        let source = "pub fn a() {}\npub fn b() {}\n";
+        // Per-file cap first, then the aggregate cap across files, then a file past it.
+        let filler = (0..MAX_SYMBOLS_PER_FILE).fold(String::new(), |mut out, index| {
+            let _ = writeln!(out, "pub fn f{index}() {{}}");
+            out
+        });
+        parse_file("src/fill.rs", &filler, &mut outline);
+        assert_eq!(outline.symbols.len(), MAX_SYMBOLS_PER_FILE);
+        assert!(!outline.truncated);
+        parse_file("src/fill2.rs", &filler, &mut outline);
+        assert_eq!(outline.symbols.len(), MAX_SYMBOLS);
+        assert!(!outline.truncated);
+        parse_file("src/more.rs", source, &mut outline);
+        assert_eq!(outline.symbols.len(), MAX_SYMBOLS);
+        assert!(outline.truncated, "the aggregate cap must mark truncation");
+
+        // Import cap across two files.
+        let mut outline = Outline::default();
+        let imports = "use a::b;\n".repeat(MAX_IMPORTS);
+        parse_file("src/one.rs", &imports, &mut outline);
+        parse_file("src/two.rs", "use c::d;\n", &mut outline);
+        let total: usize = outline.imports.iter().map(|file| file.imports.len()).sum();
+        assert_eq!(total, MAX_IMPORTS);
+        assert!(outline.truncated);
+    }
+
+    #[test]
+    fn unsupported_languages_name_themselves() {
+        let mut outline = Outline::default();
+        parse_file("README.md", "# hi\n", &mut outline);
         assert_eq!(outline.files_skipped, 1);
         assert_eq!(outline.symbols.len(), 0);
+        assert_eq!(outline.unsupported.len(), 1);
+        assert_eq!(outline.unsupported[0].language, "Markdown");
+        parse_file("app.rb", "def x; end\n", &mut outline);
+        assert_eq!(outline.unsupported[1].language, "Ruby");
         assert!(!supports_path("README.md"));
         assert!(supports_path("x.rs"));
         assert!(supports_path("x.py"));
+        assert!(supports_path("x.ts"));
+        assert!(supports_path("x.go"));
+        assert!(supports_path("x.cpp"));
         // Malformed Python still parses as a best-effort tree; it never panics.
         parse_file("broken.py", "def (:\n class", &mut outline);
         assert_eq!(outline.files_parsed, 1);
+    }
+
+    #[test]
+    fn complexity_counts_branches_and_is_bounded() {
+        let source = "fn simple() -> i32 { 1 }\nfn branchy(x: i32) -> i32 {\n    if x > 0 && x < 10 {\n        x\n    } else {\n        for _ in 0..x {\n            let _ = x;\n        }\n        0\n    }\n}\n";
+        let metrics = function_metrics("src/lib.rs", source, 10);
+        assert_eq!(metrics.len(), 2);
+        let branchy = metrics
+            .iter()
+            .find(|metric| metric.name == "branchy")
+            .unwrap();
+        assert!(branchy.complexity >= 4, "{branchy:?}");
+        assert!(branchy.lines >= 8);
+        let bounded = function_metrics("src/lib.rs", source, 1);
+        assert_eq!(bounded.len(), 1);
+        // Python/JS/Go/C all yield metrics through the same parser layer.
+        for (path, text, name) in [
+            (
+                "a.py",
+                "def f(x):\n    if x:\n        return 1\n    return 0\n",
+                "f",
+            ),
+            (
+                "a.ts",
+                "function f(x) { if (x) { return 1; } return 0; }\n",
+                "f",
+            ),
+            (
+                "a.go",
+                "package main\nfunc f(x int) int {\n if x > 0 { return 1 }\n return 0\n}\n",
+                "f",
+            ),
+            (
+                "a.c",
+                "int f(int x) {\n if (x > 0) { return 1; }\n return 0;\n}\n",
+                "f",
+            ),
+        ] {
+            let metrics = function_metrics(path, text, 10);
+            assert!(
+                metrics
+                    .iter()
+                    .any(|metric| metric.name == name && metric.complexity >= 2),
+                "{path}: {metrics:?}"
+            );
+        }
     }
 }

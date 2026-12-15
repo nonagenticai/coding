@@ -128,11 +128,30 @@ fn collect_worktree(root: &Path, head: Option<String>) -> Result<Tree, PackError
         let Ok(metadata) = std::fs::symlink_metadata(&full) else {
             continue;
         };
+        if metadata.file_type().is_symlink() {
+            let target = std::fs::read_link(&full)
+                .map_err(|err| PackError::Io(format!("cannot read symlink {path}: {err}")))?;
+            let Some(target) = target.to_str() else {
+                skipped_irregular.push(path);
+                continue;
+            };
+            if !crate::workspace::safe_symlink_target(&path, target) {
+                skipped_irregular.push(path);
+                continue;
+            }
+            files.push(PackFile {
+                path,
+                data: target.as_bytes().to_vec(),
+                executable: false,
+                symlink: true,
+            });
+            continue;
+        }
         if !metadata.file_type().is_file() {
             skipped_irregular.push(path);
             continue;
         }
-        if metadata.len() > MAX_FILE_BYTES {
+        if !crate::limits::file_fits(metadata.len()) {
             return Err(PackError::Usage(format!(
                 "{path} is {} bytes, over the {MAX_FILE_BYTES}-byte per-file cap",
                 metadata.len()
@@ -145,6 +164,7 @@ fn collect_worktree(root: &Path, head: Option<String>) -> Result<Tree, PackError
             path,
             data,
             executable,
+            symlink: false,
         });
     }
     if files.is_empty() {
@@ -207,38 +227,42 @@ fn build_from_entries(
 ) -> Result<Tree, PackError> {
     let mut skipped_secrets = Vec::new();
     let mut skipped_irregular = Vec::new();
-    let mut wanted: Vec<(String, bool, String)> = Vec::new();
+    let mut wanted: Vec<(String, bool, bool, String)> = Vec::new();
     for (mode, sha, path) in entries {
-        // 100644/100755 are regular files; 120000 is a symlink and 160000 a submodule. Neither
-        // can be checked as source, and the archive must not turn a symlink into a regular file
-        // silently.
-        if mode != "100644" && mode != "100755" {
-            skipped_irregular.push(path);
-            continue;
-        }
+        // 100644/100755 are regular files; 120000 is a symlink (target text, git mode 120000);
+        // 160000 is a submodule. Anything else is not carried by a source tree.
+        let (executable, symlink) = match mode.as_str() {
+            "100644" => (false, false),
+            "100755" => (true, false),
+            "120000" => (false, true),
+            _ => {
+                skipped_irregular.push(path);
+                continue;
+            }
+        };
         if is_secret_shaped(&path) {
             skipped_secrets.push(path);
             continue;
         }
-        wanted.push((path, mode == "100755", sha));
+        wanted.push((path, executable, symlink, sha));
     }
     if wanted.is_empty() {
         return Err(PackError::Usage(format!("{what} has no files to check")));
     }
-    let shas: Vec<String> = wanted.iter().map(|(_, _, sha)| sha.clone()).collect();
+    let shas: Vec<String> = wanted.iter().map(|(_, _, _, sha)| sha.clone()).collect();
     // Two files with identical content are one git blob. Counting first keeps the move below
     // correct for them: a blob one file uses is moved out (no second copy), a shared one is
     // copied for every file that needs it.
     let mut seen: HashSet<String> = HashSet::with_capacity(wanted.len());
     let mut shared: HashSet<String> = HashSet::new();
-    for (_, _, sha) in &wanted {
+    for (_, _, _, sha) in &wanted {
         if !seen.insert(sha.clone()) {
             shared.insert(sha.clone());
         }
     }
     let mut blobs = read_blobs(root, shas)?;
     let mut files = Vec::with_capacity(wanted.len());
-    for (path, executable, sha) in wanted {
+    for (path, executable, symlink, sha) in wanted {
         // Move each blob out of the map rather than cloning it: the map holds the only other
         // copy, so cloning made a tree resident twice over — measured on a 942-file tree, 137 MiB
         // of peak RSS against 79 MiB when the blob is moved.
@@ -252,17 +276,35 @@ fn build_from_entries(
                 "git could not read the blob for {path}"
             )));
         };
-        if data.len() as u64 > MAX_FILE_BYTES {
+        if !crate::limits::file_fits(u64::try_from(data.len()).unwrap_or(u64::MAX)) {
             return Err(PackError::Usage(format!(
                 "{path} is {} bytes, over the {MAX_FILE_BYTES}-byte per-file cap",
                 data.len()
             )));
         }
-        files.push(PackFile {
-            path,
-            data,
-            executable,
-        });
+        if symlink {
+            let Some(target) = std::str::from_utf8(&data).ok() else {
+                skipped_irregular.push(path);
+                continue;
+            };
+            if !crate::workspace::safe_symlink_target(&path, target) {
+                skipped_irregular.push(path);
+                continue;
+            }
+            files.push(PackFile {
+                path,
+                data,
+                executable: false,
+                symlink: true,
+            });
+        } else {
+            files.push(PackFile {
+                path,
+                data,
+                executable,
+                symlink: false,
+            });
+        }
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(Tree {
@@ -583,7 +625,14 @@ mod tests {
             "the caller must be told what was left out: {:?}",
             tree.skipped_secrets
         );
-        assert!(tree.skipped_irregular.contains(&"link.rs".to_owned()));
+        let link = tree
+            .files
+            .iter()
+            .find(|file| file.path == "link.rs")
+            .expect("an in-tree relative symlink is a link entry");
+        assert!(link.symlink);
+        assert_eq!(link.data, b"src/main.rs");
+        assert!(!link.executable);
         assert_eq!(tree.head.as_deref().map(str::len), Some(40));
         assert!(tree.dirty, "a new untracked file makes the tree dirty");
         let blob = pack(&tree).expect("pack");
@@ -684,6 +733,48 @@ mod tests {
                 .contains(&"certs/server.pem".to_owned())
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_mode_symlink_is_collected_as_a_link_entry() {
+        let dir = scratch_repo("symlink-mode");
+        std::os::unix::fs::symlink("src/main.rs", dir.join("link.rs")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", dir.join("escape")).unwrap();
+        git(&dir, &["add", "link.rs", "escape"]);
+        git(
+            &dir,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "links",
+            ],
+        );
+        for snapshot in [Snapshot::Index, Snapshot::Head] {
+            let tree = collect(&dir, snapshot).expect("collect");
+            let link = tree
+                .files
+                .iter()
+                .find(|file| file.path == "link.rs")
+                .expect("mode 120000 entry is packed");
+            assert!(link.symlink);
+            assert_eq!(link.data, b"src/main.rs");
+            assert!(!link.executable);
+            assert!(
+                !tree.files.iter().any(|file| file.path == "escape"),
+                "an escaping symlink must be skipped, not followed"
+            );
+            assert!(
+                tree.skipped_irregular.contains(&"escape".to_owned()),
+                "{:?}",
+                tree.skipped_irregular
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

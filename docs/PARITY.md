@@ -150,9 +150,10 @@ single document (PR #59).
 
 Tree-sitter static analysis across 8 languages (`/api/analysis/*` 6 sub-routers, `/api/analysis/graphs/*`,
 `/api/analysis/visualization/*`, `/api/bug-hunter/*`, `/api/quality/*` + WS). **Absent except**
-`analyze` (clippy / ruff-S / semgrep community rules). **Drop** — the tree-sitter engine, clone
-detection, contract scanning, bug hunts and quality history were the code-graph product's engine;
-no estate consumer.
+`analyze` (bounded `structure`/`complexity`/`dependency`/`quality`/`hunts` families) and the
+workspace tree-sitter symbol outline (Rust, Python, JS/TS, Go, C/C++). **Drop** — the code-graph
+engine, clone detection, contract scanning, bug hunts and quality history were the retired
+product's engine; no estate consumer.
 
 ### coding-ai (port 8690)
 
@@ -242,6 +243,13 @@ The report above is the point-in-time audit; this section records what has since
 Additional agent-facing gaps closed after the report: the mutating `format` and `lock` kinds returning
 changed files gzip+base64 (#66), `input.options.test_filter` for targeted runs (#67), and the split
 `CODING_SOURCE_REPOS` / `CODING_OUTPUT_REPOS` allowlists with `owner/*` patterns (#65).
+The bounded `command` kind (lane `lane/command-kind`) closes the codegen/migration gap without a
+shell: a compiled-in toolchain/subcommand allowlist, direct argv exec, argument/output caps,
+lazy throwaway Postgres/Redis and gzip+base64 changed files — not arbitrary shell execution.
+
+The workspace surface also has one shared limits table (`src/limits.rs`), per-entry import that
+reports `skipped: [{path, reason, size}]`, safe relative symlink link entries (git mode `120000`)
+with escaping links skipped, base64 binary reads and chunked `POST /api/workspaces/blob`.
 
 ## Method / evidence
 
