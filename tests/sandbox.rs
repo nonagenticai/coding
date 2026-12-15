@@ -931,6 +931,89 @@ async fn every_named_upload_source_is_prepared_with_its_own_capability() {
 // The report kinds are refused before a Pod unless the image implements them
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// A mutating job carries a per-job artifact upload capability in its Pod spec, minted by the
+/// worker and stored for the upload route.
+#[tokio::test]
+async fn a_mutating_job_carries_its_artifact_upload_capability() {
+    let url = std::env::var("TEST_DATABASE_URL")
+        .expect("TEST_DATABASE_URL must point at a real Postgres 18: this test never skips");
+    let pool = coding::db::connect(&url)
+        .await
+        .expect("connect TEST_DATABASE_URL");
+    coding::db::migrate(&pool).await.expect("migrate");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let tenant = format!("sandbox-files-{}-{nanos}", std::process::id());
+    let input = json!({"source": {"kind": "inline", "files": [
+        {"path": "Cargo.toml", "text": "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n"}
+    ]}});
+    let job = coding::store::create_job(
+        &pool,
+        &tenant,
+        JobKind::Format,
+        None,
+        &input,
+        None,
+        60,
+        "test-hash",
+    )
+    .await
+    .expect("job");
+    let stub = stub(StubInner {
+        pod: Some(json!({ "status": { "phase": "Succeeded" } })),
+        log:
+            "{\"coding_result\":{\"status\":\"succeeded\",\"summary\":\"1 of 1 checks passed\"}}\n"
+                .to_owned(),
+        ..Default::default()
+    });
+    let sandbox = sandbox_for(&stub).await;
+    let mut claim = claim(&job.id, JobKind::Format, 60);
+    claim.tenant_id = tenant.clone();
+    claim.input = input;
+    let result = execute_sandbox(
+        &sandbox,
+        &pool,
+        Some("http://coding.example.test:8687"),
+        None,
+        claim,
+    )
+    .await
+    .expect("the stub pod succeeds");
+    assert_eq!(result["status"], "succeeded");
+
+    let created = stub.inner.lock().expect("stub lock").created.clone();
+    let spec_text = created[0]["spec"]["containers"][0]["env"][0]["value"]
+        .as_str()
+        .expect("the spec rides in CODING_JOB_SPEC");
+    let spec: Value = serde_json::from_str(spec_text).expect("spec json");
+    let upload = &spec["files_upload"];
+    assert_eq!(
+        upload["url"],
+        "http://coding.example.test:8687/api/jobs/files/upload"
+    );
+    let token = upload["token"].as_str().expect("upload token");
+    assert!(
+        token.len() >= 16 && token.chars().all(|c| c.is_ascii_hexdigit()),
+        "the capability token is hex: {token}"
+    );
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT token FROM job_file_tokens WHERE job_id = $1::uuid")
+            .bind(&job.id)
+            .fetch_optional(&pool)
+            .await
+            .expect("token query");
+    assert_eq!(stored.as_deref(), Some(token));
+
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    pool.close().await;
+}
+
 /// `test_filter` is refused before any Pod unless the image understands it.
 #[tokio::test]
 async fn test_filter_is_refused_before_any_pod_when_the_image_lacks_it() {

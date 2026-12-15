@@ -735,7 +735,30 @@ pub async fn execute_sandbox(
     // `evaluate` runs a runnable plan (default `check`, or `test`/`lint`/`build` when asked) for
     // every slice in the Pod; the runner never sees the `evaluate` object or a workspace source.
     let spec_kind = prepared.kind.unwrap_or(claim.kind);
-    let spec = json!({
+    let files_upload = if needs_files_transport(spec_kind, &prepared.input) {
+        match api_url {
+            Some(base) => {
+                let ttl = claim.timeout_seconds.saturating_add(300).clamp(60, 90_000);
+                let token = store::mint_job_files_token(pool, &claim.tenant_id, &claim.id, ttl)
+                    .await
+                    .map_err(app_to_job)?
+                    .ok_or_else(|| {
+                        invalid_spec(format!(
+                            "job {} has no row for an artifact upload token",
+                            claim.id
+                        ))
+                    })?;
+                Some(json!({
+                    "url": format!("{}/api/jobs/files/upload", base.trim_end_matches('/')),
+                    "token": token,
+                }))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let mut spec = json!({
         "job_id": &claim.id,
         "tenant_id": &claim.tenant_id,
         "kind": spec_kind.as_str(),
@@ -749,6 +772,9 @@ pub async fn execute_sandbox(
             .saturating_sub(RUNNER_DEADLINE_MARGIN_SECONDS)
             .max(1),
     });
+    if let Some(upload) = files_upload {
+        spec["files_upload"] = upload;
+    }
 
     let pod = sandbox
         .create_run(&claim.id, &claim.tenant_id, spec_kind, &spec)
@@ -766,6 +792,18 @@ pub async fn execute_sandbox(
         );
     }
     Ok(attach_prepared(outcome?, &prepared))
+}
+
+/// Whether this job kind can return changed files and therefore needs an artifact upload
+/// capability in its Pod spec.
+fn needs_files_transport(kind: JobKind, input: &Value) -> bool {
+    matches!(kind, JobKind::Format | JobKind::Lock)
+        || (kind == JobKind::DependencyUpgrade
+            && input
+                .get("upgrade")
+                .and_then(|upgrade| upgrade.get("apply"))
+                .and_then(Value::as_bool)
+                == Some(true))
 }
 
 /// Add the worker's workspace usage (and, for `evaluate`, the trial diff and outcomes) to the
