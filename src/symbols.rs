@@ -1053,12 +1053,15 @@ mod tests {
         use std::fmt::Write as _;
         let mut outline = Outline::default();
         let source = "pub fn a() {}\npub fn b() {}\n";
-        // Fill the symbol cap with one file, then a second file adds none past it.
-        let filler = (0..MAX_SYMBOLS).fold(String::new(), |mut out, index| {
+        // Per-file cap first, then the aggregate cap across files, then a file past it.
+        let filler = (0..MAX_SYMBOLS_PER_FILE).fold(String::new(), |mut out, index| {
             let _ = writeln!(out, "pub fn f{index}() {{}}");
             out
         });
         parse_file("src/fill.rs", &filler, &mut outline);
+        assert_eq!(outline.symbols.len(), MAX_SYMBOLS_PER_FILE);
+        assert!(!outline.truncated);
+        parse_file("src/fill2.rs", &filler, &mut outline);
         assert_eq!(outline.symbols.len(), MAX_SYMBOLS);
         assert!(!outline.truncated);
         parse_file("src/more.rs", source, &mut outline);
