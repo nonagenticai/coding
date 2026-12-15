@@ -10,6 +10,7 @@ pub mod db;
 pub mod deliver;
 pub mod domain;
 pub mod error;
+pub mod github;
 pub mod github_app;
 pub mod parity;
 pub mod read;

@@ -43,6 +43,7 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
   rather than reporting an empty "current" when
   the lookup could not run), `sbom` (a `CycloneDX` catalog of the materialised tree by syft) and
   `image_scan` (trivy over the container image reference in `input.image`; it carries no tree).
+- `github`: worker-side (no Pod) PR feedback loop. `input.github {operation, repo, number?, ref?, base?, body?, page?, per_page?}`: reads `pr_state`, `pr_checks`, `pr_files`, `pr_comments`, `issue`, `issue_comments`, `branch`, `compare` (repo on `CODING_SOURCE_REPOS`) and comments `pr_comment`, `issue_comment` (repo on `CODING_OUTPUT_REPOS`). Lists are capped at 100 items with `next`. A comment carries a hidden `<!-- coding-job:<id> -->` marker so a lease retry returns the existing comment instead of posting twice. No merge/fork/branch write exists.
 - `input.options.test_filter`: restrict a `test`/`check` run to matching tests (nextest `-E`
   expression for Rust, pytest `-k` expression for Python; Rust doctests are skipped); gated on the
   runner image's `CODING_RUNNER_TEST_FILTER` flag.

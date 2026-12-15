@@ -160,6 +160,8 @@ pub fn sandbox_executor(
             // reads the repository with the installation token, no Pod and no source tree.
             if claim.kind == crate::domain::JobKind::GithubOp {
                 crate::deliver::execute(&pool, github_app.as_deref(), claim).await
+            } else if claim.kind == crate::domain::JobKind::Github {
+                crate::github::execute(github_app.as_deref(), claim).await
             } else if matches!(
                 claim.kind,
                 crate::domain::JobKind::RepoTree | crate::domain::JobKind::RepoFile
