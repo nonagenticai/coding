@@ -238,11 +238,6 @@ async fn deliver_one(
     }
     let mut files = collect_files(&subdir)?;
     files.retain(|file| filter.matches(&file.relative));
-    if files.is_empty() {
-        return Err(invalid(
-            "the output tree has no files after include/exclude filtering".to_owned(),
-        ));
-    }
     let max_files = if context.workspace_source {
         MAX_DELIVER_WORKSPACE_FILES
     } else {
@@ -496,6 +491,11 @@ async fn deliver_one(
         kept_bytes = total_bytes;
         files = kept;
     } else {
+        if files.is_empty() {
+            return Err(invalid(
+                "the output tree has no files after include/exclude filtering".to_owned(),
+            ));
+        }
         kept_count = files.len();
         let mut total_bytes = 0u64;
         for file in &files {
