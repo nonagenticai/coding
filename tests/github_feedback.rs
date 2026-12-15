@@ -282,7 +282,7 @@ async fn a_sandbox_owner_read_uses_the_public_app_token() {
     let stub = Stub::default();
     let api = serve(stub.clone()).await;
     let app = GitHubApp::with_signer("1", "2", "http://127.0.0.1:1", |_| Ok(vec![1u8; 256]))
-        .with_public_signer(&["conveyor-coding"], "5029921", "170529260", &api, |_| {
+        .with_public_signer(&["read"], "5029921", "170529260", &api, |_| {
             Ok(vec![1u8; 256])
         });
     let out = execute_with_allowlist(
