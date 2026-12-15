@@ -16,8 +16,12 @@ use utoipa::ToSchema;
 
 /// The most symbols one request returns (aggregate across all files).
 pub const MAX_SYMBOLS: usize = 2_000;
+/// The most symbols one file contributes.
+pub const MAX_SYMBOLS_PER_FILE: usize = 1_000;
 /// The most import statements one request returns (aggregate across all files).
 pub const MAX_IMPORTS: usize = 2_000;
+/// The longest import entry one file carries.
+pub const MAX_IMPORT_BYTES: usize = 500;
 /// The longest signature line a symbol carries.
 pub const MAX_SIGNATURE_BYTES: usize = 200;
 /// The most files one request parses.
@@ -204,7 +208,9 @@ pub fn parse_file(path: &str, text: &str, outline: &mut Outline) {
         return;
     };
     outline.files_parsed += 1;
-    let max_symbols = MAX_SYMBOLS.saturating_sub(outline.symbols.len());
+    let max_symbols = MAX_SYMBOLS
+        .saturating_sub(outline.symbols.len())
+        .min(MAX_SYMBOLS_PER_FILE);
     let max_imports = MAX_IMPORTS.saturating_sub(import_count(outline));
     let mut ctx = Walk {
         source: text.as_bytes(),
@@ -593,7 +599,9 @@ impl Walk<'_> {
             return;
         }
         if let Ok(text) = node.utf8_text(self.source) {
-            self.imports.push(collapse(text));
+            let collapsed = collapse(text);
+            self.imports
+                .push(truncate_line(&collapsed, MAX_IMPORT_BYTES));
         }
     }
 
@@ -862,10 +870,14 @@ fn collapse(text: &str) -> String {
 }
 
 fn truncate_signature(line: &str) -> String {
-    if line.len() <= MAX_SIGNATURE_BYTES {
+    truncate_line(line, MAX_SIGNATURE_BYTES)
+}
+
+fn truncate_line(line: &str, limit: usize) -> String {
+    if line.len() <= limit {
         return line.to_owned();
     }
-    let mut cut = MAX_SIGNATURE_BYTES;
+    let mut cut = limit;
     while cut > 0 && !line.is_char_boundary(cut) {
         cut -= 1;
     }

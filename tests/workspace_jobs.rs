@@ -99,7 +99,7 @@ fn fast_settings() -> WorkerSettings {
 }
 
 async fn enqueue(pool: &PgPool, kind: JobKind, input: Value) -> String {
-    store::create_job(pool, TENANT, kind, None, &input, None, 60)
+    store::create_job(pool, TENANT, kind, None, &input, None, 60, "test-hash")
         .await
         .expect("enqueue job")
         .id
@@ -382,6 +382,226 @@ async fn evaluate_trials_edits_without_mutating_the_workspace() {
     db.finish().await;
 }
 
+#[allow(clippy::too_many_lines)] // reason: accept/stale matrix for check and evaluate revision pins.
+#[tokio::test]
+async fn workspace_source_revision_pin_accepts_current_and_refuses_stale() {
+    let db = TestDb::new().await;
+    let ws_tree = tree(&[
+        ("Cargo.toml", "[package]\nname = \"x\"\n"),
+        ("src/lib.rs", "pub fn f() -> i32 { 1 }\n"),
+    ]);
+    let base = NewWorkspaceBase {
+        kind: "empty",
+        repo: None,
+        git_ref: None,
+        commit: None,
+    };
+    let workspace = workspace_store::create(&db.pool, TENANT, None, base, &ws_tree)
+        .await
+        .expect("create workspace");
+    let (_, _) = workspace_store::apply(
+        &db.pool,
+        TENANT,
+        &workspace.id,
+        Some(1),
+        &[EditOp::Write {
+            path: "src/lib.rs".to_owned(),
+            text: Some("pub fn f() -> i32 { 7 }\n".to_owned()),
+            base64: None,
+            encoding: None,
+            executable: None,
+        }],
+    )
+    .await
+    .expect("apply");
+    // The workspace is now at revision 2.
+
+    // A check pinned to the current revision succeeds and snapshots exactly revision 2.
+    let stub_ok = succeeded_stub();
+    let sandbox = sandbox_for(&stub_ok).await;
+    let executor = worker::sandbox_executor(
+        sandbox,
+        db.pool.clone(),
+        Some("http://api.test".to_owned()),
+        None,
+    );
+    let ok_id = enqueue(
+        &db.pool,
+        JobKind::Check,
+        json!({"source": {"kind": "workspace", "id": workspace.id, "revision": 2}}),
+    )
+    .await;
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    let (status, result) = wait_terminal(&db.pool, &ok_id, Duration::from_secs(15)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert_eq!(status, "succeeded", "{result:?}");
+    let result = result.expect("result");
+    assert_eq!(result["workspaces"][0]["id"], workspace.id);
+    assert_eq!(result["workspaces"][0]["revision"], 2);
+    let spec = first_pod_spec(&stub_ok);
+    let source_id = spec["input"]["source"]["id"].as_str().expect("source id");
+    let blob = store::source_blob(
+        &db.pool,
+        source_id,
+        spec["input"]["source"]["token"]
+            .as_str()
+            .expect("source token"),
+    )
+    .await
+    .expect("read snapshot")
+    .expect("snapshot exists");
+    let entries = coding::source_archive::read_entries(&blob).expect("valid snapshot");
+    let lib = entries
+        .iter()
+        .find(|entry| entry.path == "src/lib.rs")
+        .expect("lib.rs");
+    assert_eq!(lib.data, b"pub fn f() -> i32 { 7 }\n");
+
+    // A stale check pin fails with revision_conflict and creates no Pod.
+    let stub_stale = succeeded_stub();
+    let sandbox = sandbox_for(&stub_stale).await;
+    let executor = worker::sandbox_executor(
+        sandbox,
+        db.pool.clone(),
+        Some("http://api.test".to_owned()),
+        None,
+    );
+    let stale_id = enqueue(
+        &db.pool,
+        JobKind::Check,
+        json!({"source": {"kind": "workspace", "id": workspace.id, "revision": 1}}),
+    )
+    .await;
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    let (status, result) = wait_terminal(&db.pool, &stale_id, Duration::from_secs(15)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert_eq!(status, "failed", "{result:?}");
+    let error: (Option<Value>,) = sqlx::query_as("SELECT error FROM jobs WHERE id = $1::uuid")
+        .bind(&stale_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("read error");
+    let error = error.0.expect("error");
+    assert_eq!(error["code"], "revision_conflict");
+    assert_eq!(error["details"]["current_revision"], 2);
+    let created = {
+        let inner = stub_stale.inner.lock().expect("stub lock");
+        inner.created.len()
+    };
+    assert_eq!(created, 0, "a stale pin must not create a Pod");
+
+    // A stale single-source evaluate pin fails before any Pod too.
+    let stub_eval_stale = succeeded_stub();
+    let sandbox = sandbox_for(&stub_eval_stale).await;
+    let executor = worker::sandbox_executor(
+        sandbox,
+        db.pool.clone(),
+        Some("http://api.test".to_owned()),
+        None,
+    );
+    let eval_stale_id = enqueue(
+        &db.pool,
+        JobKind::Evaluate,
+        json!({
+            "source": {"kind": "workspace", "id": workspace.id, "revision": 1},
+            "evaluate": {"changes": []}
+        }),
+    )
+    .await;
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    let (status, result) = wait_terminal(&db.pool, &eval_stale_id, Duration::from_secs(15)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert_eq!(status, "failed", "{result:?}");
+    let error: (Option<Value>,) = sqlx::query_as("SELECT error FROM jobs WHERE id = $1::uuid")
+        .bind(&eval_stale_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("read error");
+    assert_eq!(error.0.expect("error")["code"], "revision_conflict");
+    let created = {
+        let inner = stub_eval_stale.inner.lock().expect("stub lock");
+        inner.created.len()
+    };
+    assert_eq!(created, 0, "a stale evaluate pin must not create a Pod");
+
+    // Multi-slice evaluate: every workspace slice's revision pin is checked.
+    let stub_multi_stale = succeeded_stub();
+    let sandbox = sandbox_for(&stub_multi_stale).await;
+    let executor = worker::sandbox_executor(
+        sandbox,
+        db.pool.clone(),
+        Some("http://api.test".to_owned()),
+        None,
+    );
+    let multi_stale_id = enqueue(
+        &db.pool,
+        JobKind::Evaluate,
+        json!({
+            "sources": [
+                {"name": "target", "profile": "rust", "source": {"kind": "workspace", "id": workspace.id, "revision": 1}},
+                {"name": "billing", "profile": "python", "root": "sources/billing", "source": {"kind": "workspace", "id": workspace.id, "revision": 1}}
+            ],
+            "evaluate": {"target": "target", "changes": []}
+        }),
+    )
+    .await;
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    let (status, result) = wait_terminal(&db.pool, &multi_stale_id, Duration::from_secs(15)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert_eq!(status, "failed", "{result:?}");
+    let error: (Option<Value>,) = sqlx::query_as("SELECT error FROM jobs WHERE id = $1::uuid")
+        .bind(&multi_stale_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("read error");
+    assert_eq!(error.0.expect("error")["code"], "revision_conflict");
+    let created = {
+        let inner = stub_multi_stale.inner.lock().expect("stub lock");
+        inner.created.len()
+    };
+    assert_eq!(created, 0, "a stale slice pin must not create a Pod");
+
+    let stub_multi_ok = succeeded_stub();
+    let sandbox = sandbox_for(&stub_multi_ok).await;
+    let executor = worker::sandbox_executor(
+        sandbox,
+        db.pool.clone(),
+        Some("http://api.test".to_owned()),
+        None,
+    );
+    let multi_ok_id = enqueue(
+        &db.pool,
+        JobKind::Evaluate,
+        json!({
+            "sources": [
+                {"name": "target", "profile": "rust", "source": {"kind": "workspace", "id": workspace.id, "revision": 2}},
+                {"name": "billing", "profile": "python", "root": "sources/billing", "source": {"kind": "workspace", "id": workspace.id, "revision": 2}}
+            ],
+            "evaluate": {"target": "target", "changes": []}
+        }),
+    )
+    .await;
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    let (status, result) = wait_terminal(&db.pool, &multi_ok_id, Duration::from_secs(15)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert_eq!(status, "succeeded", "{result:?}");
+    let result = result.expect("result");
+    assert_eq!(result["workspaces"][0]["id"], workspace.id);
+    assert_eq!(result["workspaces"][0]["revision"], 2);
+    let spec = first_pod_spec(&stub_multi_ok);
+    let sources = spec["input"]["sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0]["source"]["kind"], "upload");
+    assert_eq!(sources[1]["source"]["kind"], "upload");
+
+    db.finish().await;
+}
+
 #[test]
 fn git_blob_sha_matches_git_for_an_empty_and_a_known_file() {
     // sha1("blob 0\0") = e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 (git's empty blob).
@@ -473,5 +693,49 @@ async fn evaluate_multi_slice_runs_the_selected_kind_without_mutating() {
         .expect("snapshot");
     assert_eq!(meta.revision, 1);
     assert_eq!(current["src/lib.rs"].data, b"pub fn f() -> i32 { 1 }\n");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn reaper_keeps_multi_source_workspace_refs() {
+    let db = TestDb::new().await;
+    let workspace = workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        NewWorkspaceBase {
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
+        },
+        &Tree::new(),
+    )
+    .await
+    .expect("create workspace");
+    let input = json!({
+        "sources": [{
+            "name": "target",
+            "profile": "rust",
+            "source": {"kind": "workspace", "id": workspace.id}
+        }]
+    });
+    enqueue(&db.pool, JobKind::Test, input).await;
+    sqlx::query(
+        "UPDATE workspaces SET updated_at = now() - interval '30 days' WHERE id = $1::uuid",
+    )
+    .bind(&workspace.id)
+    .execute(&db.pool)
+    .await
+    .expect("age workspace");
+    let deleted = workspace_store::reap_expired(&db.pool, 60)
+        .await
+        .expect("reap");
+    assert_eq!(deleted, 0, "a queued multi-source job keeps its workspace");
+    assert!(
+        workspace_store::exists(&db.pool, TENANT, &workspace.id)
+            .await
+            .expect("exists")
+    );
     db.finish().await;
 }

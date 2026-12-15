@@ -27,7 +27,7 @@ use crate::workspace::{
     WorkspaceError, is_binary, validate_path,
 };
 use crate::workspace_git;
-use crate::workspace_store::{self, FileMeta, WorkspaceMeta};
+use crate::workspace_store::{self, FileMeta, WorkspaceMeta, WorkspaceRevision};
 
 /// Default number of tree entries returned.
 const DEFAULT_TREE_LIMIT: u32 = 1_000;
@@ -127,26 +127,54 @@ async fn idempotent(
             "idempotency_in_flight",
             "a request with this Idempotency-Key is still running".to_owned(),
         )),
-        workspace_store::IdempotencyState::Fresh => match run.await {
-            Ok(body) => {
-                workspace_store::idempotency_finish(
-                    &state.pool,
-                    tenant.as_str(),
-                    &key,
-                    &hash,
-                    i32::from(ok_status.as_u16()),
-                    &body,
-                )
-                .await?;
-                Ok((ok_status, Json(body)).into_response())
+        workspace_store::IdempotencyState::Fresh => {
+            // Keep the claim fresh while a long mutation is still running, so a live request is
+            // never reclaimed as stale (only a crashed one stops touching and is reclaimed).
+            let pool = state.pool.clone();
+            let beat_tenant = tenant.as_str().to_owned();
+            let beat_key = key.clone();
+            let beat_hash = hash.clone();
+            let beat = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let _ = workspace_store::idempotency_touch(
+                        &pool,
+                        &beat_tenant,
+                        &beat_key,
+                        &beat_hash,
+                    )
+                    .await;
+                }
+            });
+            let result = run.await;
+            beat.abort();
+            match result {
+                Ok(body) => {
+                    workspace_store::idempotency_finish(
+                        &state.pool,
+                        tenant.as_str(),
+                        &key,
+                        &hash,
+                        i32::from(ok_status.as_u16()),
+                        &body,
+                    )
+                    .await?;
+                    Ok((ok_status, Json(body)).into_response())
+                }
+                Err(error) => {
+                    let _ = workspace_store::idempotency_release(
+                        &state.pool,
+                        tenant.as_str(),
+                        &key,
+                        &hash,
+                    )
+                    .await;
+                    Err(error)
+                }
             }
-            Err(error) => {
-                let _ =
-                    workspace_store::idempotency_release(&state.pool, tenant.as_str(), &key, &hash)
-                        .await;
-                Err(error)
-            }
-        },
+        }
     }
 }
 
@@ -990,7 +1018,7 @@ pub async fn workspace_import(
         &value,
         StatusCode::OK,
         async {
-            let filter = PathFilter::new(None, &req.include, &req.exclude)
+            let filter = PathFilter::for_explicit(&req.include, &req.exclude)
                 .map_err(|error| ws_error(&error))?;
             let prefix = match req.prefix.as_deref() {
                 Some(prefix) if !prefix.trim_matches('/').is_empty() => {
@@ -1000,20 +1028,21 @@ pub async fn workspace_import(
                 }
                 _ => None,
             };
-            let source = match &req.from {
-                ImportSource::Upload { id } => upload_tree(&state, &tenant, id).await?,
+            let (source, git_base) = match &req.from {
+                ImportSource::Upload { id } => (upload_tree(&state, &tenant, id).await?, None),
                 ImportSource::Git { repo, git_ref } => {
-                    let (_, tree) = workspace_git::fetch_tree(
+                    let (commit, tree) = workspace_git::fetch_tree(
                         state.github_app.as_deref(),
                         &state.source_repos,
                         repo,
                         git_ref,
                     )
                     .await?;
-                    tree
+                    (tree, Some((repo.clone(), git_ref.clone(), commit)))
                 }
             };
             let mut merged = Tree::new();
+            let mut base_entries: Vec<String> = Vec::new();
             for (path, file) in &source {
                 if !filter.matches(path) {
                     continue;
@@ -1024,7 +1053,19 @@ pub async fn workspace_import(
                 };
                 validate_path(&target).map_err(|error| ws_error(&error))?;
                 merged.insert(target, file.clone());
+                base_entries.push(path.clone());
             }
+            let base_root = prefix.clone().unwrap_or_default();
+            let base =
+                git_base
+                    .as_ref()
+                    .map(|(repo, git_ref, commit)| workspace_store::ImportBase {
+                        repo,
+                        git_ref: Some(git_ref),
+                        commit,
+                        root: &base_root,
+                        entries: &base_entries,
+                    });
             let outcome = workspace_store::import(
                 &state.pool,
                 tenant.as_str(),
@@ -1032,6 +1073,7 @@ pub async fn workspace_import(
                 req.expected_revision,
                 &merged,
                 req.replace,
+                base.as_ref(),
             )
             .await?;
             serde_json::to_value(ImportResponse {
@@ -1106,9 +1148,9 @@ pub async fn workspace_list(
             format!("limit must be 1..={MAX_LIST_LIMIT}"),
         ));
     }
-    let workspaces =
+    let (workspaces, has_more) =
         workspace_store::list(&state.pool, tenant.as_str(), limit, req.after.as_deref()).await?;
-    let next = if workspaces.len() == limit as usize {
+    let next = if has_more {
         workspaces.last().map(|meta| meta.id.clone())
     } else {
         None
@@ -1191,25 +1233,32 @@ pub struct RestoreWorkspaceResponse {
     pub revision: i64,
     pub restored: usize,
     pub deleted: usize,
+    /// False when the tree already matched the target (no-op: the revision did not move).
+    pub changed: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RestoreWorkspaceRequest {
     pub id: String,
-    /// Exact paths to restore from the creation snapshot; omitted or empty restores the whole tree.
+    /// Exact paths to restore from the target snapshot; omitted or empty restores the whole tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// Refuse a stale base with `revision_conflict`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<i64>,
+    /// Revision to restore to; omitted restores the immutable creation/base snapshot (revision 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
 }
 
-/// Restore a workspace (all paths or the listed ones) to its creation snapshot.
+/// Restore a workspace (all paths or the listed ones) to a recorded revision, or to its creation
+/// snapshot when `revision` is omitted.
 ///
 /// # Errors
 ///
-/// `workspace_not_found` (404), `revision_conflict` (409), `path_invalid` (400).
+/// `workspace_not_found` (404), `revision_not_found` (404), `revision_conflict` (409),
+/// `path_invalid` (400).
 #[utoipa::path(
     post,
     path = "/api/workspaces/restore",
@@ -1219,7 +1268,7 @@ pub struct RestoreWorkspaceRequest {
     responses(
         (status = 200, description = "Workspace restored", body = RestoreWorkspaceResponse),
         (status = 400, description = "Invalid request or path"),
-        (status = 404, description = "Workspace not found"),
+        (status = 404, description = "Workspace or revision not found"),
         (status = 409, description = "Revision conflict"),
     )
 )]
@@ -1250,6 +1299,7 @@ pub async fn workspace_restore(
                     tenant.as_str(),
                     &req.id,
                     req.expected_revision,
+                    req.revision,
                     paths,
                 )
                 .await?;
@@ -1258,9 +1308,184 @@ pub async fn workspace_restore(
                     revision: outcome.revision,
                     restored: outcome.restored,
                     deleted: outcome.deleted,
+                    changed: outcome.changed,
                 })
                 .map_err(|_| {
                     AppError::Unavailable("restore response could not be serialised".to_owned())
+                })
+            },
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Revision history / checkpoint
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevisionsRequest {
+    pub id: String,
+    /// Maximum revisions to return; default 50, at most 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Return revisions strictly greater than this revision cursor (the previous page's `next`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<i64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WorkspaceRevisionsPage {
+    pub revisions: Vec<WorkspaceRevision>,
+    /// Pass as `after` for the next page; absent when this is the last page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<i64>,
+}
+
+/// List a workspace's immutable revision history in ascending revision order.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404) for an unknown or foreign workspace, `workspace_invalid` for a bad
+/// limit or cursor.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/revisions",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = RevisionsRequest,
+    responses(
+        (status = 200, description = "Revision page", body = WorkspaceRevisionsPage),
+        (status = 400, description = "Invalid limit or cursor"),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn workspace_revisions(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<RevisionsRequest>, JsonRejection>,
+) -> Result<Json<WorkspaceRevisionsPage>, AppError> {
+    let req = parse_body(payload)?;
+    let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT);
+    if limit == 0 || limit > MAX_LIST_LIMIT {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            format!("limit must be 1..={MAX_LIST_LIMIT}"),
+        ));
+    }
+    if let Some(after) = req.after
+        && after < 0
+    {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            "after must be >= 0".to_owned(),
+        ));
+    }
+    let mut revisions = workspace_store::list_revisions(
+        &state.pool,
+        tenant.as_str(),
+        &req.id,
+        limit.saturating_add(1),
+        req.after,
+    )
+    .await?;
+    let next = if revisions.len() > limit as usize {
+        revisions.truncate(limit as usize);
+        revisions.last().map(|entry| entry.revision)
+    } else {
+        None
+    };
+    Ok(Json(WorkspaceRevisionsPage { revisions, next }))
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointWorkspaceRequest {
+    pub id: String,
+    /// Revision to label; omitted labels the workspace's current revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+    /// Label to attach to the revision; `name` is accepted as an alias.
+    #[serde(default, alias = "name", skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CheckpointWorkspaceResponse {
+    pub id: String,
+    pub revision: i64,
+    pub label: String,
+    pub cause: String,
+    pub created_at: String,
+}
+
+/// Label a recorded revision (default: the current revision) without moving it.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404), `revision_not_found` (404), `workspace_invalid` (400) for a missing
+/// or invalid label.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/checkpoint",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = CheckpointWorkspaceRequest,
+    responses(
+        (status = 200, description = "Revision labelled", body = CheckpointWorkspaceResponse),
+        (status = 400, description = "Invalid label or revision"),
+        (status = 404, description = "Workspace or revision not found"),
+    )
+)]
+pub async fn workspace_checkpoint(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    headers: HeaderMap,
+    payload: Result<Json<CheckpointWorkspaceRequest>, JsonRejection>,
+) -> Response {
+    let result = async {
+        let req = parse_body(payload)?;
+        let value = request_value(&req)?;
+        idempotent(
+            &state,
+            &tenant,
+            &headers,
+            "workspace.checkpoint",
+            &value,
+            StatusCode::OK,
+            async {
+                let label = req.label.as_deref().ok_or_else(|| {
+                    AppError::coded(
+                        StatusCode::BAD_REQUEST,
+                        "workspace_invalid",
+                        "checkpoint requires a label (or name)".to_owned(),
+                    )
+                })?;
+                let entry = workspace_store::checkpoint(
+                    &state.pool,
+                    tenant.as_str(),
+                    &req.id,
+                    req.revision,
+                    label,
+                )
+                .await?;
+                serde_json::to_value(CheckpointWorkspaceResponse {
+                    id: req.id.clone(),
+                    revision: entry.revision,
+                    label: entry.label.unwrap_or_default(),
+                    cause: entry.cause,
+                    created_at: entry.created_at,
+                })
+                .map_err(|_| {
+                    AppError::Unavailable("checkpoint response could not be serialised".to_owned())
                 })
             },
         )

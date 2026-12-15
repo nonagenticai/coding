@@ -10,6 +10,7 @@ pub mod db;
 pub mod deliver;
 pub mod domain;
 pub mod error;
+pub mod github;
 pub mod github_app;
 pub mod parity;
 pub mod read;
@@ -85,9 +86,21 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::jobs::job_events))
         .routes(routes!(routes::jobs::cancel_job_by_id))
         .routes(routes!(routes::jobs::job_events_by_id))
+        .routes(routes!(routes::jobs::list_jobs))
         .routes(routes!(routes::sources::create_source))
         .routes(routes!(routes::sources::source_blob))
+        .merge(job_files_router())
         .merge(workspace_router())
+}
+
+/// The changed-file artifact routes, wrapped with a larger body limit for a runner's upload.
+fn job_files_router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(routes::jobs::job_files))
+        .routes(routes!(routes::jobs::job_files_upload))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            crate::domain::MAX_ARTIFACT_BYTES + 2 * 1024 * 1024,
+        ))
 }
 
 /// The workspace routes, wrapped with a larger body limit: an `apply` batch of edits can carry
@@ -106,6 +119,8 @@ fn workspace_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::workspaces::workspace_list))
         .routes(routes!(routes::workspaces::workspace_delete))
         .routes(routes!(routes::workspaces::workspace_restore))
+        .routes(routes!(routes::workspaces::workspace_revisions))
+        .routes(routes!(routes::workspaces::workspace_checkpoint))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
 }
 

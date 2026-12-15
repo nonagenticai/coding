@@ -13,7 +13,14 @@ One Rust crate, three faces:
 
 1. `POST /api/jobs` with `X-Tenant-Id` stores a row (tenant-scoped) and returns **202** with the
    job. Input is a closed contract (`deny_unknown_fields`): `kind`, `input`, optional
-   `timeout_seconds` (1–86400), optional `idempotency_key`.
+   `timeout_seconds` (1–86400), optional `idempotency_key`. A key deduplicates a live or
+   succeeded job and stores a request hash (reuse for a different request is `409
+   idempotency_conflict`); once a job ends non-succeeded the key may create a fresh job, and
+   keys on terminal jobs are cleared after 7 days by the reaper. `POST /api/jobs/list` lists the
+   tenant's jobs with a keyset cursor and optional `kind`/`status` filters. The 52 KiB input
+   cap applies only to inputs serialized into a Pod spec: worker-side kinds (`github_op`,
+   `repo_create`, repository reads) are exempt, and `evaluate.changes` is applied in the worker
+   and bounded separately (8 MiB).
 2. The worker claims the row, prepares every source (an uploaded archive gets a capability URL,
    token and sha256; a github.com git source gets one minted App installation token, reused from a
    per-process cache), and creates **one Pod per job** in `coding-runs`.
@@ -23,15 +30,21 @@ One Rust crate, three faces:
 4. The worker reads the result line (bounded at 192 KiB), records the verdict, deletes the Pod.
    A Pod that succeeded without a result line is `runner_failed` — never an invented pass.
 
-State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and the event log at
-`GET /api/jobs/{id}/events`; `POST /api/jobs/{id}/cancel` deletes the Pod and marks the job.
+State is always readable at `GET /api/jobs/{id}`, `POST /api/jobs/status`, `POST /api/jobs/list`,
+and the event log at `GET /api/jobs/{id}/events`; `POST /api/jobs/{id}/cancel` deletes the Pod
+and marks the job, and a worker-side kind (no Pod) has its future dropped within one 200 ms
+cancel poll.
 
 ## Contracts
 
-- `JobKind`: `test`, `lint`, `build`, `check`, `format` (`cargo fmt` / `ruff format`), `lock`
-  (re-resolve `Cargo.lock` via `cargo update` / `uv lock`) — the two mutating kinds return the
-  changed files gzip+base64 in `result.files` and mutate nothing outside their Pod; the caller
-  applies them to a workspace — `evaluate` (trial edits against a workspace, worker-side overlay
+- `JobKind`: `test`, `lint`, `build`, `check`, `command` (one bounded, allowlisted argv — see
+  below), `format` (`cargo fmt` / `ruff format`), `lock` (re-resolve `Cargo.lock` via `cargo
+  update` / `uv lock`) — the mutating kinds return changed files gzip+base64 inline in
+  `result.files` when small, or upload them to the job artifact transport (`POST
+  /api/jobs/files/upload` with a per-job capability token) and return
+  `files_artifact: {count, total_bytes}` when they exceed 64 files / 96 KiB; the caller pages them
+  through `POST /api/jobs/files` (`after`/`limit`, each item decodable by workspace apply) and
+  mutates nothing outside the Pod — `evaluate` (trial edits against a workspace, worker-side overlay
   + existing check plan), `scan`, `analyze`, `repo_create` (worker-side GitHub repo creation in
   a `CODING_CREATE_ORGS` organisation, no Pod), `github_op` (worker-side
   delivery, no Pod), `parity_openapi` (in-Pod document comparison), `crate_map` (a Python tree's
@@ -43,9 +56,12 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
   rather than reporting an empty "current" when
   the lookup could not run), `sbom` (a `CycloneDX` catalog of the materialised tree by syft) and
   `image_scan` (trivy over the container image reference in `input.image`; it carries no tree).
+- `github`: worker-side (no Pod) PR feedback loop. `input.github {operation, repo, number?, ref?, base?, body?, page?, per_page?}`: reads `pr_state`, `pr_checks`, `pr_files`, `pr_comments`, `issue`, `issue_comments`, `branch`, `compare` (repo on `CODING_SOURCE_REPOS`) and comments `pr_comment`, `issue_comment` (repo on `CODING_OUTPUT_REPOS`). Lists are capped at 100 items with `next`. A comment carries a hidden `<!-- coding-job:<id> -->` marker so a lease retry returns the existing comment instead of posting twice. No merge/fork/branch write exists.
 - `input.options.test_filter`: restrict a `test`/`check` run to matching tests (nextest `-E`
   expression for Rust, pytest `-k` expression for Python; Rust doctests are skipped); gated on the
-  runner image's `CODING_RUNNER_TEST_FILTER` flag.
+  runner image's `CODING_RUNNER_TEST_FILTER` flag. `input.options.paths` filters a mutating job's
+  returned changed files by `prefix`/`include`/`exclude`; `input.options.result_files`
+  (`inline|artifact`) keeps small results inline or forces the artifact transport.
 - `input.analyze.families`: which static-analysis families an `analyze` job runs — a bounded list
   of `structure`, `complexity`, `dependency`, `quality` and `hunts`; omitted/empty means every
   family applicable to the tree's detected ecosystem. Only `analyze` may set it; unknown, repeated
@@ -107,10 +123,45 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
 - All four are gated on the worker's runner image and refused **before a Pod exists** when the
   flag is off: `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`,
   `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN`. `format` and `lock` are gated the same way on
-  `CODING_RUNNER_MUTATE`: the result carries `files: [{path, sha256, size, encoding:"gzip+base64",
-  data}]` for every file whose bytes changed (≤ 64 files, ≤ 96 KiB compressed+encoded, else the
-  check fails `changed_files_too_large`); the ecosystem is detected from the manifest
-  (`Cargo.toml` / `pyproject.toml`), never from a lockfile the job may be creating.
+  `CODING_RUNNER_MUTATE`: small results carry `files: [{path, sha256, size,
+  encoding:"gzip+base64", data}]` inline; results over 64 files or 96 KiB compressed+encoded are
+  uploaded to the job artifact transport and returned as `files_artifact: {count, total_bytes}`.
+  The ecosystem is detected from the manifest (`Cargo.toml` / `pyproject.toml`), never from a
+  lockfile the job may be creating; Python format runs the baked `ruff` tool directly, so a
+  lockless tree formats deterministically without `uv run --frozen`.
+
+## Bounded command kind (`command`)
+
+`kind: command` carries a closed `CommandSpec` (`input.command`, only for this kind):
+
+```json
+{"argv": ["cargo", "add", "serde"], "cwd": "service", "mutates": true,
+ "services": {"postgres": true, "redis": false}, "timeout": 300}
+```
+
+- `argv` is exec'd directly — never through `sh -c` — so `;`, `|`, `$()`, backticks and newlines
+  in an argument are literal bytes of that argument. `argv[0]` must be a bare program name from
+  the compiled-in allowlist (`cargo`, `rustc`, `rustfmt`, `uv`, `ruff`, `python`/`python3`,
+  `pytest`, `node`, `bun`, `npm`, `pnpm`, `go`, `cmake`, `make`, `ctest`, `clang-format`,
+  `sqlx`); its subcommand and flags are checked by an explicit per-program rule. Shells, path
+  binaries, `publish`/`login`, interpreter `-c`/`-e` eval flags, `--git` dependency flags and any
+  argument carrying a URL or remote scheme are refused at create (`400 invalid_job_input`) and
+  again inside the Pod. Caps: 64 argv elements, 4 KiB per argument, 16 KiB total; captured
+  stdout ≤ 32 KiB and stderr ≤ 16 KiB (`stdout`/`stderr`/`stdout_truncated`/`stderr_truncated`
+  on the result).
+- The command runs on one `input.source`; `cwd` is a relative path inside that source (symlinks
+  that leave the tree are refused). `timeout` bounds the command (`1..=86400` seconds), capped by
+  the job deadline; a timeout reports `status: timeout`, SIGTERM reports `cancelled`.
+- `services.postgres` / `services.redis` start the existing lazy throwaway PostgreSQL 19 /
+  Redis immediately before the command and export `TEST_DATABASE_URL` + `DATABASE_URL` (Postgres)
+  and `TEST_REDIS_URL`, `REDIS_URL`, `REDIS_HOST`, `REDIS_PORT` (Redis) to that child only. No
+  extra credentials are placed in the Pod manifest; it keeps the same Restricted-PSS isolation
+  as every other kind. `sqlx` is refused `--database-url` so it uses the exported throwaway DSN.
+- `mutates: true` snapshots the source tree before/after and returns changed files in the
+  existing gzip+base64 `result.files` contract (≤ 64 files, ≤ 96 KiB encoded; deletions/overflow
+  fail the check without partial files). `mutates: false` returns no files.
+- Gated before a Pod on `CODING_RUNNER_COMMAND` (`worker` env); off means create/claim refuses
+  with `sandbox_not_configured` and no Pod exists.
 
 ## Security kinds (`scan`, `analyze`)
 
@@ -183,12 +234,14 @@ forgotten:
 `CODING_RUNNER_IMAGE`, and only `CODING_JOB_SPEC` in the environment. Resources follow the kind:
 `build`/`test`/`check` request 1 CPU / 2 GiB and limit 4 CPU / 10 GiB on the large kata profile
 (its VM must *boot* with the memory — above ~6 GiB it is never hot-plugged); `lint` shares that
-profile and limits 4 CPU / 7 GiB; everything else 500m / 1 CPU / 2 GiB. Profile and multi-source
+profile and limits 4 CPU / 7 GiB; `command` shares the `lint` tier (large profile, 7 GiB) so
+codegen and builds fit; everything else 500m / 1 CPU / 2 GiB. Profile and multi-source
 capability are refused
 **before a Pod exists** when the pinned runner image predates them (`CODING_RUNNER_PROFILES`,
 `CODING_RUNNER_MULTI_SOURCE`), and so is every kind an image may or may not implement:
-`scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `image_scan` and the mutating
-`format`/`lock` kinds each need their own `CODING_RUNNER_*` flag, off by default.
+`scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `image_scan`, the bounded
+`command` kind and the mutating `format`/`lock` kinds each need their own `CODING_RUNNER_*`
+flag, off by default.
 
 A Pod waiting on an image or config reason, or one the scheduler calls `Unschedulable`, is
 `Stuck`: retryable infrastructure reported before the job timeout, never a verdict about the
@@ -204,13 +257,16 @@ used by the client when none is configured. Every store query is tenant-scoped.
 ## HTTP surface
 
 `/health`, `/api/health`, `/api/health/ready`, `/api/jobs` (POST), `/api/jobs/status` (POST),
+`/api/jobs/list` (POST),
 `/api/jobs/{id}` (GET), `/api/jobs/{id}/cancel` (POST), `/api/jobs/{id}/events` (GET),
-`/api/sources` (POST), `/api/sources/{id}/blob` (GET), `/api/openapi.json`,
+`/api/jobs/files` (POST), `/api/jobs/files/upload` (POST), `/api/sources` (POST),
+`/api/sources/{id}/blob` (GET), `/api/openapi.json`,
 `/docs/openapi.json` (the same document, unauthenticated), and the workspace routes (all POST, id
 in the body): `/api/workspaces`, `/api/workspaces/status`, `/api/workspaces/tree`,
 `/api/workspaces/read`, `/api/workspaces/search`, `/api/workspaces/apply`,
 `/api/workspaces/import`, `/api/workspaces/diff`, `/api/workspaces/symbols`,
-`/api/workspaces/list`, `/api/workspaces/delete`, `/api/workspaces/restore`; job control is also
+`/api/workspaces/list`, `/api/workspaces/delete`, `/api/workspaces/restore`,
+`/api/workspaces/revisions`, `/api/workspaces/checkpoint`; job control is also
 reachable as static `POST /api/jobs/cancel` and `POST /api/jobs/events`. Every handler is
 registered once, through `routes!` in `src/lib.rs`, so the served router and the OpenAPI document
 cannot drift; the two spec paths are mounted directly beside the router so the document does not
@@ -223,7 +279,13 @@ editable state an agent needs without a container or a shell. It is created empt
 uploaded archive (`POST /api/sources`), or from an allowlisted GitHub repository (a tarball
 fetched with the App installation token, bounded and validated through `source_archive`). Files
 are content-addressed blobs (`workspace_blobs`) plus per-file metadata (`workspace_files`); the
-creation tree is kept as `workspace_base_files` for `/diff`.
+creation tree is kept as `workspace_base_files` for `/diff`. Every mutation also writes an
+immutable revision manifest (`workspace_revisions` + `workspace_revision_files`, migration
+`0009_workspace_history.sql`) in the same transaction: revision 0 is always the creation/base
+snapshot (`cause: base`), the initial workspace revision records the same tree (`cause: create`),
+and apply/import/restore record the resulting revision with cause `apply`/`import`/`restore`.
+No-op restores write no manifest and do not move the revision. Blob garbage collection retains
+blobs referenced by revision manifests as well as by the current tree and base snapshot.
 
 - `POST /api/workspaces/apply` takes 1–200 operations (`write`, `edit`, `patch`, `delete`,
   `move`) in one transaction under the workspace row lock. `expected_revision` turns a lost
@@ -231,7 +293,12 @@ creation tree is kept as `workspace_base_files` for `/diff`.
   `patch` is a strict unified diff with no fuzz. Caps: 20 000 files, 128 MiB total, 4 MiB per
   file.
 - `search` is literal or Rust-regex (linear time), filtered by path prefix and globs, with
-  default excludes (`target/**`, `node_modules/**`, …) and bounded results/bytes. `read` returns
+  default excludes (`target/**`, `node_modules/**`, …) that an explicit `include` overrides;
+  import applies caller globs only, so a committed `dist/` imports. Snapshots read metadata and
+  tree inside one locked transaction; mutations and blob GC share an advisory lock; a live
+  idempotency claim is refreshed while its request runs; the reaper counts workspace references
+  in single-source, multi-source and evaluate job inputs; a no-op apply/restore never bumps the
+  revision; unified patches end hunks by line count, not header-looking text. `read` returns
   UTF-8 text (optional line range, ≤ 512 KiB per file, batch ≤ 1 MiB) and the metadata of binary
   files. `diff` compares the current tree with the base snapshot in batches and caps the
   unified text at 1 MiB.
@@ -239,17 +306,30 @@ creation tree is kept as `workspace_base_files` for `/diff`.
 - `symbols` parses Rust, Python, JavaScript/TypeScript (JS/TS/TSX), Go and C/C++ workspace files
   with tree-sitter and returns definitions (functions, methods, structs, enums, traits, impls,
   classes, interfaces, namespaces; name, kind, parent, line range, signature) plus imports —
-  navigation, not a verdict. Caps are aggregate across files (2 000 symbols, 2 000 imports,
-  2 000 files; `truncated` set when any cap binds). A file in a language with no parser is listed
-  in `unsupported[{path, language}]` (bounded) rather than silently returning an empty outline.
+  navigation, not a verdict. Caps are aggregate across files (2 000 symbols, 1 000 per file,
+  2 000 imports of at most 500 bytes each, 2 000 files; `truncated` set when any cap binds). A file
+  in a language with no parser is listed in `unsupported[{path, language}]` (bounded) rather than
+  silently returning an empty outline.
 - `POST /api/workspaces/import` merges a second source (an upload or an allowlisted GitHub repo)
   into an existing workspace, optionally under a destination `prefix` and filtered by
   `include`/`exclude` globs. Existing paths are skipped unless `replace` is set; the caps and the
   `expected_revision` check apply to the merged tree, and the revision moves only when a file is
   written. This is how several repositories share one workspace.
-- `create`, `apply` and `import` accept an `Idempotency-Key` header: a replay with the same key
-  and request returns the stored response without running again; the same key with a different
-  request is `409 idempotency_conflict`.
+- `POST /api/workspaces/revisions` lists a workspace's immutable history in ascending revision
+  order (`revisions: [{revision, label?, cause, files, bytes, created_at}]`), with a `limit`
+  (default 50, max 200) and an `after` revision cursor; `next` is omitted on the last page.
+  `POST /api/workspaces/checkpoint` labels a recorded revision (`label`, or the `name` alias;
+  default the current revision) without moving the workspace revision; an unknown revision is
+  `404 revision_not_found`.
+- `POST /api/workspaces/restore` accepts an optional `revision` (default: the creation/base
+  snapshot, revision 0) plus the existing `paths` filter and `expected_revision` check. It is
+  transactional under the workspace row lock; a changed restore writes a new revision with cause
+  `restore` and returns `changed: true`, an identical restore is a no-op (`changed: false`, same
+  revision), an unknown revision is `404 revision_not_found` and a stale `expected_revision` is
+  `409 revision_conflict`.
+- `create`, `apply`, `import`, `delete`, `restore` and `checkpoint` accept an `Idempotency-Key`
+  header: a replay with the same key and request returns the stored response without running
+  again; the same key with a different request is `409 idempotency_conflict`.
 - Repository allowlists are split: `CODING_SOURCE_REPOS` authorises reads (`from: git`, `import`,
   `repo_tree`, `repo_file`); `CODING_OUTPUT_REPOS` authorises `github_op` deliveries. Both accept
   exact `owner/name` entries and `owner/*` organisation patterns.
@@ -263,7 +343,12 @@ A job whose source is `{"kind": "workspace", "id": …}` resolves the workspace 
 the worker loads a consistent snapshot (row lock `FOR SHARE`), packs it as a gzip tar, stores it
 as an ordinary source upload, and fills the fetch URL/token/hash exactly like a client upload.
 The runner image and its capability flags are unchanged; the job result gains
-`workspaces: [{id, revision}]` so a caller can detect a concurrent edit.
+`workspaces: [{id, revision}]` so a caller can detect a concurrent edit. A workspace source may
+carry an optional `revision` pin (`{"kind": "workspace", "id": …, "revision": N}`), on the single
+source, on every `input.sources[]` slice of `evaluate`, and on `github_op` workspace delivery. The
+worker checks the pin at claim time **before** creating the upload snapshot or Pod and refuses a
+moved workspace with `revision_conflict` (`details.current_revision`), so checks, format,
+tests, evaluation and delivery validate the exact revision the caller inspected.
 
 `kind: evaluate` trials proposed edits against a workspace without mutating it. Its input is
 `source: {kind: workspace, id}`, plus `evaluate: {changes: [edit ops], expected_revision?,
@@ -285,14 +370,20 @@ on `result.tests[]` (`total/passed/failed/skipped/failures/truncated`).
 
 ### Delivery from a workspace
 
-`github_op` accepts a workspace source. `output.include`/`exclude` filter the delivered tree and
-full-tree deletions; `output.mark_ready` marks a draft PR ready; an existing open PR for the branch
-has its title/body updated. For a workspace it performs a **full-tree sync**: it
-compares the workspace against the target base tree (git blob SHA-1), uploads only changed/added
-files, and emits `sha: null` tree entries for base paths the workspace no longer carries. Upload
-and inline sources keep the original overlay behaviour. `output` adds `branch` (explicit branch
-under `branch_prefix`, reused across deliveries so one branch/PR serves a lane),
-`commit_message` and `draft`.
+`github_op` accepts a workspace source. Every repository imported into a workspace records its
+pinned base commit (`workspace_bases`) and the repo-relative paths that import carried
+(`workspace_base_entries`). A workspace delivery resolves `output.repo` plus `output.root` (a
+workspace subtree mapped to the repository root) to that base and refuses with
+`workspace_base_stale` when the target branch has moved, before any write. The default is
+**overlay** (add/modify only); `output.prune: true` adds `sha: null` deletions only for paths
+recorded in the base's entries that are absent from the delivered subtree, and requires a base
+(`workspace_base_missing` otherwise). `output.include`/`exclude` filter the delivered tree and
+prune candidates; `output.mark_ready` marks a draft PR ready (an already-ready PR is a no-op); an
+existing open PR for the branch has its title/body updated only when they differ.
+`input.outputs` delivers several targets sequentially with a per-output result; there is no
+cross-repo atomicity claim. `output` also carries `branch` (explicit branch under `branch_prefix`,
+reused across deliveries so one branch/PR serves a lane), `commit_message` and `draft`. Upload and
+inline sources keep the original overlay behaviour.
 
 Untouched workspaces are reaped by the worker after `CODING_WORKSPACE_RETENTION_SECONDS`
 (default 7 days) unless a queued or running job references them; orphaned blobs go with them.
@@ -317,9 +408,10 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 | `runner/analysis.rs` | `analyze` families: structure, complexity, dependency, quality, hunts |
 | `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom` and `image_scan` reports |
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
+| `runner/command.rs` | the `command` kind: compiled-in allowlist, direct-argv execution, output caps, changed files |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
-| `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions) |
+| `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions, history manifests, checkpoint/restore) |
 | `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped) |
 | `symbols.rs` | tree-sitter outline (Rust/Python/JS/TS/Go/C/C++ definitions and imports) for `/symbols` |
 | `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |

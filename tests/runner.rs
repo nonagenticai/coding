@@ -6,6 +6,12 @@
 //! broken runner.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
 
 use coding::domain::{
     AnalyzeFamily, AnalyzeSpec, InlineFile, JobInput, JobKind, NamedSource, Profile, Source,
@@ -27,6 +33,7 @@ fn spec(kind: JobKind, source: Option<Source>) -> RunnerSpec {
             source,
             ..Default::default()
         },
+        files_upload: None,
     }
 }
 
@@ -1985,10 +1992,12 @@ async fn lock_returns_the_reconciled_lockfile() {
 }
 
 #[tokio::test]
-async fn python_format_uses_uv_run_frozen_ruff() {
-    let work = WorkDir::new("format-python");
-    let body = "if [ \"$1\" = \"run\" ] && [ \"$2\" = \"--frozen\" ] && [ \"$3\" = \"ruff\" ]; then printf 'x = 1\\n' > app.py; exit 0; fi; echo bad-args >&2; exit 9";
-    let tools = report_tools(work.source(), body, "exit 1");
+async fn python_format_works_without_a_lockfile() {
+    let work = WorkDir::new("format-python-lockless");
+    // The baked ruff tool formats the lockless tree; any uv invocation is a failure.
+    let ruff = "if [ \"$1\" = \"format\" ] && [ \"$2\" = \"--config\" ] && [ \"$3\" = \"extend-exclude=['*.md']\" ] && [ \"$4\" = \".\" ]; then printf 'x = 1\\n' > app.py; exit 0; fi; echo bad-args >&2; exit 9";
+    let mut tools = report_tools(work.source(), "echo uv-must-not-run >&2; exit 9", "exit 1");
+    tools.ruff = fake_tool(&work.source().join(".tools"), "ruff", ruff);
     let source = inline_source(&[
         (
             "pyproject.toml",
@@ -2119,6 +2128,296 @@ async fn dependency_upgrade_apply_uses_the_named_packages_for_python() {
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Failed, "{result:?}");
     assert_eq!(result.files.len(), 0, "{result:?}");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Mutating artifact transport, path filters and runner P2 fixes
+// ─────────────────────────────────────────────────────────────────────────────
+
+type CapturedRequests = Arc<Mutex<Vec<(String, Vec<serde_json::Value>)>>>;
+
+#[derive(Clone, Default)]
+struct UploadStub {
+    requests: CapturedRequests,
+}
+
+async fn capture_upload(
+    State(stub): State<UploadStub>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> StatusCode {
+    let token = headers
+        .get("x-files-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let files = body
+        .get("files")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    stub.requests
+        .lock()
+        .expect("stub lock")
+        .push((token, files));
+    StatusCode::OK
+}
+
+async fn start_upload_stub() -> (String, UploadStub) {
+    let stub = UploadStub::default();
+    let app = Router::new()
+        .route("/api/jobs/files/upload", post(capture_upload))
+        .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+        .with_state(stub.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upload stub");
+    let address = listener.local_addr().expect("stub address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}/api/jobs/files/upload"), stub)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: both inline thresholds and the apply round trip.
+async fn large_mutation_uploads_artifact_and_pages_apply_roundtrip() {
+    let (url, stub) = start_upload_stub().await;
+    let token = "ab".repeat(16);
+    let files_upload = coding::runner::spec::FilesUpload {
+        url,
+        token: token.clone(),
+    };
+
+    // 80 tiny files: over the 64-file inline threshold, under the byte threshold.
+    let work = WorkDir::new("format-artifact-count");
+    let body = "if [ \"$1\" = \"fmt\" ]; then mkdir -p src; i=1; while [ $i -le 80 ]; do printf 'fn f_%s() {}\\n' \"$i\" > \"src/f_$i.rs\"; i=$((i+1)); done; exit 0; fi; exit 9";
+    let tools = report_tools(work.source(), "exit 1", body);
+    let source = inline_source(&[(
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )]);
+    let mut request = spec(JobKind::Format, Some(source));
+    request.files_upload = Some(files_upload.clone());
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert!(result.files.is_empty(), "{result:?}");
+    let artifact = result.files_artifact.as_ref().expect("artifact manifest");
+    assert_eq!(artifact.count, 80);
+    assert!(artifact.total_bytes > 0);
+    let line = serde_json::to_string(&result).expect("serialises");
+    assert!(
+        line.len() <= coding::runner::result::RESULT_LINE_BUDGET,
+        "the NDJSON result line is {} bytes",
+        line.len()
+    );
+    let captured = stub.requests.lock().expect("stub lock").clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0].0, token,
+        "the upload carries the capability token"
+    );
+    assert_eq!(captured[0].1.len(), 80);
+    let ops: Vec<coding::workspace::EditOp> = captured[0]
+        .1
+        .iter()
+        .map(|file| coding::workspace::EditOp::Write {
+            path: file["path"].as_str().expect("path").to_owned(),
+            text: None,
+            base64: Some(file["data"].as_str().expect("data").to_owned()),
+            encoding: Some(file["encoding"].as_str().expect("encoding").to_owned()),
+            executable: None,
+        })
+        .collect();
+    let applied = coding::workspace::apply_ops(&coding::workspace::Tree::new(), 0, 0, &ops)
+        .expect("every uploaded file applies");
+    assert_eq!(applied.outcomes.len(), 80);
+
+    // One incompressible file whose gzip+base64 exceeds the 96 KiB inline budget.
+    let work = WorkDir::new("format-artifact-bytes");
+    let body = "if [ \"$1\" = \"fmt\" ]; then mkdir -p src; head -c 200000 /dev/urandom > src/big.bin; exit 0; fi; exit 9";
+    let tools = report_tools(work.source(), "exit 1", body);
+    let source = inline_source(&[(
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )]);
+    let mut request = spec(JobKind::Format, Some(source));
+    request.files_upload = Some(files_upload);
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert!(result.files.is_empty(), "{result:?}");
+    let artifact = result.files_artifact.as_ref().expect("artifact manifest");
+    assert_eq!(artifact.count, 1);
+    assert_eq!(artifact.total_bytes, 200_000);
+    let captured = stub.requests.lock().expect("stub lock").clone();
+    assert_eq!(captured.len(), 2);
+    assert!(
+        captured[1].1[0]["data"].as_str().expect("data").len()
+            > coding::runner::mutate::MAX_FILES_RESULT_BYTES
+    );
+}
+
+#[tokio::test]
+async fn format_path_filters_narrow_changed_files() {
+    let body = "if [ \"$1\" = \"fmt\" ]; then mkdir -p src/gen docs; printf 'a' > src/a.rs; printf 'b' > src/gen/b.rs; printf 'c' > docs/c.md; exit 0; fi; exit 9";
+    let work = WorkDir::new("format-filter");
+    let tools = report_tools(work.source(), "exit 1", body);
+    let source = inline_source(&[(
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )]);
+    let mut request = spec(JobKind::Format, Some(source));
+    request.input.options.paths = Some(coding::domain::PathOptions {
+        prefix: Some("src".to_owned()),
+        include: vec!["src/**".to_owned()],
+        exclude: vec!["src/gen/**".to_owned()],
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, ["src/a.rs"]);
+
+    let work = WorkDir::new("format-filter-include");
+    let tools = report_tools(work.source(), "exit 1", body);
+    let source = inline_source(&[(
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )]);
+    let mut request = spec(JobKind::Format, Some(source));
+    request.input.options.paths = Some(coding::domain::PathOptions {
+        prefix: None,
+        include: vec!["docs/**".to_owned()],
+        exclude: Vec::new(),
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, ["docs/c.md"]);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one linear test over the three multi-source loops.
+async fn multi_source_unsupported_merges_earlier_results() {
+    let plain = inline_source(&[("README.md", "hello\n")]);
+
+    // Report loop: crate_map first source mapped, second source unsupported.
+    let work = WorkDir::new("multi-report");
+    let uv_source = inline_source(&[
+        ("uv.lock", UV_LOCK),
+        (
+            "pyproject.toml",
+            "[project]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+    ]);
+    let report_spec = sources_spec(
+        JobKind::CrateMap,
+        &[
+            ("one", Profile::Python, uv_source),
+            ("two", Profile::Python, plain.clone()),
+        ],
+    );
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&report_spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert_eq!(result.crate_maps.len(), 1, "{result:?}");
+    assert_eq!(result.crate_maps[0].source.as_deref(), Some("one"));
+    assert!(
+        result.summary.contains("mapped") && result.summary.contains("uv.lock"),
+        "{}",
+        result.summary
+    );
+
+    // Format loop: first source changed a file, second source unsupported.
+    let work = WorkDir::new("multi-format");
+    let body =
+        "if [ \"$1\" = \"fmt\" ]; then printf 'fn main() {}\\n' > src/main.rs; exit 0; fi; exit 9";
+    let tools = report_tools(work.source(), "exit 1", body);
+    let rust_source = inline_source(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/main.rs", "fn main(){}\n"),
+    ]);
+    let format_spec = sources_spec(
+        JobKind::Format,
+        &[
+            ("one", Profile::Rust, rust_source.clone()),
+            ("two", Profile::Rust, plain.clone()),
+        ],
+    );
+    let result = exec::run_in_with(&tools, &format_spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert_eq!(result.checks.len(), 1, "{result:?}");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "src/main.rs");
+    assert!(
+        result.summary.contains("1 file(s) changed") && result.summary.contains("no command"),
+        "{}",
+        result.summary
+    );
+
+    // Upgrade loop: first source rewrote Cargo.lock, second source unsupported.
+    let work = WorkDir::new("multi-upgrade");
+    let body =
+        "if [ \"$1\" = \"update\" ]; then printf 'version = 4\\n' > Cargo.lock; exit 0; fi; exit 9";
+    let tools = report_tools(work.source(), "exit 1", body);
+    let rust_source = inline_source(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("Cargo.lock", "version = 3\n"),
+    ]);
+    let mut upgrade_spec = sources_spec(
+        JobKind::DependencyUpgrade,
+        &[
+            ("one", Profile::Rust, rust_source),
+            ("two", Profile::Rust, plain),
+        ],
+    );
+    upgrade_spec.input.upgrade = Some(coding::domain::UpgradeSpec {
+        apply: true,
+        packages: Vec::new(),
+    });
+    let result = exec::run_in_with(&tools, &upgrade_spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert_eq!(result.checks.len(), 1, "{result:?}");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "Cargo.lock");
+    assert!(
+        result.summary.contains("1 file(s) changed by upgrade")
+            && result.summary.contains("no command"),
+        "{}",
+        result.summary
+    );
+}
+
+#[tokio::test]
+async fn trivy_findings_carry_the_target_path() {
+    let work = WorkDir::new("trivy-target-path");
+    let report = r#"{"SchemaVersion":2,"Results":[{"Target":"app/requirements.txt","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-0001","Title":"x","Severity":"HIGH","PkgName":"pkg","InstalledVersion":"1.0","FixedVersion":"1.1"}]}]}"#;
+    let tools = image_tools(
+        work.source(),
+        &format!("cat <<'EOF'\n{report}\nEOF\nexit 0"),
+    );
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &image_scan_spec("alpine:3.20"),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let findings = result.checks[0].findings.as_ref().expect("findings");
+    assert_eq!(
+        findings.items[0].path.as_deref(),
+        Some("app/requirements.txt")
+    );
 }
 
 // ── analyze families (L8) ──────────────────────────────────────────────────────────────────

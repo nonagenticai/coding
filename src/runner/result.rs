@@ -461,6 +461,16 @@ pub struct ChangedFile {
     pub data: String,
 }
 
+/// The manifest of changed files stored through the job artifact transport instead of inline in
+/// the result line. The caller pages them through `POST /api/jobs/files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FilesArtifact {
+    /// Number of changed files stored for this job.
+    pub count: usize,
+    /// Sum of the changed files' uncompressed sizes, in bytes.
+    pub total_bytes: u64,
+}
+
 /// One failing test named in a structured [`TestReport`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TestFailure {
@@ -542,12 +552,33 @@ pub struct RunnerResult {
     pub tests: Vec<TestReport>,
     /// Files a mutating job (`format`, `lock`) changed in the tree, each gzip-compressed and
     /// base64-encoded so the whole result stays inside [`RESULT_LINE_BUDGET`]. Empty for every
-    /// other kind. Bounded at construction: a job whose changes do not fit fails its check rather
-    /// than returning a partial file.
+    /// other kind, and empty when the changes were stored through the artifact transport.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ChangedFile>,
+    /// The manifest of changed files stored through the job artifact transport when they do not
+    /// fit the inline result line (or were requested as an artifact).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_artifact: Option<FilesArtifact>,
+    /// Bounded stdout of a `command` job; absent for every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    /// Bounded stderr of a `command` job; absent for every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+    /// Whether the captured stdout hit [`crate::runner::command::MAX_STDOUT_BYTES`].
+    #[serde(skip_serializing_if = "is_false")]
+    pub stdout_truncated: bool,
+    /// Whether the captured stderr hit [`crate::runner::command::MAX_STDERR_BYTES`].
+    #[serde(skip_serializing_if = "is_false")]
+    pub stderr_truncated: bool,
     /// Log-read metadata.
     pub log: LogInfo,
+}
+
+/// Serde's `skip_serializing_if` for a bool field.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl RunnerResult {
@@ -567,6 +598,11 @@ impl RunnerResult {
             analysis: Vec::new(),
             tests: Vec::new(),
             files: Vec::new(),
+            files_artifact: None,
+            stdout: None,
+            stderr: None,
+            stdout_truncated: false,
+            stderr_truncated: false,
             log: LogInfo { truncated: false },
         }
     }
@@ -596,6 +632,13 @@ impl RunnerResult {
     #[must_use]
     pub fn with_files(mut self, files: Vec<ChangedFile>) -> Self {
         self.files = files;
+        self
+    }
+
+    /// Attach the artifact manifest of a mutating job whose files were uploaded server-side.
+    #[must_use]
+    pub fn with_files_artifact(mut self, artifact: Option<FilesArtifact>) -> Self {
+        self.files_artifact = artifact;
         self
     }
 
