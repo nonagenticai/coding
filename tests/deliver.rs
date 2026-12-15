@@ -1124,6 +1124,313 @@ async fn multi_root_outputs_deliver_per_repo() {
     db.finish().await;
 }
 
+/// #103 MRD.1–MRD.3: a delivery selects files by owning root (longest matching root prefix);
+/// protected descendant roots are excluded from a writable root's delivery, while delivering a
+/// protected root itself is refused before any GitHub call.
+#[allow(clippy::too_many_lines)] // reason: three scenarios over the same workspace fixtures.
+#[tokio::test]
+async fn delivery_selection_by_owning_root() {
+    let db = TestDb::new().await;
+    let stub = Stub::default();
+    stub.inner.lock().expect("stub lock").base_tree_listing = vec![
+        json!({"path": "Cargo.toml", "sha": coding::deliver::git_blob_sha1(b"[package]\nname = \"target\"\n"), "mode": "100644", "type": "blob"}),
+        json!({"path": "src/main.rs", "sha": coding::deliver::git_blob_sha1(b"fn main() {}\n"), "mode": "100644", "type": "blob"}),
+    ];
+    let api = serve(stub.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
+    let allow = vec![REPO.to_owned()];
+
+    // MRD.1: writable root "" (target repo) + two protected source roots under sources/*.
+    let workspace = workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        NewWorkspaceBase {
+            kind: "git",
+            repo: Some(REPO),
+            git_ref: Some("main"),
+            commit: Some("base-sha"),
+        },
+        &[
+            (
+                "Cargo.toml".to_owned(),
+                TreeFile {
+                    data: b"[package]\nname = \"target\"\n".to_vec(),
+                    executable: false,
+                    symlink: false,
+                },
+            ),
+            (
+                "src/main.rs".to_owned(),
+                TreeFile {
+                    data: b"fn main() {}\n".to_vec(),
+                    executable: false,
+                    symlink: false,
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    )
+    .await
+    .expect("create target workspace");
+    for (root, file) in [("sources/a", "a"), ("sources/b", "b")] {
+        let path = format!("{root}/{file}.py");
+        let source_repo = format!("source/{file}");
+        let tree: WorkspaceTree = [(
+            path.clone(),
+            TreeFile {
+                data: format!("x = '{file}'\n").into_bytes(),
+                executable: false,
+                symlink: false,
+            },
+        )]
+        .into_iter()
+        .collect();
+        let entries = vec![format!("{file}.py")];
+        workspace_store::import_with_root(
+            &db.pool,
+            TENANT,
+            &workspace.id,
+            None,
+            &tree,
+            false,
+            Some(&workspace_store::ImportBase {
+                repo: &source_repo,
+                git_ref: Some("main"),
+                commit: "src-sha",
+                root,
+                entries: &entries,
+            }),
+            Some(&workspace_store::ImportRoot {
+                root,
+                origin_kind: "git",
+                repo: Some(&source_repo),
+                git_ref: Some("main"),
+                commit: Some("src-sha"),
+                read_only: true,
+            }),
+        )
+        .await
+        .expect("import protected source root");
+    }
+    workspace_store::apply(
+        &db.pool,
+        TENANT,
+        &workspace.id,
+        None,
+        &[EditOp::Write {
+            path: "src/lib.rs".to_owned(),
+            text: Some("pub fn written() {}\n".to_owned()),
+            base64: None,
+            encoding: None,
+            executable: None,
+        }],
+    )
+    .await
+    .expect("edit target");
+
+    let claim = workspace_claim(&workspace.id);
+    let result = execute_with_allowlist(&db.pool, Some(&app), claim.clone(), &allow)
+        .await
+        .expect("writable-root delivery succeeds");
+    assert_eq!(result["pr_number"], 7);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        let body = inner.tree_bodies.last().expect("tree post");
+        let paths: Vec<&str> = body["tree"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["src/lib.rs"],
+            "only the writable root's change: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path.starts_with("sources/")),
+            "no protected source file is committed: {paths:?}"
+        );
+    }
+
+    // MRD.2: delivering a protected root (or a path inside it) is refused before any GitHub call.
+    let requests_before = stub.inner.lock().expect("stub lock").requests;
+    for output_root in ["sources/a", "sources/a/a.py"] {
+        let mut protected_claim = claim.clone();
+        protected_claim.input = json!({
+            "source": {"kind": "workspace", "id": workspace.id},
+            "output": {
+                "repo": REPO,
+                "base": "main",
+                "branch_prefix": "coding/deliver",
+                "title": "Deliver protected",
+                "body": "Body",
+                "root": output_root,
+            },
+        });
+        let error = execute_with_allowlist(&db.pool, Some(&app), protected_claim, &allow)
+            .await
+            .expect_err("a protected delivery root is refused");
+        assert_eq!(
+            error.code, "path_protected",
+            "root {output_root:?}: {error:?}"
+        );
+    }
+    assert_eq!(
+        stub.inner.lock().expect("stub lock").requests,
+        requests_before,
+        "no GitHub call is made for a refused delivery"
+    );
+
+    // MRD.3: protected root sources/a beside a writable root target; output.root target selects
+    // only target's own files and pins/prunes at the target root.
+    let scoped = workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        NewWorkspaceBase {
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
+        },
+        &WorkspaceTree::new(),
+    )
+    .await
+    .expect("create scoped workspace");
+    let target_tree: WorkspaceTree = [(
+        "target/Cargo.toml".to_owned(),
+        TreeFile {
+            data: b"[package]\nname = \"target\"\n".to_vec(),
+            executable: false,
+            symlink: false,
+        },
+    )]
+    .into_iter()
+    .collect();
+    let target_entries = vec!["Cargo.toml".to_owned()];
+    workspace_store::import_with_root(
+        &db.pool,
+        TENANT,
+        &scoped.id,
+        None,
+        &target_tree,
+        false,
+        Some(&workspace_store::ImportBase {
+            repo: REPO,
+            git_ref: Some("main"),
+            commit: "base-sha",
+            root: "target",
+            entries: &target_entries,
+        }),
+        Some(&workspace_store::ImportRoot {
+            root: "target",
+            origin_kind: "git",
+            repo: Some(REPO),
+            git_ref: Some("main"),
+            commit: Some("base-sha"),
+            read_only: false,
+        }),
+    )
+    .await
+    .expect("import writable target root");
+    let source_tree: WorkspaceTree = [(
+        "sources/a/a.py".to_owned(),
+        TreeFile {
+            data: b"x = 'a'\n".to_vec(),
+            executable: false,
+            symlink: false,
+        },
+    )]
+    .into_iter()
+    .collect();
+    let source_entries = vec!["a.py".to_owned()];
+    workspace_store::import_with_root(
+        &db.pool,
+        TENANT,
+        &scoped.id,
+        None,
+        &source_tree,
+        false,
+        Some(&workspace_store::ImportBase {
+            repo: "source/a",
+            git_ref: Some("main"),
+            commit: "src-sha",
+            root: "sources/a",
+            entries: &source_entries,
+        }),
+        Some(&workspace_store::ImportRoot {
+            root: "sources/a",
+            origin_kind: "git",
+            repo: Some("source/a"),
+            git_ref: Some("main"),
+            commit: Some("src-sha"),
+            read_only: true,
+        }),
+    )
+    .await
+    .expect("import protected source root");
+    workspace_store::apply(
+        &db.pool,
+        TENANT,
+        &scoped.id,
+        None,
+        &[EditOp::Write {
+            path: "target/src/lib.rs".to_owned(),
+            text: Some("pub fn scoped() {}\n".to_owned()),
+            base64: None,
+            encoding: None,
+            executable: None,
+        }],
+    )
+    .await
+    .expect("edit target root");
+    let scoped_claim = JobClaim {
+        id: "00000000-0000-0000-0000-000000000002".to_owned(),
+        tenant_id: TENANT.to_owned(),
+        kind: JobKind::GithubOp,
+        workspace_id: Some(scoped.id.clone()),
+        input: json!({
+            "source": {"kind": "workspace", "id": scoped.id},
+            "output": {
+                "repo": REPO,
+                "base": "main",
+                "branch_prefix": "coding/deliver",
+                "branch": "coding/deliver/lane-2",
+                "title": "Deliver target",
+                "body": "Body",
+                "root": "target",
+                "prune": true,
+            },
+        }),
+        timeout_seconds: 60,
+        attempts: 1,
+        lease_owner: LeaseOwner::new("test-worker/unit"),
+    };
+    execute_with_allowlist(&db.pool, Some(&app), scoped_claim, &allow)
+        .await
+        .expect("scoped target delivery succeeds");
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        let body = inner.tree_bodies.last().expect("tree post");
+        let paths: Vec<&str> = body["tree"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["src/lib.rs"],
+            "target root change only: {paths:?}"
+        );
+    }
+
+    db.finish().await;
+}
+
 /// L1.5: a reused PR that is already ready triggers no mark-ready mutation.
 #[tokio::test]
 async fn mark_ready_already_ready_noop() {

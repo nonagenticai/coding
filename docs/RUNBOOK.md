@@ -129,9 +129,12 @@ content or tokens. Register the MCP server under the name `coding` so hook names
 
 - Protected roots: `POST /api/workspaces` and `/api/workspaces/import` accept `read_only: true`
   (recorded in `workspace_roots` with the root's origin); `/api/workspaces/status` returns
-  `roots[]`. Any `apply`, `evaluate.changes`, `restore`, `import` or `github_op` delivery path
-  under a read-only root is refused `409 path_protected` before a revision is written. The
-  multi-repository rewrite flow imports each source under `sources/<name>` with `read_only: true`
+  `roots[]`. Any `apply`, `evaluate.changes`, `restore`, `import` or a `github_op` delivery read-only
+  root is refused `409 path_protected` before a revision is written. A file belongs to its owning
+  root (longest matching prefix): delivering a writable root — including root `""` for a
+  workspace created from the target repository — commits only writable-owned files and excludes
+  files under protected descendant roots; `output.root` naming a protected root is still refused.
+  The multi-repository rewrite flow imports each source under `sources/<name>` with `read_only: true`
   and leaves only the target root writable.
 - `POST /api/workspaces/list|delete|restore` list, delete and restore a workspace (paths or the
   whole tree). `restore` takes an optional `revision` (default: the creation/base snapshot,

@@ -249,7 +249,9 @@ lazy throwaway Postgres/Redis and gzip+base64 changed files — not arbitrary sh
 
 Protected read-only workspace roots landed in `lane/protected-workspace-roots` (migration
 `0012_workspace_roots.sql`): `read_only` on create/import, `roots[]` on status, and
-`409 path_protected` refusals for apply/evaluate/restore/import/delivery.
+`409 path_protected` refusals for apply/evaluate/restore/import and a protected delivery root.
+Delivery selects files by owning root (longest matching prefix), so a writable root beside
+protected `sources/<name>` roots delivers only its own files and never commits a source file.
 
 The workspace surface also has one shared limits table (`src/limits.rs`), per-entry import that
 reports `skipped: [{path, reason, size}]`, safe relative symlink link entries (git mode `120000`)
