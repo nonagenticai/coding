@@ -13,7 +13,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 
-use coding::domain::{InlineFile, JobInput, JobKind, NamedSource, Profile, Source};
+use coding::domain::{
+    AnalyzeFamily, AnalyzeSpec, InlineFile, JobInput, JobKind, NamedSource, Profile, Source,
+};
 use coding::runner::exec::{self, Cancellation};
 use coding::runner::result::{MAX_SBOM_COMPONENTS, Status};
 use coding::runner::spec::RunnerSpec;
@@ -812,6 +814,8 @@ fn tools_with(
         semgrep_rules: fake_dir(&dir, "semgrep-rules"),
         syft: fake_tool(&dir, "syft", "exit 0"),
         trivy: fake_tool(&dir, "trivy", "exit 0"),
+        eslint: fake_report(&dir, "eslint", "[]"),
+        go: fake_tool(&dir, "go", "exit 0"),
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("images/runner/betterleaks-fleet.toml")
@@ -1234,14 +1238,12 @@ async fn analyze_without_semgrep_rules_is_unsupported() {
         ("package.json", "{\"name\":\"x\"}\n"),
         ("app.ts", "export const x = 1;\n"),
     ]);
+    let mut runner_spec = spec(JobKind::Analyze, Some(source));
+    runner_spec.input.analyze = Some(AnalyzeSpec {
+        families: vec![AnalyzeFamily::Hunts],
+    });
     let mut cancel = Cancellation::new().expect("signal handler");
-    let result = exec::run_in_with(
-        &tools,
-        &spec(JobKind::Analyze, Some(source)),
-        &mut cancel,
-        work.source(),
-    )
-    .await;
+    let result = exec::run_in_with(&tools, &runner_spec, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Unsupported, "{result:?}");
     assert!(result.summary.contains("JavaScript"), "{}", result.summary);
 }
@@ -1437,6 +1439,8 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
         semgrep_rules: fake_dir(&dir, "semgrep-rules"),
         syft: fake_tool(&dir, "syft", "exit 0"),
         trivy: fake_tool(&dir, "trivy", "exit 0"),
+        eslint: fake_report(&dir, "eslint", "[]"),
+        go: fake_tool(&dir, "go", "exit 0"),
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("images/runner/betterleaks-fleet.toml")
@@ -2414,4 +2418,560 @@ async fn trivy_findings_carry_the_target_path() {
         findings.items[0].path.as_deref(),
         Some("app/requirements.txt")
     );
+}
+
+// ── analyze families (L8) ──────────────────────────────────────────────────────────────────
+
+fn analyze_spec(source: Source, families: Vec<AnalyzeFamily>) -> RunnerSpec {
+    let mut runner_spec = spec(JobKind::Analyze, Some(source));
+    runner_spec.input.analyze = Some(AnalyzeSpec { families });
+    runner_spec
+}
+
+fn clippy_report() -> String {
+    r#"{"reason":"compiler-message","message":{"level":"warning","code":{"code":"clippy::unwrap_used"},"message":"used unwrap","spans":[{"file_name":"src/lib.rs","line_start":3,"is_primary":true}]}}"#.to_owned()
+}
+
+fn rewrite_tool(tool: &str, body: &str) {
+    std::fs::write(Path::new(tool), format!("#!/bin/sh\n{body}\n")).expect("rewrite fixture tool");
+}
+
+#[tokio::test]
+async fn analyze_families_select_and_default() {
+    use coding::runner::result::FamilyStatus;
+    let work = WorkDir::new("analyze-select-default");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    rewrite_tool(
+        tools.cargo,
+        &format!("cat <<'EOF2'\n{}\nEOF2\nexit 0", clippy_report()),
+    );
+    let source = inline_source(&[("Cargo.toml", "[package]\nname=\"x\"\nversion=\"0.1.0\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Analyze, Some(source.clone())),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.analysis.len(), 1, "{result:?}");
+    let report = &result.analysis[0];
+    assert_eq!(report.ecosystem, "rust");
+    let families: Vec<&str> = report
+        .families
+        .iter()
+        .map(|family| family.family.as_str())
+        .collect();
+    assert_eq!(
+        families,
+        vec!["structure", "complexity", "dependency", "quality", "hunts"],
+        "default is every applicable family for the detected ecosystem"
+    );
+    for family in &report.families {
+        assert_eq!(family.status, FamilyStatus::Ran, "{family:?}");
+    }
+
+    // A requested subset runs only those families.
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let selected = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Structure]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(selected.status, Status::Succeeded, "{selected:?}");
+    assert_eq!(selected.analysis[0].families.len(), 1);
+    assert_eq!(selected.analysis[0].families[0].family, "structure");
+    assert_eq!(selected.checks.len(), 1);
+    assert_eq!(selected.checks[0].name, "analysis:structure");
+}
+
+#[tokio::test]
+async fn analyze_structure_reports_bounded_counts() {
+    let work = WorkDir::new("analyze-structure");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        (
+            "pyproject.toml",
+            "[project]\nname = \"x\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "app.py",
+            "class Greeter:\n    def hello(self):\n        return 1\n\ndef top():\n    return 2\n",
+        ),
+        ("README.md", "# hi\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Structure]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    let structure = family.structure.as_ref().expect("structure summary");
+    assert!(structure.files >= 3, "{structure:?}");
+    assert!(structure.symbols >= 3, "{structure:?}");
+    assert!(structure.loc >= 9, "{structure:?}");
+    assert_eq!(structure.languages.get("Python"), Some(&1), "{structure:?}");
+    assert!(
+        structure.languages.contains_key("Markdown"),
+        "{structure:?}"
+    );
+}
+
+#[tokio::test]
+async fn analyze_complexity_reports_bounded_top_n() {
+    let work = WorkDir::new("analyze-complexity");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        ("Cargo.toml", "[package]\nname=\"x\"\nversion=\"0.1.0\"\n"),
+        (
+            "src/lib.rs",
+            "pub fn simple() -> i32 { 1 }\npub fn branchy(x: i32) -> i32 {\n    if x > 0 && x < 10 {\n        for _ in 0..x {\n            let _ = x;\n        }\n        x\n    } else {\n        0\n    }\n}\n",
+        ),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Complexity]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.analysis[0].families[0]
+        .complexity
+        .as_ref()
+        .expect("complexity report");
+    assert!(report.functions >= 2, "{report:?}");
+    assert!(report.top.len() <= coding::runner::result::MAX_COMPLEXITY_TOP);
+    let first = &report.top[0];
+    assert_eq!(first.name, "branchy", "{report:?}");
+    assert_eq!(first.path, "src/lib.rs");
+    assert!(first.complexity >= 4, "{first:?}");
+    assert!(first.lines >= 8, "{first:?}");
+}
+
+#[tokio::test]
+async fn analyze_dependency_inventory_is_bounded() {
+    use coding::runner::result::{MAX_DEPENDENCY_ITEMS, MAX_FINDING_ITEMS};
+    use std::fmt::Write as _;
+    let work = WorkDir::new("analyze-deps");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let mut lock = String::from("version = 4\n");
+    for index in 0..(MAX_DEPENDENCY_ITEMS + 20) {
+        let _ = write!(
+            lock,
+            "\n[[package]]\nname = \"dep-{index}\"\nversion = \"1.0.{index}\"\n"
+        );
+    }
+    let source = inline_source(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("Cargo.lock", &lock),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Dependency]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    let inventory = family.dependencies.as_ref().expect("dependency inventory");
+    assert_eq!(inventory.ecosystem, "rust");
+    assert_eq!(inventory.sources, vec!["Cargo.lock".to_owned()]);
+    assert_eq!(inventory.count, MAX_DEPENDENCY_ITEMS + 20);
+    assert!(inventory.truncated);
+    assert_eq!(inventory.items.len(), MAX_DEPENDENCY_ITEMS);
+    assert_eq!(inventory.items[0].path, "Cargo.lock");
+    assert_eq!(inventory.items[0].kind, "locked");
+    let findings = family.findings.as_ref().expect("dependency findings");
+    assert_eq!(findings.count, MAX_DEPENDENCY_ITEMS + 20);
+    assert_eq!(findings.items.len(), MAX_FINDING_ITEMS);
+    assert!(findings.truncated);
+    assert_eq!(findings.items[0].path.as_deref(), Some("Cargo.lock"));
+    assert_eq!(findings.items[0].id, "dependency:locked");
+    // The check carries the same bounded findings.
+    let check = result
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis:dependency")
+        .expect("dependency check");
+    assert_eq!(
+        check.findings.as_ref().unwrap().items.len(),
+        MAX_FINDING_ITEMS
+    );
+}
+
+#[allow(clippy::too_many_lines)] // reason: one case per quality tool in a single contract test.
+#[tokio::test]
+async fn analyze_quality_reports_each_tool() {
+    // Rust: clippy diagnostics.
+    let work = WorkDir::new("analyze-quality-rust");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    rewrite_tool(
+        tools.cargo,
+        &format!("cat <<'EOF2'\n{}\nEOF2\nexit 0", clippy_report()),
+    );
+    let source = inline_source(&[("Cargo.toml", "[package]\nname=\"x\"\nversion=\"0.1.0\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Quality]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.family, "quality");
+    let item = &family.findings.as_ref().expect("findings").items[0];
+    assert_eq!(item.id, "clippy::unwrap_used");
+    assert_eq!(item.title, "used unwrap");
+    assert_eq!(item.path.as_deref(), Some("src/lib.rs"));
+    assert_eq!(item.line, Some(3));
+
+    // Python: ruff diagnostics.
+    let work = WorkDir::new("analyze-quality-python");
+    let ruff = r#"[{"code":"E501","message":"line too long","filename":"app.py","location":{"row":4,"column":1}}]"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        &format!("cat <<'EOF2'\n{ruff}\nEOF2\nexit 1"),
+    );
+    let source = inline_source(&[
+        ("pyproject.toml", "[project]\nname=\"x\"\n"),
+        ("app.py", "x = 1\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Quality]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let item = &result.analysis[0].families[0]
+        .findings
+        .as_ref()
+        .expect("findings")
+        .items[0];
+    assert_eq!(item.id, "E501");
+    assert_eq!(item.path.as_deref(), Some("app.py"));
+    assert_eq!(item.line, Some(4));
+
+    // JavaScript/TypeScript: eslint diagnostics.
+    let work = WorkDir::new("analyze-quality-eslint");
+    let eslint = r#"[{"filePath":"web/app.js","messages":[{"ruleId":"no-eval","message":"eval is unsafe","line":2,"severity":2}]}]"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    rewrite_tool(
+        tools.eslint,
+        &format!("cat <<'EOF2'\n{eslint}\nEOF2\nexit 1"),
+    );
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("web/app.js", "export function f() { eval('x'); }\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Quality]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let item = &result.analysis[0].families[0]
+        .findings
+        .as_ref()
+        .expect("findings")
+        .items[0];
+    assert_eq!(item.id, "no-eval");
+    assert_eq!(item.title, "eval is unsafe");
+    assert_eq!(item.path.as_deref(), Some("web/app.js"));
+    assert_eq!(item.line, Some(2));
+
+    // Go: go vet diagnostics.
+    let work = WorkDir::new("analyze-quality-go");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    rewrite_tool(
+        tools.go,
+        "printf './main.go:7:2: fmt.Printf call has arguments but no formatting directives\\n'; exit 1",
+    );
+    let source = inline_source(&[
+        ("go.mod", "module example.com/x\n\ngo 1.23\n"),
+        ("main.go", "package main\nfunc main() {}\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Quality]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let item = &result.analysis[0].families[0]
+        .findings
+        .as_ref()
+        .expect("findings")
+        .items[0];
+    assert_eq!(item.id, "go-vet");
+    assert_eq!(item.path.as_deref(), Some("main.go"));
+    assert_eq!(item.line, Some(7));
+    assert!(item.title.contains("fmt.Printf"), "{}", item.title);
+}
+
+#[tokio::test]
+async fn analyze_hunts_reports_security_findings() {
+    let work = WorkDir::new("analyze-hunts-python");
+    let ruff = r#"[{"code":"S105","message":"hardcoded password","filename":"app.py","location":{"row":7,"column":1}}]"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        &format!("cat <<'EOF2'\n{ruff}\nEOF2\nexit 1"),
+    );
+    let source = inline_source(&[
+        ("pyproject.toml", "[project]\nname=\"x\"\n"),
+        ("app.py", "password = 'x'\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Hunts]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.family, "hunts");
+    let item = &family.findings.as_ref().expect("findings").items[0];
+    assert_eq!(item.id, "S105");
+    assert_eq!(item.title, "hardcoded password");
+    assert_eq!(item.path.as_deref(), Some("app.py"));
+    assert_eq!(item.line, Some(7));
+    // The hunts check keeps the legacy `analysis` name for existing callers.
+    let check = result
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis")
+        .expect("hunts check");
+    assert_eq!(check.findings.as_ref().unwrap().items[0].id, "S105");
+}
+
+#[allow(clippy::too_many_lines)] // reason: one status case per outcome in a single contract test.
+#[tokio::test]
+async fn analyze_family_statuses_ran_failed_unsupported() {
+    use coding::runner::result::FamilyStatus;
+
+    // Unsupported ecosystem/family: C/C++ has no quality analyzer and the default set does not
+    // advertise it.
+    let work = WorkDir::new("analyze-status-c");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        ("CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n"),
+        ("main.c", "int main(void) { return 0; }\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Analyze, Some(source.clone())),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.analysis[0]
+        .families
+        .iter()
+        .map(|family| family.family.as_str())
+        .collect();
+    assert_eq!(names, vec!["structure", "complexity", "hunts"], "{names:?}");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let requested = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Quality]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(requested.status, Status::Unsupported, "{requested:?}");
+    let family = &requested.analysis[0].families[0];
+    assert_eq!(family.status, FamilyStatus::Unsupported);
+    let reason = family.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("C/C++"), "{reason}");
+    assert!(reason.contains("quality"), "{reason}");
+
+    // Unsupported tool: removing the cargo binary makes the Rust family report unsupported.
+    let work = WorkDir::new("analyze-status-missing-tool");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    std::fs::remove_file(tools.cargo).expect("remove cargo fixture");
+    let source = inline_source(&[("Cargo.toml", "[package]\nname=\"x\"\nversion=\"0.1.0\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Quality]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.status, FamilyStatus::Unsupported);
+    assert!(
+        family.reason.as_deref().unwrap_or("").contains("cargo"),
+        "{:?}",
+        family.reason
+    );
+
+    // Failed tool: a crashing compiler produces `failed` with the tool's words.
+    let work = WorkDir::new("analyze-status-failed");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    rewrite_tool(
+        tools.cargo,
+        "echo 'error[E0425]: cannot find value' >&2; exit 101",
+    );
+    let source = inline_source(&[("Cargo.toml", "[package]\nname=\"x\"\nversion=\"0.1.0\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Quality]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.status, FamilyStatus::Failed);
+    let reason = family.reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("101") || reason.contains("E0425"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn analyze_output_is_bounded() {
+    use coding::runner::result::{MAX_FINDING_ITEMS, RESULT_LINE_BUDGET};
+    let work = WorkDir::new("analyze-bounded");
+    let items: Vec<String> = (0..150)
+        .map(|index| {
+            format!(
+                "{{\"code\":\"S105\",\"message\":\"hardcoded password {index}\",\"filename\":\"app.py\",\"location\":{{\"row\":{},\"column\":1}}}}",
+                index + 1
+            )
+        })
+        .collect();
+    let report = format!("[{}]", items.join(","));
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        &format!("cat <<'EOF2'\n{report}\nEOF2\nexit 1"),
+    );
+    let source = inline_source(&[
+        ("pyproject.toml", "[project]\nname=\"x\"\n"),
+        ("app.py", "password = 'x'\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Hunts]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    let findings = family.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 150);
+    assert_eq!(findings.items.len(), MAX_FINDING_ITEMS);
+    assert!(findings.truncated);
+    let check = result
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis")
+        .expect("check");
+    assert_eq!(
+        check.findings.as_ref().unwrap().items.len(),
+        MAX_FINDING_ITEMS
+    );
+    assert!(serde_json::to_string(&result).unwrap().len() <= RESULT_LINE_BUDGET + 64);
 }

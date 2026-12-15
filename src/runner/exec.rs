@@ -597,19 +597,49 @@ pub async fn run_in_with(
             }
             let plan_dir = unit_plan_dir(unit);
             let target_dir = target_dir_for(&plan_dir);
-            match crate::runner::security::run_unit(
-                tools,
-                spec.kind,
-                &plan_dir,
-                unit.name,
-                &target_dir,
-                deadline,
-                cancel,
-            )
-            .await
-            {
+            let verdict = if spec.kind == JobKind::Analyze {
+                let families: &[crate::domain::AnalyzeFamily] = match &spec.input.analyze {
+                    Some(analyze) => &analyze.families,
+                    None => &[],
+                };
+                crate::runner::security::run_analyze(
+                    tools,
+                    &plan_dir,
+                    unit.name,
+                    &target_dir,
+                    families,
+                    deadline,
+                    cancel,
+                )
+                .await
+            } else {
+                crate::runner::security::run_unit(
+                    tools,
+                    spec.kind,
+                    &plan_dir,
+                    unit.name,
+                    &target_dir,
+                    deadline,
+                    cancel,
+                )
+                .await
+            };
+            match verdict {
                 crate::runner::security::Verdict::Checks(checks) => {
                     result.checks.extend(checks);
+                }
+                crate::runner::security::Verdict::Analysis {
+                    source,
+                    ecosystem,
+                    checks,
+                    families,
+                } => {
+                    result.checks.extend(checks);
+                    result.analysis.push(crate::runner::result::AnalysisReport {
+                        source,
+                        ecosystem,
+                        families,
+                    });
                 }
                 crate::runner::security::Verdict::Unsupported(summary) => {
                     if result.checks.is_empty() {
@@ -640,6 +670,9 @@ pub async fn run_in_with(
                     return result;
                 }
             }
+        }
+        if spec.kind == JobKind::Analyze {
+            return finish_analysis(result);
         }
         return finish_security(result);
     }
@@ -1472,6 +1505,67 @@ fn finish_security(mut result: RunnerResult) -> RunnerResult {
     } else {
         result.status = Status::Unsupported;
         "no scanner could run on this tree".clone_into(&mut result.summary);
+    }
+    result
+}
+
+/// The verdict for an `analyze` job from its per-family reports: every family is reported as
+/// `ran`, `failed` or `unsupported`; a job where some family ran is `succeeded` (findings are
+/// data), a job where none ran but one failed is `failed`, and a tree with no runnable family is
+/// `unsupported` with the first unsupported reason as its summary.
+fn finish_analysis(mut result: RunnerResult) -> RunnerResult {
+    let mut ran = 0usize;
+    let mut failed = 0usize;
+    let mut unsupported = 0usize;
+    let mut findings = 0usize;
+    let mut truncated = false;
+    let mut first_reason: Option<String> = None;
+    for report in &result.analysis {
+        for family in &report.families {
+            match family.status {
+                crate::runner::result::FamilyStatus::Ran => ran += 1,
+                crate::runner::result::FamilyStatus::Failed => {
+                    failed += 1;
+                    if first_reason.is_none() {
+                        first_reason.clone_from(&family.reason);
+                    }
+                }
+                crate::runner::result::FamilyStatus::Unsupported => {
+                    unsupported += 1;
+                    if first_reason.is_none() {
+                        first_reason.clone_from(&family.reason);
+                    }
+                }
+            }
+            if let Some(report_findings) = &family.findings {
+                findings += report_findings.count;
+                truncated |= report_findings.truncated;
+            }
+        }
+    }
+    let total = ran + failed + unsupported;
+    let extra = if truncated { ", list truncated" } else { "" };
+    if ran > 0 {
+        result.status = Status::Succeeded;
+        result.summary = if failed == 0 {
+            format!(
+                "{ran} of {total} analysis families ran ({findings} findings{extra}); \
+                 {unsupported} unsupported"
+            )
+        } else {
+            format!(
+                "{ran} of {total} analysis families ran ({findings} findings{extra}); \
+                 {failed} failed, {unsupported} unsupported"
+            )
+        };
+    } else if failed > 0 {
+        result.status = Status::Failed;
+        let detail = first_reason.map_or_else(String::new, |reason| format!(": {reason}"));
+        result.summary = format!("{failed} of {total} analysis families failed{detail}");
+    } else {
+        result.status = Status::Unsupported;
+        result.summary =
+            first_reason.unwrap_or_else(|| "no analyzer could run on this tree".to_owned());
     }
     result
 }

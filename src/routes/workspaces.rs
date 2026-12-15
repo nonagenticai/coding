@@ -1638,8 +1638,9 @@ pub struct SymbolsRequest {
     pub exclude: Vec<String>,
 }
 
-/// Parse Rust and Python files in a workspace into definitions (kind, name, lines, signature)
-/// and imports, using tree-sitter. This is navigation, not a security verdict.
+/// Parse Rust, Python, JavaScript/TypeScript, Go and C/C++ files in a workspace into definitions
+/// (kind, name, lines, signature) and imports, using tree-sitter. Files in a language without a
+/// parser are named in `unsupported`; this is navigation, not a security verdict.
 ///
 /// # Errors
 ///
@@ -1705,9 +1706,7 @@ pub async fn workspace_symbols(
             .map_err(|error| ws_error(&error))?;
         metas
             .iter()
-            .filter(|meta| {
-                !meta.binary && symbols::supports_path(&meta.path) && filter.matches(&meta.path)
-            })
+            .filter(|meta| !meta.binary && filter.matches(&meta.path))
             .map(|meta| meta.path.clone())
             .collect()
     };

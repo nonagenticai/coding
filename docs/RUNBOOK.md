@@ -160,10 +160,19 @@ external `$ref`, a malformed node), not infrastructure.
 `POST /api/jobs` with `kind: scan` runs betterleaks (secrets), a dependency audit chosen by the
 tree's manifest (cargo-audit for `Cargo.lock`, pip-audit for Python, `trivy fs` for any other
 known lockfile) and, when the tree carries IaC files, an `iac` check (`trivy config`).
-`kind: analyze` runs clippy for a Rust tree, ruff's flake8-bandit rules for a Python one, and
-semgrep with the pinned community ruleset for TypeScript/JavaScript, Go, Java, Ruby, PHP, C# and
-C. Findings are on `result.checks[].findings`; a green job means the scanner ran, not that the
-tree is clean.
+`kind: analyze` selects families with `input.analyze.families` (`structure`, `complexity`,
+`dependency`, `quality`, `hunts`; omitted/empty = all applicable to the detected ecosystem).
+`result.analysis[]` reports each family as `ran`, `failed` or `unsupported` with a reason:
+`structure` (files/symbols/LOC), `complexity` (bounded top-N per-function metrics), `dependency`
+(lockfile/manifest inventory), `quality` (clippy, ruff, eslint, `go vet`) and `hunts` (clippy
+security lints, ruff `S`, semgrep community rules). Findings are on both the check and family
+report (`file`/target `path`, `line`, rule `id`, message `title`); a green job means the analyzer
+ran, not that the tree is clean. A missing analyzer binary/ruleset or an unsupported ecosystem
+family reports `unsupported` with the reason — never a silent empty result.
+
+`POST /api/workspaces/symbols` outlines Rust, Python, JS/TS, Go and C/C++ definitions and
+imports with aggregate caps across files; an unsupported file language is named in
+`unsupported[]`.
 
 The report kinds answer beside them: `crate_map` (a `uv.lock` tree's direct `PyPI` dependencies
 against the compiled-in crate table), `dependency_upgrade` (newest release of each direct
@@ -192,6 +201,7 @@ trivy 0.76.2, syft 1.57.0 and semgrep 1.188.0 with the community ruleset pinned 
 | check `failed` | a scanner started but did not run or its report did not parse — infrastructure or tooling, not a verdict about the tree |
 | check `unavailable` | there is nothing for that scanner to do (no IaC marker, no supported manifest); other checks may still decide the job |
 | job `unsupported` | no scanner exists for this tree at all (an HTML-only analyze, a tree without a resolved lock); nothing ran |
+| family `unsupported` | `analyze` requested a family the ecosystem cannot run or the runner image lacks its tool/ruleset; `reason` names the gap |
 
 ### `image_scan` limitation
 
