@@ -24,7 +24,6 @@ import sys
 import time
 import urllib.error
 import urllib.request
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -105,7 +104,9 @@ class Proof:
             return value[:600]
         return value
 
-    def step(self, name: str, method: str, path: str, body: dict | None, expected) -> tuple[int, dict | list | None]:
+    def step(
+        self, name: str, method: str, path: str, body: dict | None, expected
+    ) -> tuple[int, dict | list | None]:
         status, response = self.coding.request(method, path, body, expected)
         self.steps.append(
             {
@@ -147,7 +148,9 @@ class Proof:
                     )
                 return response
             if time.monotonic() >= deadline:
-                raise ProofFailure(f"job {name} ({job_id}) did not finish in {self.args.job_timeout}s")
+                raise ProofFailure(
+                    f"job {name} ({job_id}) did not finish in {self.args.job_timeout}s"
+                )
             time.sleep(self.args.poll_interval)
 
     def jobs_record(self, job_id: str, job: dict) -> None:
@@ -184,7 +187,9 @@ class Proof:
         docs_paths = sorted((docs or {}).get("paths", {}))
         api_paths = sorted((api or {}).get("paths", {}))
         if docs_paths != api_paths:
-            raise ProofFailure("docs/openapi.json and /api/openapi.json path sets differ")
+            raise ProofFailure(
+                "docs/openapi.json and /api/openapi.json path sets differ"
+            )
         self.evidence["openapi"] = {"paths": len(docs_paths), "identical": True}
 
         # 2. Workspace from the Rust target repository (writable root "").
@@ -195,7 +200,11 @@ class Proof:
             "/api/workspaces",
             {
                 "name": f"no-bash-proof-{self.run_id}",
-                "from": {"kind": "git", "repo": target_repo, "ref": self.args.target_ref},
+                "from": {
+                    "kind": "git",
+                    "repo": target_repo,
+                    "ref": self.args.target_ref,
+                },
             },
             (201,),
         )
@@ -245,7 +254,9 @@ class Proof:
             {
                 "id": ws_id,
                 "expected_revision": revision,
-                "ops": [{"op": "write", "path": "sources/a/hack.py", "text": "x = 1\n"}],
+                "ops": [
+                    {"op": "write", "path": "sources/a/hack.py", "text": "x = 1\n"}
+                ],
             },
             (409,),
         )
@@ -253,7 +264,9 @@ class Proof:
             raise ProofFailure(f"protected apply was not path_protected: {error}")
         _, after = c.request("POST", "/api/workspaces/status", {"id": ws_id}, (200,))
         if after["revision"] != revision:
-            raise ProofFailure("a refused protected apply changed the workspace revision")
+            raise ProofFailure(
+                "a refused protected apply changed the workspace revision"
+            )
 
         # 5. Search, symbols and read across the protected roots.
         print("5. search/symbols/read", flush=True)
@@ -307,13 +320,21 @@ class Proof:
                         "name": "source-a",
                         "profile": "python",
                         "root": "sources/a",
-                        "source": {"kind": "workspace", "id": ws_id, "revision": revision},
+                        "source": {
+                            "kind": "workspace",
+                            "id": ws_id,
+                            "revision": revision,
+                        },
                     },
                     {
                         "name": "source-b",
                         "profile": "python",
                         "root": "sources/b",
-                        "source": {"kind": "workspace", "id": ws_id, "revision": revision},
+                        "source": {
+                            "kind": "workspace",
+                            "id": ws_id,
+                            "revision": revision,
+                        },
                     },
                 ],
                 "analyze": {"families": ["structure", "complexity", "dependency"]},
@@ -322,10 +343,18 @@ class Proof:
         analyze_job = self.wait("analyze_sources", analyze_id)
         analysis = (analyze_job.get("result") or {}).get("analysis") or []
         if len(analysis) != 2:
-            raise ProofFailure(f"analyze returned {len(analysis)} source reports, expected 2")
+            raise ProofFailure(
+                f"analyze returned {len(analysis)} source reports, expected 2"
+            )
         for report in analysis:
-            families = {entry.get("family"): entry.get("status") for entry in report.get("families", [])}
-            if not families or any(status not in {"ran", "failed", "unsupported"} for status in families.values()):
+            families = {
+                entry.get("family"): entry.get("status")
+                for entry in report.get("families", [])
+            }
+            if not families or any(
+                status not in {"ran", "failed", "unsupported"}
+                for status in families.values()
+            ):
                 raise ProofFailure(f"analyze report malformed: {report}")
 
         # 7. Edit the Rust target: write a new test file, then format + apply changed files.
@@ -344,7 +373,13 @@ class Proof:
             {
                 "id": ws_id,
                 "expected_revision": status["revision"],
-                "ops": [{"op": "write", "path": "tests/proof_marker.rs", "text": unformatted}],
+                "ops": [
+                    {
+                        "op": "write",
+                        "path": "tests/proof_marker.rs",
+                        "text": unformatted,
+                    }
+                ],
             },
             (200,),
         )
@@ -361,13 +396,19 @@ class Proof:
         result = format_job.get("result") or {}
         changed = result.get("files") or []
         if not changed:
-            raise ProofFailure(f"format job returned no changed files: {result.get('summary')}")
+            raise ProofFailure(
+                f"format job returned no changed files: {result.get('summary')}"
+            )
         ops = []
         for entry in changed:
             if entry.get("encoding") != "gzip+base64":
                 raise ProofFailure(f"unexpected format file encoding: {entry}")
             gz = base64.b64decode(entry["data"])
             decoded = gzip.decompress(gz).decode("utf-8")
+            if "1 + 2" not in decoded:
+                raise ProofFailure(
+                    f"format did not normalise {entry['path']}: {decoded!r}"
+                )
             ops.append(
                 {
                     "op": "write",
@@ -389,7 +430,9 @@ class Proof:
         )
         revision = formatted["revision"]
         if not any(entry["path"] == "tests/proof_marker.rs" for entry in changed):
-            raise ProofFailure(f"format did not report tests/proof_marker.rs: {[e['path'] for e in changed]}")
+            raise ProofFailure(
+                f"format did not report tests/proof_marker.rs: {[e['path'] for e in changed]}"
+            )
 
         # 8. Multi-slice evaluate: Rust target + both protected Python roots, trial edit only.
         print("8. multi-slice evaluate", flush=True)
@@ -439,10 +482,18 @@ class Proof:
                 raise ProofFailure(
                     f"evaluate did not run slice {expected_source!r}; saw {sorted(sources_seen)}"
                 )
-        diff = (eval_result.get("evaluate") or {}).get("diff") or {}
+        diff = (
+            eval_result.get("diff")
+            or (eval_result.get("evaluate") or {}).get("diff")
+            or {}
+        )
         if "tests/proof_eval.rs" not in (diff.get("added") or []):
-            raise ProofFailure(f"evaluate diff does not report tests/proof_eval.rs: {diff}")
-        _, after_eval = c.request("POST", "/api/workspaces/status", {"id": ws_id}, (200,))
+            raise ProofFailure(
+                f"evaluate diff does not report tests/proof_eval.rs: {diff}"
+            )
+        _, after_eval = c.request(
+            "POST", "/api/workspaces/status", {"id": ws_id}, (200,)
+        )
         if after_eval["revision"] != revision:
             raise ProofFailure("evaluate mutated the workspace revision")
 
@@ -503,14 +554,21 @@ class Proof:
             "gateway_pulls_list_files",
             "POST",
             "/api/github",
-            {"op": "pulls_list_files", "repo": new_repo, "pull_number": pr_number, "per_page": 100},
+            {
+                "op": "pulls_list_files",
+                "repo": new_repo,
+                "pull_number": pr_number,
+                "per_page": 100,
+            },
             (200,),
         )
         names = [entry.get("filename", "") for entry in files]
         if any(name.startswith("sources/") for name in names):
             raise ProofFailure(f"protected source files leaked into the PR: {names}")
         if "tests/proof_marker.rs" not in names:
-            raise ProofFailure(f"target edit tests/proof_marker.rs missing from PR files: {names[:20]}")
+            raise ProofFailure(
+                f"target edit tests/proof_marker.rs missing from PR files: {names[:20]}"
+            )
         if "Cargo.toml" not in names:
             raise ProofFailure(f"target Cargo.toml missing from PR files: {names[:20]}")
         _, comment = self.step(
@@ -539,7 +597,12 @@ class Proof:
                 ],
                 "jobs": self.jobs,
                 "kinds": self.kinds,
-                "pr": {"repo": new_repo, "number": pr_number, "url": pr_url, "branch": delivered.get("branch")},
+                "pr": {
+                    "repo": new_repo,
+                    "number": pr_number,
+                    "url": pr_url,
+                    "branch": delivered.get("branch"),
+                },
                 "comment": {"id": comment.get("id"), "url": comment.get("html_url")},
                 "pr_files": names,
                 "no_command_job": True,
@@ -562,15 +625,23 @@ class Proof:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default=os.environ.get("CODING_URL", "https://coding.internal"))
+    parser.add_argument(
+        "--url", default=os.environ.get("CODING_URL", "https://coding.internal")
+    )
     parser.add_argument("--tenant", default=os.environ.get("CODING_TENANT", "conveyor"))
     parser.add_argument("--token", default=os.environ.get("CODING_TOKEN"))
     parser.add_argument("--evidence", default="docs/evidence/no-bash-loop.json")
-    parser.add_argument("--run-id", default=None, help="suffix for created resources; default UTC timestamp")
+    parser.add_argument(
+        "--run-id",
+        default=None,
+        help="suffix for created resources; default UTC timestamp",
+    )
     parser.add_argument("--target-repo", default="conveyor-coding/py2rs-fixture-svc-rs")
     parser.add_argument("--target-ref", default="main")
     parser.add_argument("--source-a", default="conveyor-coding/py2rs-fixture-svc")
-    parser.add_argument("--source-b", default="conveyor-coding/aa-feature-capstone-fixture")
+    parser.add_argument(
+        "--source-b", default="conveyor-coding/aa-feature-capstone-fixture"
+    )
     parser.add_argument("--source-ref", default="main")
     parser.add_argument("--request-timeout", type=int, default=120)
     parser.add_argument("--job-timeout", type=int, default=1800)

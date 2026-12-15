@@ -1,0 +1,622 @@
+{
+  "scenario": "no-bash multi-Python-source -> single-Rust-repo loop",
+  "unit": "nonagenticai/coding#106",
+  "run_id": "20261215193110",
+  "url": "https://coding.internal",
+  "tenant": "nonagentic",
+  "started_at": "2026-12-15T19:31:10.483554+00:00",
+  "openapi": {
+    "paths": 31,
+    "identical": true
+  },
+  "workspace_id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+  "workspace_revision": 5,
+  "roots": [
+    {
+      "root": "",
+      "read_only": false
+    },
+    {
+      "root": "sources/a",
+      "read_only": true
+    },
+    {
+      "root": "sources/b",
+      "read_only": true
+    }
+  ],
+  "jobs": [
+    {
+      "name": "analyze_sources",
+      "id": "b9e899c1-d069-4642-aa0f-e24154f34135",
+      "kind": "analyze",
+      "status": "succeeded",
+      "checks": [
+        {
+          "name": "analysis:structure",
+          "source": "source-a",
+          "status": "passed"
+        },
+        {
+          "name": "analysis:complexity",
+          "source": "source-a",
+          "status": "passed"
+        },
+        {
+          "name": "analysis:dependency",
+          "source": "source-a",
+          "status": "passed"
+        },
+        {
+          "name": "analysis:structure",
+          "source": "source-b",
+          "status": "passed"
+        },
+        {
+          "name": "analysis:complexity",
+          "source": "source-b",
+          "status": "passed"
+        },
+        {
+          "name": "analysis:dependency",
+          "source": "source-b",
+          "status": "passed"
+        }
+      ],
+      "summary": "6 of 6 analysis families ran (43 findings); 0 unsupported"
+    },
+    {
+      "name": "format_target",
+      "id": "b236d671-7f5d-4244-99d3-22c4935f548b",
+      "kind": "format",
+      "status": "succeeded",
+      "checks": [
+        {
+          "name": "format",
+          "source": null,
+          "status": "passed"
+        }
+      ],
+      "summary": "1 file(s) changed by format"
+    },
+    {
+      "name": "evaluate_slices",
+      "id": "148d0cbe-c5c1-4245-b345-1943b1aaa70e",
+      "kind": "evaluate",
+      "status": "succeeded",
+      "checks": [
+        {
+          "name": "cargo test --doc",
+          "source": "target",
+          "status": "passed"
+        },
+        {
+          "name": "cargo nextest",
+          "source": "target",
+          "status": "passed"
+        },
+        {
+          "name": "uv sync",
+          "source": "source-a",
+          "status": "passed"
+        },
+        {
+          "name": "pytest",
+          "source": "source-a",
+          "status": "passed"
+        },
+        {
+          "name": "uv sync",
+          "source": "source-b",
+          "status": "passed"
+        },
+        {
+          "name": "pytest",
+          "source": "source-b",
+          "status": "passed"
+        }
+      ],
+      "tests": [
+        {
+          "check": "cargo nextest",
+          "failed": 0,
+          "passed": 28,
+          "skipped": 0,
+          "source": "target",
+          "total": 28,
+          "truncated": false
+        },
+        {
+          "check": "pytest",
+          "failed": 0,
+          "passed": 24,
+          "skipped": 0,
+          "source": "source-a",
+          "total": 24,
+          "truncated": false
+        },
+        {
+          "check": "pytest",
+          "failed": 0,
+          "passed": 19,
+          "skipped": 0,
+          "source": "source-b",
+          "total": 19,
+          "truncated": false
+        }
+      ],
+      "summary": "6 of 6 checks passed"
+    },
+    {
+      "name": "repo_create",
+      "id": "ee7866ee-bd8b-4913-a1fb-245fb56a373e",
+      "kind": "repo_create",
+      "status": "succeeded",
+      "checks": [],
+      "summary": "created conveyor-coding/no-bash-proof-20261215193110"
+    },
+    {
+      "name": "deliver",
+      "id": "494bf61e-5ec5-4894-a414-2734dd382fcf",
+      "kind": "github_op",
+      "status": "succeeded",
+      "checks": [],
+      "summary": "delivered to PR #1 in conveyor-coding/no-bash-proof-20261215193110"
+    }
+  ],
+  "kinds": [
+    "analyze",
+    "format",
+    "evaluate",
+    "repo_create",
+    "github_op"
+  ],
+  "pr": {
+    "repo": "conveyor-coding/no-bash-proof-20261215193110",
+    "number": 1,
+    "url": "https://github.com/conveyor-coding/no-bash-proof-20261215193110/pull/1",
+    "branch": "coding/no-bash-proof/494bf61e-5ec5-4894-a414-2734dd382fcf"
+  },
+  "comment": {
+    "id": 7747331923,
+    "url": "https://github.com/conveyor-coding/no-bash-proof-20261215193110/pull/1#issuecomment-7747331923"
+  },
+  "pr_files": [
+    ".dockerignore",
+    ".github/workflows/ci.yml",
+    ".gitignore",
+    "Cargo.lock",
+    "Cargo.toml",
+    "Dockerfile",
+    "README.md",
+    "migrations/0001_create_tags.sql",
+    "migrations/0002_create_notes.sql",
+    "openapi.json",
+    "parity.toml",
+    "parity/requests.jsonl",
+    "rust-toolchain.toml",
+    "scripts/differential-probe/probe.py",
+    "scripts/differential-probe/upstream.py",
+    "scripts/rename.sh",
+    "src/config.rs",
+    "src/db.rs",
+    "src/error.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/pyjson.rs",
+    "src/routes/health.rs",
+    "src/routes/mod.rs",
+    "src/routes/notes.rs",
+    "src/routing.rs",
+    "src/telemetry.rs",
+    "src/tenant.rs",
+    "src/upstream.rs",
+    "tests/common/mod.rs",
+    "tests/db.rs",
+    "tests/http.rs",
+    "tests/parity_replay.rs",
+    "tests/proof_marker.rs"
+  ],
+  "no_command_job": true,
+  "steps": [
+    {
+      "name": "openapi_docs",
+      "method": "GET",
+      "path": "/docs/openapi.json",
+      "status": 200,
+      "response": {
+        "truncated": true,
+        "preview": "{\"openapi\": \"3.1.0\", \"info\": {\"title\": \"coding\", \"description\": \"Sandboxed code-check service: queues jobs over HTTP and runs each in an isolated kata Pod\", \"license\": {\"name\": \"Apache-2.0\", \"identifier\": \"Apache-2.0\"}, \"version\": \"0.1.0\"}, \"paths\": {\"/api/github\": {\"post\": {\"tags\": [\"github\"], \"summary\": \"Run one typed GitHub operation (`issues`, `branches`, `commits`, `pulls`, `actions`,\\n`workflows`). The body is the closed [`GithubRequest`] contract; unknown fields, unknown ops\\nand out-of-bound values are 400 `invalid_request`. Allowlist refusals, public-repository\\nwrites and default-branch writes are 403 `github_permission_denied` before any GitHub call.\", \"description\": \"# Errors\\n\\nRendered in the service's single error envelope: `400 invalid_request`, `401 unauthorized`,\\n`403 github_permission_denied`, `404 github_not_found`, `503 github_not_configured`, and\\n`github_api_error` (retryable on 5xx/429/transport failures).\", \"operationId\": \"execute\", \"parameters\": [{\"name\": \"X-Tenant-Id\", \"in\": \"header\", \"description\": \"Tenant id set by the trusted edge.\", \"required\": true, \"schema\": {\"type\": \"string\"}}], \"requestBody\": {\"content\": {\"application/json\": {\"schema\": {\"$ref\": \""
+      }
+    },
+    {
+      "name": "openapi_api",
+      "method": "GET",
+      "path": "/api/openapi.json",
+      "status": 200,
+      "response": {
+        "truncated": true,
+        "preview": "{\"openapi\": \"3.1.0\", \"info\": {\"title\": \"coding\", \"description\": \"Sandboxed code-check service: queues jobs over HTTP and runs each in an isolated kata Pod\", \"license\": {\"name\": \"Apache-2.0\", \"identifier\": \"Apache-2.0\"}, \"version\": \"0.1.0\"}, \"paths\": {\"/api/github\": {\"post\": {\"tags\": [\"github\"], \"summary\": \"Run one typed GitHub operation (`issues`, `branches`, `commits`, `pulls`, `actions`,\\n`workflows`). The body is the closed [`GithubRequest`] contract; unknown fields, unknown ops\\nand out-of-bound values are 400 `invalid_request`. Allowlist refusals, public-repository\\nwrites and default-branch writes are 403 `github_permission_denied` before any GitHub call.\", \"description\": \"# Errors\\n\\nRendered in the service's single error envelope: `400 invalid_request`, `401 unauthorized`,\\n`403 github_permission_denied`, `404 github_not_found`, `503 github_not_configured`, and\\n`github_api_error` (retryable on 5xx/429/transport failures).\", \"operationId\": \"execute\", \"parameters\": [{\"name\": \"X-Tenant-Id\", \"in\": \"header\", \"description\": \"Tenant id set by the trusted edge.\", \"required\": true, \"schema\": {\"type\": \"string\"}}], \"requestBody\": {\"content\": {\"application/json\": {\"schema\": {\"$ref\": \""
+      }
+    },
+    {
+      "name": "workspace_create",
+      "method": "POST",
+      "path": "/api/workspaces",
+      "status": 201,
+      "response": {
+        "base_commit": "edd77846bb4099b9b5efe1d849b5d22742abd4cd",
+        "base_kind": "git",
+        "base_ref": "main",
+        "base_repo": "conveyor-coding/py2rs-fixture-svc-rs",
+        "bytes": 211885,
+        "created_at": "2026-12-15T19:31:13Z",
+        "files": 33,
+        "id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+        "name": "no-bash-proof-20261215193110",
+        "revision": 1,
+        "roots": [
+          {
+            "origin_commit": "edd77846bb4099b9b5efe1d849b5d22742abd4cd",
+            "origin_kind": "git",
+            "origin_ref": "main",
+            "origin_repo": "conveyor-coding/py2rs-fixture-svc-rs",
+            "read_only": false,
+            "root": ""
+          }
+        ],
+        "updated_at": "2026-12-15T19:31:13Z"
+      }
+    },
+    {
+      "name": "import_source_a",
+      "method": "POST",
+      "path": "/api/workspaces/import",
+      "status": 200,
+      "response": {
+        "bytes": 329868,
+        "existing_skipped": 0,
+        "files": 55,
+        "id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+        "imported": 22,
+        "replaced": 0,
+        "revision": 2,
+        "skipped": []
+      }
+    },
+    {
+      "name": "import_source_b",
+      "method": "POST",
+      "path": "/api/workspaces/import",
+      "status": 200,
+      "response": {
+        "bytes": 386106,
+        "existing_skipped": 0,
+        "files": 64,
+        "id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+        "imported": 9,
+        "replaced": 0,
+        "revision": 3,
+        "skipped": []
+      }
+    },
+    {
+      "name": "workspace_status",
+      "method": "POST",
+      "path": "/api/workspaces/status",
+      "status": 200,
+      "response": {
+        "id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+        "name": "no-bash-proof-20261215193110",
+        "base_kind": "git",
+        "base_repo": "conveyor-coding/py2rs-fixture-svc-rs",
+        "base_ref": "main",
+        "base_commit": "edd77846bb4099b9b5efe1d849b5d22742abd4cd",
+        "revision": 3,
+        "files": 64,
+        "bytes": 386106,
+        "created_at": "2026-12-15T19:31:13Z",
+        "updated_at": "2026-12-15T19:31:21Z",
+        "roots": [
+          {
+            "root": "",
+            "origin_kind": "git",
+            "origin_repo": "conveyor-coding/py2rs-fixture-svc-rs",
+            "origin_ref": "main",
+            "origin_commit": "edd77846bb4099b9b5efe1d849b5d22742abd4cd",
+            "read_only": false
+          },
+          {
+            "root": "sources/a",
+            "origin_kind": "git",
+            "origin_repo": "conveyor-coding/py2rs-fixture-svc",
+            "origin_ref": "main",
+            "origin_commit": "9aad7395aa98dfba444039b6c1c2d10dd9fdaa9f",
+            "read_only": true
+          },
+          {
+            "root": "sources/b",
+            "origin_kind": "git",
+            "origin_repo": "conveyor-coding/aa-feature-capstone-fixture",
+            "origin_ref": "main",
+            "origin_commit": "4e6a22e0ce986915b38d5051430e5d27505b8f07",
+            "read_only": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "protected_apply_refused",
+      "method": "POST",
+      "path": "/api/workspaces/apply",
+      "status": 409,
+      "response": {
+        "error": {
+          "code": "path_protected",
+          "message": "path \"sources/a/hack.py\" is inside the read-only workspace root \"sources/a\"",
+          "retryable": false
+        }
+      }
+    },
+    {
+      "name": "search_sources_a",
+      "method": "POST",
+      "path": "/api/workspaces/search",
+      "status": 200,
+      "response": {
+        "hits": [
+          {
+            "path": "sources/a/alembic.ini",
+            "line": 20,
+            "column": 1,
+            "text": "class = StreamHandler"
+          },
+          {
+            "path": "sources/a/migrations/env.py",
+            "line": 11,
+            "column": 1,
+            "text": "def run_migrations_offline() -> None:"
+          },
+          {
+            "path": "sources/a/migrations/env.py",
+            "line": 17,
+            "column": 1,
+            "text": "def run_migrations_online() -> None:"
+          },
+          {
+            "path": "sources/a/migrations/script.py.mako",
+            "line": 17,
+            "column": 1,
+            "text": "def upgrade() -> None:"
+          },
+          {
+            "path": "sources/a/migrations/script.py.mako",
+            "line": 21,
+            "column": 1,
+            "text": "def downgrade() -> None:"
+          }
+        ],
+        "files_searched": 6,
+        "bytes_searched": 7276,
+        "truncated": true
+      }
+    },
+    {
+      "name": "search_sources_b",
+      "method": "POST",
+      "path": "/api/workspaces/search",
+      "status": 200,
+      "response": {
+        "hits": [
+          {
+            "path": "sources/b/src/inventory.py",
+            "line": 8,
+            "column": 1,
+            "text": "class InventoryError(Exception):"
+          },
+          {
+            "path": "sources/b/src/inventory.py",
+            "line": 9,
+            "column": 13,
+            "text": "    \"\"\"Base class for every error this module raises.\"\"\""
+          },
+          {
+            "path": "sources/b/src/inventory.py",
+            "line": 12,
+            "column": 1,
+            "text": "class UnknownSku(InventoryError):"
+          },
+          {
+            "path": "sources/b/src/inventory.py",
+            "line": 16,
+            "column": 1,
+            "text": "class DuplicateSku(InventoryError):"
+          },
+          {
+            "path": "sources/b/src/inventory.py",
+            "line": 20,
+            "column": 1,
+            "text": "class InsufficientStock(InventoryError):"
+          }
+        ],
+        "files_searched": 7,
+        "bytes_searched": 14664,
+        "truncated": true
+      }
+    },
+    {
+      "name": "symbols_source_a",
+      "method": "POST",
+      "path": "/api/workspaces/symbols",
+      "status": 200,
+      "response": {
+        "truncated": true,
+        "preview": "{\"symbols\": [{\"name\": \"run_migrations_offline\", \"kind\": \"function\", \"path\": \"sources/a/migrations/env.py\", \"start_line\": 11, \"end_line\": 14, \"signature\": \"def run_migrations_offline() -> None:\"}, {\"name\": \"run_migrations_online\", \"kind\": \"function\", \"path\": \"sources/a/migrations/env.py\", \"start_line\": 17, \"end_line\": 23, \"signature\": \"def run_migrations_online() -> None:\"}, {\"name\": \"upgrade\", \"kind\": \"function\", \"path\": \"sources/a/migrations/versions/0001_create_tags.py\", \"start_line\": 16, \"end_line\": 23, \"signature\": \"def upgrade() -> None:\"}, {\"name\": \"downgrade\", \"kind\": \"function\", \"path\": \"sources/a/migrations/versions/0001_create_tags.py\", \"start_line\": 26, \"end_line\": 27, \"signature\": \"def downgrade() -> None:\"}, {\"name\": \"upgrade\", \"kind\": \"function\", \"path\": \"sources/a/migrations/versions/0002_create_notes.py\", \"start_line\": 16, \"end_line\": 37, \"signature\": \"def upgrade() -> None:\"}, {\"name\": \"downgrade\", \"kind\": \"function\", \"path\": \"sources/a/migrations/versions/0002_create_notes.py\", \"start_line\": 40, \"end_line\": 42, \"signature\": \"def downgrade() -> None:\"}, {\"name\": \"err\", \"kind\": \"function\", \"path\": \"sources/a/scripts/build_parity.py\", \"start_line\": 32, \"end_line\": 33"
+      }
+    },
+    {
+      "name": "read_source_a",
+      "method": "POST",
+      "path": "/api/workspaces/read",
+      "status": 200,
+      "response": {
+        "files": [
+          {
+            "path": "sources/a/alembic.ini",
+            "sha256": "e8f7e7118437b1f2d4ab2ca36a1bc9e6db3bbe5514593c814bba38a7353f2e71",
+            "size": 371,
+            "binary": false,
+            "executable": false,
+            "symlink": false,
+            "encoding": "utf-8",
+            "text": "[alembic]\nscript_location = %(here)s/migrations\nprepend_sys_path = .\npath_separator = os\n\n[loggers]\nkeys = root\n\n[handlers]\nkeys = console\n\n[formatters]\nkeys = generic\n\n[logger_root]\nlevel = WARNING\nhandlers = console\n\n[handler_console]\nclass = StreamHandler\nargs = (sys.stderr,)\nformatter = generic\n\n[formatter_generic]\nformat = %(levelname)-5.5s [%(name)s] %(message)s\n",
+            "line_count": 25,
+            "start_line": 1,
+            "end_line": 25,
+            "truncated": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "submit_analyze_sources",
+      "method": "POST",
+      "path": "/api/jobs",
+      "status": 202,
+      "response": {
+        "id": "b9e899c1-d069-4642-aa0f-e24154f34135",
+        "kind": "analyze",
+        "status": "queued",
+        "timings": {
+          "queued_at": "2026-12-15T19:31:28Z"
+        }
+      }
+    },
+    {
+      "name": "apply_target_edit",
+      "method": "POST",
+      "path": "/api/workspaces/apply",
+      "status": 200,
+      "response": {
+        "id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+        "results": [
+          {
+            "bytes": 77,
+            "op": "write",
+            "path": "tests/proof_marker.rs",
+            "sha256": "00a64cbd468cfea54c77072322c1f3b71a8c3ddb621804644d9b461e0066f8bc"
+          }
+        ],
+        "revision": 4
+      }
+    },
+    {
+      "name": "submit_format_target",
+      "method": "POST",
+      "path": "/api/jobs",
+      "status": 202,
+      "response": {
+        "id": "b236d671-7f5d-4244-99d3-22c4935f548b",
+        "kind": "format",
+        "status": "queued",
+        "workspace_id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+        "timings": {
+          "queued_at": "2026-12-15T19:31:48Z"
+        }
+      }
+    },
+    {
+      "name": "apply_format_files",
+      "method": "POST",
+      "path": "/api/workspaces/apply",
+      "status": 200,
+      "response": {
+        "id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+        "results": [
+          {
+            "bytes": 79,
+            "op": "write",
+            "path": "tests/proof_marker.rs",
+            "sha256": "9fdcd7e0f6584a7f18a84ea73f926927da476439ff550d6e265c2412b7f1a944"
+          }
+        ],
+        "revision": 5
+      }
+    },
+    {
+      "name": "submit_evaluate_slices",
+      "method": "POST",
+      "path": "/api/jobs",
+      "status": 202,
+      "response": {
+        "id": "148d0cbe-c5c1-4245-b345-1943b1aaa70e",
+        "kind": "evaluate",
+        "status": "queued",
+        "timings": {
+          "queued_at": "2026-12-15T19:32:06Z"
+        }
+      }
+    },
+    {
+      "name": "submit_repo_create",
+      "method": "POST",
+      "path": "/api/jobs",
+      "status": 202,
+      "response": {
+        "id": "ee7866ee-bd8b-4913-a1fb-245fb56a373e",
+        "kind": "repo_create",
+        "status": "queued",
+        "timings": {
+          "queued_at": "2026-12-15T19:34:25Z"
+        }
+      }
+    },
+    {
+      "name": "submit_deliver",
+      "method": "POST",
+      "path": "/api/jobs",
+      "status": 202,
+      "response": {
+        "id": "494bf61e-5ec5-4894-a414-2734dd382fcf",
+        "kind": "github_op",
+        "status": "queued",
+        "workspace_id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+        "timings": {
+          "queued_at": "2026-12-15T19:34:34Z"
+        }
+      }
+    },
+    {
+      "name": "gateway_pulls_get",
+      "method": "POST",
+      "path": "/api/github",
+      "status": 200,
+      "response": {
+        "truncated": true,
+        "preview": "{\"_links\": {\"comments\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/issues/1/comments\"}, \"commits\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/pulls/1/commits\"}, \"html\": {\"href\": \"https://github.com/conveyor-coding/no-bash-proof-20261215193110/pull/1\"}, \"issue\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/issues/1\"}, \"review_comment\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/pulls/comments{/number}\"}, \"review_comments\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/pulls/1/comments\"}, \"self\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/pulls/1\"}, \"statuses\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/statuses/109d2de56dd240e14c89c639ac36a743b56f33d7\"}}, \"active_lock_reason\": null, \"additions\": 6433, \"assignee\": null, \"assignees\": [], \"author_association\": \"NONE\", \"auto_merge\": null, \"base\": {\"label\": \"conveyor-coding:main\", \"ref\": \"main\", \"repo\": {\"allow_forking\": false, \"archive_url\": \"https://api.githu"
+      }
+    },
+    {
+      "name": "gateway_pulls_list_files",
+      "method": "POST",
+      "path": "/api/github",
+      "status": 200,
+      "response": {
+        "truncated": true,
+        "preview": "[{\"additions\": 15, \"blob_url\": \"https://github.com/conveyor-coding/no-bash-proof-20261215193110/blob/109d2de56dd240e14c89c639ac36a743b56f33d7/.dockerignore\", \"changes\": 15, \"contents_url\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/contents/.dockerignore?ref=109d2de56dd240e14c89c639ac36a743b56f33d7\", \"deletions\": 0, \"filename\": \".dockerignore\", \"patch\": \"@@ -0,0 +1,15 @@\\n+# Build outputs and other checkouts.\\n+target/\\n+.worktrees/\\n+.git/\\n+.github/\\n+# Secrets and local env files never enter the build context.\\n+.env\\n+*.env\\n+# Not part of the build.\\n+parity/\\n+parity.toml\\n+scripts/\\n+README.md\\n+Dockerfile\\n+.dockerignore\", \"raw_url\": \"https://github.com/conveyor-coding/no-bash-proof-20261215193110/raw/109d2de56dd240e14c89c639ac36a743b56f33d7/.dockerignore\", \"sha\": \"57d123981a52a1d700619903d3c3b02c34471560\", \"status\": \"added\"}, {\"additions\": 124, \"blob_url\": \"https://github.com/conveyor-coding/no-bash-proof-20261215193110/blob/109d2de56dd240e14c89c639ac36a743b56f33d7/.github%2Fworkflows%2Fci.yml\", \"changes\": 124, \"contents_url\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/contents/.github%2Fworkflows%2Fci.yml?ref"
+      }
+    },
+    {
+      "name": "gateway_pulls_comment",
+      "method": "POST",
+      "path": "/api/github",
+      "status": 200,
+      "response": {
+        "truncated": true,
+        "preview": "{\"author_association\": \"NONE\", \"body\": \"No-bash proof run 20261215193110: https://coding.internal\", \"created_at\": \"2026-12-15T19:34:51Z\", \"html_url\": \"https://github.com/conveyor-coding/no-bash-proof-20261215193110/pull/1#issuecomment-7747331923\", \"id\": 7747331923, \"issue_url\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/issues/1\", \"minimized\": null, \"node_id\": \"IC_kwDOWU3Iz88AAAABzcbnUw\", \"performed_via_github_app\": {\"created_at\": \"2026-09-22T06:38:53Z\", \"description\": \"public app for coding repo access management\", \"events\": [], \"external_url\": \"https://nonagentic.ai\", \"html_url\": \"https://github.com/apps/nonagenticai\", \"id\": 5029921, \"name\": \"NonagenticAI\", \"node_id\": \"A_kwHODoRPGs4ATMAh\", \"owner\": {\"avatar_url\": \"https://avatars.githubusercontent.com/u/243552026?v=4\", \"events_url\": \"https://api.github.com/users/nonagenticai/events{/privacy}\", \"followers_url\": \"https://api.github.com/users/nonagenticai/followers\", \"following_url\": \"https://api.github.com/users/nonagenticai/following{/other_user}\", \"gists_url\": \"https://api.github.com/users/nonagenticai/gists{/gist_id}\", \"gravatar_id\": \"\", \"html_url\": \"https://github.com/nonagenticai\", \"id\": 2435520"
+      }
+    }
+  ],
+  "finished_at": "2026-12-15T19:34:51.642364+00:00",
+  "passed": true
+}
