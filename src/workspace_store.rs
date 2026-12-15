@@ -111,6 +111,28 @@ fn workspace_not_found(id: &str) -> AppError {
     )
 }
 
+/// Blob GC is serialized against workspace mutations: every transaction that adds a blob
+/// reference takes the shared lock, and delete/reap take the exclusive lock around their sweep.
+const BLOB_GC_LOCK: i64 = 4_204_171_001;
+
+async fn lock_blobs_shared(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<(), AppError> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(BLOB_GC_LOCK)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn lock_blobs_exclusive(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), AppError> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(BLOB_GC_LOCK)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// What a new workspace's base snapshot came from.
 pub struct NewWorkspaceBase<'a> {
     /// `empty`, `upload` or `git`.
@@ -305,6 +327,7 @@ pub async fn create(
     }
 
     let mut tx = pool.begin().await?;
+    lock_blobs_shared(&mut tx).await?;
     let (id,): (String,) = sqlx::query_as(
         r"
         INSERT INTO workspaces (tenant_id, name, base_kind, base_repo, base_ref, base_commit)
@@ -434,7 +457,7 @@ pub async fn list(
     tenant: &str,
     limit: u32,
     after: Option<&str>,
-) -> Result<Vec<WorkspaceMeta>, AppError> {
+) -> Result<(Vec<WorkspaceMeta>, bool), AppError> {
     let sql = r#"
         SELECT w.id::text AS id,
                w.name,
@@ -457,7 +480,7 @@ pub async fn list(
     "#;
     let rows: Vec<MetaRow> = sqlx::query_as(sql)
         .bind(tenant)
-        .bind(i64::from(limit))
+        .bind(i64::from(limit) + 1)
         .bind(after)
         .fetch_all(pool)
         .await
@@ -468,7 +491,12 @@ pub async fn list(
                 AppError::Database(error)
             }
         })?;
-    Ok(rows.into_iter().map(WorkspaceMeta::from).collect())
+    let has_more = rows.len() > limit as usize;
+    let mut metas: Vec<WorkspaceMeta> = rows.into_iter().map(WorkspaceMeta::from).collect();
+    if has_more {
+        metas.truncate(limit as usize);
+    }
+    Ok((metas, has_more))
 }
 
 /// What a restore changed.
@@ -508,6 +536,7 @@ pub async fn restore(
         _ => None,
     };
     let mut tx = pool.begin().await?;
+    lock_blobs_shared(&mut tx).await?;
     let locked: Option<(i64,)> = sqlx::query_as(
         "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
     )
@@ -729,6 +758,7 @@ pub async fn load_snapshot(
     id: &str,
 ) -> Result<(WorkspaceMeta, Tree), AppError> {
     let mut tx = pool.begin().await?;
+    lock_blobs_shared(&mut tx).await?;
     let row: Option<(i64,)> = sqlx::query_as(
         "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR SHARE",
     )
@@ -765,8 +795,42 @@ pub async fn load_snapshot(
         .into_iter()
         .collect()
     };
-    // Commit the read before the metadata query below (the row lock already pinned the revision;
-    // releasing it now is enough for a consistent read of the same revision).
+    // Read the metadata inside the same locked transaction as its files: a concurrent apply
+    // waits for this snapshot's row lock, so revision and tree can never disagree.
+    let meta_row: Option<MetaRow> = sqlx::query_as(
+        r#"
+        SELECT w.id::text AS id,
+               w.name,
+               w.base_kind,
+               w.base_repo,
+               w.base_ref,
+               w.base_commit,
+               w.revision,
+               COALESCE((SELECT count(*) FROM workspace_files f
+                         WHERE f.workspace_id = w.id), 0)::bigint AS files,
+               COALESCE((SELECT sum(f.size) FROM workspace_files f
+                         WHERE f.workspace_id = w.id), 0)::bigint AS bytes,
+               to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
+               to_char(w.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
+        FROM workspaces w
+        WHERE w.id = $2::uuid AND w.tenant_id = $1
+    "#,
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| map_uuid(error, "workspace", id))?;
+    let meta = meta_row
+        .map(WorkspaceMeta::from)
+        .ok_or_else(|| workspace_not_found(id))?;
+    // A snapshot is a read of the workspace; touch it so the reaper does not reap a workspace a
+    // running job is actively reading.
+    sqlx::query("UPDATE workspaces SET updated_at = now() WHERE id = $2::uuid AND tenant_id = $1")
+        .bind(tenant)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
 
     let mut tree = Tree::new();
@@ -780,7 +844,6 @@ pub async fn load_snapshot(
         let executable = file.executable();
         tree.insert(file.path, TreeFile { data, executable });
     }
-    let meta = get(pool, tenant, id).await?;
     Ok((meta, tree))
 }
 
@@ -808,6 +871,7 @@ pub async fn apply(
     }
 
     let mut tx = pool.begin().await?;
+    lock_blobs_shared(&mut tx).await?;
     let locked: Option<(i64,)> = sqlx::query_as(
         "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
     )
@@ -892,6 +956,10 @@ pub async fn apply(
 
     let outcome =
         apply_ops(&initial, base_files, base_bytes, ops).map_err(|error| ws_err(&error))?;
+    if outcome.writes.is_empty() && outcome.deletes.is_empty() {
+        tx.rollback().await?;
+        return Ok((current_revision, outcome.outcomes));
+    }
 
     // Persist upserts: new blobs first, then file rows (array binds, with the id cast once).
     let mut blob_shas: Vec<String> = Vec::new();
@@ -1026,6 +1094,7 @@ pub async fn import(
     }
 
     let mut tx = pool.begin().await?;
+    lock_blobs_shared(&mut tx).await?;
     let locked: Option<(i64,)> = sqlx::query_as(
         "SELECT revision FROM workspaces WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE",
     )
@@ -1362,13 +1431,16 @@ pub async fn idempotency_release(
 ///
 /// `AppError::BadRequest` for a malformed id and `AppError::Database` when a query fails.
 pub async fn delete(pool: &PgPool, tenant: &str, id: &str) -> Result<bool, AppError> {
+    let mut tx = pool.begin().await?;
+    lock_blobs_exclusive(&mut tx).await?;
     let outcome = sqlx::query("DELETE FROM workspaces WHERE id = $2::uuid AND tenant_id = $1")
         .bind(tenant)
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|error| map_uuid(error, "workspace", id))?;
     if outcome.rows_affected() == 0 {
+        tx.rollback().await?;
         return Ok(false);
     }
     sqlx::query(
@@ -1386,8 +1458,9 @@ pub async fn delete(pool: &PgPool, tenant: &str, id: &str) -> Result<bool, AppEr
         ",
     )
     .bind(tenant)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(true)
 }
 
@@ -1398,19 +1471,31 @@ pub async fn delete(pool: &PgPool, tenant: &str, id: &str) -> Result<bool, AppEr
 ///
 /// `AppError::Database` when either query fails.
 pub async fn reap_expired(pool: &PgPool, older_than_seconds: i64) -> Result<u64, AppError> {
+    let mut tx = pool.begin().await?;
+    lock_blobs_exclusive(&mut tx).await?;
     let deleted = sqlx::query(
         r"
         DELETE FROM workspaces w
         WHERE w.updated_at < now() - make_interval(secs => $1::int)
           AND NOT EXISTS (
               SELECT 1 FROM jobs j
-              WHERE j.workspace_id = w.id
-                AND j.status IN ('queued', 'running')
+              WHERE j.status IN ('queued', 'running')
+                AND (
+                    j.workspace_id = w.id
+                    OR (j.input->'source'->>'kind' = 'workspace'
+                        AND j.input->'source'->>'id' = w.id::text)
+                    OR EXISTS (
+                        SELECT 1
+                        FROM jsonb_array_elements(COALESCE(j.input->'sources', '[]'::jsonb)) s
+                        WHERE s->'source'->>'kind' = 'workspace'
+                          AND s->'source'->>'id' = w.id::text
+                    )
+                )
           )
         ",
     )
     .bind(older_than_seconds)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     if deleted > 0 {
@@ -1427,8 +1512,35 @@ pub async fn reap_expired(pool: &PgPool, older_than_seconds: i64) -> Result<u64,
             )
             ",
         )
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
     Ok(deleted)
+}
+
+/// Refresh a claimed idempotency row while its request is still alive.
+///
+/// # Errors
+///
+/// `AppError::Database` when the update fails.
+pub async fn idempotency_touch(
+    pool: &PgPool,
+    tenant: &str,
+    key: &str,
+    request_hash: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
+        r"
+        UPDATE workspace_idempotency
+        SET created_at = now()
+        WHERE tenant_id = $1 AND key = $2 AND request_hash = $3 AND body IS NULL
+        ",
+    )
+    .bind(tenant)
+    .bind(key)
+    .bind(request_hash)
+    .execute(pool)
+    .await?;
+    Ok(())
 }

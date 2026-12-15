@@ -127,26 +127,54 @@ async fn idempotent(
             "idempotency_in_flight",
             "a request with this Idempotency-Key is still running".to_owned(),
         )),
-        workspace_store::IdempotencyState::Fresh => match run.await {
-            Ok(body) => {
-                workspace_store::idempotency_finish(
-                    &state.pool,
-                    tenant.as_str(),
-                    &key,
-                    &hash,
-                    i32::from(ok_status.as_u16()),
-                    &body,
-                )
-                .await?;
-                Ok((ok_status, Json(body)).into_response())
+        workspace_store::IdempotencyState::Fresh => {
+            // Keep the claim fresh while a long mutation is still running, so a live request is
+            // never reclaimed as stale (only a crashed one stops touching and is reclaimed).
+            let pool = state.pool.clone();
+            let beat_tenant = tenant.as_str().to_owned();
+            let beat_key = key.clone();
+            let beat_hash = hash.clone();
+            let beat = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let _ = workspace_store::idempotency_touch(
+                        &pool,
+                        &beat_tenant,
+                        &beat_key,
+                        &beat_hash,
+                    )
+                    .await;
+                }
+            });
+            let result = run.await;
+            beat.abort();
+            match result {
+                Ok(body) => {
+                    workspace_store::idempotency_finish(
+                        &state.pool,
+                        tenant.as_str(),
+                        &key,
+                        &hash,
+                        i32::from(ok_status.as_u16()),
+                        &body,
+                    )
+                    .await?;
+                    Ok((ok_status, Json(body)).into_response())
+                }
+                Err(error) => {
+                    let _ = workspace_store::idempotency_release(
+                        &state.pool,
+                        tenant.as_str(),
+                        &key,
+                        &hash,
+                    )
+                    .await;
+                    Err(error)
+                }
             }
-            Err(error) => {
-                let _ =
-                    workspace_store::idempotency_release(&state.pool, tenant.as_str(), &key, &hash)
-                        .await;
-                Err(error)
-            }
-        },
+        }
     }
 }
 
@@ -990,7 +1018,7 @@ pub async fn workspace_import(
         &value,
         StatusCode::OK,
         async {
-            let filter = PathFilter::new(None, &req.include, &req.exclude)
+            let filter = PathFilter::for_explicit(&req.include, &req.exclude)
                 .map_err(|error| ws_error(&error))?;
             let prefix = match req.prefix.as_deref() {
                 Some(prefix) if !prefix.trim_matches('/').is_empty() => {
@@ -1120,9 +1148,9 @@ pub async fn workspace_list(
             format!("limit must be 1..={MAX_LIST_LIMIT}"),
         ));
     }
-    let workspaces =
+    let (workspaces, has_more) =
         workspace_store::list(&state.pool, tenant.as_str(), limit, req.after.as_deref()).await?;
-    let next = if workspaces.len() == limit as usize {
+    let next = if has_more {
         workspaces.last().map(|meta| meta.id.clone())
     } else {
         None
