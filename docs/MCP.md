@@ -59,6 +59,14 @@ All tool names are exposed under the MCP server name `coding`, so Claude Code se
 | `workspace_delete` | `POST /api/workspaces/delete` (marks the workspace deleted in the journal) |
 | `workspace_restore` | `POST /api/workspaces/restore` (pinned `expected_revision`) |
 | `workspace_diff` | `POST /api/workspaces/diff` |
+| `workspace_revisions` | `POST /api/workspaces/revisions` |
+| `workspace_checkpoint` | `POST /api/workspaces/checkpoint` |
+| `workspace_blob` | `POST /api/workspaces/blob` (base64 byte range) |
+| `github_call` | `POST /api/github` (typed gateway op + fields) |
+
+`workspace_open` and `workspace_import` accept `read_only: true`; `/api/workspaces/status`
+returns the workspace's `roots[]` with each root's origin and `read_only` flag. A mutation under
+a protected root fails with class `path_protected` (see error classes below).
 
 A `workspace` argument accepts an alias from the journal or a workspace id; omitted, it uses
 the current workspace.
@@ -87,11 +95,14 @@ a deterministic `Idempotency-Key` (unless the caller supplies one) recorded in t
 | `job_status` | `POST /api/jobs/status` |
 | `job_events` | `POST /api/jobs/events` |
 | `job_cancel` | `POST /api/jobs/cancel` |
+| `jobs_list` | `POST /api/jobs/list` (keyset cursor, optional `kind`/`status`) |
+| `job_files_list` | `POST /api/jobs/files` (paged stored changed-file artifacts) |
 | `job_apply_files` | `POST /api/jobs/status` → decode + verify `result.files[]` → one pinned `POST /api/workspaces/apply` |
 
 `job_wait` returns a terminal job; a job still queued/running at the deadline is returned with
-`wait_timed_out: true`. The coding service currently has no job-list route; the journal's job
-records are the adapter's job index.
+`wait_timed_out: true`. `job_submit` accepts every job kind the coding service accepts,
+including `command` (bounded allowlisted argv) and `github` (PR feedback loop). The adapter's
+journal remains the job index for `job_apply_files` revision snapshots.
 
 Run helpers submit a job against the current/named workspace and wait bounded to 45 s:
 
@@ -129,6 +140,7 @@ Every adapter failure carries one stable class in `structuredContent.error.class
 | `auth` | HTTP 401/403 or an allowlist refusal (`*_not_allowed`) |
 | `conflict_revision` | `revision_conflict` from a stale `expected_revision` pin |
 | `conflict_content` | `edit_conflict`, `patch_invalid`, idempotency conflict or other 409 |
+| `path_protected` | a mutation or delivery path lies inside a read-only workspace root (`server_code: path_protected`) |
 | `limit` | HTTP 413/429 or a cap code (`*_too_large`, `too_many_*`, `*limit*`) |
 | `unsupported` | `unsupported_job_kind`, `sandbox_not_configured`, unknown tool/method, or unsupported result shape |
 | `code_failed` | a terminal job whose checks failed, or a corrupt job result payload |
