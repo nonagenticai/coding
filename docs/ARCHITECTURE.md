@@ -458,6 +458,16 @@ deliberately separate from `CODING_OUTPUT_REPOS` — and returns `{repo, url, de
 commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refused at create
 (`400 create_org_not_allowed`) and again at claim time.
 
+### GitHub gateway (`POST /api/github`)
+
+The typed gateway runs 38 closed operations in the worker: issues/labels/assignees/milestones,
+branches/commits/compare, pull requests/reviews/checks/merge, Actions runs and workflows, plus
+`repos_get` (one allowlisted repository's metadata) and `repos_list` (an allowlisted
+organisation's repositories, filtered to `CODING_SOURCE_REPOS`; an owner with no source
+allowlist entry is refused before any GitHub call). Reads require `CODING_SOURCE_REPOS`, writes
+`CODING_OUTPUT_REPOS`, and merge/workflow control `CODING_GITHUB_ADMIN_REPOS`. The token is
+minted per repository owner and never handed to a Pod; unknown ops and fields are refused.
+
 ### GitHub App identities
 
 Every GitHub call that mints an installation token — git clone, `repo_tree`/`repo_file`, workspace

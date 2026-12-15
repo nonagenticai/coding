@@ -198,10 +198,16 @@ pub enum GithubOp {
     /// Disable a workflow.
     #[serde(rename = "workflows_disable")]
     WorkflowsDisable,
+    /// Read one allowlisted repository's metadata.
+    #[serde(rename = "repos_get")]
+    ReposGet,
+    /// List an allowlisted organisation's repositories (filtered to the source allowlist).
+    #[serde(rename = "repos_list")]
+    ReposList,
 }
 
 /// Every [`GithubOp`], in declaration order.
-pub const ALL_OPS: [GithubOp; 37] = [
+pub const ALL_OPS: [GithubOp; 39] = [
     GithubOp::IssuesCreate,
     GithubOp::IssuesGet,
     GithubOp::IssuesList,
@@ -239,6 +245,8 @@ pub const ALL_OPS: [GithubOp; 37] = [
     GithubOp::WorkflowsDispatch,
     GithubOp::WorkflowsEnable,
     GithubOp::WorkflowsDisable,
+    GithubOp::ReposGet,
+    GithubOp::ReposList,
 ];
 
 /// Which authority an operation needs.
@@ -294,6 +302,8 @@ impl GithubOp {
             Self::WorkflowsDispatch => "workflows_dispatch",
             Self::WorkflowsEnable => "workflows_enable",
             Self::WorkflowsDisable => "workflows_disable",
+            Self::ReposGet => "repos_get",
+            Self::ReposList => "repos_list",
         }
     }
 
@@ -321,7 +331,9 @@ impl GithubOp {
             | Self::ActionsRunsList
             | Self::ActionsRunsGet
             | Self::ActionsRunsLogs
-            | Self::WorkflowsList => GithubAccess::Read,
+            | Self::WorkflowsList
+            | Self::ReposGet
+            | Self::ReposList => GithubAccess::Read,
             Self::PullsMerge
             | Self::ActionsRunsRerun
             | Self::ActionsRunsCancel
@@ -456,8 +468,14 @@ pub struct FileChange {
 pub struct GithubRequest {
     /// Which operation to run.
     pub op: GithubOp,
-    /// Target repository, `owner/name` on github.com.
+    /// Target repository, `owner/name` on github.com. Empty only for `repos_list`, which
+    /// addresses an organisation through `owner`.
+    #[serde(default)]
     pub repo: String,
+    /// GitHub organisation for `repos_list` (its repositories are filtered to the source
+    /// allowlist; other operations take their owner from `repo`).
+    #[serde(default)]
+    pub owner: Option<String>,
     /// Issue number for issue operations.
     #[serde(default)]
     pub issue_number: Option<u32>,
@@ -573,7 +591,18 @@ impl GithubRequest {
     /// `AppError::BadRequest` (code `invalid_request`) naming the first violated rule.
     #[allow(clippy::too_many_lines)] // reason: one linear field list followed by one op contract table.
     pub fn validate(&self) -> Result<(), AppError> {
-        validate_repo(&self.repo)?;
+        if self.op == GithubOp::ReposList {
+            let owner = self
+                .owner
+                .as_deref()
+                .ok_or_else(|| bad("repos_list requires owner".to_owned()))?;
+            validate_login("owner", owner)?;
+            if !self.repo.is_empty() {
+                return Err(bad("repos_list takes owner, not repo".to_owned()));
+            }
+        } else {
+            validate_repo(&self.repo)?;
+        }
         for (field, value) in [
             ("issue_number", self.issue_number),
             ("pull_number", self.pull_number),
@@ -678,7 +707,9 @@ impl GithubRequest {
             | GithubOp::BranchesList
             | GithubOp::PullsList
             | GithubOp::ActionsRunsList
-            | GithubOp::WorkflowsList => {}
+            | GithubOp::WorkflowsList
+            | GithubOp::ReposGet
+            | GithubOp::ReposList => {}
             GithubOp::IssuesUpdate => {
                 require_number("issue_number", self.issue_number)?;
                 reject_all_state(self.state)?;
@@ -851,6 +882,36 @@ pub fn authorize(repo: &str, op: GithubOp, lists: &GithubAllowlists<'_>) -> Resu
     }
 }
 
+/// Authorize listing an organisation's repositories against `CODING_SOURCE_REPOS`.
+///
+/// The owner must have at least one allowlist entry (`owner/*` or an exact `owner/name`);
+/// individual results are filtered through [`repo_allowed`] before they are returned, so a
+/// listing never exposes a repository outside the allowlist.
+///
+/// # Errors
+///
+/// `AppError::Coded` with status 403 and code `github_permission_denied` when the owner has no
+/// source allowlist entry.
+pub fn authorize_owner(owner: &str, lists: &GithubAllowlists<'_>) -> Result<(), AppError> {
+    let allowed = lists.source.iter().any(|entry| {
+        let entry = entry.trim();
+        if let Some(org) = entry.strip_suffix("/*") {
+            org.eq_ignore_ascii_case(owner)
+        } else {
+            entry
+                .split_once('/')
+                .is_some_and(|(org, name)| !name.is_empty() && org.eq_ignore_ascii_case(owner))
+        }
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(permission_denied(format!(
+            "organisation {owner} has no entry on {SOURCE_REPOS_ENV}; repository listing is              refused before any GitHub call"
+        )))
+    }
+}
+
 /// Whether `branch` is a protected target: the repository default branch, `main` or `master`
 /// (normalised across `refs/heads/`, `heads/`, trailing/leading slashes and case).
 #[must_use]
@@ -887,7 +948,15 @@ pub async fn execute(
     req: &GithubRequest,
 ) -> Result<Value, AppError> {
     req.validate()?;
-    authorize(&req.repo, req.op, lists)?;
+    if req.op == GithubOp::ReposList {
+        let owner = req
+            .owner
+            .as_deref()
+            .ok_or_else(|| bad("repos_list requires owner".to_owned()))?;
+        authorize_owner(owner, lists)?;
+    } else {
+        authorize(&req.repo, req.op, lists)?;
+    }
     let app = github_app.ok_or_else(|| {
         AppError::coded(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -895,7 +964,12 @@ pub async fn execute(
             "the GitHub App is not configured, so no GitHub operation can run".to_owned(),
         )
     })?;
-    let (token, api_base) = app.token_and_api_for(&req.repo).await.map_err(|err| {
+    let token_repo = if req.op == GithubOp::ReposList {
+        format!("{}/_", req.owner.as_deref().unwrap_or_default())
+    } else {
+        req.repo.clone()
+    };
+    let (token, api_base) = app.token_and_api_for(&token_repo).await.map_err(|err| {
         AppError::coded_retryable(
             StatusCode::BAD_GATEWAY,
             "github_api_error",
@@ -977,7 +1051,53 @@ pub async fn execute(
         | GithubOp::WorkflowsDispatch
         | GithubOp::WorkflowsEnable
         | GithubOp::WorkflowsDisable => workflows_group(&api, req).await,
+        GithubOp::ReposGet => repos_get_group(&api, req).await,
+        GithubOp::ReposList => repos_list_group(&api, req, lists).await,
     }
+}
+
+/// `repos_get`: read one allowlisted repository's metadata.
+async fn repos_get_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppError> {
+    api.expect_ok(Method::GET, &format!("/repos/{}", req.repo), None)
+        .await
+}
+
+/// `repos_list`: list one allowlisted organisation's repositories, filtered to the source
+/// allowlist so the response never names a repository the caller could not read.
+async fn repos_list_group(
+    api: &Api<'_>,
+    req: &GithubRequest,
+    lists: &GithubAllowlists<'_>,
+) -> Result<Value, AppError> {
+    let owner = req
+        .owner
+        .as_deref()
+        .ok_or_else(|| bad("repos_list requires owner".to_owned()))?;
+    let mut pairs: Vec<(&str, String)> = Vec::new();
+    push_paging(&mut pairs, req);
+    let path = format!(
+        "/orgs/{}/repos{}",
+        encode_segment(owner),
+        query_string(&pairs)
+    );
+    let value = api.expect_ok(Method::GET, &path, None).await?;
+    let Some(items) = value.as_array() else {
+        return Err(AppError::coded(
+            StatusCode::BAD_GATEWAY,
+            "github_api_error",
+            "GitHub returned a non-list for repository discovery".to_owned(),
+        ));
+    };
+    let filtered: Vec<Value> = items
+        .iter()
+        .filter(|item| {
+            item.get("full_name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| repo_allowed(lists.source, name))
+        })
+        .cloned()
+        .collect();
+    Ok(Value::Array(filtered))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2983,6 +3103,13 @@ mod tests {
         Json(json!({"number": 1, "title": "hello", "state": "open"}))
     }
 
+    async fn stub_org_repos() -> Json<Value> {
+        Json(json!([
+            {"full_name": "fixture/gateway", "private": true},
+            {"full_name": "other/secret", "private": true}
+        ]))
+    }
+
     async fn stub_pull_files(
         State(stub): State<StubState>,
         OriginalUri(uri): OriginalUri,
@@ -3010,6 +3137,7 @@ mod tests {
         let router = Router::new()
             .route("/app/installations/{id}/access_tokens", post(stub_token))
             .route("/repos/{owner}/{repo}", get(stub_repo))
+            .route("/orgs/{owner}/repos", get(stub_org_repos))
             .route("/repos/{owner}/{repo}/issues/{number}", get(stub_issue))
             .route(
                 "/repos/{owner}/{repo}/pulls/{number}/files",
@@ -3212,5 +3340,78 @@ mod tests {
             false,
         );
         assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn repos_get_reads_one_allowlisted_repository() {
+        let (base, unexpected, _) = stub_server(true).await;
+        let app = test_app(&base);
+        let (source, output, admin) = lists_for("fixture/gateway");
+        let lists = GithubAllowlists {
+            source: &source,
+            output: &output,
+            admin: &admin,
+        };
+        let req = parse_request(json!({"op": "repos_get", "repo": "fixture/gateway"}));
+        let value = execute(Some(&app), &lists, &req)
+            .await
+            .expect("repository read");
+        assert_eq!(value["full_name"], "fixture/gateway");
+        assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn repos_list_filters_to_the_source_allowlist_and_refuses_disallowed_owners() {
+        let (base, unexpected, _) = stub_server(true).await;
+        let app = test_app(&base);
+        let source: Vec<String> = vec!["fixture/*".to_owned()];
+        let output: Vec<String> = vec!["fixture/*".to_owned()];
+        let admin: Vec<String> = Vec::new();
+        let lists = GithubAllowlists {
+            source: &source,
+            output: &output,
+            admin: &admin,
+        };
+        let req = parse_request(json!({"op": "repos_list", "owner": "fixture"}));
+        let value = execute(Some(&app), &lists, &req)
+            .await
+            .expect("repository listing");
+        let listed = value.as_array().expect("array");
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0]["full_name"], "fixture/gateway");
+        assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+
+        let denied = parse_request(json!({"op": "repos_list", "owner": "other"}));
+        let error = execute(Some(&app), &lists, &denied)
+            .await
+            .expect_err("off-allowlist owner");
+        assert_coded(
+            error,
+            StatusCode::FORBIDDEN,
+            "github_permission_denied",
+            false,
+        );
+        assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+
+        assert!(
+            parse_request(json!({"op": "repos_list"}))
+                .validate()
+                .expect_err("owner is required")
+                .to_string()
+                .contains("owner")
+        );
+        assert!(
+            parse_request(json!({"op": "repos_list", "owner": "fixture", "repo": "fixture/x"}))
+                .validate()
+                .expect_err("repo is refused on repos_list")
+                .to_string()
+                .contains("not repo")
+        );
+        assert!(
+            parse_request(json!({"op": "repos_list", "owner": "fixture", "page": 0}))
+                .validate()
+                .is_err(),
+            "page bounds still apply"
+        );
     }
 }

@@ -247,6 +247,10 @@ The bounded `command` kind (lane `lane/command-kind`) closes the codegen/migrati
 shell: a compiled-in toolchain/subcommand allowlist, direct argv exec, argument/output caps,
 lazy throwaway Postgres/Redis and gzip+base64 changed files — not arbitrary shell execution.
 
+The GitHub gateway (`POST /api/github`) adds `repos_get` and `repos_list` for repository
+discovery over the source allowlist (listing filters to allowed repositories and refuses an
+owner with no allowlist entry).
+
 Protected read-only workspace roots landed in `lane/protected-workspace-roots` (migration
 `0012_workspace_roots.sql`): `read_only` on create/import, `roots[]` on status, and
 `409 path_protected` refusals for apply/evaluate/restore/import and a protected delivery root.
