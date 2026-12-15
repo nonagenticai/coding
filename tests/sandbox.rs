@@ -1118,13 +1118,13 @@ async fn l10_8_command_capability_is_gated_before_a_pod() {
         "no Pod may be created before the refusal"
     );
 
-    let stub = stub(StubInner::default());
-    let sandbox = sandbox_for(&stub).await;
+    let stub_on = stub(StubInner::default());
+    let sandbox = sandbox_for(&stub_on).await;
     let name = sandbox
         .create_run("job-1", "tenant-a", JobKind::Command, &spec)
         .await
         .expect("command with the flag on must create a Pod");
-    let created = stub.inner.lock().expect("stub lock").created.clone();
+    let created = stub_on.inner.lock().expect("stub lock").created.clone();
     assert_eq!(created.len(), 1, "exactly one Pod is created");
     let manifest = &created[0];
     assert_eq!(manifest["metadata"]["name"], name);
