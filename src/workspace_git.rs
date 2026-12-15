@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
 use crate::limits;
-use crate::source_archive::{self, SkippedEntry};
+use crate::source_archive::{self, REASON_UNSAFE_SYMLINK, SkippedEntry};
 use crate::workspace::{Tree, TreeFile, validate_path};
 
 /// The largest tarball accepted from GitHub (compressed), matching the upload archive cap.
@@ -338,6 +338,7 @@ pub fn tree_from_tarball(blob: &[u8]) -> Result<ImportedTarball, AppError> {
     let root = format!("{prefix}/");
     let mut tree = Tree::new();
     let mut total: u64 = 0;
+    let mut extra_skipped: Vec<SkippedEntry> = Vec::new();
     for entry in archive.files {
         let Some(rest) = entry.path.strip_prefix(&root) else {
             return Err(AppError::coded(
@@ -351,6 +352,21 @@ pub fn tree_from_tarball(blob: &[u8]) -> Result<ImportedTarball, AppError> {
         }
         validate_path(rest)
             .map_err(|err| AppError::coded(StatusCode::BAD_REQUEST, err.code(), err.to_string()))?;
+        if entry.symlink {
+            // The archive's top-level directory is stripped here, which changes the link's
+            // depth in the workspace: re-check the target against its final path.
+            let safe = std::str::from_utf8(&entry.data)
+                .ok()
+                .is_some_and(|target| crate::workspace::safe_symlink_target(rest, target));
+            if !safe {
+                extra_skipped.push(SkippedEntry {
+                    path: rest.to_owned(),
+                    reason: REASON_UNSAFE_SYMLINK.to_owned(),
+                    size: u64::try_from(entry.data.len()).unwrap_or(u64::MAX),
+                });
+                continue;
+            }
+        }
         total = total.saturating_add(u64::try_from(entry.data.len()).unwrap_or(u64::MAX));
         tree.insert(
             rest.to_owned(),
@@ -392,6 +408,7 @@ pub fn tree_from_tarball(blob: &[u8]) -> Result<ImportedTarball, AppError> {
             entry
         })
         .collect();
+    skipped.extend(extra_skipped);
     skipped.sort_by(|left, right| left.path.cmp(&right.path));
     skipped.dedup_by(|left, right| left.path == right.path);
     Ok(ImportedTarball { tree, skipped })
