@@ -1016,9 +1016,11 @@ mod tests {
         let mut outline = Outline::default();
         let source = "pub fn a() {}\npub fn b() {}\n";
         // Fill the symbol cap with one file, then a second file adds none past it.
-        let filler = (0..MAX_SYMBOLS)
-            .map(|index| format!("pub fn f{index}() {{}}\n"))
-            .collect::<String>();
+        let filler = (0..MAX_SYMBOLS).fold(String::new(), |mut out, index| {
+            use std::fmt::Write as _;
+            let _ = writeln!(out, "pub fn f{index}() {{}}");
+            out
+        });
         parse_file("src/fill.rs", &filler, &mut outline);
         assert_eq!(outline.symbols.len(), MAX_SYMBOLS);
         assert!(!outline.truncated);

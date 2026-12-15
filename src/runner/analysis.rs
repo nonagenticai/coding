@@ -1650,8 +1650,8 @@ mod tests {
                 .applicable()
                 .contains(&AnalyzeFamily::Dependency)
         );
-        assert!(AnalyzeEcosystem::Html.applicable().is_empty());
-        assert!(AnalyzeEcosystem::Shell.applicable().is_empty());
+        assert_eq!(AnalyzeEcosystem::Html.applicable().len(), 0);
+        assert_eq!(AnalyzeEcosystem::Shell.applicable().len(), 0);
         assert_eq!(AnalyzeEcosystem::Java.applicable(), &[AnalyzeFamily::Hunts]);
     }
 
@@ -1722,11 +1722,13 @@ mod tests {
         assert_eq!(summary.loc, 6);
         assert!(!summary.truncated);
 
+        use std::fmt::Write as _;
         let mut functions = String::new();
         for index in 0..(MAX_COMPLEXITY_TOP + 5) {
-            functions.push_str(&format!(
-                "def fn{index}(x):\n    if x:\n        return 1\n    return 0\n"
-            ));
+            let _ = writeln!(
+                functions,
+                "def fn{index}(x):\n    if x:\n        return 1\n    return 0"
+            );
         }
         std::fs::write(dir.join("many.py"), functions).expect("functions");
         let complexity = run_complexity(&dir);

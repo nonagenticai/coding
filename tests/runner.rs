@@ -2287,11 +2287,13 @@ async fn analyze_dependency_inventory_is_bounded() {
         "echo '{}'; exit 0",
         "echo '[]'; exit 0",
     );
+    use std::fmt::Write as _;
     let mut lock = String::from("version = 4\n");
     for index in 0..(MAX_DEPENDENCY_ITEMS + 20) {
-        lock.push_str(&format!(
+        let _ = write!(
+            lock,
             "\n[[package]]\nname = \"dep-{index}\"\nversion = \"1.0.{index}\"\n"
-        ));
+        );
     }
     let source = inline_source(&[
         (

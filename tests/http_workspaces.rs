@@ -1263,8 +1263,9 @@ async fn symbols_aggregate_caps() {
     for _ in 0..MAX_IMPORTS {
         text.push_str("import x from './x';\n");
     }
+    use std::fmt::Write as _;
     for index in 0..MAX_SYMBOLS {
-        text.push_str(&format!("function f{index}() {{}}\n"));
+        let _ = writeln!(text, "function f{index}() {{}}");
     }
     let resp = post_json(
         &state,
