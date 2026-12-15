@@ -2444,7 +2444,7 @@ async fn symbols_names_unsupported_language() {
 }
 
 /// Cross-lane: symlinks survive revision history and restore-to-revision (migration 0010 mode
-/// 120000 is accepted by the workspace_revision_files manifest constraint).
+/// 120000 is accepted by the `workspace_revision_files` manifest constraint).
 #[tokio::test]
 async fn symlink_revision_round_trip_preserves_mode_and_target() {
     let db = TestDb::new().await;
