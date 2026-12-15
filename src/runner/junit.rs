@@ -5,6 +5,8 @@
 //! deliberately small and tolerant (attribute order, nested suites, CDATA, escaped entities); a
 //! malformed report is an error string, never a panic and never a verdict change.
 
+use std::collections::BTreeMap;
+
 use crate::runner::result::{TestFailure, TestReport};
 
 /// The largest `JUnit` report read into memory. A report larger than this is treated as unreadable.
@@ -123,6 +125,148 @@ pub fn parse(text: &str, source: Option<&str>, check: &str) -> Result<TestReport
         skipped,
         failures,
         truncated: truncated_failures,
+    })
+}
+
+/// Parse a `go test -json` event stream into a bounded [`TestReport`].
+///
+/// Each line is one JSON object. Terminal events carry `Action` `pass`, `fail` or `skip`, a
+/// `Package`, and a `Test` name for a test (a package-level `fail` without `Test` marks a build
+/// or package error). Output events are attributed to the test or package they name so a failure
+/// keeps its message.
+///
+/// # Errors
+///
+/// A message when no line is a JSON object carrying an `Action`.
+#[allow(clippy::too_many_lines)] // reason: one linear pass over the Go event stream.
+pub fn parse_go_test_json(
+    text: &str,
+    source: Option<&str>,
+    check: &str,
+) -> Result<TestReport, String> {
+    const MESSAGE_BUFFER: usize = 8_192;
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut failures: Vec<TestFailure> = Vec::new();
+    let mut truncated = false;
+    let mut saw_event = false;
+    let mut outputs: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut package_outputs: BTreeMap<String, String> = BTreeMap::new();
+    let mut package_failures: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(action) = value.get("Action").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        saw_event = true;
+        let package = value
+            .get("Package")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let test = value
+            .get("Test")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let output = value
+            .get("Output")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        match action {
+            "output" => {
+                let buffer = if test.is_empty() {
+                    package_outputs.entry(package).or_default()
+                } else {
+                    outputs.entry((package, test)).or_default()
+                };
+                let remaining = MESSAGE_BUFFER.saturating_sub(buffer.len());
+                if remaining > 0 {
+                    let mut end = output.len().min(remaining);
+                    while end > 0 && !output.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    buffer.push_str(&output[..end]);
+                }
+            }
+            "pass" if !test.is_empty() => passed += 1,
+            "skip" if !test.is_empty() => skipped += 1,
+            "fail" if !test.is_empty() => {
+                failed += 1;
+                if failures.len() < MAX_FAILURES {
+                    let message = outputs
+                        .get(&(package.clone(), test.clone()))
+                        .map_or("", String::as_str)
+                        .trim();
+                    let message = if message.is_empty() {
+                        "test failed".to_owned()
+                    } else {
+                        message.to_owned()
+                    };
+                    let name = if package.is_empty() {
+                        test
+                    } else {
+                        format!("{package}::{test}")
+                    };
+                    failures.push(TestFailure {
+                        name,
+                        path: (!package.is_empty()).then_some(package),
+                        message: truncate_chars(&message, MAX_MESSAGE_CHARS),
+                    });
+                } else {
+                    truncated = true;
+                }
+            }
+            "fail" | "build-fail" => {
+                let message = package_outputs
+                    .get(&package)
+                    .cloned()
+                    .unwrap_or_else(|| "package failed".to_owned());
+                let name = if package.is_empty() {
+                    "build".to_owned()
+                } else {
+                    package
+                };
+                package_failures.push((name, message));
+            }
+            _ => {}
+        }
+    }
+    if !saw_event {
+        return Err("the report is not go test JSON: no Action events".to_owned());
+    }
+    if passed + failed + skipped == 0
+        && let Some((name, message)) = package_failures.into_iter().next()
+    {
+        failed = 1;
+        let message = if message.trim().is_empty() {
+            "package failed".to_owned()
+        } else {
+            message
+        };
+        failures.push(TestFailure {
+            name,
+            path: None,
+            message: truncate_chars(message.trim(), MAX_MESSAGE_CHARS),
+        });
+    }
+    let total = passed + failed + skipped;
+    Ok(TestReport {
+        source: source.map(str::to_owned),
+        check: check.to_owned(),
+        total,
+        passed,
+        failed,
+        skipped,
+        failures,
+        truncated,
     })
 }
 
@@ -322,5 +466,36 @@ mod tests {
     #[test]
     fn rejects_non_junit_input() {
         assert!(parse("not xml at all", None, "pytest").is_err());
+    }
+
+    #[test]
+    fn parses_go_test_json_counts_and_failures() {
+        let stream = r#"{"Action":"run","Package":"example/p","Test":"TestOk"}
+{"Action":"output","Package":"example/p","Test":"TestBad","Output":"boom\n"}
+{"Action":"pass","Package":"example/p","Test":"TestOk"}
+{"Action":"fail","Package":"example/p","Test":"TestBad"}
+{"Action":"skip","Package":"example/p","Test":"TestSkip"}
+{"Action":"fail","Package":"example/p"}
+"#;
+        let report = parse_go_test_json(stream, Some("svc"), "go test").expect("parses");
+        assert_eq!(report.total, 3);
+        assert_eq!(report.passed, 1);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].name, "example/p::TestBad");
+        assert!(report.failures[0].message.contains("boom"));
+    }
+
+    #[test]
+    fn parses_a_go_package_build_failure_and_rejects_non_json() {
+        let build = r#"{"Action":"build-output","Package":"example/p","Output":"undefined: x\n"}
+{"Action":"build-fail","Package":"example/p"}
+"#;
+        let report = parse_go_test_json(build, None, "go test").expect("parses");
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.failures[0].name, "example/p");
+        assert!(report.failures[0].message.contains("undefined"));
+        assert!(parse_go_test_json("not json at all", None, "go test").is_err());
     }
 }

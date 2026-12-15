@@ -475,3 +475,71 @@ async fn evaluate_multi_slice_runs_the_selected_kind_without_mutating() {
     assert_eq!(current["src/lib.rs"].data, b"pub fn f() -> i32 { 1 }\n");
     db.finish().await;
 }
+
+#[tokio::test]
+async fn l7_evaluate_detects_new_profiles() {
+    let db = TestDb::new().await;
+    for (expected, files) in [
+        (
+            "js",
+            &[
+                ("package.json", "{\"name\":\"x\"}\n"),
+                ("app.js", "export const x = 1;\n"),
+            ][..],
+        ),
+        (
+            "go",
+            &[
+                ("go.mod", "module example/p\n"),
+                ("main.go", "package main\n"),
+            ][..],
+        ),
+        (
+            "c",
+            &[
+                ("CMakeLists.txt", "project(x C)\n"),
+                ("main.c", "int main(void) { return 0; }\n"),
+            ][..],
+        ),
+    ] {
+        let ws_tree = tree(files);
+        let base = NewWorkspaceBase {
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
+        };
+        let workspace = workspace_store::create(&db.pool, TENANT, None, base, &ws_tree)
+            .await
+            .expect("create workspace");
+        let stub = succeeded_stub();
+        let sandbox = sandbox_for(&stub).await;
+        let executor = worker::sandbox_executor(
+            sandbox,
+            db.pool.clone(),
+            Some("http://api.test".to_owned()),
+            None,
+        );
+        let id = enqueue(
+            &db.pool,
+            JobKind::Evaluate,
+            json!({
+                "source": {"kind": "workspace", "id": workspace.id},
+                "evaluate": {"changes": []}
+            }),
+        )
+        .await;
+        let (handle, stop) = spawn_worker(&db.pool, executor);
+        let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(15)).await;
+        let _ = stop.send(());
+        handle.await.expect("worker").expect("loop");
+        assert_eq!(status, "succeeded", "{expected}: {result:?}");
+        let spec = first_pod_spec(&stub);
+        assert_eq!(spec["kind"], "check");
+        assert_eq!(
+            spec["input"]["profile"], expected,
+            "evaluate must detect {expected}: {spec}"
+        );
+    }
+    db.finish().await;
+}

@@ -89,10 +89,13 @@ The tree decides the toolchain; there is no language-specific job kind.
 |---|---|---|
 | `rust` | `Cargo.toml` + `Cargo.lock` | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked` |
 | `python` | `pyproject.toml` + `uv.lock` | `uv lock --check`, `uv sync --all-extras --locked`, `ruff check`, `ruff format --check`, `ty check src`, `pytest -v --tb=short` |
+| `js` | `package.json` or `tsconfig.json` | lockfile-selected bun/npm/pnpm install, `<pm> run lint`, `<pm> test` (bun emits JUnit), `<pm> run build` |
+| `go` | `go.mod` | `gofmt -l .`, `go vet ./...`, `go test -json ./...` (JSON parsed), `go build ./...` |
+| `c` | `CMakeLists.txt` or `Makefile` | `clang-format --dry-run --Werror`, `cmake` configure/build + `ctest` (JUnit) or `make` + `make test` |
 
 `--profile auto` (the default) detects the profile from the packed tree; a repository carrying
-both toolchains must choose with `--profile rust|python`, and a tree without either pair is a
-usage error before anything is uploaded. `rust` is the server-side default and the field is
+several toolchains must choose with `--profile rust|python|js|go|c`, and a tree without any
+recognised marker is a usage error before anything is uploaded. `rust` is the server-side default and the field is
 omitted from the request for it, so a Rust job sends exactly the body it sent before profiles
 existed. The runner checks the same marker again against the materialised tree and answers
 `unsupported` (exit 2), never a failing check.

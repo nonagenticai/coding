@@ -79,6 +79,35 @@ pub struct Tools {
     pub syft: &'static str,
     pub trivy: &'static str,
     pub fleet_config: &'static str,
+    pub bun: &'static str,
+    pub npm: &'static str,
+    pub pnpm: &'static str,
+    pub go: &'static str,
+    pub gofmt: &'static str,
+    pub cmake: &'static str,
+    pub ctest: &'static str,
+    pub make: &'static str,
+    pub clang_format: &'static str,
+}
+
+impl Tools {
+    /// Resolve a compiled-in plan step's program name to the executable to spawn. Production
+    /// uses the name itself; tests point fixtures through these fields so no test mutates `PATH`.
+    #[must_use]
+    pub fn program(&self, name: &'static str) -> &'static str {
+        match name {
+            "bun" => self.bun,
+            "npm" => self.npm,
+            "pnpm" => self.pnpm,
+            "go" => self.go,
+            "gofmt" => self.gofmt,
+            "cmake" => self.cmake,
+            "ctest" => self.ctest,
+            "make" => self.make,
+            "clang-format" => self.clang_format,
+            other => other,
+        }
+    }
 }
 
 impl Default for Tools {
@@ -95,6 +124,15 @@ impl Default for Tools {
             syft: IMAGE_SYFT,
             trivy: IMAGE_TRIVY,
             fleet_config: IMAGE_FLEET_CONFIG,
+            bun: "bun",
+            npm: "npm",
+            pnpm: "pnpm",
+            go: "go",
+            gofmt: "gofmt",
+            cmake: "cmake",
+            ctest: "ctest",
+            make: "make",
+            clang_format: "clang-format",
         }
     }
 }

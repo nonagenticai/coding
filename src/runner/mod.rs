@@ -26,6 +26,8 @@ pub mod security;
 pub mod spec;
 pub mod upgrade;
 
+use std::path::Path;
+
 use crate::domain::{JobKind, JobOptions, Profile};
 
 /// Where the runner image keeps the `CPython` it preinstalled for the Python profile. The image
@@ -53,6 +55,11 @@ pub struct Planned {
     /// The same per-step rule as [`Planned::needs_database`]: the server starts immediately before
     /// the step that sets this, so a formatting or lint step never holds one open.
     pub needs_redis: bool,
+    /// Capture stdout separately (bounded) for a step whose output is parsed (Go test JSON).
+    pub capture_stdout: bool,
+    /// Fail the step when stdout is non-empty even with exit 0 (`gofmt -l` lists unformatted
+    /// files while exiting 0).
+    pub fail_on_stdout: bool,
 }
 
 /// Whether a kind's plan needs a database at all.
@@ -91,6 +98,8 @@ const RUST_FMT: Planned = Planned {
     args: &["fmt", "--check"],
     needs_database: false,
     needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
 };
 
 /// CI's lint step, argument for argument. `--locked` matters: a gate that silently resolves a
@@ -108,6 +117,8 @@ const RUST_CLIPPY: Planned = Planned {
     ],
     needs_database: false,
     needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
 };
 
 /// Doctests stay: nextest does not run them, and CI runs both for the same reason.
@@ -122,6 +133,8 @@ const RUST_DOCTEST: Planned = Planned {
     args: &["test", "--doc", "--locked"],
     needs_database: false,
     needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
 };
 
 /// The suite itself, under the runner CI uses. The choice is not cosmetic.
@@ -147,6 +160,8 @@ const RUST_NEXTEST: Planned = Planned {
     ],
     needs_database: true,
     needs_redis: true,
+    capture_stdout: false,
+    fail_on_stdout: false,
 };
 
 const RUST_TEST: &[Planned] = &[RUST_DOCTEST, RUST_NEXTEST];
@@ -164,6 +179,8 @@ const RUST_BUILD: &[Planned] = &[Planned {
     args: &["build", "--locked"],
     needs_database: false,
     needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
 }];
 
 /// The Python plans mirror the estate's Python archetype command for command (`uv lock --check`,
@@ -177,6 +194,8 @@ const PYTHON_LINT: &[Planned] = &[
         args: &["lock", "--check"],
         needs_database: false,
         needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
     },
     Planned {
         name: "uv sync",
@@ -184,6 +203,8 @@ const PYTHON_LINT: &[Planned] = &[
         args: &["sync", "--all-extras", "--locked"],
         needs_database: false,
         needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
     },
     Planned {
         name: "ruff check",
@@ -191,6 +212,8 @@ const PYTHON_LINT: &[Planned] = &[
         args: &["run", "ruff", "check", "."],
         needs_database: false,
         needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
     },
     Planned {
         name: "ruff format",
@@ -208,6 +231,8 @@ const PYTHON_LINT: &[Planned] = &[
         ],
         needs_database: false,
         needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
     },
     Planned {
         name: "ty check",
@@ -219,6 +244,8 @@ const PYTHON_LINT: &[Planned] = &[
         args: &["run", "ty", "check", "src"],
         needs_database: false,
         needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
     },
 ];
 
@@ -229,6 +256,8 @@ const PYTHON_TEST: &[Planned] = &[
         args: &["sync", "--all-extras", "--locked"],
         needs_database: false,
         needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
     },
     Planned {
         name: "pytest",
@@ -236,6 +265,8 @@ const PYTHON_TEST: &[Planned] = &[
         args: &["run", "pytest", "-v", "--tb=short"],
         needs_database: true,
         needs_redis: true,
+        capture_stdout: false,
+        fail_on_stdout: false,
     },
 ];
 
@@ -246,6 +277,8 @@ const PYTHON_CHECK: &[Planned] = &[
         args: &["lock", "--check"],
         needs_database: false,
         needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
     },
     Planned {
         name: "uv sync",
@@ -253,6 +286,8 @@ const PYTHON_CHECK: &[Planned] = &[
         args: &["sync", "--all-extras", "--locked"],
         needs_database: false,
         needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
     },
     Planned {
         name: "ruff check",
@@ -260,6 +295,8 @@ const PYTHON_CHECK: &[Planned] = &[
         args: &["run", "ruff", "check", "."],
         needs_database: false,
         needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
     },
     Planned {
         name: "ruff format",
@@ -275,6 +312,8 @@ const PYTHON_CHECK: &[Planned] = &[
         ],
         needs_database: false,
         needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
     },
     Planned {
         name: "ty check",
@@ -282,6 +321,8 @@ const PYTHON_CHECK: &[Planned] = &[
         args: &["run", "ty", "check", "src"],
         needs_database: false,
         needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
     },
     Planned {
         name: "pytest",
@@ -289,8 +330,403 @@ const PYTHON_CHECK: &[Planned] = &[
         args: &["run", "pytest", "-v", "--tb=short"],
         needs_database: true,
         needs_redis: true,
+        capture_stdout: false,
+        fail_on_stdout: false,
     },
 ];
+
+/// The JavaScript package manager selected by the tree's lockfile or `package.json`
+/// `packageManager` field. Each manager has its own compiled-in argv plans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsManager {
+    Bun,
+    Npm,
+    Pnpm,
+}
+
+impl JsManager {
+    /// Stable spelling, also the program name on the runner image's `PATH`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bun => "bun",
+            Self::Npm => "npm",
+            Self::Pnpm => "pnpm",
+        }
+    }
+}
+
+/// The C/C++ build tool selected by its marker file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CBuild {
+    Cmake,
+    Make,
+}
+
+impl CBuild {
+    /// Stable spelling for logs and tests.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cmake => "cmake",
+            Self::Make => "make",
+        }
+    }
+}
+
+/// Detect the JavaScript package manager from the materialised tree: a lockfile first, then
+/// `package.json`'s `packageManager` field, defaulting to npm when neither names one.
+#[must_use]
+pub fn detect_js_manager(dir: &Path) -> JsManager {
+    if dir.join("bun.lock").is_file() || dir.join("bun.lockb").is_file() {
+        return JsManager::Bun;
+    }
+    if dir.join("pnpm-lock.yaml").is_file() {
+        return JsManager::Pnpm;
+    }
+    if dir.join("package-lock.json").is_file() || dir.join("npm-shrinkwrap.json").is_file() {
+        return JsManager::Npm;
+    }
+    if let Some(manager) = package_manager_field(dir) {
+        return manager;
+    }
+    JsManager::Npm
+}
+
+/// Read `package.json`'s `"packageManager": "<name>@<version>"` marker, if it names a supported
+/// manager.
+fn package_manager_field(dir: &Path) -> Option<JsManager> {
+    let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let field = value.get("packageManager")?.as_str()?;
+    let name = field.split('@').next()?;
+    match name {
+        "bun" => Some(JsManager::Bun),
+        "pnpm" => Some(JsManager::Pnpm),
+        "npm" => Some(JsManager::Npm),
+        _ => None,
+    }
+}
+
+/// Detect the C/C++ build tool from its marker: `CMakeLists.txt` wins over a bare `Makefile`.
+#[must_use]
+pub fn detect_c_build(dir: &Path) -> Option<CBuild> {
+    if dir.join("CMakeLists.txt").is_file() {
+        Some(CBuild::Cmake)
+    } else if dir.join("Makefile").is_file() {
+        Some(CBuild::Make)
+    } else {
+        None
+    }
+}
+
+/// Extensions `clang-format` and the C lint step cover.
+const C_SOURCE_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx"];
+/// A bound on C/C++ files discovered in one tree.
+const C_SOURCE_MAX_FILES: usize = 2_000;
+
+/// C/C++ source files below `dir`, relative and sorted. The list feeds the compiled-in
+/// `clang-format` argv; no payload names a file or flag.
+#[must_use]
+pub fn c_source_files(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        if out.len() >= C_SOURCE_MAX_FILES {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            if out.len() >= C_SOURCE_MAX_FILES {
+                return;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if matches!(
+                    name.as_ref(),
+                    ".git"
+                        | ".venv"
+                        | ".coding-build"
+                        | "build"
+                        | "target"
+                        | "node_modules"
+                        | "dist"
+                ) {
+                    continue;
+                }
+                walk(root, &entry.path(), out);
+            } else if file_type.is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        let lower = ext.to_ascii_lowercase();
+                        C_SOURCE_EXTENSIONS.contains(&lower.as_str())
+                    })
+                && let Ok(relative) = entry.path().strip_prefix(root)
+            {
+                out.push(
+                    relative
+                        .components()
+                        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                );
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+// ── JavaScript/TypeScript plans ──
+const JS_BUN_INSTALL: Planned = Planned {
+    name: "bun install",
+    program: "bun",
+    args: &["install", "--frozen-lockfile"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_BUN_LINT_STEP: Planned = Planned {
+    name: "bun run lint",
+    program: "bun",
+    args: &["run", "lint"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_BUN_TEST_STEP: Planned = Planned {
+    name: "bun test",
+    program: "bun",
+    args: &["test", "--reporter=junit"],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_BUN_BUILD_STEP: Planned = Planned {
+    name: "bun run build",
+    program: "bun",
+    args: &["run", "build"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_BUN_LINT: &[Planned] = &[JS_BUN_INSTALL, JS_BUN_LINT_STEP];
+const JS_BUN_TEST: &[Planned] = &[JS_BUN_INSTALL, JS_BUN_TEST_STEP];
+const JS_BUN_BUILD: &[Planned] = &[JS_BUN_INSTALL, JS_BUN_BUILD_STEP];
+const JS_BUN_CHECK: &[Planned] = &[JS_BUN_INSTALL, JS_BUN_LINT_STEP, JS_BUN_TEST_STEP];
+
+const JS_NPM_INSTALL: Planned = Planned {
+    name: "npm ci",
+    program: "npm",
+    args: &["ci"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_NPM_LINT_STEP: Planned = Planned {
+    name: "npm run lint",
+    program: "npm",
+    args: &["run", "lint"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_NPM_TEST_STEP: Planned = Planned {
+    name: "npm test",
+    program: "npm",
+    args: &["test"],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_NPM_BUILD_STEP: Planned = Planned {
+    name: "npm run build",
+    program: "npm",
+    args: &["run", "build"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_NPM_LINT: &[Planned] = &[JS_NPM_INSTALL, JS_NPM_LINT_STEP];
+const JS_NPM_TEST: &[Planned] = &[JS_NPM_INSTALL, JS_NPM_TEST_STEP];
+const JS_NPM_BUILD: &[Planned] = &[JS_NPM_INSTALL, JS_NPM_BUILD_STEP];
+const JS_NPM_CHECK: &[Planned] = &[JS_NPM_INSTALL, JS_NPM_LINT_STEP, JS_NPM_TEST_STEP];
+
+const JS_PNPM_INSTALL: Planned = Planned {
+    name: "pnpm install",
+    program: "pnpm",
+    args: &["install", "--frozen-lockfile"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_PNPM_LINT_STEP: Planned = Planned {
+    name: "pnpm run lint",
+    program: "pnpm",
+    args: &["run", "lint"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_PNPM_TEST_STEP: Planned = Planned {
+    name: "pnpm test",
+    program: "pnpm",
+    args: &["test"],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_PNPM_BUILD_STEP: Planned = Planned {
+    name: "pnpm run build",
+    program: "pnpm",
+    args: &["run", "build"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_PNPM_LINT: &[Planned] = &[JS_PNPM_INSTALL, JS_PNPM_LINT_STEP];
+const JS_PNPM_TEST: &[Planned] = &[JS_PNPM_INSTALL, JS_PNPM_TEST_STEP];
+const JS_PNPM_BUILD: &[Planned] = &[JS_PNPM_INSTALL, JS_PNPM_BUILD_STEP];
+const JS_PNPM_CHECK: &[Planned] = &[JS_PNPM_INSTALL, JS_PNPM_LINT_STEP, JS_PNPM_TEST_STEP];
+
+// ── Go plans ──
+const GO_FMT: Planned = Planned {
+    name: "gofmt",
+    program: "gofmt",
+    args: &["-l", "."],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: true,
+    fail_on_stdout: true,
+};
+const GO_VET: Planned = Planned {
+    name: "go vet",
+    program: "go",
+    args: &["vet", "./..."],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const GO_TEST_STEP: Planned = Planned {
+    name: "go test",
+    program: "go",
+    args: &["test", "-json", "./..."],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const GO_BUILD_STEP: Planned = Planned {
+    name: "go build",
+    program: "go",
+    args: &["build", "./..."],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const GO_LINT: &[Planned] = &[GO_FMT, GO_VET];
+const GO_TEST_PLAN: &[Planned] = &[GO_TEST_STEP];
+const GO_CHECK: &[Planned] = &[GO_FMT, GO_VET, GO_TEST_STEP];
+const GO_BUILD: &[Planned] = &[GO_BUILD_STEP];
+
+// ── C/C++ plans ──
+const CLANG_FORMAT_CHECK: Planned = Planned {
+    name: "clang-format",
+    program: "clang-format",
+    args: &[
+        "--dry-run",
+        "--Werror",
+        "--style=file",
+        "--fallback-style=LLVM",
+    ],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const CMAKE_CONFIGURE: Planned = Planned {
+    name: "cmake configure",
+    program: "cmake",
+    args: &["-S", ".", "-B", ".coding-build", "-DCMAKE_BUILD_TYPE=Debug"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const CMAKE_BUILD_STEP: Planned = Planned {
+    name: "cmake build",
+    program: "cmake",
+    args: &["--build", ".coding-build"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const CTEST_STEP: Planned = Planned {
+    name: "ctest",
+    program: "ctest",
+    args: &["--test-dir", ".coding-build", "--output-on-failure"],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const MAKE_BUILD_STEP: Planned = Planned {
+    name: "make",
+    program: "make",
+    args: &[],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const MAKE_TEST_STEP: Planned = Planned {
+    name: "make test",
+    program: "make",
+    args: &["test"],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const C_CMAKE_LINT: &[Planned] = &[CLANG_FORMAT_CHECK];
+const C_CMAKE_BUILD: &[Planned] = &[CMAKE_CONFIGURE, CMAKE_BUILD_STEP];
+const C_CMAKE_TEST: &[Planned] = &[CMAKE_CONFIGURE, CMAKE_BUILD_STEP, CTEST_STEP];
+const C_CMAKE_CHECK: &[Planned] = &[
+    CLANG_FORMAT_CHECK,
+    CMAKE_CONFIGURE,
+    CMAKE_BUILD_STEP,
+    CTEST_STEP,
+];
+const C_MAKE_LINT: &[Planned] = &[CLANG_FORMAT_CHECK];
+const C_MAKE_BUILD: &[Planned] = &[MAKE_BUILD_STEP];
+const C_MAKE_TEST: &[Planned] = &[MAKE_BUILD_STEP, MAKE_TEST_STEP];
+const C_MAKE_CHECK: &[Planned] = &[CLANG_FORMAT_CHECK, MAKE_BUILD_STEP, MAKE_TEST_STEP];
 
 /// The command plan for a `(profile, kind)` pair. `None` means this runner cannot execute it —
 /// an unimplemented kind, or a kind the profile has no gate for — and the runner reports
@@ -313,6 +749,12 @@ pub fn step_argv<'a>(step: &'a Planned, test_filter: Option<&'a str>) -> Vec<&'a
         } else if step.name == "pytest" {
             argv.push("-k");
             argv.push(filter);
+        } else if step.name == "go test" {
+            argv.push("-run");
+            argv.push(filter);
+        } else if step.name == "ctest" {
+            argv.push("-R");
+            argv.push(filter);
         }
     }
     argv
@@ -324,6 +766,21 @@ pub fn plan_with(
     profile: Profile,
     kind: JobKind,
     options: &JobOptions,
+) -> Option<&'static [Planned]> {
+    plan_with_toolchains(profile, kind, options, JsManager::Npm, CBuild::Cmake)
+}
+
+/// The command plan for a `(profile, kind)` pair with the lockfile-selected JavaScript package
+/// manager and the marker-selected C/C++ build tool. `None` means this runner cannot execute it
+/// — an unimplemented kind, or a kind the profile has no gate for — and the runner reports
+/// `unsupported` rather than guessing.
+#[must_use]
+pub fn plan_with_toolchains(
+    profile: Profile,
+    kind: JobKind,
+    options: &JobOptions,
+    js: JsManager,
+    c: CBuild,
 ) -> Option<&'static [Planned]> {
     // A filtered run skips doctests as well: `cargo test --doc` has no nextest filter, and a
     // full doctest compile is the cost a targeted run exists to avoid.
@@ -338,9 +795,49 @@ pub fn plan_with(
         (Profile::Python, JobKind::Test) => PYTHON_TEST,
         (Profile::Python, JobKind::Lint) => PYTHON_LINT,
         (Profile::Python, JobKind::Check) => PYTHON_CHECK,
+        (Profile::Js, JobKind::Lint) => match js {
+            JsManager::Bun => JS_BUN_LINT,
+            JsManager::Npm => JS_NPM_LINT,
+            JsManager::Pnpm => JS_PNPM_LINT,
+        },
+        (Profile::Js, JobKind::Test) => match js {
+            JsManager::Bun => JS_BUN_TEST,
+            JsManager::Npm => JS_NPM_TEST,
+            JsManager::Pnpm => JS_PNPM_TEST,
+        },
+        (Profile::Js, JobKind::Build) => match js {
+            JsManager::Bun => JS_BUN_BUILD,
+            JsManager::Npm => JS_NPM_BUILD,
+            JsManager::Pnpm => JS_PNPM_BUILD,
+        },
+        (Profile::Js, JobKind::Check) => match js {
+            JsManager::Bun => JS_BUN_CHECK,
+            JsManager::Npm => JS_NPM_CHECK,
+            JsManager::Pnpm => JS_PNPM_CHECK,
+        },
+        (Profile::Go, JobKind::Lint) => GO_LINT,
+        (Profile::Go, JobKind::Test) => GO_TEST_PLAN,
+        (Profile::Go, JobKind::Build) => GO_BUILD,
+        (Profile::Go, JobKind::Check) => GO_CHECK,
+        (Profile::C, JobKind::Lint) => match c {
+            CBuild::Cmake => C_CMAKE_LINT,
+            CBuild::Make => C_MAKE_LINT,
+        },
+        (Profile::C, JobKind::Test) => match c {
+            CBuild::Cmake => C_CMAKE_TEST,
+            CBuild::Make => C_MAKE_TEST,
+        },
+        (Profile::C, JobKind::Build) => match c {
+            CBuild::Cmake => C_CMAKE_BUILD,
+            CBuild::Make => C_MAKE_BUILD,
+        },
+        (Profile::C, JobKind::Check) => match c {
+            CBuild::Cmake => C_CMAKE_CHECK,
+            CBuild::Make => C_MAKE_CHECK,
+        },
         // Python has no `build` gate in the estate's archetype. Inventing one would produce a
-        // verdict CI never gives, so this runner says `unsupported` instead. Every other kind
-        // belongs to a later milestone (analysis, scans, GitHub, parity).
+        // verdict CI never gives, so this runner says `unsupported` instead. C has no lockfile,
+        // and the remaining kinds belong to other milestones (analysis, scans, GitHub, parity).
         _ => return None,
     })
 }
@@ -374,7 +871,13 @@ mod tests {
         // The cluster is started lazily, so a step that does not need one must never start it:
         // in the measured failure of 2026-11-15 the cluster died during fmt/clippy's idle
         // window, and the failed `cargo test` that followed read as a bad repository.
-        for profile in [Profile::Rust, Profile::Python] {
+        for profile in [
+            Profile::Rust,
+            Profile::Python,
+            Profile::Js,
+            Profile::Go,
+            Profile::C,
+        ] {
             for kind in [JobKind::Test, JobKind::Check] {
                 let plan = plan(profile, kind).expect("runnable kind");
                 let last = plan.last().expect("a plan has at least one step");
@@ -397,6 +900,12 @@ mod tests {
             (Profile::Rust, JobKind::Lint),
             (Profile::Rust, JobKind::Build),
             (Profile::Python, JobKind::Lint),
+            (Profile::Js, JobKind::Lint),
+            (Profile::Js, JobKind::Build),
+            (Profile::Go, JobKind::Lint),
+            (Profile::Go, JobKind::Build),
+            (Profile::C, JobKind::Lint),
+            (Profile::C, JobKind::Build),
         ] {
             for step in plan(profile, kind).expect("runnable kind") {
                 assert!(
@@ -410,17 +919,35 @@ mod tests {
 
     #[test]
     fn only_runnable_kinds_have_a_plan() {
-        for profile in [Profile::Rust, Profile::Python] {
+        for profile in [
+            Profile::Rust,
+            Profile::Python,
+            Profile::Js,
+            Profile::Go,
+            Profile::C,
+        ] {
             for kind in [JobKind::Test, JobKind::Lint, JobKind::Check] {
                 assert!(plan(profile, kind).is_some(), "{profile:?}/{kind:?}");
             }
         }
-        assert!(plan(Profile::Rust, JobKind::Build).is_some());
+        for profile in [Profile::Rust, Profile::Js, Profile::Go, Profile::C] {
+            assert!(plan(profile, JobKind::Build).is_some(), "{profile:?}/build");
+        }
         assert!(
             plan(Profile::Python, JobKind::Build).is_none(),
             "python has no build gate in the archetype"
         );
-        for profile in [Profile::Rust, Profile::Python] {
+        assert!(
+            plan(Profile::C, JobKind::Lock).is_none(),
+            "C/C++ has no lockfile kind"
+        );
+        for profile in [
+            Profile::Rust,
+            Profile::Python,
+            Profile::Js,
+            Profile::Go,
+            Profile::C,
+        ] {
             for kind in [
                 JobKind::Format,
                 JobKind::Lock,
@@ -493,7 +1020,13 @@ mod tests {
 
     #[test]
     fn plans_never_contain_a_shell() {
-        for profile in [Profile::Rust, Profile::Python] {
+        for profile in [
+            Profile::Rust,
+            Profile::Python,
+            Profile::Js,
+            Profile::Go,
+            Profile::C,
+        ] {
             for kind in [JobKind::Test, JobKind::Lint, JobKind::Build, JobKind::Check] {
                 let Some(planned) = plan(profile, kind) else {
                     continue;
@@ -541,5 +1074,89 @@ mod tests {
         assert_eq!(test.len(), 2, "sync, then pytest");
         assert_eq!(test[1].name, "pytest");
         assert_eq!(test[1].args, ["run", "pytest", "-v", "--tb=short"]);
+    }
+
+    #[test]
+    fn js_plans_are_lockfile_manager_specific() {
+        let lint = |manager| {
+            plan_with_toolchains(
+                Profile::Js,
+                JobKind::Lint,
+                &JobOptions::default(),
+                manager,
+                CBuild::Cmake,
+            )
+            .expect("js lint")
+            .iter()
+            .map(|step| (step.name, step.program, step.args))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lint(JsManager::Bun),
+            vec![
+                ("bun install", "bun", &["install", "--frozen-lockfile"][..]),
+                ("bun run lint", "bun", &["run", "lint"][..]),
+            ]
+        );
+        assert_eq!(
+            lint(JsManager::Npm),
+            vec![
+                ("npm ci", "npm", &["ci"][..]),
+                ("npm run lint", "npm", &["run", "lint"][..]),
+            ]
+        );
+        assert_eq!(
+            lint(JsManager::Pnpm),
+            vec![
+                (
+                    "pnpm install",
+                    "pnpm",
+                    &["install", "--frozen-lockfile"][..]
+                ),
+                ("pnpm run lint", "pnpm", &["run", "lint"][..]),
+            ]
+        );
+    }
+
+    #[test]
+    fn go_and_c_plans_select_fixed_toolchain_argv() {
+        let go = plan(Profile::Go, JobKind::Check).expect("go check");
+        let names: Vec<&str> = go.iter().map(|step| step.name).collect();
+        assert_eq!(names, ["gofmt", "go vet", "go test"]);
+        assert!(go[0].fail_on_stdout && go[0].capture_stdout);
+        assert!(go[2].capture_stdout);
+        let cmake = plan_with_toolchains(
+            Profile::C,
+            JobKind::Check,
+            &JobOptions::default(),
+            JsManager::Npm,
+            CBuild::Cmake,
+        )
+        .expect("c check");
+        let names: Vec<&str> = cmake.iter().map(|step| step.name).collect();
+        assert_eq!(
+            names,
+            ["clang-format", "cmake configure", "cmake build", "ctest"]
+        );
+        let make = plan_with_toolchains(
+            Profile::C,
+            JobKind::Check,
+            &JobOptions::default(),
+            JsManager::Npm,
+            CBuild::Make,
+        )
+        .expect("c make check");
+        let names: Vec<&str> = make.iter().map(|step| step.name).collect();
+        assert_eq!(names, ["clang-format", "make", "make test"]);
+        assert!(
+            plan_with_toolchains(
+                Profile::C,
+                JobKind::Lock,
+                &JobOptions::default(),
+                JsManager::Npm,
+                CBuild::Cmake,
+            )
+            .is_none()
+        );
     }
 }

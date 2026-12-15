@@ -16,7 +16,7 @@ use tokio::time::Instant as TokioInstant;
 
 use crate::domain::{JobKind, Profile, Source};
 use crate::runner::plan;
-use crate::runner::plan_with;
+use crate::runner::plan_with_toolchains;
 use crate::runner::postgres;
 use crate::runner::redis;
 use crate::runner::result::{
@@ -109,6 +109,8 @@ pub(crate) enum Mode {
     Capture,
     /// Child output is captured for a scanner report, bounded at [`REPORT_CAPTURE_CAP`] bytes.
     Report,
+    /// Child output is streamed and stdout is also captured (bounded) for structured parsing.
+    StreamCapture,
 }
 
 /// The byte cap on a report child's stdout. Clippy JSON for a large workspace and a secret scan
@@ -573,11 +575,12 @@ pub async fn run_in_with(
     // one) fails for a reason that says nothing about the repository. The API checked the same
     // shape, and this process checks it again because the spec arrives through a Pod env var.
     for unit in &units {
-        let marker = unit.profile.marker_file();
+        let markers = unit.profile.marker_files();
         let plan_dir = unit_plan_dir(unit);
-        if plan_dir.join(marker).is_file() {
+        if markers.iter().any(|marker| plan_dir.join(marker).is_file()) {
             continue;
         }
+        let marker = markers.join(" or ");
         result.status = Status::Unsupported;
         result.summary = match unit.name {
             Some(name) => format!(
@@ -641,17 +644,29 @@ pub async fn run_in_with(
     // are the job's, not a source's: they start lazily at the first step anywhere that needs one
     // and every later step of every later source reuses them.
     for unit in &units {
-        // Checked for every unit before a Pod ran anything; a `None` here cannot happen, and is
-        // skipped rather than unwrapped because a panic costs the job its result line.
-        let Some(planned) = plan_with(unit.profile, spec.kind, &spec.input.options) else {
-            continue;
-        };
         // A per-source target dir beside its tree: deterministic, and never the shell's own
         // CARGO_TARGET_DIR (which in CI points at the outer build). Two Rust sources must not
         // share one, or their builds would race in one directory.
         let plan_dir = unit_plan_dir(unit);
         let target_dir = target_dir_for(&plan_dir);
+        let js_manager = crate::runner::detect_js_manager(&plan_dir);
+        let c_build =
+            crate::runner::detect_c_build(&plan_dir).unwrap_or(crate::runner::CBuild::Cmake);
+        // Checked for every unit before a Pod ran anything; a `None` here cannot happen, and is
+        // skipped rather than unwrapped because a panic costs the job its result line.
+        let Some(planned) = plan_with_toolchains(
+            unit.profile,
+            spec.kind,
+            &spec.input.options,
+            js_manager,
+            c_build,
+        ) else {
+            continue;
+        };
         let python = unit.profile == Profile::Python;
+        let go = unit.profile == Profile::Go;
+        let js = unit.profile == Profile::Js;
+        let c = unit.profile == Profile::C;
         for step in planned {
             // Every message about this step names its source when the job has several: one Pod
             // can run four plans, and "pytest timed out" does not say which tree hung.
@@ -666,6 +681,10 @@ pub async fn run_in_with(
                 Some(work_dir.join(format!("pytest-{unit_tag}.xml")))
             } else if step.program == "cargo-nextest" {
                 Some(work_dir.join(format!("nextest-{unit_tag}.xml")))
+            } else if step.name == "bun test" {
+                Some(work_dir.join(format!("bun-{unit_tag}.xml")))
+            } else if step.name == "ctest" {
+                Some(work_dir.join(format!("ctest-{unit_tag}.xml")))
             } else {
                 None
             };
@@ -808,6 +827,27 @@ pub async fn run_in_with(
                         env.push(("UV_PYTHON_INSTALL_DIR", crate::runner::PYTHON_INSTALL_DIR));
                         env.push(("UV_PYTHON_DOWNLOADS", "never"));
                     }
+                    if go {
+                        // The Go toolchain is read-only in the image; module/build caches must be
+                        // writable under /tmp and a target go.mod may not download a newer toolchain.
+                        env.push(("HOME", "/tmp"));
+                        env.push(("GOCACHE", "/tmp/go-cache"));
+                        env.push(("GOPATH", "/tmp/go"));
+                        env.push(("GOMODCACHE", "/tmp/go/pkg/mod"));
+                        env.push(("GOTOOLCHAIN", "local"));
+                    }
+                    if js {
+                        // Package managers write caches under HOME/XDG; keep every one in /tmp.
+                        env.push(("HOME", "/tmp"));
+                        env.push(("XDG_CACHE_HOME", "/tmp/.cache"));
+                        env.push(("XDG_CONFIG_HOME", "/tmp/.config"));
+                        env.push(("XDG_DATA_HOME", "/tmp/.local/share"));
+                        env.push(("npm_config_cache", "/tmp/npm-cache"));
+                        env.push(("BUN_INSTALL_CACHE_DIR", "/tmp/bun-cache"));
+                    }
+                    if c {
+                        env.push(("HOME", "/tmp"));
+                    }
                     if let (true, Some(url)) = (step.needs_database, database_url.as_deref()) {
                         env.push(("TEST_DATABASE_URL", url));
                         if python {
@@ -839,6 +879,11 @@ pub async fn run_in_with(
                         .map(str::to_owned)
                         .collect();
                 let mut nextest_config: Option<PathBuf> = None;
+                if step.program == "clang-format" {
+                    for file in crate::runner::c_source_files(&plan_dir) {
+                        argv.push(file);
+                    }
+                }
                 if let Some(report_path) = &junit_report_path {
                     let _ = std::fs::remove_file(report_path);
                     if step.name == "pytest" {
@@ -859,12 +904,22 @@ pub async fn run_in_with(
                             argv.push(config_path.display().to_string());
                             nextest_config = Some(config_path);
                         }
+                    } else if step.name == "bun test" {
+                        argv.push(format!("--reporter-outfile={}", report_path.display()));
+                    } else if step.name == "ctest" {
+                        argv.push("--output-junit".to_owned());
+                        argv.push(report_path.display().to_string());
                     }
                 }
                 let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let mode = if step.capture_stdout || step.fail_on_stdout {
+                    Mode::StreamCapture
+                } else {
+                    Mode::Stream
+                };
                 let outcome = run_child(
-                    Mode::Stream,
-                    step.program,
+                    mode,
+                    tools.program(step.program),
                     &argv_refs,
                     &ChildCtx {
                         dir: &plan_dir,
@@ -890,7 +945,8 @@ pub async fn run_in_with(
                 };
                 match outcome.stop {
                     Stop::Exited(code) => {
-                        let failed = code != Some(0);
+                        let stdout_empty = outcome.stdout.trim().is_empty();
+                        let failed = code != Some(0) || (step.fail_on_stdout && !stdout_empty);
                         // A step that needed a database and failed while nothing was listening is an
                         // infrastructure failure, not a verdict about the repository. The probe
                         // decides, never the child's exit code: a test can fail for its own reasons
@@ -999,6 +1055,19 @@ pub async fn run_in_with(
                                 }
                             }
                             let _ = std::fs::remove_file(report_path);
+                        } else if step.name == "go test" && !outcome.stdout.trim().is_empty() {
+                            match crate::runner::junit::parse_go_test_json(
+                                &outcome.stdout,
+                                unit.name,
+                                step.name,
+                            ) {
+                                Ok(report) => result.tests.push(report),
+                                Err(error) => {
+                                    test_reason =
+                                        Some(format!("Go test JSON could not be parsed: {error}"));
+                                    println!("== tests: {error}");
+                                }
+                            }
                         }
                         result.checks.push(Check {
                             source: unit.name.map(str::to_owned),
@@ -1992,6 +2061,50 @@ pub(crate) async fn run_child(
                 truncated: false,
             })
         }
+        Mode::StreamCapture => {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = command.spawn()?;
+            let buffer = OutputBuffer::new(MAX_CHECK_OUTPUT_BYTES);
+            let captured = CaptureBuffer::new(REPORT_CAPTURE_CAP);
+            let out = child.stdout.take().map(|stdout| {
+                tokio::spawn(pump_captured(
+                    stdout,
+                    tokio::io::stdout(),
+                    buffer.clone(),
+                    captured.clone(),
+                ))
+            });
+            let err = child
+                .stderr
+                .take()
+                .map(|stderr| tokio::spawn(pump(stderr, tokio::io::stderr(), buffer.clone())));
+            let stop = tokio::select! {
+                status = child.wait() => Stop::Exited(status?.code()),
+                () = tokio::time::sleep_until(deadline) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    Stop::TimedOut
+                }
+                _ = cancel.signal.recv() => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    Stop::Cancelled
+                }
+            };
+            for mut task in [out, err].into_iter().flatten() {
+                if tokio::time::timeout(PUMP_GRACE, &mut task).await.is_err() {
+                    task.abort();
+                }
+            }
+            let (stdout, truncated) = captured.snapshot();
+            Ok(Outcome {
+                stop,
+                stdout,
+                stderr: String::new(),
+                tail: buffer.snapshot(),
+                truncated,
+            })
+        }
         Mode::Capture => {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             let output = tokio::select! {
@@ -2120,6 +2233,67 @@ impl OutputBuffer {
         };
         let bytes: Vec<u8> = inner.iter().copied().collect();
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// A bounded head buffer for a child's stdout (structured test output).
+#[derive(Clone)]
+struct CaptureBuffer {
+    inner: Arc<Mutex<(Vec<u8>, bool)>>,
+    cap: usize,
+}
+
+impl CaptureBuffer {
+    fn new(cap: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new((Vec::new(), false))),
+            cap,
+        }
+    }
+
+    fn push(&self, chunk: &[u8]) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let (bytes, truncated) = &mut *inner;
+        let room = self.cap.saturating_sub(bytes.len());
+        let take = chunk.len().min(room);
+        bytes.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            *truncated = true;
+        }
+    }
+
+    fn snapshot(&self) -> (String, bool) {
+        let Ok(inner) = self.inner.lock() else {
+            return (String::new(), false);
+        };
+        let (bytes, truncated) = &*inner;
+        (String::from_utf8_lossy(bytes).into_owned(), *truncated)
+    }
+}
+
+/// Copy stdout to `sink`, the shared tail buffer and the bounded head capture.
+async fn pump_captured<R, W>(
+    mut reader: R,
+    mut sink: W,
+    buffer: OutputBuffer,
+    captured: CaptureBuffer,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let _ = sink.write_all(&chunk[..read]).await;
+                let _ = sink.flush().await;
+                buffer.push(&chunk[..read]);
+                captured.push(&chunk[..read]);
+            }
+        }
     }
 }
 

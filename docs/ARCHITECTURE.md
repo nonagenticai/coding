@@ -54,7 +54,7 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
   revision into the upload transport at claim time and reports `workspaces: [{id, revision}]` on
   the result). `parity_schema`, `parity_behaviour` and `parity_perf` are refused at create
   (`400 unsupported_job_kind`) until implemented.
-- `Profile`: `rust` (default, omitted on the wire) | `python`.
+- `Profile`: `rust` (default, omitted on the wire) | `python` | `js` | `go` | `c`.
 
 ## Runner plans
 
@@ -64,14 +64,29 @@ Plans are compiled-in tables (`src/runner/mod.rs`), never a shell string:
   `cargo test`.
 - python: `uv lock --check`/`uv sync`, `ruff check`, `ruff format --check`, `ty` (scoped to
   `src`, like the estate's CI), `pytest`.
+- js: the package manager is selected from the materialised tree — `bun.lock`/`bun.lockb` →
+  bun, `pnpm-lock.yaml` → pnpm, `package-lock.json`/`npm-shrinkwrap.json` → npm, else
+  `package.json`'s `packageManager` field, else npm. Each manager has its own compiled-in argv:
+  install (`bun install --frozen-lockfile` / `npm ci` / `pnpm install --frozen-lockfile`), then
+  `<pm> run lint`, `<pm> test` or `<pm> run build`; `bun test` also writes a JUnit report. Format
+  is `<pm> run format`; lock is `<pm> install`.
+- go: `gofmt -l .` (any stdout fails the step), `go vet ./...`, `go build ./...`, and
+  `go test -json ./...`; the JSON event stream is parsed into `result.tests`. Format is
+  `gofmt -w .`; lock is `go mod tidy`.
+- c: a `CMakeLists.txt` tree runs `cmake -S . -B .coding-build -DCMAKE_BUILD_TYPE=Debug`,
+  `cmake --build .coding-build` and `ctest --test-dir .coding-build --output-on-failure
+  --output-junit <path>`; a Makefile-only tree runs `make` and `make test`. Lint and format run
+  `clang-format` over the tree's discovered C/C++ sources (`--dry-run --Werror` for lint, `-i`
+  for format). `lock` is `unsupported` for C/C++ (there is no lockfile).
 
 Single-source jobs materialise at `/tmp/src`; multi-source jobs at `/tmp/sources/<name>` with a
 per-source `.target`. One Pod serves every source, so a Rust target and its pinned Python sources
 share one throwaway PostgreSQL/Redis and one result.
 
-A source that does not carry the marker its profile needs (`Cargo.toml` / `pyproject.toml`) is
-`unsupported` (exit 2) for the whole job before any step runs — never a misleading failing check.
-A service that will not start or dies mid-step is exit 3, not a verdict about the code.
+A source that does not carry any marker its profile needs (`Cargo.toml` / `pyproject.toml` /
+`package.json` or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile`) is `unsupported`
+(exit 2) for the whole job before any step runs — never a misleading failing check. A service
+that will not start or dies mid-step is exit 3, not a verdict about the code.
 
 `parity_openapi` has no command plan: after the trees materialise, `src/parity.rs` reads each
 source's root `openapi.json` and compares them in-process, bounded by document size, `$ref` depth
@@ -106,7 +121,9 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   `CODING_RUNNER_MUTATE`: the result carries `files: [{path, sha256, size, encoding:"gzip+base64",
   data}]` for every file whose bytes changed (≤ 64 files, ≤ 96 KiB compressed+encoded, else the
   check fails `changed_files_too_large`); the ecosystem is detected from the manifest
-  (`Cargo.toml` / `pyproject.toml`), never from a lockfile the job may be creating.
+  (`Cargo.toml` / `pyproject.toml` / `package.json` or `tsconfig.json` / `go.mod` /
+  `CMakeLists.txt` or `Makefile`), never from a lockfile the job may be creating. C/C++ has no
+  lockfile, so `lock` is `unsupported` for it.
 
 ## Security kinds (`scan`, `analyze`)
 
@@ -143,6 +160,12 @@ commit `a5ad1714f00c9f7fde980cab0ea1d6dc6d414fd2`. Every download is pinned by r
 sha256; the trivy vulnerability DB is fetched per job into `/tmp`, never baked, so a stale image
 cannot serve a stale DB silently.
 
+The language profiles pin their toolchains too: Node.js 22.12.0 (with npm), pnpm 9.15.3,
+Bun 1.1.38 and Go 1.23.4 (go + gofmt) come from version-pinned official images; CMake/CTest and
+clang-format come from the Debian trixie apt packages of the `postgres:19` runtime base. The
+runner image build smoke-checks `node`, `npm`, `pnpm`, `bun`, `go`, `gofmt`, `cmake`, `ctest` and
+`clang-format` versions.
+
 ### Deliberately not ported from `coding-security`
 
 The retired Python service had a wider surface. These parts are deliberately absent, not
@@ -168,7 +191,12 @@ capability are refused
 **before a Pod exists** when the pinned runner image predates them (`CODING_RUNNER_PROFILES`,
 `CODING_RUNNER_MULTI_SOURCE`), and so is every kind an image may or may not implement:
 `scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `image_scan` and the mutating
-`format`/`lock` kinds each need their own `CODING_RUNNER_*` flag, off by default.
+`format`/`lock` kinds each need their own `CODING_RUNNER_*` flag, off by default. The new
+language profiles are also gated by their own capability flags — `CODING_RUNNER_JS`,
+`CODING_RUNNER_GO` and `CODING_RUNNER_C` — and the profile must also appear in
+`CODING_RUNNER_PROFILES`; with a flag off a job naming that profile is refused before a Pod
+exists. `CODING_RUNNER_MUTATE` gates `format`/`lock` for every profile, including `js`, `go` and
+`c`.
 
 A Pod waiting on an image or config reason, or one the scheduler calls `Unschedulable`, is
 `Stuck`: retryable infrastructure reported before the job timeout, never a verdict about the
@@ -246,7 +274,9 @@ The runner image and its capability flags are unchanged; the job result gains
 `source: {kind: workspace, id}`, plus `evaluate: {changes: [edit ops], expected_revision?,
 profile?}`. The worker applies `changes` to an in-memory copy (the same op engine as
 `/api/workspaces/apply`), packs the overlay, and sends the Pod an ordinary **check** spec for the
-profile (`Cargo.toml` → rust, else `pyproject.toml` → python). The result merges `diff` (unified
+profile detected from the edited tree in precedence order: `Cargo.toml` → rust, `pyproject.toml` →
+python, `package.json`/`tsconfig.json` → js, `go.mod` → go, `CMakeLists.txt`/`Makefile` → c,
+else rust. The result merges `diff` (unified
 diff + stats of the trial edits) and `changes` (per-op outcomes) onto the check result; the
 workspace revision never changes. A stale `expected_revision` fails with `revision_conflict`.
 
@@ -258,7 +288,9 @@ form, and their changed-file paths are relative to the workspace root. `evaluate
 one workspace source or several named workspace slices: `evaluate.changes` apply once to the
 target slice's workspace snapshot, `evaluate.kind` selects `check` (default), `test`, `lint` or
 `build`, and every referenced workspace is reported in `workspaces`. Structured test results are
-on `result.tests[]` (`total/passed/failed/skipped/failures/truncated`).
+on `result.tests[]` (`total/passed/failed/skipped/failures/truncated`), parsed from `pytest` and
+`nextest` JUnit XML, Bun's JUnit reporter, CTest's `--output-junit` report, and Go's
+`go test -json` event stream.
 
 ### Delivery from a workspace
 
