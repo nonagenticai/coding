@@ -125,6 +125,23 @@ surface, stable error classes, journal semantics, revision pins and the owner-ap
 fsynced/locked; it stores aliases, revisions, job ids and idempotency keys only — never repo
 content or tokens. Register the MCP server under the name `coding` so hook names match.
 
+## Live no-bash proof harness
+
+`scripts/live-proof.py` drives the multi-Python-source to single-Rust-repo loop against a live
+coding service over HTTP only: a workspace from a Rust target repo with two protected read-only
+Python source roots, search/symbols/read, multi-source analyze, a target edit, the format job
+with its changed-file apply, a multi-slice evaluate (Rust target + Python slices), `repo_create`,
+`github_op` delivery and PR feedback through `POST /api/github`. It submits no `command` job.
+
+```bash
+CODING_URL=https://<coding-host> python3 scripts/live-proof.py \
+    --evidence docs/evidence/no-bash-loop.json
+```
+
+Exit 0 = every check passed; 1 = a scenario failed and the evidence file records the step and
+error. The harness creates one workspace and one `conveyor-coding/no-bash-proof-<run>` repo per
+run.
+
 ## Workspace engineering loop
 
 - Protected roots: `POST /api/workspaces` and `/api/workspaces/import` accept `read_only: true`
