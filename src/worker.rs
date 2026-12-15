@@ -254,6 +254,50 @@ async fn prepare_input(
     })
 }
 
+/// A workspace revision conflict: the workspace moved past the revision the caller pinned.
+fn revision_conflict(id: &str, current_revision: i64, expected: i64) -> JobError {
+    JobError {
+        code: "revision_conflict".to_owned(),
+        message: format!(
+            "workspace {id} is at revision {current_revision}, not the expected {expected}"
+        ),
+        details: Some(json!({"current_revision": current_revision})),
+        retryable: false,
+    }
+}
+
+/// Refuse a stale workspace revision pin before any snapshot upload or Pod creation.
+fn check_revision_pin(
+    id: &str,
+    current_revision: i64,
+    pinned: Option<i64>,
+) -> Result<(), JobError> {
+    match pinned {
+        Some(expected) if expected != current_revision => {
+            Err(revision_conflict(id, current_revision, expected))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Read the optional `revision` pin from a workspace source JSON value.
+fn parse_revision_pin(source: &Value) -> Result<Option<i64>, JobError> {
+    match source.get("revision") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let revision = value.as_i64().ok_or_else(|| {
+                invalid_spec("workspace source revision must be a non-negative integer".to_owned())
+            })?;
+            if revision < 0 {
+                return Err(invalid_spec(
+                    "workspace source revision must be a non-negative integer".to_owned(),
+                ));
+            }
+            Ok(Some(revision))
+        }
+    }
+}
+
 /// Prepare an `evaluate` claim: trial-apply `input.evaluate.changes` to an ephemeral copy of the
 /// target workspace tree (never persisted), snapshot each referenced workspace into the upload
 /// transport once, and let the Pod run the selected plan for every slice.
@@ -277,7 +321,7 @@ async fn prepare_evaluate(
     };
 
     if parsed.sources.is_empty() {
-        let Some(Source::Workspace { id }) = parsed.source.clone() else {
+        let Some(Source::Workspace { id, revision }) = parsed.source.clone() else {
             return Err(invalid_spec(
                 "kind evaluate requires input.source = {\"kind\": \"workspace\", \"id\": …}"
                     .to_owned(),
@@ -286,19 +330,8 @@ async fn prepare_evaluate(
         let (meta, original) = workspace_store::load_snapshot(pool, &claim.tenant_id, &id)
             .await
             .map_err(app_to_job)?;
-        if let Some(expected) = spec.expected_revision
-            && expected != meta.revision
-        {
-            return Err(JobError {
-                code: "revision_conflict".to_owned(),
-                message: format!(
-                    "workspace {id} is at revision {}, not the expected {expected}",
-                    meta.revision
-                ),
-                details: Some(json!({"current_revision": meta.revision})),
-                retryable: false,
-            });
-        }
+        check_revision_pin(&id, meta.revision, revision)?;
+        check_revision_pin(&id, meta.revision, spec.expected_revision)?;
         let (tree, outcomes) = if spec.changes.is_empty() {
             (original.clone(), Vec::new())
         } else {
@@ -361,19 +394,30 @@ async fn prepare_evaluate(
                 "input.evaluate.target {target_name:?} names no source in input.sources"
             ))
         })?;
-    let Source::Workspace { id: target_id } = target_slice.source.clone() else {
+    let Source::Workspace { id: target_id, .. } = target_slice.source.clone() else {
         return Err(invalid_spec(format!(
             "evaluate target slice {target_name:?} is not a workspace source"
         )));
     };
     let mut ids: Vec<String> = Vec::new();
+    let mut pins: BTreeMap<String, Option<i64>> = BTreeMap::new();
     for named in &parsed.sources {
-        let Source::Workspace { id } = &named.source else {
+        let Source::Workspace { id, revision } = &named.source else {
             return Err(invalid_spec(
                 "kind evaluate with input.sources requires every source to be a workspace"
                     .to_owned(),
             ));
         };
+        let slot = pins.entry(id.clone()).or_insert(*revision);
+        match (*slot, *revision) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(invalid_spec(format!(
+                    "source slices for workspace {id} pin different revisions {a} and {b}"
+                )));
+            }
+            (None, Some(b)) => *slot = Some(b),
+            _ => {}
+        }
         if !ids.contains(id) {
             ids.push(id.clone());
         }
@@ -385,20 +429,10 @@ async fn prepare_evaluate(
         let (meta, original) = workspace_store::load_snapshot(pool, &claim.tenant_id, id)
             .await
             .map_err(app_to_job)?;
+        let pinned = pins.get(id).copied().flatten();
+        check_revision_pin(id, meta.revision, pinned)?;
         let tree = if *id == target_id {
-            if let Some(expected) = spec.expected_revision
-                && expected != meta.revision
-            {
-                return Err(JobError {
-                    code: "revision_conflict".to_owned(),
-                    message: format!(
-                        "workspace {id} is at revision {}, not the expected {expected}",
-                        meta.revision
-                    ),
-                    details: Some(json!({"current_revision": meta.revision})),
-                    retryable: false,
-                });
-            }
+            check_revision_pin(id, meta.revision, spec.expected_revision)?;
             let (tree, outcomes) = if spec.changes.is_empty() {
                 (original.clone(), Vec::new())
             } else {
@@ -480,9 +514,11 @@ async fn prepare_source(
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid_spec("a workspace source must name its id".to_owned()))?
                 .to_owned();
+            let revision = parse_revision_pin(source)?;
             let (meta, tree) = workspace_store::load_snapshot(pool, &claim.tenant_id, &id)
                 .await
                 .map_err(app_to_job)?;
+            check_revision_pin(&id, meta.revision, revision)?;
             let uploaded = workspace_upload_source(pool, api_url, claim, &id, &tree).await?;
             *source = uploaded;
             Ok(Some(json!({"id": id, "revision": meta.revision})))

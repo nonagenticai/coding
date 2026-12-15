@@ -110,7 +110,18 @@ external `$ref`, a malformed node), not infrastructure.
 ## Workspace engineering loop
 
 - `POST /api/workspaces/list|delete|restore` list, delete and restore a workspace (paths or the
-  whole tree) from its creation snapshot.
+  whole tree). `restore` takes an optional `revision` (default: the creation/base snapshot,
+  revision 0) and reports `changed: false` without bumping the revision when the tree already
+  matches; an unknown revision is `404 revision_not_found`.
+- `POST /api/workspaces/revisions` lists the immutable revision history (`limit`, `after`
+  cursor; entries carry `revision`, optional `label`, `cause`, `files`, `bytes`, `created_at`).
+  Revision 0 is the creation/base snapshot and every apply/import/restore records its resulting
+  revision. `POST /api/workspaces/checkpoint` labels a revision (`label` or `name`, default the
+  current revision) without moving it.
+- A job source `{"kind": "workspace", "id": …}` (and every workspace slice in `evaluate.sources`,
+  plus `github_op` workspace delivery) may pin `revision: N`. The worker checks the pin at claim
+  time before snapshot/Pod; a stale pin fails the job with `revision_conflict` naming
+  `details.current_revision`.
 - `POST /api/jobs/cancel` and `POST /api/jobs/events` are static-POST twins of the path-templated
   job routes, so callers without path templating can cancel and follow a job. `POST /api/jobs/list`
   lists a tenant's jobs (id cursor, optional kind/status filters).

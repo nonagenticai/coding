@@ -181,7 +181,7 @@ pub async fn create_job(
     // The jobs column mirrors a single workspace source for observability; the source itself is
     // the contract (`input.source: {"kind": "workspace", "id": …}`).
     let workspace_id = match &req.input.source {
-        Some(Source::Workspace { id }) => Some(id.clone()),
+        Some(Source::Workspace { id, .. }) => Some(id.clone()),
         _ => None,
     };
     let request_hash = crate::workspace::sha256_hex(

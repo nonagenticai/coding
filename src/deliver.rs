@@ -149,10 +149,23 @@ pub async fn execute_with_allowlist(
         Some(Source::Inline { files }) => {
             materialize_inline(&dir, files)?;
         }
-        Some(Source::Workspace { id }) => {
+        Some(Source::Workspace { id, revision }) => {
             let (meta, tree) = workspace_store::load_snapshot(pool, &claim.tenant_id, id)
                 .await
                 .map_err(deliver_app_error)?;
+            if let Some(expected) = *revision
+                && expected != meta.revision
+            {
+                return Err(JobError {
+                    code: "revision_conflict".to_owned(),
+                    message: format!(
+                        "workspace {id} is at revision {}, not the expected {expected}",
+                        meta.revision
+                    ),
+                    details: Some(json!({"current_revision": meta.revision})),
+                    retryable: false,
+                });
+            }
             materialize_workspace(&dir, &tree)?;
             workspace_usage = Some(json!({"id": id, "revision": meta.revision}));
             workspace_id = Some(id.clone());

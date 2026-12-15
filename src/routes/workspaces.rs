@@ -27,7 +27,7 @@ use crate::workspace::{
     WorkspaceError, is_binary, validate_path,
 };
 use crate::workspace_git;
-use crate::workspace_store::{self, FileMeta, WorkspaceMeta};
+use crate::workspace_store::{self, FileMeta, WorkspaceMeta, WorkspaceRevision};
 
 /// Default number of tree entries returned.
 const DEFAULT_TREE_LIMIT: u32 = 1_000;
@@ -1233,25 +1233,32 @@ pub struct RestoreWorkspaceResponse {
     pub revision: i64,
     pub restored: usize,
     pub deleted: usize,
+    /// False when the tree already matched the target (no-op: the revision did not move).
+    pub changed: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RestoreWorkspaceRequest {
     pub id: String,
-    /// Exact paths to restore from the creation snapshot; omitted or empty restores the whole tree.
+    /// Exact paths to restore from the target snapshot; omitted or empty restores the whole tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// Refuse a stale base with `revision_conflict`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<i64>,
+    /// Revision to restore to; omitted restores the immutable creation/base snapshot (revision 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
 }
 
-/// Restore a workspace (all paths or the listed ones) to its creation snapshot.
+/// Restore a workspace (all paths or the listed ones) to a recorded revision, or to its creation
+/// snapshot when `revision` is omitted.
 ///
 /// # Errors
 ///
-/// `workspace_not_found` (404), `revision_conflict` (409), `path_invalid` (400).
+/// `workspace_not_found` (404), `revision_not_found` (404), `revision_conflict` (409),
+/// `path_invalid` (400).
 #[utoipa::path(
     post,
     path = "/api/workspaces/restore",
@@ -1261,7 +1268,7 @@ pub struct RestoreWorkspaceRequest {
     responses(
         (status = 200, description = "Workspace restored", body = RestoreWorkspaceResponse),
         (status = 400, description = "Invalid request or path"),
-        (status = 404, description = "Workspace not found"),
+        (status = 404, description = "Workspace or revision not found"),
         (status = 409, description = "Revision conflict"),
     )
 )]
@@ -1292,6 +1299,7 @@ pub async fn workspace_restore(
                     tenant.as_str(),
                     &req.id,
                     req.expected_revision,
+                    req.revision,
                     paths,
                 )
                 .await?;
@@ -1300,9 +1308,184 @@ pub async fn workspace_restore(
                     revision: outcome.revision,
                     restored: outcome.restored,
                     deleted: outcome.deleted,
+                    changed: outcome.changed,
                 })
                 .map_err(|_| {
                     AppError::Unavailable("restore response could not be serialised".to_owned())
+                })
+            },
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Revision history / checkpoint
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevisionsRequest {
+    pub id: String,
+    /// Maximum revisions to return; default 50, at most 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Return revisions strictly greater than this revision cursor (the previous page's `next`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<i64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WorkspaceRevisionsPage {
+    pub revisions: Vec<WorkspaceRevision>,
+    /// Pass as `after` for the next page; absent when this is the last page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<i64>,
+}
+
+/// List a workspace's immutable revision history in ascending revision order.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404) for an unknown or foreign workspace, `workspace_invalid` for a bad
+/// limit or cursor.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/revisions",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = RevisionsRequest,
+    responses(
+        (status = 200, description = "Revision page", body = WorkspaceRevisionsPage),
+        (status = 400, description = "Invalid limit or cursor"),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn workspace_revisions(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<RevisionsRequest>, JsonRejection>,
+) -> Result<Json<WorkspaceRevisionsPage>, AppError> {
+    let req = parse_body(payload)?;
+    let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT);
+    if limit == 0 || limit > MAX_LIST_LIMIT {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            format!("limit must be 1..={MAX_LIST_LIMIT}"),
+        ));
+    }
+    if let Some(after) = req.after
+        && after < 0
+    {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            "after must be >= 0".to_owned(),
+        ));
+    }
+    let mut revisions = workspace_store::list_revisions(
+        &state.pool,
+        tenant.as_str(),
+        &req.id,
+        limit.saturating_add(1),
+        req.after,
+    )
+    .await?;
+    let next = if revisions.len() > limit as usize {
+        revisions.truncate(limit as usize);
+        revisions.last().map(|entry| entry.revision)
+    } else {
+        None
+    };
+    Ok(Json(WorkspaceRevisionsPage { revisions, next }))
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointWorkspaceRequest {
+    pub id: String,
+    /// Revision to label; omitted labels the workspace's current revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+    /// Label to attach to the revision; `name` is accepted as an alias.
+    #[serde(default, alias = "name", skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CheckpointWorkspaceResponse {
+    pub id: String,
+    pub revision: i64,
+    pub label: String,
+    pub cause: String,
+    pub created_at: String,
+}
+
+/// Label a recorded revision (default: the current revision) without moving it.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404), `revision_not_found` (404), `workspace_invalid` (400) for a missing
+/// or invalid label.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/checkpoint",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = CheckpointWorkspaceRequest,
+    responses(
+        (status = 200, description = "Revision labelled", body = CheckpointWorkspaceResponse),
+        (status = 400, description = "Invalid label or revision"),
+        (status = 404, description = "Workspace or revision not found"),
+    )
+)]
+pub async fn workspace_checkpoint(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    headers: HeaderMap,
+    payload: Result<Json<CheckpointWorkspaceRequest>, JsonRejection>,
+) -> Response {
+    let result = async {
+        let req = parse_body(payload)?;
+        let value = request_value(&req)?;
+        idempotent(
+            &state,
+            &tenant,
+            &headers,
+            "workspace.checkpoint",
+            &value,
+            StatusCode::OK,
+            async {
+                let label = req.label.as_deref().ok_or_else(|| {
+                    AppError::coded(
+                        StatusCode::BAD_REQUEST,
+                        "workspace_invalid",
+                        "checkpoint requires a label (or name)".to_owned(),
+                    )
+                })?;
+                let entry = workspace_store::checkpoint(
+                    &state.pool,
+                    tenant.as_str(),
+                    &req.id,
+                    req.revision,
+                    label,
+                )
+                .await?;
+                serde_json::to_value(CheckpointWorkspaceResponse {
+                    id: req.id.clone(),
+                    revision: entry.revision,
+                    label: entry.label.unwrap_or_default(),
+                    cause: entry.cause,
+                    created_at: entry.created_at,
+                })
+                .map_err(|_| {
+                    AppError::Unavailable("checkpoint response could not be serialised".to_owned())
                 })
             },
         )
