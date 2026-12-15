@@ -569,7 +569,6 @@ fn workspace_claim(workspace_id: &str) -> JobClaim {
 /// reused across deliveries (one branch, one PR).
 #[allow(clippy::too_many_lines)] // reason: one end-to-end delivery journey over two attempts.
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // reason: one workspace create/edit/deliver scenario.
 async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
     let db = TestDb::new().await;
     let stub = Stub::default();
@@ -841,6 +840,7 @@ async fn moved_base_refuses() {
         TreeFile {
             data: b"a\n".to_vec(),
             executable: false,
+            symlink: false,
         },
     )]
     .into_iter()
@@ -927,6 +927,7 @@ async fn prune_deletes_only_base_paths() {
             TreeFile {
                 data: b"tracked\n".to_vec(),
                 executable: false,
+                symlink: false,
             },
         ),
         (
@@ -934,6 +935,7 @@ async fn prune_deletes_only_base_paths() {
             TreeFile {
                 data: b"keep\n".to_vec(),
                 executable: false,
+                symlink: false,
             },
         ),
     ]
@@ -1022,6 +1024,7 @@ async fn multi_root_outputs_deliver_per_repo() {
         TreeFile {
             data: b"[package]\nname = \"target\"\n".to_vec(),
             executable: false,
+            symlink: false,
         },
     )]
     .into_iter()
@@ -1046,6 +1049,7 @@ async fn multi_root_outputs_deliver_per_repo() {
             TreeFile {
                 data: b"x = 1\n".to_vec(),
                 executable: false,
+                symlink: false,
             },
         )]
         .into_iter()
