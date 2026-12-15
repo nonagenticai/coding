@@ -1055,3 +1055,261 @@ async fn the_source_reaper_deletes_only_unreferenced_old_uploads() {
         .expect("cleanup");
     pool.close().await;
 }
+
+async fn post_json_at(
+    state: AppState,
+    tenant: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    app(state)
+        .oneshot(
+            Request::post(path)
+                .header("content-type", "application/json")
+                .header("x-tenant-id", tenant)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn empty_workspace(state: &AppState, tenant: &str) -> String {
+    coding::workspace_store::create(
+        &state.pool,
+        tenant,
+        None,
+        coding::workspace_store::NewWorkspaceBase {
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
+        },
+        &coding::workspace::Tree::new(),
+    )
+    .await
+    .expect("create workspace")
+    .id
+}
+
+#[tokio::test]
+async fn git_source_allowlist_refused_at_create() {
+    let resp = post_job(
+        state_allowlisting(&["allowed/repo"]),
+        "contract-tenant",
+        serde_json::json!({
+            "kind": "test",
+            "input": {"source": {"kind": "git", "url": "https://github.com/evil/repo.git"}}
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], "source_repo_not_allowed", "{body}");
+}
+
+#[tokio::test]
+async fn large_evaluate_changes_accepted() {
+    let (state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-eval-big");
+    let workspace_id = empty_workspace(&state, &tenant).await;
+    let resp = post_job(
+        state.clone(),
+        &tenant,
+        serde_json::json!({
+            "kind": "evaluate",
+            "input": {
+                "source": {"kind": "workspace", "id": workspace_id},
+                "evaluate": {"changes": [{
+                    "op": "write",
+                    "path": "big.txt",
+                    "text": "x".repeat(60_000)
+                }]}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::ACCEPTED,
+        "large changes accepted"
+    );
+    let body = body_json(resp).await;
+    assert_eq!(body["kind"], "evaluate", "{body}");
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    sqlx::query("DELETE FROM workspaces WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn large_github_op_body_accepted() {
+    let (state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-pr-big");
+    let workspace_id = empty_workspace(&state, &tenant).await;
+    let resp = post_job(
+        state.clone(),
+        &tenant,
+        serde_json::json!({
+            "kind": "github_op",
+            "input": {
+                "source": {"kind": "workspace", "id": workspace_id},
+                "output": {
+                    "repo": "fixture/deliver",
+                    "title": "big body",
+                    "body": "x".repeat(55_000)
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::ACCEPTED,
+        "large PR body accepted"
+    );
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    sqlx::query("DELETE FROM workspaces WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn job_status_malformed_json_uses_error_envelope() {
+    let resp = app(state())
+        .oneshot(
+            Request::post("/api/jobs/status")
+                .header("content-type", "application/json")
+                .header("x-tenant-id", "contract-tenant")
+                .body(Body::from("{"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], "invalid_job_input", "{body}");
+}
+
+#[tokio::test]
+async fn jobs_list_is_tenant_scoped_and_filtered() {
+    let (state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-list");
+    let other = unique_tenant("http-list-other");
+    for (target, kind) in [(&tenant, "test"), (&tenant, "lint"), (&other, "test")] {
+        let resp = post_job(
+            state.clone(),
+            target,
+            serde_json::json!({
+                "kind": kind,
+                "input": {"source": {"kind": "inline", "files": [{"path": "a.txt", "text": "x"}]}}
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+    let resp = post_json_at(
+        state.clone(),
+        &tenant,
+        "/api/jobs/list",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["jobs"].as_array().expect("jobs").len(), 2, "{body}");
+
+    let resp = post_json_at(
+        state.clone(),
+        &tenant,
+        "/api/jobs/list",
+        serde_json::json!({"kind": "lint"}),
+    )
+    .await;
+    let body = body_json(resp).await;
+    assert_eq!(body["jobs"].as_array().expect("jobs").len(), 1, "{body}");
+    assert_eq!(body["jobs"][0]["kind"], "lint", "{body}");
+
+    let resp = post_json_at(
+        state.clone(),
+        &tenant,
+        "/api/jobs/list",
+        serde_json::json!({"limit": 1}),
+    )
+    .await;
+    let page = body_json(resp).await;
+    assert!(page["next"].is_string(), "{page}");
+    let resp = post_json_at(
+        state.clone(),
+        &tenant,
+        "/api/jobs/list",
+        serde_json::json!({"limit": 1, "after": page["next"]}),
+    )
+    .await;
+    let next = body_json(resp).await;
+    assert_eq!(next["jobs"].as_array().expect("jobs").len(), 1, "{next}");
+    assert!(next.get("next").is_none(), "{next}");
+
+    for target in [&tenant, &other] {
+        sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+            .bind(target)
+            .execute(&pool)
+            .await
+            .expect("cleanup");
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn idempotency_key_request_mismatch_and_terminal_retry() {
+    let (state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-idem");
+    let input_a = serde_json::json!({
+        "kind": "test",
+        "idempotency_key": "k-1",
+        "input": {"source": {"kind": "inline", "files": [{"path": "a.txt", "text": "a"}]}}
+    });
+    let input_b = serde_json::json!({
+        "kind": "test",
+        "idempotency_key": "k-1",
+        "input": {"source": {"kind": "inline", "files": [{"path": "b.txt", "text": "b"}]}}
+    });
+    let first = body_json(post_job(state.clone(), &tenant, input_a.clone()).await).await;
+    let first_id = first["id"].as_str().expect("id").to_owned();
+
+    let resp = post_job(state.clone(), &tenant, input_b).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["code"], "idempotency_conflict", "{body}");
+
+    sqlx::query("UPDATE jobs SET status = 'failed', finished_at = now() WHERE id = $1::uuid")
+        .bind(&first_id)
+        .execute(&pool)
+        .await
+        .expect("mark failed");
+    let resp = post_job(state.clone(), &tenant, input_a).await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let second = body_json(resp).await;
+    assert_ne!(second["id"].as_str().expect("id"), first_id);
+
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    pool.close().await;
+}

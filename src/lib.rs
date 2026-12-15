@@ -85,6 +85,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::jobs::job_events))
         .routes(routes!(routes::jobs::cancel_job_by_id))
         .routes(routes!(routes::jobs::job_events_by_id))
+        .routes(routes!(routes::jobs::list_jobs))
         .routes(routes!(routes::sources::create_source))
         .routes(routes!(routes::sources::source_blob))
         .merge(workspace_router())

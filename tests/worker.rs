@@ -126,6 +126,7 @@ async fn enqueue(pool: &PgPool, count: usize) -> Vec<String> {
             &json!({ "index": index }),
             None,
             900,
+            "test-hash",
         )
         .await
         .expect("enqueue job");
@@ -506,6 +507,71 @@ async fn a_job_cancelled_while_running_ends_cancelled_and_discards_its_result() 
         "a job cancelled while running must not record its result"
     );
 
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn cancel_stops_worker_side_job() {
+    let db = TestDb::new().await;
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&dropped);
+    struct Guard(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let executor: Box<JobExecutor> = Box::new(move |_claim: JobClaim| -> ExecutorFuture {
+        let flag = Arc::clone(&flag);
+        Box::pin(async move {
+            let _guard = Guard(flag);
+            std::future::pending::<Result<Value, JobError>>().await
+        })
+    });
+    let job = store::create_job(
+        &db.pool,
+        TENANT,
+        JobKind::GithubOp,
+        None,
+        &json!({"probe": true}),
+        None,
+        60,
+        "test-hash",
+    )
+    .await
+    .expect("enqueue worker-side job");
+    let (handle, stop) = spawn_worker(&db.pool, "w-side-cancel", fast_settings(), executor);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = job_summary(&db.pool, &[job.id.clone()]).await;
+        if row.contains("running") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the worker never claimed the job: {row}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let requested = store::cancel_job(&db.pool, TENANT, &job.id)
+        .await
+        .expect("cancel the running job");
+    assert_eq!(requested.status, JobStatus::Running);
+    wait_terminal(&db.pool, &[job.id.clone()], Duration::from_secs(15)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker task").expect("worker loop");
+    let row: (String, Option<Value>) =
+        sqlx::query_as("SELECT status, result FROM jobs WHERE id = $1::uuid")
+            .bind(&job.id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("read cancelled job");
+    assert_eq!(row.0, "cancelled");
+    assert!(row.1.is_none(), "a cancelled job has no result");
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the worker-side executor future must be dropped on cancel"
+    );
     db.finish().await;
 }
 
