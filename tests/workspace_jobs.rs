@@ -99,7 +99,7 @@ fn fast_settings() -> WorkerSettings {
 }
 
 async fn enqueue(pool: &PgPool, kind: JobKind, input: Value) -> String {
-    store::create_job(pool, TENANT, kind, None, &input, None, 60)
+    store::create_job(pool, TENANT, kind, None, &input, None, 60, "test-hash")
         .await
         .expect("enqueue job")
         .id
@@ -473,5 +473,49 @@ async fn evaluate_multi_slice_runs_the_selected_kind_without_mutating() {
         .expect("snapshot");
     assert_eq!(meta.revision, 1);
     assert_eq!(current["src/lib.rs"].data, b"pub fn f() -> i32 { 1 }\n");
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn reaper_keeps_multi_source_workspace_refs() {
+    let db = TestDb::new().await;
+    let workspace = workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        NewWorkspaceBase {
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
+        },
+        &Tree::new(),
+    )
+    .await
+    .expect("create workspace");
+    let input = json!({
+        "sources": [{
+            "name": "target",
+            "profile": "rust",
+            "source": {"kind": "workspace", "id": workspace.id}
+        }]
+    });
+    enqueue(&db.pool, JobKind::Test, input).await;
+    sqlx::query(
+        "UPDATE workspaces SET updated_at = now() - interval '30 days' WHERE id = $1::uuid",
+    )
+    .bind(&workspace.id)
+    .execute(&db.pool)
+    .await
+    .expect("age workspace");
+    let deleted = workspace_store::reap_expired(&db.pool, 60)
+        .await
+        .expect("reap");
+    assert_eq!(deleted, 0, "a queued multi-source job keeps its workspace");
+    assert!(
+        workspace_store::exists(&db.pool, TENANT, &workspace.id)
+            .await
+            .expect("exists")
+    );
     db.finish().await;
 }

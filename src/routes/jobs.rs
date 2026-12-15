@@ -16,7 +16,8 @@ use utoipa::ToSchema;
 
 use crate::AppState;
 use crate::domain::{
-    CreateJobRequest, ErrorBody, ErrorDetail, InputError, Job, JobKind, JobStatusRequest, Source,
+    CreateJobRequest, ErrorBody, ErrorDetail, InputError, Job, JobKind, JobStatus,
+    JobStatusRequest, Source,
 };
 use crate::error::AppError;
 use crate::store;
@@ -109,6 +110,16 @@ pub async fn create_job(
             return source_repo_not_allowed(repo);
         }
     }
+    // A git clone from github.com may reach a private repository with the App's installation
+    // token, so the repository must be on `CODING_SOURCE_REPOS`. The worker checks it again at
+    // claim time before minting a token.
+    for url in req.input.git_source_urls() {
+        if let Some(repo) = crate::github_app::github_repo_from_url(url)
+            && !crate::allowlist::repo_allowed(&state.source_repos, &repo)
+        {
+            return source_repo_not_allowed(&repo);
+        }
+    }
     // A `github` read uses the read allowlist and a comment uses the write allowlist, refused
     // at create time and checked again in the worker before any GitHub call.
     if req.kind == JobKind::Github
@@ -173,6 +184,9 @@ pub async fn create_job(
         Some(Source::Workspace { id }) => Some(id.clone()),
         _ => None,
     };
+    let request_hash = crate::workspace::sha256_hex(
+        format!("{}\n{}\n{}", req.kind.as_str(), input, req.timeout_seconds).as_bytes(),
+    );
     match store::create_job(
         &state.pool,
         tenant.as_str(),
@@ -181,6 +195,7 @@ pub async fn create_job(
         &input,
         req.idempotency_key.as_deref(),
         req.timeout_seconds,
+        &request_hash,
     )
     .await
     {
@@ -224,7 +239,7 @@ fn source_repo_not_allowed(repo: &str) -> Response {
         error: ErrorDetail {
             code: "source_repo_not_allowed".to_owned(),
             message: format!(
-                "{repo} is not on {}; a read may only read an allowlisted repository",
+                "{repo} is not on {}; a job may only read or clone an allowlisted repository",
                 crate::allowlist::SOURCE_REPOS_ENV
             ),
             details: None,
@@ -258,11 +273,16 @@ fn source_repo_not_allowed(repo: &str) -> Response {
 pub async fn job_status(
     State(state): State<AppState>,
     tenant: TenantId,
-    Json(req): Json<JobStatusRequest>,
-) -> Result<Json<Job>, AppError> {
-    Ok(Json(
-        store::get_job(&state.pool, tenant.as_str(), &req.id).await?,
-    ))
+    payload: Result<Json<JobStatusRequest>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => return invalid_json(&rejection),
+    };
+    match store::get_job(&state.pool, tenant.as_str(), &req.id).await {
+        Ok(job) => Json(job).into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
 /// Read a job by path id (human/UI use; same body as `/api/jobs/status`).
@@ -379,6 +399,95 @@ pub async fn job_events(
             .collect(),
         next,
     }))
+}
+
+/// Default number of jobs one list page returns.
+const DEFAULT_LIST_LIMIT: u32 = 50;
+/// Largest jobs list page.
+const MAX_LIST_LIMIT: u32 = 200;
+
+/// List the tenant's jobs in id order, optionally filtered by kind or status.
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListJobsRequest {
+    /// Maximum jobs to return; default 50, at most 200.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Return jobs with an id greater than this cursor (the previous page's `next`).
+    #[serde(default)]
+    pub after: Option<String>,
+    /// Only jobs of this kind.
+    #[serde(default)]
+    pub kind: Option<JobKind>,
+    /// Only jobs in this status.
+    #[serde(default)]
+    pub status: Option<JobStatus>,
+}
+
+/// One page of jobs.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct JobListPage {
+    pub jobs: Vec<Job>,
+    /// Pass as `after` for the next page; absent when this is the last page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// List jobs for the tenant with a keyset cursor and optional kind/status filters.
+///
+/// # Errors
+///
+/// `invalid_job_input` for a malformed body or limit; a malformed cursor id is a 400.
+#[utoipa::path(
+    post,
+    path = "/api/jobs/list",
+    tag = "jobs",
+    params(TenantHeader),
+    request_body = ListJobsRequest,
+    responses(
+        (status = 200, description = "Job page", body = JobListPage),
+        (status = 400, description = "Invalid request"),
+        (status = 401, description = "Missing or invalid tenant"),
+    )
+)]
+pub async fn list_jobs(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<ListJobsRequest>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => return invalid_json(&rejection),
+    };
+    let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT);
+    if limit == 0 || limit > MAX_LIST_LIMIT {
+        return AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_job_input",
+            format!("limit must be 1..={MAX_LIST_LIMIT}"),
+        )
+        .into_response();
+    }
+    match store::list_jobs(
+        &state.pool,
+        tenant.as_str(),
+        limit,
+        req.after.as_deref(),
+        req.kind,
+        req.status,
+    )
+    .await
+    {
+        Ok((jobs, has_more)) => {
+            let next = if has_more {
+                jobs.last().map(|job| job.id.clone())
+            } else {
+                None
+            };
+            Json(JobListPage { jobs, next }).into_response()
+        }
+        Err(error) => error.into_response(),
+    }
 }
 
 /// The body `POST /api/jobs/cancel` sends: the job id.
