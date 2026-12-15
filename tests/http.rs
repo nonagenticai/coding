@@ -30,6 +30,7 @@ fn state_with(default_tenant: Option<&str>) -> AppState {
         output_repos: Vec::new(),
         github_app: None,
         create_orgs: Vec::new(),
+        github_admin_repos: Vec::new(),
     }
 }
 
@@ -491,6 +492,7 @@ async fn state_with_db() -> (AppState, sqlx::PgPool) {
             output_repos: Vec::new(),
             github_app: None,
             create_orgs: Vec::new(),
+            github_admin_repos: Vec::new(),
         },
         pool,
     )
@@ -1160,6 +1162,33 @@ async fn the_source_reaper_deletes_only_unreferenced_old_uploads() {
     pool.close().await;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// GitHub gateway
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn github_state(source: &[&str], output: &[&str], admin: &[&str]) -> AppState {
+    let mut state = state();
+    state.source_repos = source.iter().map(|repo| (*repo).to_owned()).collect();
+    state.output_repos = output.iter().map(|repo| (*repo).to_owned()).collect();
+    state.github_admin_repos = admin.iter().map(|repo| (*repo).to_owned()).collect();
+    state
+}
+
+async fn post_github(
+    state: AppState,
+    tenant: Option<&str>,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    let mut builder = Request::post("/api/github").header("content-type", "application/json");
+    if let Some(tenant) = tenant {
+        builder = builder.header("x-tenant-id", tenant);
+    }
+    app(state)
+        .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
 async fn post_json_at(
     state: AppState,
     tenant: &str,
@@ -1176,6 +1205,122 @@ async fn post_json_at(
         )
         .await
         .unwrap()
+}
+
+#[test]
+fn openapi_documents_the_github_gateway() {
+    let spec = serde_json::to_value(openapi()).unwrap();
+    assert!(
+        spec["paths"]["/api/github"]["post"].is_object(),
+        "POST /api/github is missing from the OpenAPI document"
+    );
+    assert!(
+        spec["components"]["schemas"]["GithubRequest"].is_object(),
+        "GithubRequest schema is missing"
+    );
+    let github_op_schema = serde_json::to_string(&spec["components"]["schemas"]["GithubOp"])
+        .expect("serialize GithubOp schema");
+    assert!(
+        github_op_schema.contains("pulls_list_files"),
+        "GithubOp schema is missing pulls_list_files"
+    );
+}
+
+#[tokio::test]
+async fn github_route_requires_a_tenant() {
+    let resp = post_github(
+        github_state(&["fixture/repo"], &[], &[]),
+        None,
+        serde_json::json!({"op": "issues_list", "repo": "fixture/repo"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(resp).await["error"]["code"], "unauthorized");
+}
+
+#[tokio::test]
+async fn github_route_rejects_unknown_fields_ops_and_bounded_inputs() {
+    let state = || github_state(&["fixture/repo"], &["fixture/repo"], &[]);
+    for body in [
+        serde_json::json!({"op": "issues_list", "repo": "fixture/repo", "bogus": 1}),
+        serde_json::json!({"op": "issues_destroy", "repo": "fixture/repo"}),
+        serde_json::json!({"op": "issues_get", "repo": "fixture/repo"}),
+        serde_json::json!({"op": "issues_create", "repo": "fixture/repo", "title": "x".repeat(257)}),
+    ] {
+        let resp = post_github(state(), Some("tenant"), body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let value = body_json(resp).await;
+        assert_eq!(value["error"]["code"], "invalid_request", "{value}");
+        assert_eq!(value["error"]["retryable"], false, "{value}");
+    }
+}
+
+#[tokio::test]
+async fn github_route_enforces_allowlists_before_any_github_call() {
+    // A read off CODING_SOURCE_REPOS is refused as github_permission_denied, not 503 for the
+    // absent App: the allowlist check precedes the App and every GitHub call.
+    let resp = post_github(
+        github_state(&["fixture/allowed"], &["fixture/allowed"], &[]),
+        Some("tenant"),
+        serde_json::json!({"op": "issues_get", "repo": "fixture/denied", "issue_number": 1}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let value = body_json(resp).await;
+    assert_eq!(value["error"]["code"], "github_permission_denied");
+    assert_eq!(value["error"]["retryable"], false);
+
+    // An ordinary write off CODING_OUTPUT_REPOS is refused the same way.
+    let resp = post_github(
+        github_state(&["fixture/allowed"], &["fixture/allowed"], &[]),
+        Some("tenant"),
+        serde_json::json!({"op": "issues_create", "repo": "fixture/denied", "title": "hi"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "github_permission_denied"
+    );
+
+    // An allowlisted read with no App configured reaches the typed not-configured answer.
+    let resp = post_github(
+        github_state(&["fixture/allowed"], &[], &[]),
+        Some("tenant"),
+        serde_json::json!({"op": "issues_list", "repo": "fixture/allowed"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "github_not_configured"
+    );
+
+    // Merge is an elevated write: with CODING_GITHUB_ADMIN_REPOS set it needs that list.
+    let resp = post_github(
+        github_state(&["fixture/allowed"], &["fixture/out"], &["fixture/admin"]),
+        Some("tenant"),
+        serde_json::json!({"op": "pulls_merge", "repo": "fixture/out", "pull_number": 1}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "github_permission_denied"
+    );
+
+    // And on the admin list it passes authorization (still 503 without the App).
+    let resp = post_github(
+        github_state(&["fixture/allowed"], &["fixture/out"], &["fixture/admin"]),
+        Some("tenant"),
+        serde_json::json!({"op": "pulls_merge", "repo": "fixture/admin", "pull_number": 1}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "github_not_configured"
+    );
 }
 
 async fn empty_workspace(state: &AppState, tenant: &str) -> String {

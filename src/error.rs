@@ -61,6 +61,22 @@ impl AppError {
         }
     }
 
+    /// Build a retryable [`AppError::Coded`] with a stable code and status.
+    #[must_use]
+    pub fn coded_retryable(
+        status: StatusCode,
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::Coded {
+            status,
+            code,
+            message: message.into(),
+            details: None,
+            retryable: true,
+        }
+    }
+
     /// Attach structured details to a coded error.
     #[must_use]
     pub fn with_details(mut self, details: serde_json::Value) -> Self {
@@ -166,5 +182,16 @@ mod tests {
     #[test]
     fn database_errors_are_retryable() {
         assert!(AppError::Database(sqlx::Error::PoolClosed).retryable());
+    }
+
+    #[test]
+    fn coded_retryable_sets_the_flag() {
+        let error = AppError::coded_retryable(
+            StatusCode::BAD_GATEWAY,
+            "github_api_error",
+            "upstream failed",
+        );
+        assert!(error.retryable());
+        assert_eq!(error.code(), "github_api_error");
     }
 }

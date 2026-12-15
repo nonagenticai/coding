@@ -49,6 +49,14 @@ pub fn configured_source_repos() -> Vec<String> {
 pub const SOURCE_REPOS_ENV: &str = "CODING_SOURCE_REPOS";
 /// The name of the write-allowlist variable, for error messages.
 pub const OUTPUT_REPOS_ENV: &str = "CODING_OUTPUT_REPOS";
+/// The name of the elevated-write allowlist variable (merge and workflow control).
+pub const GITHUB_ADMIN_REPOS_ENV: &str = "CODING_GITHUB_ADMIN_REPOS";
+
+/// The configured elevated-write allowlist (`CODING_GITHUB_ADMIN_REPOS`), empty when unset.
+#[must_use]
+pub fn configured_github_admin_repos() -> Vec<String> {
+    parse_list(&std::env::var(GITHUB_ADMIN_REPOS_ENV).unwrap_or_default())
+}
 
 #[cfg(test)]
 mod tests {
@@ -79,6 +87,15 @@ mod tests {
         assert_eq!(
             parse_list(" a/b, c/*  ,,d/e "),
             vec!["a/b".to_owned(), "c/*".to_owned(), "d/e".to_owned()]
+        );
+    }
+
+    #[test]
+    fn the_admin_allowlist_reads_the_dedicated_variable() {
+        assert_eq!(GITHUB_ADMIN_REPOS_ENV, "CODING_GITHUB_ADMIN_REPOS");
+        assert_eq!(
+            parse_list(" acme/repo, acme/* "),
+            vec!["acme/repo", "acme/*"]
         );
     }
 }
