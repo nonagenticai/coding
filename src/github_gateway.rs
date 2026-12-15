@@ -3061,9 +3061,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_sandbox_owner_read_uses_the_public_app_identity() {
-        let (primary, primary_unexpected, _) = stub_server(true).await;
         let (public, public_unexpected, _) = stub_server(true).await;
-        let app = test_app(&primary).with_public_signer(
+        let app = test_app("http://127.0.0.1:1").with_public_signer(
             &["conveyor-coding"],
             "5029921",
             "170529260",
@@ -3085,7 +3084,6 @@ mod tests {
             .await
             .expect("sandbox issue read");
         assert_eq!(value["number"], 1);
-        assert_eq!(primary_unexpected.load(Ordering::Relaxed), 0);
         assert_eq!(public_unexpected.load(Ordering::Relaxed), 0);
     }
 
