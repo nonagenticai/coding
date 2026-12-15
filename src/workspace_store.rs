@@ -69,6 +69,19 @@ pub fn protected_root<'a>(roots: &'a [WorkspaceRoot], path: &str) -> Option<&'a 
         .find(|root| root.read_only && path_under_root(path, &root.root))
 }
 
+/// The root that owns `path`: the most specific (longest prefix) root covering it.
+///
+/// A workspace can hold a writable whole-tree root `""` beside protected descendant roots such
+/// as `sources/a`; a file under `sources/a` belongs to that protected root, not to `""`. The
+/// empty root covers the whole tree and therefore loses to any non-empty root that also matches.
+#[must_use]
+pub fn owning_root<'a>(roots: &'a [WorkspaceRoot], path: &str) -> Option<&'a WorkspaceRoot> {
+    roots
+        .iter()
+        .filter(|root| path_under_root(path, &root.root))
+        .max_by_key(|root| root.root.len())
+}
+
 /// Refuse a path that lies inside a read-only root.
 ///
 /// # Errors

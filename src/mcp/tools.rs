@@ -22,6 +22,8 @@ const JOB_KINDS: &[&str] = &[
     "build",
     "check",
     "evaluate",
+    "command",
+    "github",
     "format",
     "lock",
     "analyze",
@@ -85,6 +87,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                     "from": {"type": "object", "description": "{\"kind\":\"empty\"} | {\"kind\":\"upload\",\"id\":...} | {\"kind\":\"git\",\"repo\":...,\"ref\":...}"},
                     "name": {"type": "string"},
                     "alias": {"type": "string", "description": "Local journal alias for this workspace"},
+                    "read_only": {"type": "boolean", "description": "Mark the workspace's whole-tree root read-only"},
                     "idempotency_key": idempotency
                 },
                 "additionalProperties": false
@@ -112,6 +115,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                     "include": {"type": "array", "items": {"type": "string"}},
                     "exclude": {"type": "array", "items": {"type": "string"}},
                     "replace": {"type": "boolean"},
+                    "read_only": {"type": "boolean", "description": "Mark the imported root read-only: later mutations under it are refused path_protected"},
                     "expected_revision": expected_revision,
                     "idempotency_key": idempotency
                 },
@@ -175,6 +179,49 @@ pub(crate) fn definitions() -> Vec<Value> {
                     "workspace": workspace,
                     "paths": {"type": "array", "items": {"type": "string"}}
                 },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "workspace_revisions",
+            "description": "List a workspace's immutable revision history in ascending order.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "limit": {"type": "integer"},
+                    "after": {"type": "integer"}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "workspace_checkpoint",
+            "description": "Label a workspace revision (default: the current revision) without moving it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "label": {"type": "string"},
+                    "revision": {"type": "integer"},
+                    "idempotency_key": idempotency
+                },
+                "required": ["label"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "workspace_blob",
+            "description": "Read a base64 byte range of one workspace file (binaries, large files).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer"},
+                    "length": {"type": "integer"}
+                },
+                "required": ["path"],
                 "additionalProperties": false
             }
         }),
@@ -407,6 +454,47 @@ pub(crate) fn definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "jobs_list",
+            "description": "List the tenant's jobs with a keyset cursor and optional kind/status filters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer"},
+                    "after": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "status": {"type": "string"}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "job_files_list",
+            "description": "Page through a job's stored changed-file artifact entries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job": {"type": "string"},
+                    "after": {"type": "integer"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["job"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "github_call",
+            "description": "Run one typed POST /api/github gateway operation (issues, branches, commits, pulls, actions, workflows).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string"},
+                    "repo": {"type": "string"}
+                },
+                "required": ["op", "repo"],
+                "additionalProperties": true
+            }
+        }),
         run_tool_definition(
             "run_check",
             "Run the repository check gate on a workspace and wait up to 45 seconds.",
@@ -593,6 +681,9 @@ pub(crate) async fn call(ctx: &Context, name: &str, args: &Value) -> Result<Valu
         "workspace_delete" => workspace_delete(ctx, map).await,
         "workspace_restore" => workspace_restore(ctx, map).await,
         "workspace_diff" => workspace_diff(ctx, map).await,
+        "workspace_revisions" => workspace_revisions(ctx, map).await,
+        "workspace_checkpoint" => workspace_checkpoint(ctx, map).await,
+        "workspace_blob" => workspace_blob(ctx, map).await,
         "list_files" => list_files(ctx, map).await,
         "grep" => grep(ctx, map).await,
         "read_file" => read_file(ctx, map).await,
@@ -608,6 +699,9 @@ pub(crate) async fn call(ctx: &Context, name: &str, args: &Value) -> Result<Valu
         "job_status" => job_status(ctx, map).await,
         "job_events" => job_events(ctx, map).await,
         "job_cancel" => job_cancel(ctx, map).await,
+        "jobs_list" => jobs_list(ctx, map).await,
+        "job_files_list" => job_files_list(ctx, map).await,
+        "github_call" => github_call(ctx, map).await,
         "run_check" => run_gate(ctx, "check", map).await,
         "run_test" => run_gate(ctx, "test", map).await,
         "run_lint" => run_gate(ctx, "lint", map).await,
@@ -884,7 +978,10 @@ fn validate_from_map(from: &Value, allowed_kinds: &[&str]) -> Result<(), Adapter
 }
 
 async fn workspace_open(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
-    check_keys(map, &["from", "name", "alias", "idempotency_key"])?;
+    check_keys(
+        map,
+        &["from", "name", "alias", "read_only", "idempotency_key"],
+    )?;
     let from = map
         .get("from")
         .cloned()
@@ -898,6 +995,11 @@ async fn workspace_open(ctx: &Context, map: &Map<String, Value>) -> Result<Value
     let mut body = Map::new();
     body.insert("from".to_owned(), from);
     insert_str(&mut body, "name", name);
+    insert_opt(
+        &mut body,
+        "read_only",
+        opt_bool(map, "read_only")?.map(Value::Bool),
+    );
     let payload = Value::Object(body);
     let fingerprint = json!({"payload": payload, "alias": alias});
     let key = idempotency_key(
@@ -953,6 +1055,7 @@ async fn workspace_import(ctx: &Context, map: &Map<String, Value>) -> Result<Val
             "include",
             "exclude",
             "replace",
+            "read_only",
             "expected_revision",
             "idempotency_key",
         ],
@@ -978,6 +1081,11 @@ async fn workspace_import(ctx: &Context, map: &Map<String, Value>) -> Result<Val
         &mut body,
         "replace",
         opt_bool(map, "replace")?.map(Value::Bool),
+    );
+    insert_opt(
+        &mut body,
+        "read_only",
+        opt_bool(map, "read_only")?.map(Value::Bool),
     );
     let payload = Value::Object(body);
     let key = idempotency_key(
@@ -1076,6 +1184,72 @@ async fn workspace_diff(ctx: &Context, map: &Map<String, Value>) -> Result<Value
     insert_str_array(&mut body, "paths", paths.as_deref());
     ctx.http
         .post("/api/workspaces/diff", &Value::Object(body), None)
+        .await
+}
+
+async fn workspace_revisions(
+    ctx: &Context,
+    map: &Map<String, Value>,
+) -> Result<Value, AdapterError> {
+    check_keys(map, &["workspace", "limit", "after"])?;
+    let id = resolve_workspace_id(ctx, map)?;
+    let mut body = Map::new();
+    body.insert("id".to_owned(), json!(id));
+    insert_opt(&mut body, "limit", opt_u64(map, "limit")?.map(Value::from));
+    insert_opt(&mut body, "after", opt_i64(map, "after")?.map(Value::from));
+    ctx.http
+        .post("/api/workspaces/revisions", &Value::Object(body), None)
+        .await
+}
+
+async fn workspace_checkpoint(
+    ctx: &Context,
+    map: &Map<String, Value>,
+) -> Result<Value, AdapterError> {
+    check_keys(map, &["workspace", "label", "revision", "idempotency_key"])?;
+    let id = resolve_workspace_id(ctx, map)?;
+    let label = req_nonempty(map, "label")?;
+    let mut body = Map::new();
+    body.insert("id".to_owned(), json!(id));
+    body.insert("label".to_owned(), json!(label));
+    insert_opt(
+        &mut body,
+        "revision",
+        opt_i64(map, "revision")?.map(Value::from),
+    );
+    let payload = Value::Object(body);
+    let key = idempotency_key(
+        opt_str(map, "idempotency_key")?,
+        &ctx.tenant,
+        "workspace.checkpoint",
+        &payload,
+    )?;
+    ctx.journal
+        .record_idempotency(&key, "workspace.checkpoint", Some(&id), None)?;
+    ctx.http
+        .post("/api/workspaces/checkpoint", &payload, Some(&key))
+        .await
+}
+
+async fn workspace_blob(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["workspace", "path", "offset", "length"])?;
+    let id = resolve_workspace_id(ctx, map)?;
+    let path = req_nonempty(map, "path")?;
+    let mut body = Map::new();
+    body.insert("id".to_owned(), json!(id));
+    body.insert("path".to_owned(), json!(path));
+    insert_opt(
+        &mut body,
+        "offset",
+        opt_u64(map, "offset")?.map(Value::from),
+    );
+    insert_opt(
+        &mut body,
+        "length",
+        opt_u64(map, "length")?.map(Value::from),
+    );
+    ctx.http
+        .post("/api/workspaces/blob", &Value::Object(body), None)
         .await
 }
 
@@ -1559,7 +1733,7 @@ async fn job_submit(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ad
         && JOB_KINDS.contains(&kind)
         && !matches!(
             kind,
-            "repo_create" | "image_scan" | "repo_tree" | "repo_file"
+            "repo_create" | "image_scan" | "repo_tree" | "repo_file" | "github"
         )
     {
         let id = resolve_workspace_id(ctx, map)?;
@@ -1764,6 +1938,38 @@ async fn job_cancel(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ad
     let job_id = req_nonempty(map, "job")?;
     ctx.http
         .post("/api/jobs/cancel", &json!({"id": job_id}), None)
+        .await
+}
+
+async fn jobs_list(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["limit", "after", "kind", "status"])?;
+    let mut body = Map::new();
+    insert_opt(&mut body, "limit", opt_u64(map, "limit")?.map(Value::from));
+    insert_str(&mut body, "after", opt_str(map, "after")?);
+    insert_str(&mut body, "kind", opt_str(map, "kind")?);
+    insert_str(&mut body, "status", opt_str(map, "status")?);
+    ctx.http
+        .post("/api/jobs/list", &Value::Object(body), None)
+        .await
+}
+
+async fn job_files_list(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["job", "after", "limit"])?;
+    let job_id = req_nonempty(map, "job")?;
+    let mut body = Map::new();
+    body.insert("id".to_owned(), json!(job_id));
+    insert_opt(&mut body, "after", opt_i64(map, "after")?.map(Value::from));
+    insert_opt(&mut body, "limit", opt_u64(map, "limit")?.map(Value::from));
+    ctx.http
+        .post("/api/jobs/files", &Value::Object(body), None)
+        .await
+}
+
+async fn github_call(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    req_nonempty(map, "op")?;
+    req_nonempty(map, "repo")?;
+    ctx.http
+        .post("/api/github", &Value::Object(map.clone()), None)
         .await
 }
 

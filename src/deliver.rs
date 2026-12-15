@@ -171,14 +171,17 @@ pub async fn execute_with_allowlist(
         _ => return Err(invalid("github_op requires a source tree".to_owned())),
     }
 
-    if let Some(workspace_id) = workspace_id.as_deref() {
+    let workspace_roots = if let Some(workspace_id) = workspace_id.as_deref() {
         let roots = workspace_store::roots(pool, &claim.tenant_id, workspace_id)
             .await
             .map_err(deliver_app_error)?;
         for output in &outputs {
-            check_delivery_protection(&roots, output, &dir)?;
+            check_delivery_protection(&roots, output)?;
         }
-    }
+        Some(roots)
+    } else {
+        None
+    };
 
     // A stalled connection must not pin a worker slot forever: the heartbeat keeps renewing the
     // lease while this future runs, so only these bounds (and the job's own timeout) end it.
@@ -214,6 +217,7 @@ pub async fn execute_with_allowlist(
             claim: &claim,
             workspace_id: workspace_id.as_deref(),
             workspace_source,
+            roots: workspace_roots.as_deref(),
             dir: &dir,
             client: &client,
             api: &api,
@@ -231,6 +235,8 @@ struct DeliveryContext<'a> {
     claim: &'a JobClaim,
     workspace_id: Option<&'a str>,
     workspace_source: bool,
+    /// The workspace's roots when the source is a workspace; `None` for upload/inline sources.
+    roots: Option<&'a [workspace_store::WorkspaceRoot]>,
     dir: &'a Path,
     client: &'a reqwest::Client,
     api: &'a str,
@@ -262,6 +268,20 @@ async fn deliver_one(
     }
     let mut files = collect_files(&subdir)?;
     files.retain(|file| filter.matches(&file.relative));
+    // A file under a protected descendant root belongs to that root, not to the writable root
+    // being delivered: exclude it instead of refusing the whole delivery. The root prefix is the
+    // workspace-relative path (`output.root` + the file's path below it).
+    if let Some(roots) = context.roots {
+        let root = output.root.as_deref().unwrap_or("");
+        files.retain(|file| {
+            let full = if root.is_empty() {
+                file.relative.clone()
+            } else {
+                format!("{root}/{}", file.relative)
+            };
+            workspace_store::owning_root(roots, &full).is_none_or(|owner| !owner.read_only)
+        });
+    }
     if files.len() > MAX_DELIVER_FILES {
         return Err(invalid(format!(
             "the output archive has {} files, over the {MAX_DELIVER_FILES}-file delivery cap",
@@ -1048,37 +1068,22 @@ pub fn git_blob_sha1(data: &[u8]) -> String {
 }
 
 /// Map a workspace-store refusal onto the job error envelope.
-/// Refuse a delivery whose output root or any selected file lies inside a read-only workspace
-/// root, before the App token is minted or any GitHub call is made.
+/// Refuse a delivery whose output root resolves to a read-only workspace root, before the App
+/// token is minted or any GitHub call is made. Files owned by protected descendant roots are
+/// excluded from a writable root's delivery by [`deliver_one`], not a refusal: the owning root
+/// (longest matching prefix) decides whether a path belongs to the protected reference source.
 fn check_delivery_protection(
     roots: &[workspace_store::WorkspaceRoot],
     output: &OutputSpec,
-    dir: &Path,
 ) -> Result<(), JobError> {
     if roots.is_empty() {
         return Ok(());
     }
     let root = output.root.as_deref().unwrap_or("");
-    if let Some(protected) = workspace_store::protected_root(roots, root) {
-        return Err(protected_delivery(root, &protected.root));
-    }
-    let subdir = match output.root.as_deref() {
-        Some(root) => dir.join(root),
-        None => dir.to_path_buf(),
-    };
-    if !subdir.is_dir() {
-        return Ok(());
-    }
-    let files = collect_files(&subdir)?;
-    for file in files {
-        let full = if root.is_empty() {
-            file.relative
-        } else {
-            format!("{root}/{}", file.relative)
-        };
-        if let Some(protected) = workspace_store::protected_root(roots, &full) {
-            return Err(protected_delivery(&full, &protected.root));
-        }
+    if let Some(owner) = workspace_store::owning_root(roots, root)
+        && owner.read_only
+    {
+        return Err(protected_delivery(root, &owner.root));
     }
     Ok(())
 }

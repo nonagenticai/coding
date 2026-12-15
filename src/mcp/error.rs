@@ -18,6 +18,7 @@ pub(crate) enum ErrorClass {
     Auth,
     ConflictRevision,
     ConflictContent,
+    PathProtected,
     Limit,
     Unsupported,
     CodeFailed,
@@ -34,6 +35,7 @@ impl ErrorClass {
             Self::Auth => "auth",
             Self::ConflictRevision => "conflict_revision",
             Self::ConflictContent => "conflict_content",
+            Self::PathProtected => "path_protected",
             Self::Limit => "limit",
             Self::Unsupported => "unsupported",
             Self::CodeFailed => "code_failed",
@@ -185,6 +187,9 @@ fn classify(status: u16, code: &str) -> ErrorClass {
         "revision_conflict" | "workspace_revision_conflict" | "revision_mismatch"
     ) {
         return ErrorClass::ConflictRevision;
+    }
+    if code == "path_protected" {
+        return ErrorClass::PathProtected;
     }
     if matches!(
         code,
