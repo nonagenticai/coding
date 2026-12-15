@@ -1906,12 +1906,7 @@ pub async fn workspace_symbols(
             .map_err(|error| ws_error(&error))?;
         metas
             .iter()
-            .filter(|meta| {
-                !meta.binary
-                    && !meta.is_symlink()
-                    && symbols::supports_path(&meta.path)
-                    && filter.matches(&meta.path)
-            })
+            .filter(|meta| !meta.binary && !meta.is_symlink() && filter.matches(&meta.path))
             .map(|meta| meta.path.clone())
             .collect()
     };
