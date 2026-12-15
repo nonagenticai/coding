@@ -400,13 +400,16 @@ async fn stdio_jsonrpc_and_tools_list() {
         "delete",
         "deliver",
         "edit",
+        "github_call",
         "grep",
         "job_apply_files",
         "job_cancel",
         "job_events",
+        "job_files_list",
         "job_status",
         "job_submit",
         "job_wait",
+        "jobs_list",
         "list_files",
         "move",
         "patch",
@@ -425,10 +428,13 @@ async fn stdio_jsonrpc_and_tools_list() {
         "symbols",
         "workspace_delete",
         "workspace_diff",
+        "workspace_blob",
+        "workspace_checkpoint",
         "workspace_import",
         "workspace_list",
         "workspace_open",
         "workspace_restore",
+        "workspace_revisions",
         "workspace_status",
         "workspace_use",
         "write",
@@ -437,7 +443,7 @@ async fn stdio_jsonrpc_and_tools_list() {
     .map(str::to_owned)
     .collect();
     assert_eq!(names, expected);
-    assert_eq!(tools.len(), 37);
+    assert_eq!(tools.len(), 43);
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
     }
@@ -1328,6 +1334,175 @@ async fn deliver_create_repo_and_error_classes() {
         .err("job_submit", json!({"kind": "parity_schema", "input": {}}))
         .await;
     assert_eq!(parity["class"], "unsupported");
+    let _ = std::fs::remove_file(&journal);
+}
+
+/// #104 MCPC.1–MCPC.4: command/github kinds submit, the new history/blob/jobs/gateway tools
+/// dispatch to their routes, `read_only` is forwarded and `path_protected` is its own class.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one journey over the new tools and error mapping.
+async fn new_tools_and_complete_surface() {
+    let (mock, url) = spawn_mock().await;
+    let journal = temp_journal("complete");
+    let mut client = Harness::spawn(&url, &journal, None);
+
+    // MCPC.4: workspace_open forwards read_only.
+    mock.push("/api/workspaces", 201, meta(WS, None, 1));
+    client
+        .ok("workspace_open", json!({"alias": "w", "read_only": true}))
+        .await;
+    assert_eq!(
+        mock.requests("/api/workspaces").remove(0).body["read_only"],
+        true
+    );
+
+    // MCPC.4: workspace_import forwards read_only.
+    mock.push("/api/workspaces/import", 200, meta(WS, None, 2));
+    client
+        .ok(
+            "workspace_import",
+            json!({
+                "from": {"kind": "upload", "id": "src-1"},
+                "prefix": "sources/a",
+                "read_only": true
+            }),
+        )
+        .await;
+    let import_request = mock.requests("/api/workspaces/import").remove(0);
+    assert_eq!(import_request.body["read_only"], true);
+    assert_eq!(import_request.body["prefix"], "sources/a");
+
+    // MCPC.1: job_submit accepts command and github kinds.
+    mock.push("/api/jobs", 202, job("job-cmd", "command", "queued", None));
+    mock.push("/api/jobs", 202, job("job-gh", "github", "queued", None));
+    let command = client
+        .ok(
+            "job_submit",
+            json!({
+                "kind": "command",
+                "input": {
+                    "source": {"kind": "upload", "id": "src-1"},
+                    "command": {"argv": ["cargo", "metadata"]}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(command["id"], "job-cmd");
+    let github = client
+        .ok(
+            "job_submit",
+            json!({
+                "kind": "github",
+                "input": {"github": {"operation": "pr_state", "repo": "owner/repo", "number": 1}}
+            }),
+        )
+        .await;
+    assert_eq!(github["id"], "job-gh");
+    let submits = mock.requests("/api/jobs");
+    assert_eq!(submits[0].body["kind"], "command");
+    assert_eq!(submits[1].body["kind"], "github");
+
+    // MCPC.2: the new tools dispatch to their documented routes.
+    mock.push(
+        "/api/workspaces/revisions",
+        200,
+        json!({"revisions": [], "next": null}),
+    );
+    client
+        .ok(
+            "workspace_revisions",
+            json!({"workspace": "w", "limit": 10, "after": 0}),
+        )
+        .await;
+    let revisions = mock.requests("/api/workspaces/revisions").remove(0);
+    assert_eq!(revisions.body["id"], WS);
+    assert_eq!(revisions.body["limit"], 10);
+    assert_eq!(revisions.body["after"], 0);
+
+    mock.push(
+        "/api/workspaces/checkpoint",
+        200,
+        json!({"id": WS, "revision": 2, "label": "cp", "cause": "checkpoint", "created_at": "2026-12-15T00:00:00Z"}),
+    );
+    client
+        .ok(
+            "workspace_checkpoint",
+            json!({"workspace": "w", "label": "cp", "revision": 2}),
+        )
+        .await;
+    let checkpoint = mock.requests("/api/workspaces/checkpoint").remove(0);
+    assert_eq!(checkpoint.body["id"], WS);
+    assert_eq!(checkpoint.body["label"], "cp");
+    assert_eq!(checkpoint.body["revision"], 2);
+
+    mock.push(
+        "/api/workspaces/blob",
+        200,
+        json!({"path": "a.bin", "sha256": "x", "size": 1, "offset": 0, "length": 1,
+               "encoding": "base64", "data": "AA==", "truncated": false}),
+    );
+    client
+        .ok(
+            "workspace_blob",
+            json!({"workspace": "w", "path": "a.bin", "offset": 0, "length": 1}),
+        )
+        .await;
+    let blob = mock.requests("/api/workspaces/blob").remove(0);
+    assert_eq!(blob.body["id"], WS);
+    assert_eq!(blob.body["path"], "a.bin");
+    assert_eq!(blob.body["offset"], 0);
+    assert_eq!(blob.body["length"], 1);
+
+    mock.push("/api/jobs/list", 200, json!({"jobs": [], "next": null}));
+    client
+        .ok(
+            "jobs_list",
+            json!({"limit": 5, "kind": "check", "status": "failed", "after": "job-1"}),
+        )
+        .await;
+    let list = mock.requests("/api/jobs/list").remove(0);
+    assert_eq!(list.body["limit"], 5);
+    assert_eq!(list.body["kind"], "check");
+    assert_eq!(list.body["status"], "failed");
+    assert_eq!(list.body["after"], "job-1");
+
+    mock.push("/api/jobs/files", 200, json!({"files": [], "total": 0}));
+    client
+        .ok(
+            "job_files_list",
+            json!({"job": "job-cmd", "after": 0, "limit": 10}),
+        )
+        .await;
+    let files = mock.requests("/api/jobs/files").remove(0);
+    assert_eq!(files.body["id"], "job-cmd");
+    assert_eq!(files.body["after"], 0);
+    assert_eq!(files.body["limit"], 10);
+
+    mock.push("/api/github", 200, json!({"number": 5}));
+    client
+        .ok(
+            "github_call",
+            json!({"op": "pulls_get", "repo": "owner/repo", "pull_number": 5}),
+        )
+        .await;
+    let gateway = mock.requests("/api/github").remove(0);
+    assert_eq!(
+        gateway.body,
+        json!({"op": "pulls_get", "repo": "owner/repo", "pull_number": 5})
+    );
+
+    // MCPC.3: path_protected carries its own class and server_code.
+    let (status, body) = error_reply(409, "path_protected");
+    mock.push("/api/workspaces/apply", status, body);
+    let protected = client
+        .err(
+            "delete",
+            json!({"workspace": "w", "path": "sources/a/x.py"}),
+        )
+        .await;
+    assert_eq!(protected["class"], "path_protected", "{protected}");
+    assert_eq!(protected["server_code"], "path_protected", "{protected}");
+
     let _ = std::fs::remove_file(&journal);
 }
 
