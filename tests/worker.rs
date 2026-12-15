@@ -1215,6 +1215,54 @@ mod read_executor {
             .collect()
     }
 
+    /// @verify=RJS.1 — a `repo_tree` result declares status succeeded so the job is not failed.
+    #[tokio::test]
+    async fn repo_tree_result_is_succeeded() {
+        let stub = Stub::default();
+        let api = serve(stub.clone()).await;
+        let result = run(
+            &api,
+            coding::domain::JobKind::RepoTree,
+            &json!({"repo": REPO, "ref": "main", "limit": 2}),
+        )
+        .await
+        .expect("tree read");
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert!(
+            result["summary"].as_str().is_some_and(|s| !s.is_empty()),
+            "{result}"
+        );
+        assert_eq!(
+            coding::store::completed_status(&result),
+            "succeeded",
+            "{result}"
+        );
+    }
+
+    /// @verify=RJS.2 — a `repo_file` result declares status succeeded so the job is not failed.
+    #[tokio::test]
+    async fn repo_file_result_is_succeeded() {
+        let stub = Stub::default();
+        let api = serve(stub.clone()).await;
+        let result = run(
+            &api,
+            coding::domain::JobKind::RepoFile,
+            &json!({"repo": REPO, "ref": COMMIT, "path": "Cargo.toml"}),
+        )
+        .await
+        .expect("file read");
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert!(
+            result["summary"].as_str().is_some_and(|s| !s.is_empty()),
+            "{result}"
+        );
+        assert_eq!(
+            coding::store::completed_status(&result),
+            "succeeded",
+            "{result}"
+        );
+    }
+
     #[tokio::test]
     async fn tree_is_pinned_sorted_and_capped() {
         let stub = Stub::default();
