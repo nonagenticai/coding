@@ -45,6 +45,15 @@ fn failing_executor() -> Box<JobExecutor> {
 
 type WorkerHandle = JoinHandle<Result<(), AppError>>;
 
+/// Sets its flag when the worker-side executor future is dropped (a cancel).
+struct Guard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// One test's private schema in the shared test database.
 struct TestDb {
     pool: PgPool,
@@ -515,12 +524,6 @@ async fn cancel_stops_worker_side_job() {
     let db = TestDb::new().await;
     let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = Arc::clone(&dropped);
-    struct Guard(Arc<std::sync::atomic::AtomicBool>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
     let executor: Box<JobExecutor> = Box::new(move |_claim: JobClaim| -> ExecutorFuture {
         let flag = Arc::clone(&flag);
         Box::pin(async move {
@@ -543,7 +546,7 @@ async fn cancel_stops_worker_side_job() {
     let (handle, stop) = spawn_worker(&db.pool, "w-side-cancel", fast_settings(), executor);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let row = job_summary(&db.pool, &[job.id.clone()]).await;
+        let row = job_summary(&db.pool, std::slice::from_ref(&job.id)).await;
         if row.contains("running") {
             break;
         }
@@ -557,7 +560,12 @@ async fn cancel_stops_worker_side_job() {
         .await
         .expect("cancel the running job");
     assert_eq!(requested.status, JobStatus::Running);
-    wait_terminal(&db.pool, &[job.id.clone()], Duration::from_secs(15)).await;
+    wait_terminal(
+        &db.pool,
+        std::slice::from_ref(&job.id),
+        Duration::from_secs(15),
+    )
+    .await;
     let _ = stop.send(());
     handle.await.expect("worker task").expect("worker loop");
     let row: (String, Option<Value>) =
