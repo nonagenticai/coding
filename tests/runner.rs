@@ -2379,8 +2379,8 @@ async fn analyze_quality_reports_each_tool() {
         work.source(),
         "echo '[]'; exit 0",
         "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
         &format!("cat <<'EOF2'\n{ruff}\nEOF2\nexit 1"),
-        "echo '[]'; exit 0",
     );
     let source = inline_source(&[
         ("pyproject.toml", "[project]\nname=\"x\"\n"),
@@ -2486,8 +2486,8 @@ async fn analyze_hunts_reports_security_findings() {
         work.source(),
         "echo '[]'; exit 0",
         "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
         &format!("cat <<'EOF2'\n{ruff}\nEOF2\nexit 1"),
-        "echo '[]'; exit 0",
     );
     let source = inline_source(&[
         ("pyproject.toml", "[project]\nname=\"x\"\n"),
@@ -2644,8 +2644,8 @@ async fn analyze_output_is_bounded() {
         work.source(),
         "echo '[]'; exit 0",
         "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
         &format!("cat <<'EOF2'\n{report}\nEOF2\nexit 1"),
-        "echo '[]'; exit 0",
     );
     let source = inline_source(&[
         ("pyproject.toml", "[project]\nname=\"x\"\n"),
