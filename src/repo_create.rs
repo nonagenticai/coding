@@ -125,30 +125,33 @@ pub async fn execute_with_allowlist(
         Some(&body),
     )
     .await?;
-    if !created.status.is_success() {
-        return Err(match created.status {
-            StatusCode::UNPROCESSABLE_ENTITY => JobError {
-                code: "repo_create_conflict".to_owned(),
-                message: format!(
-                    "{org}/{name} was refused by GitHub (it may already exist): {}",
-                    created.body
-                ),
-                details: Some(created.body),
-                retryable: false,
-            },
-            status => github_failed(status, &created.body, &create_path),
-        });
-    }
-    let default_branch = created.body["default_branch"]
+    let created_body = if created.status.is_success() {
+        created.body
+    } else if created.status == StatusCode::UNPROCESSABLE_ENTITY && claim.attempts > 1 {
+        // A lease retry after the first attempt created the repository: the POST now answers
+        // 422 because the name exists. Read it back and finish as the same success.
+        let lookup_path = format!("/repos/{org}/{name}");
+        let lookup = github(&client, &api, &token, Method::GET, &lookup_path, None).await?;
+        if lookup.status.is_success() {
+            lookup.body
+        } else {
+            return Err(repo_conflict(org, name, &created.body));
+        }
+    } else if created.status == StatusCode::UNPROCESSABLE_ENTITY {
+        return Err(repo_conflict(org, name, &created.body));
+    } else {
+        return Err(github_failed(created.status, &created.body, &create_path));
+    };
+    let default_branch = created_body["default_branch"]
         .as_str()
         .filter(|branch| !branch.is_empty())
         .unwrap_or("main")
         .to_owned();
-    let full_name = created.body["full_name"]
+    let full_name = created_body["full_name"]
         .as_str()
         .unwrap_or(&spec.repo)
         .to_owned();
-    let url = created.body["html_url"]
+    let url = created_body["html_url"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
@@ -178,6 +181,15 @@ pub async fn execute_with_allowlist(
         result["commit"] = json!(sha);
     }
     Ok(result)
+}
+
+fn repo_conflict(org: &str, name: &str, body: &Value) -> JobError {
+    JobError {
+        code: "repo_create_conflict".to_owned(),
+        message: format!("{org}/{name} was refused by GitHub (it may already exist): {body}"),
+        details: Some(body.clone()),
+        retryable: false,
+    }
 }
 
 fn invalid(message: String) -> JobError {

@@ -9,11 +9,10 @@
 //!   (`Cargo.lock` → cargo-audit; `uv.lock`/`pyproject.toml`/`requirements*.txt` → pip-audit;
 //!   any other known lockfile → `trivy fs`), and runs `trivy config` when the tree carries `IaC`
 //!   files. An ecosystem with no scanner is an `unavailable` check with a reason — never silence.
-//! * `analyze` detects its language from the tree, not from `input.profile`: the round-3 harness
-//!   sends no profile, so a Python repository arrives labelled `rust`, and a profile-gated
-//!   analyzer would never reach ruff. `Cargo.toml` → clippy; `pyproject.toml` → ruff's
-//!   flake8-bandit (`S`) rules; every other supported ecosystem → semgrep with the pinned
-//!   ruleset; an HTML-only or shell-only tree is `unsupported`, naming what was detected.
+//! * `analyze` delegates to [`crate::runner::analysis`], which detects the ecosystem from the
+//!   tree (not from `input.profile`) and runs the requested structure, complexity, dependency,
+//!   quality and hunts families. The tree-marker detection below is shared by `scan`,
+//!   `crate_map` and the analysis families.
 //!
 //! The scanned tree is untrusted input. Scanner argv is compiled in; a repository cannot name a
 //! binary or an argument. Betterleaks always runs with `--redact`, so a matched secret never
@@ -31,7 +30,7 @@ use crate::domain::JobKind;
 use crate::runner::PYTHON_INSTALL_DIR;
 use crate::runner::exec::{Cancellation, ChildCtx, Mode, Outcome, Stop, run_child};
 use crate::runner::reports::parse_trivy;
-use crate::runner::result::{Check, CheckStatus, Finding, Findings};
+use crate::runner::result::{Check, CheckStatus, FamilyReport, Finding, Findings};
 
 /// The fixed path `uv export` writes the audit requirements to. The steps of one unit run
 /// sequentially, so one path is enough and no payload chooses it.
@@ -79,6 +78,8 @@ pub struct Tools {
     pub syft: &'static str,
     pub trivy: &'static str,
     pub fleet_config: &'static str,
+    pub eslint: &'static str,
+    pub go: &'static str,
 }
 
 impl Default for Tools {
@@ -95,6 +96,8 @@ impl Default for Tools {
             syft: IMAGE_SYFT,
             trivy: IMAGE_TRIVY,
             fleet_config: IMAGE_FLEET_CONFIG,
+            eslint: "eslint",
+            go: "go",
         }
     }
 }
@@ -103,6 +106,17 @@ impl Default for Tools {
 pub enum Verdict {
     /// The checks this unit's scanners produced (each may itself be `unavailable`).
     Checks(Vec<Check>),
+    /// The per-family report of an `analyze` unit.
+    Analysis {
+        /// The named source, for a multi-source job.
+        source: Option<String>,
+        /// The detected ecosystem (`rust`, `python`, `typescript`, …).
+        ecosystem: String,
+        /// One check per requested family.
+        checks: Vec<Check>,
+        /// One report per requested family.
+        families: Vec<FamilyReport>,
+    },
     /// Nothing here can be analysed; the job is `unsupported`, never green.
     Unsupported(String),
     /// The job deadline was reached.
@@ -112,7 +126,7 @@ pub enum Verdict {
 }
 
 /// The dependency ecosystem a tree declares.
-enum Ecosystem {
+pub(crate) enum Ecosystem {
     Rust,
     /// Python. `Some(file)` is a requirements/constraints file audited directly; `None` means the
     /// tree's lockfile is exported with `uv export` first.
@@ -135,9 +149,26 @@ pub async fn run_unit(
 ) -> Verdict {
     match kind {
         JobKind::Scan => scan(tools, dir, source, target_dir, deadline, cancel).await,
-        JobKind::Analyze => analyze(tools, dir, source, target_dir, deadline, cancel).await,
+        JobKind::Analyze => {
+            crate::runner::analysis::run(tools, dir, source, target_dir, &[], deadline, cancel)
+                .await
+        }
         _ => Verdict::Unsupported(format!("kind {} is not a security kind", kind.as_str())),
     }
+}
+
+/// `analyze` with an explicit family selection; an empty slice selects every family applicable
+/// to the detected ecosystem.
+pub async fn run_analyze(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    target_dir: &Path,
+    families: &[crate::domain::AnalyzeFamily],
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Verdict {
+    crate::runner::analysis::run(tools, dir, source, target_dir, families, deadline, cancel).await
 }
 
 /// `scan`: secrets always, dependencies by manifest, infrastructure as code when the tree has it.
@@ -531,7 +562,7 @@ fn has_iac_markers(dir: &Path) -> bool {
 
 /// Whether the runner can spawn `program` at all: an absolute fixture path must exist, and a bare
 /// name (the image's `trivy`) must be on `PATH`.
-fn tool_available(program: &str) -> bool {
+pub(crate) fn tool_available(program: &str) -> bool {
     let path = Path::new(program);
     if path.components().count() > 1 {
         return path.is_file();
@@ -644,134 +675,12 @@ async fn export_requirements(
     }
 }
 
-/// `analyze`: language detected from the tree, never from `input.profile`.
-async fn analyze(
-    tools: &Tools,
-    dir: &Path,
-    source: Option<&str>,
-    target_dir: &Path,
-    deadline: Instant,
-    cancel: &mut Cancellation,
-) -> Verdict {
-    let started = Instant::now();
-    if dir.join("Cargo.toml").is_file() {
-        let outcome = run_tool(
-            tools.cargo,
-            &[
-                "clippy",
-                "--message-format=json",
-                "--all-targets",
-                "--locked",
-            ],
-            dir,
-            target_dir,
-            &[],
-            deadline,
-            cancel,
-        )
-        .await;
-        return Verdict::Checks(vec![classify_report(
-            source,
-            "analysis",
-            outcome,
-            parse_clippy,
-            &[Some(0)],
-            started,
-        )]);
-    }
-    if dir.join("pyproject.toml").is_file() {
-        let outcome = run_tool(
-            tools.ruff,
-            &[
-                "check",
-                "--isolated",
-                "--select",
-                "S",
-                "--output-format",
-                "json",
-                "--no-cache",
-                ".",
-            ],
-            dir,
-            target_dir,
-            &python_env(),
-            deadline,
-            cancel,
-        )
-        .await;
-        return Verdict::Checks(vec![classify_report(
-            source,
-            "analysis",
-            outcome,
-            parse_ruff,
-            &[Some(0), Some(1)],
-            started,
-        )]);
-    }
-    if let Some(language) = semgrep_language(dir) {
-        return match semgrep_analysis(tools, language, dir, source, target_dir, deadline, cancel)
-            .await
-        {
-            Ok(check) => Verdict::Checks(vec![check]),
-            Err(stop) => stop,
-        };
-    }
-    Verdict::Unsupported(format!(
-        "analyze has no analyzer for this tree: detected {}",
-        describe_ecosystem(dir)
-    ))
-}
-
-/// `analysis` by semgrep with the ruleset the tree's ecosystem selects. A ruleset directory the
-/// image does not carry is `unsupported`, naming the ecosystem — never a silent pass.
-async fn semgrep_analysis(
-    tools: &Tools,
-    language: &str,
-    dir: &Path,
-    source: Option<&str>,
-    target_dir: &Path,
-    deadline: Instant,
-    cancel: &mut Cancellation,
-) -> Result<Check, Verdict> {
-    let rules = Path::new(tools.semgrep_rules).join(language);
-    if !rules.is_dir() {
-        return Err(Verdict::Unsupported(format!(
-            "analyze has no analyzer for this tree: the runner image carries no {} semgrep rules",
-            language_display(language)
-        )));
-    }
-    let started = Instant::now();
-    let rules = rules.to_string_lossy().into_owned();
-    let outcome = run_tool(
-        tools.semgrep,
-        &[
-            "scan",
-            "--config",
-            rules.as_str(),
-            "--json",
-            "--metrics=off",
-            "--disable-version-check",
-            "--quiet",
-            "--timeout",
-            "60",
-            ".",
-        ],
-        dir,
-        target_dir,
-        &[("HOME", "/tmp"), ("SEMGREP_SEND_METRICS", "off")],
-        deadline,
-        cancel,
-    )
-    .await;
-    Ok(classify_semgrep(source, outcome, started))
-}
-
 /// The semgrep ruleset a tree's markers select, in the documented detection order.
 ///
 /// The markers are found anywhere in the tree: a `SvelteKit` repository keeps its only
 /// `package.json`/`tsconfig.json` under `web/`, and a root-only check would answer a real
 /// TypeScript tree `unsupported`.
-fn semgrep_language(dir: &Path) -> Option<&'static str> {
+pub(crate) fn semgrep_language(dir: &Path) -> Option<&'static str> {
     let markers = tree_markers(dir);
     if markers.package_json && markers.tsconfig {
         return Some("typescript");
@@ -807,23 +716,23 @@ fn semgrep_language(dir: &Path) -> Option<&'static str> {
 /// own, and grouping them would obscure that.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
-struct TreeMarkers {
-    package_json: bool,
-    tsconfig: bool,
-    go_mod: bool,
-    java: bool,
-    ruby: bool,
-    php: bool,
-    csharp: bool,
-    c: bool,
-    html: bool,
-    shell: bool,
+pub(crate) struct TreeMarkers {
+    pub(crate) package_json: bool,
+    pub(crate) tsconfig: bool,
+    pub(crate) go_mod: bool,
+    pub(crate) java: bool,
+    pub(crate) ruby: bool,
+    pub(crate) php: bool,
+    pub(crate) csharp: bool,
+    pub(crate) c: bool,
+    pub(crate) html: bool,
+    pub(crate) shell: bool,
 }
 
 /// Collect [`TreeMarkers`] recursively. Bounded depth and a skip-list keep a large monorepo
 /// (or a vendored `node_modules`) from turning detection into a filesystem walk of the whole
 /// tree.
-fn tree_markers(dir: &Path) -> TreeMarkers {
+pub(crate) fn tree_markers(dir: &Path) -> TreeMarkers {
     const MAX_DEPTH: usize = 8;
     fn walk(dir: &Path, depth: usize, markers: &mut TreeMarkers) {
         if depth > MAX_DEPTH {
@@ -865,6 +774,9 @@ fn tree_markers(dir: &Path) -> TreeMarkers {
             if has_extension(&name, &["csproj"]) {
                 markers.csharp = true;
             }
+            if has_extension(&name, &["c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx"]) {
+                markers.c = true;
+            }
             if has_extension(&name, &["html", "htm"]) {
                 markers.html = true;
             }
@@ -888,7 +800,7 @@ fn has_extension(name: &str, extensions: &[&str]) -> bool {
 }
 
 /// A ruleset directory name as the ecosystem is written in a message.
-fn language_display(language: &str) -> &'static str {
+pub(crate) fn language_display(language: &str) -> &'static str {
     match language {
         "typescript" => "TypeScript",
         "javascript" => "JavaScript",
@@ -902,7 +814,7 @@ fn language_display(language: &str) -> &'static str {
 }
 
 /// A human name for what a tree is, for an `unsupported` summary.
-fn describe_ecosystem(dir: &Path) -> &'static str {
+pub(crate) fn describe_ecosystem(dir: &Path) -> &'static str {
     let markers = tree_markers(dir);
     if markers.package_json {
         "a TypeScript/JavaScript tree"
@@ -915,7 +827,7 @@ fn describe_ecosystem(dir: &Path) -> &'static str {
     }
 }
 
-fn detect_ecosystem(dir: &Path) -> Ecosystem {
+pub(crate) fn detect_ecosystem(dir: &Path) -> Ecosystem {
     if dir.join("Cargo.lock").is_file() {
         return Ecosystem::Rust;
     }
@@ -935,7 +847,7 @@ fn detect_ecosystem(dir: &Path) -> Ecosystem {
 }
 
 /// Lockfiles with no native auditor; `trivy fs` reads each of them.
-fn has_vulnerability_lockfile(dir: &Path) -> bool {
+pub(crate) fn has_vulnerability_lockfile(dir: &Path) -> bool {
     [
         "package-lock.json",
         "yarn.lock",
@@ -952,7 +864,7 @@ fn has_vulnerability_lockfile(dir: &Path) -> bool {
 }
 
 /// The first requirements/constraints file at the tree root, if any.
-fn requirements_file(dir: &Path) -> Option<String> {
+pub(crate) fn requirements_file(dir: &Path) -> Option<String> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut names: Vec<String> = entries
         .flatten()
@@ -1010,14 +922,14 @@ fn sha256_file(path: &Path) -> String {
     }
 }
 
-enum ToolRun {
+pub(crate) enum ToolRun {
     Exited(Outcome),
     TimedOut(String),
     Cancelled(String),
     CouldNotStart(String),
 }
 
-async fn run_tool(
+pub(crate) async fn run_tool(
     program: &str,
     args: &[&str],
     dir: &Path,
@@ -1045,7 +957,7 @@ async fn run_tool(
     }
 }
 
-fn python_env() -> Vec<(&'static str, &'static str)> {
+pub(crate) fn python_env() -> Vec<(&'static str, &'static str)> {
     vec![
         ("HOME", "/tmp"),
         ("UV_CACHE_DIR", "/tmp/uv-cache"),
@@ -1055,7 +967,7 @@ fn python_env() -> Vec<(&'static str, &'static str)> {
 }
 
 /// Classify a scanner's outcome by the one rule that matters: did it run?
-fn classify_report(
+pub(crate) fn classify_report(
     source: Option<&str>,
     name: &str,
     outcome: ToolRun,
@@ -1124,7 +1036,7 @@ fn classify_report(
 /// and its JSON parsed. `errors[]` means semgrep skipped files: with findings it is a partial
 /// run the reason records; with no findings it is a partial run only when `paths.scanned` proves
 /// files were read, and a failure otherwise (an empty report is not evidence about the tree).
-fn classify_semgrep(source: Option<&str>, outcome: ToolRun, started: Instant) -> Check {
+pub(crate) fn classify_semgrep(source: Option<&str>, outcome: ToolRun, started: Instant) -> Check {
     match outcome {
         ToolRun::TimedOut(text) | ToolRun::Cancelled(text) => report_check(
             source,
@@ -1481,7 +1393,7 @@ fn parse_pip_audit(stdout: &str) -> Result<Vec<Finding>, String> {
 }
 
 /// ruff JSON: `[{code, message, filename, location.row}]`.
-fn parse_ruff(stdout: &str) -> Result<Vec<Finding>, String> {
+pub(crate) fn parse_ruff(stdout: &str) -> Result<Vec<Finding>, String> {
     let value: Value =
         serde_json::from_str(stdout).map_err(|e| format!("the ruff report is not JSON: {e}"))?;
     let list = value
@@ -1662,7 +1574,7 @@ fn semgrep_severity(severity: &str) -> Option<String> {
 /// The `Result` is the shared parser signature: malformed lines are skipped rather than failing
 /// the report, because cargo interleaves artifact lines with diagnostics.
 #[allow(clippy::unnecessary_wraps)]
-fn parse_clippy(stdout: &str) -> Result<Vec<Finding>, String> {
+pub(crate) fn parse_clippy(stdout: &str) -> Result<Vec<Finding>, String> {
     let mut findings = Vec::new();
     for line in stdout.lines() {
         let line = line.trim();

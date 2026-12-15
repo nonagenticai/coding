@@ -526,6 +526,10 @@ pub(crate) fn parse_trivy(stdout: &str) -> Result<Vec<Finding>, String> {
     };
     let mut findings = Vec::new();
     for result in results {
+        let target = result
+            .get("Target")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let vulnerabilities = match result.get("Vulnerabilities") {
             None | Some(Value::Null) => continue,
             Some(Value::Array(vulnerabilities)) => vulnerabilities,
@@ -541,7 +545,7 @@ pub(crate) fn parse_trivy(stdout: &str) -> Result<Vec<Finding>, String> {
                 package: string_field(vulnerability, "PkgName"),
                 version: string_field(vulnerability, "InstalledVersion"),
                 fixed_version: string_field(vulnerability, "FixedVersion"),
-                path: None,
+                path: target.clone(),
                 line: None,
                 latest_version: None,
                 id,

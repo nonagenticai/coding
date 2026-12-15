@@ -11,10 +11,12 @@
 #   rust    cargo fmt / clippy / build / test (the Rust toolchain below)
 #   python  uv lock / sync, ruff, ty, pytest  (uv + one CPython, installed read-only below)
 #
-# No docker, no container runtime, no cluster client: this image only runs cargo, rustfmt,
-# clippy, uv, ruff, ty, pytest and git on behalf of one job. Its own dependencies are installed
-# from Debian, rustup and python-build-standalone; the job's crates and wheels come from
-# crates.io and pypi.org over the sandbox's HTTPS egress.
+# No docker, no container runtime, no cluster client: this image runs the fixed check plans and
+# the bounded `command` allowlist (cargo, rustc, rustfmt, uv, ruff, python, pytest, node, bun,
+# npm, pnpm, go, cmake, make, ctest, clang-format, sqlx) on behalf of one job. Its own
+# dependencies are installed from Debian, rustup, python-build-standalone and pinned tool
+# releases; the job's crates and wheels come from crates.io and pypi.org over the sandbox's
+# HTTPS egress.
 #
 # RUST_TOOLCHAIN must equal rust-toolchain.toml and the control-plane Dockerfile.
 ARG RUST_TOOLCHAIN=1.100.0
@@ -50,6 +52,14 @@ RUN --mount=type=cache,target=/opt/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked --bin coding-runner \
     && install -D -m 0755 target/release/coding-runner /out/coding-runner
+# sqlx-cli: the migration runner the `command` allowlist names. Installed here so the runtime
+# image carries one pinned binary; it talks only to the throwaway Postgres the job Pod starts.
+ARG SQLX_CLI_VERSION=0.8.6
+RUN --mount=type=cache,target=/opt/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo install sqlx-cli --version "${SQLX_CLI_VERSION}" \
+        --no-default-features --features postgres,rustls --root /out/sqlx \
+    && install -D -m 0755 /out/sqlx/bin/sqlx /out/sqlx-bin
 
 # sccache: the client side of the compilation cache. A static musl binary, fetched and
 # sha256-verified from the release's own asset exactly as `.github/workflows/rust-library.yml`
@@ -181,6 +191,10 @@ RUN apt-get update \
     && tar -xzf /tmp/semgrep-rules.tar.gz --strip-components=1 -C /out/semgrep-rules
 
 
+# bun: the JavaScript runtime/toolchain for bounded command jobs. Copied as a single binary so
+# the runtime stage carries no install script or extra base layer.
+FROM oven/bun:1 AS bun
+
 # The runtime stage is `postgres:19` because the runner starts a throwaway Postgres 19 from it
 # (src/runner/postgres.rs). It has to be THIS base: those binaries are built for the image's
 # own Debian (trixie, ICU 76), and copying them onto a bookworm base fails on missing shared
@@ -193,10 +207,16 @@ ARG RUST_TOOLCHAIN
 # redis-server: the throwaway Redis the runner starts for a test step (src/runner/redis.rs);
 # the estate's harnesses fail closed without TEST_REDIS_URL/REDIS_URL, and a kata Pod has no docker.
 # hadolint ignore=DL3008
+# clang-format/golang-go/nodejs/npm/build-essential: the bounded `command` toolchains (go, node,
+# npm, cmake, make, ctest, clang-format). pnpm is pinned through npm; bun and sqlx come from
+# their own stages.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates cmake git perl pkg-config redis-server \
+        build-essential ca-certificates clang-format cmake git golang-go nodejs npm \
+        perl pkg-config redis-server \
     && rm -rf /var/lib/apt/lists/* \
+    && npm install -g pnpm@9.15.0 \
+    && npm cache clean --force \
     && groupadd --system --gid 65532 app \
     && useradd --system --uid 65532 --gid 65532 --home-dir /tmp --create-home app
 
@@ -214,6 +234,8 @@ COPY --from=build /opt/rustup /opt/rustup
 # toolchain lives in /opt/rustup and only the shims in /opt/cargo/bin are needed beside it.
 COPY --from=build /opt/cargo/bin /opt/cargo/bin
 COPY --from=build /out/coding-runner /usr/local/bin/coding-runner
+COPY --from=build /out/sqlx-bin /usr/local/bin/sqlx
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 # The compilation cache's client. Its endpoint and credentials arrive per job, never from here.
 COPY --from=sccache /out/sccache /usr/local/bin/sccache
 COPY --from=nextest /out/cargo-nextest /usr/local/bin/cargo-nextest
@@ -233,7 +255,10 @@ COPY --from=semgrep-rules /out/semgrep-rules /opt/semgrep-rules
 COPY --from=ghcr.io/astral-sh/uv:0.13.7 /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
 RUN uv python install 3.14 \
-    && uv python install 3.12
+    && uv python install 3.12 \
+    && ln -sf "$(uv python find 3.14)" /usr/local/bin/python3.14 \
+    && ln -sf /usr/local/bin/python3.14 /usr/local/bin/python3 \
+    && ln -sf /usr/local/bin/python3 /usr/local/bin/python
 
 # The analyzers are baked, never resolved from the scanned tree: `uv run ruff` would build the
 # untrusted project's environment, and a repository that does not pin ruff would fetch it at job
@@ -246,7 +271,10 @@ RUN uv python install 3.14 \
 # uv-managed CPython (measured 2026-12-04 on portal-bff).
 ENV UV_TOOL_DIR=/opt/uv/tools
 RUN uv tool install --python 3.14 ruff==0.17.6 \
-    && uv tool install --python 3.14 pip-audit==2.10.1
+    && uv tool install --python 3.14 pip-audit==2.10.1 \
+    && uv tool install --python 3.14 pytest==8.3.0 \
+    && ln -sf /opt/uv/tools/ruff/bin/ruff /usr/local/bin/ruff \
+    && ln -sf /opt/uv/tools/pytest/bin/pytest /usr/local/bin/pytest
 # semgrep 1.188.0 requires Python >=3.10; installed under its own uv-managed 3.13 so it cannot
 # disturb the 3.14 environment ruff/pip-audit use. The ruleset is the pinned copy above.
 RUN uv python install 3.13 \
@@ -265,6 +293,20 @@ RUN /opt/cargo/bin/rustc --version \
     && /opt/cargo/bin/cargo fmt --version \
     && /opt/cargo/bin/cargo clippy --version \
     && uv --version \
+    && python --version \
+    && python3 --version \
+    && pytest --version \
+    && ruff --version \
+    && node --version \
+    && npm --version \
+    && pnpm --version \
+    && bun --version \
+    && go version \
+    && cmake --version \
+    && make --version \
+    && ctest --version \
+    && clang-format --version \
+    && sqlx --version \
     && uv python find 3.14 \
     && uv python find 3.12 \
     && uv run --no-project python -V \
