@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde_json::{Value, json};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const WS: &str = "11111111-1111-4111-8111-111111111111";
@@ -156,7 +156,7 @@ fn temp_journal(label: &str) -> PathBuf {
 struct Harness {
     _child: Child,
     stdin: Option<ChildStdin>,
-    reader: BufReader<ChildStdout>,
+    reader: Lines<BufReader<ChildStdout>>,
     next_id: u64,
 }
 
@@ -182,7 +182,7 @@ impl Harness {
         Self {
             _child: child,
             stdin: Some(stdin),
-            reader: BufReader::new(stdout),
+            reader: BufReader::new(stdout).lines(),
             next_id: 1,
         }
     }
