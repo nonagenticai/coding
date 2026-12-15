@@ -577,18 +577,22 @@ fn database_url_env() -> String {
 async fn l10_7_throwaway_postgres_migration_happy_path_and_failure() {
     let url = database_url_env();
     let work = WorkDir::new("pg-migration");
-    let migrate = "import os, pathlib, socket, sys\n\
-                   from urllib.parse import urlparse\n\
-                   url = os.environ.get('DATABASE_URL')\n\
-                   if not url or not url.startswith('postgres://'):\n\
-                       sys.stderr.write('missing DATABASE_URL\\n'); sys.exit(2)\n\
-                   if os.environ.get('TEST_DATABASE_URL') != url:\n\
-                       sys.stderr.write('TEST_DATABASE_URL mismatch\\n'); sys.exit(3)\n\
-                   parsed = urlparse(url)\n\
-                   socket.create_connection((parsed.hostname or '127.0.0.1', parsed.port or 5432), timeout=5).close()\n\
-                   pathlib.Path('migrations').mkdir(exist_ok=True)\n\
-                   pathlib.Path('migrations/0001_init.sql').write_text('SELECT 1;\\n')\n\
-                   print('migration applied')\n";
+    let migrate = concat!(
+        "import os, pathlib, socket, sys\n",
+        "from urllib.parse import urlparse\n",
+        "url = os.environ.get('DATABASE_URL')\n",
+        "if not url or not url.startswith('postgres://'):\n",
+        "    sys.stderr.write('missing DATABASE_URL\\n')\n",
+        "    sys.exit(2)\n",
+        "if os.environ.get('TEST_DATABASE_URL') != url:\n",
+        "    sys.stderr.write('TEST_DATABASE_URL mismatch\\n')\n",
+        "    sys.exit(3)\n",
+        "parsed = urlparse(url)\n",
+        "socket.create_connection((parsed.hostname or '127.0.0.1', parsed.port or 5432), timeout=5).close()\n",
+        "pathlib.Path('migrations').mkdir(exist_ok=True)\n",
+        "pathlib.Path('migrations/0001_init.sql').write_text('SELECT 1;\\n')\n",
+        "print('migration applied')\n",
+    );
     let source = inline_source(&[("migrate.py", migrate), ("README.md", "hello\n")]);
     let spec = spec_with(
         &["python3", "migrate.py"],
@@ -625,15 +629,17 @@ async fn l10_7_throwaway_postgres_migration_happy_path_and_failure() {
 
     // Failure path: the migration command exits non-zero; files are not returned.
     let work = WorkDir::new("pg-migration-fail");
-    let migrate_fail = "import os, pathlib, socket, sys\n\
-                        from urllib.parse import urlparse\n\
-                        url = os.environ['DATABASE_URL']\n\
-                        parsed = urlparse(url)\n\
-                        socket.create_connection((parsed.hostname or '127.0.0.1', parsed.port or 5432), timeout=5).close()\n\
-                        pathlib.Path('migrations').mkdir(exist_ok=True)\n\
-                        pathlib.Path('migrations/0001_bad.sql').write_text('BROKEN;\\n')\n\
-                        sys.stderr.write('migration failed\\n')\n\
-                        sys.exit(1)\n";
+    let migrate_fail = concat!(
+        "import os, pathlib, socket, sys\n",
+        "from urllib.parse import urlparse\n",
+        "url = os.environ['DATABASE_URL']\n",
+        "parsed = urlparse(url)\n",
+        "socket.create_connection((parsed.hostname or '127.0.0.1', parsed.port or 5432), timeout=5).close()\n",
+        "pathlib.Path('migrations').mkdir(exist_ok=True)\n",
+        "pathlib.Path('migrations/0001_bad.sql').write_text('BROKEN;\\n')\n",
+        "sys.stderr.write('migration failed\\n')\n",
+        "sys.exit(1)\n",
+    );
     let source = inline_source(&[("migrate.py", migrate_fail), ("README.md", "hello\n")]);
     let spec = spec_with(
         &["python3", "migrate.py"],
