@@ -86,7 +86,7 @@ pub struct ArchiveTree {
 }
 
 /// One file the client puts into an archive.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackFile {
     /// Relative path, `/`-separated.
     pub path: String,

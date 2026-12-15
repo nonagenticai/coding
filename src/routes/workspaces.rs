@@ -747,6 +747,7 @@ pub async fn workspace_blob(
 ) -> Result<Json<BlobResponse>, AppError> {
     let req = parse_body(payload)?;
     validate_path(&req.path).map_err(|error| ws_error(&error))?;
+    let path = req.path.as_str();
     let offset = req.offset.unwrap_or(0);
     let length = req
         .length
@@ -763,20 +764,20 @@ pub async fn workspace_blob(
     let metas = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
     let meta = metas
         .into_iter()
-        .find(|meta| meta.path == req.path)
+        .find(|meta| meta.path == path)
         .ok_or_else(|| {
             AppError::coded(
                 StatusCode::NOT_FOUND,
                 "file_not_found",
-                format!("{} is not in workspace {}", req.path, req.id),
+                format!("{path} is not in workspace {}", req.id),
             )
         })?;
     let shas: BTreeSet<String> = std::iter::once(meta.sha256.clone()).collect();
     let blobs = workspace_store::load_blobs(&state.pool, tenant.as_str(), &shas).await?;
     let data = blobs.get(&meta.sha256).ok_or_else(|| {
         AppError::Unavailable(format!(
-            "workspace {}: blob {} for {} is missing",
-            req.id, meta.sha256, req.path
+            "workspace {}: blob {} for {path} is missing",
+            req.id, meta.sha256
         ))
     })?;
     let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
@@ -784,10 +785,7 @@ pub async fn workspace_blob(
         return Err(AppError::coded(
             StatusCode::BAD_REQUEST,
             "workspace_invalid",
-            format!(
-                "offset {offset} is past the {size}-byte size of {}",
-                req.path
-            ),
+            format!("offset {offset} is past the {size}-byte size of {path}"),
         ));
     }
     let start = usize::try_from(offset).unwrap_or(usize::MAX);
@@ -796,11 +794,7 @@ pub async fn workspace_blob(
     let slice = &data[start..end];
     let returned = u64::try_from(slice.len()).unwrap_or(u64::MAX);
     let truncated = end < data.len();
-    let next_offset = if truncated {
-        Some(u64::try_from(end).unwrap_or(u64::MAX))
-    } else {
-        None
-    };
+    let next_offset = truncated.then_some(u64::try_from(end).unwrap_or(u64::MAX));
     Ok(Json(BlobResponse {
         path: req.path,
         sha256: meta.sha256,
@@ -1203,9 +1197,10 @@ pub async fn workspace_import(
                 if !filter.matches(&entry.path) {
                     continue;
                 }
+                let path = entry.path.as_str();
                 let target = match &prefix {
-                    Some(prefix) => format!("{prefix}/{}", entry.path),
-                    None => entry.path.clone(),
+                    Some(prefix) => format!("{prefix}/{path}"),
+                    None => path.to_owned(),
                 };
                 validate_path(&target).map_err(|error| ws_error(&error))?;
                 skipped_entries.push(SkippedEntry {

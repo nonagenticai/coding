@@ -707,11 +707,15 @@ async fn a_workspace_symlink_is_delivered_as_git_mode_120000_with_target_text() 
         .collect();
     assert_eq!(decoded_blobs.len(), 2, "{decoded_blobs:?}");
     assert!(
-        decoded_blobs.contains(&b"target.txt".to_vec()),
+        decoded_blobs
+            .iter()
+            .any(|bytes| bytes.as_slice() == b"target.txt"),
         "the symlink blob carries its target text: {decoded_blobs:?}"
     );
     assert!(
-        decoded_blobs.contains(&b"target content\n".to_vec()),
+        decoded_blobs
+            .iter()
+            .any(|bytes| bytes.as_slice() == b"target content\n"),
         "the regular file blob carries its bytes: {decoded_blobs:?}"
     );
     drop(inner);

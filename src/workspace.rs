@@ -29,7 +29,7 @@ pub const MAX_WORKSPACE_BYTES: u64 = crate::limits::MAX_WORKSPACE_BYTES;
 /// The largest single file a workspace may hold (shared per-file cap).
 pub const MAX_WORKSPACE_FILE_BYTES: usize = crate::limits::MAX_FILE_BYTES_USIZE;
 /// The stored mode of a symlink entry: the git mode `120000` interpreted as a POSIX file type.
-pub const SYMLINK_MODE: i32 = 0o120000;
+pub const SYMLINK_MODE: i32 = 0o120_000;
 /// The most operations one `apply` batch may carry.
 pub const MAX_APPLY_OPS: usize = 200;
 /// The most hits one search returns.
