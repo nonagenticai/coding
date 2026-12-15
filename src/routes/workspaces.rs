@@ -508,6 +508,7 @@ pub struct ReadRequest {
     pub end_line: Option<u64>,
 }
 
+#[allow(clippy::struct_excessive_bools)] // reason: the read payload carries independent file flags.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ReadFile {
     pub path: String,

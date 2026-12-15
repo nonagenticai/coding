@@ -371,7 +371,7 @@ pub async fn execute_with_allowlist(
             let path = file.path.clone();
             let relative = file.relative.clone();
             let symlink = file.symlink;
-            let mode = delivery_git_mode(&file);
+            let mode = delivery_git_mode(file);
             tasks.push(tokio::spawn(async move {
                 let data = read_file_bytes(&path, &relative, symlink)?;
                 let body = json!({"content": base64_standard(&data), "encoding": "base64"});

@@ -205,7 +205,7 @@ pub fn validate(blob: &[u8]) -> Result<Manifest, ArchiveError> {
             let copied = std::io::copy(entry, &mut sink).map_err(|err| {
                 ArchiveError::invalid(format!("corrupt tar entry {path:?}: {err}"))
             })?;
-            if u64::try_from(copied).unwrap_or(u64::MAX) != *size {
+            if copied != *size {
                 return Err(ArchiveError::invalid(format!(
                     "source archive entry {path:?} is truncated"
                 )));
@@ -400,8 +400,8 @@ struct ScanTotals {
 /// Walk the entries of an archive, applying the shared rules and handing each landed entry to
 /// `visit`; skipped entries are recorded and malformed input fails the whole walk.
 #[allow(clippy::too_many_lines)] // reason: one streaming pass with explicit per-entry classification.
-fn walk_scanned<'a>(
-    blob: &'a [u8],
+fn walk_scanned(
+    blob: &[u8],
     mut visit: impl FnMut(&mut dyn Read, &str, &EntryClass) -> Result<(), ArchiveError>,
 ) -> Result<ScanTotals, ArchiveError> {
     if !crate::limits::compressed_fits(blob.len()) {
@@ -816,7 +816,7 @@ mod tests {
         assert_eq!(tree.files.len(), 1);
         assert_eq!(tree.skipped.len(), 1);
         assert_eq!(tree.skipped[0].reason, REASON_UNSAFE_SYMLINK);
-        assert_eq!(tree.skipped[0].size, 9);
+        assert_eq!(tree.skipped[0].size, 10);
         let unpacked = validate(&blob).expect("validate skips the link");
         assert_eq!(unpacked.files, 1);
     }

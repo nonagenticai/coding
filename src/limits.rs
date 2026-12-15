@@ -50,6 +50,7 @@ pub const fn compressed_fits(size: usize) -> bool {
 mod tests {
     use super::*;
 
+    #[allow(clippy::assertions_on_constants)] // reason: this test pins the published constants.
     #[test]
     fn the_shared_limits_are_the_documented_values() {
         assert_eq!(MAX_COMPRESSED_BYTES, 32 * 1024 * 1024);
@@ -65,6 +66,7 @@ mod tests {
         assert!(MAX_WORKSPACE_REQUEST_BYTES > MAX_FILE_BYTES_USIZE);
     }
 
+    #[allow(clippy::assertions_on_constants)] // reason: the boundaries are compile-time constants.
     #[test]
     fn every_boundary_is_inclusive_and_one_over_is_refused() {
         assert!(file_fits(MAX_FILE_BYTES));
