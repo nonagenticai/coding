@@ -153,6 +153,9 @@ pub enum GithubOp {
     /// List pull requests.
     #[serde(rename = "pulls_list")]
     PullsList,
+    /// List the files changed by a pull request.
+    #[serde(rename = "pulls_list_files")]
+    PullsListFiles,
     /// Update a pull request's title, body, state or base.
     #[serde(rename = "pulls_update")]
     PullsUpdate,
@@ -198,7 +201,7 @@ pub enum GithubOp {
 }
 
 /// Every [`GithubOp`], in declaration order.
-pub const ALL_OPS: [GithubOp; 36] = [
+pub const ALL_OPS: [GithubOp; 37] = [
     GithubOp::IssuesCreate,
     GithubOp::IssuesGet,
     GithubOp::IssuesList,
@@ -221,6 +224,7 @@ pub const ALL_OPS: [GithubOp; 36] = [
     GithubOp::PullsCreate,
     GithubOp::PullsGet,
     GithubOp::PullsList,
+    GithubOp::PullsListFiles,
     GithubOp::PullsUpdate,
     GithubOp::PullsReview,
     GithubOp::PullsComment,
@@ -275,6 +279,7 @@ impl GithubOp {
             Self::PullsCreate => "pulls_create",
             Self::PullsGet => "pulls_get",
             Self::PullsList => "pulls_list",
+            Self::PullsListFiles => "pulls_list_files",
             Self::PullsUpdate => "pulls_update",
             Self::PullsReview => "pulls_review",
             Self::PullsComment => "pulls_comment",
@@ -311,6 +316,7 @@ impl GithubOp {
             | Self::CommitsCompare
             | Self::PullsGet
             | Self::PullsList
+            | Self::PullsListFiles
             | Self::PullsChecks
             | Self::ActionsRunsList
             | Self::ActionsRunsGet
@@ -745,7 +751,10 @@ impl GithubRequest {
                 required_text("title", self.title.as_deref(), MAX_TITLE_BYTES)?;
                 required_text("head", self.head.as_deref(), MAX_REF_BYTES)?;
             }
-            GithubOp::PullsGet | GithubOp::PullsChecks | GithubOp::PullsMerge => {
+            GithubOp::PullsGet
+            | GithubOp::PullsListFiles
+            | GithubOp::PullsChecks
+            | GithubOp::PullsMerge => {
                 require_number("pull_number", self.pull_number)?;
             }
             GithubOp::PullsUpdate => {
@@ -954,6 +963,7 @@ pub async fn execute(
         GithubOp::PullsCreate
         | GithubOp::PullsGet
         | GithubOp::PullsList
+        | GithubOp::PullsListFiles
         | GithubOp::PullsUpdate
         | GithubOp::PullsReview
         | GithubOp::PullsComment
@@ -1697,6 +1707,13 @@ async fn pulls_group(
             }
             push_paging(&mut pairs, req);
             let path = format!("/repos/{repo}/pulls{}", query_string(&pairs));
+            api.expect_ok(Method::GET, &path, None).await
+        }
+        GithubOp::PullsListFiles => {
+            let number = need(req.pull_number, "pull_number")?;
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            push_paging(&mut pairs, req);
+            let path = format!("/repos/{repo}/pulls/{number}/files{}", query_string(&pairs));
             api.expect_ok(Method::GET, &path, None).await
         }
         GithubOp::PullsUpdate => {
@@ -2542,10 +2559,10 @@ fn validate_due_on(value: &str) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
-    use axum::extract::State;
+    use axum::extract::{OriginalUri, State};
     use axum::routing::{get, post};
     use axum::{Json, Router};
 
@@ -2755,6 +2772,33 @@ mod tests {
         );
         assert!(
             bad_message(json!({
+                "op": "pulls_list_files",
+                "repo": "o/r"
+            }))
+            .contains("pull_number")
+        );
+        assert!(
+            bad_message(json!({
+                "op": "pulls_list_files",
+                "repo": "o/r",
+                "pull_number": 1,
+                "per_page": MAX_PER_PAGE + 1
+            }))
+            .contains("per_page")
+        );
+        assert!(
+            parse_request(json!({
+                "op": "pulls_list_files",
+                "repo": "o/r",
+                "pull_number": 1,
+                "page": 2,
+                "per_page": 50
+            }))
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            bad_message(json!({
                 "op": "branches_create",
                 "repo": "o/r",
                 "branch": "feature/x",
@@ -2786,6 +2830,8 @@ mod tests {
             admin: &admin,
         };
         assert!(authorize("acme/src", GithubOp::IssuesGet, &lists).is_ok());
+        assert!(authorize("acme/src", GithubOp::PullsListFiles, &lists).is_ok());
+        assert!(authorize("acme/out", GithubOp::PullsListFiles, &lists).is_err());
         assert!(authorize("acme/out", GithubOp::IssuesCreate, &lists).is_ok());
         assert!(authorize("acme/admin", GithubOp::PullsMerge, &lists).is_ok());
         assert!(authorize("acme/out", GithubOp::IssuesGet, &lists).is_err());
@@ -2919,6 +2965,7 @@ mod tests {
     struct StubState {
         private: bool,
         unexpected: Arc<AtomicUsize>,
+        last_pull_files_uri: Arc<Mutex<Option<String>>>,
     }
 
     async fn stub_token() -> Json<Value> {
@@ -2937,6 +2984,17 @@ mod tests {
         Json(json!({"number": 1, "title": "hello", "state": "open"}))
     }
 
+    async fn stub_pull_files(
+        State(stub): State<StubState>,
+        OriginalUri(uri): OriginalUri,
+    ) -> Json<Value> {
+        *stub.last_pull_files_uri.lock().expect("stub mutex") =
+            uri.path_and_query().map(|value| value.as_str().to_owned());
+        Json(json!([
+            {"filename": "src/lib.rs", "status": "modified", "additions": 3, "deletions": 1}
+        ]))
+    }
+
     async fn stub_unexpected(State(stub): State<StubState>) -> (StatusCode, Json<Value>) {
         stub.unexpected.fetch_add(1, Ordering::Relaxed);
         (
@@ -2945,16 +3003,24 @@ mod tests {
         )
     }
 
-    async fn stub_server(private: bool) -> (String, Arc<AtomicUsize>) {
+    type StubServer = (String, Arc<AtomicUsize>, Arc<Mutex<Option<String>>>);
+
+    async fn stub_server(private: bool) -> StubServer {
         let unexpected = Arc::new(AtomicUsize::new(0));
+        let last_pull_files_uri = Arc::new(Mutex::new(None));
         let router = Router::new()
             .route("/app/installations/{id}/access_tokens", post(stub_token))
             .route("/repos/{owner}/{repo}", get(stub_repo))
             .route("/repos/{owner}/{repo}/issues/{number}", get(stub_issue))
+            .route(
+                "/repos/{owner}/{repo}/pulls/{number}/files",
+                get(stub_pull_files),
+            )
             .fallback(stub_unexpected)
             .with_state(StubState {
                 private,
                 unexpected: Arc::clone(&unexpected),
+                last_pull_files_uri: Arc::clone(&last_pull_files_uri),
             });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2963,7 +3029,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
-        (format!("http://{address}"), unexpected)
+        (format!("http://{address}"), unexpected, last_pull_files_uri)
     }
 
     fn test_app(base: &str) -> GitHubApp {
@@ -2976,7 +3042,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_operation_returns_github_state_through_the_app_token() {
-        let (base, unexpected) = stub_server(true).await;
+        let (base, unexpected, _) = stub_server(true).await;
         let app = test_app(&base);
         let (source, output, admin) = lists_for("fixture/gateway");
         let lists = GithubAllowlists {
@@ -2996,7 +3062,7 @@ mod tests {
 
     #[tokio::test]
     async fn public_repo_write_is_refused_before_any_mutation() {
-        let (base, unexpected) = stub_server(false).await;
+        let (base, unexpected, _) = stub_server(false).await;
         let app = test_app(&base);
         let (source, output, admin) = lists_for("fixture/gateway");
         let lists = GithubAllowlists {
@@ -3023,7 +3089,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_branch_write_is_refused_before_any_mutation() {
-        let (base, unexpected) = stub_server(true).await;
+        let (base, unexpected, _) = stub_server(true).await;
         let app = test_app(&base);
         let (source, output, admin) = lists_for("fixture/gateway");
         let lists = GithubAllowlists {
@@ -3066,8 +3132,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pulls_list_files_reads_one_bounded_page() {
+        let (base, unexpected, last_uri) = stub_server(true).await;
+        let app = test_app(&base);
+        let (source, output, admin) = lists_for("fixture/gateway");
+        let lists = GithubAllowlists {
+            source: &source,
+            output: &output,
+            admin: &admin,
+        };
+        let req = parse_request(json!({
+            "op": "pulls_list_files",
+            "repo": "fixture/gateway",
+            "pull_number": 7,
+            "page": 2,
+            "per_page": 50
+        }));
+        let value = execute(Some(&app), &lists, &req)
+            .await
+            .expect("pull files read");
+        assert_eq!(value[0]["filename"], "src/lib.rs");
+        assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            last_uri.lock().expect("stub mutex").as_deref(),
+            Some("/repos/fixture/gateway/pulls/7/files?page=2&per_page=50")
+        );
+    }
+
+    #[tokio::test]
     async fn allowlist_is_checked_before_the_app_or_any_github_call() {
-        let (base, unexpected) = stub_server(true).await;
+        let (base, unexpected, _) = stub_server(true).await;
         let app = test_app(&base);
         let source: Vec<String> = vec!["fixture/allowed".to_owned()];
         let output: Vec<String> = vec!["fixture/allowed".to_owned()];
