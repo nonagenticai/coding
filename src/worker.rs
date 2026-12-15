@@ -193,6 +193,9 @@ struct Prepared {
     workspaces: Vec<Value>,
     /// For `evaluate`: the diff of the trial edits and the applied operation outcomes.
     evaluate: Option<Value>,
+    /// The kind the Pod should run for `evaluate` (`check` unless the caller chose another
+    /// runnable kind such as `test`).
+    kind: Option<JobKind>,
 }
 
 async fn prepare_input(
@@ -239,12 +242,15 @@ async fn prepare_input(
         input,
         workspaces,
         evaluate: None,
+        kind: None,
     })
 }
 
 /// Prepare an `evaluate` claim: trial-apply `input.evaluate.changes` to an ephemeral copy of the
-/// workspace tree (never persisted), snapshot the overlaid tree into the upload transport, and
-/// let the Pod run the profile's ordinary check plan.
+/// target workspace tree (never persisted), snapshot each referenced workspace into the upload
+/// transport once, and let the Pod run the selected plan for every slice.
+// reason: one linear flow over the single-source and multi-slice forms; the order is the contract.
+#[allow(clippy::too_many_lines)]
 async fn prepare_evaluate(
     pool: &PgPool,
     api_url: Option<&str>,
@@ -254,62 +260,182 @@ async fn prepare_evaluate(
     let parsed: JobInput = serde_json::from_value(claim.input.clone())
         .map_err(|err| invalid_spec(format!("evaluate input is not a valid JobInput: {err}")))?;
     let spec = parsed.evaluate.clone().unwrap_or_default();
-    let Some(Source::Workspace { id }) = parsed.source.clone() else {
-        return Err(invalid_spec(
-            "kind evaluate requires input.source = {\"kind\": \"workspace\", \"id\": …}".to_owned(),
-        ));
-    };
-    let (meta, original) = workspace_store::load_snapshot(pool, &claim.tenant_id, &id)
-        .await
-        .map_err(app_to_job)?;
-    if let Some(expected) = spec.expected_revision
-        && expected != meta.revision
-    {
-        return Err(JobError {
-            code: "revision_conflict".to_owned(),
-            message: format!(
-                "workspace {id} is at revision {}, not the expected {expected}",
-                meta.revision
-            ),
-            details: Some(json!({"current_revision": meta.revision})),
-            retryable: false,
-        });
-    }
-    let (tree, outcomes) = if spec.changes.is_empty() {
-        (original.clone(), Vec::new())
-    } else {
-        workspace::apply_ops_full(&original, &spec.changes).map_err(|error| JobError {
-            code: error.code().to_owned(),
-            message: error.to_string(),
-            details: None,
-            retryable: false,
-        })?
-    };
+    let eval_kind = spec.kind.unwrap_or(JobKind::Check);
     let to_bytes = |source: &Tree| -> BTreeMap<String, Vec<u8>> {
         source
             .iter()
             .map(|(path, file)| (path.clone(), file.data.clone()))
             .collect()
     };
-    let diff = workspace::diff_trees(&to_bytes(&original), &to_bytes(&tree), None);
-    let profile = spec.profile.unwrap_or_else(|| detect_profile(&tree));
-    let source = workspace_upload_source(pool, api_url, claim, &id, &tree).await?;
+
+    if parsed.sources.is_empty() {
+        let Some(Source::Workspace { id }) = parsed.source.clone() else {
+            return Err(invalid_spec(
+                "kind evaluate requires input.source = {\"kind\": \"workspace\", \"id\": …}"
+                    .to_owned(),
+            ));
+        };
+        let (meta, original) = workspace_store::load_snapshot(pool, &claim.tenant_id, &id)
+            .await
+            .map_err(app_to_job)?;
+        if let Some(expected) = spec.expected_revision
+            && expected != meta.revision
+        {
+            return Err(JobError {
+                code: "revision_conflict".to_owned(),
+                message: format!(
+                    "workspace {id} is at revision {}, not the expected {expected}",
+                    meta.revision
+                ),
+                details: Some(json!({"current_revision": meta.revision})),
+                retryable: false,
+            });
+        }
+        let (tree, outcomes) = if spec.changes.is_empty() {
+            (original.clone(), Vec::new())
+        } else {
+            workspace::apply_ops_full(&original, &spec.changes).map_err(|error| JobError {
+                code: error.code().to_owned(),
+                message: error.to_string(),
+                details: None,
+                retryable: false,
+            })?
+        };
+        let diff = workspace::diff_trees(&to_bytes(&original), &to_bytes(&tree), None);
+        let profile = spec.profile.unwrap_or_else(|| detect_profile(&tree));
+        let source = workspace_upload_source(pool, api_url, claim, &id, &tree).await?;
+        if let Some(object) = input.as_object_mut() {
+            object.remove("evaluate");
+            if profile.is_rust() {
+                object.remove("profile");
+            } else {
+                object.insert(
+                    "profile".to_owned(),
+                    Value::String(profile.as_str().to_owned()),
+                );
+            }
+            object.insert("source".to_owned(), source);
+        }
+        return Ok(Prepared {
+            input,
+            workspaces: vec![json!({"id": id, "revision": meta.revision})],
+            evaluate: Some(json!({"diff": diff, "changes": outcomes})),
+            kind: Some(eval_kind),
+        });
+    }
+
+    // Multi-slice form: every named source is a workspace slice; `target` (default `target`, or
+    // the only slice) names the workspace whose snapshot receives the trial changes.
+    let target_name = spec
+        .target
+        .as_deref()
+        .or_else(|| {
+            parsed
+                .sources
+                .iter()
+                .any(|named| named.name == "target")
+                .then_some("target")
+        })
+        .or_else(|| (parsed.sources.len() == 1).then_some(parsed.sources[0].name.as_str()))
+        .ok_or_else(|| {
+            invalid_spec(
+                "kind evaluate with several sources requires input.evaluate.target naming the \
+                 slice whose workspace is evaluated"
+                    .to_owned(),
+            )
+        })?;
+    let target_slice = parsed
+        .sources
+        .iter()
+        .find(|named| named.name == target_name)
+        .ok_or_else(|| {
+            invalid_spec(format!(
+                "input.evaluate.target {target_name:?} names no source in input.sources"
+            ))
+        })?;
+    let Some(Source::Workspace { id: target_id }) = target_slice.source.clone() else {
+        return Err(invalid_spec(format!(
+            "evaluate target slice {target_name:?} is not a workspace source"
+        )));
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for named in &parsed.sources {
+        let Source::Workspace { id } = &named.source else {
+            return Err(invalid_spec(
+                "kind evaluate with input.sources requires every source to be a workspace"
+                    .to_owned(),
+            ));
+        };
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    let mut uploads: BTreeMap<String, Value> = BTreeMap::new();
+    let mut usages: Vec<Value> = Vec::new();
+    let mut evaluation: Option<Value> = None;
+    for id in &ids {
+        let (meta, original) = workspace_store::load_snapshot(pool, &claim.tenant_id, id)
+            .await
+            .map_err(app_to_job)?;
+        let tree = if *id == target_id {
+            if let Some(expected) = spec.expected_revision
+                && expected != meta.revision
+            {
+                return Err(JobError {
+                    code: "revision_conflict".to_owned(),
+                    message: format!(
+                        "workspace {id} is at revision {}, not the expected {expected}",
+                        meta.revision
+                    ),
+                    details: Some(json!({"current_revision": meta.revision})),
+                    retryable: false,
+                });
+            }
+            let (tree, outcomes) = if spec.changes.is_empty() {
+                (original.clone(), Vec::new())
+            } else {
+                workspace::apply_ops_full(&original, &spec.changes).map_err(|error| JobError {
+                    code: error.code().to_owned(),
+                    message: error.to_string(),
+                    details: None,
+                    retryable: false,
+                })?
+            };
+            let diff = workspace::diff_trees(&to_bytes(&original), &to_bytes(&tree), None);
+            evaluation = Some(json!({"diff": diff, "changes": outcomes}));
+            tree
+        } else {
+            original
+        };
+        let upload = workspace_upload_source(pool, api_url, claim, id, &tree).await?;
+        uploads.insert(id.clone(), upload);
+        usages.push(json!({"id": id, "revision": meta.revision}));
+    }
     if let Some(object) = input.as_object_mut() {
         object.remove("evaluate");
-        if profile.is_rust() {
-            object.remove("profile");
-        } else {
-            object.insert(
-                "profile".to_owned(),
-                Value::String(profile.as_str().to_owned()),
-            );
+        object.remove("profile");
+        object.remove("source");
+        if let Some(sources) = object.get_mut("sources").and_then(Value::as_array_mut) {
+            for entry in sources {
+                let Some(id) = entry
+                    .get("source")
+                    .and_then(|source| source.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                if let Some(upload) = uploads.get(&id) {
+                    entry["source"] = upload.clone();
+                }
+            }
         }
-        object.insert("source".to_owned(), source);
     }
     Ok(Prepared {
         input,
-        workspaces: vec![json!({"id": id, "revision": meta.revision})],
-        evaluate: Some(json!({"diff": diff, "changes": outcomes})),
+        workspaces: usages,
+        evaluate: Some(evaluation.unwrap_or_else(|| json!({}))),
+        kind: Some(eval_kind),
     })
 }
 
@@ -542,13 +668,9 @@ pub async fn execute_sandbox(
     claim: JobClaim,
 ) -> Result<Value, JobError> {
     let prepared = prepare_input(pool, api_url, github_app, &claim).await?;
-    // `evaluate` runs the profile's ordinary check plan in the Pod: the runner image needs no new
-    // capability, and an old runner image parses a check spec exactly as it always did.
-    let spec_kind = if claim.kind == JobKind::Evaluate {
-        JobKind::Check
-    } else {
-        claim.kind
-    };
+    // `evaluate` runs a runnable plan (default `check`, or `test`/`lint`/`build` when asked) for
+    // every slice in the Pod; the runner never sees the `evaluate` object or a workspace source.
+    let spec_kind = prepared.kind.unwrap_or(claim.kind);
     let spec = json!({
         "job_id": &claim.id,
         "tenant_id": &claim.tenant_id,

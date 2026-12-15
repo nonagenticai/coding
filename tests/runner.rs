@@ -242,6 +242,7 @@ fn sources_spec(kind: JobKind, list: &[(&str, Profile, Source)]) -> RunnerSpec {
             name: (*name).to_owned(),
             profile: *profile,
             source: source.clone(),
+            root: None,
         })
         .collect();
     spec

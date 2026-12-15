@@ -590,6 +590,7 @@ async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
             path: "new.txt".to_owned(),
             text: Some("v2\n".to_owned()),
             base64: None,
+            encoding: None,
             executable: None,
         }],
     )

@@ -384,9 +384,19 @@ pub struct EvaluateSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<i64>,
     /// Toolchain to evaluate under; when omitted, detected from the tree
-    /// (`Cargo.toml` → rust, else `pyproject.toml` → python, else rust).
+    /// (`Cargo.toml` → rust, else `pyproject.toml` → python, else rust). Single-source form only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
+    /// Which runnable plan to evaluate with: `check` (default), `test`, `lint` or `build`.
+    /// `test` with `options.test_filter` lets a TDD flow observe a failing new test without the
+    /// formatter/linter gate stopping the run first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<JobKind>,
+    /// When the multi-source form is used, the named slice whose workspace receives `changes`
+    /// (default: the slice named `target`, else the only slice). Its workspace id is the one
+    /// restored/edited; slices referencing other workspace ids are read-only snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// The `dependency_upgrade` settings. Without `apply` the kind is the outdated lookup; with
@@ -572,6 +582,15 @@ pub struct OutputSpec {
     /// Open the PR as a draft.
     #[serde(default, skip_serializing_if = "is_false")]
     pub draft: bool,
+    /// Deliver only paths matching these globs (at most 64); empty means every path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// Skip paths matching these globs (at most 64), in addition to the workspace default excludes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// After creating or updating the PR, mark a draft PR ready for review.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mark_ready: bool,
 }
 
 fn default_base() -> String {
@@ -628,6 +647,22 @@ fn validate_output(output: &OutputSpec) -> Result<(), InputError> {
             "output.commit_message must be 1..={MAX_OUTPUT_MESSAGE_BYTES} bytes after trimming"
         )));
     }
+    for (field, globs) in [("include", &output.include), ("exclude", &output.exclude)] {
+        if globs.len() > 64 {
+            return Err(InputError::new(format!(
+                "output.{field} carries more than 64 globs"
+            )));
+        }
+        for glob in globs {
+            if glob.is_empty() || glob.len() > 256 {
+                return Err(InputError::new(format!(
+                    "output.{field} entry must be 1..=256 bytes"
+                )));
+            }
+        }
+    }
+    crate::workspace::PathFilter::new(None, &output.include, &output.exclude)
+        .map_err(|error| InputError::new(format!("output include/exclude: {error}")))?;
     Ok(())
 }
 
@@ -704,6 +739,10 @@ pub struct NamedSource {
     pub profile: Profile,
     /// Where this source comes from.
     pub source: Source,
+    /// Optional subdirectory inside the materialised tree to run the plan in (for a workspace
+    /// holding several projects, e.g. `sources/billing`). Omitted means the tree root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
 }
 
 /// Where the code under test comes from. Tagged by `kind`, so a typo is a parse error rather than
@@ -951,19 +990,6 @@ impl JobInput {
                 "kind {} must not set input.image; only image_scan scans a container image",
                 kind.as_str()
             )));
-        } else if matches!(
-            kind,
-            JobKind::CrateMap
-                | JobKind::DependencyUpgrade
-                | JobKind::Sbom
-                | JobKind::Format
-                | JobKind::Lock
-        ) && !self.sources.is_empty()
-        {
-            return Err(InputError::new(format!(
-                "kind {} takes a single source: use input.source, not input.sources",
-                kind.as_str()
-            )));
         }
         self.validate_upgrade(kind)?;
         if kind == JobKind::ParityOpenapi {
@@ -987,11 +1013,66 @@ impl JobInput {
                      `expected_revision` and `profile`)",
                 ));
             };
-            if !matches!(self.source, Some(Source::Workspace { .. })) {
+            if let Some(plan) = evaluate.kind
+                && !matches!(
+                    plan,
+                    JobKind::Check | JobKind::Test | JobKind::Lint | JobKind::Build
+                )
+            {
                 return Err(InputError::new(
-                    "kind evaluate runs against a workspace: input.source must be \
-                     {\"kind\": \"workspace\", \"id\": …} and input.sources must be empty",
+                    "input.evaluate.kind must be check, test, lint or build",
                 ));
+            }
+            if self.sources.is_empty() {
+                if !matches!(self.source, Some(Source::Workspace { .. })) {
+                    return Err(InputError::new(
+                        "kind evaluate runs against a workspace: input.source must be \
+                         {\"kind\": \"workspace\", \"id\": …} or input.sources must name \
+                         workspace slices",
+                    ));
+                }
+                if evaluate.target.is_some() {
+                    return Err(InputError::new(
+                        "input.evaluate.target names a slice and is only valid with input.sources",
+                    ));
+                }
+            } else {
+                if !self
+                    .sources
+                    .iter()
+                    .all(|named| matches!(named.source, Source::Workspace { .. }))
+                {
+                    return Err(InputError::new(
+                        "kind evaluate with input.sources requires every source to be a workspace",
+                    ));
+                }
+                if evaluate.profile.is_some() {
+                    return Err(InputError::new(
+                        "input.evaluate.profile is only valid with a single workspace source; \
+                         each named slice carries its own profile",
+                    ));
+                }
+                let target = evaluate
+                    .target
+                    .as_deref()
+                    .or_else(|| {
+                        self.sources
+                            .iter()
+                            .any(|named| named.name == "target")
+                            .then_some("target")
+                    })
+                    .or_else(|| (self.sources.len() == 1).then_some(self.sources[0].name.as_str()))
+                    .ok_or_else(|| {
+                        InputError::new(
+                            "kind evaluate with several sources requires input.evaluate.target \
+                             naming the slice whose workspace is evaluated",
+                        )
+                    })?;
+                if !self.sources.iter().any(|named| named.name == target) {
+                    return Err(InputError::new(format!(
+                        "input.evaluate.target {target:?} names no source in input.sources"
+                    )));
+                }
             }
             if evaluate.changes.len() > crate::workspace::MAX_APPLY_OPS {
                 return Err(InputError::new(format!(
@@ -1162,6 +1243,11 @@ impl JobInput {
                     )));
                 }
                 validate_source(&named.source)?;
+                if let Some(root) = &named.root {
+                    crate::workspace::validate_path(root).map_err(|error| {
+                        InputError::new(format!("source {:?} root: {error}", named.name))
+                    })?;
+                }
                 inline_total = inline_total.saturating_add(inline_bytes(&named.source));
             }
             // The per-source cap bounds one tree; this bounds the job, so several inline sources
@@ -2297,6 +2383,7 @@ mod tests {
                 depth: 1,
                 token: None,
             },
+            root: None,
         }
     }
 
@@ -2420,6 +2507,7 @@ mod tests {
                         text: big.clone(),
                     }],
                 },
+                root: None,
             },
             NamedSource {
                 name: "two".to_owned(),
@@ -2430,6 +2518,7 @@ mod tests {
                         text: big,
                     }],
                 },
+                root: None,
             },
         ]);
         let error = reject(&input, JobKind::Check);
@@ -2448,6 +2537,7 @@ mod tests {
                     text: "\u{1}".repeat(MAX_INLINE_BYTES / 2),
                 }],
             },
+            root: None,
         }]);
         let error = reject(&input, JobKind::Check);
         assert!(error.message.contains("serialises to"), "{}", error.message);

@@ -138,6 +138,11 @@ impl RunnerSpec {
                 }
                 names.push(named.name.as_str());
                 validate_source(&named.source).map_err(SpecError::Invalid)?;
+                if let Some(root) = &named.root {
+                    crate::workspace::validate_path(root).map_err(|error| {
+                        SpecError::Invalid(format!("source {:?} root: {error}", named.name))
+                    })?;
+                }
                 if let Source::Inline { files } = &named.source {
                     inline_total = inline_total
                         .saturating_add(files.iter().map(|file| file.text.len()).sum::<usize>());

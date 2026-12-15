@@ -214,6 +214,7 @@ async fn a_workspace_source_is_snapshotted_into_the_upload_transport() {
             path: "src/lib.rs".to_owned(),
             text: Some("pub fn f() -> i32 { 7 }\n".to_owned()),
             base64: None,
+            encoding: None,
             executable: None,
         }],
     )

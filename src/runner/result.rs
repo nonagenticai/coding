@@ -346,6 +346,41 @@ pub struct ChangedFile {
     pub data: String,
 }
 
+/// One failing test named in a structured [`TestReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestFailure {
+    /// Test name (`classname::name` for pytest/JUnit, test path for nextest).
+    pub name: String,
+    /// Source file or suite, when the report names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The failure message, bounded to 2,000 characters.
+    pub message: String,
+}
+
+/// The structured result of one test plan step, parsed from its JUnit report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestReport {
+    /// The source this plan ran against, for a multi-source job.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The check/step that produced it (`pytest`, `nextest`).
+    pub check: String,
+    /// Tests reported.
+    pub total: usize,
+    /// Tests that passed.
+    pub passed: usize,
+    /// Tests that failed or errored.
+    pub failed: usize,
+    /// Tests skipped or ignored.
+    pub skipped: usize,
+    /// Failing tests, bounded at construction.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<TestFailure>,
+    /// Whether `failures` is shorter than `failed`.
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RunnerResult {
     /// The verdict.
@@ -384,6 +419,9 @@ pub struct RunnerResult {
     /// a job carries several reports and overflows.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sboms: Vec<SbomReport>,
+    /// Structured test results parsed from the JUnit reports of `pytest`/`nextest` steps.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<TestReport>,
     /// Files a mutating job (`format`, `lock`) changed in the tree, each gzip-compressed and
     /// base64-encoded so the whole result stays inside [`RESULT_LINE_BUDGET`]. Empty for every
     /// other kind. Bounded at construction: a job whose changes do not fit fails its check rather
@@ -408,6 +446,7 @@ impl RunnerResult {
             parity: None,
             crate_maps: Vec::new(),
             sboms: Vec::new(),
+            tests: Vec::new(),
             files: Vec::new(),
             log: LogInfo { truncated: false },
         }
@@ -512,6 +551,22 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
             {
                 findings.items.truncate(findings.items.len() / 2);
                 findings.truncated = true;
+                trimmed = true;
+            }
+        }
+        if !trimmed {
+            break;
+        }
+        line = serialise(&result)?;
+    }
+    // Test failure detail is bounded per report; halve the failure lists if a multi-source job
+    // still overflows, keeping the counts and failure totals.
+    while line.len() > RESULT_LINE_BUDGET {
+        let mut trimmed = false;
+        for report in &mut result.tests {
+            if report.failures.len() > 1 {
+                report.failures.truncate(report.failures.len() / 2);
+                report.truncated = true;
                 trimmed = true;
             }
         }
