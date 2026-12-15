@@ -1118,15 +1118,14 @@ impl JobInput {
         };
         if kind == JobKind::Evaluate {
             let mut prepared = self.clone();
-            let changes_bytes = prepared
-                .evaluate
-                .as_ref()
-                .map(|evaluate| {
-                    serde_json::to_string(&evaluate.changes)
-                        .map(|json| json.len())
-                        .unwrap_or(usize::MAX)
-                })
-                .unwrap_or(0);
+            let changes_bytes = match prepared.evaluate.as_ref() {
+                Some(evaluate) => serde_json::to_string(&evaluate.changes)
+                    .map(|json| json.len())
+                    .map_err(|err| {
+                        InputError::new(format!("changes could not be serialised: {err}"))
+                    })?,
+                None => 0,
+            };
             if changes_bytes > MAX_EVALUATE_CHANGES_BYTES {
                 return Err(InputError::new(format!(
                     "input.evaluate.changes serialises to {changes_bytes} bytes, over the \

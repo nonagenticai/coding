@@ -79,6 +79,7 @@ const JOB_COLUMNS: &str = r#"
 /// `AppError::NotFound` when `workspace_id` is not owned by the tenant, `AppError::Conflict`
 /// when the insert conflicts but no `idempotency_key` was supplied, `AppError::Unavailable`
 /// when the stored row cannot be decoded, and `AppError::Database` when Postgres fails.
+#[allow(clippy::too_many_arguments)] // reason: one insert contract; callers pass the job fields.
 pub async fn create_job(
     pool: &PgPool,
     tenant: &str,

@@ -1597,9 +1597,8 @@ mod tests {
         let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
             .expect("lazy pool");
         let allowed = vec!["allowed/*".to_owned()];
-        let error = match prepare_input(&pool, None, Some(&app), &allowed, &claim).await {
-            Ok(_) => panic!("non-allowlisted clone is refused"),
-            Err(error) => error,
+        let Err(error) = prepare_input(&pool, None, Some(&app), &allowed, &claim).await else {
+            panic!("non-allowlisted clone is refused");
         };
         assert_eq!(error.code, "source_repo_not_allowed");
     }
