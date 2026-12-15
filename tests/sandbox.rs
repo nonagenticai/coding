@@ -1169,6 +1169,10 @@ async fn l7_profile_capabilities_are_refused_before_any_pod() {
             error.to_string().contains(coding::sandbox::MUTATE_ENV),
             "{kind:?}: the refusal must name the mutate flag: {error}"
         );
-        assert!(stub.inner.lock().expect("stub lock").created.is_empty());
+        assert_eq!(
+            stub.inner.lock().expect("stub lock").created.len(),
+            0,
+            "no Pod may be created before the refusal"
+        );
     }
 }

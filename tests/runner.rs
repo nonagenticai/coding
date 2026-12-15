@@ -2464,7 +2464,7 @@ async fn l7_mutating_kinds_cover_new_profiles() {
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Unsupported, "{result:?}");
-    assert!(result.files.is_empty());
+    assert_eq!(result.files.len(), 0, "{result:?}");
     assert!(result.summary.contains("C/C++"), "{}", result.summary);
 }
 
@@ -2481,7 +2481,7 @@ async fn l7_missing_markers_and_unsupported_kinds() {
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Unsupported, "{result:?}");
     assert!(result.summary.contains("go.mod"), "{}", result.summary);
-    assert!(result.checks.is_empty());
+    assert_eq!(result.checks.len(), 0, "{result:?}");
     assert!(log_lines(work.source()).is_empty(), "no step may run");
 
     let work = WorkDir::new("l7-missing-c-marker");
@@ -2576,7 +2576,7 @@ exit 0"#;
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Failed, "{result:?}");
-    assert!(result.tests.is_empty());
+    assert_eq!(result.tests.len(), 0, "{result:?}");
     let reason = result.checks[0].reason.as_deref().unwrap_or("");
     assert!(
         reason.contains("Go test JSON could not be parsed"),
