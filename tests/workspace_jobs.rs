@@ -477,6 +477,7 @@ async fn evaluate_multi_slice_runs_the_selected_kind_without_mutating() {
     db.finish().await;
 }
 
+#[allow(clippy::too_many_lines)] // reason: one multi-slice workspace fixture over the two evaluate shapes.
 #[tokio::test]
 async fn multi_slice_evaluate_edits_only_the_target() {
     let db = TestDb::new().await;
