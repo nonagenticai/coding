@@ -688,7 +688,15 @@ async fn git_token(
     if !is_github_git(source) {
         return Ok(None);
     }
-    let token = app.installation_token().await.map_err(|message| JobError {
+    let repo = source
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(crate::github_app::github_repo_from_url);
+    let token = match repo.as_deref() {
+        Some(repo) => app.installation_token_for(repo).await,
+        None => app.installation_token().await,
+    }
+    .map_err(|message| JobError {
         code: "github_app_error".to_owned(),
         message,
         details: None,

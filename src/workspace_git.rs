@@ -107,11 +107,10 @@ pub async fn fetch_tree(
             "the GitHub App is not configured, so a repository cannot be imported",
         )
     })?;
-    let token = app
-        .installation_token()
+    let (token, api) = app
+        .token_and_api_for(repo)
         .await
         .map_err(|err| git_error("github_app_error", StatusCode::BAD_GATEWAY, err))?;
-    let api = app.api_base().trim_end_matches('/').to_owned();
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
