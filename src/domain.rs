@@ -1509,7 +1509,7 @@ impl JobInput {
     }
 
     /// The rules that hold for every kind, including the ones that run no code.
-    fn validate_shape(&self, kind: JobKind) -> Result<(), InputError> {
+    fn validate_shape(&self, _kind: JobKind) -> Result<(), InputError> {
         if self.source.is_some() && !self.sources.is_empty() {
             return Err(InputError::new(
                 "input.source and input.sources are mutually exclusive; send exactly one form",
