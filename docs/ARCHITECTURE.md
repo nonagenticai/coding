@@ -189,7 +189,9 @@ used by the client when none is configured. Every store query is tenant-scoped.
 `/docs/openapi.json` (the same document, unauthenticated), and the workspace routes (all POST, id
 in the body): `/api/workspaces`, `/api/workspaces/status`, `/api/workspaces/tree`,
 `/api/workspaces/read`, `/api/workspaces/search`, `/api/workspaces/apply`,
-`/api/workspaces/import`, `/api/workspaces/diff`, `/api/workspaces/symbols`. Every handler is
+`/api/workspaces/import`, `/api/workspaces/diff`, `/api/workspaces/symbols`,
+`/api/workspaces/list`, `/api/workspaces/delete`, `/api/workspaces/restore`; job control is also
+reachable as static `POST /api/jobs/cancel` and `POST /api/jobs/events`. Every handler is
 registered once, through `routes!` in `src/lib.rs`, so the served router and the OpenAPI document
 cannot drift; the two spec paths are mounted directly beside the router so the document does not
 document itself.
@@ -248,9 +250,21 @@ profile (`Cargo.toml` → rust, else `pyproject.toml` → python). The result me
 diff + stats of the trial edits) and `changes` (per-op outcomes) onto the check result; the
 workspace revision never changes. A stale `expected_revision` fails with `revision_conflict`.
 
+### Multi-project workspaces and evaluation
+
+A named source may set `root` to run its profile plan in a subdirectory of the materialised
+tree (`CODING_RUNNER_ROOTS`). `format`, `lock` and `dependency_upgrade` accept the same `sources`
+form, and their changed-file paths are relative to the workspace root. `evaluate` accepts either
+one workspace source or several named workspace slices: `evaluate.changes` apply once to the
+target slice's workspace snapshot, `evaluate.kind` selects `check` (default), `test`, `lint` or
+`build`, and every referenced workspace is reported in `workspaces`. Structured test results are
+on `result.tests[]` (`total/passed/failed/skipped/failures/truncated`).
+
 ### Delivery from a workspace
 
-`github_op` accepts a workspace source. For a workspace it performs a **full-tree sync**: it
+`github_op` accepts a workspace source. `output.include`/`exclude` filter the delivered tree and
+full-tree deletions; `output.mark_ready` marks a draft PR ready; an existing open PR for the branch
+has its title/body updated. For a workspace it performs a **full-tree sync**: it
 compares the workspace against the target base tree (git blob SHA-1), uploads only changed/added
 files, and emits `sha: null` tree entries for base paths the workspace no longer carries. Upload
 and inline sources keep the original overlay behaviour. `output` adds `branch` (explicit branch
