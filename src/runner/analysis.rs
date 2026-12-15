@@ -1697,6 +1697,7 @@ mod tests {
 
     #[test]
     fn structure_and_complexity_walks_are_bounded() {
+        use std::fmt::Write as _;
         let dir = std::env::temp_dir().join(format!(
             "coding-analyze-bounds-{}-{:?}",
             std::process::id(),
@@ -1722,7 +1723,6 @@ mod tests {
         assert_eq!(summary.loc, 6);
         assert!(!summary.truncated);
 
-        use std::fmt::Write as _;
         let mut functions = String::new();
         for index in 0..(MAX_COMPLEXITY_TOP + 5) {
             let _ = writeln!(

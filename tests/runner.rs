@@ -2279,6 +2279,7 @@ async fn analyze_complexity_reports_bounded_top_n() {
 #[tokio::test]
 async fn analyze_dependency_inventory_is_bounded() {
     use coding::runner::result::{MAX_DEPENDENCY_ITEMS, MAX_FINDING_ITEMS};
+    use std::fmt::Write as _;
     let work = WorkDir::new("analyze-deps");
     let tools = tools_with(
         work.source(),
@@ -2287,7 +2288,6 @@ async fn analyze_dependency_inventory_is_bounded() {
         "echo '{}'; exit 0",
         "echo '[]'; exit 0",
     );
-    use std::fmt::Write as _;
     let mut lock = String::from("version = 4\n");
     for index in 0..(MAX_DEPENDENCY_ITEMS + 20) {
         let _ = write!(

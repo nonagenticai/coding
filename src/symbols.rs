@@ -1013,11 +1013,11 @@ mod tests {
 
     #[test]
     fn symbol_and_import_caps_are_aggregate_across_files() {
+        use std::fmt::Write as _;
         let mut outline = Outline::default();
         let source = "pub fn a() {}\npub fn b() {}\n";
         // Fill the symbol cap with one file, then a second file adds none past it.
         let filler = (0..MAX_SYMBOLS).fold(String::new(), |mut out, index| {
-            use std::fmt::Write as _;
             let _ = writeln!(out, "pub fn f{index}() {{}}");
             out
         });

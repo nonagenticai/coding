@@ -1256,6 +1256,7 @@ async fn symbols_outline_js_ts_go_c() {
 #[tokio::test]
 async fn symbols_aggregate_caps() {
     use coding::symbols::{MAX_IMPORTS, MAX_SYMBOLS};
+    use std::fmt::Write as _;
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
     let id = create_empty(&state).await;
@@ -1263,7 +1264,6 @@ async fn symbols_aggregate_caps() {
     for _ in 0..MAX_IMPORTS {
         text.push_str("import x from './x';\n");
     }
-    use std::fmt::Write as _;
     for index in 0..MAX_SYMBOLS {
         let _ = writeln!(text, "function f{index}() {{}}");
     }
