@@ -1320,6 +1320,7 @@ fn validate_image_ref(image: &str) -> Result<(), InputError> {
 
 /// The source rules. The runner enforces the same rules again on the spec it is handed, so keep
 /// the two in step: whatever this function admits must be something the runner can materialise.
+#[allow(clippy::too_many_lines)] // reason: one closed match over every source variant.
 fn validate_source(source: &Source) -> Result<(), InputError> {
     match source {
         Source::Inline { files } => {
