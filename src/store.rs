@@ -788,6 +788,189 @@ pub async fn reap_sources(pool: &PgPool, older_than_seconds: i64) -> Result<u64,
     Ok(outcome.rows_affected())
 }
 
+/// Map a `uuid` cast error to a client error naming the job id.
+fn map_job_id_error(error: sqlx::Error, job_id: &str) -> AppError {
+    match error {
+        sqlx::Error::Database(ref db) if db.code().as_deref() == Some("22P02") => {
+            AppError::BadRequest(format!("invalid job id: {job_id}"))
+        }
+        other => AppError::Database(other),
+    }
+}
+
+/// One changed file ready to store in the job artifact transport.
+#[derive(Debug, Clone)]
+pub struct NewJobFile {
+    pub path: String,
+    pub sha256: String,
+    pub size: i64,
+    pub encoding: String,
+    pub data: String,
+}
+
+/// Mint the capability token one job's Pod presents to upload changed files.
+///
+/// The token is idempotent per job while live, so a worker reattaching to its own Pod gives it
+/// the same credential. Returns `None` when the job row does not exist for this tenant.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for an id that is not a UUID, and `AppError::Database` when the mint
+/// fails.
+pub async fn mint_job_files_token(
+    pool: &PgPool,
+    tenant: &str,
+    job_id: &str,
+    ttl_seconds: i64,
+) -> Result<Option<String>, AppError> {
+    let ttl = i32::try_from(ttl_seconds.clamp(60, 90_000)).unwrap_or(90_000);
+    let row: Option<(String,)> = sqlx::query_as(
+        r"
+        WITH fresh AS (
+            SELECT replace(gen_random_uuid()::text, '-', '')
+                || replace(gen_random_uuid()::text, '-', '') AS raw
+        )
+        INSERT INTO job_file_tokens (job_id, tenant_id, token, expires_at)
+        SELECT j.id, $1, (SELECT raw FROM fresh), now() + make_interval(secs => $3::int)
+        FROM jobs j
+        WHERE j.id = $2::uuid AND j.tenant_id = $1
+        ON CONFLICT (job_id) DO UPDATE
+        SET token = CASE WHEN job_file_tokens.expires_at > now()
+                         THEN job_file_tokens.token ELSE EXCLUDED.token END,
+            expires_at = CASE WHEN job_file_tokens.expires_at > now()
+                              THEN job_file_tokens.expires_at ELSE EXCLUDED.expires_at END,
+            tenant_id = EXCLUDED.tenant_id
+        RETURNING token
+        ",
+    )
+    .bind(tenant)
+    .bind(job_id)
+    .bind(ttl)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| match e {
+        sqlx::Error::Database(ref db) if db.code().as_deref() == Some("22P02") => {
+            AppError::BadRequest(format!("invalid job id: {job_id}"))
+        }
+        other => AppError::Database(other),
+    })?;
+    Ok(row.map(|(token,)| token))
+}
+
+/// Resolve a live job-file upload token to `(job_id, tenant_id)`.
+///
+/// # Errors
+///
+/// `AppError::Database` when the lookup fails.
+pub async fn job_files_token(
+    pool: &PgPool,
+    token: &str,
+) -> Result<Option<(String, String)>, AppError> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        r"
+        SELECT job_id::text, tenant_id FROM job_file_tokens
+        WHERE token = $1 AND expires_at > now()
+        ",
+    )
+    .bind(token)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Replace the stored changed files of one job atomically.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a malformed job id, and `AppError::Database` when the transaction
+/// fails.
+pub async fn replace_job_files(
+    pool: &PgPool,
+    job_id: &str,
+    tenant: &str,
+    files: &[NewJobFile],
+) -> Result<(), AppError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM job_files WHERE job_id = $1::uuid AND tenant_id = $2")
+        .bind(job_id)
+        .bind(tenant)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref db) if db.code().as_deref() == Some("22P02") => {
+                AppError::BadRequest(format!("invalid job id: {job_id}"))
+            }
+            other => AppError::Database(other),
+        })?;
+    for (index, file) in files.iter().enumerate() {
+        let ordinal = i32::try_from(index + 1).unwrap_or(i32::MAX);
+        sqlx::query(
+            r"
+            INSERT INTO job_files (tenant_id, job_id, ordinal, path, sha256, size, encoding, data)
+            VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8)
+            ",
+        )
+        .bind(tenant)
+        .bind(job_id)
+        .bind(ordinal)
+        .bind(&file.path)
+        .bind(&file.sha256)
+        .bind(file.size)
+        .bind(&file.encoding)
+        .bind(&file.data)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Read one page of a job's stored changed files after `after` (exclusive), in upload order.
+///
+/// Returns the rows (`ordinal, path, sha256, size, encoding, data`), whether another row follows
+/// the page, and the job's total file count.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a malformed job id, and `AppError::Database` when a query fails.
+pub async fn job_files_page(
+    pool: &PgPool,
+    tenant: &str,
+    job_id: &str,
+    after: i64,
+    limit: u32,
+) -> Result<(Vec<(i64, String, String, i64, String, String)>, bool, i64), AppError> {
+    let fetch = i64::from(limit) + 1;
+    let mut rows: Vec<(i64, String, String, i64, String, String)> = sqlx::query_as(
+        r"
+        SELECT ordinal::bigint, path, sha256, size, encoding, data
+        FROM job_files
+        WHERE job_id = $2::uuid AND tenant_id = $1 AND ordinal > $3
+        ORDER BY ordinal
+        LIMIT $4
+        ",
+    )
+    .bind(tenant)
+    .bind(job_id)
+    .bind(after)
+    .bind(fetch)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| map_job_id_error(error, job_id))?;
+    let has_more = i64::try_from(rows.len()).unwrap_or(i64::MAX) > i64::from(limit);
+    if has_more {
+        rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    }
+    let (total,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM job_files WHERE job_id = $2::uuid AND tenant_id = $1")
+            .bind(tenant)
+            .bind(job_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| map_job_id_error(error, job_id))?;
+    Ok((rows, has_more, total))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

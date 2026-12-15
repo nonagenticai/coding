@@ -25,7 +25,7 @@ built for.
 | `CODING_DEFAULT_TENANT` | api | tenant for clients that send no header |
 | `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import/import and `repo_tree`/`repo_file`; `owner/name` or `owner/*`, comma-separated |
 | `CODING_OUTPUT_REPOS` | api, worker | write allowlist for `github_op` delivery; `owner/name` or `owner/*`, comma-separated |
-| `CODING_API_URL` | worker | where the worker reports |
+| `CODING_API_URL` | worker | where the worker reports; also the base for the runner's changed-file artifact upload |
 | `CODING_WORKER_CONCURRENCY` | worker | default 4, max 8 (bounded by the kata quota) |
 | `CODING_RUNS_NAMESPACE` | worker | where job Pods are created (`coding-runs`) |
 | `CODING_RUNNER_IMAGE` | worker | the pinned runner digest |
@@ -35,7 +35,7 @@ built for.
 | `CODING_RUNNER_OPTIONS` | worker | `1` enables `input.options` |
 | `CODING_RUNNER_TEST_FILTER` | worker | `1` enables `input.options.test_filter` (nextest `-E` / pytest `-k`) |
 | `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN` | worker | each `1` enables its report kind; all off by default |
-| `CODING_RUNNER_MUTATE` | worker | `1` enables the mutating `format`/`lock` kinds (return changed files); off by default |
+| `CODING_RUNNER_MUTATE` | worker | `1` enables the mutating `format`/`lock` kinds (return changed files inline or via `POST /api/jobs/files`); off by default |
 | `CODING_RUNNER_ROOTS` | worker | `1` enables a named source's `root` subdirectory (multi-project workspaces); off by default |
 | `CODING_KATA_RUNTIME_CLASS` | worker | `coding-kata` |
 | `CODING_KATA_RUNTIME_CLASS_LARGE` | worker | RuntimeClass for `build`/`test`/`check`/`lint`, whose VM boots at its tier's memory (`coding-kata-large`). Unset → falls back to `CODING_KATA_RUNTIME_CLASS` |

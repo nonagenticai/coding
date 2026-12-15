@@ -87,6 +87,8 @@ async fn openapi_documents_the_job_contract() {
         ("/api/jobs/{id}/events", "get"),
         ("/api/jobs/cancel", "post"),
         ("/api/jobs/events", "post"),
+        ("/api/jobs/files", "post"),
+        ("/api/jobs/files/upload", "post"),
         ("/api/sources", "post"),
         ("/api/sources/{id}/blob", "get"),
     ] {
@@ -222,6 +224,26 @@ async fn post_job(
                 .body(Body::from(body.to_string()))
                 .unwrap(),
         )
+        .await
+        .unwrap()
+}
+
+async fn post_files(
+    state: AppState,
+    path: &str,
+    tenant: Option<&str>,
+    token: Option<&str>,
+    body: &serde_json::Value,
+) -> axum::response::Response {
+    let mut request = Request::post(path).header("content-type", "application/json");
+    if let Some(tenant) = tenant {
+        request = request.header("x-tenant-id", tenant);
+    }
+    if let Some(token) = token {
+        request = request.header("x-files-token", token);
+    }
+    app(state)
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
         .await
         .unwrap()
 }
@@ -1049,6 +1071,136 @@ async fn the_source_reaper_deletes_only_unreferenced_old_uploads() {
         .await
         .expect("cleanup");
     sqlx::query("DELETE FROM sources WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    pool.close().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end upload/paging/apply test.
+async fn job_files_pages_artifact_and_rejects_wrong_token() {
+    let (state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-files");
+    let other = unique_tenant("http-files-other");
+    let job = coding::store::create_job(
+        &pool,
+        &tenant,
+        coding::domain::JobKind::Format,
+        None,
+        &serde_json::json!({}),
+        None,
+        900,
+    )
+    .await
+    .expect("job");
+    let token = coding::store::mint_job_files_token(&pool, &tenant, &job.id, 300)
+        .await
+        .expect("mint")
+        .expect("the job row exists");
+    let contents: Vec<String> = (0..3)
+        .map(|index| format!("fn f{index}() {{}}\n"))
+        .collect();
+    let files: Vec<serde_json::Value> = contents
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            serde_json::json!({
+                "path": format!("src/f{index}.rs"),
+                "sha256": coding::workspace::sha256_hex(text.as_bytes()),
+                "size": text.len(),
+                "encoding": "gzip+base64",
+                "data": coding::runner::mutate::encode_gzip_base64(text.as_bytes()),
+            })
+        })
+        .collect();
+    let upload = serde_json::json!({"files": files});
+
+    // A wrong capability token is refused before anything is stored.
+    let resp = post_files(
+        state.clone(),
+        "/api/jobs/files/upload",
+        None,
+        Some("not-the-token"),
+        &upload,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = post_files(
+        state.clone(),
+        "/api/jobs/files/upload",
+        None,
+        Some(&token),
+        &upload,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let uploaded = body_json(resp).await;
+    assert_eq!(uploaded["count"], 3, "{uploaded}");
+    assert_eq!(
+        uploaded["total_bytes"],
+        contents.iter().map(String::len).sum::<usize>(),
+        "{uploaded}"
+    );
+
+    // Another tenant cannot page this job's files.
+    let resp = post_files(
+        state.clone(),
+        "/api/jobs/files",
+        Some(&other),
+        None,
+        &serde_json::json!({"id": job.id}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Page 1: two files and a cursor; page 2: the remaining file with no next cursor.
+    let resp = post_files(
+        state.clone(),
+        "/api/jobs/files",
+        Some(&tenant),
+        None,
+        &serde_json::json!({"id": job.id, "limit": 2}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page1 = body_json(resp).await;
+    assert_eq!(page1["files"].as_array().unwrap().len(), 2, "{page1}");
+    assert_eq!(page1["next"], 2, "{page1}");
+    assert_eq!(page1["total"], 3, "{page1}");
+    let resp = post_files(
+        state.clone(),
+        "/api/jobs/files",
+        Some(&tenant),
+        None,
+        &serde_json::json!({"id": job.id, "after": page1["next"], "limit": 2}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page2 = body_json(resp).await;
+    assert_eq!(page2["files"].as_array().unwrap().len(), 1, "{page2}");
+    assert!(page2.get("next").is_none(), "{page2}");
+    assert_eq!(page2["total"], 3, "{page2}");
+
+    // Every paged item applies to a workspace.
+    let mut ops = Vec::new();
+    for page in [page1, page2] {
+        for file in page["files"].as_array().expect("files") {
+            ops.push(coding::workspace::EditOp::Write {
+                path: file["path"].as_str().expect("path").to_owned(),
+                text: None,
+                base64: Some(file["data"].as_str().expect("data").to_owned()),
+                encoding: Some(file["encoding"].as_str().expect("encoding").to_owned()),
+                executable: None,
+            });
+        }
+    }
+    let applied = coding::workspace::apply_ops(&coding::workspace::Tree::new(), 0, 0, &ops)
+        .expect("paged files apply");
+    assert_eq!(applied.outcomes.len(), 3);
+
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
         .bind(&tenant)
         .execute(&pool)
         .await

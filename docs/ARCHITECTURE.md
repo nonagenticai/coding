@@ -28,10 +28,13 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
 
 ## Contracts
 
-- `JobKind`: `test`, `lint`, `build`, `check`, `format` (`cargo fmt` / `ruff format`), `lock`
-  (re-resolve `Cargo.lock` via `cargo update` / `uv lock`) — the two mutating kinds return the
-  changed files gzip+base64 in `result.files` and mutate nothing outside their Pod; the caller
-  applies them to a workspace — `evaluate` (trial edits against a workspace, worker-side overlay
+- `JobKind`: `test`, `lint`, `build`, `check`, `format` (`cargo fmt` / baked `ruff format`),
+  `lock` (re-resolve `Cargo.lock` via `cargo update` / `uv lock`) — the mutating kinds return
+  changed files gzip+base64 inline in `result.files` when small, or upload them to the job
+  artifact transport (`POST /api/jobs/files/upload` with a per-job capability token) and return
+  `files_artifact: {count, total_bytes}` when they exceed 64 files / 96 KiB; the caller pages them
+  through `POST /api/jobs/files` (`after`/`limit`, each item decodable by workspace apply) and
+  mutates nothing outside the Pod — `evaluate` (trial edits against a workspace, worker-side overlay
   + existing check plan), `scan`, `analyze`, `repo_create` (worker-side GitHub repo creation in
   a `CODING_CREATE_ORGS` organisation, no Pod), `github_op` (worker-side
   delivery, no Pod), `parity_openapi` (in-Pod document comparison), `crate_map` (a Python tree's
@@ -45,7 +48,9 @@ State is always readable at `GET /api/jobs/{id}`, `GET /api/jobs/status`, and th
   `image_scan` (trivy over the container image reference in `input.image`; it carries no tree).
 - `input.options.test_filter`: restrict a `test`/`check` run to matching tests (nextest `-E`
   expression for Rust, pytest `-k` expression for Python; Rust doctests are skipped); gated on the
-  runner image's `CODING_RUNNER_TEST_FILTER` flag.
+  runner image's `CODING_RUNNER_TEST_FILTER` flag. `input.options.paths` filters a mutating job's
+  returned changed files by `prefix`/`include`/`exclude`; `input.options.result_files`
+  (`inline|artifact`) keeps small results inline or forces the artifact transport.
 - `JobInput`: exactly one of `source` (single) or `sources` (1–8 named sources, each with its own
   `profile`); both together or neither is a 422 `invalid_job_input`.
 - `Source`: `inline` (paths + content, 48 KiB summed), `git` (url, ref, depth), `upload`
@@ -103,10 +108,12 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
 - All four are gated on the worker's runner image and refused **before a Pod exists** when the
   flag is off: `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`,
   `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN`. `format` and `lock` are gated the same way on
-  `CODING_RUNNER_MUTATE`: the result carries `files: [{path, sha256, size, encoding:"gzip+base64",
-  data}]` for every file whose bytes changed (≤ 64 files, ≤ 96 KiB compressed+encoded, else the
-  check fails `changed_files_too_large`); the ecosystem is detected from the manifest
-  (`Cargo.toml` / `pyproject.toml`), never from a lockfile the job may be creating.
+  `CODING_RUNNER_MUTATE`: small results carry `files: [{path, sha256, size,
+  encoding:"gzip+base64", data}]` inline; results over 64 files or 96 KiB compressed+encoded are
+  uploaded to the job artifact transport and returned as `files_artifact: {count, total_bytes}`.
+  The ecosystem is detected from the manifest (`Cargo.toml` / `pyproject.toml`), never from a
+  lockfile the job may be creating; Python format runs the baked `ruff` tool directly, so a
+  lockless tree formats deterministically without `uv run --frozen`.
 
 ## Security kinds (`scan`, `analyze`)
 
@@ -185,7 +192,8 @@ used by the client when none is configured. Every store query is tenant-scoped.
 
 `/health`, `/api/health`, `/api/health/ready`, `/api/jobs` (POST), `/api/jobs/status` (POST),
 `/api/jobs/{id}` (GET), `/api/jobs/{id}/cancel` (POST), `/api/jobs/{id}/events` (GET),
-`/api/sources` (POST), `/api/sources/{id}/blob` (GET), `/api/openapi.json`,
+`/api/jobs/files` (POST), `/api/jobs/files/upload` (POST), `/api/sources` (POST),
+`/api/sources/{id}/blob` (GET), `/api/openapi.json`,
 `/docs/openapi.json` (the same document, unauthenticated), and the workspace routes (all POST, id
 in the body): `/api/workspaces`, `/api/workspaces/status`, `/api/workspaces/tree`,
 `/api/workspaces/read`, `/api/workspaces/search`, `/api/workspaces/apply`,
@@ -218,7 +226,8 @@ creation tree is kept as `workspace_base_files` for `/diff`.
 - `tree` lists sorted entries with a keyset cursor (`after`).
 - `symbols` parses Rust and Python workspace files with tree-sitter and returns definitions
   (functions, methods, structs, enums, traits, impls, classes; name, kind, parent, line range,
-  signature) plus imports — navigation, not a verdict. Bounded at 2 000 symbols / 2 000 files.
+  signature) plus imports — navigation, not a verdict. Bounded at 1 000 symbols per file, 2 000
+  symbols aggregate, 1 000 imports aggregate and 2 000 files.
 - `POST /api/workspaces/import` merges a second source (an upload or an allowlisted GitHub repo)
   into an existing workspace, optionally under a destination `prefix` and filtered by
   `include`/`exclude` globs. Existing paths are skipped unless `replace` is set; the caps and the

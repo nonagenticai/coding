@@ -258,6 +258,36 @@ const MAX_INPUT_JSON_BYTES: usize = 52 * 1024;
 /// The longest `input.options.test_filter` accepted.
 const MAX_TEST_FILTER_BYTES: usize = 512;
 
+/// The most encoded bytes one job's changed-file artifact may carry.
+pub const MAX_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Path filters for the changed files a mutating job returns. `prefix` matches a directory
+/// (`src` matches `src/a.rs` and not `src2/a.rs`); `include`/`exclude` are globs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PathOptions {
+    /// Restrict changed files to this relative directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Keep only matching globs (at most 64); empty means every path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// Skip matching globs (at most 64).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
+/// How a mutating job should return its changed files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultFiles {
+    /// Keep small results inline in the result line; fall back to the artifact transport when
+    /// they exceed the line budget.
+    Inline,
+    /// Always store changed files through the job artifact transport.
+    Artifact,
+}
+
 /// Per-job plan options. Closed and defaulted, and omitted from the wire when default: a runner
 /// image built before a field existed denies unknown fields, so a mixed rollout must not see it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -273,6 +303,12 @@ pub struct JobOptions {
     /// expression as a failed check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_filter: Option<String>,
+    /// Restrict the changed files returned by `format`, `lock` and `dependency_upgrade` apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<PathOptions>,
+    /// Where a mutating job should return its changed files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_files: Option<ResultFiles>,
 }
 
 impl JobOptions {
@@ -1114,6 +1150,36 @@ impl JobInput {
                  control characters"
             )));
         }
+        if let Some(paths) = &self.options.paths {
+            if let Some(prefix) = &paths.prefix {
+                let trimmed = prefix.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    return Err(InputError::new(
+                        "input.options.paths.prefix must be a non-empty relative path",
+                    ));
+                }
+                crate::workspace::validate_path(trimmed).map_err(|error| {
+                    InputError::new(format!("input.options.paths.prefix: {error}"))
+                })?;
+            }
+            for (field, globs) in [("include", &paths.include), ("exclude", &paths.exclude)] {
+                if globs.len() > 64 {
+                    return Err(InputError::new(format!(
+                        "input.options.paths.{field} carries more than 64 globs"
+                    )));
+                }
+                for glob in globs {
+                    if glob.is_empty() || glob.len() > 256 {
+                        return Err(InputError::new(format!(
+                            "input.options.paths.{field} entry must be 1..=256 bytes"
+                        )));
+                    }
+                }
+            }
+            crate::workspace::PathFilter::for_delivery(&paths.include, &paths.exclude).map_err(
+                |error| InputError::new(format!("input.options.paths include/exclude: {error}")),
+            )?;
+        }
         Ok(())
     }
 
@@ -1595,6 +1661,72 @@ mod tests {
                 "bad filter {bad:?} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn mutation_path_options_are_validated_and_result_files_round_trip() {
+        let source = Source::Inline {
+            files: vec![InlineFile {
+                path: "Cargo.toml".to_owned(),
+                text: "[package]\nname = \"x\"\n".to_owned(),
+            }],
+        };
+        let valid = JobInput {
+            source: Some(source.clone()),
+            options: JobOptions {
+                paths: Some(PathOptions {
+                    prefix: Some("src/".to_owned()),
+                    include: vec!["src/**".to_owned()],
+                    exclude: vec!["src/gen/**".to_owned()],
+                }),
+                result_files: Some(ResultFiles::Artifact),
+                ..JobOptions::default()
+            },
+            ..JobInput::default()
+        };
+        assert!(valid.validate(JobKind::Format).is_ok());
+        let json = serde_json::to_string(&valid).unwrap();
+        assert!(json.contains("\"result_files\":\"artifact\""), "{json}");
+        assert!(json.contains("\"prefix\":\"src/\""), "{json}");
+        for paths in [
+            PathOptions {
+                prefix: Some("../escape".to_owned()),
+                include: Vec::new(),
+                exclude: Vec::new(),
+            },
+            PathOptions {
+                prefix: None,
+                include: vec!["[".to_owned()],
+                exclude: Vec::new(),
+            },
+            PathOptions {
+                prefix: None,
+                include: Vec::new(),
+                exclude: vec![String::new()],
+            },
+        ] {
+            let input = JobInput {
+                source: Some(source.clone()),
+                options: JobOptions {
+                    paths: Some(paths),
+                    ..JobOptions::default()
+                },
+                ..JobInput::default()
+            };
+            assert!(
+                input.validate(JobKind::Format).is_err(),
+                "invalid paths must be refused"
+            );
+        }
+        let omitted = JobInput {
+            source: Some(source),
+            ..JobInput::default()
+        };
+        let json = serde_json::to_string(&omitted).unwrap();
+        assert!(
+            !json.contains("result_files") && !json.contains("\"paths\""),
+            "{json}"
+        );
     }
 
     #[test]

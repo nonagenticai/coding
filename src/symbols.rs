@@ -9,8 +9,14 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::{Language, Node, Parser};
 use utoipa::ToSchema;
 
-/// The most symbols one request returns.
+/// The most symbols one request returns across all files.
 pub const MAX_SYMBOLS: usize = 2_000;
+/// The most symbols one file contributes.
+pub const MAX_SYMBOLS_PER_FILE: usize = 1_000;
+/// The most import entries one request returns across all files.
+pub const MAX_IMPORTS: usize = 1_000;
+/// The longest import entry one file carries.
+pub const MAX_IMPORT_BYTES: usize = 500;
 /// The longest signature line a symbol carries.
 pub const MAX_SIGNATURE_BYTES: usize = 200;
 /// The most files one request parses.
@@ -78,10 +84,16 @@ pub fn supports_path(path: &str) -> bool {
     language_for(path).is_some()
 }
 
-/// Parse one file and append its symbols and imports to `outline`, stopping at [`MAX_SYMBOLS`].
+/// Total import entries carried by an outline, across every file.
+fn import_total(outline: &Outline) -> usize {
+    outline.imports.iter().map(|file| file.imports.len()).sum()
+}
+
+/// Parse one file and append its symbols and imports to `outline`, respecting the aggregate
+/// symbol/import caps.
 ///
-/// `truncated` is set when the symbol cap is reached. A file whose language is unsupported is
-/// skipped (counted in `files_skipped`).
+/// `truncated` is set when a per-file or aggregate cap is reached. A file whose language is
+/// unsupported is skipped (counted in `files_skipped`).
 pub fn parse_file(path: &str, text: &str, outline: &mut Outline) {
     let Some(lang) = language_for(path) else {
         outline.files_skipped += 1;
@@ -104,6 +116,8 @@ pub fn parse_file(path: &str, text: &str, outline: &mut Outline) {
         lang,
         imports: Vec::new(),
         symbols: Vec::new(),
+        symbol_base: outline.symbols.len(),
+        import_base: import_total(outline),
         truncated: false,
     };
     walk(tree.root_node(), &mut ctx, None);
@@ -123,6 +137,8 @@ struct Walk<'a> {
     lang: Lang,
     imports: Vec<String>,
     symbols: Vec<Symbol>,
+    symbol_base: usize,
+    import_base: usize,
     truncated: bool,
 }
 
@@ -168,7 +184,7 @@ fn walk(node: Node<'_>, ctx: &mut Walk<'_>, parent: Option<&str>) {
             }
             "use_declaration" | "extern_crate_declaration" => {
                 if let Ok(text) = node.utf8_text(ctx.source) {
-                    ctx.imports.push(collapse(text));
+                    ctx.push_import(text);
                 }
             }
             _ => {}
@@ -199,7 +215,7 @@ fn walk(node: Node<'_>, ctx: &mut Walk<'_>, parent: Option<&str>) {
             }
             "import_statement" | "import_from_statement" => {
                 if let Ok(text) = node.utf8_text(ctx.source) {
-                    ctx.imports.push(collapse(text));
+                    ctx.push_import(text);
                 }
             }
             _ => {}
@@ -239,13 +255,15 @@ impl Walk<'_> {
     }
 
     fn push(&mut self, node: Node<'_>, name: &str, kind: &str, parent: Option<&str>) {
-        if self.symbols.len() >= MAX_SYMBOLS {
+        if self.symbols.len() >= MAX_SYMBOLS_PER_FILE
+            || self.symbol_base.saturating_add(self.symbols.len()) >= MAX_SYMBOLS
+        {
             self.truncated = true;
             return;
         }
-        let signature = self
-            .first_line(node)
-            .map_or_else(String::new, |line| truncate_signature(&line));
+        let signature = self.first_line(node).map_or_else(String::new, |line| {
+            truncate_line(&line, MAX_SIGNATURE_BYTES)
+        });
         self.symbols.push(Symbol {
             name: name.to_owned(),
             kind: kind.to_owned(),
@@ -255,6 +273,16 @@ impl Walk<'_> {
             parent: parent.map(str::to_owned),
             signature,
         });
+    }
+
+    fn push_import(&mut self, text: &str) {
+        if self.import_base.saturating_add(self.imports.len()) >= MAX_IMPORTS {
+            self.truncated = true;
+            return;
+        }
+        let collapsed = collapse(text);
+        self.imports
+            .push(truncate_line(&collapsed, MAX_IMPORT_BYTES));
     }
 }
 
@@ -277,11 +305,11 @@ fn collapse(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn truncate_signature(line: &str) -> String {
-    if line.len() <= MAX_SIGNATURE_BYTES {
+fn truncate_line(line: &str, limit: usize) -> String {
+    if line.len() <= limit {
         return line.to_owned();
     }
-    let mut cut = MAX_SIGNATURE_BYTES;
+    let mut cut = limit;
     while cut > 0 && !line.is_char_boundary(cut) {
         cut -= 1;
     }
@@ -365,5 +393,42 @@ mod tests {
         // Malformed Python still parses as a best-effort tree; it never panics.
         parse_file("broken.py", "def (:\n class", &mut outline);
         assert_eq!(outline.files_parsed, 1);
+    }
+
+    #[test]
+    fn symbols_and_imports_are_bounded_across_files() {
+        use std::fmt::Write as _;
+
+        // Aggregate symbol cap across files: three files of 800 -> 2,000 total.
+        let mut aggregate = Outline::default();
+        for file in 0..3 {
+            let mut source = String::new();
+            for index in 0..800 {
+                let _ = writeln!(source, "def f_{file}_{index}():\n    pass");
+            }
+            parse_file(&format!("m{file}.py"), &source, &mut aggregate);
+        }
+        assert_eq!(aggregate.symbols.len(), MAX_SYMBOLS);
+        assert!(aggregate.truncated);
+
+        // Per-file symbol cap: one file of 1,200 -> 1,000.
+        let mut per_file = Outline::default();
+        let mut source = String::new();
+        for index in 0..1_200 {
+            let _ = writeln!(source, "def g_{index}():\n    pass");
+        }
+        parse_file("big.py", &source, &mut per_file);
+        assert_eq!(per_file.symbols.len(), MAX_SYMBOLS_PER_FILE);
+        assert!(per_file.truncated);
+
+        // Import cap across files.
+        let mut imports = Outline::default();
+        let mut source = String::new();
+        for index in 0..1_200 {
+            let _ = writeln!(source, "import mod_{index}");
+        }
+        parse_file("imports.py", &source, &mut imports);
+        assert_eq!(import_total(&imports), MAX_IMPORTS);
+        assert!(imports.truncated);
     }
 }
