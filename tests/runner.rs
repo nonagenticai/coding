@@ -826,7 +826,7 @@ fn tools_with(
         bun: "bun",
         npm: "npm",
         pnpm: "pnpm",
-        go: "go",
+        go: fake_tool(&dir, "go", "exit 0"),
         gofmt: "gofmt",
         cmake: "cmake",
         ctest: "ctest",
