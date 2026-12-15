@@ -353,7 +353,7 @@ async fn prepare_evaluate(
                 "input.evaluate.target {target_name:?} names no source in input.sources"
             ))
         })?;
-    let Some(Source::Workspace { id: target_id }) = target_slice.source.clone() else {
+    let Source::Workspace { id: target_id } = target_slice.source.clone() else {
         return Err(invalid_spec(format!(
             "evaluate target slice {target_name:?} is not a workspace source"
         )));
@@ -925,7 +925,8 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::ImageScanNotEnabled
         | SandboxError::MutateNotEnabled
         | SandboxError::TestFilterNotEnabled
-        | SandboxError::OptionsNotEnabled => ("sandbox_not_configured", false),
+        | SandboxError::OptionsNotEnabled
+        | SandboxError::RootsNotEnabled => ("sandbox_not_configured", false),
         SandboxError::Manifest(_) | SandboxError::SpecTooLarge { .. } => {
             ("invalid_job_spec", false)
         }

@@ -2193,6 +2193,7 @@ mod tests {
             profile: Profile::Rust,
             source: None,
             dir: PathBuf::from("/tmp/sources/source-1"),
+            root: None,
         };
         assert_eq!(
             step_label(&multi, "cargo test"),
@@ -2203,6 +2204,7 @@ mod tests {
             profile: Profile::Rust,
             source: None,
             dir: PathBuf::from("/tmp/src"),
+            root: None,
         };
         assert_eq!(step_label(&single, "cargo test"), "cargo test");
     }

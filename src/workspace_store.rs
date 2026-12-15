@@ -387,23 +387,27 @@ pub async fn restore(
         .with_details(serde_json::json!({"current_revision": current_revision})));
     }
 
-    let load = |table: &'static str| {
-        let sql = format!(
-            "SELECT path, sha256, size, mode, is_binary AS \"binary\" FROM {table} \
-             WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY path"
-        );
-        sqlx::query_as::<_, FileMeta>(sqlx::AssertSqlSafe(sql))
-            .bind(tenant)
-            .bind(id)
-            .fetch_all(&mut *tx)
-    };
-    let current: HashMap<String, FileMeta> = load("workspace_files")
-        .await?
+    let current_rows: Vec<FileMeta> = sqlx::query_as(
+        r#"SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_files
+           WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY path"#,
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let base_rows: Vec<FileMeta> = sqlx::query_as(
+        r#"SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_base_files
+           WHERE tenant_id = $1 AND workspace_id = $2::uuid ORDER BY path"#,
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let current: HashMap<String, FileMeta> = current_rows
         .into_iter()
         .map(|meta| (meta.path.clone(), meta))
         .collect();
-    let base: HashMap<String, FileMeta> = load("workspace_base_files")
-        .await?
+    let base: HashMap<String, FileMeta> = base_rows
         .into_iter()
         .map(|meta| (meta.path.clone(), meta))
         .collect();

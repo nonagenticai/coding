@@ -1972,6 +1972,9 @@ mod tests {
             branch: None,
             commit_message: None,
             draft: false,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            mark_ready: false,
         }
     }
 

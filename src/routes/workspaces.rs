@@ -1060,7 +1060,7 @@ const DEFAULT_LIST_LIMIT: u32 = 50;
 /// Largest workspaces list page.
 const MAX_LIST_LIMIT: u32 = 200;
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListWorkspacesRequest {
     /// Maximum workspaces to return; default 50, at most 200.
@@ -1116,7 +1116,7 @@ pub async fn workspace_list(
     Ok(Json(WorkspaceListPage { workspaces, next }))
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteWorkspaceRequest {
     pub id: String,
