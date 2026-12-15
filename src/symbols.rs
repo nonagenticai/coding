@@ -420,7 +420,9 @@ fn walk(node: Node<'_>, ctx: &mut Walk<'_>, parent: Option<&str>) {
                     .child_by_field_name("declarator")
                     .and_then(|declarator| c_declarator_name(declarator, ctx.source))
                     .unwrap_or_else(|| "<anonymous>".to_owned());
-                let symbol_kind = if parent.is_some() {
+                // A function inside a C++ class/struct is a method; one inside a namespace is
+                // still a free function with the namespace as its parent.
+                let symbol_kind = if ctx.lang == Lang::Cpp && inside_class(node) {
                     "method"
                 } else {
                     "function"
@@ -437,7 +439,9 @@ fn walk(node: Node<'_>, ctx: &mut Walk<'_>, parent: Option<&str>) {
                 }
             }
             "field_declaration" => {
-                if let Some(declarator) = node.child_by_field_name("declarator")
+                if ctx.lang == Lang::Cpp
+                    && inside_class(node)
+                    && let Some(declarator) = node.child_by_field_name("declarator")
                     && is_function_declarator(declarator)
                 {
                     let name = c_declarator_name(declarator, ctx.source)
@@ -528,6 +532,27 @@ fn c_declarator_name(node: Node<'_>, source: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether a C++ function is lexically inside a class/struct/union body (a method) rather
+/// than a namespace or the file scope.
+fn inside_class(node: Node<'_>) -> bool {
+    let mut current = node.parent();
+    let mut depth = 0;
+    while let Some(ancestor) = current {
+        if matches!(
+            ancestor.kind(),
+            "class_specifier" | "struct_specifier" | "union_specifier"
+        ) {
+            return true;
+        }
+        depth += 1;
+        if depth > 64 {
+            return false;
+        }
+        current = ancestor.parent();
+    }
+    false
 }
 
 fn is_function_declarator(node: Node<'_>) -> bool {
