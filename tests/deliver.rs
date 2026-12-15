@@ -143,6 +143,7 @@ async fn serve(stub: Stub) -> String {
     format!("http://{address}")
 }
 
+#[allow(clippy::too_many_lines)] // reason: one stub router over every delivery endpoint.
 async fn api(State(stub): State<Stub>, request: Request) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
@@ -645,18 +646,19 @@ async fn delivery_filters_paths_and_marks_a_draft_ready() {
         .await
         .expect("filtered delivery succeeds");
     assert_eq!(result["pr_number"], 7);
-    let inner = stub.inner.lock().expect("stub lock");
-    let entries = inner.tree_bodies[0]["tree"].as_array().expect("entries");
-    let paths: Vec<&str> = entries
-        .iter()
-        .map(|entry| entry["path"].as_str().unwrap())
-        .collect();
-    assert!(paths.contains(&"target/src/main.rs"), "{paths:?}");
-    assert!(
-        !paths.iter().any(|p| p.starts_with("sources/")),
-        "{paths:?}"
-    );
-    assert_eq!(inner.graphql_calls, 1, "mark_ready called GraphQL once");
-    drop(inner);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        let entries = inner.tree_bodies[0]["tree"].as_array().expect("entries");
+        let paths: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        assert!(paths.contains(&"target/src/main.rs"), "{paths:?}");
+        assert!(
+            !paths.iter().any(|p| p.starts_with("sources/")),
+            "{paths:?}"
+        );
+        assert_eq!(inner.graphql_calls, 1, "mark_ready called GraphQL once");
+    }
     db.finish().await;
 }

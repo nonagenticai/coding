@@ -1015,6 +1015,7 @@ async fn symbols_outline_lists_definitions_for_a_workspace() {
     db.finish().await;
 }
 
+#[allow(clippy::too_many_lines)] // reason: one end-to-end lifecycle journey over the new routes.
 #[tokio::test]
 async fn workspace_list_restore_delete_and_static_job_control() {
     let db = TestDb::new().await;
