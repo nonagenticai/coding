@@ -560,6 +560,7 @@ fn workspace_claim(workspace_id: &str) -> JobClaim {
 /// not re-uploaded, vanished paths become `sha: null` deletions — and an explicit branch is
 /// reused across deliveries (one branch, one PR).
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one workspace create/edit/deliver scenario.
 async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
     let db = TestDb::new().await;
     let stub = Stub::default();
@@ -770,6 +771,7 @@ async fn moved_base_refuses() {
     assert!(inner.tree_bodies.is_empty(), "no tree was written");
     assert!(inner.commit_bodies.is_empty(), "no commit was written");
     assert!(!inner.ref_exists, "no branch was created");
+    drop(inner);
     db.finish().await;
 }
 
@@ -803,6 +805,7 @@ async fn workspace_without_base_refuses() {
     let inner = stub.inner.lock().expect("stub lock");
     assert!(inner.tree_bodies.is_empty(), "no tree was written");
     assert!(inner.commit_bodies.is_empty(), "no commit was written");
+    drop(inner);
     db.finish().await;
 }
 
@@ -897,6 +900,7 @@ async fn prune_deletes_only_base_paths() {
         .find(|entry| entry["path"] == "tracked.txt")
         .unwrap();
     assert!(tracked["sha"].is_null(), "{tracked}");
+    drop(inner);
     db.finish().await;
 }
 
@@ -1004,6 +1008,7 @@ async fn multi_root_outputs_deliver_per_repo() {
             .collect();
         assert_eq!(paths, vec![expected], "{repo}: {paths:?}");
     }
+    drop(inner);
     db.finish().await;
 }
 
@@ -1029,5 +1034,6 @@ async fn mark_ready_already_ready_noop() {
     let inner = stub.inner.lock().expect("stub lock");
     assert_eq!(inner.graphql_calls, 0, "mark_ready must not be called");
     assert_eq!(inner.pull_posts, 0, "the existing PR was reused");
+    drop(inner);
     db.finish().await;
 }
