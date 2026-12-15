@@ -11,6 +11,7 @@ pub mod deliver;
 pub mod domain;
 pub mod error;
 pub mod github_app;
+pub mod mcp;
 pub mod parity;
 pub mod read;
 pub mod repo_create;

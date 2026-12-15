@@ -1,0 +1,2336 @@
+//! The coding MCP tool surface: JSON schemas and dispatch over the coding HTTP API.
+
+use std::io::Read as _;
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+
+use crate::workspace;
+
+use super::client::{CodingHttp, Config};
+use super::error::AdapterError;
+use super::journal::{Journal, Snapshot};
+
+/// Maximum seconds `job_wait` and the run helpers may poll in one call.
+const MAX_WAIT_SECONDS: u64 = 45;
+/// Upper bound on status polls in one `job_wait` call, even with a tiny interval.
+const MAX_POLLS: u32 = 1_000;
+/// Every job kind the coding service accepts at create time.
+const JOB_KINDS: &[&str] = &[
+    "test",
+    "lint",
+    "build",
+    "check",
+    "evaluate",
+    "format",
+    "lock",
+    "analyze",
+    "scan",
+    "sbom",
+    "image_scan",
+    "github_op",
+    "dependency_upgrade",
+    "crate_map",
+    "repo_create",
+    "parity_openapi",
+    "repo_tree",
+    "repo_file",
+];
+/// Kinds refused by the service at create time; the adapter names them unsupported early.
+const UNSUPPORTED_KINDS: &[&str] = &["parity_schema", "parity_behaviour", "parity_perf"];
+
+/// Per-call tool context.
+pub(crate) struct Context {
+    http: CodingHttp,
+    journal: Journal,
+    tenant: String,
+    poll_interval: Duration,
+}
+
+impl Context {
+    pub(crate) fn new() -> Result<Self, AdapterError> {
+        let config = Config::from_env();
+        let http = CodingHttp::from_config(&config)?;
+        Ok(Self {
+            http,
+            journal: config.journal,
+            tenant: config.tenant,
+            poll_interval: config.poll_interval,
+        })
+    }
+}
+
+/// The MCP `tools/list` tool definitions.
+#[allow(clippy::too_many_lines)] // reason: one explicit schema per tool is the client-facing contract.
+pub(crate) fn definitions() -> Vec<Value> {
+    let workspace = json!({
+        "type": "string",
+        "description": "Workspace id or alias recorded in the journal; defaults to the current workspace"
+    });
+    let expected_revision = json!({
+        "type": "integer",
+        "description": "Optimistic-concurrency pin; defaults to the journal's known revision"
+    });
+    let idempotency = json!({
+        "type": "string",
+        "description": "Idempotency-Key override; defaults to a deterministic key for the call"
+    });
+    vec![
+        json!({
+            "name": "workspace_open",
+            "description": "Open a workspace from empty, an uploaded source id or an allowlisted git repo; records the alias, current workspace and revision in the local journal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": {"type": "object", "description": "{\"kind\":\"empty\"} | {\"kind\":\"upload\",\"id\":...} | {\"kind\":\"git\",\"repo\":...,\"ref\":...}"},
+                    "name": {"type": "string"},
+                    "alias": {"type": "string", "description": "Local journal alias for this workspace"},
+                    "idempotency_key": idempotency
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "workspace_use",
+            "description": "Verify a workspace (id or alias) and make it the current workspace for later tool calls.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"workspace": workspace},
+                "required": ["workspace"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "workspace_import",
+            "description": "Import an uploaded or allowlisted git tree into a workspace, optionally under a prefix, pinned to the expected revision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "from": {"type": "object", "description": "{\"kind\":\"upload\",\"id\":...} | {\"kind\":\"git\",\"repo\":...,\"ref\":...}"},
+                    "prefix": {"type": "string"},
+                    "include": {"type": "array", "items": {"type": "string"}},
+                    "exclude": {"type": "array", "items": {"type": "string"}},
+                    "replace": {"type": "boolean"},
+                    "expected_revision": expected_revision,
+                    "idempotency_key": idempotency
+                },
+                "required": ["from"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "workspace_status",
+            "description": "Read workspace metadata and revision, updating the journal's known revision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"workspace": workspace},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "workspace_list",
+            "description": "List the tenant's workspaces in id order.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer"},
+                    "after": {"type": "string"}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "workspace_delete",
+            "description": "Delete a workspace and clear its alias/current state in the journal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "idempotency_key": idempotency
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "workspace_restore",
+            "description": "Restore a workspace (all paths or explicit paths) to its creation snapshot, pinned to the expected revision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "paths": {"type": "array", "items": {"type": "string"}},
+                    "expected_revision": expected_revision,
+                    "idempotency_key": idempotency
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "workspace_diff",
+            "description": "Diff the workspace's current tree against its base snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "paths": {"type": "array", "items": {"type": "string"}}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_files",
+            "description": "List workspace files with path prefix and glob filters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "prefix": {"type": "string"},
+                    "include": {"type": "array", "items": {"type": "string"}},
+                    "exclude": {"type": "array", "items": {"type": "string"}},
+                    "after": {"type": "string"},
+                    "limit": {"type": "integer"}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "grep",
+            "description": "Search workspace text files for a literal or regular expression.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "pattern": {"type": "string"},
+                    "regex": {"type": "boolean"},
+                    "case_sensitive": {"type": "boolean"},
+                    "path_prefix": {"type": "string"},
+                    "include": {"type": "array", "items": {"type": "string"}},
+                    "exclude": {"type": "array", "items": {"type": "string"}},
+                    "context_lines": {"type": "integer"},
+                    "max_results": {"type": "integer"}
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "read_file",
+            "description": "Read one file (optionally a line range) or up to 16 files from a workspace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "path": {"type": "string"},
+                    "paths": {"type": "array", "items": {"type": "string"}},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "symbols",
+            "description": "Parse Rust and Python files in a workspace into symbols and imports.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "path": {"type": "string"},
+                    "paths": {"type": "array", "items": {"type": "string"}},
+                    "path_prefix": {"type": "string"},
+                    "include": {"type": "array", "items": {"type": "string"}},
+                    "exclude": {"type": "array", "items": {"type": "string"}}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "write",
+            "description": "Create or replace a file in a workspace with a pinned expected_revision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "path": {"type": "string"},
+                    "text": {"type": "string"},
+                    "base64": {"type": "string"},
+                    "encoding": {"type": "string", "enum": ["base64", "gzip+base64"]},
+                    "executable": {"type": "boolean"},
+                    "expected_revision": expected_revision,
+                    "idempotency_key": idempotency
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "edit",
+            "description": "Replace an exact text anchor in a workspace file with a pinned expected_revision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "path": {"type": "string"},
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
+                    "replace_all": {"type": "boolean"},
+                    "expected_revision": expected_revision,
+                    "idempotency_key": idempotency
+                },
+                "required": ["path", "old_text", "new_text"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "apply",
+            "description": "Apply a batch of edit operations atomically to a workspace at a pinned revision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "ops": {"type": "array", "items": {"type": "object"}},
+                    "expected_revision": expected_revision,
+                    "idempotency_key": idempotency
+                },
+                "required": ["ops"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "patch",
+            "description": "Apply a strict unified diff to a workspace file with a pinned expected_revision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "path": {"type": "string"},
+                    "diff": {"type": "string"},
+                    "expected_revision": expected_revision,
+                    "idempotency_key": idempotency
+                },
+                "required": ["path", "diff"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "move",
+            "description": "Move a workspace file to a new path with a pinned expected_revision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "from": {"type": "string"},
+                    "to": {"type": "string"},
+                    "expected_revision": expected_revision,
+                    "idempotency_key": idempotency
+                },
+                "required": ["from", "to"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "delete",
+            "description": "Delete a workspace file with a pinned expected_revision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "path": {"type": "string"},
+                    "expected_revision": expected_revision,
+                    "idempotency_key": idempotency
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "job_submit",
+            "description": "Submit any coding job kind with its closed input; records the job id, workspace and revision in the journal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string"},
+                    "input": {"type": "object"},
+                    "workspace": workspace,
+                    "timeout_seconds": {"type": "integer"},
+                    "idempotency_key": idempotency
+                },
+                "required": ["kind"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "job_wait",
+            "description": "Poll a job to completion for at most 45 seconds (bounded). A failed check verdict returns code_failed; an unfinished job returns wait_timed_out.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job": {"type": "string"},
+                    "wait_seconds": {"type": "integer", "description": "0..45; larger values are clamped"}
+                },
+                "required": ["job"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "job_status",
+            "description": "Read a job's current state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"job": {"type": "string"}},
+                "required": ["job"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "job_events",
+            "description": "Read a page of a job's event log after a cursor.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job": {"type": "string"},
+                    "after": {"type": "integer"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["job"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "job_cancel",
+            "description": "Request cancellation of a queued or running job.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"job": {"type": "string"}},
+                "required": ["job"],
+                "additionalProperties": false
+            }
+        }),
+        run_tool_definition(
+            "run_check",
+            "check",
+            "Run the repository check gate on a workspace and wait up to 45 seconds.",
+        ),
+        run_tool_definition(
+            "run_test",
+            "test",
+            "Run the test gate on a workspace and wait up to 45 seconds.",
+        ),
+        run_tool_definition(
+            "run_lint",
+            "lint",
+            "Run the lint gate on a workspace and wait up to 45 seconds.",
+        ),
+        run_tool_definition(
+            "run_build",
+            "build",
+            "Run the build gate on a workspace and wait up to 45 seconds.",
+        ),
+        run_tool_definition(
+            "run_format",
+            "format",
+            "Run the formatter on a workspace and wait up to 45 seconds; changed files are in the job result.",
+        ),
+        run_tool_definition(
+            "run_lock",
+            "lock",
+            "Re-resolve the lockfile on a workspace and wait up to 45 seconds; changed files are in the job result.",
+        ),
+        run_tool_definition(
+            "run_evaluate",
+            "evaluate",
+            "Trial-evaluate edits against a workspace at a pinned revision and wait up to 45 seconds.",
+        ),
+        run_tool_definition(
+            "run_scan",
+            "scan",
+            "Run secret/dependency/IaC scanning on a workspace and wait up to 45 seconds.",
+        ),
+        run_tool_definition(
+            "run_analyze",
+            "analyze",
+            "Run static analysis on a workspace and wait up to 45 seconds.",
+        ),
+        json!({
+            "name": "run_upgrade",
+            "description": "Run dependency_upgrade on a workspace (lookup, or apply within constraints) and wait up to 45 seconds.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "apply": {"type": "boolean"},
+                    "packages": {"type": "array", "items": {"type": "string"}},
+                    "profile": {"type": "string"},
+                    "timeout_seconds": {"type": "integer"},
+                    "wait_seconds": {"type": "integer"},
+                    "idempotency_key": idempotency,
+                    "input": {"type": "object"},
+                    "source": {"type": "object"},
+                    "sources": {"type": "array", "items": {"type": "object"}},
+                    "root": {"type": "string"}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "run_report",
+            "description": "Run a report kind (crate_map, sbom, image_scan, repo_tree, repo_file) and wait up to 45 seconds. Select it with report (or kind).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "report": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "workspace": workspace,
+                    "image": {"type": "string"},
+                    "read": {"type": "object"},
+                    "profile": {"type": "string"},
+                    "timeout_seconds": {"type": "integer"},
+                    "wait_seconds": {"type": "integer"},
+                    "idempotency_key": idempotency,
+                    "input": {"type": "object"},
+                    "source": {"type": "object"},
+                    "sources": {"type": "array", "items": {"type": "object"}},
+                    "root": {"type": "string"}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "job_apply_files",
+            "description": "Decode a succeeded mutating job's gzip+base64 result files and apply them atomically at the journal-recorded revision with an expected_revision pin.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job": {"type": "string"},
+                    "workspace": workspace,
+                    "expected_revision": expected_revision,
+                    "wait_seconds": {"type": "integer", "description": "Optional bounded wait (0..45) for the job to finish"},
+                    "idempotency_key": idempotency
+                },
+                "required": ["job"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "deliver",
+            "description": "Submit a github_op delivery from the current (or named) workspace as a branch and pull request, and wait up to 45 seconds.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "repo": {"type": "string"},
+                    "title": {"type": "string"},
+                    "body": {"type": "string"},
+                    "base": {"type": "string"},
+                    "branch": {"type": "string"},
+                    "branch_prefix": {"type": "string"},
+                    "commit_message": {"type": "string"},
+                    "draft": {"type": "boolean"},
+                    "include": {"type": "array", "items": {"type": "string"}},
+                    "exclude": {"type": "array", "items": {"type": "string"}},
+                    "mark_ready": {"type": "boolean"},
+                    "timeout_seconds": {"type": "integer"},
+                    "wait_seconds": {"type": "integer"},
+                    "idempotency_key": idempotency
+                },
+                "required": ["repo", "title"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "create_repo",
+            "description": "Submit a repo_create job for an allowlisted organisation and wait up to 45 seconds.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string"},
+                    "private": {"type": "boolean"},
+                    "description": {"type": "string"},
+                    "timeout_seconds": {"type": "integer"},
+                    "wait_seconds": {"type": "integer"},
+                    "idempotency_key": idempotency
+                },
+                "required": ["repo"],
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
+fn run_tool_definition(name: &str, kind: &str, description: &str) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string", "description": "Workspace id or alias; defaults to the current workspace"},
+                "source": {"type": "object"},
+                "sources": {"type": "array", "items": {"type": "object"}},
+                "root": {"type": "string"},
+                "options": {"type": "object"},
+                "skip_doc_tests": {"type": "boolean"},
+                "test_filter": {"type": "string"},
+                "profile": {"type": "string"},
+                "changes": {"type": "array", "items": {"type": "object"}},
+                "expected_revision": {"type": "integer"},
+                "evaluate_kind": {"type": "string"},
+                "target": {"type": "string"},
+                "evaluate": {"type": "object"},
+                "timeout_seconds": {"type": "integer"},
+                "wait_seconds": {"type": "integer"},
+                "idempotency_key": {"type": "string"},
+                "input": {"type": "object"}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+/// Dispatch one `tools/call`.
+pub(crate) async fn call(ctx: &Context, name: &str, args: &Value) -> Result<Value, AdapterError> {
+    let map = args
+        .as_object()
+        .ok_or_else(|| AdapterError::invalid_argument("arguments must be a JSON object"))?;
+    match name {
+        "workspace_open" => workspace_open(ctx, map).await,
+        "workspace_use" => workspace_use(ctx, map).await,
+        "workspace_import" => workspace_import(ctx, map).await,
+        "workspace_status" => workspace_status(ctx, map).await,
+        "workspace_list" => workspace_list(ctx, map).await,
+        "workspace_delete" => workspace_delete(ctx, map).await,
+        "workspace_restore" => workspace_restore(ctx, map).await,
+        "workspace_diff" => workspace_diff(ctx, map).await,
+        "list_files" => list_files(ctx, map).await,
+        "grep" => grep(ctx, map).await,
+        "read_file" => read_file(ctx, map).await,
+        "symbols" => symbols(ctx, map).await,
+        "write" => write_file(ctx, map).await,
+        "edit" => edit_file(ctx, map).await,
+        "apply" => apply_ops(ctx, map).await,
+        "patch" => patch_file(ctx, map).await,
+        "move" => move_file(ctx, map).await,
+        "delete" => delete_file(ctx, map).await,
+        "job_submit" => job_submit(ctx, map).await,
+        "job_wait" => job_wait(ctx, map).await,
+        "job_status" => job_status(ctx, map).await,
+        "job_events" => job_events(ctx, map).await,
+        "job_cancel" => job_cancel(ctx, map).await,
+        "run_check" => run_gate(ctx, "check", map).await,
+        "run_test" => run_gate(ctx, "test", map).await,
+        "run_lint" => run_gate(ctx, "lint", map).await,
+        "run_build" => run_gate(ctx, "build", map).await,
+        "run_format" => run_gate(ctx, "format", map).await,
+        "run_lock" => run_gate(ctx, "lock", map).await,
+        "run_evaluate" => run_gate(ctx, "evaluate", map).await,
+        "run_scan" => run_gate(ctx, "scan", map).await,
+        "run_analyze" => run_gate(ctx, "analyze", map).await,
+        "run_upgrade" => run_upgrade(ctx, map).await,
+        "run_report" => run_report(ctx, map).await,
+        "job_apply_files" => job_apply_files(ctx, map).await,
+        "deliver" => deliver(ctx, map).await,
+        "create_repo" => create_repo(ctx, map).await,
+        other => Err(AdapterError::unsupported(format!("unknown tool {other:?}"))),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Argument helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn check_keys(map: &Map<String, Value>, allowed: &[&str]) -> Result<(), AdapterError> {
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(AdapterError::invalid_argument(format!(
+                "unknown argument {key:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn opt_str<'a>(map: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, AdapterError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(AdapterError::invalid_argument(format!(
+            "{key} must be a string"
+        ))),
+    }
+}
+
+fn req_str<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str, AdapterError> {
+    opt_str(map, key)?
+        .ok_or_else(|| AdapterError::invalid_argument(format!("missing required argument {key}")))
+}
+
+fn req_nonempty<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str, AdapterError> {
+    let value = req_str(map, key)?;
+    if value.is_empty() {
+        return Err(AdapterError::invalid_argument(format!(
+            "{key} must not be empty"
+        )));
+    }
+    Ok(value)
+}
+
+fn opt_i64(map: &Map<String, Value>, key: &str) -> Result<Option<i64>, AdapterError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| AdapterError::invalid_argument(format!("{key} must be an integer"))),
+    }
+}
+
+fn opt_u64(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, AdapterError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+            AdapterError::invalid_argument(format!("{key} must be a non-negative integer"))
+        }),
+    }
+}
+
+fn opt_bool(map: &Map<String, Value>, key: &str) -> Result<Option<bool>, AdapterError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(AdapterError::invalid_argument(format!(
+            "{key} must be a boolean"
+        ))),
+    }
+}
+
+fn opt_str_array(map: &Map<String, Value>, key: &str) -> Result<Option<Vec<String>>, AdapterError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(AdapterError::invalid_argument(format!(
+                        "{key} must be an array of strings"
+                    )));
+                };
+                values.push(text.to_owned());
+            }
+            Ok(Some(values))
+        }
+        Some(_) => Err(AdapterError::invalid_argument(format!(
+            "{key} must be an array of strings"
+        ))),
+    }
+}
+
+fn insert_opt(body: &mut Map<String, Value>, key: &str, value: Option<Value>) {
+    if let Some(value) = value
+        && !value.is_null()
+    {
+        body.insert(key.to_owned(), value);
+    }
+}
+
+fn insert_str(body: &mut Map<String, Value>, key: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        body.insert(key.to_owned(), json!(value));
+    }
+}
+
+fn insert_str_array(body: &mut Map<String, Value>, key: &str, values: Option<&[String]>) {
+    if let Some(values) = values
+        && !values.is_empty()
+    {
+        body.insert(key.to_owned(), json!(values));
+    }
+}
+
+fn validate_alias(alias: &str) -> Result<(), AdapterError> {
+    let valid = !alias.is_empty()
+        && alias.len() <= 64
+        && alias
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if !valid {
+        return Err(AdapterError::invalid_argument(
+            "alias must be 1..=64 characters of [A-Za-z0-9._-]",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_idempotency_key(key: &str) -> Result<(), AdapterError> {
+    let valid = !key.is_empty()
+        && key.len() <= 200
+        && key.bytes().all(|byte| (0x21..=0x7e).contains(&byte));
+    if !valid {
+        return Err(AdapterError::invalid_argument(
+            "idempotency_key must be 1..=200 printable ASCII bytes without spaces",
+        ));
+    }
+    Ok(())
+}
+
+fn idempotency_key(
+    provided: Option<&str>,
+    tenant: &str,
+    action: &str,
+    payload: &Value,
+) -> Result<String, AdapterError> {
+    if let Some(key) = provided {
+        validate_idempotency_key(key)?;
+        return Ok(key.to_owned());
+    }
+    let material = json!({"tenant": tenant, "action": action, "payload": payload});
+    let wire = serde_json::to_string(&material).unwrap_or_default();
+    let digest = workspace::sha256_hex(wire.as_bytes());
+    Ok(format!("mcp-{}", &digest[..40]))
+}
+
+fn opt_timeout(map: &Map<String, Value>) -> Result<Option<u32>, AdapterError> {
+    match opt_u64(map, "timeout_seconds")? {
+        None => Ok(None),
+        Some(value) => u32::try_from(value)
+            .map(Some)
+            .map_err(|_| AdapterError::invalid_argument("timeout_seconds is out of range")),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Workspace resolution and revision pinning
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn resolve_token_in(snapshot: &Snapshot, token: &str) -> Result<String, AdapterError> {
+    if let Some(id) = snapshot.aliases.get(token) {
+        if snapshot.deleted.contains(id) {
+            return Err(AdapterError::not_found(format!("workspace {token}")));
+        }
+        return Ok(id.clone());
+    }
+    if snapshot.deleted.contains(token) {
+        return Err(AdapterError::not_found(format!("workspace {token}")));
+    }
+    Ok(token.to_owned())
+}
+
+fn resolve_workspace_id(ctx: &Context, map: &Map<String, Value>) -> Result<String, AdapterError> {
+    let snapshot = ctx.journal.load()?;
+    match opt_str(map, "workspace")? {
+        Some(token) => {
+            if token.is_empty() {
+                return Err(AdapterError::invalid_argument(
+                    "workspace must not be empty",
+                ));
+            }
+            resolve_token_in(&snapshot, token)
+        }
+        None => snapshot.current.ok_or_else(|| {
+            AdapterError::invalid_argument(
+                "no current workspace; call workspace_open or workspace_use",
+            )
+        }),
+    }
+}
+
+async fn pinned_revision(
+    ctx: &Context,
+    workspace_id: &str,
+    explicit: Option<i64>,
+) -> Result<i64, AdapterError> {
+    if let Some(revision) = explicit {
+        return Ok(revision);
+    }
+    if let Some(revision) = ctx.journal.load()?.revisions.get(workspace_id).copied() {
+        return Ok(revision);
+    }
+    let status = ctx
+        .http
+        .post("/api/workspaces/status", &json!({"id": workspace_id}), None)
+        .await?;
+    let revision = status
+        .get("revision")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| {
+            AdapterError::infra_transient("workspace status response has no revision")
+                .with_retryable(false)
+        })?;
+    ctx.journal.record_revision(workspace_id, revision)?;
+    Ok(revision)
+}
+
+fn record_revision(
+    ctx: &Context,
+    workspace_id: &str,
+    response: &Value,
+) -> Result<(), AdapterError> {
+    if let Some(revision) = response.get("revision").and_then(Value::as_i64) {
+        ctx.journal.record_revision(workspace_id, revision)?;
+    }
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Workspace tools
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn validate_from_map(from: &Value, allowed_kinds: &[&str]) -> Result<(), AdapterError> {
+    let Some(object) = from.as_object() else {
+        return Err(AdapterError::invalid_argument(
+            "from must be a JSON object with a kind",
+        ));
+    };
+    let Some(kind) = object.get("kind").and_then(Value::as_str) else {
+        return Err(AdapterError::invalid_argument("from.kind is required"));
+    };
+    if !allowed_kinds.contains(&kind) {
+        return Err(AdapterError::invalid_argument(format!(
+            "from.kind {kind:?} is not one of {allowed_kinds:?}"
+        )));
+    }
+    Ok(())
+}
+
+async fn workspace_open(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["from", "name", "alias", "idempotency_key"])?;
+    let from = map
+        .get("from")
+        .cloned()
+        .unwrap_or_else(|| json!({"kind": "empty"}));
+    validate_from_map(&from, &["empty", "upload", "git"])?;
+    let alias = opt_str(map, "alias")?;
+    if let Some(alias) = alias {
+        validate_alias(alias)?;
+    }
+    let name = opt_str(map, "name")?;
+    let mut body = Map::new();
+    body.insert("from".to_owned(), from);
+    insert_str(&mut body, "name", name);
+    let payload = Value::Object(body.clone());
+    let key = idempotency_key(
+        opt_str(map, "idempotency_key")?,
+        &ctx.tenant,
+        "workspace.open",
+        &payload,
+    )?;
+    ctx.journal
+        .record_idempotency(&key, "workspace.open", None, None)?;
+    let response = ctx
+        .http
+        .post("/api/workspaces", &payload, Some(&key))
+        .await?;
+    let id = response
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            AdapterError::infra_transient("workspace create response has no id")
+                .with_retryable(false)
+        })?
+        .to_owned();
+    if let Some(alias) = alias {
+        ctx.journal.record_alias(alias, &id)?;
+    }
+    ctx.journal.set_current(&id)?;
+    record_revision(ctx, &id, &response)?;
+    Ok(response)
+}
+
+async fn workspace_use(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["workspace"])?;
+    let token = req_nonempty(map, "workspace")?;
+    let snapshot = ctx.journal.load()?;
+    let id = resolve_token_in(&snapshot, token)?;
+    let response = ctx
+        .http
+        .post("/api/workspaces/status", &json!({"id": id}), None)
+        .await?;
+    ctx.journal.set_current(&id)?;
+    record_revision(ctx, &id, &response)?;
+    Ok(response)
+}
+
+async fn workspace_import(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &[
+            "workspace",
+            "from",
+            "prefix",
+            "include",
+            "exclude",
+            "replace",
+            "expected_revision",
+            "idempotency_key",
+        ],
+    )?;
+    let id = resolve_workspace_id(ctx, map)?;
+    let from = map
+        .get("from")
+        .cloned()
+        .ok_or_else(|| AdapterError::invalid_argument("missing required argument from"))?;
+    validate_from_map(&from, &["upload", "git"])?;
+    let explicit = opt_i64(map, "expected_revision")?;
+    let revision = pinned_revision(ctx, &id, explicit).await?;
+    let mut body = Map::new();
+    body.insert("id".to_owned(), json!(id));
+    body.insert("from".to_owned(), from);
+    body.insert("expected_revision".to_owned(), json!(revision));
+    insert_str(&mut body, "prefix", opt_str(map, "prefix")?);
+    let include = opt_str_array(map, "include")?;
+    let exclude = opt_str_array(map, "exclude")?;
+    insert_str_array(&mut body, "include", include.as_deref());
+    insert_str_array(&mut body, "exclude", exclude.as_deref());
+    insert_opt(
+        &mut body,
+        "replace",
+        opt_bool(map, "replace")?.map(Value::Bool),
+    );
+    let payload = Value::Object(body);
+    let key = idempotency_key(
+        opt_str(map, "idempotency_key")?,
+        &ctx.tenant,
+        "workspace.import",
+        &payload,
+    )?;
+    ctx.journal
+        .record_idempotency(&key, "workspace.import", Some(&id), None)?;
+    let response = ctx
+        .http
+        .post("/api/workspaces/import", &payload, Some(&key))
+        .await?;
+    record_revision(ctx, &id, &response)?;
+    Ok(response)
+}
+
+async fn workspace_status(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["workspace"])?;
+    let id = resolve_workspace_id(ctx, map)?;
+    let response = ctx
+        .http
+        .post("/api/workspaces/status", &json!({"id": id}), None)
+        .await?;
+    record_revision(ctx, &id, &response)?;
+    Ok(response)
+}
+
+async fn workspace_list(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["limit", "after"])?;
+    let mut body = Map::new();
+    insert_opt(&mut body, "limit", opt_u64(map, "limit")?.map(Value::from));
+    insert_str(&mut body, "after", opt_str(map, "after")?);
+    ctx.http
+        .post("/api/workspaces/list", &Value::Object(body), None)
+        .await
+}
+
+async fn workspace_delete(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["workspace", "idempotency_key"])?;
+    let id = resolve_workspace_id(ctx, map)?;
+    let payload = json!({"id": id});
+    let key = idempotency_key(
+        opt_str(map, "idempotency_key")?,
+        &ctx.tenant,
+        "workspace.delete",
+        &payload,
+    )?;
+    ctx.journal
+        .record_idempotency(&key, "workspace.delete", Some(&id), None)?;
+    let response = ctx
+        .http
+        .post("/api/workspaces/delete", &payload, Some(&key))
+        .await?;
+    ctx.journal.record_delete(&id)?;
+    Ok(response)
+}
+
+async fn workspace_restore(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &["workspace", "paths", "expected_revision", "idempotency_key"],
+    )?;
+    let id = resolve_workspace_id(ctx, map)?;
+    let explicit = opt_i64(map, "expected_revision")?;
+    let revision = pinned_revision(ctx, &id, explicit).await?;
+    let mut body = Map::new();
+    body.insert("id".to_owned(), json!(id));
+    body.insert("expected_revision".to_owned(), json!(revision));
+    let paths = opt_str_array(map, "paths")?;
+    insert_str_array(&mut body, "paths", paths.as_deref());
+    let payload = Value::Object(body);
+    let key = idempotency_key(
+        opt_str(map, "idempotency_key")?,
+        &ctx.tenant,
+        "workspace.restore",
+        &payload,
+    )?;
+    ctx.journal
+        .record_idempotency(&key, "workspace.restore", Some(&id), None)?;
+    let response = ctx
+        .http
+        .post("/api/workspaces/restore", &payload, Some(&key))
+        .await?;
+    record_revision(ctx, &id, &response)?;
+    Ok(response)
+}
+
+async fn workspace_diff(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["workspace", "paths"])?;
+    let id = resolve_workspace_id(ctx, map)?;
+    let mut body = Map::new();
+    body.insert("id".to_owned(), json!(id));
+    let paths = opt_str_array(map, "paths")?;
+    insert_str_array(&mut body, "paths", paths.as_deref());
+    ctx.http
+        .post("/api/workspaces/diff", &Value::Object(body), None)
+        .await
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// File read/search/symbol tools
+// ─────────────────────────────────────────────────────────────────────────────
+
+async fn list_files(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &[
+            "workspace",
+            "prefix",
+            "include",
+            "exclude",
+            "after",
+            "limit",
+        ],
+    )?;
+    let id = resolve_workspace_id(ctx, map)?;
+    let mut body = Map::new();
+    body.insert("id".to_owned(), json!(id));
+    insert_str(&mut body, "prefix", opt_str(map, "prefix")?);
+    let include = opt_str_array(map, "include")?;
+    let exclude = opt_str_array(map, "exclude")?;
+    insert_str_array(&mut body, "include", include.as_deref());
+    insert_str_array(&mut body, "exclude", exclude.as_deref());
+    insert_str(&mut body, "after", opt_str(map, "after")?);
+    insert_opt(&mut body, "limit", opt_u64(map, "limit")?.map(Value::from));
+    ctx.http
+        .post("/api/workspaces/tree", &Value::Object(body), None)
+        .await
+}
+
+async fn grep(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &[
+            "workspace",
+            "pattern",
+            "regex",
+            "case_sensitive",
+            "path_prefix",
+            "include",
+            "exclude",
+            "context_lines",
+            "max_results",
+        ],
+    )?;
+    let id = resolve_workspace_id(ctx, map)?;
+    let pattern = req_str(map, "pattern")?;
+    let mut body = Map::new();
+    body.insert("id".to_owned(), json!(id));
+    body.insert("pattern".to_owned(), json!(pattern));
+    for key in ["regex", "case_sensitive"] {
+        insert_opt(&mut body, key, opt_bool(map, key)?.map(Value::Bool));
+    }
+    insert_str(&mut body, "path_prefix", opt_str(map, "path_prefix")?);
+    let include = opt_str_array(map, "include")?;
+    let exclude = opt_str_array(map, "exclude")?;
+    insert_str_array(&mut body, "include", include.as_deref());
+    insert_str_array(&mut body, "exclude", exclude.as_deref());
+    for key in ["context_lines", "max_results"] {
+        insert_opt(&mut body, key, opt_u64(map, key)?.map(Value::from));
+    }
+    ctx.http
+        .post("/api/workspaces/search", &Value::Object(body), None)
+        .await
+}
+
+async fn read_file(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &["workspace", "path", "paths", "start_line", "end_line"],
+    )?;
+    let id = resolve_workspace_id(ctx, map)?;
+    let path = opt_str(map, "path")?;
+    let paths = opt_str_array(map, "paths")?;
+    if path.is_none() && paths.as_ref().is_none_or(|items| items.is_empty()) {
+        return Err(AdapterError::invalid_argument(
+            "read_file needs path or paths",
+        ));
+    }
+    let mut body = Map::new();
+    body.insert("id".to_owned(), json!(id));
+    insert_str(&mut body, "path", path);
+    insert_str_array(&mut body, "paths", paths.as_deref());
+    for key in ["start_line", "end_line"] {
+        insert_opt(&mut body, key, opt_u64(map, key)?.map(Value::from));
+    }
+    ctx.http
+        .post("/api/workspaces/read", &Value::Object(body), None)
+        .await
+}
+
+async fn symbols(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &[
+            "workspace",
+            "path",
+            "paths",
+            "path_prefix",
+            "include",
+            "exclude",
+        ],
+    )?;
+    let id = resolve_workspace_id(ctx, map)?;
+    let mut body = Map::new();
+    body.insert("id".to_owned(), json!(id));
+    insert_str(&mut body, "path", opt_str(map, "path")?);
+    let paths = opt_str_array(map, "paths")?;
+    insert_str_array(&mut body, "paths", paths.as_deref());
+    insert_str(&mut body, "path_prefix", opt_str(map, "path_prefix")?);
+    let include = opt_str_array(map, "include")?;
+    let exclude = opt_str_array(map, "exclude")?;
+    insert_str_array(&mut body, "include", include.as_deref());
+    insert_str_array(&mut body, "exclude", exclude.as_deref());
+    ctx.http
+        .post("/api/workspaces/symbols", &Value::Object(body), None)
+        .await
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// File mutation tools
+// ─────────────────────────────────────────────────────────────────────────────
+
+async fn apply_operations(
+    ctx: &Context,
+    map: &Map<String, Value>,
+    ops: Vec<Value>,
+    action: &str,
+) -> Result<Value, AdapterError> {
+    let id = resolve_workspace_id(ctx, map)?;
+    let explicit = opt_i64(map, "expected_revision")?;
+    let revision = pinned_revision(ctx, &id, explicit).await?;
+    let payload = json!({
+        "id": id,
+        "expected_revision": revision,
+        "ops": ops
+    });
+    let key = idempotency_key(
+        opt_str(map, "idempotency_key")?,
+        &ctx.tenant,
+        action,
+        &payload,
+    )?;
+    ctx.journal
+        .record_idempotency(&key, action, Some(&id), None)?;
+    let response = ctx
+        .http
+        .post("/api/workspaces/apply", &payload, Some(&key))
+        .await?;
+    record_revision(ctx, &id, &response)?;
+    Ok(response)
+}
+
+async fn write_file(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &[
+            "workspace",
+            "path",
+            "text",
+            "base64",
+            "encoding",
+            "executable",
+            "expected_revision",
+            "idempotency_key",
+        ],
+    )?;
+    let path = req_nonempty(map, "path")?;
+    let mut op = Map::new();
+    op.insert("op".to_owned(), json!("write"));
+    op.insert("path".to_owned(), json!(path));
+    insert_str(&mut op, "text", opt_str(map, "text")?);
+    insert_str(&mut op, "base64", opt_str(map, "base64")?);
+    insert_str(&mut op, "encoding", opt_str(map, "encoding")?);
+    insert_opt(
+        &mut op,
+        "executable",
+        opt_bool(map, "executable")?.map(Value::Bool),
+    );
+    apply_operations(ctx, map, vec![Value::Object(op)], "workspace.write").await
+}
+
+async fn edit_file(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &[
+            "workspace",
+            "path",
+            "old_text",
+            "new_text",
+            "replace_all",
+            "expected_revision",
+            "idempotency_key",
+        ],
+    )?;
+    let path = req_nonempty(map, "path")?;
+    let old_text = req_str(map, "old_text")?;
+    let new_text = req_str(map, "new_text")?;
+    let mut op = Map::new();
+    op.insert("op".to_owned(), json!("edit"));
+    op.insert("path".to_owned(), json!(path));
+    op.insert("old_text".to_owned(), json!(old_text));
+    op.insert("new_text".to_owned(), json!(new_text));
+    insert_opt(
+        &mut op,
+        "replace_all",
+        opt_bool(map, "replace_all")?.map(Value::Bool),
+    );
+    apply_operations(ctx, map, vec![Value::Object(op)], "workspace.edit").await
+}
+
+async fn apply_ops(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &["workspace", "ops", "expected_revision", "idempotency_key"],
+    )?;
+    let Some(Value::Array(ops)) = map.get("ops") else {
+        return Err(AdapterError::invalid_argument(
+            "ops must be a non-empty array of edit operations",
+        ));
+    };
+    if ops.is_empty() {
+        return Err(AdapterError::invalid_argument(
+            "ops must be a non-empty array of edit operations",
+        ));
+    }
+    if ops.iter().any(|op| !op.is_object()) {
+        return Err(AdapterError::invalid_argument(
+            "every entry in ops must be an edit operation object",
+        ));
+    }
+    apply_operations(ctx, map, ops.clone(), "workspace.apply").await
+}
+
+async fn patch_file(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &[
+            "workspace",
+            "path",
+            "diff",
+            "expected_revision",
+            "idempotency_key",
+        ],
+    )?;
+    let path = req_nonempty(map, "path")?;
+    let diff = req_str(map, "diff")?;
+    let op = json!({"op": "patch", "path": path, "diff": diff});
+    apply_operations(ctx, map, vec![op], "workspace.patch").await
+}
+
+async fn move_file(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &[
+            "workspace",
+            "from",
+            "to",
+            "expected_revision",
+            "idempotency_key",
+        ],
+    )?;
+    let from = req_nonempty(map, "from")?;
+    let to = req_nonempty(map, "to")?;
+    let op = json!({"op": "move", "from": from, "to": to});
+    apply_operations(ctx, map, vec![op], "workspace.move").await
+}
+
+async fn delete_file(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &["workspace", "path", "expected_revision", "idempotency_key"],
+    )?;
+    let path = req_nonempty(map, "path")?;
+    let op = json!({"op": "delete", "path": path});
+    apply_operations(ctx, map, vec![op], "workspace.delete_file").await
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Jobs
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn resolve_input_aliases(snapshot: &Snapshot, input: &mut Value) -> Result<(), AdapterError> {
+    if let Some(source) = input.get_mut("source")
+        && source.get("kind").and_then(Value::as_str) == Some("workspace")
+        && let Some(id) = source.get("id").and_then(Value::as_str).map(str::to_owned)
+    {
+        let resolved = resolve_token_in(snapshot, &id)?;
+        if let Some(object) = source.as_object_mut() {
+            object.insert("id".to_owned(), json!(resolved));
+        }
+    }
+    if let Some(sources) = input.get_mut("sources").and_then(Value::as_array_mut) {
+        for named in sources {
+            if let Some(source) = named.get_mut("source")
+                && source.get("kind").and_then(Value::as_str) == Some("workspace")
+                && let Some(id) = source.get("id").and_then(Value::as_str).map(str::to_owned)
+            {
+                let resolved = resolve_token_in(snapshot, &id)?;
+                if let Some(object) = source.as_object_mut() {
+                    object.insert("id".to_owned(), json!(resolved));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn workspace_binding(input: &Value) -> Option<String> {
+    if input.pointer("/source/kind").and_then(Value::as_str) == Some("workspace") {
+        return input
+            .pointer("/source/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    let sources = input.get("sources").and_then(Value::as_array)?;
+    if sources.is_empty() {
+        return None;
+    }
+    let target = if input.get("evaluate").is_some() {
+        input
+            .pointer("/evaluate/target")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                sources
+                    .iter()
+                    .any(|source| source.get("name").and_then(Value::as_str) == Some("target"))
+                    .then(|| "target".to_owned())
+            })
+            .or_else(|| {
+                (sources.len() == 1).then(|| {
+                    sources[0]
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+            })
+    } else if sources.len() == 1 {
+        sources[0]
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        None
+    }?;
+    let named = sources
+        .iter()
+        .find(|source| source.get("name").and_then(Value::as_str) == Some(target.as_str()))?;
+    if named.pointer("/source/kind").and_then(Value::as_str) == Some("workspace") {
+        named
+            .pointer("/source/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        None
+    }
+}
+
+fn validate_job_kind(kind: &str) -> Result<(), AdapterError> {
+    if UNSUPPORTED_KINDS.contains(&kind) {
+        return Err(AdapterError::unsupported(format!(
+            "job kind {kind} is not implemented by the coding service"
+        )));
+    }
+    if !JOB_KINDS.contains(&kind) {
+        return Err(AdapterError::invalid_argument(format!(
+            "unknown job kind {kind:?}"
+        )));
+    }
+    Ok(())
+}
+
+async fn submit_job(
+    ctx: &Context,
+    kind: &str,
+    mut input: Value,
+    timeout_seconds: Option<u32>,
+    provided_key: Option<&str>,
+) -> Result<Value, AdapterError> {
+    validate_job_kind(kind)?;
+    if !input.is_object() {
+        return Err(AdapterError::invalid_argument(
+            "job input must be a JSON object",
+        ));
+    }
+    let snapshot = ctx.journal.load()?;
+    resolve_input_aliases(&snapshot, &mut input)?;
+    let binding = workspace_binding(&input);
+    let mut job_snapshot: Option<(String, i64)> = None;
+    if let Some(workspace_id) = binding {
+        let explicit = input
+            .pointer("/evaluate/expected_revision")
+            .and_then(Value::as_i64);
+        let revision = pinned_revision(ctx, &workspace_id, explicit).await?;
+        if kind == "evaluate"
+            && let Some(evaluate) = input.get_mut("evaluate").and_then(Value::as_object_mut)
+            && !evaluate.contains_key("expected_revision")
+        {
+            evaluate.insert("expected_revision".to_owned(), json!(revision));
+        }
+        job_snapshot = Some((workspace_id, revision));
+    }
+    let fingerprint = json!({
+        "kind": kind,
+        "input": input,
+        "timeout_seconds": timeout_seconds
+    });
+    let key = idempotency_key(provided_key, &ctx.tenant, "job.submit", &fingerprint)?;
+    let mut body = Map::new();
+    body.insert("kind".to_owned(), json!(kind));
+    body.insert("input".to_owned(), input);
+    body.insert("idempotency_key".to_owned(), json!(key));
+    insert_opt(
+        &mut body,
+        "timeout_seconds",
+        timeout_seconds.map(Value::from),
+    );
+    ctx.journal.record_idempotency(
+        &key,
+        "job.submit",
+        job_snapshot
+            .as_ref()
+            .map(|(workspace_id, _)| workspace_id.as_str()),
+        None,
+    )?;
+    let response = ctx
+        .http
+        .post("/api/jobs", &Value::Object(body), None)
+        .await?;
+    let job_id = response
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            AdapterError::infra_transient("job create response has no id").with_retryable(false)
+        })?
+        .to_owned();
+    ctx.journal.record_job(
+        &job_id,
+        kind,
+        job_snapshot
+            .as_ref()
+            .map(|(workspace_id, _)| workspace_id.as_str()),
+        job_snapshot.as_ref().map(|(_, revision)| *revision),
+        Some(&key),
+    )?;
+    Ok(response)
+}
+
+async fn job_submit(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &[
+            "kind",
+            "input",
+            "workspace",
+            "timeout_seconds",
+            "idempotency_key",
+        ],
+    )?;
+    let kind = req_nonempty(map, "kind")?;
+    let mut input = map.get("input").cloned().unwrap_or_else(|| json!({}));
+    if !input.is_object() {
+        return Err(AdapterError::invalid_argument(
+            "input must be a JSON object",
+        ));
+    }
+    if map.contains_key("workspace")
+        && input.get("source").is_none()
+        && input.get("sources").is_none()
+        && JOB_KINDS.contains(&kind)
+        && !matches!(
+            kind,
+            "repo_create" | "image_scan" | "repo_tree" | "repo_file"
+        )
+    {
+        let id = resolve_workspace_id(ctx, map)?;
+        if let Some(object) = input.as_object_mut() {
+            object.insert("source".to_owned(), json!({"kind": "workspace", "id": id}));
+        }
+    }
+    let timeout = opt_timeout(map)?;
+    submit_job(ctx, kind, input, timeout, opt_str(map, "idempotency_key")?).await
+}
+
+fn is_terminal_status(status: &str) -> bool {
+    matches!(
+        status,
+        "succeeded" | "failed" | "cancelled" | "unsupported" | "timed_out"
+    )
+}
+
+async fn wait_for_job(
+    ctx: &Context,
+    job_id: &str,
+    wait_seconds: u64,
+) -> Result<(Value, bool), AdapterError> {
+    let wait = wait_seconds.min(MAX_WAIT_SECONDS);
+    let deadline = Instant::now() + Duration::from_secs(wait);
+    let mut polls = 0u32;
+    loop {
+        polls = polls.saturating_add(1);
+        let job = ctx
+            .http
+            .post("/api/jobs/status", &json!({"id": job_id}), None)
+            .await?;
+        let status = job.get("status").and_then(Value::as_str).ok_or_else(|| {
+            AdapterError::infra_transient("job status response has no status").with_retryable(false)
+        })?;
+        if is_terminal_status(status) {
+            return Ok((job, false));
+        }
+        let now = Instant::now();
+        if wait == 0 || now >= deadline || polls >= MAX_POLLS {
+            return Ok((job, true));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let sleep_for = ctx.poll_interval.min(remaining);
+        if sleep_for.is_zero() {
+            return Ok((job, true));
+        }
+        tokio::time::sleep(sleep_for).await;
+    }
+}
+
+fn mark_wait_timed_out(mut job: Value) -> Value {
+    if let Some(object) = job.as_object_mut() {
+        object.insert("wait_timed_out".to_owned(), json!(true));
+        job
+    } else {
+        json!({"job": job, "wait_timed_out": true})
+    }
+}
+
+fn job_message(job: &Value, fallback: &str) -> String {
+    for pointer in ["/error/message", "/result/error/message"] {
+        if let Some(message) = job.pointer(pointer).and_then(Value::as_str)
+            && !message.is_empty()
+        {
+            return message.to_owned();
+        }
+    }
+    if let Some(checks) = job.pointer("/result/checks").and_then(Value::as_array) {
+        for check in checks {
+            let status = check.get("status").and_then(Value::as_str).unwrap_or("");
+            if !matches!(status, "" | "passed" | "succeeded") {
+                let name = check.get("name").and_then(Value::as_str).unwrap_or("check");
+                return format!("check {name} {status}");
+            }
+        }
+    }
+    fallback.to_owned()
+}
+
+fn verdict(job: &Value) -> Result<(), AdapterError> {
+    let status = job
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let details = json!({"job": job});
+    match status {
+        "succeeded" => Ok(()),
+        "unsupported" => Err(
+            AdapterError::unsupported(job_message(job, "job unsupported")).with_details(details),
+        ),
+        "failed" => {
+            let result_status = job.pointer("/result/status").and_then(Value::as_str);
+            let error_code = job.pointer("/error/code").and_then(Value::as_str);
+            if matches!(result_status, Some("unsupported" | "invalid_spec"))
+                || matches!(
+                    error_code,
+                    Some("invalid_job_spec" | "sandbox_not_configured" | "unsupported_job_kind")
+                )
+            {
+                return Err(
+                    AdapterError::unsupported(job_message(job, "job unsupported"))
+                        .with_details(details),
+                );
+            }
+            let checks_ran = job
+                .pointer("/result/checks")
+                .and_then(Value::as_array)
+                .is_some_and(|checks| !checks.is_empty());
+            let result_error = job
+                .pointer("/result/error")
+                .is_some_and(|error| !error.is_null());
+            if result_status == Some("failed") && checks_ran && !result_error {
+                Err(AdapterError::code_failed(job_message(job, "check failed"))
+                    .with_details(details))
+            } else if error_code == Some("cancelled") {
+                Err(
+                    AdapterError::infra_transient(job_message(job, "job was cancelled"))
+                        .with_retryable(false)
+                        .with_details(details),
+                )
+            } else {
+                Err(
+                    AdapterError::infra_transient(job_message(job, "job failed"))
+                        .with_retryable(true)
+                        .with_details(details),
+                )
+            }
+        }
+        "timed_out" => Err(
+            AdapterError::infra_transient(job_message(job, "job timed out"))
+                .with_retryable(true)
+                .with_details(details),
+        ),
+        "cancelled" => Err(
+            AdapterError::infra_transient(job_message(job, "job cancelled"))
+                .with_retryable(false)
+                .with_details(details),
+        ),
+        other => Err(
+            AdapterError::infra_transient(format!("unexpected job status {other}"))
+                .with_retryable(false)
+                .with_details(details),
+        ),
+    }
+}
+
+async fn finish_wait(
+    ctx: &Context,
+    job_response: &Value,
+    wait_seconds: u64,
+) -> Result<Value, AdapterError> {
+    let job_id = job_response
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            AdapterError::infra_transient("job response has no id").with_retryable(false)
+        })?;
+    let (job, timed_out) = wait_for_job(ctx, job_id, wait_seconds).await?;
+    if timed_out {
+        return Ok(mark_wait_timed_out(job));
+    }
+    verdict(&job)?;
+    Ok(job)
+}
+
+async fn job_wait(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["job", "wait_seconds"])?;
+    let job_id = req_nonempty(map, "job")?;
+    let wait_seconds = opt_u64(map, "wait_seconds")?.unwrap_or(MAX_WAIT_SECONDS);
+    let (job, timed_out) = wait_for_job(ctx, job_id, wait_seconds).await?;
+    if timed_out {
+        return Ok(mark_wait_timed_out(job));
+    }
+    verdict(&job)?;
+    Ok(job)
+}
+
+async fn job_status(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["job"])?;
+    let job_id = req_nonempty(map, "job")?;
+    ctx.http
+        .post("/api/jobs/status", &json!({"id": job_id}), None)
+        .await
+}
+
+async fn job_events(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["job", "after", "limit"])?;
+    let job_id = req_nonempty(map, "job")?;
+    let mut body = Map::new();
+    body.insert("id".to_owned(), json!(job_id));
+    insert_opt(&mut body, "after", opt_i64(map, "after")?.map(Value::from));
+    insert_opt(&mut body, "limit", opt_u64(map, "limit")?.map(Value::from));
+    ctx.http
+        .post("/api/jobs/events", &Value::Object(body), None)
+        .await
+}
+
+async fn job_cancel(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["job"])?;
+    let job_id = req_nonempty(map, "job")?;
+    ctx.http
+        .post("/api/jobs/cancel", &json!({"id": job_id}), None)
+        .await
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Run helpers, deliver, create_repo, job_apply_files
+// ─────────────────────────────────────────────────────────────────────────────
+
+const RUN_KEYS: &[&str] = &[
+    "workspace",
+    "source",
+    "sources",
+    "root",
+    "options",
+    "skip_doc_tests",
+    "test_filter",
+    "profile",
+    "changes",
+    "expected_revision",
+    "evaluate_kind",
+    "target",
+    "evaluate",
+    "apply",
+    "packages",
+    "upgrade",
+    "image",
+    "read",
+    "report",
+    "kind",
+    "timeout_seconds",
+    "wait_seconds",
+    "idempotency_key",
+    "input",
+];
+
+fn base_input(map: &Map<String, Value>) -> Result<Map<String, Value>, AdapterError> {
+    match map.get("input") {
+        None | Some(Value::Null) => Ok(Map::new()),
+        Some(Value::Object(object)) => Ok(object.clone()),
+        Some(_) => Err(AdapterError::invalid_argument(
+            "input must be a JSON object",
+        )),
+    }
+}
+
+fn insert_workspace_source(
+    ctx: &Context,
+    map: &Map<String, Value>,
+    input: &mut Map<String, Value>,
+    profile: Option<&str>,
+) -> Result<(), AdapterError> {
+    if input.contains_key("sources") {
+        return Ok(());
+    }
+    if let Some(source) = map.get("source") {
+        input.insert("source".to_owned(), source.clone());
+        return Ok(());
+    }
+    if map.get("sources").is_some() {
+        return Ok(());
+    }
+    let id = resolve_workspace_id(ctx, map)?;
+    let source = json!({"kind": "workspace", "id": id});
+    if let Some(root) = opt_str(map, "root")? {
+        let named_profile = profile.unwrap_or("rust");
+        input.insert(
+            "sources".to_owned(),
+            json!([{
+                "name": "target",
+                "profile": named_profile,
+                "source": source,
+                "root": root
+            }]),
+        );
+    } else {
+        input.insert("source".to_owned(), source);
+    }
+    Ok(())
+}
+
+fn apply_options(
+    map: &Map<String, Value>,
+    input: &mut Map<String, Value>,
+) -> Result<(), AdapterError> {
+    let mut options = match input.get("options") {
+        Some(Value::Object(object)) => object.clone(),
+        _ => Map::new(),
+    };
+    if let Some(Value::Object(extra)) = map.get("options") {
+        for (key, value) in extra {
+            options.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(skip) = opt_bool(map, "skip_doc_tests")? {
+        options.insert("skip_doc_tests".to_owned(), json!(skip));
+    }
+    if let Some(filter) = opt_str(map, "test_filter")? {
+        options.insert("test_filter".to_owned(), json!(filter));
+    }
+    if !options.is_empty() {
+        input.insert("options".to_owned(), Value::Object(options));
+    }
+    Ok(())
+}
+
+async fn run_gate(
+    ctx: &Context,
+    kind: &str,
+    map: &Map<String, Value>,
+) -> Result<Value, AdapterError> {
+    check_keys(map, RUN_KEYS)?;
+    let mut input = base_input(map)?;
+    let profile = opt_str(map, "profile")?;
+    insert_workspace_source(ctx, map, &mut input, profile)?;
+    if kind == "evaluate" {
+        let mut evaluate = match input.get("evaluate") {
+            Some(Value::Object(object)) => object.clone(),
+            _ => match map.get("evaluate") {
+                Some(Value::Object(object)) => object.clone(),
+                _ => Map::new(),
+            },
+        };
+        if let Some(changes) = map.get("changes")
+            && !changes.is_null()
+        {
+            if !changes.is_array() {
+                return Err(AdapterError::invalid_argument(
+                    "changes must be an array of edit operations",
+                ));
+            }
+            evaluate.insert("changes".to_owned(), changes.clone());
+        }
+        if let Some(revision) = opt_i64(map, "expected_revision")? {
+            evaluate.insert("expected_revision".to_owned(), json!(revision));
+        }
+        if let Some(plan) = opt_str(map, "evaluate_kind")? {
+            evaluate.insert("kind".to_owned(), json!(plan));
+        }
+        if let Some(target) = opt_str(map, "target")? {
+            evaluate.insert("target".to_owned(), json!(target));
+        }
+        if let Some(profile) = profile
+            && !input.contains_key("sources")
+        {
+            evaluate.insert("profile".to_owned(), json!(profile));
+        }
+        input.insert("evaluate".to_owned(), Value::Object(evaluate));
+        apply_options(map, &mut input)?;
+    } else {
+        if let Some(profile) = profile
+            && profile != "rust"
+        {
+            input.insert("profile".to_owned(), json!(profile));
+        }
+        apply_options(map, &mut input)?;
+    }
+    let timeout = opt_timeout(map)?;
+    let key = opt_str(map, "idempotency_key")?;
+    let response = submit_job(ctx, kind, Value::Object(input), timeout, key).await?;
+    let wait_seconds = opt_u64(map, "wait_seconds")?.unwrap_or(MAX_WAIT_SECONDS);
+    finish_wait(ctx, &response, wait_seconds).await
+}
+
+async fn run_upgrade(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, RUN_KEYS)?;
+    let mut input = base_input(map)?;
+    let profile = opt_str(map, "profile")?;
+    insert_workspace_source(ctx, map, &mut input, profile)?;
+    let mut upgrade = match input.get("upgrade") {
+        Some(Value::Object(object)) => object.clone(),
+        _ => match map.get("upgrade") {
+            Some(Value::Object(object)) => object.clone(),
+            _ => Map::new(),
+        },
+    };
+    if let Some(apply) = opt_bool(map, "apply")? {
+        upgrade.insert("apply".to_owned(), json!(apply));
+    }
+    if let Some(packages) = opt_str_array(map, "packages")? {
+        upgrade.insert("packages".to_owned(), json!(packages));
+    }
+    if !upgrade.is_empty() {
+        input.insert("upgrade".to_owned(), Value::Object(upgrade));
+    }
+    let timeout = opt_timeout(map)?;
+    let key = opt_str(map, "idempotency_key")?;
+    let response = submit_job(
+        ctx,
+        "dependency_upgrade",
+        Value::Object(input),
+        timeout,
+        key,
+    )
+    .await?;
+    let wait_seconds = opt_u64(map, "wait_seconds")?.unwrap_or(MAX_WAIT_SECONDS);
+    finish_wait(ctx, &response, wait_seconds).await
+}
+
+fn report_kind(report: &str) -> Result<&'static str, AdapterError> {
+    match report {
+        "crate_map" => Ok("crate_map"),
+        "sbom" => Ok("sbom"),
+        "image_scan" => Ok("image_scan"),
+        "dependency_upgrade" | "upgrade" => Ok("dependency_upgrade"),
+        "repo_tree" => Ok("repo_tree"),
+        "repo_file" => Ok("repo_file"),
+        "scan" => Ok("scan"),
+        "analyze" => Ok("analyze"),
+        other => Err(AdapterError::invalid_argument(format!(
+            "unknown report {other:?}; use crate_map, sbom, image_scan, dependency_upgrade, repo_tree, repo_file, scan or analyze"
+        ))),
+    }
+}
+
+async fn run_report(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, RUN_KEYS)?;
+    let report = opt_str(map, "report")?
+        .or(opt_str(map, "kind")?)
+        .ok_or_else(|| AdapterError::invalid_argument("run_report requires report or kind"))?;
+    let kind = report_kind(report)?;
+    let mut input = base_input(map)?;
+    match kind {
+        "image_scan" => {
+            if let Some(image) = opt_str(map, "image")? {
+                input.insert("image".to_owned(), json!(image));
+            }
+            if !input.contains_key("image") {
+                return Err(AdapterError::invalid_argument("image_scan requires image"));
+            }
+        }
+        "repo_tree" | "repo_file" => {
+            if let Some(read) = map.get("read")
+                && !read.is_null()
+            {
+                input.insert("read".to_owned(), read.clone());
+            }
+            if !input.contains_key("read") {
+                return Err(AdapterError::invalid_argument(
+                    "repo_tree/repo_file requires read",
+                ));
+            }
+        }
+        _ => {
+            let profile = opt_str(map, "profile")?;
+            insert_workspace_source(ctx, map, &mut input, profile)?;
+            if let Some(profile) = profile
+                && profile != "rust"
+            {
+                input.insert("profile".to_owned(), json!(profile));
+            }
+        }
+    }
+    let timeout = opt_timeout(map)?;
+    let key = opt_str(map, "idempotency_key")?;
+    let response = submit_job(ctx, kind, Value::Object(input), timeout, key).await?;
+    let wait_seconds = opt_u64(map, "wait_seconds")?.unwrap_or(MAX_WAIT_SECONDS);
+    finish_wait(ctx, &response, wait_seconds).await
+}
+
+#[allow(clippy::too_many_lines)] // reason: one linear delivery flow; argument mapping stays together.
+async fn deliver(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &[
+            "workspace",
+            "repo",
+            "title",
+            "body",
+            "base",
+            "branch",
+            "branch_prefix",
+            "commit_message",
+            "draft",
+            "include",
+            "exclude",
+            "mark_ready",
+            "timeout_seconds",
+            "wait_seconds",
+            "idempotency_key",
+        ],
+    )?;
+    let workspace_id = resolve_workspace_id(ctx, map)?;
+    let repo = req_nonempty(map, "repo")?;
+    let title = req_nonempty(map, "title")?;
+    let mut output = Map::new();
+    output.insert("repo".to_owned(), json!(repo));
+    output.insert("title".to_owned(), json!(title));
+    insert_str(&mut output, "body", opt_str(map, "body")?);
+    insert_str(&mut output, "base", opt_str(map, "base")?);
+    insert_str(&mut output, "branch", opt_str(map, "branch")?);
+    insert_str(&mut output, "branch_prefix", opt_str(map, "branch_prefix")?);
+    insert_str(
+        &mut output,
+        "commit_message",
+        opt_str(map, "commit_message")?,
+    );
+    insert_opt(
+        &mut output,
+        "draft",
+        opt_bool(map, "draft")?.map(Value::Bool),
+    );
+    insert_opt(
+        &mut output,
+        "mark_ready",
+        opt_bool(map, "mark_ready")?.map(Value::Bool),
+    );
+    let include = opt_str_array(map, "include")?;
+    let exclude = opt_str_array(map, "exclude")?;
+    insert_str_array(&mut output, "include", include.as_deref());
+    insert_str_array(&mut output, "exclude", exclude.as_deref());
+    let input = json!({
+        "source": {"kind": "workspace", "id": workspace_id},
+        "output": Value::Object(output)
+    });
+    let timeout = opt_timeout(map)?;
+    let key = opt_str(map, "idempotency_key")?;
+    let response = submit_job(ctx, "github_op", input, timeout, key).await?;
+    let wait_seconds = opt_u64(map, "wait_seconds")?.unwrap_or(MAX_WAIT_SECONDS);
+    finish_wait(ctx, &response, wait_seconds).await
+}
+
+async fn create_repo(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &[
+            "repo",
+            "private",
+            "description",
+            "timeout_seconds",
+            "wait_seconds",
+            "idempotency_key",
+        ],
+    )?;
+    let repo = req_nonempty(map, "repo")?;
+    let mut spec = Map::new();
+    spec.insert("repo".to_owned(), json!(repo));
+    insert_opt(
+        &mut spec,
+        "private",
+        opt_bool(map, "private")?.map(Value::Bool),
+    );
+    insert_str(&mut spec, "description", opt_str(map, "description")?);
+    let input = json!({"repo_create": Value::Object(spec)});
+    let timeout = opt_timeout(map)?;
+    let key = opt_str(map, "idempotency_key")?;
+    let response = submit_job(ctx, "repo_create", input, timeout, key).await?;
+    let wait_seconds = opt_u64(map, "wait_seconds")?.unwrap_or(MAX_WAIT_SECONDS);
+    finish_wait(ctx, &response, wait_seconds).await
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let index =
+        |value: u32| -> char { char::from(TABLE[usize::try_from(value & 0x3f).unwrap_or(0)]) };
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let first = u32::from(chunk.first().copied().unwrap_or(0));
+        let second = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let third = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (first << 16) | (second << 8) | third;
+        out.push(index(triple >> 18));
+        out.push(index(triple >> 12));
+        if chunk.len() > 1 {
+            out.push(index(triple >> 6));
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(index(triple));
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn decode_gzip_base64(path: &str, encoded: &str) -> Result<Vec<u8>, AdapterError> {
+    let compressed = workspace::base64_decode(encoded).map_err(|error| {
+        AdapterError::code_failed(format!("job result file {path}: invalid base64: {error}"))
+    })?;
+    let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+    let mut out = Vec::new();
+    let limit = u64::try_from(workspace::MAX_WORKSPACE_FILE_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    decoder
+        .by_ref()
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|error| {
+            AdapterError::code_failed(format!("job result file {path}: invalid gzip: {error}"))
+        })?;
+    if out.len() > workspace::MAX_WORKSPACE_FILE_BYTES {
+        return Err(AdapterError::limit(format!(
+            "job result file {path}: decoded payload is over the {}-byte cap",
+            workspace::MAX_WORKSPACE_FILE_BYTES
+        )));
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_lines)] // reason: one linear verified decode -> single atomic apply.
+async fn job_apply_files(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(
+        map,
+        &[
+            "job",
+            "workspace",
+            "expected_revision",
+            "wait_seconds",
+            "idempotency_key",
+        ],
+    )?;
+    let job_id = req_nonempty(map, "job")?;
+    let wait_seconds = opt_u64(map, "wait_seconds")?.unwrap_or(0);
+    let (job, timed_out) = wait_for_job(ctx, job_id, wait_seconds).await?;
+    if timed_out {
+        return Err(AdapterError::infra_transient(format!(
+            "job {job_id} is still not terminal; call job_wait first"
+        ))
+        .with_retryable(true)
+        .with_details(json!({"job": job})));
+    }
+    verdict(&job)?;
+    let snapshot = ctx.journal.load()?;
+    let record = snapshot.jobs.get(job_id).cloned().ok_or_else(|| {
+        AdapterError::stale_snapshot(format!(
+            "job {job_id} has no journal-recorded workspace revision; submit it through coding-mcp or pass a recorded revision"
+        ))
+    })?;
+    let recorded_workspace = record.workspace_id.ok_or_else(|| {
+        AdapterError::stale_snapshot(format!("job {job_id} has no recorded workspace snapshot"))
+    })?;
+    let recorded_revision = record.revision.ok_or_else(|| {
+        AdapterError::stale_snapshot(format!("job {job_id} has no recorded workspace revision"))
+    })?;
+    let workspace_id = match opt_str(map, "workspace")? {
+        Some(token) => resolve_token_in(&snapshot, token)?,
+        None => recorded_workspace.clone(),
+    };
+    if workspace_id != recorded_workspace {
+        return Err(AdapterError::stale_snapshot(format!(
+            "job {job_id} was recorded for workspace {recorded_workspace}, not {workspace_id}"
+        )));
+    }
+    if let Some(explicit) = opt_i64(map, "expected_revision")?
+        && explicit != recorded_revision
+    {
+        return Err(AdapterError::stale_snapshot(format!(
+            "expected_revision {explicit} differs from the recorded revision {recorded_revision}"
+        )));
+    }
+    if let Some(entries) = job.pointer("/result/workspaces").and_then(Value::as_array) {
+        for entry in entries {
+            if entry.get("id").and_then(Value::as_str) == Some(workspace_id.as_str())
+                && let Some(revision) = entry.get("revision").and_then(Value::as_i64)
+                && revision != recorded_revision
+            {
+                return Err(AdapterError::stale_snapshot(format!(
+                    "job {job_id} result is for revision {revision}, recorded {recorded_revision}"
+                )));
+            }
+        }
+    }
+    let Some(files) = job.pointer("/result/files").and_then(Value::as_array) else {
+        return Err(AdapterError::unsupported(format!(
+            "job {job_id} result carries no inline files[] to apply"
+        )));
+    };
+    if files.is_empty() {
+        return Ok(json!({
+            "id": workspace_id,
+            "revision": recorded_revision,
+            "results": [],
+            "applied": 0
+        }));
+    }
+    let mut ops = Vec::with_capacity(files.len());
+    for file in files {
+        let path = file
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| {
+                AdapterError::code_failed(format!("job {job_id} result file has no path"))
+            })?;
+        let encoding = file
+            .get("encoding")
+            .and_then(Value::as_str)
+            .unwrap_or("gzip+base64");
+        if encoding != "gzip+base64" {
+            return Err(AdapterError::unsupported(format!(
+                "job {job_id} result file {path} uses encoding {encoding:?}, expected gzip+base64"
+            )));
+        }
+        let data = file.get("data").and_then(Value::as_str).ok_or_else(|| {
+            AdapterError::code_failed(format!("job {job_id} result file {path} has no data"))
+        })?;
+        let decoded = decode_gzip_base64(path, data)?;
+        if let Some(size) = file.get("size").and_then(Value::as_u64)
+            && u64::try_from(decoded.len()).unwrap_or(u64::MAX) != size
+        {
+            return Err(AdapterError::code_failed(format!(
+                "job {job_id} result file {path}: decoded size {} does not match declared {size}",
+                decoded.len()
+            )));
+        }
+        if let Some(expected) = file.get("sha256").and_then(Value::as_str) {
+            let actual = workspace::sha256_hex(&decoded);
+            if actual != expected {
+                return Err(AdapterError::code_failed(format!(
+                    "job {job_id} result file {path}: decoded sha256 {actual} does not match {expected}"
+                )));
+            }
+        }
+        ops.push(json!({
+            "op": "write",
+            "path": path,
+            "base64": base64_encode(&decoded)
+        }));
+    }
+    let payload = json!({
+        "id": workspace_id,
+        "expected_revision": recorded_revision,
+        "ops": ops
+    });
+    let key = idempotency_key(
+        opt_str(map, "idempotency_key")?,
+        &ctx.tenant,
+        "job.apply_files",
+        &payload,
+    )?;
+    ctx.journal
+        .record_idempotency(&key, "job.apply_files", Some(&workspace_id), Some(job_id))?;
+    let response = ctx
+        .http
+        .post("/api/workspaces/apply", &payload, Some(&key))
+        .await?;
+    record_revision(ctx, &workspace_id, &response)?;
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_encoding_matches_known_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn workspace_binding_finds_the_evaluate_target() {
+        let input = json!({
+            "sources": [
+                {"name": "target", "profile": "rust", "source": {"kind": "workspace", "id": "ws-target"}},
+                {"name": "origin", "profile": "python", "source": {"kind": "workspace", "id": "ws-origin"}}
+            ],
+            "evaluate": {}
+        });
+        assert_eq!(workspace_binding(&input).as_deref(), Some("ws-target"));
+    }
+}

@@ -1,0 +1,194 @@
+# `coding-mcp` — local stdio MCP adapter and Claude Code hook
+
+`coding-mcp` is a local stdio MCP server that adapts the coding service's existing HTTP API
+for Claude Code and other stdio MCP frameworks. It is an HTTP client only: it adds no service
+routes, needs no database, and stores **no repository content and no tokens**.
+
+A second subcommand, `coding mcp-hook`, is a fail-closed Claude Code `PreToolUse` hook that
+allows only `mcp__coding__*` tool calls and denies built-in tools (Bash, Read, Edit, Write, …)
+and every other MCP server.
+
+## Build
+
+`coding-mcp` is a binary in this crate:
+
+```bash
+cargo build --release --bin coding-mcp
+cargo build --release --bin coding
+```
+
+## Environment
+
+| variable | meaning |
+|---|---|
+| `CODING_URL` | Required. Base URL of the coding service (e.g. `http://127.0.0.1:8687` or `https://coding.internal`). |
+| `CODING_TENANT` | Sent as `X-Tenant-Id`; default `local`. |
+| `CODING_TOKEN` | Optional licence bearer sent as `Authorization: Bearer …`. Never written to the journal or logs. |
+| `CODING_MCP_JOURNAL` | Optional journal path. Default `$XDG_STATE_HOME/coding-mcp/journal.ndjson`, then `$HOME/.local/state/coding-mcp/journal.ndjson`. |
+| `CODING_MCP_POLL_MS` | Optional status poll interval for `job_wait`/run helpers, clamped 10..=5000 ms; default 500 ms. |
+
+## Journal
+
+The journal is an **append-only** newline-delimited JSON file. Each append takes an in-process
+mutex, an exclusive advisory file lock and `fsync` (`File::sync_all`) before releasing it, so
+concurrent `coding-mcp` processes on one host cannot interleave records or lose a line.
+
+It records only:
+
+- workspace aliases (`alias` → workspace id) and the current workspace;
+- known workspace revisions;
+- submitted job ids with kind, workspace id and recorded revision;
+- idempotency keys and the action they came from.
+
+It never writes repository file content, tool arguments with file text, or `CODING_TOKEN`.
+
+## Tool surface
+
+All tool names are exposed under the MCP server name `coding`, so Claude Code sees them as
+`mcp__coding__<tool>`.
+
+### Workspaces
+
+| tool | coding route |
+|---|---|
+| `workspace_open` | `POST /api/workspaces` (empty/upload/git; records alias, current workspace, revision) |
+| `workspace_use` | `POST /api/workspaces/status` then selects the current workspace |
+| `workspace_import` | `POST /api/workspaces/import` (pinned `expected_revision`, `Idempotency-Key`) |
+| `workspace_status` | `POST /api/workspaces/status` |
+| `workspace_list` | `POST /api/workspaces/list` |
+| `workspace_delete` | `POST /api/workspaces/delete` (marks the workspace deleted in the journal) |
+| `workspace_restore` | `POST /api/workspaces/restore` (pinned `expected_revision`) |
+| `workspace_diff` | `POST /api/workspaces/diff` |
+
+A `workspace` argument accepts an alias from the journal or a workspace id; omitted, it uses
+the current workspace.
+
+### Files
+
+| tool | coding route |
+|---|---|
+| `list_files` | `POST /api/workspaces/tree` |
+| `grep` | `POST /api/workspaces/search` |
+| `read_file` | `POST /api/workspaces/read` |
+| `symbols` | `POST /api/workspaces/symbols` |
+| `write`, `edit`, `apply`, `patch`, `move`, `delete` | `POST /api/workspaces/apply` (one atomic ops batch) |
+
+Every mutation pins `expected_revision`: the argument if given, else the journal's known
+revision for that workspace, else the workspace's current revision fetched once from
+`/api/workspaces/status`. The successful response revision is recorded. Each mutation also gets
+a deterministic `Idempotency-Key` (unless the caller supplies one) recorded in the journal.
+
+### Jobs
+
+| tool | coding route |
+|---|---|
+| `job_submit` | `POST /api/jobs` (any accepted job kind; records job id, workspace and revision) |
+| `job_wait` | `POST /api/jobs/status` bounded polling, at most 45 s (larger `wait_seconds` are clamped) |
+| `job_status` | `POST /api/jobs/status` |
+| `job_events` | `POST /api/jobs/events` |
+| `job_cancel` | `POST /api/jobs/cancel` |
+| `job_apply_files` | `POST /api/jobs/status` → decode + verify `result.files[]` → one pinned `POST /api/workspaces/apply` |
+
+`job_wait` returns a terminal job; a job still queued/running at the deadline is returned with
+`wait_timed_out: true`. The coding service currently has no job-list route; the journal's job
+records are the adapter's job index.
+
+Run helpers submit a job against the current/named workspace and wait bounded to 45 s:
+
+`run_check`, `run_test`, `run_lint`, `run_build`, `run_format`, `run_lock`, `run_evaluate`,
+`run_scan`, `run_analyze`, `run_upgrade`, `run_report`.
+
+`run_evaluate` sends `input.evaluate.changes`, `kind`, `profile` and a pinned
+`expected_revision`. `run_upgrade` sends `input.upgrade {apply?, packages?}`. `run_report`
+selects a report kind via `report` (or `kind`): `crate_map`, `sbom`, `image_scan`
+(`image` argument), `repo_tree`/`repo_file` (`read` argument), `scan` or `analyze`.
+
+`job_apply_files` is the mutating-job write-back: it looks up the journal-recorded job snapshot,
+refuses a missing/mismatched snapshot with `stale_snapshot` (also when the result's
+`workspaces[]` revision differs from the recorded one), decodes each `gzip+base64` file,
+verifies its declared `size`/`sha256`, and sends **one** atomic `POST /api/workspaces/apply`
+with `expected_revision` equal to the recorded revision. A server `revision_conflict` is
+returned as `conflict_revision` with no retry.
+
+### Delivery and repository creation
+
+- `deliver` submits `kind: github_op` with the workspace as `source` and an `output` spec
+  (`repo`, `title`, optional `body`, `base`, `branch`, `branch_prefix`, `commit_message`,
+  `draft`, `include`, `exclude`, `mark_ready`), then waits bounded to 45 s.
+- `create_repo` submits `kind: repo_create` with `input.repo_create {repo, private?,
+  description?}`, then waits bounded to 45 s.
+
+## Error classes
+
+Every adapter failure carries one stable class in `structuredContent.error.class`:
+
+| class | meaning |
+|---|---|
+| `invalid_argument` | malformed tool arguments, JSON-RPC params, or a 400/422 input refusal |
+| `not_found` | unknown workspace/file/job or HTTP 404 / `*_not_found` |
+| `auth` | HTTP 401/403 or an allowlist refusal (`*_not_allowed`) |
+| `conflict_revision` | `revision_conflict` from a stale `expected_revision` pin |
+| `conflict_content` | `edit_conflict`, `patch_invalid`, idempotency conflict or other 409 |
+| `limit` | HTTP 413/429 or a cap code (`*_too_large`, `too_many_*`, `*limit*`) |
+| `unsupported` | `unsupported_job_kind`, `sandbox_not_configured`, unknown tool/method, or unsupported result shape |
+| `code_failed` | a terminal job whose checks failed, or a corrupt job result payload |
+| `infra_transient` | network/5xx/timeouts, runner failure, timeout or cancellation (`retryable` where transient) |
+| `stale_snapshot` | `job_apply_files` has no recorded revision or the job result names a different snapshot |
+
+The adapter **never retries a conflict** (`conflict_revision`, `conflict_content`) and performs
+no blind retries of write calls. Tool-execution errors are returned as MCP tool results with
+`isError: true`; JSON-RPC protocol errors use standard codes with `error.data.class`.
+
+## Install in Claude Code (owner-applied)
+
+`~/.claude/settings.json` and the `~/.claude` rule files are protected; this repository does
+not edit them. The owner applies the two entries below.
+
+1. Register the MCP server under the name **`coding`** so its tools are `mcp__coding__*`:
+
+```json
+{
+  "mcpServers": {
+    "coding": {
+      "command": "/absolute/path/to/coding-mcp",
+      "env": {
+        "CODING_URL": "https://coding.internal",
+        "CODING_TENANT": "your-tenant",
+        "CODING_TOKEN": "your-licence-token",
+        "CODING_MCP_JOURNAL": "/absolute/path/to/coding-mcp.ndjson"
+      }
+    }
+  }
+}
+```
+
+2. Register the fail-closed `PreToolUse` hook (and deny the built-in tools in permissions so the
+   agent can only reach the coding server):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/coding mcp-hook"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+`coding mcp-hook` reads the PreToolUse JSON from stdin and writes a JSON decision:
+`mcp__coding__*` (with a non-empty suffix) is allowed; built-ins, other MCP servers, missing
+`tool_name` and malformed input are denied. It cannot read or write any config itself.
+
+## Verification
+
+`tests/mcp_adapter.rs` starts a mock coding HTTP server (no Postgres, no cluster) and drives
+`coding-mcp` over stdin/stdout plus `coding mcp-hook`, covering every `@verify=L11.*` scenario in
+issue #85.

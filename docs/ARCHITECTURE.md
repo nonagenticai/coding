@@ -7,7 +7,15 @@ One Rust crate, three faces:
 | `coding` | `coding serve` | the HTTP API (2 replicas) |
 | `coding` | `coding worker` | the queue consumer that runs one kata Pod per job (1 replica) |
 | `coding` | `coding check` / `coding hook install` | the developer client and its git hooks |
+| `coding` | `coding mcp-hook` | fail-closed Claude Code PreToolUse hook: allows only `mcp__coding__*` |
+| `coding-mcp` | stdio MCP server | local adapter over the coding HTTP API; journal only, no content/tokens |
 | `coding-runner` | Pod ENTRYPOINT | the in-Pod executor; never talks to the cluster |
+
+The stdio MCP adapter (`src/mcp/`, `src/bin/coding_mcp.rs`, documented in `docs/MCP.md`) is an
+HTTP client only: it maps workspace, file, job, run, `job_apply_files`, `deliver` and
+`create_repo` tools onto the existing static-POST routes, keeps an append-only fsynced/locked
+journal for aliases, revisions, job ids and idempotency keys, and never stores repository
+content or the tenant token. It does not add routes and is not a service dependency.
 
 ## Job lifecycle
 
@@ -303,6 +311,7 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |
 | `source_archive.rs` | the gzip-tar packer and the hostile-input validator |
 | `client/` | `coding check` and the generated git hooks |
+| `mcp/` | local stdio MCP adapter (`coding-mcp`) and the fail-closed `coding mcp-hook` |
 | `github_app.rs` | App JWT → installation token for github.com clones |
 | `tenant.rs` | the trusted-header extractor |
 | `config.rs` | environment configuration |

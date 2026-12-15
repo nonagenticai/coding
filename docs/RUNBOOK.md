@@ -49,6 +49,9 @@ built for.
 | `CODING_CREATE_ORGS` | api, worker | organisations a `repo_create` job may create repositories in (never implied by `CODING_OUTPUT_REPOS`) |
 | `CODING_WORKSPACE_RETENTION_SECONDS` | worker | age after which an untouched, unreferenced workspace is reaped (default 7 days) |
 | `CODING_JOB_SPEC` | runner | the one-job spec; set by the worker, never by a caller |
+| `CODING_URL`, `CODING_TENANT`, `CODING_TOKEN` | `coding-mcp` | coding API base URL, `X-Tenant-Id` (default `local`) and optional licence bearer |
+| `CODING_MCP_JOURNAL` | `coding-mcp` | append-only journal path for aliases/revisions/job ids/idempotency keys (no repo content or tokens) |
+| `CODING_MCP_POLL_MS` | `coding-mcp` | `job_wait`/run-helper poll interval, clamped 10..=5000 ms (default 500) |
 
 ## Verify a deployment
 
@@ -106,6 +109,15 @@ external `$ref`, a malformed node), not infrastructure.
 | status `failed` | a check failed, or a scanner could not produce a readable report |
 
 ## Security and report kinds
+
+## Local MCP adapter (Claude Code / stdio frameworks)
+
+`coding-mcp` is a local stdio MCP server over the HTTP API, and `coding mcp-hook` is the
+fail-closed PreToolUse hook that allows only `mcp__coding__*` and denies built-in tools. Tool
+surface, stable error classes, journal semantics, revision pins and the owner-applied
+`~/.claude/settings.json` snippets are in `docs/MCP.md`. The journal is append-only and
+fsynced/locked; it stores aliases, revisions, job ids and idempotency keys only — never repo
+content or tokens. Register the MCP server under the name `coding` so hook names match.
 
 ## Workspace engineering loop
 

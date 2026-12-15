@@ -1,0 +1,1427 @@
+//! End-to-end tests for the `coding-mcp` stdio adapter and `coding mcp-hook`, against a mock
+//! coding HTTP server. No Postgres and no real coding service are needed.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+const WS: &str = "11111111-1111-4111-8111-111111111111";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Mock coding HTTP server
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+struct Reply {
+    status: u16,
+    body: Value,
+}
+
+#[derive(Clone, Debug)]
+struct Recorded {
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: Value,
+}
+
+#[derive(Default)]
+struct MockInner {
+    replies: HashMap<String, VecDeque<Reply>>,
+    last: HashMap<String, Reply>,
+    requests: Vec<Recorded>,
+}
+
+#[derive(Clone)]
+struct Mock {
+    inner: Arc<Mutex<MockInner>>,
+}
+
+impl Mock {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(MockInner::default())),
+        }
+    }
+
+    fn push(&self, path: &str, status: u16, body: Value) {
+        self.inner
+            .lock()
+            .expect("mock lock")
+            .replies
+            .entry(path.to_owned())
+            .or_default()
+            .push_back(Reply { status, body });
+    }
+
+    fn requests(&self, path: &str) -> Vec<Recorded> {
+        self.inner
+            .lock()
+            .expect("mock lock")
+            .requests
+            .iter()
+            .filter(|request| request.path == path)
+            .cloned()
+            .collect()
+    }
+
+    fn all_requests(&self) -> Vec<Recorded> {
+        self.inner.lock().expect("mock lock").requests.clone()
+    }
+}
+
+async fn mock_handler(State(mock): State<Mock>, request: Request) -> Response {
+    let path = request.uri().path().to_owned();
+    let headers = request
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_owned(), value.to_owned()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let bytes = axum::body::to_bytes(request.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let reply = {
+        let mut inner = mock.inner.lock().expect("mock lock");
+        inner.requests.push(Recorded {
+            path: path.clone(),
+            headers,
+            body,
+        });
+        let reply = inner
+            .replies
+            .get_mut(&path)
+            .and_then(VecDeque::pop_front)
+            .or_else(|| inner.last.get(&path).cloned())
+            .unwrap_or_else(|| Reply {
+                status: 404,
+                body: json!({"error": {"code": "not_found", "message": "no mock reply", "retryable": false}}),
+            });
+        inner.last.insert(path, reply.clone());
+        reply
+    };
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, axum::Json(reply.body)).into_response()
+}
+
+async fn spawn_mock() -> (Mock, String) {
+    let mock = Mock::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock");
+    let address = listener.local_addr().expect("mock address");
+    let app = Router::new()
+        .fallback(mock_handler)
+        .with_state(mock.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (mock, format!("http://{address}"))
+}
+
+static JOURNAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_journal(label: &str) -> PathBuf {
+    let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "coding-mcp-test-{}-{seq}-{label}.ndjson",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MCP stdio client harness
+// ─────────────────────────────────────────────────────────────────────────────
+
+struct Harness {
+    _child: Child,
+    stdin: Option<ChildStdin>,
+    reader: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Harness {
+    async fn spawn(url: &str, journal: &Path, token: Option<&str>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_coding-mcp"));
+        command
+            .env("CODING_URL", url)
+            .env("CODING_TENANT", "test-tenant")
+            .env("CODING_MCP_JOURNAL", journal)
+            .env("CODING_MCP_POLL_MS", "10")
+            .env_remove("CODING_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(token) = token {
+            command.env("CODING_TOKEN", token);
+        }
+        let mut child = command.spawn().expect("spawn coding-mcp");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        Self {
+            _child: child,
+            stdin: Some(stdin),
+            reader: BufReader::new(stdout),
+            next_id: 1,
+        }
+    }
+
+    async fn write_line(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin still open");
+        stdin.write_all(line.as_bytes()).await.expect("write line");
+        stdin.write_all(b"\n").await.expect("write newline");
+        stdin.flush().await.expect("flush stdin");
+    }
+
+    async fn read_line(&mut self) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(10), self.reader.next_line())
+            .await
+            .expect("response timeout")
+            .expect("read line")
+            .expect("stdout closed");
+        serde_json::from_str(&line).expect("response JSON")
+    }
+
+    async fn raw(&mut self, line: &str) -> Value {
+        self.write_line(line).await;
+        self.read_line().await
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.write_line(&message.to_string()).await;
+        let response = self.read_line().await;
+        assert_eq!(response["id"], json!(id), "response id: {response}");
+        response
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) {
+        let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        self.write_line(&message.to_string()).await;
+    }
+
+    async fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        let response = self
+            .request("tools/call", json!({"name": tool, "arguments": arguments}))
+            .await;
+        assert!(
+            response.get("result").is_some(),
+            "tools/call failed at protocol level: {response}"
+        );
+        response["result"].clone()
+    }
+
+    async fn ok(&mut self, tool: &str, arguments: Value) -> Value {
+        let result = self.call(tool, arguments).await;
+        assert_eq!(result["isError"], json!(false), "tool error: {result}");
+        result["structuredContent"].clone()
+    }
+
+    async fn err(&mut self, tool: &str, arguments: Value) -> Value {
+        let result = self.call(tool, arguments).await;
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "expected tool error: {result}"
+        );
+        result["structuredContent"]["error"].clone()
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Fixtures
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn meta(id: &str, name: Option<&str>, revision: i64) -> Value {
+    let mut value = json!({
+        "id": id,
+        "base_kind": "empty",
+        "revision": revision,
+        "files": 0,
+        "bytes": 0,
+        "created_at": "2026-12-15T00:00:00Z",
+        "updated_at": "2026-12-15T00:00:00Z"
+    });
+    if let Some(name) = name {
+        value["name"] = json!(name);
+    }
+    value
+}
+
+fn job(id: &str, kind: &str, status: &str, result: Option<Value>) -> Value {
+    let mut value = json!({
+        "id": id,
+        "kind": kind,
+        "status": status,
+        "timings": {"queued_at": "2026-12-15T00:00:00Z"}
+    });
+    if let Some(result) = result {
+        value["result"] = result;
+    }
+    value
+}
+
+fn error_reply(status: u16, code: &str) -> (u16, Value) {
+    (
+        status,
+        json!({"error": {"code": code, "message": format!("mock {code}"), "retryable": false}}),
+    )
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let index =
+        |value: u32| -> char { char::from(TABLE[usize::try_from(value & 0x3f).unwrap_or(0)]) };
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let first = u32::from(chunk.first().copied().unwrap_or(0));
+        let second = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let third = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (first << 16) | (second << 8) | third;
+        out.push(index(triple >> 18));
+        out.push(index(triple >> 12));
+        out.push(if chunk.len() > 1 {
+            index(triple >> 6)
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 { index(triple) } else { '=' });
+    }
+    out
+}
+
+fn gzip_base64(data: &[u8]) -> String {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(data).expect("gzip write");
+    let compressed = encoder.finish().expect("gzip finish");
+    base64_encode(&compressed)
+}
+
+fn changed_file(path: &str, data: &[u8]) -> Value {
+    json!({
+        "path": path,
+        "sha256": coding::workspace::sha256_hex(data),
+        "size": data.len(),
+        "encoding": "gzip+base64",
+        "data": gzip_base64(data)
+    })
+}
+
+fn run_hook(input: &str) -> Value {
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_coding"))
+        .arg("mcp-hook")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn coding mcp-hook");
+    child
+        .stdin
+        .take()
+        .expect("hook stdin")
+        .write_all(input.as_bytes())
+        .expect("write hook input");
+    let output = child.wait_with_output().expect("hook output");
+    assert!(
+        output.status.success(),
+        "hook failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).expect("hook stdout utf8");
+    serde_json::from_str(text.trim()).expect("hook decision JSON")
+}
+
+fn hook_decision(input: &str) -> String {
+    let value = run_hook(input);
+    assert_eq!(value["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    value["hookSpecificOutput"]["permissionDecision"]
+        .as_str()
+        .unwrap_or("missing")
+        .to_owned()
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tests (one per @verify scenario)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn stdio_jsonrpc_and_tools_list() {
+    let (_mock, url) = spawn_mock().await;
+    let journal = temp_journal("stdio");
+    let mut client = Harness::spawn(&url, &journal, None).await;
+
+    let init = client
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"}
+            }),
+        )
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init["result"]["serverInfo"]["name"], "coding-mcp");
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+
+    client.notify("notifications/initialized", json!({})).await;
+    let listed = client.request("tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().expect("tools array");
+    let names: BTreeSet<String> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect();
+    let expected: BTreeSet<String> = [
+        "apply",
+        "create_repo",
+        "delete",
+        "deliver",
+        "edit",
+        "grep",
+        "job_apply_files",
+        "job_cancel",
+        "job_events",
+        "job_status",
+        "job_submit",
+        "job_wait",
+        "list_files",
+        "move",
+        "patch",
+        "read_file",
+        "run_analyze",
+        "run_build",
+        "run_check",
+        "run_evaluate",
+        "run_format",
+        "run_lint",
+        "run_lock",
+        "run_report",
+        "run_scan",
+        "run_test",
+        "run_upgrade",
+        "symbols",
+        "workspace_delete",
+        "workspace_diff",
+        "workspace_import",
+        "workspace_list",
+        "workspace_open",
+        "workspace_restore",
+        "workspace_status",
+        "workspace_use",
+        "write",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(names, expected);
+    assert_eq!(tools.len(), 37);
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
+    }
+
+    let unknown = client.request("nope/method", json!({})).await;
+    assert_eq!(unknown["error"]["code"], -32_601);
+    assert_eq!(unknown["error"]["data"]["class"], "unsupported");
+
+    let bad_json = client.raw("{not json").await;
+    assert_eq!(bad_json["error"]["code"], -32_700);
+    assert_eq!(bad_json["error"]["data"]["class"], "invalid_argument");
+
+    let bad_params = client.request("tools/call", json!({})).await;
+    assert_eq!(bad_params["error"]["code"], -32_602);
+    assert_eq!(bad_params["error"]["data"]["class"], "invalid_argument");
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end journey over every workspace tool.
+async fn workspace_tools_and_journal_aliases() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, Some("demo"), 0));
+    mock.push("/api/workspaces/status", 200, meta(WS, None, 3));
+    mock.push("/api/workspaces/status", 200, meta(WS, None, 4));
+    mock.push(
+        "/api/workspaces/import",
+        200,
+        json!({"id": WS, "revision": 4, "imported": 2, "replaced": 0, "skipped": 0, "files": 2, "bytes": 10}),
+    );
+    mock.push(
+        "/api/workspaces/list",
+        200,
+        json!({"workspaces": [meta(WS, None, 4)]}),
+    );
+    mock.push(
+        "/api/workspaces/restore",
+        200,
+        json!({"id": WS, "revision": 5, "restored": 1, "deleted": 0}),
+    );
+    mock.push(
+        "/api/workspaces/diff",
+        200,
+        json!({
+            "files_changed": 1, "insertions": 1, "deletions": 0,
+            "added": ["a"], "modified": [], "removed": [], "diff": "+a", "truncated": false
+        }),
+    );
+    mock.push(
+        "/api/workspaces/delete",
+        200,
+        json!({"id": WS, "deleted": true}),
+    );
+
+    let journal = temp_journal("workspace");
+    let mut client = Harness::spawn(&url, &journal, None).await;
+
+    let opened = client
+        .ok(
+            "workspace_open",
+            json!({"from": {"kind": "empty"}, "alias": "demo"}),
+        )
+        .await;
+    assert_eq!(opened["id"], WS);
+    let text = std::fs::read_to_string(&journal).expect("journal");
+    assert!(text.contains("\"type\":\"alias\""));
+    assert!(text.contains("\"alias\":\"demo\""));
+    assert!(text.contains(WS));
+    assert!(text.contains("\"type\":\"use\""));
+    assert!(text.contains("\"type\":\"revision\""));
+
+    let used = client
+        .ok("workspace_use", json!({"workspace": "demo"}))
+        .await;
+    assert_eq!(used["revision"], 3);
+    let status_requests = mock.requests("/api/workspaces/status");
+    assert_eq!(status_requests.last().unwrap().body["id"], WS);
+
+    let imported = client
+        .ok(
+            "workspace_import",
+            json!({
+                "workspace": "demo",
+                "from": {"kind": "upload", "id": "upload-1"},
+                "prefix": "sub",
+                "replace": true
+            }),
+        )
+        .await;
+    assert_eq!(imported["revision"], 4);
+    let import_request = mock.requests("/api/workspaces/import").remove(0);
+    assert_eq!(import_request.body["id"], WS);
+    assert_eq!(import_request.body["expected_revision"], 3);
+    assert_eq!(import_request.body["prefix"], "sub");
+    assert_eq!(import_request.body["replace"], true);
+
+    let status = client
+        .ok("workspace_status", json!({"workspace": "demo"}))
+        .await;
+    assert_eq!(status["revision"], 4);
+
+    let listed = client.ok("workspace_list", json!({"limit": 10})).await;
+    assert_eq!(listed["workspaces"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        mock.requests("/api/workspaces/list").remove(0).body["limit"],
+        10
+    );
+
+    let restored = client
+        .ok(
+            "workspace_restore",
+            json!({"workspace": "demo", "paths": ["a"]}),
+        )
+        .await;
+    assert_eq!(restored["revision"], 5);
+    let restore_request = mock.requests("/api/workspaces/restore").remove(0);
+    assert_eq!(restore_request.body["expected_revision"], 4);
+    assert_eq!(restore_request.body["paths"], json!(["a"]));
+
+    let diff = client
+        .ok(
+            "workspace_diff",
+            json!({"workspace": "demo", "paths": ["a"]}),
+        )
+        .await;
+    assert_eq!(diff["files_changed"], 1);
+    assert_eq!(
+        mock.requests("/api/workspaces/diff").remove(0).body["paths"],
+        json!(["a"])
+    );
+
+    let deleted = client
+        .ok("workspace_delete", json!({"workspace": "demo"}))
+        .await;
+    assert_eq!(deleted["deleted"], true);
+    let missing = client
+        .err("workspace_use", json!({"workspace": "demo"}))
+        .await;
+    assert_eq!(missing["class"], "not_found");
+
+    for request in mock.all_requests() {
+        assert_eq!(
+            request.headers.get("x-tenant-id").map(String::as_str),
+            Some("test-tenant"),
+            "missing tenant header on {}",
+            request.path
+        );
+    }
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end journey over every file tool.
+async fn file_tools_and_revision_pin() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 7));
+    mock.push(
+        "/api/workspaces/tree",
+        200,
+        json!({
+            "entries": [{
+                "path": "src/lib.rs", "bytes": 2, "sha256": "aa",
+                "binary": false, "executable": false
+            }],
+            "truncated": false
+        }),
+    );
+    mock.push(
+        "/api/workspaces/search",
+        200,
+        json!({"hits": [], "files_searched": 1, "bytes_searched": 2, "truncated": false}),
+    );
+    mock.push(
+        "/api/workspaces/read",
+        200,
+        json!({"files": [{
+            "path": "src/lib.rs", "sha256": "aa", "size": 2,
+            "binary": false, "executable": false, "text": "fn",
+            "line_count": 1, "start_line": 1, "end_line": 1, "truncated": false
+        }]}),
+    );
+    mock.push(
+        "/api/workspaces/symbols",
+        200,
+        json!({"symbols": [], "imports": [], "files_parsed": 0, "files_skipped": 0, "truncated": false}),
+    );
+    for revision in 8..=13 {
+        mock.push(
+            "/api/workspaces/apply",
+            200,
+            json!({"id": WS, "revision": revision, "results": []}),
+        );
+    }
+    let (conflict_status, conflict_body) = error_reply(409, "revision_conflict");
+    mock.push("/api/workspaces/apply", conflict_status, conflict_body);
+
+    let journal = temp_journal("files");
+    let mut client = Harness::spawn(&url, &journal, None).await;
+    client.ok("workspace_open", json!({"alias": "w"})).await;
+
+    let tree = client
+        .ok(
+            "list_files",
+            json!({"workspace": "w", "prefix": "src", "include": ["**/*.rs"], "limit": 5}),
+        )
+        .await;
+    assert_eq!(tree["entries"].as_array().unwrap().len(), 1);
+    let tree_request = mock.requests("/api/workspaces/tree").remove(0);
+    assert_eq!(tree_request.body["id"], WS);
+    assert_eq!(tree_request.body["prefix"], "src");
+    assert_eq!(tree_request.body["limit"], 5);
+
+    let hits = client
+        .ok(
+            "grep",
+            json!({"workspace": "w", "pattern": "fn", "regex": true, "max_results": 10}),
+        )
+        .await;
+    assert_eq!(hits["truncated"], false);
+    let search_request = mock.requests("/api/workspaces/search").remove(0);
+    assert_eq!(search_request.body["pattern"], "fn");
+    assert_eq!(search_request.body["regex"], true);
+    assert_eq!(search_request.body["max_results"], 10);
+
+    let read = client
+        .ok(
+            "read_file",
+            json!({"workspace": "w", "path": "src/lib.rs", "start_line": 1, "end_line": 5}),
+        )
+        .await;
+    assert_eq!(read["files"].as_array().unwrap().len(), 1);
+    let read_request = mock.requests("/api/workspaces/read").remove(0);
+    assert_eq!(read_request.body["path"], "src/lib.rs");
+    assert_eq!(read_request.body["start_line"], 1);
+
+    let outline = client.ok("symbols", json!({"workspace": "w"})).await;
+    assert_eq!(outline["files_parsed"], 0);
+    assert_eq!(
+        mock.requests("/api/workspaces/symbols").remove(0).body["id"],
+        WS
+    );
+
+    let written = client
+        .ok(
+            "write",
+            json!({"workspace": "w", "path": "a.txt", "text": "hi"}),
+        )
+        .await;
+    assert_eq!(written["revision"], 8);
+    let edited = client
+        .ok(
+            "edit",
+            json!({"workspace": "w", "path": "a.txt", "old_text": "hi", "new_text": "yo"}),
+        )
+        .await;
+    assert_eq!(edited["revision"], 9);
+    let applied = client
+        .ok(
+            "apply",
+            json!({"workspace": "w", "ops": [{"op": "delete", "path": "x"}]}),
+        )
+        .await;
+    assert_eq!(applied["revision"], 10);
+    let patched = client
+        .ok(
+            "patch",
+            json!({"workspace": "w", "path": "a.txt", "diff": "--- a\n+++ b\n"}),
+        )
+        .await;
+    assert_eq!(patched["revision"], 11);
+    let moved = client
+        .ok(
+            "move",
+            json!({"workspace": "w", "from": "a.txt", "to": "b.txt"}),
+        )
+        .await;
+    assert_eq!(moved["revision"], 12);
+    let removed = client
+        .ok("delete", json!({"workspace": "w", "path": "b.txt"}))
+        .await;
+    assert_eq!(removed["revision"], 13);
+
+    let apply_requests = mock.requests("/api/workspaces/apply");
+    assert_eq!(apply_requests.len(), 6);
+    let expected_revisions = [7, 8, 9, 10, 11, 12];
+    for (request, expected) in apply_requests.iter().zip(expected_revisions) {
+        assert_eq!(request.body["expected_revision"], expected);
+    }
+    assert_eq!(apply_requests[0].body["ops"][0]["op"], "write");
+    assert_eq!(apply_requests[0].body["ops"][0]["text"], "hi");
+    assert_eq!(apply_requests[1].body["ops"][0]["op"], "edit");
+    assert_eq!(apply_requests[1].body["ops"][0]["old_text"], "hi");
+    assert_eq!(apply_requests[2].body["ops"][0]["op"], "delete");
+    assert_eq!(apply_requests[3].body["ops"][0]["op"], "patch");
+    assert_eq!(apply_requests[4].body["ops"][0]["op"], "move");
+    assert_eq!(apply_requests[4].body["ops"][0]["from"], "a.txt");
+    assert_eq!(apply_requests[5].body["ops"][0]["op"], "delete");
+    for request in &apply_requests {
+        assert!(request.headers.contains_key("idempotency-key"));
+    }
+    let journal_text = std::fs::read_to_string(&journal).expect("journal");
+    assert!(journal_text.contains("\"revision\":13"));
+
+    let conflict = client
+        .err(
+            "write",
+            json!({"workspace": "w", "path": "a.txt", "text": "x"}),
+        )
+        .await;
+    assert_eq!(conflict["class"], "conflict_revision");
+    assert_eq!(conflict["retryable"], false);
+    assert_eq!(conflict["server_code"], "revision_conflict");
+    assert_eq!(conflict["http_status"], 409);
+    assert_eq!(
+        mock.requests("/api/workspaces/apply").len(),
+        7,
+        "a conflict must not be retried"
+    );
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end journey over every job tool.
+async fn job_tools_and_bounded_wait() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 2));
+    mock.push("/api/jobs", 202, job("job-1", "check", "queued", None));
+    mock.push("/api/jobs", 202, job("job-2", "test", "queued", None));
+    mock.push("/api/jobs", 202, job("job-3", "lint", "queued", None));
+    mock.push("/api/jobs", 202, job("job-4", "check", "queued", None));
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job("job-1", "check", "running", None),
+    );
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "job-1",
+            "check",
+            "succeeded",
+            Some(json!({"status": "succeeded", "checks": []})),
+        ),
+    );
+    mock.push(
+        "/api/jobs/events",
+        200,
+        json!({"events": [{"seq": 1, "kind": "queued", "payload": {}}], "next": 1}),
+    );
+    mock.push(
+        "/api/jobs/cancel",
+        200,
+        job("job-1", "check", "cancelled", None),
+    );
+
+    let journal = temp_journal("jobs");
+    let mut client = Harness::spawn(&url, &journal, None).await;
+    client.ok("workspace_open", json!({"alias": "w"})).await;
+
+    let submitted = client
+        .ok(
+            "job_submit",
+            json!({
+                "kind": "check",
+                "input": {"source": {"kind": "workspace", "id": "w"}},
+                "timeout_seconds": 300,
+                "idempotency_key": "idem-1"
+            }),
+        )
+        .await;
+    assert_eq!(submitted["id"], "job-1");
+    let submit_request = mock.requests("/api/jobs").remove(0);
+    assert_eq!(submit_request.body["kind"], "check");
+    assert_eq!(submit_request.body["input"]["source"]["id"], WS);
+    assert_eq!(submit_request.body["idempotency_key"], "idem-1");
+    assert_eq!(submit_request.body["timeout_seconds"], 300);
+    let journal_text = std::fs::read_to_string(&journal).expect("journal");
+    assert!(journal_text.contains("\"job_id\":\"job-1\""));
+    assert!(journal_text.contains("\"revision\":2"));
+    assert!(journal_text.contains("idem-1"));
+
+    let waited = client
+        .ok("job_wait", json!({"job": "job-1", "wait_seconds": 5}))
+        .await;
+    assert_eq!(waited["status"], "succeeded");
+    assert!(waited.get("wait_timed_out").is_none());
+    assert_eq!(mock.requests("/api/jobs/status").len(), 2);
+
+    let status = client.ok("job_status", json!({"job": "job-1"})).await;
+    assert_eq!(status["id"], "job-1");
+
+    let events = client
+        .ok(
+            "job_events",
+            json!({"job": "job-1", "after": 0, "limit": 10}),
+        )
+        .await;
+    assert_eq!(events["next"], 1);
+    let events_request = mock.requests("/api/jobs/events").remove(0);
+    assert_eq!(events_request.body["id"], "job-1");
+    assert_eq!(events_request.body["after"], 0);
+    assert_eq!(events_request.body["limit"], 10);
+
+    let cancelled = client.ok("job_cancel", json!({"job": "job-1"})).await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(
+        mock.requests("/api/jobs/cancel").remove(0).body["id"],
+        "job-1"
+    );
+
+    client
+        .ok(
+            "job_submit",
+            json!({"kind": "test", "input": {"source": {"kind": "workspace", "id": "w"}}}),
+        )
+        .await;
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "job-2",
+            "test",
+            "failed",
+            Some(json!({
+                "status": "failed",
+                "checks": [{"name": "test", "status": "failed"}],
+                "error": null
+            })),
+        ),
+    );
+    let failed = client
+        .err("job_wait", json!({"job": "job-2", "wait_seconds": 5}))
+        .await;
+    assert_eq!(failed["class"], "code_failed");
+    assert_eq!(failed["retryable"], false);
+
+    client
+        .ok(
+            "job_submit",
+            json!({"kind": "lint", "input": {"source": {"kind": "workspace", "id": "w"}}}),
+        )
+        .await;
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job("job-3", "lint", "unsupported", None),
+    );
+    let unsupported = client
+        .err("job_wait", json!({"job": "job-3", "wait_seconds": 5}))
+        .await;
+    assert_eq!(unsupported["class"], "unsupported");
+
+    client
+        .ok(
+            "job_submit",
+            json!({"kind": "check", "input": {"source": {"kind": "workspace", "id": "w"}}}),
+        )
+        .await;
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job("job-4", "check", "running", None),
+    );
+    let polls_before = mock.requests("/api/jobs/status").len();
+    let still_running = client
+        .ok("job_wait", json!({"job": "job-4", "wait_seconds": 0}))
+        .await;
+    assert_eq!(still_running["status"], "running");
+    assert_eq!(still_running["wait_timed_out"], true);
+    assert_eq!(
+        mock.requests("/api/jobs/status").len(),
+        polls_before + 1,
+        "wait_seconds 0 polls once"
+    );
+
+    let bad_wait = client
+        .err("job_wait", json!({"job": "job-1", "wait_seconds": -1}))
+        .await;
+    assert_eq!(bad_wait["class"], "invalid_argument");
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end journey over every run helper.
+async fn run_helpers_cover_gates_and_reports() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 1));
+    mock.push("/api/jobs", 202, job("run-job", "check", "queued", None));
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "run-job",
+            "check",
+            "succeeded",
+            Some(json!({"status": "succeeded", "checks": []})),
+        ),
+    );
+
+    let journal = temp_journal("run");
+    let mut client = Harness::spawn(&url, &journal, None).await;
+    client.ok("workspace_open", json!({"alias": "w"})).await;
+
+    client
+        .ok(
+            "run_check",
+            json!({"workspace": "w", "skip_doc_tests": true}),
+        )
+        .await;
+    client
+        .ok("run_test", json!({"workspace": "w", "test_filter": "name"}))
+        .await;
+    client.ok("run_lint", json!({"workspace": "w"})).await;
+    client
+        .ok("run_build", json!({"workspace": "w", "profile": "python"}))
+        .await;
+    client.ok("run_format", json!({"workspace": "w"})).await;
+    client.ok("run_lock", json!({"workspace": "w"})).await;
+    client
+        .ok(
+            "run_evaluate",
+            json!({
+                "workspace": "w",
+                "changes": [{"op": "write", "path": "a", "text": "b"}],
+                "evaluate_kind": "test"
+            }),
+        )
+        .await;
+    client.ok("run_scan", json!({"workspace": "w"})).await;
+    client.ok("run_analyze", json!({"workspace": "w"})).await;
+    client
+        .ok(
+            "run_upgrade",
+            json!({"workspace": "w", "apply": true, "packages": ["serde"]}),
+        )
+        .await;
+    client
+        .ok("run_report", json!({"workspace": "w", "report": "sbom"}))
+        .await;
+
+    let submits = mock.requests("/api/jobs");
+    let kinds: Vec<String> = submits
+        .iter()
+        .map(|request| request.body["kind"].as_str().unwrap_or("").to_owned())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "check",
+            "test",
+            "lint",
+            "build",
+            "format",
+            "lock",
+            "evaluate",
+            "scan",
+            "analyze",
+            "dependency_upgrade",
+            "sbom",
+        ]
+    );
+    for request in &submits {
+        assert_eq!(
+            request.body["input"]["source"],
+            json!({"kind": "workspace", "id": WS}),
+            "body: {}",
+            request.body
+        );
+    }
+    assert_eq!(submits[0].body["input"]["options"]["skip_doc_tests"], true);
+    assert_eq!(submits[1].body["input"]["options"]["test_filter"], "name");
+    assert_eq!(submits[3].body["input"]["profile"], "python");
+    let evaluate = &submits[6].body["input"]["evaluate"];
+    assert_eq!(evaluate["kind"], "test");
+    assert_eq!(evaluate["expected_revision"], 1);
+    assert_eq!(evaluate["changes"][0]["op"], "write");
+    assert_eq!(submits[9].body["input"]["upgrade"]["apply"], true);
+    assert_eq!(
+        submits[9].body["input"]["upgrade"]["packages"],
+        json!(["serde"])
+    );
+    assert_eq!(submits[10].body["input"]["source"]["id"], WS);
+    assert_eq!(mock.requests("/api/workspaces/status").len(), 0);
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end journey over decode/apply/stale/conflict.
+async fn job_apply_files_is_atomic_and_pinned() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 5));
+    mock.push("/api/jobs", 202, job("job-fmt", "format", "queued", None));
+
+    let lock_bytes = b"lockfile = 1\n";
+    let toml_bytes = b"toml = true\n";
+    let files = json!([
+        changed_file("Cargo.lock", lock_bytes),
+        changed_file("Cargo.toml", toml_bytes)
+    ]);
+    let result = |revision: i64, files: &Value| {
+        json!({
+            "status": "succeeded",
+            "checks": [],
+            "files": files,
+            "workspaces": [{"id": WS, "revision": revision}]
+        })
+    };
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job("job-fmt", "format", "succeeded", Some(result(5, &files))),
+    );
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job("job-fmt", "format", "succeeded", Some(result(4, &files))),
+    );
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job("job-fmt", "format", "succeeded", Some(result(5, &files))),
+    );
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job("job-fmt", "format", "succeeded", Some(result(5, &files))),
+    );
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "job-missing",
+            "format",
+            "succeeded",
+            Some(result(5, &files)),
+        ),
+    );
+    let corrupt = json!([{
+        "path": "Cargo.lock",
+        "encoding": "gzip+base64",
+        "data": base64_encode(b"not gzip")
+    }]);
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job("job-fmt", "format", "succeeded", Some(result(5, &corrupt))),
+    );
+    mock.push(
+        "/api/workspaces/apply",
+        200,
+        json!({"id": WS, "revision": 6, "results": []}),
+    );
+    let (conflict_status, conflict_body) = error_reply(409, "revision_conflict");
+    mock.push("/api/workspaces/apply", conflict_status, conflict_body);
+
+    let journal = temp_journal("apply-files");
+    let mut client = Harness::spawn(&url, &journal, None).await;
+    client.ok("workspace_open", json!({"alias": "w"})).await;
+    client
+        .ok(
+            "job_submit",
+            json!({"kind": "format", "input": {"source": {"kind": "workspace", "id": "w"}}}),
+        )
+        .await;
+
+    let applied = client
+        .ok("job_apply_files", json!({"job": "job-fmt"}))
+        .await;
+    assert_eq!(applied["id"], WS);
+    assert_eq!(applied["revision"], 6);
+    let apply_requests = mock.requests("/api/workspaces/apply");
+    assert_eq!(apply_requests.len(), 1);
+    let request = &apply_requests[0];
+    assert_eq!(request.body["id"], WS);
+    assert_eq!(request.body["expected_revision"], 5);
+    let ops = request.body["ops"].as_array().expect("ops array");
+    assert_eq!(ops.len(), 2);
+    let first = coding::workspace::base64_decode(ops[0]["base64"].as_str().unwrap()).unwrap();
+    let second = coding::workspace::base64_decode(ops[1]["base64"].as_str().unwrap()).unwrap();
+    assert_eq!(first, lock_bytes);
+    assert_eq!(second, toml_bytes);
+    assert_eq!(ops[0]["op"], "write");
+    assert_eq!(ops[0]["path"], "Cargo.lock");
+    assert!(ops[0].get("encoding").is_none());
+    let journal_text = std::fs::read_to_string(&journal).expect("journal");
+    assert!(journal_text.contains("\"revision\":6"));
+
+    let stale = client
+        .err("job_apply_files", json!({"job": "job-fmt"}))
+        .await;
+    assert_eq!(stale["class"], "stale_snapshot");
+
+    let mismatch_pin = client
+        .err(
+            "job_apply_files",
+            json!({"job": "job-fmt", "expected_revision": 99}),
+        )
+        .await;
+    assert_eq!(mismatch_pin["class"], "stale_snapshot");
+
+    let moved = client
+        .err("job_apply_files", json!({"job": "job-fmt"}))
+        .await;
+    assert_eq!(moved["class"], "conflict_revision");
+    assert_eq!(
+        mock.requests("/api/workspaces/apply").len(),
+        2,
+        "a conflict must not be retried"
+    );
+
+    let unknown = client
+        .err("job_apply_files", json!({"job": "job-missing"}))
+        .await;
+    assert_eq!(unknown["class"], "stale_snapshot");
+
+    let corrupt_error = client
+        .err("job_apply_files", json!({"job": "job-fmt"}))
+        .await;
+    assert_eq!(corrupt_error["class"], "code_failed");
+    assert_eq!(
+        mock.requests("/api/workspaces/apply").len(),
+        2,
+        "a corrupt result must not reach the apply route"
+    );
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: deliver, create_repo and every stable error class.
+async fn deliver_create_repo_and_error_classes() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 2));
+    mock.push(
+        "/api/jobs",
+        202,
+        job("job-deliver", "github_op", "queued", None),
+    );
+    mock.push(
+        "/api/jobs",
+        202,
+        job("job-repo", "repo_create", "queued", None),
+    );
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "job-deliver",
+            "github_op",
+            "succeeded",
+            Some(json!({"status": "succeeded", "checks": []})),
+        ),
+    );
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "job-repo",
+            "repo_create",
+            "succeeded",
+            Some(json!({"status": "succeeded", "checks": []})),
+        ),
+    );
+
+    let journal = temp_journal("deliver");
+    let mut client = Harness::spawn(&url, &journal, None).await;
+    client.ok("workspace_open", json!({"alias": "w"})).await;
+
+    let delivered = client
+        .ok(
+            "deliver",
+            json!({
+                "workspace": "w",
+                "repo": "acme/app",
+                "title": "Fix",
+                "body": "body",
+                "base": "main",
+                "draft": true,
+                "include": ["src/**"],
+                "mark_ready": true
+            }),
+        )
+        .await;
+    assert_eq!(delivered["id"], "job-deliver");
+    let submits = mock.requests("/api/jobs");
+    assert_eq!(submits[0].body["kind"], "github_op");
+    assert_eq!(
+        submits[0].body["input"]["source"],
+        json!({"kind": "workspace", "id": WS})
+    );
+    assert_eq!(submits[0].body["input"]["output"]["repo"], "acme/app");
+    assert_eq!(submits[0].body["input"]["output"]["title"], "Fix");
+    assert_eq!(submits[0].body["input"]["output"]["base"], "main");
+    assert_eq!(submits[0].body["input"]["output"]["draft"], true);
+    assert_eq!(submits[0].body["input"]["output"]["mark_ready"], true);
+    assert_eq!(
+        submits[0].body["input"]["output"]["include"],
+        json!(["src/**"])
+    );
+
+    let created = client
+        .ok(
+            "create_repo",
+            json!({"repo": "acme/new", "private": true, "description": "Demo"}),
+        )
+        .await;
+    assert_eq!(created["id"], "job-repo");
+    let submits = mock.requests("/api/jobs");
+    assert_eq!(submits[1].body["kind"], "repo_create");
+    assert_eq!(
+        submits[1].body["input"]["repo_create"],
+        json!({"repo": "acme/new", "private": true, "description": "Demo"})
+    );
+    assert!(submits[1].body["input"].get("source").is_none());
+
+    let status_cases = [
+        ("auth", 401, "unauthorized"),
+        ("not_found", 404, "workspace_not_found"),
+        ("invalid_argument", 400, "invalid_request"),
+        ("conflict_revision", 409, "revision_conflict"),
+        ("conflict_content", 409, "edit_conflict"),
+        ("limit", 413, "workspace_too_large"),
+        ("unsupported", 400, "unsupported_job_kind"),
+        ("infra_transient", 503, "unavailable"),
+    ];
+    for (expected, status, code) in status_cases {
+        let (status, body) = error_reply(status, code);
+        mock.push("/api/workspaces/status", status, body);
+        let error = client
+            .err("workspace_status", json!({"workspace": "w"}))
+            .await;
+        assert_eq!(error["class"], expected, "case {code}: {error}");
+        a_retryable_check(expected, &error);
+    }
+
+    mock.push("/api/jobs", 202, job("job-fail", "test", "queued", None));
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "job-fail",
+            "test",
+            "failed",
+            Some(json!({
+                "status": "failed",
+                "checks": [{"name": "test", "status": "failed"}],
+                "error": null
+            })),
+        ),
+    );
+    client
+        .ok(
+            "job_submit",
+            json!({"kind": "test", "input": {"source": {"kind": "workspace", "id": "w"}}}),
+        )
+        .await;
+    let code_failed = client
+        .err("job_wait", json!({"job": "job-fail", "wait_seconds": 1}))
+        .await;
+    assert_eq!(code_failed["class"], "code_failed");
+
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job(
+            "job-unknown",
+            "format",
+            "succeeded",
+            Some(json!({"status": "succeeded", "checks": [], "files": []})),
+        ),
+    );
+    let stale = client
+        .err("job_apply_files", json!({"job": "job-unknown"}))
+        .await;
+    assert_eq!(stale["class"], "stale_snapshot");
+
+    let unknown_kind = client
+        .err("job_submit", json!({"kind": "bogus", "input": {}}))
+        .await;
+    assert_eq!(unknown_kind["class"], "invalid_argument");
+    let parity = client
+        .err("job_submit", json!({"kind": "parity_schema", "input": {}}))
+        .await;
+    assert_eq!(parity["class"], "unsupported");
+    let _ = std::fs::remove_file(&journal);
+}
+
+fn a_retryable_check(expected_class: &str, error: &Value) {
+    let expected = expected_class == "infra_transient";
+    assert_eq!(
+        error["retryable"], expected,
+        "{expected_class}: retryable flag"
+    );
+}
+
+#[tokio::test]
+async fn hook_fails_closed_and_allows_coding_mcp() {
+    assert_eq!(
+        hook_decision(r#"{"tool_name":"mcp__coding__write"}"#),
+        "allow"
+    );
+    assert_eq!(
+        hook_decision(r#"{"tool_name":"mcp__coding__workspace_open"}"#),
+        "allow"
+    );
+    for denied in [
+        r#"{"tool_name":"Bash"}"#,
+        r#"{"tool_name":"Read"}"#,
+        r#"{"tool_name":"Edit"}"#,
+        r#"{"tool_name":"Write"}"#,
+        r#"{"tool_name":"mcp__other__x"}"#,
+        r#"{"tool_name":"mcp__coding__"}"#,
+        "{}",
+        "not json",
+    ] {
+        assert_eq!(hook_decision(denied), "deny", "input: {denied}");
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: concurrent processes share one journal and mock server.
+async fn journal_is_append_only_locked_and_sanitized() {
+    const TOKEN: &str = "TOKENSECRET-XYZ";
+    const CONTENT: &str = "REPO-CONTENT-MARKER";
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 1));
+    mock.push(
+        "/api/workspaces/apply",
+        200,
+        json!({"id": WS, "revision": 2, "results": []}),
+    );
+    mock.push("/api/workspaces/status", 200, meta(WS, None, 3));
+    let journal = temp_journal("concurrent");
+
+    let mut tasks = Vec::new();
+    for index in 0..4 {
+        let url = url.clone();
+        let journal = journal.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut client = Harness::spawn(&url, &journal, Some(TOKEN)).await;
+            let alias = format!("a{index}");
+            client
+                .ok(
+                    "workspace_open",
+                    json!({"from": {"kind": "empty"}, "alias": alias}),
+                )
+                .await;
+            if index == 0 {
+                client
+                    .ok(
+                        "write",
+                        json!({"workspace": "a0", "path": "a.txt", "text": CONTENT}),
+                    )
+                    .await;
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.expect("concurrent task");
+    }
+
+    let text = std::fs::read_to_string(&journal).expect("journal");
+    assert!(!text.contains(TOKEN), "journal stored the token");
+    assert!(!text.contains(CONTENT), "journal stored repository content");
+    let lines: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines.len(), 18, "records: {text}");
+    for line in &lines {
+        let value: Value = serde_json::from_str(line).expect("each line is valid JSON");
+        assert!(value.get("type").and_then(Value::as_str).is_some());
+    }
+    let request = mock
+        .all_requests()
+        .into_iter()
+        .find(|request| request.path == "/api/workspaces")
+        .expect("open request");
+    assert_eq!(
+        request.headers.get("authorization").map(String::as_str),
+        Some("Bearer TOKENSECRET-XYZ")
+    );
+
+    let mut client = Harness::spawn(&url, &journal, Some(TOKEN)).await;
+    client.ok("workspace_use", json!({"workspace": "a0"})).await;
+    let grown = std::fs::read_to_string(&journal).expect("journal grown");
+    assert!(grown.starts_with(&text), "journal is append-only");
+    assert!(grown.len() > text.len());
+    let _ = std::fs::remove_file(&journal);
+}
