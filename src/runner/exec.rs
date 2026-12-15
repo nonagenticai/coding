@@ -1182,10 +1182,18 @@ async fn run_command_kind(
     }
     let plan_dir = unit_plan_dir(unit);
     let target_dir = target_dir_for(&plan_dir);
-    let mut env_owned: Vec<(String, String)> = crate::runner::mutate::python_env()
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value.to_owned()))
-        .collect();
+    let program_name = command.argv.first().map_or("", String::as_str);
+    let mut env_owned: Vec<(String, String)> = if matches!(
+        program_name,
+        "uv" | "ruff" | "python" | "python3" | "pytest"
+    ) {
+        crate::runner::mutate::python_env()
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let services = command.services.as_ref();
     if services.is_some_and(|services| services.postgres) {
         if !database.available() {
