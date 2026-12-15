@@ -1,10 +1,17 @@
-//! The GitHub App that lets a job clone a private repository.
+//! The GitHub App identities that let a job clone, read, deliver and create repositories.
 //!
-//! The estate already runs one App for exactly this kind of work — `code-graph-helper-app`
-//! (id 2333879) — so this module reuses it rather than minting a second identity. The worker
-//! signs a short-lived RS256 JWT with the App's private key, exchanges it for an **installation
-//! token** (1 h), and hands that token to the Pod for one clone. The private key never leaves
-//! the worker.
+//! The estate runs two Apps for this work:
+//!
+//! * the primary `code-graph-helper-app` (id 2333879, installed on `nonagenticai`), unchanged;
+//! * the public `nonagenticai` App (id 5029921, installed on the `conveyor-coding` sandbox
+//!   organisation with `administration: write`), which the older `coding-github` service used as
+//!   `PUBLIC_APP` for sandbox repositories.
+//!
+//! A token mint is installation-scoped, so the worker selects the identity by the repository's
+//! owner: a configured sandbox owner routes to the public App, every other owner keeps the
+//! primary. The worker signs a short-lived RS256 JWT with the App's private key, exchanges it for
+//! an **installation token** (1 h), and hands that token to the Pod for one clone. The private key
+//! never leaves the worker.
 //!
 //! Fail-safe rules:
 //!
@@ -27,6 +34,15 @@ pub const APP_ID_ENV: &str = "CODING_GITHUB_APP_ID";
 pub const INSTALLATION_ID_ENV: &str = "CODING_GITHUB_APP_INSTALLATION_ID";
 /// `CODING_GITHUB_APP_PRIVATE_KEY_PATH`: the PEM file, mounted from a Secret.
 pub const PRIVATE_KEY_PATH_ENV: &str = "CODING_GITHUB_APP_PRIVATE_KEY_PATH";
+/// `CODING_GITHUB_PUBLIC_APP_ID`: the public App id for sandbox-org repositories.
+pub const PUBLIC_APP_ID_ENV: &str = "CODING_GITHUB_PUBLIC_APP_ID";
+/// `CODING_GITHUB_PUBLIC_APP_INSTALLATION_ID`: the public App's installation on the sandbox org.
+pub const PUBLIC_INSTALLATION_ID_ENV: &str = "CODING_GITHUB_PUBLIC_APP_INSTALLATION_ID";
+/// `CODING_GITHUB_PUBLIC_APP_PRIVATE_KEY_PATH`: the public App's PEM file, mounted from a Secret.
+pub const PUBLIC_PRIVATE_KEY_PATH_ENV: &str = "CODING_GITHUB_PUBLIC_APP_PRIVATE_KEY_PATH";
+/// `CODING_GITHUB_PUBLIC_APP_OWNERS`: comma/space-separated owners routed to the public App
+/// (for example `conveyor-coding`). Every other owner keeps the primary App.
+pub const PUBLIC_APP_OWNERS_ENV: &str = "CODING_GITHUB_PUBLIC_APP_OWNERS";
 
 /// How long a minted installation token is reused. GitHub issues them for an hour; the margin
 /// covers clock skew and the longest clone.
@@ -40,8 +56,8 @@ const JWT_BACKDATE_SECONDS: u64 = 60;
 /// private key ever lands in the repository (the estate's secret scan would — correctly — flag it).
 type Signer = Box<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
 
-/// The App identity, with one cached installation token.
-pub struct GitHubApp {
+/// One App identity, with its own cached installation token.
+struct Identity {
     app_id: String,
     installation_id: String,
     sign: Signer,
@@ -50,50 +66,21 @@ pub struct GitHubApp {
     cached: Mutex<Option<(String, Instant)>>,
 }
 
-impl GitHubApp {
-    /// Read the App from the environment. `Ok(None)` means "not configured": public clones only.
-    /// A *present but broken* configuration is an error, so a typo cannot silently downgrade to
-    /// anonymous clones of private repositories.
-    ///
-    /// # Errors
-    ///
-    /// A `String` naming the failure when only some of the three app variables are set, or
-    /// when the private key file cannot be read or is not an RSA key.
-    pub fn from_env() -> Result<Option<Self>, String> {
-        let read = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        };
-        Self::from_parts(
-            read(APP_ID_ENV),
-            read(INSTALLATION_ID_ENV),
-            read(PRIVATE_KEY_PATH_ENV),
-        )
-    }
-
-    /// The configuration rule, split out so it is testable without mutating the process env
-    /// (`#![forbid(unsafe_code)]` rules out `set_var`).
-    ///
-    /// # Errors
-    ///
-    /// A `String` naming the failure when only some of the three values are present, or when
-    /// `key_path` cannot be read or is not an RSA key.
-    pub fn from_parts(
+impl Identity {
+    fn from_parts(
         app_id: Option<String>,
         installation_id: Option<String>,
         key_path: Option<String>,
+        env_names: (&str, &str, &str),
     ) -> Result<Option<Self>, String> {
+        let (app_id_env, installation_id_env, key_path_env) = env_names;
         match (app_id, installation_id, key_path) {
             (None, None, None) => Ok(None),
             (Some(app_id), Some(installation_id), Some(path)) => {
-                let pem = std::fs::read(&path).map_err(|err| {
-                    format!("{PRIVATE_KEY_PATH_ENV} {path} cannot be read: {err}")
-                })?;
-                let key = parse_private_key(&pem).map_err(|err| {
-                    format!("{PRIVATE_KEY_PATH_ENV} {path} is not an RSA key: {err}")
-                })?;
+                let pem = std::fs::read(&path)
+                    .map_err(|err| format!("{key_path_env} {path} cannot be read: {err}"))?;
+                let key = parse_private_key(&pem)
+                    .map_err(|err| format!("{key_path_env} {path} is not an RSA key: {err}"))?;
                 Ok(Some(Self {
                     app_id,
                     installation_id,
@@ -105,30 +92,12 @@ impl GitHubApp {
             }
             // Half a configuration is a mistake, not a choice.
             _ => Err(format!(
-                "{APP_ID_ENV}, {INSTALLATION_ID_ENV} and {PRIVATE_KEY_PATH_ENV} must be set together"
+                "{app_id_env}, {installation_id_env} and {key_path_env} must be set together"
             )),
         }
     }
 
-    /// A test App pointed at a local API, with a caller-supplied signer.
-    pub fn with_signer(
-        app_id: &str,
-        installation_id: &str,
-        api_base: &str,
-        sign: impl Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            app_id: app_id.to_owned(),
-            installation_id: installation_id.to_owned(),
-            sign: Box::new(sign),
-            api_base: api_base.trim_end_matches('/').to_owned(),
-            cached: Mutex::new(None),
-        }
-    }
-
-    /// The API base this App talks to (github.com, or a test stub).
-    #[must_use]
-    pub fn api_base(&self) -> &str {
+    fn api_base(&self) -> &str {
         &self.api_base
     }
 
@@ -138,7 +107,7 @@ impl GitHubApp {
     ///
     /// A `String` naming the failure when the app JWT cannot be signed, the token request
     /// fails or is refused, or the response is unreadable or carries an empty token.
-    pub async fn installation_token(&self) -> Result<String, String> {
+    async fn installation_token(&self) -> Result<String, String> {
         // The lock covers the cache, never the mint: holding it across `mint().await` lets one
         // hung token request block every clone and delivery in the process. A concurrent pair of
         // callers may mint twice; an installation token is not single-use, so that is harmless.
@@ -197,7 +166,7 @@ impl GitHubApp {
     ///
     /// A `String` naming the failure when the system clock is before the Unix epoch or the
     /// signer rejects the signing input.
-    pub fn jwt(&self) -> Result<String, String> {
+    fn jwt(&self) -> Result<String, String> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|err| format!("system clock is before the epoch: {err}"))?
@@ -216,6 +185,248 @@ impl GitHubApp {
         let signature = (self.sign)(signing_input.as_bytes())?;
         Ok(format!("{signing_input}.{}", base64_url(&signature)))
     }
+}
+
+/// The public App identity together with the repository owners it serves.
+struct PublicIdentity {
+    owners: Vec<String>,
+    identity: Identity,
+}
+
+/// The App identities, with one cached installation token per identity.
+pub struct GitHubApp {
+    primary: Identity,
+    public: Option<PublicIdentity>,
+}
+
+impl GitHubApp {
+    /// Read the Apps from the environment. `Ok(None)` means "not configured": public clones only.
+    /// A *present but broken* configuration is an error, so a typo cannot silently downgrade to
+    /// anonymous clones of private repositories.
+    ///
+    /// # Errors
+    ///
+    /// A `String` naming the failure when only some of the variables of an App are set, when the
+    /// public App and its owner list disagree, or when a private key file cannot be read or is
+    /// not an RSA key.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let read = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let public_owners = read(PUBLIC_APP_OWNERS_ENV);
+        Self::from_parts_with_public(
+            (
+                read(APP_ID_ENV),
+                read(INSTALLATION_ID_ENV),
+                read(PRIVATE_KEY_PATH_ENV),
+            ),
+            (
+                read(PUBLIC_APP_ID_ENV),
+                read(PUBLIC_INSTALLATION_ID_ENV),
+                read(PUBLIC_PRIVATE_KEY_PATH_ENV),
+            ),
+            public_owners.as_deref(),
+        )
+    }
+
+    /// The primary-only configuration rule, split out so it is testable without mutating the
+    /// process env (`#![forbid(unsafe_code)]` rules out `set_var`).
+    ///
+    /// # Errors
+    ///
+    /// A `String` naming the failure when only some of the three values are present, or when
+    /// `key_path` cannot be read or is not an RSA key.
+    pub fn from_parts(
+        app_id: Option<String>,
+        installation_id: Option<String>,
+        key_path: Option<String>,
+    ) -> Result<Option<Self>, String> {
+        Self::from_parts_with_public(
+            (app_id, installation_id, key_path),
+            (None, None, None),
+            None,
+        )
+    }
+
+    /// Both identities, with the public App's owner list. The public trio and the owner list
+    /// are all-or-nothing: either both are configured, or neither is.
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`Self::from_parts`], plus a public App without owners or owners
+    /// without the public App.
+    pub fn from_parts_with_public(
+        primary: (Option<String>, Option<String>, Option<String>),
+        public: (Option<String>, Option<String>, Option<String>),
+        public_owners: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let primary = Identity::from_parts(
+            primary.0,
+            primary.1,
+            primary.2,
+            (APP_ID_ENV, INSTALLATION_ID_ENV, PRIVATE_KEY_PATH_ENV),
+        )?;
+        let owners = parse_owners(public_owners);
+        let public_configured = public.0.is_some() || public.1.is_some() || public.2.is_some();
+        let public = Identity::from_parts(
+            public.0,
+            public.1,
+            public.2,
+            (
+                PUBLIC_APP_ID_ENV,
+                PUBLIC_INSTALLATION_ID_ENV,
+                PUBLIC_PRIVATE_KEY_PATH_ENV,
+            ),
+        )?;
+        let Some(primary) = primary else {
+            if public_configured || !owners.is_empty() {
+                return Err(format!(
+                    "{PUBLIC_APP_ID_ENV} needs the primary App ({APP_ID_ENV}, \
+                     {INSTALLATION_ID_ENV}, {PRIVATE_KEY_PATH_ENV})"
+                ));
+            }
+            return Ok(None);
+        };
+        let public = match (public, owners.is_empty()) {
+            (Some(identity), false) => Some(PublicIdentity { owners, identity }),
+            (Some(_), true) => {
+                return Err(format!(
+                    "{PUBLIC_APP_OWNERS_ENV} must name at least one owner when the public App is \
+                     configured"
+                ));
+            }
+            (None, true) => None,
+            (None, false) => {
+                return Err(format!(
+                    "{PUBLIC_APP_OWNERS_ENV} is set but {PUBLIC_APP_ID_ENV}, \
+                     {PUBLIC_INSTALLATION_ID_ENV} and {PUBLIC_PRIVATE_KEY_PATH_ENV} are not"
+                ));
+            }
+        };
+        Ok(Some(Self { primary, public }))
+    }
+
+    /// A test App pointed at a local API, with a caller-supplied signer.
+    pub fn with_signer(
+        app_id: &str,
+        installation_id: &str,
+        api_base: &str,
+        sign: impl Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            primary: Identity {
+                app_id: app_id.to_owned(),
+                installation_id: installation_id.to_owned(),
+                sign: Box::new(sign),
+                api_base: api_base.trim_end_matches('/').to_owned(),
+                cached: Mutex::new(None),
+            },
+            public: None,
+        }
+    }
+
+    /// Add a public App identity serving `owners`, for tests and composition.
+    #[must_use]
+    pub fn with_public_signer(
+        mut self,
+        owners: &[&str],
+        app_id: &str,
+        installation_id: &str,
+        api_base: &str,
+        sign: impl Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.public = Some(PublicIdentity {
+            owners: owners.iter().map(|owner| (*owner).to_owned()).collect(),
+            identity: Identity {
+                app_id: app_id.to_owned(),
+                installation_id: installation_id.to_owned(),
+                sign: Box::new(sign),
+                api_base: api_base.trim_end_matches('/').to_owned(),
+                cached: Mutex::new(None),
+            },
+        });
+        self
+    }
+
+    /// The identity serving `repo` (`owner/name`): sandbox owners route to the public App.
+    fn identity_for(&self, repo: &str) -> &Identity {
+        let owner = repo.split_once('/').map_or(repo, |(owner, _)| owner);
+        if let Some(public) = &self.public
+            && public
+                .owners
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(owner))
+        {
+            return &public.identity;
+        }
+        &self.primary
+    }
+
+    /// The primary API base (github.com, or a test stub).
+    #[must_use]
+    pub fn api_base(&self) -> &str {
+        self.primary.api_base()
+    }
+
+    /// The API base serving `repo` (github.com, or a test stub).
+    #[must_use]
+    pub fn api_base_for(&self, repo: &str) -> &str {
+        self.identity_for(repo).api_base()
+    }
+
+    /// The primary installation token (kept for callers with no repository owner).
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`Self::installation_token_for`].
+    pub async fn installation_token(&self) -> Result<String, String> {
+        self.primary.installation_token().await
+    }
+
+    /// An installation token for `repo` (`owner/name`), selected by its owner.
+    ///
+    /// # Errors
+    ///
+    /// A `String` naming the failure when the app JWT cannot be signed, the token request
+    /// fails or is refused, or the response is unreadable or carries an empty token.
+    pub async fn installation_token_for(&self, repo: &str) -> Result<String, String> {
+        self.identity_for(repo).installation_token().await
+    }
+
+    /// The installation token and trimmed API base for `repo`, from the identity by its owner.
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`Self::installation_token_for`].
+    pub async fn token_and_api_for(&self, repo: &str) -> Result<(String, String), String> {
+        let identity = self.identity_for(repo);
+        let token = identity.installation_token().await?;
+        Ok((token, identity.api_base().trim_end_matches('/').to_owned()))
+    }
+
+    /// The primary App JWT: RS256 over `header.payload`, valid for [`JWT_TTL_SECONDS`].
+    ///
+    /// # Errors
+    ///
+    /// A `String` naming the failure when the system clock is before the Unix epoch or the
+    /// signer rejects the signing input.
+    pub fn jwt(&self) -> Result<String, String> {
+        self.primary.jwt()
+    }
+}
+
+/// Split an owner list on commas or whitespace, dropping empty entries.
+fn parse_owners(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|owner| !owner.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The slice of GitHub's response this module needs.
@@ -614,5 +825,99 @@ mod tests {
         ] {
             assert!(parse_private_key(bad.as_bytes()).is_err(), "{bad:?}");
         }
+    }
+
+    /// A token endpoint that names itself and the installation id, so a test can tell which
+    /// identity minted.
+    async fn token_stub(label: &'static str) -> String {
+        async fn mint(
+            axum::extract::State(label): axum::extract::State<&'static str>,
+            axum::extract::Path(id): axum::extract::Path<String>,
+        ) -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::json!({"token": format!("{label}-{id}")}))
+        }
+        let app = axum::Router::new()
+            .route(
+                "/app/installations/{id}/access_tokens",
+                axum::routing::post(mint),
+            )
+            .with_state(label);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let address = listener.local_addr().expect("stub address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{address}")
+    }
+
+    fn two_apps(primary: &str, public: &str) -> GitHubApp {
+        GitHubApp::with_signer("2333879", "131797507", primary, |_| Ok(vec![1u8; 256]))
+            .with_public_signer(&["conveyor-coding"], "5029921", "170529260", public, |_| {
+                Ok(vec![1u8; 256])
+            })
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_owner_routes_to_the_public_app() {
+        let primary = token_stub("primary").await;
+        let public = token_stub("public").await;
+        let app = two_apps(&primary, &public);
+        let (token, api) = app
+            .token_and_api_for("conveyor-coding/mcp-demo-fixture")
+            .await
+            .expect("the public identity mints");
+        assert_eq!(token, "public-170529260");
+        assert_eq!(api, public);
+        assert_eq!(
+            app.api_base_for("Conveyor-Coding/mcp-demo-fixture"),
+            public,
+            "the owner match is case-insensitive"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_platform_owner_keeps_the_primary_app() {
+        let primary = token_stub("primary").await;
+        let public = token_stub("public").await;
+        let app = two_apps(&primary, &public);
+        let (token, api) = app
+            .token_and_api_for("nonagenticai/coding")
+            .await
+            .expect("the primary identity mints");
+        assert_eq!(token, "primary-131797507");
+        assert_eq!(api, primary);
+        assert_eq!(app.api_base_for("nonagenticai/coding"), primary);
+    }
+
+    #[test]
+    fn a_half_public_configuration_is_refused() {
+        let partial = GitHubApp::from_parts_with_public(
+            (None, None, None),
+            (Some("5029921".to_owned()), None, None),
+            Some("conveyor-coding"),
+        );
+        let Err(error) = partial else {
+            panic!("a half public trio must be refused");
+        };
+        assert!(error.contains("set together"), "{error}");
+
+        let owners_only = GitHubApp::from_parts_with_public(
+            (None, None, None),
+            (None, None, None),
+            Some("conveyor-coding"),
+        );
+        let Err(error) = owners_only else {
+            panic!("owners without an App must be refused");
+        };
+        assert!(error.contains("needs the primary App"), "{error}");
+
+        assert!(
+            GitHubApp::from_parts_with_public((None, None, None), (None, None, None), None)
+                .ok()
+                .flatten()
+                .is_none()
+        );
     }
 }

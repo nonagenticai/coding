@@ -27,6 +27,7 @@ struct Inner {
     requests: usize,
     comment_posts: usize,
     comments: Vec<Value>,
+    paths: Vec<String>,
 }
 
 async fn serve(stub: Stub) -> String {
@@ -45,9 +46,23 @@ async fn serve(stub: Stub) -> String {
 async fn api(State(stub): State<Stub>, request: Request) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
-    stub.inner.lock().expect("stub").requests += 1;
+    {
+        let mut inner = stub.inner.lock().expect("stub");
+        inner.requests += 1;
+        inner.paths.push(path.clone());
+    }
     if path.starts_with("/app/installations/") {
         return Json(json!({"token": "ghs_feedback"})).into_response();
+    }
+    if path == "/repos/conveyor-coding/repo/pulls/7" {
+        return Json(json!({
+            "number": 7, "state": "open", "draft": false, "merged": false, "mergeable": true,
+            "title": "A sandbox PR", "body": "PR body", "html_url": "https://example.test/pr/7",
+            "user": {"login": "octo"}, "head": {"ref": "feature", "sha": "abc"},
+            "base": {"ref": "main", "sha": "def"}, "created_at": "2026-12-15T00:00:00Z",
+            "updated_at": "2026-12-15T00:00:00Z"
+        }))
+        .into_response();
     }
     if path == "/repos/read/repo/pulls/7" {
         return Json(json!({
@@ -274,5 +289,46 @@ async fn comment_is_idempotent_on_retry() {
             .as_str()
             .unwrap()
             .contains("coding-job")
+    );
+}
+
+#[tokio::test]
+async fn a_sandbox_owner_read_uses_the_public_app_token() {
+    let primary = Stub::default();
+    let public = Stub::default();
+    let primary_api = serve(primary.clone()).await;
+    let public_api = serve(public.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", &primary_api, |_| Ok(vec![1u8; 256]))
+        .with_public_signer(
+            &["conveyor-coding"],
+            "5029921",
+            "170529260",
+            &public_api,
+            |_| Ok(vec![1u8; 256]),
+        );
+    let out = execute_with_allowlist(
+        Some(&app),
+        claim(json!({
+            "operation": "pr_state",
+            "repo": "conveyor-coding/repo",
+            "number": 7
+        })),
+        &["conveyor-coding/repo".to_owned()],
+        &["conveyor-coding/repo".to_owned()],
+    )
+    .await
+    .expect("sandbox-owner read routes to the public App");
+    assert_eq!(out["data"]["title"], "A sandbox PR");
+    assert_eq!(
+        primary.inner.lock().expect("stub").requests,
+        0,
+        "the primary App must not be used for a sandbox repository"
+    );
+    let paths = public.inner.lock().expect("stub").paths.clone();
+    assert!(
+        paths
+            .iter()
+            .any(|path| path == "/app/installations/170529260/access_tokens"),
+        "the public App installation mints the token: {paths:?}"
     );
 }

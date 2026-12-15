@@ -180,13 +180,6 @@ pub async fn execute_with_allowlist(
         }
     }
 
-    let token = app.installation_token().await.map_err(|err| JobError {
-        code: "github_app_error".to_owned(),
-        message: err,
-        details: None,
-        retryable: false,
-    })?;
-    let api = app.api_base().trim_end_matches('/').to_owned();
     // A stalled connection must not pin a worker slot forever: the heartbeat keeps renewing the
     // lease while this future runs, so only these bounds (and the job's own timeout) end it.
     let deadline = tokio::time::Instant::now()
@@ -202,20 +195,31 @@ pub async fn execute_with_allowlist(
             retryable: true,
         })?;
 
-    let context = DeliveryContext {
-        pool,
-        claim: &claim,
-        workspace_id: workspace_id.as_deref(),
-        workspace_source,
-        dir: &dir,
-        client: &client,
-        api: &api,
-        token: &token,
-        deadline,
-    };
     let mut results = Vec::with_capacity(outputs.len());
     for output in &outputs {
         ensure_time(deadline)?;
+        // Each target's repository owner selects the App identity, so a multi-output delivery
+        // across organisations mints one installation token per identity.
+        let (token, api) = app
+            .token_and_api_for(&output.repo)
+            .await
+            .map_err(|err| JobError {
+                code: "github_app_error".to_owned(),
+                message: err,
+                details: None,
+                retryable: false,
+            })?;
+        let context = DeliveryContext {
+            pool,
+            claim: &claim,
+            workspace_id: workspace_id.as_deref(),
+            workspace_source,
+            dir: &dir,
+            client: &client,
+            api: &api,
+            token: &token,
+            deadline,
+        };
         results.push(deliver_one(&context, output).await?);
     }
     Ok(combine_results(&results, workspace_usage.as_ref()))
