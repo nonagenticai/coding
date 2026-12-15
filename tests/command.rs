@@ -372,7 +372,7 @@ async fn l10_4_arguments_are_literal_argv_without_a_shell() {
         "line\nbreak",
     ];
     let mut full_argv: Vec<&str> = vec!["python3", "argv_dump.py"];
-    full_argv.extend(literal.iter().map(String::as_str));
+    full_argv.extend(literal.iter().copied());
     let spec = spec_with(&full_argv, Some(source), None, false, None, None);
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in(&spec, &mut cancel, work.path()).await;
