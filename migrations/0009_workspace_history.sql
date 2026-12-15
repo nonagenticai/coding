@@ -23,6 +23,7 @@ CREATE TABLE workspace_revisions (
 CREATE INDEX workspace_revisions_tenant_idx
     ON workspace_revisions (tenant_id, workspace_id, revision);
 
+-- Mode 40960 (0o120000) records an in-tree symlink, matching `0010_workspace_symlinks.sql`.
 CREATE TABLE workspace_revision_files (
     tenant_id    text NOT NULL,
     workspace_id uuid NOT NULL,
@@ -30,7 +31,7 @@ CREATE TABLE workspace_revision_files (
     path         text NOT NULL,
     sha256       text NOT NULL,
     size         bigint NOT NULL CHECK (size >= 0),
-    mode         integer NOT NULL DEFAULT 420 CHECK (mode IN (420, 493)),
+    mode         integer NOT NULL DEFAULT 420 CHECK (mode IN (420, 493, 40960)),
     is_binary    boolean NOT NULL DEFAULT false,
     PRIMARY KEY (workspace_id, revision, path),
     FOREIGN KEY (workspace_id, revision)
