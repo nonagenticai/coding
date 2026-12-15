@@ -62,11 +62,12 @@ async fn serve_for(stub: Stub, org: &'static str, name: &'static str) -> String 
                 .unwrap_or_default();
             let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             stub.inner.lock().expect("stub lock").create_body = Some(body);
+            let html_url = format!("https://github.com/{repo}");
             return (
                 StatusCode::CREATED,
                 Json(json!({
                     "full_name": repo,
-                    "html_url": format!("https://github.com/{repo}"),
+                    "html_url": html_url,
                     "default_branch": "main",
                     "private": true
                 })),

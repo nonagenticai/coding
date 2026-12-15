@@ -216,6 +216,7 @@ impl GitHubApp {
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
         };
+        let public_owners = read(PUBLIC_APP_OWNERS_ENV);
         Self::from_parts_with_public(
             (
                 read(APP_ID_ENV),
@@ -227,7 +228,7 @@ impl GitHubApp {
                 read(PUBLIC_INSTALLATION_ID_ENV),
                 read(PUBLIC_PRIVATE_KEY_PATH_ENV),
             ),
-            read(PUBLIC_APP_OWNERS_ENV),
+            public_owners.as_deref(),
         )
     }
 
@@ -260,7 +261,7 @@ impl GitHubApp {
     pub fn from_parts_with_public(
         primary: (Option<String>, Option<String>, Option<String>),
         public: (Option<String>, Option<String>, Option<String>),
-        public_owners: Option<String>,
+        public_owners: Option<&str>,
     ) -> Result<Option<Self>, String> {
         let primary = Identity::from_parts(
             primary.0,
@@ -268,7 +269,7 @@ impl GitHubApp {
             primary.2,
             (APP_ID_ENV, INSTALLATION_ID_ENV, PRIVATE_KEY_PATH_ENV),
         )?;
-        let owners = parse_owners(public_owners.as_deref());
+        let owners = parse_owners(public_owners);
         let public_configured = public.0.is_some() || public.1.is_some() || public.2.is_some();
         let public = Identity::from_parts(
             public.0,
@@ -328,6 +329,7 @@ impl GitHubApp {
     }
 
     /// Add a public App identity serving `owners`, for tests and composition.
+    #[must_use]
     pub fn with_public_signer(
         mut self,
         owners: &[&str],
@@ -894,7 +896,7 @@ mod tests {
         let partial = GitHubApp::from_parts_with_public(
             (None, None, None),
             (Some("5029921".to_owned()), None, None),
-            Some("conveyor-coding".to_owned()),
+            Some("conveyor-coding"),
         );
         let Err(error) = partial else {
             panic!("a half public trio must be refused");
@@ -904,7 +906,7 @@ mod tests {
         let owners_only = GitHubApp::from_parts_with_public(
             (None, None, None),
             (None, None, None),
-            Some("conveyor-coding".to_owned()),
+            Some("conveyor-coding"),
         );
         let Err(error) = owners_only else {
             panic!("owners without an App must be refused");
