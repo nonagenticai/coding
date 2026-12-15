@@ -2344,6 +2344,7 @@ exit 0"#,
     assert_eq!(log_lines(work.source())[2], "test");
 }
 
+#[allow(clippy::too_many_lines)] // reason: one fixture matrix over js, go and c mutations.
 #[tokio::test]
 async fn l7_mutating_kinds_cover_new_profiles() {
     // JS format (bun script) returns the changed source file.
@@ -2517,6 +2518,7 @@ async fn l7_missing_markers_and_unsupported_kinds() {
     assert_eq!(names, ["npm ci", "npm run lint"]);
 }
 
+#[allow(clippy::too_many_lines)] // reason: one fixture matrix over Go, bun and ctest reports.
 #[tokio::test]
 async fn l7_structured_test_failures_are_parsed() {
     // Go test JSON: pass, fail (with output), skip.

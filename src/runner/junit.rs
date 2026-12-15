@@ -171,7 +171,7 @@ pub fn parse_go_test_json(
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let test = value
+        let case_name = value
             .get("Test")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
@@ -182,10 +182,10 @@ pub fn parse_go_test_json(
             .unwrap_or_default();
         match action {
             "output" | "build-output" => {
-                let buffer = if test.is_empty() {
+                let buffer = if case_name.is_empty() {
                     package_outputs.entry(package).or_default()
                 } else {
-                    outputs.entry((package, test)).or_default()
+                    outputs.entry((package, case_name)).or_default()
                 };
                 let remaining = MESSAGE_BUFFER.saturating_sub(buffer.len());
                 if remaining > 0 {
@@ -196,13 +196,13 @@ pub fn parse_go_test_json(
                     buffer.push_str(&output[..end]);
                 }
             }
-            "pass" if !test.is_empty() => passed += 1,
-            "skip" if !test.is_empty() => skipped += 1,
-            "fail" if !test.is_empty() => {
+            "pass" if !case_name.is_empty() => passed += 1,
+            "skip" if !case_name.is_empty() => skipped += 1,
+            "fail" if !case_name.is_empty() => {
                 failed += 1;
                 if failures.len() < MAX_FAILURES {
                     let message = outputs
-                        .get(&(package.clone(), test.clone()))
+                        .get(&(package.clone(), case_name.clone()))
                         .map_or("", String::as_str)
                         .trim();
                     let message = if message.is_empty() {
@@ -211,9 +211,9 @@ pub fn parse_go_test_json(
                         message.to_owned()
                     };
                     let name = if package.is_empty() {
-                        test
+                        case_name
                     } else {
-                        format!("{package}::{test}")
+                        format!("{package}::{case_name}")
                     };
                     failures.push(TestFailure {
                         name,

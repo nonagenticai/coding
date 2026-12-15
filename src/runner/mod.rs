@@ -35,6 +35,7 @@ use crate::domain::{JobKind, JobOptions, Profile};
 pub const PYTHON_INSTALL_DIR: &str = "/opt/uv/python";
 
 /// One command in a job's plan. `program` and `args` are static: the plan is compiled in.
+#[allow(clippy::struct_excessive_bools)] // reason: one compiled-in step carries independent flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Planned {
     /// The check name reported in the result.
@@ -437,7 +438,7 @@ pub fn c_source_files(dir: &Path) -> Vec<String> {
             return;
         };
         let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
-        entries.sort_by_key(|entry| entry.file_name());
+        entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
             if out.len() >= C_SOURCE_MAX_FILES {
                 return;
