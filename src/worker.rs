@@ -934,7 +934,10 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::MutateNotEnabled
         | SandboxError::TestFilterNotEnabled
         | SandboxError::OptionsNotEnabled
-        | SandboxError::RootsNotEnabled => ("sandbox_not_configured", false),
+        | SandboxError::RootsNotEnabled
+        | SandboxError::JsNotEnabled
+        | SandboxError::GoNotEnabled
+        | SandboxError::CNotEnabled => ("sandbox_not_configured", false),
         SandboxError::Manifest(_) | SandboxError::SpecTooLarge { .. } => {
             ("invalid_job_spec", false)
         }

@@ -1134,7 +1134,7 @@ async fn l7_profile_capabilities_are_refused_before_any_pod() {
         );
 
         // Positive half: with every flag on, the same job creates its Pod.
-        let stub = stub(StubInner::default());
+        let stub = support::stub(StubInner::default());
         let sandbox = sandbox_for(&stub).await;
         sandbox
             .create_run("job-1", "tenant-a", JobKind::Lint, &spec)

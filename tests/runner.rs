@@ -2523,10 +2523,10 @@ async fn l7_structured_test_failures_are_parsed() {
     let work = WorkDir::new("l7-go-json-fail");
     let dir = work.source().join(".tools");
     let go_body = r#"if [ "$1" = "test" ]; then
-  echo '{"Action":"output","Package":"example/p","Test":"TestBad","Output":"boom\n"}'
-  echo '{"Action":"pass","Package":"example/p","Test":"TestOk"}'
-  echo '{"Action":"fail","Package":"example/p","Test":"TestBad"}'
-  echo '{"Action":"skip","Package":"example/p","Test":"TestSkip"}'
+  printf '%s\n' '{"Action":"output","Package":"example/p","Test":"TestBad","Output":"boom\n"}'
+  printf '%s\n' '{"Action":"pass","Package":"example/p","Test":"TestOk"}'
+  printf '%s\n' '{"Action":"fail","Package":"example/p","Test":"TestBad"}'
+  printf '%s\n' '{"Action":"skip","Package":"example/p","Test":"TestSkip"}'
   exit 1
 fi
 exit 0"#;

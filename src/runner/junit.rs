@@ -181,7 +181,7 @@ pub fn parse_go_test_json(
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
         match action {
-            "output" => {
+            "output" | "build-output" => {
                 let buffer = if test.is_empty() {
                     package_outputs.entry(package).or_default()
                 } else {
