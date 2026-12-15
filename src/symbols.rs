@@ -177,7 +177,7 @@ fn walk(node: Node<'_>, ctx: &mut Walk<'_>, parent: Option<&str>) {
                     .field(node, "type")
                     .or_else(|| ctx.first_line(node))
                     .unwrap_or_else(|| "<impl>".to_owned());
-                let title = truncate_signature(&format!("impl {target}"));
+                let title = truncate_line(&format!("impl {target}"), MAX_SIGNATURE_BYTES);
                 ctx.push(node, &title, "impl", parent);
                 next_parent = Some(title);
                 container = true;
