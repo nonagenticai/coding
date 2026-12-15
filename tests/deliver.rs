@@ -569,7 +569,6 @@ fn workspace_claim(workspace_id: &str) -> JobClaim {
 /// reused across deliveries (one branch, one PR).
 #[allow(clippy::too_many_lines)] // reason: one end-to-end delivery journey over two attempts.
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // reason: one workspace create/edit/deliver scenario.
 async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
     let db = TestDb::new().await;
     let stub = Stub::default();
@@ -746,10 +745,12 @@ async fn a_workspace_symlink_is_delivered_as_git_mode_120000_with_target_text() 
     )
     .await
     .expect("create workspace");
-    let result =
-        execute_with_allowlist(&db.pool, Some(&app), workspace_claim(&workspace.id), &allow)
-            .await
-            .expect("symlink delivery succeeds");
+    // The workspace has no recorded git base, so this delivery is overlay-only (no prune).
+    let mut claim = workspace_claim(&workspace.id);
+    claim.input["output"]["prune"] = json!(false);
+    let result = execute_with_allowlist(&db.pool, Some(&app), claim, &allow)
+        .await
+        .expect("symlink delivery succeeds");
     assert_eq!(result["pr_number"], 7);
 
     {
@@ -839,6 +840,7 @@ async fn moved_base_refuses() {
         TreeFile {
             data: b"a\n".to_vec(),
             executable: false,
+            symlink: false,
         },
     )]
     .into_iter()
@@ -925,6 +927,7 @@ async fn prune_deletes_only_base_paths() {
             TreeFile {
                 data: b"tracked\n".to_vec(),
                 executable: false,
+                symlink: false,
             },
         ),
         (
@@ -932,6 +935,7 @@ async fn prune_deletes_only_base_paths() {
             TreeFile {
                 data: b"keep\n".to_vec(),
                 executable: false,
+                symlink: false,
             },
         ),
     ]
@@ -1020,6 +1024,7 @@ async fn multi_root_outputs_deliver_per_repo() {
         TreeFile {
             data: b"[package]\nname = \"target\"\n".to_vec(),
             executable: false,
+            symlink: false,
         },
     )]
     .into_iter()
@@ -1044,6 +1049,7 @@ async fn multi_root_outputs_deliver_per_repo() {
             TreeFile {
                 data: b"x = 1\n".to_vec(),
                 executable: false,
+                symlink: false,
             },
         )]
         .into_iter()

@@ -359,7 +359,7 @@ fn failed_outcome(source: Option<&str>, name: &str, reason: String, started: Ins
 /// Encode the files whose bytes changed between two snapshots as gzip+base64, applying the
 /// caller's path filters. A deletion is still an error (a mutating job may not remove files); the
 /// count/byte limits are transport thresholds handled by [`finalize_files`], not failures here.
-pub(crate) fn collect_changed(
+fn collect_changed(
     dir: &Path,
     before: &BTreeMap<String, (String, u64)>,
     after: &BTreeMap<String, (String, u64)>,

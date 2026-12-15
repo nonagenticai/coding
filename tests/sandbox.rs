@@ -952,9 +952,18 @@ async fn a_mutating_job_carries_its_artifact_upload_capability() {
     let input = json!({"source": {"kind": "inline", "files": [
         {"path": "Cargo.toml", "text": "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n"}
     ]}});
-    let job = coding::store::create_job(&pool, &tenant, JobKind::Format, None, &input, None, 60)
-        .await
-        .expect("job");
+    let job = coding::store::create_job(
+        &pool,
+        &tenant,
+        JobKind::Format,
+        None,
+        &input,
+        None,
+        60,
+        "test-hash",
+    )
+    .await
+    .expect("job");
     let stub = stub(StubInner {
         pod: Some(json!({ "status": { "phase": "Succeeded" } })),
         log:
