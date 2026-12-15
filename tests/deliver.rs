@@ -767,11 +767,12 @@ async fn moved_base_refuses() {
             .await
             .expect_err("a moved base must be refused");
     assert_eq!(error.code, "workspace_base_stale");
-    let inner = stub.inner.lock().expect("stub lock");
-    assert!(inner.tree_bodies.is_empty(), "no tree was written");
-    assert!(inner.commit_bodies.is_empty(), "no commit was written");
-    assert!(!inner.ref_exists, "no branch was created");
-    drop(inner);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert!(inner.tree_bodies.is_empty(), "no tree was written");
+        assert!(inner.commit_bodies.is_empty(), "no commit was written");
+        assert!(!inner.ref_exists, "no branch was created");
+    }
     db.finish().await;
 }
 
@@ -802,10 +803,11 @@ async fn workspace_without_base_refuses() {
             .await
             .expect_err("prune without a base must be refused");
     assert_eq!(error.code, "workspace_base_missing");
-    let inner = stub.inner.lock().expect("stub lock");
-    assert!(inner.tree_bodies.is_empty(), "no tree was written");
-    assert!(inner.commit_bodies.is_empty(), "no commit was written");
-    drop(inner);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert!(inner.tree_bodies.is_empty(), "no tree was written");
+        assert!(inner.commit_bodies.is_empty(), "no commit was written");
+    }
     db.finish().await;
 }
 
@@ -883,29 +885,31 @@ async fn prune_deletes_only_base_paths() {
     execute_with_allowlist(&db.pool, Some(&app), workspace_claim(&workspace.id), &allow)
         .await
         .expect("the pruned delivery succeeds");
-    let inner = stub.inner.lock().expect("stub lock");
-    let entries = inner.tree_bodies[0]["tree"].as_array().expect("entries");
-    let paths: Vec<&str> = entries
-        .iter()
-        .map(|entry| entry["path"].as_str().unwrap())
-        .collect();
-    assert!(paths.contains(&"tracked.txt"), "{paths:?}");
-    assert!(paths.contains(&"added.txt"), "{paths:?}");
-    assert!(
-        !paths.contains(&"upstream.txt"),
-        "an upstream path outside the recorded base is not deleted: {paths:?}"
-    );
-    let tracked = entries
-        .iter()
-        .find(|entry| entry["path"] == "tracked.txt")
-        .unwrap();
-    assert!(tracked["sha"].is_null(), "{tracked}");
-    drop(inner);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        let entries = inner.tree_bodies[0]["tree"].as_array().expect("entries");
+        let paths: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        assert!(paths.contains(&"tracked.txt"), "{paths:?}");
+        assert!(paths.contains(&"added.txt"), "{paths:?}");
+        assert!(
+            !paths.contains(&"upstream.txt"),
+            "an upstream path outside the recorded base is not deleted: {paths:?}"
+        );
+        let tracked = entries
+            .iter()
+            .find(|entry| entry["path"] == "tracked.txt")
+            .unwrap();
+        assert!(tracked["sha"].is_null(), "{tracked}");
+    }
     db.finish().await;
 }
 
 /// L1.4: one combined workspace delivers each imported root to its own repository.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one combined-workspace multi-output scenario.
 async fn multi_root_outputs_deliver_per_repo() {
     const REPO_A: &str = "fixture/second";
     const REPO_B: &str = "fixture/third";
@@ -993,22 +997,23 @@ async fn multi_root_outputs_deliver_per_repo() {
     assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0]["repo"], REPO_A);
     assert_eq!(outputs[1]["repo"], REPO_B);
-    let inner = stub.inner.lock().expect("stub lock");
-    for (repo, expected) in [(REPO_A, "a.py"), (REPO_B, "b.py")] {
-        let (_, body) = inner
-            .tree_requests
-            .iter()
-            .find(|(target, _)| target == repo)
-            .expect("one tree per repository");
-        let paths: Vec<&str> = body["tree"]
-            .as_array()
-            .expect("entries")
-            .iter()
-            .map(|entry| entry["path"].as_str().unwrap())
-            .collect();
-        assert_eq!(paths, vec![expected], "{repo}: {paths:?}");
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        for (repo, expected) in [(REPO_A, "a.py"), (REPO_B, "b.py")] {
+            let (_, body) = inner
+                .tree_requests
+                .iter()
+                .find(|(target, _)| target == repo)
+                .expect("one tree per repository");
+            let paths: Vec<&str> = body["tree"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .map(|entry| entry["path"].as_str().unwrap())
+                .collect();
+            assert_eq!(paths, vec![expected], "{repo}: {paths:?}");
+        }
     }
-    drop(inner);
     db.finish().await;
 }
 
@@ -1031,9 +1036,10 @@ async fn mark_ready_already_ready_noop() {
         .await
         .expect("an already-ready PR delivery succeeds");
     assert_eq!(result["pr_number"], 7);
-    let inner = stub.inner.lock().expect("stub lock");
-    assert_eq!(inner.graphql_calls, 0, "mark_ready must not be called");
-    assert_eq!(inner.pull_posts, 0, "the existing PR was reused");
-    drop(inner);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert_eq!(inner.graphql_calls, 0, "mark_ready must not be called");
+        assert_eq!(inner.pull_posts, 0, "the existing PR was reused");
+    }
     db.finish().await;
 }
