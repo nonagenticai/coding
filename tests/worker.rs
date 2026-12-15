@@ -1215,7 +1215,7 @@ mod read_executor {
             .collect()
     }
 
-    /// @verify=RJS.1 — a repo_tree result declares status succeeded so the job is not failed.
+    /// @verify=RJS.1 — a `repo_tree` result declares status succeeded so the job is not failed.
     #[tokio::test]
     async fn repo_tree_result_is_succeeded() {
         let stub = Stub::default();
@@ -1239,7 +1239,7 @@ mod read_executor {
         );
     }
 
-    /// @verify=RJS.2 — a repo_file result declares status succeeded so the job is not failed.
+    /// @verify=RJS.2 — a `repo_file` result declares status succeeded so the job is not failed.
     #[tokio::test]
     async fn repo_file_result_is_succeeded() {
         let stub = Stub::default();
