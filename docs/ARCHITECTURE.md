@@ -206,7 +206,7 @@ fetched with the App installation token, bounded and validated through `source_a
 are content-addressed blobs (`workspace_blobs`) plus per-file metadata (`workspace_files`); the
 creation tree is kept as `workspace_base_files` for `/diff`. Every mutation also writes an
 immutable revision manifest (`workspace_revisions` + `workspace_revision_files`, migration
-`0007_workspace_history.sql`) in the same transaction: revision 0 is always the creation/base
+`0009_workspace_history.sql`) in the same transaction: revision 0 is always the creation/base
 snapshot (`cause: base`), the initial workspace revision records the same tree (`cause: create`),
 and apply/import/restore record the resulting revision with cause `apply`/`import`/`restore`.
 No-op restores write no manifest and do not move the revision. Blob garbage collection retains
