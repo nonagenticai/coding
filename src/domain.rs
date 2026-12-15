@@ -768,9 +768,15 @@ pub enum Source {
     },
     /// A durable workspace tree created through `POST /api/workspaces`.
     ///
-    /// A request names only `id`: the worker snapshots the workspace's current revision into the
-    /// ordinary upload transport at claim time, so the runner never learns about workspaces.
-    Workspace { id: String },
+    /// A request names `id` and optionally `revision`: the worker snapshots the workspace's
+    /// tree into the ordinary upload transport at claim time, so the runner never learns about
+    /// workspaces. When `revision` is set, the worker refuses a workspace that has moved with
+    /// `revision_conflict` before creating any snapshot or Pod.
+    Workspace {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
+    },
     /// An archive the client uploaded to `POST /api/sources`.
     ///
     /// A request names only `id`. `url`, `token` and `sha256` are filled in by the worker when it
@@ -1192,11 +1198,11 @@ impl JobInput {
     #[must_use]
     pub fn workspace_source_ids(&self) -> Vec<&str> {
         let mut ids = Vec::new();
-        if let Some(Source::Workspace { id }) = &self.source {
+        if let Some(Source::Workspace { id, .. }) = &self.source {
             ids.push(id.as_str());
         }
         for named in &self.sources {
-            if let Source::Workspace { id } = &named.source {
+            if let Source::Workspace { id, .. } = &named.source {
                 ids.push(id.as_str());
             }
         }
@@ -1407,7 +1413,15 @@ fn validate_source(source: &Source) -> Result<(), InputError> {
             }
             Ok(())
         }
-        Source::Workspace { id } => validate_uuid(id, "workspace source id"),
+        Source::Workspace { id, revision } => {
+            validate_uuid(id, "workspace source id")?;
+            if let Some(revision) = revision
+                && *revision < 0
+            {
+                return Err(InputError::new("workspace source revision must be >= 0"));
+            }
+            Ok(())
+        }
     }
 }
 

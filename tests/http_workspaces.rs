@@ -578,6 +578,8 @@ fn openapi_documents_the_workspace_surface() {
         "/api/workspaces/list",
         "/api/workspaces/delete",
         "/api/workspaces/restore",
+        "/api/workspaces/revisions",
+        "/api/workspaces/checkpoint",
     ] {
         assert!(
             spec["paths"][path]["post"].is_object(),
@@ -1163,5 +1165,344 @@ async fn workspace_list_restore_delete_and_static_job_control() {
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(body_json(resp).await["error"]["code"], "invalid_job_input");
+    db.finish().await;
+}
+
+#[allow(clippy::too_many_lines)] // reason: one end-to-end journey over history, checkpoint and restore.
+#[tokio::test]
+async fn workspace_history_checkpoint_and_restore_to_revision() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let upload = upload_source(&db.pool, TENANT, &[("base.txt", b"base\n")]).await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces",
+        json!({"from": {"kind": "upload", "id": upload}}),
+    )
+    .await;
+    let status = resp.status();
+    let created = body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().expect("id").to_owned();
+    assert_eq!(created["revision"], 1);
+
+    // Revision 0 is the immutable creation/base snapshot; revision 1 is the initial tree.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/revisions",
+        json!({"id": id}),
+    )
+    .await;
+    let status = resp.status();
+    let history = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let revisions = history["revisions"].as_array().expect("revisions");
+    assert_eq!(revisions.len(), 2, "{history}");
+    assert_eq!(revisions[0]["revision"], 0);
+    assert_eq!(revisions[0]["cause"], "base");
+    assert_eq!(revisions[0]["files"], 1);
+    assert_eq!(revisions[0]["bytes"], 5);
+    assert_eq!(revisions[1]["revision"], 1);
+    assert_eq!(revisions[1]["cause"], "create");
+    assert!(
+        revisions[0]["created_at"]
+            .as_str()
+            .expect("created_at")
+            .ends_with('Z')
+    );
+
+    // Apply twice: revision 2 edits base.txt, revision 3 adds extra.txt.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [{"op": "write", "path": "base.txt", "text": "two\n"}]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["revision"], 2);
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [{"op": "write", "path": "extra.txt", "text": "extra\n"}]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["revision"], 3);
+
+    // Checkpoint the current revision with `label`; it does not move the workspace revision.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/checkpoint",
+        json!({"id": id, "label": "good-state"}),
+    )
+    .await;
+    let status = resp.status();
+    let checkpoint = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{checkpoint}");
+    assert_eq!(checkpoint["revision"], 3);
+    assert_eq!(checkpoint["label"], "good-state");
+    assert_eq!(checkpoint["cause"], "apply");
+    let status_body =
+        body_json(post_json(&state, TENANT, "/api/workspaces/status", json!({"id": id})).await)
+            .await;
+    assert_eq!(status_body["revision"], 3);
+
+    // The `name` alias labels an explicit earlier revision the same way.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/checkpoint",
+        json!({"id": id, "revision": 2, "name": "two"}),
+    )
+    .await;
+    let status = resp.status();
+    let named = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{named}");
+    assert_eq!(named["revision"], 2);
+    assert_eq!(named["label"], "two");
+
+    // Cursor paging: limit 2 returns revisions 0,1 then 2,3 with no next on the last page.
+    let page1 = body_json(
+        post_json(
+            &state,
+            TENANT,
+            "/api/workspaces/revisions",
+            json!({"id": id, "limit": 2}),
+        )
+        .await,
+    )
+    .await;
+    let first_revs = page1["revisions"].as_array().expect("revisions");
+    assert_eq!(first_revs.len(), 2, "{page1}");
+    assert_eq!(first_revs[0]["revision"], 0);
+    assert_eq!(first_revs[1]["revision"], 1);
+    let cursor = page1["next"].as_i64().expect("next cursor");
+    assert_eq!(cursor, 1);
+    let page2 = body_json(
+        post_json(
+            &state,
+            TENANT,
+            "/api/workspaces/revisions",
+            json!({"id": id, "limit": 2, "after": cursor}),
+        )
+        .await,
+    )
+    .await;
+    let second_revs = page2["revisions"].as_array().expect("revisions");
+    assert_eq!(second_revs.len(), 2, "{page2}");
+    assert_eq!(second_revs[0]["revision"], 2);
+    assert_eq!(second_revs[0]["label"], "two");
+    assert_eq!(second_revs[1]["revision"], 3);
+    assert_eq!(second_revs[1]["label"], "good-state");
+    assert!(page2.get("next").is_none(), "{page2}");
+
+    // Restore to revision 2: extra.txt (added in 3) is deleted; new manifest revision 4.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/restore",
+        json!({"id": id, "revision": 2, "expected_revision": 3}),
+    )
+    .await;
+    let status = resp.status();
+    let restored = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["revision"], 4);
+    assert_eq!(restored["restored"], 0);
+    assert_eq!(restored["deleted"], 1);
+    assert_eq!(restored["changed"], true);
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "base.txt"}),
+    )
+    .await;
+    assert_eq!(
+        body_json(resp).await["files"][0]["text"],
+        "two\n",
+        "base.txt matches revision 2"
+    );
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "extra.txt"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Repeating the same restore is a no-op: no revision bump, changed=false.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/restore",
+        json!({"id": id, "revision": 2, "expected_revision": 4}),
+    )
+    .await;
+    let noop = body_json(resp).await;
+    assert_eq!(noop["revision"], 4, "{noop}");
+    assert_eq!(noop["restored"], 0);
+    assert_eq!(noop["deleted"], 0);
+    assert_eq!(noop["changed"], false);
+
+    // Restoring only base.txt to revision 1 leaves other paths alone; new revision 5.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/restore",
+        json!({
+            "id": id,
+            "revision": 1,
+            "paths": ["base.txt"],
+            "expected_revision": 4
+        }),
+    )
+    .await;
+    let partial = body_json(resp).await;
+    assert_eq!(partial["revision"], 5, "{partial}");
+    assert_eq!(partial["restored"], 1);
+    assert_eq!(partial["deleted"], 0);
+    assert_eq!(partial["changed"], true);
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "base.txt"}),
+    )
+    .await;
+    assert_eq!(body_json(resp).await["files"][0]["text"], "base\n");
+
+    // Restore to revision 3 brings back both files, then revision 0 restores the base snapshot.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/restore",
+        json!({"id": id, "revision": 3}),
+    )
+    .await;
+    let back = body_json(resp).await;
+    assert_eq!(back["revision"], 6, "{back}");
+    assert_eq!(back["restored"], 2);
+    assert_eq!(back["deleted"], 0);
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/restore",
+        json!({"id": id, "revision": 0}),
+    )
+    .await;
+    let base = body_json(resp).await;
+    assert_eq!(base["revision"], 7, "{base}");
+    assert_eq!(base["restored"], 1);
+    assert_eq!(base["deleted"], 1);
+    assert_eq!(base["changed"], true);
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "base.txt"}),
+    )
+    .await;
+    assert_eq!(body_json(resp).await["files"][0]["text"], "base\n");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "extra.txt"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Every restore recorded its manifest with cause restore and no stray label.
+    let history = body_json(
+        post_json(
+            &state,
+            TENANT,
+            "/api/workspaces/revisions",
+            json!({"id": id}),
+        )
+        .await,
+    )
+    .await;
+    let revisions = history["revisions"].as_array().expect("revisions");
+    let latest = revisions.last().expect("latest");
+    assert_eq!(latest["revision"], 7);
+    assert_eq!(latest["cause"], "restore");
+    assert!(latest.get("label").is_none(), "{latest}");
+
+    // Typed refusals: unknown revision, blank/missing label, foreign tenant, bad cursor.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/restore",
+        json!({"id": id, "revision": 99}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(resp).await["error"]["code"], "revision_not_found");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/checkpoint",
+        json!({"id": id, "revision": 99, "label": "x"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(resp).await["error"]["code"], "revision_not_found");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/checkpoint",
+        json!({"id": id, "label": "   "}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["error"]["code"], "workspace_invalid");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/checkpoint",
+        json!({"id": id}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = post_json(
+        &state,
+        OTHER_TENANT,
+        "/api/workspaces/revisions",
+        json!({"id": id}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "workspace_not_found"
+    );
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/revisions",
+        json!({"id": id, "after": -1}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // A stale expected_revision on restore is still 409 and writes nothing.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/restore",
+        json!({"id": id, "revision": 3, "expected_revision": 1}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(resp).await["error"]["code"], "revision_conflict");
+
     db.finish().await;
 }

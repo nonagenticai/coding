@@ -190,7 +190,8 @@ used by the client when none is configured. Every store query is tenant-scoped.
 in the body): `/api/workspaces`, `/api/workspaces/status`, `/api/workspaces/tree`,
 `/api/workspaces/read`, `/api/workspaces/search`, `/api/workspaces/apply`,
 `/api/workspaces/import`, `/api/workspaces/diff`, `/api/workspaces/symbols`,
-`/api/workspaces/list`, `/api/workspaces/delete`, `/api/workspaces/restore`; job control is also
+`/api/workspaces/list`, `/api/workspaces/delete`, `/api/workspaces/restore`,
+`/api/workspaces/revisions`, `/api/workspaces/checkpoint`; job control is also
 reachable as static `POST /api/jobs/cancel` and `POST /api/jobs/events`. Every handler is
 registered once, through `routes!` in `src/lib.rs`, so the served router and the OpenAPI document
 cannot drift; the two spec paths are mounted directly beside the router so the document does not
@@ -203,7 +204,13 @@ editable state an agent needs without a container or a shell. It is created empt
 uploaded archive (`POST /api/sources`), or from an allowlisted GitHub repository (a tarball
 fetched with the App installation token, bounded and validated through `source_archive`). Files
 are content-addressed blobs (`workspace_blobs`) plus per-file metadata (`workspace_files`); the
-creation tree is kept as `workspace_base_files` for `/diff`.
+creation tree is kept as `workspace_base_files` for `/diff`. Every mutation also writes an
+immutable revision manifest (`workspace_revisions` + `workspace_revision_files`, migration
+`0007_workspace_history.sql`) in the same transaction: revision 0 is always the creation/base
+snapshot (`cause: base`), the initial workspace revision records the same tree (`cause: create`),
+and apply/import/restore record the resulting revision with cause `apply`/`import`/`restore`.
+No-op restores write no manifest and do not move the revision. Blob garbage collection retains
+blobs referenced by revision manifests as well as by the current tree and base snapshot.
 
 - `POST /api/workspaces/apply` takes 1–200 operations (`write`, `edit`, `patch`, `delete`,
   `move`) in one transaction under the workspace row lock. `expected_revision` turns a lost
@@ -224,9 +231,21 @@ creation tree is kept as `workspace_base_files` for `/diff`.
   `include`/`exclude` globs. Existing paths are skipped unless `replace` is set; the caps and the
   `expected_revision` check apply to the merged tree, and the revision moves only when a file is
   written. This is how several repositories share one workspace.
-- `create`, `apply` and `import` accept an `Idempotency-Key` header: a replay with the same key
-  and request returns the stored response without running again; the same key with a different
-  request is `409 idempotency_conflict`.
+- `POST /api/workspaces/revisions` lists a workspace's immutable history in ascending revision
+  order (`revisions: [{revision, label?, cause, files, bytes, created_at}]`), with a `limit`
+  (default 50, max 200) and an `after` revision cursor; `next` is omitted on the last page.
+  `POST /api/workspaces/checkpoint` labels a recorded revision (`label`, or the `name` alias;
+  default the current revision) without moving the workspace revision; an unknown revision is
+  `404 revision_not_found`.
+- `POST /api/workspaces/restore` accepts an optional `revision` (default: the creation/base
+  snapshot, revision 0) plus the existing `paths` filter and `expected_revision` check. It is
+  transactional under the workspace row lock; a changed restore writes a new revision with cause
+  `restore` and returns `changed: true`, an identical restore is a no-op (`changed: false`, same
+  revision), an unknown revision is `404 revision_not_found` and a stale `expected_revision` is
+  `409 revision_conflict`.
+- `create`, `apply`, `import`, `delete`, `restore` and `checkpoint` accept an `Idempotency-Key`
+  header: a replay with the same key and request returns the stored response without running
+  again; the same key with a different request is `409 idempotency_conflict`.
 - Repository allowlists are split: `CODING_SOURCE_REPOS` authorises reads (`from: git`, `import`,
   `repo_tree`, `repo_file`); `CODING_OUTPUT_REPOS` authorises `github_op` deliveries. Both accept
   exact `owner/name` entries and `owner/*` organisation patterns.
@@ -240,7 +259,12 @@ A job whose source is `{"kind": "workspace", "id": …}` resolves the workspace 
 the worker loads a consistent snapshot (row lock `FOR SHARE`), packs it as a gzip tar, stores it
 as an ordinary source upload, and fills the fetch URL/token/hash exactly like a client upload.
 The runner image and its capability flags are unchanged; the job result gains
-`workspaces: [{id, revision}]` so a caller can detect a concurrent edit.
+`workspaces: [{id, revision}]` so a caller can detect a concurrent edit. A workspace source may
+carry an optional `revision` pin (`{"kind": "workspace", "id": …, "revision": N}`), on the single
+source, on every `input.sources[]` slice of `evaluate`, and on `github_op` workspace delivery. The
+worker checks the pin at claim time **before** creating the upload snapshot or Pod and refuses a
+moved workspace with `revision_conflict` (`details.current_revision`), so checks, format,
+tests, evaluation and delivery validate the exact revision the caller inspected.
 
 `kind: evaluate` trials proposed edits against a workspace without mutating it. Its input is
 `source: {kind: workspace, id}`, plus `evaluate: {changes: [edit ops], expected_revision?,
@@ -295,7 +319,7 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
-| `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions) |
+| `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions, history manifests, checkpoint/restore) |
 | `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped) |
 | `symbols.rs` | tree-sitter outline (Rust/Python definitions and imports) for `/symbols` |
 | `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |

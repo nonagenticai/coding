@@ -106,6 +106,8 @@ fn workspace_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::workspaces::workspace_list))
         .routes(routes!(routes::workspaces::workspace_delete))
         .routes(routes!(routes::workspaces::workspace_restore))
+        .routes(routes!(routes::workspaces::workspace_revisions))
+        .routes(routes!(routes::workspaces::workspace_checkpoint))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
 }
 
