@@ -956,7 +956,7 @@ async fn test_filter_is_refused_before_any_pod_when_the_image_lacks_it() {
         "the refusal must name the flag: {error}"
     );
     assert!(
-        stub.inner.lock().expect("stub lock").created.is_empty(),
+        stub_off.inner.lock().expect("stub lock").created.is_empty(),
         "no Pod may be created before the refusal"
     );
 }
@@ -981,7 +981,7 @@ async fn dependency_upgrade_apply_is_refused_before_any_pod_without_mutate() {
         "unexpected refusal {error:?}"
     );
     assert!(
-        stub.inner.lock().expect("stub lock").created.is_empty(),
+        stub_off.inner.lock().expect("stub lock").created.is_empty(),
         "no Pod may be created before the refusal"
     );
 }
@@ -1099,8 +1099,8 @@ async fn l10_8_command_capability_is_gated_before_a_pod() {
             "command": {"argv": ["cargo", "test", "--locked"]}
         }
     });
-    let stub = stub(StubInner::default());
-    let sandbox = sandbox_with(&stub, |config| config.command = false).await;
+    let stub_off = stub(StubInner::default());
+    let sandbox = sandbox_with(&stub_off, |config| config.command = false).await;
     let error = sandbox
         .create_run("job-1", "tenant-a", JobKind::Command, &spec)
         .await
@@ -1114,7 +1114,7 @@ async fn l10_8_command_capability_is_gated_before_a_pod() {
         "the refusal must name the flag: {error}"
     );
     assert!(
-        stub.inner.lock().expect("stub lock").created.is_empty(),
+        stub_off.inner.lock().expect("stub lock").created.is_empty(),
         "no Pod may be created before the refusal"
     );
 
