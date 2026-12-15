@@ -276,3 +276,22 @@ async fn comment_is_idempotent_on_retry() {
             .contains("coding-job")
     );
 }
+
+#[tokio::test]
+async fn a_sandbox_owner_read_uses_the_public_app_token() {
+    let stub = Stub::default();
+    let api = serve(stub.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", "http://127.0.0.1:1", |_| Ok(vec![1u8; 256]))
+        .with_public_signer(&["conveyor-coding"], "5029921", "170529260", &api, |_| {
+            Ok(vec![1u8; 256])
+        });
+    let out = execute_with_allowlist(
+        Some(&app),
+        claim(json!({"operation": "pr_state", "repo": READ, "number": 7})),
+        &[READ.to_owned()],
+        &[WRITE.to_owned()],
+    )
+    .await
+    .expect("sandbox owner routes to the public identity");
+    assert_eq!(out["data"]["head_sha"], "abc");
+}

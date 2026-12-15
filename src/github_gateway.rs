@@ -895,7 +895,7 @@ pub async fn execute(
             "the GitHub App is not configured, so no GitHub operation can run".to_owned(),
         )
     })?;
-    let token = app.installation_token().await.map_err(|err| {
+    let (token, api_base) = app.token_and_api_for(&req.repo).await.map_err(|err| {
         AppError::coded_retryable(
             StatusCode::BAD_GATEWAY,
             "github_api_error",
@@ -914,7 +914,6 @@ pub async fn execute(
                 format!("could not build the GitHub client: {err}"),
             )
         })?;
-    let api_base = app.api_base().trim_end_matches('/').to_owned();
     let api = Api {
         client: &client,
         base: &api_base,
@@ -3058,6 +3057,36 @@ mod tests {
         let value = execute(Some(&app), &lists, &req).await.expect("issue read");
         assert_eq!(value["number"], 1);
         assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_owner_read_uses_the_public_app_identity() {
+        let (primary, primary_unexpected, _) = stub_server(true).await;
+        let (public, public_unexpected, _) = stub_server(true).await;
+        let app = test_app(&primary).with_public_signer(
+            &["conveyor-coding"],
+            "5029921",
+            "170529260",
+            &public,
+            |_| Ok(vec![1u8; 256]),
+        );
+        let (source, output, admin) = lists_for("conveyor-coding/gateway");
+        let lists = GithubAllowlists {
+            source: &source,
+            output: &output,
+            admin: &admin,
+        };
+        let req = parse_request(json!({
+            "op": "issues_get",
+            "repo": "conveyor-coding/gateway",
+            "issue_number": 1
+        }));
+        let value = execute(Some(&app), &lists, &req)
+            .await
+            .expect("sandbox issue read");
+        assert_eq!(value["number"], 1);
+        assert_eq!(primary_unexpected.load(Ordering::Relaxed), 0);
+        assert_eq!(public_unexpected.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
