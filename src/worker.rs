@@ -136,6 +136,8 @@ const SOURCE_RETENTION_SECONDS: i64 = 2 * 60 * 60;
 /// blobs) is reaped. Seven days keeps a multi-day agent session alive without unbounded growth.
 const WORKSPACE_RETENTION_ENV: &str = "CODING_WORKSPACE_RETENTION_SECONDS";
 const DEFAULT_WORKSPACE_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
+/// Terminal jobs keep their idempotency key this long, then the reaper clears it.
+const IDEMPOTENCY_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 
 /// The production executor, boxed for [`run_with`]. The sandbox is captured, so a test can
 /// inject one pointed at a local stub and the worker loop never learns the difference.
@@ -202,6 +204,7 @@ async fn prepare_input(
     pool: &PgPool,
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
+    source_repos: &[String],
     claim: &JobClaim,
 ) -> Result<Prepared, JobError> {
     let mut input = claim.input.clone();
@@ -214,7 +217,9 @@ async fn prepare_input(
     // The pre-multi-source form: one source, prepared exactly as it always was.
     if let Some(source) = input.get("source").cloned() {
         let mut source = source;
-        if let Some(usage) = prepare_source(pool, api_url, github_app, claim, &mut source).await? {
+        if let Some(usage) =
+            prepare_source(pool, api_url, github_app, source_repos, claim, &mut source).await?
+        {
             workspaces.push(usage);
         }
         input["source"] = source;
@@ -228,7 +233,8 @@ async fn prepare_input(
             if let Some(source) = entry.get("source").cloned() {
                 let mut source = source;
                 if let Some(usage) =
-                    prepare_source(pool, api_url, github_app, claim, &mut source).await?
+                    prepare_source(pool, api_url, github_app, source_repos, claim, &mut source)
+                        .await?
                 {
                     workspaces.push(usage);
                 }
@@ -457,6 +463,7 @@ async fn prepare_source(
     pool: &PgPool,
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
+    source_repos: &[String],
     claim: &JobClaim,
     source: &mut Value,
 ) -> Result<Option<Value>, JobError> {
@@ -479,6 +486,24 @@ async fn prepare_source(
             Ok(Some(json!({"id": id, "revision": meta.revision})))
         }
         Some("git") => {
+            let url = source
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if let Some(repo) = crate::github_app::github_repo_from_url(url)
+                && !crate::allowlist::repo_allowed(source_repos, &repo)
+            {
+                return Err(JobError {
+                    code: "source_repo_not_allowed".to_owned(),
+                    message: format!(
+                        "{repo} is not on {}; a git source may only clone an allowlisted \
+                         repository",
+                        crate::allowlist::SOURCE_REPOS_ENV
+                    ),
+                    details: None,
+                    retryable: false,
+                });
+            }
             if let Some(token) = git_token(github_app, source).await?
                 && let Some(object) = source.as_object_mut()
             {
@@ -667,7 +692,8 @@ pub async fn execute_sandbox(
     github_app: Option<&GitHubApp>,
     claim: JobClaim,
 ) -> Result<Value, JobError> {
-    let prepared = prepare_input(pool, api_url, github_app, &claim).await?;
+    let source_repos = crate::allowlist::configured_source_repos();
+    let prepared = prepare_input(pool, api_url, github_app, &source_repos, &claim).await?;
     // `evaluate` runs a runnable plan (default `check`, or `test`/`lint`/`build` when asked) for
     // every slice in the Pod; the runner never sees the `evaluate` object or a workspace source.
     let spec_kind = prepared.kind.unwrap_or(claim.kind);
@@ -1202,16 +1228,52 @@ async fn execute_claim(
     )));
     let mut lease_lost = lease_lost_rx;
 
-    let outcome = tokio::select! {
-        biased;
-        _ = &mut lease_lost => {
-            tracing::warn!(
-                job_id = %claim.id,
-                "lease lost while the job ran; abandoning it rather than duplicating work"
-            );
-            return Ok(());
+    // Worker-side kinds (no Pod) are dropped the moment a cancel is observed: their executor
+    // has no Pod poll of its own, so without this a GitHub delivery would run to completion.
+    // Sandbox kinds keep their own poll, which deletes the Pod before returning `cancelled`.
+    let worker_side = matches!(
+        claim.kind,
+        crate::domain::JobKind::GithubOp
+            | crate::domain::JobKind::RepoTree
+            | crate::domain::JobKind::RepoFile
+            | crate::domain::JobKind::RepoCreate
+    );
+    let mut exec_future = executor(claim.clone());
+    let outcome = if worker_side {
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut lease_lost => {
+                    tracing::warn!(
+                        job_id = %claim.id,
+                        "lease lost while the job ran; abandoning it rather than duplicating work"
+                    );
+                    return Ok(());
+                }
+                _ = tick.tick() => {
+                    if store::cancel_requested(pool, &owner, &claim.id).await? {
+                        store::cancel_claimed(pool, &owner, &claim.id).await?;
+                        tracing::info!(job_id = %claim.id, "worker-side job cancelled while it ran");
+                        return Ok(());
+                    }
+                }
+                outcome = &mut exec_future => break outcome,
+            }
         }
-        outcome = executor(claim.clone()) => outcome,
+    } else {
+        tokio::select! {
+            biased;
+            _ = &mut lease_lost => {
+                tracing::warn!(
+                    job_id = %claim.id,
+                    "lease lost while the job ran; abandoning it rather than duplicating work"
+                );
+                return Ok(());
+            }
+            outcome = &mut exec_future => outcome,
+        }
     };
 
     // Re-check before recording an outcome: a cancel that arrived while the job ran wins, and
@@ -1331,6 +1393,13 @@ async fn reap_loop(pool: PgPool, period: Duration) {
             }
             Ok(_) => {}
             Err(error) => tracing::warn!(error = %error, "reaper: source sweep failed"),
+        }
+        match store::expire_idempotency_keys(&pool, IDEMPOTENCY_RETENTION_SECONDS).await {
+            Ok(count) if count > 0 => {
+                tracing::info!(count, "reaper: cleared expired job idempotency keys");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(error = %error, "reaper: idempotency sweep failed"),
         }
         let retention = workspace_retention_seconds();
         match workspace_store::reap_expired(&pool, retention).await {
@@ -1499,7 +1568,8 @@ mod tests {
         // The upload path needs a pool; this job has none, and a lazy pool never connects.
         let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
             .expect("lazy pool");
-        let input = prepare_input(&pool, None, Some(&app), &claim)
+        let allowed = vec!["o/*".to_owned()];
+        let input = prepare_input(&pool, None, Some(&app), &allowed, &claim)
             .await
             .expect("prepares")
             .input;
@@ -1515,6 +1585,22 @@ mod tests {
             input["sources"][2]["source"].get("token").is_none(),
             "a request-chosen host never receives the token"
         );
+    }
+
+    #[tokio::test]
+    async fn a_non_allowlisted_github_clone_is_refused_before_minting() {
+        let app = GitHubApp::with_signer("1", "2", "http://127.0.0.1:1", |_| Ok(vec![1u8; 256]));
+        let claim = claim_with(&json!({
+            "kind": "git",
+            "url": "https://github.com/evil/repo.git"
+        }));
+        let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
+            .expect("lazy pool");
+        let allowed = vec!["allowed/*".to_owned()];
+        let Err(error) = prepare_input(&pool, None, Some(&app), &allowed, &claim).await else {
+            panic!("non-allowlisted clone is refused");
+        };
+        assert_eq!(error.code, "source_repo_not_allowed");
     }
 
     #[test]

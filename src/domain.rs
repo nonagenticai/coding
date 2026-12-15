@@ -254,6 +254,9 @@ pub fn valid_source_name(name: &str) -> bool {
 /// adds afterwards (an upload's url/token/sha256, an installation token). Counted on the JSON,
 /// not the file text: escaping can make a small tree large.
 const MAX_INPUT_JSON_BYTES: usize = 52 * 1024;
+/// `evaluate.changes` is applied in the worker and never rides in the Pod env; it is bounded on
+/// its own (matching the workspace apply request cap) instead of the 52 KiB transport cap.
+const MAX_EVALUATE_CHANGES_BYTES: usize = 8 * 1024 * 1024;
 
 /// The longest `input.options.test_filter` accepted.
 const MAX_TEST_FILTER_BYTES: usize = 512;
@@ -1134,7 +1137,75 @@ impl JobInput {
                 kind.as_str()
             )));
         }
+        self.validate_transport(kind)?;
         Ok(())
+    }
+
+    /// Bound the input only where the Pod env transport actually carries it. Worker-side kinds
+    /// (`github_op`, `repo_create`, repository reads) spawn no Pod and are bounded by their own
+    /// field caps; `evaluate` applies `changes` in the worker and strips them before the spec is
+    /// sent, so only the prepared input is capped and the changes have their own larger cap.
+    fn validate_transport(&self, kind: JobKind) -> Result<(), InputError> {
+        let to_bytes = |value: &Self| {
+            serde_json::to_string(value)
+                .map(|json| json.len())
+                .map_err(|err| InputError::new(format!("input could not be serialised: {err}")))
+        };
+        if kind == JobKind::Evaluate {
+            let mut prepared = self.clone();
+            let changes_bytes = match prepared.evaluate.as_ref() {
+                Some(evaluate) => serde_json::to_string(&evaluate.changes)
+                    .map(|json| json.len())
+                    .map_err(|err| {
+                        InputError::new(format!("changes could not be serialised: {err}"))
+                    })?,
+                None => 0,
+            };
+            if changes_bytes > MAX_EVALUATE_CHANGES_BYTES {
+                return Err(InputError::new(format!(
+                    "input.evaluate.changes serialises to {changes_bytes} bytes, over the \
+                     {MAX_EVALUATE_CHANGES_BYTES}-byte cap"
+                )));
+            }
+            prepared.evaluate = None;
+            let bytes = to_bytes(&prepared)?;
+            if bytes > MAX_INPUT_JSON_BYTES {
+                return Err(InputError::new(format!(
+                    "the prepared evaluate input serialises to {bytes} bytes, over the \
+                     {MAX_INPUT_JSON_BYTES}-byte cap"
+                )));
+            }
+            return Ok(());
+        }
+        if matches!(
+            kind,
+            JobKind::GithubOp | JobKind::RepoCreate | JobKind::RepoTree | JobKind::RepoFile
+        ) {
+            return Ok(());
+        }
+        let bytes = to_bytes(self)?;
+        if bytes > MAX_INPUT_JSON_BYTES {
+            return Err(InputError::new(format!(
+                "input serialises to {bytes} bytes, over the {MAX_INPUT_JSON_BYTES}-byte cap \
+                 (escaping counts against it)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The URLs of every `git` source in whichever form this input uses, for the allowlist check.
+    #[must_use]
+    pub fn git_source_urls(&self) -> Vec<&str> {
+        let mut urls = Vec::new();
+        if let Some(Source::Git { url, .. }) = &self.source {
+            urls.push(url.as_str());
+        }
+        for named in &self.sources {
+            if let Source::Git { url, .. } = &named.source {
+                urls.push(url.as_str());
+            }
+        }
+        urls
     }
 
     /// The option fields a job may set, checked before a row exists.
@@ -1301,22 +1372,6 @@ impl JobInput {
                     "inline sources total {inline_total} bytes, over the {MAX_INLINE_BYTES}-byte cap"
                 )));
             }
-        }
-        // The spec is serialised into a Pod env var; refuse here what the sandbox would reject
-        // later, before a row exists and a caller waits on it.
-        let bytes = match serde_json::to_string(self) {
-            Ok(json) => json.len(),
-            Err(err) => {
-                return Err(InputError::new(format!(
-                    "input could not be serialised: {err}"
-                )));
-            }
-        };
-        if bytes > MAX_INPUT_JSON_BYTES {
-            return Err(InputError::new(format!(
-                "input serialises to {bytes} bytes, over the {MAX_INPUT_JSON_BYTES}-byte cap \
-                 (escaping counts against it)"
-            )));
         }
         Ok(())
     }
