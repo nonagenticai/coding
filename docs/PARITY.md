@@ -247,6 +247,10 @@ The bounded `command` kind (lane `lane/command-kind`) closes the codegen/migrati
 shell: a compiled-in toolchain/subcommand allowlist, direct argv exec, argument/output caps,
 lazy throwaway Postgres/Redis and gzip+base64 changed files — not arbitrary shell execution.
 
+The workspace surface also has one shared limits table (`src/limits.rs`), per-entry import that
+reports `skipped: [{path, reason, size}]`, safe relative symlink link entries (git mode `120000`)
+with escaping links skipped, base64 binary reads and chunked `POST /api/workspaces/blob`.
+
 ## Method / evidence
 
 - Route inventories read from each repo's `origin/main` at the pinned SHAs (FastAPI decorators in

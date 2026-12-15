@@ -12,6 +12,7 @@ pub mod domain;
 pub mod error;
 pub mod github;
 pub mod github_app;
+pub mod limits;
 pub mod parity;
 pub mod read;
 pub mod repo_create;
@@ -104,13 +105,15 @@ fn job_files_router() -> OpenApiRouter<AppState> {
 }
 
 /// The workspace routes, wrapped with a larger body limit: an `apply` batch of edits can carry
-/// up to 8 MiB of JSON (the other routes keep axum's 2 MiB default).
+/// one 8 MiB file (base64-inflated) plus its envelope, so the shared workspace request cap is
+/// used here (the other routes keep axum's 2 MiB default).
 fn workspace_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(routes::workspaces::create_workspace))
         .routes(routes!(routes::workspaces::workspace_status))
         .routes(routes!(routes::workspaces::workspace_tree))
         .routes(routes!(routes::workspaces::workspace_read))
+        .routes(routes!(routes::workspaces::workspace_blob))
         .routes(routes!(routes::workspaces::workspace_search))
         .routes(routes!(routes::workspaces::workspace_apply))
         .routes(routes!(routes::workspaces::workspace_import))
@@ -121,7 +124,9 @@ fn workspace_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::workspaces::workspace_restore))
         .routes(routes!(routes::workspaces::workspace_revisions))
         .routes(routes!(routes::workspaces::workspace_checkpoint))
-        .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            limits::MAX_WORKSPACE_REQUEST_BYTES,
+        ))
 }
 
 /// The `OpenAPI` document of this service (what `--print-openapi` writes). Needs no env and no DB.

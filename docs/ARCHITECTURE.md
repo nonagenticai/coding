@@ -263,10 +263,11 @@ used by the client when none is configured. Every store query is tenant-scoped.
 `/api/sources/{id}/blob` (GET), `/api/openapi.json`,
 `/docs/openapi.json` (the same document, unauthenticated), and the workspace routes (all POST, id
 in the body): `/api/workspaces`, `/api/workspaces/status`, `/api/workspaces/tree`,
-`/api/workspaces/read`, `/api/workspaces/search`, `/api/workspaces/apply`,
-`/api/workspaces/import`, `/api/workspaces/diff`, `/api/workspaces/symbols`,
-`/api/workspaces/list`, `/api/workspaces/delete`, `/api/workspaces/restore`,
-`/api/workspaces/revisions`, `/api/workspaces/checkpoint`; job control is also
+`/api/workspaces/read`, `/api/workspaces/blob`, `/api/workspaces/search`,
+`/api/workspaces/apply`, `/api/workspaces/import`, `/api/workspaces/diff`,
+`/api/workspaces/symbols`, `/api/workspaces/list`, `/api/workspaces/delete`,
+`/api/workspaces/restore`, `/api/workspaces/revisions`, `/api/workspaces/checkpoint`;
+job control is also
 reachable as static `POST /api/jobs/cancel` and `POST /api/jobs/events`. Every handler is
 registered once, through `routes!` in `src/lib.rs`, so the served router and the OpenAPI document
 cannot drift; the two spec paths are mounted directly beside the router so the document does not
@@ -279,8 +280,10 @@ editable state an agent needs without a container or a shell. It is created empt
 uploaded archive (`POST /api/sources`), or from an allowlisted GitHub repository (a tarball
 fetched with the App installation token, bounded and validated through `source_archive`). Files
 are content-addressed blobs (`workspace_blobs`) plus per-file metadata (`workspace_files`); the
-creation tree is kept as `workspace_base_files` for `/diff`. Every mutation also writes an
-immutable revision manifest (`workspace_revisions` + `workspace_revision_files`, migration
+creation tree is kept as `workspace_base_files` for `/diff`. Every size and entry cap comes from
+one shared table in `src/limits.rs`: 32 MiB compressed archive, 128 MiB uncompressed, 100 000
+entries, 8 MiB per file and 128 MiB workspace total. Every mutation also writes an immutable
+revision manifest (`workspace_revisions` + `workspace_revision_files`, migration
 `0009_workspace_history.sql`) in the same transaction: revision 0 is always the creation/base
 snapshot (`cause: base`), the initial workspace revision records the same tree (`cause: create`),
 and apply/import/restore record the resulting revision with cause `apply`/`import`/`restore`.
@@ -290,19 +293,24 @@ blobs referenced by revision manifests as well as by the current tree and base s
 - `POST /api/workspaces/apply` takes 1–200 operations (`write`, `edit`, `patch`, `delete`,
   `move`) in one transaction under the workspace row lock. `expected_revision` turns a lost
   update into `409 revision_conflict`. `edit` requires a unique anchor unless `replace_all`;
-  `patch` is a strict unified diff with no fuzz. Caps: 20 000 files, 128 MiB total, 4 MiB per
+  `patch` is a strict unified diff with no fuzz. Caps: 100 000 entries, 128 MiB total, 8 MiB per
   file.
 - `search` is literal or Rust-regex (linear time), filtered by path prefix and globs, with
-  default excludes (`target/**`, `node_modules/**`, …) that an explicit `include` overrides;
-  import applies caller globs only, so a committed `dist/` imports. Snapshots read metadata and
-  tree inside one locked transaction; mutations and blob GC share an advisory lock; a live
-  idempotency claim is refreshed while its request runs; the reaper counts workspace references
-  in single-source, multi-source and evaluate job inputs; a no-op apply/restore never bumps the
-  revision; unified patches end hunks by line count, not header-looking text. `read` returns
-  UTF-8 text (optional line range, ≤ 512 KiB per file, batch ≤ 1 MiB) and the metadata of binary
-  files. `diff` compares the current tree with the base snapshot in batches and caps the
-  unified text at 1 MiB.
-- `tree` lists sorted entries with a keyset cursor (`after`).
+  default excludes (`target/**`, `node_modules/**`, …) and bounded results/bytes. Import applies
+  caller globs only, so a committed `dist/` imports. Snapshots read metadata and tree inside one
+  locked transaction; mutations and blob GC share an advisory lock; a live idempotency claim is
+  refreshed while its request runs; the reaper counts workspace references in single-source,
+  multi-source and evaluate job inputs; a no-op apply/restore never bumps the revision; unified
+  patches end hunks by line count, not header-looking text. `read` returns UTF-8 text
+  (`encoding: "utf-8"`, optional line range, ≤ 512 KiB per file, batch ≤ 1 MiB); a binary within
+  the inline cap returns `encoding: "base64"` with `data`, `sha256` and `truncated`; a larger
+  binary returns the capped base64 prefix with `truncated: true`. A symlink entry reads as its
+  target text (`symlink: true`). `POST /api/workspaces/blob` takes `{id, path, offset?, length?}`
+  and returns a base64 byte chunk (`offset`, `length`, `encoding: "base64"`, `data`, `truncated`,
+  `next_offset?`) for chunked access up to the 8 MiB file cap. `diff` compares the current tree
+  with the base snapshot in batches and caps the unified text at 1 MiB.
+- `tree` lists sorted entries with a keyset cursor (`after`) and each entry's `symlink` flag and
+  git-style `mode` (`100644`, `100755`, `120000`). Symlinks are never followed.
 - `symbols` parses Rust, Python, JavaScript/TypeScript (JS/TS/TSX), Go and C/C++ workspace files
   with tree-sitter and returns definitions (functions, methods, structs, enums, traits, impls,
   classes, interfaces, namespaces; name, kind, parent, line range, signature) plus imports —
@@ -314,7 +322,12 @@ blobs referenced by revision manifests as well as by the current tree and base s
   into an existing workspace, optionally under a destination `prefix` and filtered by
   `include`/`exclude` globs. Existing paths are skipped unless `replace` is set; the caps and the
   `expected_revision` check apply to the merged tree, and the revision moves only when a file is
-  written. This is how several repositories share one workspace.
+  written. Import is per-entry: an oversize file (`too_large`), an unsupported tar entry
+  (`unsupported_type`) or an escaping symlink (`unsafe_symlink`) is skipped and listed in
+  `skipped: [{path, reason, size}]` while the valid entries land; only malformed archives fail the
+  whole import. In-tree relative symlinks are recorded as link entries (target text, git mode
+  `120000`) and an escaping link is skipped and reported. This is how several repositories share
+  one workspace.
 - `POST /api/workspaces/revisions` lists a workspace's immutable history in ascending revision
   order (`revisions: [{revision, label?, cause, files, bytes, created_at}]`), with a `limit`
   (default 50, max 200) and an `after` revision cursor; `next` is omitted on the last page.
@@ -410,6 +423,7 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
 | `runner/command.rs` | the `command` kind: compiled-in allowlist, direct-argv execution, output caps, changed files |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
+| `limits.rs` | shared caps for upload, import, pack/unpack and delivery |
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
 | `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions, history manifests, checkpoint/restore) |
 | `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped) |
@@ -417,7 +431,7 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 | `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |
 | `routes/workspaces.rs` | the workspace HTTP handlers |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |
-| `source_archive.rs` | the gzip-tar packer and the hostile-input validator |
+| `source_archive.rs` | the gzip-tar packer, per-entry reader and hostile-input validator |
 | `client/` | `coding check` and the generated git hooks |
 | `github_app.rs` | App JWT → installation token for github.com clones |
 | `tenant.rs` | the trusted-header extractor |

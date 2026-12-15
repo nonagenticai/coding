@@ -126,6 +126,8 @@ struct StubInner {
     tree_bodies: Vec<Value>,
     /// Every tree POST body with the repository it targeted (multi-output deliveries).
     tree_requests: Vec<(String, Value)>,
+    /// Every blob POST body, so a symlink's target-text content is provable.
+    blob_bodies: Vec<Value>,
     /// The base tree listing returned for a workspace delivery's full-tree sync.
     base_tree_listing: Vec<Value>,
     /// Every commit POST body and pull POST body.
@@ -192,7 +194,7 @@ async fn api(State(stub): State<Stub>, request: Request) -> Response {
         return Json(json!({"sha": sha, "tree": {"sha": "base-tree-sha"}})).into_response();
     }
     if method == Method::POST && path == format!("{base}/git/blobs") {
-        return blob(&stub).await;
+        return blob(&stub, request).await;
     }
     if method == Method::GET && path == format!("{base}/git/trees/base-tree-sha") {
         let inner = stub.inner.lock().expect("stub lock");
@@ -297,11 +299,16 @@ fn pr_url(number: u64) -> String {
     format!("https://example.test/{REPO}/pull/{number}")
 }
 
-async fn blob(stub: &Stub) -> Response {
+async fn blob(stub: &Stub, request: Request) -> Response {
     enum Step {
         Fail,
         Respond(usize),
     }
+    let bytes = axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    stub.inner.lock().expect("stub lock").blob_bodies.push(body);
     let step = {
         let mut inner = stub.inner.lock().expect("stub lock");
         inner.blob_requests += 1;
@@ -375,6 +382,7 @@ async fn source(db: &TestDb) -> String {
             path: format!("f{index:02}.txt"),
             data: format!("contents {index}").into_bytes(),
             executable: false,
+            symlink: false,
         })
         .collect();
     let blob = source_archive::pack(&files).expect("pack");
@@ -559,8 +567,8 @@ fn workspace_claim(workspace_id: &str) -> JobClaim {
 /// DL.5: a workspace delivery is a full-tree sync against the target base — unchanged files are
 /// not re-uploaded, vanished paths become `sha: null` deletions — and an explicit branch is
 /// reused across deliveries (one branch, one PR).
+#[allow(clippy::too_many_lines)] // reason: one end-to-end delivery journey over two attempts.
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // reason: one workspace create/edit/deliver scenario.
 async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
     let db = TestDb::new().await;
     let stub = Stub::default();
@@ -579,6 +587,7 @@ async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
             TreeFile {
                 data: b"keep\n".to_vec(),
                 executable: false,
+                symlink: false,
             },
         ),
         (
@@ -586,6 +595,7 @@ async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
             TreeFile {
                 data: b"old\n".to_vec(),
                 executable: false,
+                symlink: false,
             },
         ),
     ]
@@ -695,6 +705,93 @@ async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
 }
 
 #[tokio::test]
+async fn a_workspace_symlink_is_delivered_as_git_mode_120000_with_target_text() {
+    let db = TestDb::new().await;
+    let stub = Stub::default();
+    let api = serve(stub.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
+    let allow = vec![REPO.to_owned()];
+    let tree: WorkspaceTree = [
+        (
+            "target.txt".to_owned(),
+            TreeFile {
+                data: b"target content\n".to_vec(),
+                executable: false,
+                symlink: false,
+            },
+        ),
+        (
+            "link.txt".to_owned(),
+            TreeFile {
+                data: b"target.txt".to_vec(),
+                executable: false,
+                symlink: true,
+            },
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let workspace = workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        NewWorkspaceBase {
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
+        },
+        &tree,
+    )
+    .await
+    .expect("create workspace");
+    // The workspace has no recorded git base, so this delivery is overlay-only (no prune).
+    let mut claim = workspace_claim(&workspace.id);
+    claim.input["output"]["prune"] = json!(false);
+    let result = execute_with_allowlist(&db.pool, Some(&app), claim, &allow)
+        .await
+        .expect("symlink delivery succeeds");
+    assert_eq!(result["pr_number"], 7);
+
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        let entries = inner.tree_bodies[0]["tree"].as_array().expect("entries");
+        let link = entries
+            .iter()
+            .find(|entry| entry["path"] == "link.txt")
+            .expect("link entry");
+        assert_eq!(link["mode"], "120000", "{link}");
+        let target = entries
+            .iter()
+            .find(|entry| entry["path"] == "target.txt")
+            .expect("target entry");
+        assert_eq!(target["mode"], "100644", "{target}");
+        let decoded_blobs: Vec<Vec<u8>> = inner
+            .blob_bodies
+            .iter()
+            .map(|body| {
+                let encoded = body["content"].as_str().expect("blob content");
+                coding::workspace::base64_decode(encoded).expect("base64 blob")
+            })
+            .collect();
+        assert_eq!(decoded_blobs.len(), 2, "{decoded_blobs:?}");
+        assert!(
+            decoded_blobs
+                .iter()
+                .any(|bytes| bytes.as_slice() == b"target.txt"),
+            "the symlink blob carries its target text: {decoded_blobs:?}"
+        );
+        assert!(
+            decoded_blobs
+                .iter()
+                .any(|bytes| bytes.as_slice() == b"target content\n"),
+            "the regular file blob carries its bytes: {decoded_blobs:?}"
+        );
+    }
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn delivery_filters_paths_and_marks_a_draft_ready() {
     let db = TestDb::new().await;
     let stub = Stub::default();
@@ -743,6 +840,7 @@ async fn moved_base_refuses() {
         TreeFile {
             data: b"a\n".to_vec(),
             executable: false,
+            symlink: false,
         },
     )]
     .into_iter()
@@ -829,6 +927,7 @@ async fn prune_deletes_only_base_paths() {
             TreeFile {
                 data: b"tracked\n".to_vec(),
                 executable: false,
+                symlink: false,
             },
         ),
         (
@@ -836,6 +935,7 @@ async fn prune_deletes_only_base_paths() {
             TreeFile {
                 data: b"keep\n".to_vec(),
                 executable: false,
+                symlink: false,
             },
         ),
     ]
@@ -924,6 +1024,7 @@ async fn multi_root_outputs_deliver_per_repo() {
         TreeFile {
             data: b"[package]\nname = \"target\"\n".to_vec(),
             executable: false,
+            symlink: false,
         },
     )]
     .into_iter()
@@ -948,6 +1049,7 @@ async fn multi_root_outputs_deliver_per_repo() {
             TreeFile {
                 data: b"x = 1\n".to_vec(),
                 executable: false,
+                symlink: false,
             },
         )]
         .into_iter()

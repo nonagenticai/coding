@@ -490,6 +490,7 @@ fn archived_crate(failing: bool) -> Vec<u8> {
             path: file.path,
             data: file.text.into_bytes(),
             executable: false,
+            symlink: false,
         })
         .collect();
     coding::source_archive::pack(&packed).expect("pack")

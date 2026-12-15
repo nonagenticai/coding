@@ -749,11 +749,13 @@ fn sample_archive() -> Vec<u8> {
             path: "Cargo.toml".to_owned(),
             data: b"[package]\nname = \"sample\"\n".to_vec(),
             executable: false,
+            symlink: false,
         },
         coding::source_archive::PackFile {
             path: "src/lib.rs".to_owned(),
             data: b"pub fn f() {}\n".to_vec(),
             executable: false,
+            symlink: false,
         },
     ])
     .expect("pack")
@@ -817,6 +819,96 @@ fn escaping_archive() -> Vec<u8> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(&raw).unwrap();
     encoder.finish().unwrap()
+}
+
+fn append_raw_entry(
+    builder: &mut tar::Builder<Vec<u8>>,
+    path: &str,
+    kind: tar::EntryType,
+    link: Option<&str>,
+    data: &[u8],
+) {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(kind);
+    header.set_size(u64::try_from(data.len()).expect("fits"));
+    header.set_mode(0o644);
+    header.set_mtime(0);
+    {
+        let gnu = header.as_gnu_mut().expect("gnu header");
+        let name = path.as_bytes();
+        assert!(name.len() < 100);
+        gnu.name[..name.len()].copy_from_slice(name);
+        if let Some(link) = link {
+            let link = link.as_bytes();
+            assert!(link.len() < 100);
+            gnu.linkname[..link.len()].copy_from_slice(link);
+        }
+    }
+    header.set_cksum();
+    builder.append(&header, data).expect("raw entry");
+}
+
+/// An archive with one valid file, one symlink entry, one oversize file, one hardlink and one
+/// escaping symlink: the valid entries land, the others are skipped.
+fn mixed_archive() -> Vec<u8> {
+    use std::io::Write;
+    let big = vec![0u8; usize::try_from(coding::limits::MAX_FILE_BYTES).unwrap() + 1];
+    let mut builder = tar::Builder::new(Vec::new());
+    append_raw_entry(
+        &mut builder,
+        "ok.txt",
+        tar::EntryType::Regular,
+        None,
+        b"ok\n",
+    );
+    append_raw_entry(&mut builder, "big.bin", tar::EntryType::Regular, None, &big);
+    append_raw_entry(
+        &mut builder,
+        "hard.txt",
+        tar::EntryType::Link,
+        Some("ok.txt"),
+        b"",
+    );
+    append_raw_entry(
+        &mut builder,
+        "link.txt",
+        tar::EntryType::Symlink,
+        Some("ok.txt"),
+        b"",
+    );
+    append_raw_entry(
+        &mut builder,
+        "escape",
+        tar::EntryType::Symlink,
+        Some("../outside"),
+        b"",
+    );
+    let raw = builder.into_inner().expect("tar");
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&raw).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[tokio::test]
+async fn upload_skips_oversize_and_unsupported_entries_and_rejects_truncated() {
+    let (state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-archive-skip");
+    let resp = post_source(state.clone(), &tenant, mixed_archive()).await;
+    let status = resp.status();
+    let created = body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["files"], 2, "ok.txt and link.txt land: {created}");
+
+    let truncated = sample_archive();
+    let cut = truncated[..truncated.len() / 2].to_vec();
+    let resp = post_source(state, &tenant, cut).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    sqlx::query("DELETE FROM sources WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
 }
 
 #[tokio::test]

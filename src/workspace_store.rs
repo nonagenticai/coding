@@ -90,6 +90,26 @@ impl FileMeta {
     pub fn executable(&self) -> bool {
         self.mode & 0o111 != 0
     }
+
+    /// Whether the stored mode marks a symlink entry (git mode `120000`).
+    #[must_use]
+    pub fn is_symlink(&self) -> bool {
+        self.mode == crate::workspace::SYMLINK_MODE
+    }
+}
+
+fn file_mode(file: &TreeFile) -> i32 {
+    if file.symlink {
+        crate::workspace::SYMLINK_MODE
+    } else if file.executable {
+        493
+    } else {
+        420
+    }
+}
+
+fn file_binary(file: &TreeFile) -> bool {
+    !file.symlink && is_binary(&file.data)
 }
 
 fn ws_err(error: &WorkspaceError) -> AppError {
@@ -308,8 +328,8 @@ pub async fn create(
             path.clone(),
             sha256_hex(&file.data),
             i64::try_from(size).unwrap_or(i64::MAX),
-            if file.executable { 493 } else { 420 },
-            is_binary(&file.data),
+            file_mode(file),
+            file_binary(file),
         ));
     }
     if rows.len() > crate::workspace::MAX_WORKSPACE_FILES {
@@ -1102,7 +1122,15 @@ pub async fn load_snapshot(
             ))
         })?;
         let executable = file.executable();
-        tree.insert(file.path, TreeFile { data, executable });
+        let symlink = file.is_symlink();
+        tree.insert(
+            file.path,
+            TreeFile {
+                data,
+                executable,
+                symlink,
+            },
+        );
     }
     Ok((meta, tree))
 }
@@ -1200,6 +1228,7 @@ pub async fn apply(
             TreeFile {
                 data,
                 executable: meta.executable(),
+                symlink: meta.is_symlink(),
             },
         );
     }
@@ -1238,8 +1267,8 @@ pub async fn apply(
         paths.push(path.clone());
         shas.push(sha);
         sizes.push(i64::try_from(file.data.len()).unwrap_or(i64::MAX));
-        modes.push(if file.executable { 493 } else { 420 });
-        binaries.push(is_binary(&file.data));
+        modes.push(file_mode(file));
+        binaries.push(file_binary(file));
     }
     if !blob_shas.is_empty() {
         sqlx::query(
@@ -1315,7 +1344,7 @@ pub struct ImportOutcome {
     /// Existing paths overwritten because `replace` was set.
     pub replaced: usize,
     /// Existing paths left untouched because `replace` was unset.
-    pub skipped: usize,
+    pub existing_skipped: usize,
     /// Total files in the workspace after the import.
     pub files: i64,
     /// Total bytes in the workspace after the import.
@@ -1396,7 +1425,7 @@ pub async fn import(
 
     let mut imported = 0usize;
     let mut replaced = 0usize;
-    let mut skipped = 0usize;
+    let mut existing_skipped = 0usize;
     let mut files_delta: i64 = 0;
     let mut bytes_delta: i64 = 0;
     let mut writes: Vec<(&str, &TreeFile)> = Vec::new();
@@ -1414,7 +1443,7 @@ pub async fn import(
                 bytes_delta = bytes_delta.saturating_add(size.saturating_sub(*old_size));
                 writes.push((path.as_str(), file));
             }
-            Some(_) => skipped += 1,
+            Some(_) => existing_skipped += 1,
         }
     }
     let final_files = existing_files.saturating_add(files_delta);
@@ -1452,8 +1481,8 @@ pub async fn import(
         paths.push((*path).to_owned());
         shas.push(sha);
         sizes.push(i64::try_from(file.data.len()).unwrap_or(i64::MAX));
-        modes.push(if file.executable { 493 } else { 420 });
-        binaries.push(is_binary(&file.data));
+        modes.push(file_mode(file));
+        binaries.push(file_binary(file));
     }
     if !blob_shas.is_empty() {
         sqlx::query(
@@ -1518,7 +1547,7 @@ pub async fn import(
         revision,
         imported,
         replaced,
-        skipped,
+        existing_skipped,
         files: final_files,
         bytes: final_bytes,
     })

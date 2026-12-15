@@ -22,12 +22,14 @@ use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 use utoipa::ToSchema;
 
-/// The most files one workspace may hold.
-pub const MAX_WORKSPACE_FILES: usize = 20_000;
-/// The most bytes one workspace may hold in total.
-pub const MAX_WORKSPACE_BYTES: u64 = 128 * 1024 * 1024;
-/// The largest single file a workspace may hold.
-pub const MAX_WORKSPACE_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// The most files one workspace may hold (shared entry cap).
+pub const MAX_WORKSPACE_FILES: usize = crate::limits::MAX_ENTRIES;
+/// The most bytes one workspace may hold in total (shared workspace cap).
+pub const MAX_WORKSPACE_BYTES: u64 = crate::limits::MAX_WORKSPACE_BYTES;
+/// The largest single file a workspace may hold (shared per-file cap).
+pub const MAX_WORKSPACE_FILE_BYTES: usize = crate::limits::MAX_FILE_BYTES_USIZE;
+/// The stored mode of a symlink entry: the git mode `120000` interpreted as a POSIX file type.
+pub const SYMLINK_MODE: i32 = 0o120_000;
 /// The most operations one `apply` batch may carry.
 pub const MAX_APPLY_OPS: usize = 200;
 /// The most hits one search returns.
@@ -156,11 +158,34 @@ impl PathFilter {
     }
 }
 
-/// One file in a tree: bytes and the executable bit.
+/// One file in a tree: bytes, the executable bit, or a symlink whose target text is `data`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeFile {
     pub data: Vec<u8>,
     pub executable: bool,
+    pub symlink: bool,
+}
+
+impl TreeFile {
+    /// A regular file with the given bytes and executable bit.
+    #[must_use]
+    pub fn regular(data: Vec<u8>, executable: bool) -> Self {
+        Self {
+            data,
+            executable,
+            symlink: false,
+        }
+    }
+
+    /// A symlink entry whose content is its target text.
+    #[must_use]
+    pub fn link(target: impl Into<Vec<u8>>) -> Self {
+        Self {
+            data: target.into(),
+            executable: false,
+            symlink: true,
+        }
+    }
 }
 
 /// An in-memory working tree, keyed by validated relative path.
@@ -252,6 +277,62 @@ pub fn sha256_hex(data: &[u8]) -> String {
     let mut out = String::with_capacity(64);
     for byte in digest {
         let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Whether `target` is a safe in-tree relative symlink target for a link stored at `link_path`.
+///
+/// Rejects absolute targets, backslashes, NUL, empty components and any `..` that would climb
+/// above the tree root. The link is never followed; this only classifies the recorded text.
+#[must_use]
+pub fn safe_symlink_target(link_path: &str, target: &str) -> bool {
+    if link_path.is_empty() || target.is_empty() || target.len() > 4096 {
+        return false;
+    }
+    if target.starts_with('/') || target.contains('\\') || target.contains('\0') {
+        return false;
+    }
+    let mut depth = link_path.split('/').count().saturating_sub(1);
+    for component in target.split('/') {
+        match component {
+            "" => return false,
+            "." => {}
+            ".." => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
+    }
+    true
+}
+
+/// Encode bytes as standard padded base64.
+#[must_use]
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(char::from(TABLE[usize::from(b0 >> 2)]));
+        out.push(char::from(
+            TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
+        ));
+        out.push(if chunk.len() > 1 {
+            char::from(TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(TABLE[usize::from(b2 & 0x3f)])
+        } else {
+            '='
+        });
     }
     out
 }
@@ -495,11 +576,8 @@ pub fn apply_ops(
                 let prior_exec = state
                     .get(path)
                     .and_then(|slot| slot.as_ref())
-                    .is_some_and(|file| file.executable);
-                let file = TreeFile {
-                    data,
-                    executable: executable.unwrap_or(prior_exec),
-                };
+                    .is_some_and(|file| !file.symlink && file.executable);
+                let file = TreeFile::regular(data, executable.unwrap_or(prior_exec));
                 let sha = sha256_hex(&file.data);
                 let bytes = u64::try_from(file.data.len()).unwrap_or(u64::MAX);
                 state.insert(path.clone(), Some(file));
@@ -523,6 +601,11 @@ pub fn apply_ops(
                     )));
                 }
                 let file = existing_file(&state, path)?;
+                if file.symlink {
+                    return Err(WorkspaceError::Invalid(format!(
+                        "edit {path}: the path is a symlink; write replaces it instead"
+                    )));
+                }
                 let text = utf8_text(path, &file.data)?;
                 let count = text.matches(old_text.as_str()).count();
                 if count == 0 {
@@ -550,13 +633,7 @@ pub fn apply_ops(
                 }
                 let sha = sha256_hex(&data);
                 let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
-                state.insert(
-                    path.clone(),
-                    Some(TreeFile {
-                        data,
-                        executable: file.executable,
-                    }),
-                );
+                state.insert(path.clone(), Some(TreeFile::regular(data, file.executable)));
                 outcomes.push(OpOutcome {
                     op: "edit".to_owned(),
                     path: path.clone(),
@@ -567,6 +644,11 @@ pub fn apply_ops(
             }
             EditOp::Patch { path, diff } => {
                 let file = existing_file(&state, path)?;
+                if file.symlink {
+                    return Err(WorkspaceError::Invalid(format!(
+                        "patch {path}: the path is a symlink; write replaces it instead"
+                    )));
+                }
                 let text = utf8_text(path, &file.data)?;
                 let updated = apply_unified_patch(text, diff).map_err(|message| {
                     WorkspaceError::PatchInvalid(format!("patch {path}: {message}"))
@@ -580,13 +662,7 @@ pub fn apply_ops(
                 }
                 let sha = sha256_hex(&data);
                 let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
-                state.insert(
-                    path.clone(),
-                    Some(TreeFile {
-                        data,
-                        executable: file.executable,
-                    }),
-                );
+                state.insert(path.clone(), Some(TreeFile::regular(data, file.executable)));
                 outcomes.push(OpOutcome {
                     op: "patch".to_owned(),
                     path: path.clone(),
@@ -1292,13 +1368,76 @@ mod tests {
             .map(|(path, text)| {
                 (
                     (*path).to_owned(),
-                    TreeFile {
-                        data: text.as_bytes().to_vec(),
-                        executable: false,
-                    },
+                    TreeFile::regular(text.as_bytes().to_vec(), false),
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn base64_encode_round_trips_and_rejects_junk() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"hi"), "aGk=");
+        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+        assert_eq!(base64_encode(&[0, 1, 2, 3]), "AAECAw==");
+        assert_eq!(
+            base64_decode(&base64_encode(&[0, 255, 128, 7, 9])).unwrap(),
+            vec![0, 255, 128, 7, 9]
+        );
+    }
+
+    #[test]
+    fn symlink_targets_stay_inside_the_tree() {
+        for (link, target) in [
+            ("link.txt", "target.txt"),
+            ("dir/link.txt", "../target.txt"),
+            ("a/b/link", "../../c/d"),
+        ] {
+            assert!(safe_symlink_target(link, target), "{link} -> {target}");
+        }
+        for (link, target) in [
+            ("link", "../escape"),
+            ("dir/link", "../../escape"),
+            ("link", "/etc/passwd"),
+            ("link", ""),
+            ("link", "a//b"),
+            ("link", "a/"),
+            ("link", "a\\b"),
+            ("link", "a\0b"),
+        ] {
+            assert!(!safe_symlink_target(link, target), "{link} -> {target}");
+        }
+    }
+
+    #[test]
+    fn symlinks_are_not_edited_in_place_but_move_and_delete_work() {
+        let mut initial = tree(&[("keep.txt", "x\n")]);
+        initial.insert("link.txt".to_owned(), TreeFile::link("keep.txt"));
+        let err = apply_ops(
+            &initial,
+            2,
+            8,
+            &[EditOp::Edit {
+                path: "link.txt".to_owned(),
+                old_text: "keep".to_owned(),
+                new_text: "other".to_owned(),
+                replace_all: false,
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err, WorkspaceError::Invalid(_)), "{err}");
+        let outcome = apply_ops(
+            &initial,
+            2,
+            8,
+            &[EditOp::Move {
+                from: "link.txt".to_owned(),
+                to: "moved.txt".to_owned(),
+            }],
+        )
+        .unwrap();
+        assert!(outcome.writes["moved.txt"].symlink);
+        assert_eq!(outcome.writes["moved.txt"].data, b"keep.txt");
     }
 
     #[test]
@@ -1500,6 +1639,30 @@ mod tests {
             ..query("x")
         });
         assert!(bad_glob.is_err());
+    }
+
+    #[test]
+    fn workspace_entry_and_byte_caps_accept_the_boundary_and_refuse_one_over() {
+        let write = || {
+            vec![EditOp::Write {
+                path: "a.txt".to_owned(),
+                text: Some("x".to_owned()),
+                base64: None,
+                encoding: None,
+                executable: None,
+            }]
+        };
+        let max_files = i64::try_from(MAX_WORKSPACE_FILES).expect("fits");
+        let err = apply_ops(&Tree::new(), max_files, 0, &write()).unwrap_err();
+        assert!(matches!(err, WorkspaceError::TooLarge(_)), "{err}");
+        let boundary = apply_ops(&Tree::new(), max_files - 1, 0, &write()).unwrap();
+        assert_eq!(boundary.file_count, max_files);
+
+        let max_bytes = i64::try_from(MAX_WORKSPACE_BYTES).expect("fits");
+        let err = apply_ops(&Tree::new(), 0, max_bytes, &write()).unwrap_err();
+        assert!(matches!(err, WorkspaceError::TooLarge(_)), "{err}");
+        let boundary = apply_ops(&Tree::new(), 0, max_bytes - 1, &write()).unwrap();
+        assert_eq!(boundary.total_bytes, max_bytes);
     }
 
     #[test]

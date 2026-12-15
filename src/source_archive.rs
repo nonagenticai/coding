@@ -1,16 +1,24 @@
 //! The source archive: a gzip-compressed tar of a working tree.
 //!
 //! One module for both directions on purpose. The client packs, the API validates what arrived,
-//! and the Pod validates again before it unpacks — so the limits and the path rules live in one
-//! place and cannot drift apart.
+//! the workspace importer reads entries, and the Pod validates again before it unpacks — so the
+//! limits and the path rules live in one place ([`crate::limits`]) and cannot drift apart.
 //!
-//! What this module refuses, because the archive is the security boundary:
+//! What this module refuses whole, because the archive is malformed:
 //!
 //! * anything over [`MAX_COMPRESSED_BYTES`] on the wire or [`MAX_UNCOMPRESSED_BYTES`] emitted by
 //!   the decompressor — the cap is on emitted bytes, never on a tar header's claim;
-//! * symlinks, hardlinks, devices and every other non-regular entry;
-//! * absolute paths, `..` components, empty components, duplicate paths;
-//! * an archive with no files, more than [`MAX_ENTRIES`] files, or a file over [`MAX_FILE_BYTES`].
+//! * more entries than [`MAX_ENTRIES`];
+//! * absolute paths, `..` components, empty components, duplicate paths, non-UTF-8 paths, and a
+//!   truncated or corrupt gzip/tar stream.
+//!
+//! What it keeps per-entry instead of failing the whole archive:
+//!
+//! * a regular file over [`MAX_FILE_BYTES`] is skipped as `too_large`;
+//! * hardlinks, devices and other non-regular entries are skipped as `unsupported_type`;
+//! * a symlink is never followed: an in-tree relative target is recorded as a link entry
+//!   (target text, git mode `120000`), and an absolute/escaping target is skipped as
+//!   `unsafe_symlink`.
 
 use std::collections::HashSet;
 use std::io::{Cursor, Read};
@@ -19,21 +27,19 @@ use std::path::{Path, PathBuf};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
-/// The largest archive accepted on the wire.
-///
-/// Measured, not guessed: the estate's biggest Rust target (`conveyor`, 942 tracked files) packs to
-/// **15.76 MiB**, so a 16 MiB cap would sit at 98 % and refuse the very repository the gate exists
-/// for. 32 MiB leaves room for untracked files and keeps a worst-case upload at ~64 MiB of buffers
-/// per replica (2 concurrent × [body + sqlx copy]), against the API pod's 512Mi limit. Beyond this
-/// the transport moves to object storage — the cap does not keep growing.
-pub const MAX_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
-/// The largest total a decompressor may emit for one archive.
-pub const MAX_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
-/// The most files one archive may carry.
-pub const MAX_ENTRIES: usize = 100_000;
-/// The largest single file inside an archive.
-pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub use crate::limits::{
+    MAX_COMPRESSED_BYTES, MAX_ENTRIES, MAX_FILE_BYTES, MAX_UNCOMPRESSED_BYTES,
+};
+
+/// Skip reason: a file entry claims more than [`MAX_FILE_BYTES`].
+pub const REASON_TOO_LARGE: &str = "too_large";
+/// Skip reason: a non-regular entry type (hardlink, device, fifo, ...).
+pub const REASON_UNSUPPORTED_TYPE: &str = "unsupported_type";
+/// Skip reason: a symlink whose target is absolute or escapes the tree.
+pub const REASON_UNSAFE_SYMLINK: &str = "unsafe_symlink";
 
 /// Why an archive was refused.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -55,54 +61,121 @@ impl ArchiveError {
     }
 }
 
+/// One entry the importer skipped, with the reason and declared byte size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SkippedEntry {
+    pub path: String,
+    pub reason: String,
+    pub size: u64,
+}
+
 /// What an archive holds, after it has been validated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Manifest {
-    /// Number of regular files.
+    /// Number of landed entries (regular files and safe symlinks).
     pub files: usize,
-    /// Total bytes of file data.
+    /// Total bytes of landed content (a symlink's target text counts as its content).
     pub bytes: u64,
 }
 
+/// What [`read_tree`] found: the entries to land and the entries skipped per-entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchiveTree {
+    pub files: Vec<PackFile>,
+    pub skipped: Vec<SkippedEntry>,
+}
+
 /// One file the client puts into an archive.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackFile {
     /// Relative path, `/`-separated.
     pub path: String,
+    /// File bytes, or the target text for a symlink entry.
     pub data: Vec<u8>,
     /// Preserve the executable bit; everything else is normalised.
     pub executable: bool,
+    /// Whether this entry is a symlink (target text in `data`, git mode `120000`).
+    pub symlink: bool,
 }
 
 /// Pack files into a reproducible gzip tar.
 ///
 /// Reproducible on purpose: paths are sorted, and mtime, uid, gid and every mode other than the
-/// executable bit are normalised, so the sha256 of the bytes identifies the tree and nothing else.
+/// executable bit (or the symlink type) are normalised, so the sha256 of the bytes identifies the
+/// tree and nothing else.
 ///
 /// # Errors
 ///
-/// `ArchiveError::Invalid` when a path is not a safe relative path, `ArchiveError::Io` when the
-/// tar or gzip stream cannot be written, and `ArchiveError::TooLarge` when the compressed blob
-/// exceeds the cap.
+/// `ArchiveError::Invalid` when a path is not a safe relative path, a symlink target escapes the
+/// tree, or the tree exceeds the shared entry/file/byte caps; `ArchiveError::Io` when the tar or
+/// gzip stream cannot be written; and `ArchiveError::TooLarge` when the compressed blob exceeds
+/// the cap.
+#[allow(clippy::too_many_lines)] // reason: header construction is one linear per-file loop.
 pub fn pack(files: &[PackFile]) -> Result<Vec<u8>, ArchiveError> {
+    if !crate::limits::entries_fit(files.len()) {
+        return Err(ArchiveError::invalid(format!(
+            "source tree carries {} entries, over the {MAX_ENTRIES}-entry cap",
+            files.len()
+        )));
+    }
     let mut sorted: Vec<&PackFile> = files.iter().collect();
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
 
+    let mut total: u64 = 0;
     let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
     {
         let mut builder = tar::Builder::new(&mut encoder);
         for file in sorted {
             validate_inner_path(&file.path)?;
+            let size = u64::try_from(file.data.len()).unwrap_or(u64::MAX);
+            if !crate::limits::file_fits(size) {
+                return Err(ArchiveError::invalid(format!(
+                    "file {:?} is {size} bytes, over the {MAX_FILE_BYTES}-byte per-file cap",
+                    file.path
+                )));
+            }
+            total = total.saturating_add(size);
+            if !crate::limits::workspace_fits(total) {
+                return Err(ArchiveError::invalid(format!(
+                    "source tree carries {total} bytes, over the {}-byte cap",
+                    crate::limits::MAX_WORKSPACE_BYTES
+                )));
+            }
             let mut header = tar::Header::new_gnu();
-            header.set_entry_type(tar::EntryType::Regular);
-            header.set_size(file.data.len() as u64);
-            header.set_mode(if file.executable { 0o755 } else { 0o644 });
             header.set_uid(0);
             header.set_gid(0);
             header.set_mtime(0);
-            builder
-                .append_data(&mut header, &file.path, file.data.as_slice())
-                .map_err(|err| ArchiveError::Io(format!("cannot pack {:?}: {err}", file.path)))?;
+            if file.symlink {
+                let target = std::str::from_utf8(&file.data).map_err(|_| {
+                    ArchiveError::invalid(format!("symlink {:?} has a non-UTF-8 target", file.path))
+                })?;
+                if !crate::workspace::safe_symlink_target(&file.path, target) {
+                    return Err(ArchiveError::invalid(format!(
+                        "symlink {:?} -> {target:?} is absolute or escapes the tree",
+                        file.path
+                    )));
+                }
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.set_link_name(target).map_err(|err| {
+                    ArchiveError::Io(format!("cannot set link target for {:?}: {err}", file.path))
+                })?;
+                builder
+                    .append_data(&mut header, &file.path, std::io::empty())
+                    .map_err(|err| {
+                        ArchiveError::Io(format!("cannot pack {:?}: {err}", file.path))
+                    })?;
+            } else {
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(size);
+                header.set_mode(if file.executable { 0o755 } else { 0o644 });
+                builder
+                    .append_data(&mut header, &file.path, file.data.as_slice())
+                    .map_err(|err| {
+                        ArchiveError::Io(format!("cannot pack {:?}: {err}", file.path))
+                    })?;
+            }
         }
         builder
             .into_inner()
@@ -111,118 +184,174 @@ pub fn pack(files: &[PackFile]) -> Result<Vec<u8>, ArchiveError> {
     let blob = encoder
         .finish()
         .map_err(|err| ArchiveError::Io(format!("cannot finish the gzip stream: {err}")))?;
-    if blob.len() > MAX_COMPRESSED_BYTES {
+    if !crate::limits::compressed_fits(blob.len()) {
         return Err(ArchiveError::TooLarge { size: blob.len() });
     }
     Ok(blob)
 }
 
-/// Check an archive without unpacking it. Used by the API before it stores anything.
+/// Check an archive without keeping its file bytes in memory. Used by the API before it stores
+/// anything. Per-entry oversize/unsupported entries are skipped; malformed archives fail whole.
 ///
 /// # Errors
 ///
 /// `ArchiveError::TooLarge` when the blob exceeds the compressed cap, `ArchiveError::Invalid`
-/// when an entry breaks a path, link or size rule, and `ArchiveError::Io` when the gzip or tar
-/// stream cannot be read.
+/// when the archive is malformed or carries no valid files, and `ArchiveError::Io` when an entry
+/// cannot be read.
 pub fn validate(blob: &[u8]) -> Result<Manifest, ArchiveError> {
-    if blob.len() > MAX_COMPRESSED_BYTES {
-        return Err(ArchiveError::TooLarge { size: blob.len() });
-    }
-    let mut totals = Totals::default();
-    let mut seen = HashSet::new();
-    walk(blob, |entry| {
-        let path = entry_path(entry)?;
-        let is_dir = entry.header().entry_type().is_dir();
-        let size = entry_size(entry)?;
-        totals.record(&path, size, is_dir, &mut seen)
-    })?;
-    totals.finish()
-}
-
-/// Validate an archive and unpack it under `dir`.
-///
-/// # Errors
-///
-/// `ArchiveError::TooLarge` when the blob exceeds the compressed cap, `ArchiveError::Invalid`
-/// when an entry breaks a path, link or size rule, and `ArchiveError::Io` when `dir` cannot be
-/// created or an entry cannot be written.
-pub fn unpack(blob: &[u8], dir: &Path) -> Result<Manifest, ArchiveError> {
-    if blob.len() > MAX_COMPRESSED_BYTES {
-        return Err(ArchiveError::TooLarge { size: blob.len() });
-    }
-    std::fs::create_dir_all(dir)
-        .map_err(|err| ArchiveError::Io(format!("cannot create {:?}: {err}", dir.display())))?;
-
-    let mut totals = Totals::default();
-    let mut seen = HashSet::new();
-    walk(blob, |entry| {
-        let path = entry_path(entry)?;
-        let is_dir = entry.header().entry_type().is_dir();
-        let size = entry_size(entry)?;
-        totals.record(&path, size, is_dir, &mut seen)?;
-        let target = dir.join(&path);
-        if is_dir {
-            std::fs::create_dir_all(&target)
-                .map_err(|err| ArchiveError::Io(format!("cannot create {path:?}: {err}")))?;
-            return Ok(());
-        }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| ArchiveError::Io(format!("cannot create {path:?}: {err}")))?;
-        }
-        let executable = entry.header().mode().unwrap_or(0o644) & 0o111 != 0;
-        let mut file = std::fs::File::create(&target)
-            .map_err(|err| ArchiveError::Io(format!("cannot create {path:?}: {err}")))?;
-        std::io::copy(entry, &mut file)
-            .map_err(|err| ArchiveError::Io(format!("cannot write {path:?}: {err}")))?;
-        drop(file);
-        #[cfg(unix)]
-        if executable {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+    let summary = walk_scanned(blob, |entry, path, class| {
+        if let EntryClass::File { size, .. } = class {
+            let mut sink = std::io::sink();
+            let copied = std::io::copy(entry, &mut sink).map_err(|err| {
+                ArchiveError::invalid(format!("corrupt tar entry {path:?}: {err}"))
+            })?;
+            if copied != *size {
+                return Err(ArchiveError::invalid(format!(
+                    "source archive entry {path:?} is truncated"
+                )));
+            }
         }
         Ok(())
     })?;
-    totals.finish()
+    if summary.files == 0 {
+        return Err(ArchiveError::invalid("source archive contains no files"));
+    }
+    Ok(Manifest {
+        files: summary.files,
+        bytes: summary.bytes,
+    })
 }
 
-/// Validate an archive and return every regular file's contents in memory.
+/// Validate an archive and unpack it under `dir`. Safe symlink entries are materialised as
+/// relative symlinks; skipped entries are left out.
 ///
-/// Used by the workspace importer (upload and git tarball): the archive stays bounded by the same
-/// caps as [`validate`], and the returned entries are exactly the files a Pod would materialise.
+/// # Errors
+///
+/// `ArchiveError::TooLarge` when the blob exceeds the compressed cap, `ArchiveError::Invalid`
+/// when the archive is malformed or carries no valid files, and `ArchiveError::Io` when `dir`
+/// cannot be created or an entry cannot be written.
+pub fn unpack(blob: &[u8], dir: &Path) -> Result<Manifest, ArchiveError> {
+    std::fs::create_dir_all(dir)
+        .map_err(|err| ArchiveError::Io(format!("cannot create {:?}: {err}", dir.display())))?;
+
+    let summary = walk_scanned(blob, |entry, path, class| {
+        let target_path = dir.join(path);
+        match class {
+            EntryClass::Directory => {
+                std::fs::create_dir_all(&target_path)
+                    .map_err(|err| ArchiveError::Io(format!("cannot create {path:?}: {err}")))?;
+            }
+            EntryClass::File { size, executable } => {
+                if let Some(parent) = target_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        ArchiveError::Io(format!("cannot create {path:?}: {err}"))
+                    })?;
+                }
+                let mut file = std::fs::File::create(&target_path)
+                    .map_err(|err| ArchiveError::Io(format!("cannot create {path:?}: {err}")))?;
+                let copied = std::io::copy(entry, &mut file)
+                    .map_err(|err| ArchiveError::Io(format!("cannot write {path:?}: {err}")))?;
+                drop(file);
+                if copied != *size {
+                    return Err(ArchiveError::invalid(format!(
+                        "source archive entry {path:?} is truncated"
+                    )));
+                }
+                #[cfg(unix)]
+                if *executable {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &target_path,
+                        std::fs::Permissions::from_mode(0o755),
+                    );
+                }
+            }
+            EntryClass::Symlink { target } => {
+                if let Some(parent) = target_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        ArchiveError::Io(format!("cannot create {path:?}: {err}"))
+                    })?;
+                }
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, &target_path)
+                    .map_err(|err| ArchiveError::Io(format!("cannot link {path:?}: {err}")))?;
+                #[cfg(not(unix))]
+                {
+                    let _ = target;
+                    return Err(ArchiveError::Io(format!(
+                        "symlink {path:?} cannot be created on this platform"
+                    )));
+                }
+            }
+            EntryClass::Skipped(_) => {}
+        }
+        Ok(())
+    })?;
+    if summary.files == 0 {
+        return Err(ArchiveError::invalid("source archive contains no files"));
+    }
+    Ok(Manifest {
+        files: summary.files,
+        bytes: summary.bytes,
+    })
+}
+
+/// Validate an archive and return every landed entry in memory with the skipped-entry report.
+/// Used by the workspace importer (upload and git tarball).
+///
+/// # Errors
+///
+/// The same classes as [`validate`], except an archive whose entries were all skipped returns an
+/// empty `files` list with the `skipped` report rather than failing.
+pub fn read_tree(blob: &[u8]) -> Result<ArchiveTree, ArchiveError> {
+    let mut files = Vec::new();
+    let summary = walk_scanned(blob, |entry, path, class| {
+        match class {
+            EntryClass::File { size, executable } => {
+                let mut data = Vec::with_capacity(usize::try_from(*size).unwrap_or(0));
+                entry
+                    .read_to_end(&mut data)
+                    .map_err(|err| ArchiveError::Io(format!("cannot read {path:?}: {err}")))?;
+                if u64::try_from(data.len()).unwrap_or(u64::MAX) != *size {
+                    return Err(ArchiveError::invalid(format!(
+                        "source archive entry {path:?} is truncated"
+                    )));
+                }
+                files.push(PackFile {
+                    path: path.to_owned(),
+                    data,
+                    executable: *executable,
+                    symlink: false,
+                });
+            }
+            EntryClass::Symlink { target } => files.push(PackFile {
+                path: path.to_owned(),
+                data: target.as_bytes().to_vec(),
+                executable: false,
+                symlink: true,
+            }),
+            EntryClass::Directory | EntryClass::Skipped(_) => {}
+        }
+        Ok(())
+    })?;
+    Ok(ArchiveTree {
+        files,
+        skipped: summary.skipped,
+    })
+}
+
+/// Validate an archive and return every landed regular/symlink entry's contents in memory.
+/// Compatibility wrapper over [`read_tree`].
 ///
 /// # Errors
 ///
 /// The same classes as [`validate`], plus `ArchiveError::Io` when an entry's bytes cannot be read.
 pub fn read_entries(blob: &[u8]) -> Result<Vec<PackFile>, ArchiveError> {
-    if blob.len() > MAX_COMPRESSED_BYTES {
-        return Err(ArchiveError::TooLarge { size: blob.len() });
+    let tree = read_tree(blob)?;
+    if tree.files.is_empty() {
+        return Err(ArchiveError::invalid("source archive contains no files"));
     }
-    let mut totals = Totals::default();
-    let mut seen = HashSet::new();
-    let mut files = Vec::new();
-    walk(blob, |entry| {
-        let path = entry_path(entry)?;
-        let is_dir = entry.header().entry_type().is_dir();
-        let size = entry_size(entry)?;
-        totals.record(&path, size, is_dir, &mut seen)?;
-        if is_dir {
-            return Ok(());
-        }
-        let executable = entry.header().mode().unwrap_or(0o644) & 0o111 != 0;
-        let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-        entry
-            .read_to_end(&mut data)
-            .map_err(|err| ArchiveError::Io(format!("cannot read {path:?}: {err}")))?;
-        files.push(PackFile {
-            path,
-            data,
-            executable,
-        });
-        Ok(())
-    })?;
-    let _ = totals.finish()?;
-    Ok(files)
+    Ok(tree.files)
 }
 
 /// The sha256 of the archive bytes, as lowercase hex. This is what a Pod verifies before it
@@ -253,17 +382,44 @@ pub fn safe_target(dir: &Path, path: &str) -> Result<PathBuf, ArchiveError> {
 /// The concrete reader stack the tar archive is read from.
 type ArchiveReader<'a> = CappedReader<GzDecoder<Cursor<&'a [u8]>>>;
 
-/// Walk the entries of an archive, applying the shared rules and handing each entry to `visit`.
-fn walk<'a>(
-    blob: &'a [u8],
-    mut visit: impl FnMut(&mut tar::Entry<'_, ArchiveReader<'a>>) -> Result<(), ArchiveError>,
-) -> Result<(), ArchiveError> {
+/// How one archive entry is classified before it is landed or skipped.
+enum EntryClass {
+    Directory,
+    File { size: u64, executable: bool },
+    Symlink { target: String },
+    Skipped(SkippedEntry),
+}
+
+struct ScanTotals {
+    entries: usize,
+    files: usize,
+    bytes: u64,
+    skipped: Vec<SkippedEntry>,
+}
+
+/// Walk the entries of an archive, applying the shared rules and handing each landed entry to
+/// `visit`; skipped entries are recorded and malformed input fails the whole walk.
+#[allow(clippy::too_many_lines)] // reason: one streaming pass with explicit per-entry classification.
+fn walk_scanned(
+    blob: &[u8],
+    mut visit: impl FnMut(&mut dyn Read, &str, &EntryClass) -> Result<(), ArchiveError>,
+) -> Result<ScanTotals, ArchiveError> {
+    if !crate::limits::compressed_fits(blob.len()) {
+        return Err(ArchiveError::TooLarge { size: blob.len() });
+    }
     let decoder = GzDecoder::new(Cursor::new(blob));
     let capped = CappedReader::new(decoder, MAX_UNCOMPRESSED_BYTES);
     let mut archive = tar::Archive::new(capped);
     let entries = archive
         .entries()
         .map_err(|err| ArchiveError::invalid(format!("not a tar archive: {err}")))?;
+    let mut totals = ScanTotals {
+        entries: 0,
+        files: 0,
+        bytes: 0,
+        skipped: Vec::new(),
+    };
+    let mut seen = HashSet::new();
     for entry in entries {
         let mut entry =
             entry.map_err(|err| ArchiveError::invalid(format!("corrupt tar entry: {err}")))?;
@@ -278,14 +434,104 @@ fn walk<'a>(
         {
             continue;
         }
-        if !(kind.is_file() || kind.is_dir()) {
+        totals.entries += 1;
+        if !crate::limits::entries_fit(totals.entries) {
             return Err(ArchiveError::invalid(format!(
-                "source archive carries a {kind:?} entry; only regular files and directories are allowed"
+                "source archive carries more than {MAX_ENTRIES} entries"
             )));
         }
-        visit(&mut entry)?;
+        let path = entry_path(&mut entry)?;
+        if !seen.insert(path.clone()) {
+            return Err(ArchiveError::invalid(format!(
+                "source archive repeats path {path:?}"
+            )));
+        }
+        let class = classify_entry(&mut entry, &path)?;
+        match &class {
+            EntryClass::Directory => visit(&mut entry as &mut dyn Read, &path, &class)?,
+            EntryClass::File { size, .. } => {
+                totals.files += 1;
+                totals.bytes = totals.bytes.saturating_add(*size);
+                visit(&mut entry as &mut dyn Read, &path, &class)?;
+            }
+            EntryClass::Symlink { target } => {
+                totals.files += 1;
+                totals.bytes = totals
+                    .bytes
+                    .saturating_add(u64::try_from(target.len()).unwrap_or(u64::MAX));
+                visit(&mut entry as &mut dyn Read, &path, &class)?;
+            }
+            EntryClass::Skipped(skipped) => totals.skipped.push(skipped.clone()),
+        }
     }
-    Ok(())
+    Ok(totals)
+}
+
+fn classify_entry(
+    entry: &mut tar::Entry<'_, ArchiveReader<'_>>,
+    path: &str,
+) -> Result<EntryClass, ArchiveError> {
+    let kind = entry.header().entry_type();
+    if kind.is_dir() {
+        return Ok(EntryClass::Directory);
+    }
+    if kind.is_file() {
+        let size = entry
+            .header()
+            .size()
+            .map_err(|err| ArchiveError::invalid(format!("corrupt entry size: {err}")))?;
+        if !crate::limits::file_fits(size) {
+            return Ok(EntryClass::Skipped(SkippedEntry {
+                path: path.to_owned(),
+                reason: REASON_TOO_LARGE.to_owned(),
+                size,
+            }));
+        }
+        let executable = entry.header().mode().unwrap_or(0o644) & 0o111 != 0;
+        return Ok(EntryClass::File { size, executable });
+    }
+    if kind.is_symlink() {
+        let target = match entry.link_name() {
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                return Ok(EntryClass::Skipped(SkippedEntry {
+                    path: path.to_owned(),
+                    reason: REASON_UNSAFE_SYMLINK.to_owned(),
+                    size: 0,
+                }));
+            }
+            Err(err) => {
+                return Err(ArchiveError::invalid(format!(
+                    "corrupt symlink target for {path:?}: {err}"
+                )));
+            }
+        };
+        let Some(text) = target.to_str() else {
+            let size = u64::try_from(target.to_string_lossy().len()).unwrap_or(u64::MAX);
+            return Ok(EntryClass::Skipped(SkippedEntry {
+                path: path.to_owned(),
+                reason: REASON_UNSAFE_SYMLINK.to_owned(),
+                size,
+            }));
+        };
+        let size = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        if !crate::workspace::safe_symlink_target(path, text) {
+            return Ok(EntryClass::Skipped(SkippedEntry {
+                path: path.to_owned(),
+                reason: REASON_UNSAFE_SYMLINK.to_owned(),
+                size,
+            }));
+        }
+        return Ok(EntryClass::Symlink {
+            target: text.to_owned(),
+        });
+    }
+    let size = entry.header().size().unwrap_or(0);
+    Ok(EntryClass::Skipped(SkippedEntry {
+        path: path.to_owned(),
+        reason: REASON_UNSUPPORTED_TYPE.to_owned(),
+        size,
+    }))
 }
 
 /// The validated, `/`-trimmed path of one entry.
@@ -300,67 +546,6 @@ fn entry_path(entry: &mut tar::Entry<'_, ArchiveReader<'_>>) -> Result<String, A
         .to_owned();
     validate_inner_path(&text)?;
     Ok(text)
-}
-
-/// A claimed size, bounded before anything is written. A directory claims nothing.
-fn entry_size(entry: &mut tar::Entry<'_, ArchiveReader<'_>>) -> Result<u64, ArchiveError> {
-    if entry.header().entry_type().is_dir() {
-        return Ok(0);
-    }
-    let size = entry
-        .header()
-        .size()
-        .map_err(|err| ArchiveError::invalid(format!("corrupt entry size: {err}")))?;
-    if size > MAX_FILE_BYTES {
-        return Err(ArchiveError::invalid(format!(
-            "a file in the source archive claims {size} bytes, over the {MAX_FILE_BYTES}-byte cap"
-        )));
-    }
-    Ok(size)
-}
-
-/// Running totals, and the duplicate-path check.
-#[derive(Default)]
-struct Totals {
-    files: usize,
-    bytes: u64,
-}
-
-impl Totals {
-    fn record(
-        &mut self,
-        path: &str,
-        size: u64,
-        is_dir: bool,
-        seen: &mut HashSet<String>,
-    ) -> Result<(), ArchiveError> {
-        if !seen.insert(path.to_owned()) {
-            return Err(ArchiveError::invalid(format!(
-                "source archive repeats path {path:?}"
-            )));
-        }
-        if is_dir {
-            return Ok(());
-        }
-        self.files += 1;
-        self.bytes = self.bytes.saturating_add(size);
-        if self.files > MAX_ENTRIES {
-            return Err(ArchiveError::invalid(format!(
-                "source archive carries more than {MAX_ENTRIES} files"
-            )));
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> Result<Manifest, ArchiveError> {
-        if self.files == 0 {
-            return Err(ArchiveError::invalid("source archive contains no files"));
-        }
-        Ok(Manifest {
-            files: self.files,
-            bytes: self.bytes,
-        })
-    }
 }
 
 /// A relative file path with no way out of the tree.
@@ -429,6 +614,7 @@ mod tests {
             path: path.to_owned(),
             data: data.as_bytes().to_vec(),
             executable: false,
+            symlink: false,
         }
     }
 
@@ -466,7 +652,8 @@ mod tests {
     }
 
     #[test]
-    fn an_archive_over_the_compressed_cap_is_refused_by_size() {
+    fn the_compressed_cap_boundary_is_exact() {
+        assert!(crate::limits::compressed_fits(MAX_COMPRESSED_BYTES));
         let blob = vec![0u8; MAX_COMPRESSED_BYTES + 1];
         assert!(matches!(
             validate(&blob),
@@ -549,15 +736,144 @@ mod tests {
     }
 
     #[test]
-    fn symlinks_and_hardlinks_are_refused() {
+    fn symlinks_and_hardlinks_are_classified_not_aborting_the_archive() {
         for kind in [tar::EntryType::Symlink, tar::EntryType::Link] {
-            let blob = gzip(&hostile_tar(&[("link", kind, b"")]));
-            let error = validate(&blob).expect_err("link");
-            assert!(
-                error.to_string().contains("only regular files"),
-                "{kind:?}: {error}"
-            );
+            let blob = gzip(&hostile_tar(&[
+                ("ok.txt", tar::EntryType::Regular, b"ok"),
+                ("link", kind, b""),
+            ]));
+            let tree = read_tree(&blob).expect("per-entry skip");
+            assert_eq!(tree.files.len(), 1, "{kind:?}: {tree:?}");
+            assert_eq!(tree.files[0].path, "ok.txt");
+            assert_eq!(tree.skipped.len(), 1, "{kind:?}: {tree:?}");
+            assert_eq!(tree.skipped[0].path, "link");
+            let expected = if kind == tar::EntryType::Symlink {
+                REASON_UNSAFE_SYMLINK
+            } else {
+                REASON_UNSUPPORTED_TYPE
+            };
+            assert_eq!(tree.skipped[0].reason, expected, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn safe_relative_symlinks_round_trip_as_link_entries() {
+        let files = vec![
+            pack_file("target.txt", "hola\n"),
+            PackFile {
+                path: "dir/link.txt".to_owned(),
+                data: b"../target.txt".to_vec(),
+                executable: false,
+                symlink: true,
+            },
+        ];
+        let blob = pack(&files).expect("pack");
+        let manifest = validate(&blob).expect("validate");
+        assert_eq!(manifest.files, 2);
+        let tree = read_tree(&blob).expect("read");
+        let link = tree
+            .files
+            .iter()
+            .find(|file| file.path == "dir/link.txt")
+            .expect("link entry");
+        assert!(link.symlink);
+        assert_eq!(link.data, b"../target.txt");
+        assert!(!link.executable);
+
+        let dir = std::env::temp_dir().join(format!("coding-unpack-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        unpack(&blob, &dir).expect("unpack");
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_link(dir.join("dir/link.txt")).unwrap(),
+            PathBuf::from("../target.txt")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escaping_symlinks_are_skipped_and_reported() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_mtime(0);
+        header.set_link_name("../outside").expect("link target");
+        builder
+            .append_data(&mut header, "link.txt", std::io::empty())
+            .expect("link");
+        let mut ok = tar::Header::new_gnu();
+        ok.set_entry_type(tar::EntryType::Regular);
+        ok.set_size(2);
+        ok.set_mode(0o644);
+        ok.set_mtime(0);
+        builder
+            .append_data(&mut ok, "ok.txt", &b"ok"[..])
+            .expect("ok");
+        let blob = gzip(&builder.into_inner().expect("tar"));
+        let tree = read_tree(&blob).expect("valid archive");
+        assert_eq!(tree.files.len(), 1);
+        assert_eq!(tree.skipped.len(), 1);
+        assert_eq!(tree.skipped[0].reason, REASON_UNSAFE_SYMLINK);
+        assert_eq!(tree.skipped[0].size, 10);
+        let unpacked = validate(&blob).expect("validate skips the link");
+        assert_eq!(unpacked.files, 1);
+    }
+
+    #[test]
+    fn files_over_the_per_file_cap_are_skipped_at_the_boundary() {
+        let big = vec![0u8; usize::try_from(MAX_FILE_BYTES).expect("fits") + 1];
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut ok = tar::Header::new_gnu();
+        ok.set_entry_type(tar::EntryType::Regular);
+        ok.set_size(2);
+        ok.set_mode(0o644);
+        ok.set_mtime(0);
+        builder
+            .append_data(&mut ok, "ok.txt", &b"ok"[..])
+            .expect("ok");
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(u64::try_from(big.len()).expect("fits"));
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        builder
+            .append_data(&mut header, "big.bin", big.as_slice())
+            .expect("big");
+        let blob = gzip(&builder.into_inner().expect("tar"));
+        assert!(
+            blob.len() < MAX_COMPRESSED_BYTES,
+            "the fixture must fit the compressed cap"
+        );
+        let tree = read_tree(&blob).expect("per-entry skip");
+        assert_eq!(tree.files.len(), 1);
+        assert_eq!(tree.skipped.len(), 1);
+        assert_eq!(tree.skipped[0].path, "big.bin");
+        assert_eq!(tree.skipped[0].reason, REASON_TOO_LARGE);
+        assert_eq!(tree.skipped[0].size, MAX_FILE_BYTES + 1);
+        assert_eq!(validate(&blob).expect("validate").files, 1);
+    }
+
+    #[test]
+    fn a_file_at_exactly_the_per_file_cap_is_accepted_and_one_byte_more_is_skipped() {
+        let exact = vec![0u8; usize::try_from(MAX_FILE_BYTES).expect("fits")];
+        let files = vec![PackFile {
+            path: "exact.bin".to_owned(),
+            data: exact.clone(),
+            executable: false,
+            symlink: false,
+        }];
+        let blob = pack(&files).expect("pack at the cap");
+        assert_eq!(validate(&blob).expect("validate").files, 1);
+        let over = vec![PackFile {
+            path: "over.bin".to_owned(),
+            data: vec![0u8; exact.len() + 1],
+            executable: false,
+            symlink: false,
+        }];
+        let error = pack(&over).expect_err("one byte over");
+        assert!(error.to_string().contains("per-file cap"), "{error}");
     }
 
     #[test]

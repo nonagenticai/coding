@@ -572,6 +572,7 @@ async fn workspace_upload_source(
             path: path.clone(),
             data: file.data.clone(),
             executable: file.executable,
+            symlink: file.symlink,
         })
         .collect();
     let blob = source_archive::pack(&files).map_err(|error| {

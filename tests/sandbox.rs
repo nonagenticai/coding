@@ -823,11 +823,13 @@ async fn every_named_upload_source_is_prepared_with_its_own_capability() {
                 data: b"[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
                     .to_vec(),
                 executable: false,
+                symlink: false,
             },
             coding::source_archive::PackFile {
                 path: "src/lib.rs".to_owned(),
                 data: marker.as_bytes().to_vec(),
                 executable: false,
+                symlink: false,
             },
         ])
         .expect("pack");
