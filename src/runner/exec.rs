@@ -99,6 +99,10 @@ pub(crate) struct Outcome {
     pub(crate) tail: String,
     /// The report capture hit its byte cap; the parsed findings are a prefix of the real set.
     pub(crate) truncated: bool,
+    /// The bounded stdout capture hit its cap.
+    pub(crate) stdout_truncated: bool,
+    /// The bounded stderr capture hit its cap.
+    pub(crate) stderr_truncated: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +113,11 @@ pub(crate) enum Mode {
     Capture,
     /// Child output is captured for a scanner report, bounded at [`REPORT_CAPTURE_CAP`] bytes.
     Report,
+    /// Child stdout/stderr are captured separately, each bounded from the front.
+    Bounded {
+        stdout_cap: usize,
+        stderr_cap: usize,
+    },
 }
 
 /// The byte cap on a report child's stdout. Clippy JSON for a large workspace and a secret scan
@@ -238,6 +247,7 @@ pub async fn run_in_with(
                 | JobKind::ImageScan
                 | JobKind::Format
                 | JobKind::Lock
+                | JobKind::Command
         ) && plan(unit.profile, spec.kind).is_none()
         {
             return RunnerResult::new(
@@ -638,24 +648,26 @@ pub async fn run_in_with(
     // marker is a mismatch, not a failing check: running cargo in a Python tree (or uv in a Rust
     // one) fails for a reason that says nothing about the repository. The API checked the same
     // shape, and this process checks it again because the spec arrives through a Pod env var.
-    for unit in &units {
-        let marker = unit.profile.marker_file();
-        let plan_dir = unit_plan_dir(unit);
-        if plan_dir.join(marker).is_file() {
-            continue;
+    if spec.kind != JobKind::Command {
+        for unit in &units {
+            let marker = unit.profile.marker_file();
+            let plan_dir = unit_plan_dir(unit);
+            if plan_dir.join(marker).is_file() {
+                continue;
+            }
+            result.status = Status::Unsupported;
+            result.summary = match unit.name {
+                Some(name) => format!(
+                    "profile {} expects {marker} at the root of source {name:?}; it is not there",
+                    unit.profile.as_str()
+                ),
+                None => format!(
+                    "profile {} expects {marker} at the root of the source; it is not there",
+                    unit.profile.as_str()
+                ),
+            };
+            return result;
         }
-        result.status = Status::Unsupported;
-        result.summary = match unit.name {
-            Some(name) => format!(
-                "profile {} expects {marker} at the root of source {name:?}; it is not there",
-                unit.profile.as_str()
-            ),
-            None => format!(
-                "profile {} expects {marker} at the root of the source; it is not there",
-                unit.profile.as_str()
-            ),
-        };
-        return result;
     }
 
     // A plan that runs a test suite gets a throwaway database, exactly as CI and rbuild give one:
@@ -694,6 +706,19 @@ pub async fn run_in_with(
     let mut redis = Redis::new(work_dir, exported_redis, exported_private_redis);
     if crate::runner::needs_redis(spec.kind) && !redis.available() {
         println!("== redis: not installed on this host; running without TEST_REDIS_URL/REDIS_URL");
+    }
+
+    if spec.kind == JobKind::Command {
+        return run_command_kind(
+            spec,
+            &units,
+            &mut database,
+            &mut redis,
+            deadline,
+            cancel,
+            result,
+        )
+        .await;
     }
 
     let mut database_url: Option<String> = None;
@@ -1155,6 +1180,237 @@ fn finish(mut result: RunnerResult) -> RunnerResult {
                 names.join(", ")
             )
         };
+    }
+    result
+}
+
+/// Mark a `command` job failed/invalid with one summary and optional error.
+fn command_failed(
+    mut result: RunnerResult,
+    status: Status,
+    summary: impl Into<String>,
+    error: Option<String>,
+) -> RunnerResult {
+    result.status = status;
+    result.summary = summary.into();
+    result.error = error;
+    result
+}
+
+/// Run one bounded `command` job: lazily start only the requested services, hand their URLs to
+/// the command environment, and attach the command's result (including changed files) to the
+/// job result.
+// reason: one linear flow over spec validation, lazy services, execution and result mapping.
+#[allow(clippy::too_many_lines)]
+async fn run_command_kind(
+    spec: &RunnerSpec,
+    units: &[Unit<'_>],
+    database: &mut Database,
+    redis: &mut Redis,
+    job_deadline: TokioInstant,
+    cancel: &mut Cancellation,
+    mut result: RunnerResult,
+) -> RunnerResult {
+    let Some(command) = spec.input.command.as_ref() else {
+        return command_failed(
+            result,
+            Status::InvalidSpec,
+            "kind command requires input.command",
+            Some("kind command requires input.command".to_owned()),
+        );
+    };
+    if let Err(message) = crate::runner::command::validate_spec(command) {
+        let error = message.clone();
+        return command_failed(result, Status::InvalidSpec, message, Some(error));
+    }
+    if units.len() != 1 || !spec.input.sources.is_empty() {
+        return command_failed(
+            result,
+            Status::InvalidSpec,
+            "kind command runs against one input.source; input.sources is not supported",
+            Some(
+                "kind command runs against one input.source; input.sources is not supported"
+                    .to_owned(),
+            ),
+        );
+    }
+    let Some(unit) = units.first() else {
+        return command_failed(
+            result,
+            Status::InvalidSpec,
+            "kind command has no source tree",
+            Some("kind command has no source tree".to_owned()),
+        );
+    };
+    let mut deadline = job_deadline;
+    if let Some(seconds) = command.timeout {
+        deadline = deadline.min(TokioInstant::now() + std::time::Duration::from_secs(seconds));
+    }
+    let plan_dir = unit_plan_dir(unit);
+    let target_dir = target_dir_for(&plan_dir);
+    let program_name = command.argv.first().map_or("", String::as_str);
+    let mut env_owned: Vec<(String, String)> = if matches!(
+        program_name,
+        "uv" | "ruff" | "python" | "python3" | "pytest"
+    ) {
+        crate::runner::mutate::python_env()
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let services = command.services.as_ref();
+    if services.is_some_and(|services| services.postgres) {
+        if !database.available() {
+            return command_failed(
+                result,
+                Status::Failed,
+                "the throwaway Postgres is not available for command",
+                Some(
+                    "no TEST_DATABASE_URL was exported and this host has no PostgreSQL 19 binaries"
+                        .to_owned(),
+                ),
+            );
+        }
+        let ensured = tokio::select! {
+            ensured = database.ensure() => ensured,
+            () = tokio::time::sleep_until(deadline) => {
+                return command_failed(
+                    result,
+                    Status::Timeout,
+                    "the command deadline was reached while the throwaway Postgres was starting",
+                    None,
+                );
+            }
+            _ = cancel.signal.recv() => {
+                return command_failed(
+                    result,
+                    Status::Cancelled,
+                    "the job was cancelled while the throwaway Postgres was starting",
+                    None,
+                );
+            }
+        };
+        match ensured {
+            Ok(url) => {
+                println!(
+                    "== postgres: command gets TEST_DATABASE_URL={url} accepting={}",
+                    crate::runner::postgres::accepting_connections().await
+                );
+                env_owned.push(("TEST_DATABASE_URL".to_owned(), url.clone()));
+                env_owned.push(("DATABASE_URL".to_owned(), url));
+            }
+            Err(error) => {
+                return command_failed(
+                    result,
+                    Status::Failed,
+                    "the throwaway Postgres is not usable for command",
+                    Some(error),
+                );
+            }
+        }
+    }
+    if services.is_some_and(|services| services.redis) {
+        if !redis.available() {
+            return command_failed(
+                result,
+                Status::Failed,
+                "the throwaway Redis is not available for command",
+                Some(
+                    "no TEST_REDIS_URL/REDIS_URL was exported and this host has no redis-server"
+                        .to_owned(),
+                ),
+            );
+        }
+        let ensured = tokio::select! {
+            ensured = redis.ensure() => ensured,
+            () = tokio::time::sleep_until(deadline) => {
+                return command_failed(
+                    result,
+                    Status::Timeout,
+                    "the command deadline was reached while the throwaway Redis was starting",
+                    None,
+                );
+            }
+            _ = cancel.signal.recv() => {
+                return command_failed(
+                    result,
+                    Status::Cancelled,
+                    "the job was cancelled while the throwaway Redis was starting",
+                    None,
+                );
+            }
+        };
+        match ensured {
+            Ok(url) => {
+                let port =
+                    crate::runner::redis::port_of(&url).unwrap_or(crate::runner::redis::PORT);
+                println!(
+                    "== redis: command gets TEST_REDIS_URL={url} accepting={}",
+                    crate::runner::redis::accepting_connections(port).await
+                );
+                env_owned.push(("TEST_REDIS_URL".to_owned(), url.clone()));
+                env_owned.push(("REDIS_URL".to_owned(), url));
+                env_owned.push(("REDIS_HOST".to_owned(), "127.0.0.1".to_owned()));
+                env_owned.push(("REDIS_PORT".to_owned(), port.to_string()));
+            }
+            Err(error) => {
+                return command_failed(
+                    result,
+                    Status::Failed,
+                    "the throwaway Redis is not usable for command",
+                    Some(error),
+                );
+            }
+        }
+    }
+    let env_refs: Vec<(&str, &str)> = env_owned
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let outcome = crate::runner::command::run_unit(
+        command,
+        &plan_dir,
+        &target_dir,
+        deadline,
+        cancel,
+        &env_refs,
+    )
+    .await;
+    result.status = outcome.status;
+    result.summary = outcome.summary;
+    result.error = outcome.error;
+    match crate::runner::mutate::finalize_files(
+        outcome.files,
+        spec.input.options.result_files,
+        spec.files_upload.as_ref(),
+    )
+    .await
+    {
+        Ok(finalized) => {
+            result.files = finalized.files;
+            result.files_artifact = finalized.artifact;
+        }
+        Err(reason) => {
+            result.status = Status::Failed;
+            result.summary =
+                format!("the command changed files could not be transported: {reason}");
+            result.error = Some(reason);
+        }
+    }
+    if let Some(check) = outcome.check {
+        result.checks.push(check);
+    }
+    result.stdout = Some(outcome.stdout);
+    result.stderr = Some(outcome.stderr);
+    result.stdout_truncated = outcome.stdout_truncated;
+    result.stderr_truncated = outcome.stderr_truncated;
+    if let Some(diagnostics) = database.diagnostics() {
+        println!("{diagnostics}");
+    }
+    if let Some(diagnostics) = redis.diagnostics() {
+        println!("{diagnostics}");
     }
     result
 }
@@ -2056,6 +2312,8 @@ pub(crate) async fn run_child(
                 stderr: String::new(),
                 tail: buffer.snapshot(),
                 truncated: false,
+                stdout_truncated: false,
+                stderr_truncated: false,
             })
         }
         Mode::Capture => {
@@ -2069,6 +2327,8 @@ pub(crate) async fn run_child(
                         stderr: String::new(),
                         tail: String::new(),
                         truncated: false,
+                        stdout_truncated: false,
+                        stderr_truncated: false,
                     });
                 }
                 _ = cancel.signal.recv() => {
@@ -2078,6 +2338,8 @@ pub(crate) async fn run_child(
                         stderr: String::new(),
                         tail: String::new(),
                         truncated: false,
+                        stdout_truncated: false,
+                        stderr_truncated: false,
                     });
                 }
             };
@@ -2087,6 +2349,8 @@ pub(crate) async fn run_child(
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
                 tail: String::new(),
                 truncated: false,
+                stdout_truncated: false,
+                stderr_truncated: false,
             })
         }
         Mode::Report => {
@@ -2147,6 +2411,54 @@ pub(crate) async fn run_child(
                 stderr: String::new(),
                 tail: errbuf.snapshot(),
                 truncated,
+                stdout_truncated: truncated,
+                stderr_truncated: false,
+            })
+        }
+        Mode::Bounded {
+            stdout_cap,
+            stderr_cap,
+        } => {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = command.spawn()?;
+            let out_buffer = BoundedCapture::new(stdout_cap);
+            let err_buffer = BoundedCapture::new(stderr_cap);
+            let out = child
+                .stdout
+                .take()
+                .map(|stdout| tokio::spawn(pump_bounded(stdout, out_buffer.clone())));
+            let err = child
+                .stderr
+                .take()
+                .map(|stderr| tokio::spawn(pump_bounded(stderr, err_buffer.clone())));
+            let stop = tokio::select! {
+                status = child.wait() => Stop::Exited(status?.code()),
+                () = tokio::time::sleep_until(deadline) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    Stop::TimedOut
+                }
+                _ = cancel.signal.recv() => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    Stop::Cancelled
+                }
+            };
+            for mut task in [out, err].into_iter().flatten() {
+                if tokio::time::timeout(PUMP_GRACE, &mut task).await.is_err() {
+                    task.abort();
+                }
+            }
+            let (stdout, stdout_truncated) = out_buffer.snapshot();
+            let (stderr, stderr_truncated) = err_buffer.snapshot();
+            Ok(Outcome {
+                stop,
+                stdout,
+                stderr,
+                tail: String::new(),
+                truncated: stdout_truncated || stderr_truncated,
+                stdout_truncated,
+                stderr_truncated,
             })
         }
     }
@@ -2186,6 +2498,66 @@ impl OutputBuffer {
         };
         let bytes: Vec<u8> = inner.iter().copied().collect();
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// A bounded capture of one child stream: keeps the first `cap` bytes and drains the rest.
+#[derive(Clone)]
+struct BoundedCapture {
+    inner: Arc<Mutex<BoundedInner>>,
+}
+
+struct BoundedInner {
+    bytes: Vec<u8>,
+    cap: usize,
+    truncated: bool,
+}
+
+impl BoundedCapture {
+    fn new(cap: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BoundedInner {
+                bytes: Vec::new(),
+                cap,
+                truncated: false,
+            })),
+        }
+    }
+
+    fn push(&self, chunk: &[u8]) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let room = inner.cap.saturating_sub(inner.bytes.len());
+        let take = chunk.len().min(room);
+        inner.bytes.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            inner.truncated = true;
+        }
+    }
+
+    fn snapshot(&self) -> (String, bool) {
+        let Ok(inner) = self.inner.lock() else {
+            return (String::new(), false);
+        };
+        (
+            String::from_utf8_lossy(&inner.bytes).into_owned(),
+            inner.truncated,
+        )
+    }
+}
+
+/// Drain one child stream into a [`BoundedCapture`] until the pipe closes.
+async fn pump_bounded<R>(mut reader: R, capture: BoundedCapture)
+where
+    R: AsyncRead + Unpin,
+{
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => capture.push(&chunk[..read]),
+        }
     }
 }
 

@@ -402,6 +402,20 @@ fn collect_changed(
     Ok(files)
 }
 
+/// Collect all changed files for a mutating command (no path filter, no root prefix).
+///
+/// # Errors
+///
+/// The same reasons as [`collect_changed`].
+pub(crate) fn collect_changed_command(
+    dir: &Path,
+    before: &BTreeMap<String, (String, u64)>,
+    after: &BTreeMap<String, (String, u64)>,
+) -> Result<Vec<ChangedFile>, String> {
+    let selection = PathSelection::compile(None)?;
+    collect_changed(dir, before, after, None, &selection)
+}
+
 /// One upgrade run: the tool to spawn, the argv of each step, and the environment they need.
 struct UpgradePlan<'a> {
     program: &'a str,
@@ -565,7 +579,7 @@ pub async fn run_upgrade(
 
 /// `(path → (sha256, size))` for every regular file under `dir`, skipping the build/VCS/env
 /// directories [`SKIP_DIRS`].
-fn snapshot(dir: &Path) -> BTreeMap<String, (String, u64)> {
+pub(crate) fn snapshot(dir: &Path) -> BTreeMap<String, (String, u64)> {
     let mut out = BTreeMap::new();
     walk(dir, dir, &mut out);
     out
@@ -668,7 +682,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// The environment every `uv` step runs with: the image's read-only `CPython`, and no downloads.
-fn python_env() -> Vec<(&'static str, &'static str)> {
+pub(crate) fn python_env() -> Vec<(&'static str, &'static str)> {
     vec![
         ("HOME", "/tmp"),
         ("UV_CACHE_DIR", "/tmp/uv-cache"),

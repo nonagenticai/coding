@@ -14,6 +14,7 @@
 //! * **Self-bounded.** The job deadline and SIGTERM (Pod deletion on cancel) both stop the child
 //!   and still produce a result, so a cancelled job is data rather than a missing log.
 
+pub mod command;
 pub mod crate_map;
 pub mod exec;
 pub mod junit;

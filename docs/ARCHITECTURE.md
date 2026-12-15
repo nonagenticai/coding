@@ -37,10 +37,11 @@ cancel poll.
 
 ## Contracts
 
-- `JobKind`: `test`, `lint`, `build`, `check`, `format` (`cargo fmt` / baked `ruff format`),
-  `lock` (re-resolve `Cargo.lock` via `cargo update` / `uv lock`) — the mutating kinds return
-  changed files gzip+base64 inline in `result.files` when small, or upload them to the job
-  artifact transport (`POST /api/jobs/files/upload` with a per-job capability token) and return
+- `JobKind`: `test`, `lint`, `build`, `check`, `command` (one bounded, allowlisted argv — see
+  below), `format` (`cargo fmt` / `ruff format`), `lock` (re-resolve `Cargo.lock` via `cargo
+  update` / `uv lock`) — the mutating kinds return changed files gzip+base64 inline in
+  `result.files` when small, or upload them to the job artifact transport (`POST
+  /api/jobs/files/upload` with a per-job capability token) and return
   `files_artifact: {count, total_bytes}` when they exceed 64 files / 96 KiB; the caller pages them
   through `POST /api/jobs/files` (`after`/`limit`, each item decodable by workspace apply) and
   mutates nothing outside the Pod — `evaluate` (trial edits against a workspace, worker-side overlay
@@ -125,6 +126,39 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   lockfile the job may be creating; Python format runs the baked `ruff` tool directly, so a
   lockless tree formats deterministically without `uv run --frozen`.
 
+## Bounded command kind (`command`)
+
+`kind: command` carries a closed `CommandSpec` (`input.command`, only for this kind):
+
+```json
+{"argv": ["cargo", "add", "serde"], "cwd": "service", "mutates": true,
+ "services": {"postgres": true, "redis": false}, "timeout": 300}
+```
+
+- `argv` is exec'd directly — never through `sh -c` — so `;`, `|`, `$()`, backticks and newlines
+  in an argument are literal bytes of that argument. `argv[0]` must be a bare program name from
+  the compiled-in allowlist (`cargo`, `rustc`, `rustfmt`, `uv`, `ruff`, `python`/`python3`,
+  `pytest`, `node`, `bun`, `npm`, `pnpm`, `go`, `cmake`, `make`, `ctest`, `clang-format`,
+  `sqlx`); its subcommand and flags are checked by an explicit per-program rule. Shells, path
+  binaries, `publish`/`login`, interpreter `-c`/`-e` eval flags, `--git` dependency flags and any
+  argument carrying a URL or remote scheme are refused at create (`400 invalid_job_input`) and
+  again inside the Pod. Caps: 64 argv elements, 4 KiB per argument, 16 KiB total; captured
+  stdout ≤ 32 KiB and stderr ≤ 16 KiB (`stdout`/`stderr`/`stdout_truncated`/`stderr_truncated`
+  on the result).
+- The command runs on one `input.source`; `cwd` is a relative path inside that source (symlinks
+  that leave the tree are refused). `timeout` bounds the command (`1..=86400` seconds), capped by
+  the job deadline; a timeout reports `status: timeout`, SIGTERM reports `cancelled`.
+- `services.postgres` / `services.redis` start the existing lazy throwaway PostgreSQL 19 /
+  Redis immediately before the command and export `TEST_DATABASE_URL` + `DATABASE_URL` (Postgres)
+  and `TEST_REDIS_URL`, `REDIS_URL`, `REDIS_HOST`, `REDIS_PORT` (Redis) to that child only. No
+  extra credentials are placed in the Pod manifest; it keeps the same Restricted-PSS isolation
+  as every other kind. `sqlx` is refused `--database-url` so it uses the exported throwaway DSN.
+- `mutates: true` snapshots the source tree before/after and returns changed files in the
+  existing gzip+base64 `result.files` contract (≤ 64 files, ≤ 96 KiB encoded; deletions/overflow
+  fail the check without partial files). `mutates: false` returns no files.
+- Gated before a Pod on `CODING_RUNNER_COMMAND` (`worker` env); off means create/claim refuses
+  with `sandbox_not_configured` and no Pod exists.
+
 ## Security kinds (`scan`, `analyze`)
 
 Both run in the Pod after the trees materialise, and both are answered by whether the tool
@@ -180,12 +214,14 @@ forgotten:
 `CODING_RUNNER_IMAGE`, and only `CODING_JOB_SPEC` in the environment. Resources follow the kind:
 `build`/`test`/`check` request 1 CPU / 2 GiB and limit 4 CPU / 10 GiB on the large kata profile
 (its VM must *boot* with the memory — above ~6 GiB it is never hot-plugged); `lint` shares that
-profile and limits 4 CPU / 7 GiB; everything else 500m / 1 CPU / 2 GiB. Profile and multi-source
+profile and limits 4 CPU / 7 GiB; `command` shares the `lint` tier (large profile, 7 GiB) so
+codegen and builds fit; everything else 500m / 1 CPU / 2 GiB. Profile and multi-source
 capability are refused
 **before a Pod exists** when the pinned runner image predates them (`CODING_RUNNER_PROFILES`,
 `CODING_RUNNER_MULTI_SOURCE`), and so is every kind an image may or may not implement:
-`scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `image_scan` and the mutating
-`format`/`lock` kinds each need their own `CODING_RUNNER_*` flag, off by default.
+`scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `image_scan`, the bounded
+`command` kind and the mutating `format`/`lock` kinds each need their own `CODING_RUNNER_*`
+flag, off by default.
 
 A Pod waiting on an image or config reason, or one the scheduler calls `Unschedulable`, is
 `Stuck`: retryable infrastructure reported before the job timeout, never a verdict about the
@@ -348,6 +384,7 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 | `runner/security.rs` | `scan`/`analyze`: tree detection, scanner argv, JSON parsers, bounded findings |
 | `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom` and `image_scan` reports |
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
+| `runner/command.rs` | the `command` kind: compiled-in allowlist, direct-argv execution, output caps, changed files |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
 | `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions, history manifests, checkpoint/restore) |

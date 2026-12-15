@@ -105,6 +105,8 @@ impl RunnerSpec {
     ///
     /// `SpecError::Invalid` naming the first broken rule: an empty job id, a deadline out of
     /// range, mutually exclusive source forms, or a source that fails its own rules.
+    // reason: one linear validation order over every kind-specific rule.
+    #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), SpecError> {
         if self.job_id.trim().is_empty() {
             return Err(SpecError::Invalid("job_id is empty".to_owned()));
@@ -136,6 +138,25 @@ impl RunnerSpec {
                     "files_upload.token must be 16..=256 hex characters".to_owned(),
                 ));
             }
+        }
+        if self.kind == JobKind::Command {
+            if !self.input.sources.is_empty() {
+                return Err(SpecError::Invalid(
+                    "kind command runs against one input.source; input.sources is not supported"
+                        .to_owned(),
+                ));
+            }
+            let Some(command) = &self.input.command else {
+                return Err(SpecError::Invalid(
+                    "kind command requires input.command {argv, ...}".to_owned(),
+                ));
+            };
+            crate::runner::command::validate_spec(command).map_err(SpecError::Invalid)?;
+        } else if self.input.command.is_some() {
+            return Err(SpecError::Invalid(format!(
+                "kind {} must not set input.command; only command runs one bounded argv",
+                self.kind.as_str()
+            )));
         }
         if self.input.source.is_some() && !self.input.sources.is_empty() {
             return Err(SpecError::Invalid(
@@ -206,7 +227,7 @@ impl RunnerSpec {
     pub fn needs_source(&self) -> bool {
         matches!(
             self.kind,
-            JobKind::Test | JobKind::Lint | JobKind::Build | JobKind::Check
+            JobKind::Test | JobKind::Lint | JobKind::Build | JobKind::Check | JobKind::Command
         )
     }
 }

@@ -1026,6 +1026,7 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::SbomNotEnabled
         | SandboxError::ImageScanNotEnabled
         | SandboxError::MutateNotEnabled
+        | SandboxError::CommandNotEnabled
         | SandboxError::TestFilterNotEnabled
         | SandboxError::OptionsNotEnabled
         | SandboxError::RootsNotEnabled => ("sandbox_not_configured", false),

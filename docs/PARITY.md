@@ -242,6 +242,9 @@ The report above is the point-in-time audit; this section records what has since
 Additional agent-facing gaps closed after the report: the mutating `format` and `lock` kinds returning
 changed files gzip+base64 (#66), `input.options.test_filter` for targeted runs (#67), and the split
 `CODING_SOURCE_REPOS` / `CODING_OUTPUT_REPOS` allowlists with `owner/*` patterns (#65).
+The bounded `command` kind (lane `lane/command-kind`) closes the codegen/migration gap without a
+shell: a compiled-in toolchain/subcommand allowlist, direct argv exec, argument/output caps,
+lazy throwaway Postgres/Redis and gzip+base64 changed files — not arbitrary shell execution.
 
 ## Method / evidence
 
