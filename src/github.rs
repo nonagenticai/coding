@@ -178,22 +178,17 @@ async fn run_operation(
                     })
                 })
                 .collect();
-            let statuses: Vec<Value> = combined["statuses"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .take(MAX_ITEMS)
-                        .map(|status| {
-                            json!({
-                                "context": status["context"],
-                                "state": status["state"],
-                                "description": bounded(status["description"].as_str().unwrap_or_default(), 512),
-                            })
-                        })
-                        .collect()
+            let statuses: Vec<Value> = items(&combined["statuses"])
+                .iter()
+                .take(MAX_ITEMS)
+                .map(|status| {
+                    json!({
+                        "context": status["context"],
+                        "state": status["state"],
+                        "description": bounded(status["description"].as_str().unwrap_or_default(), 512),
+                    })
                 })
-                .unwrap_or_default();
+                .collect();
             Ok(json!({
                 "head_sha": head,
                 "check_runs": check_runs,
@@ -315,39 +310,29 @@ async fn run_operation(
                 &format!("/repos/{repo}/compare/{base}...{head}"),
             )
             .await?;
-            let commits: Vec<Value> = compared["commits"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .take(MAX_ITEMS)
-                        .map(|commit| {
-                            json!({
-                                "sha": commit["sha"],
-                                "message": bounded(commit["commit"]["message"].as_str().unwrap_or_default(), 512),
-                                "author": commit["commit"]["author"]["name"],
-                            })
-                        })
-                        .collect()
+            let commits: Vec<Value> = items(&compared["commits"])
+                .iter()
+                .take(MAX_ITEMS)
+                .map(|commit| {
+                    json!({
+                        "sha": commit["sha"],
+                        "message": bounded(commit["commit"]["message"].as_str().unwrap_or_default(), 512),
+                        "author": commit["commit"]["author"]["name"],
+                    })
                 })
-                .unwrap_or_default();
-            let files: Vec<Value> = compared["files"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .take(MAX_ITEMS)
-                        .map(|file| {
-                            json!({
-                                "filename": file["filename"],
-                                "status": file["status"],
-                                "additions": file["additions"],
-                                "deletions": file["deletions"],
-                            })
-                        })
-                        .collect()
+                .collect();
+            let files: Vec<Value> = items(&compared["files"])
+                .iter()
+                .take(MAX_ITEMS)
+                .map(|file| {
+                    json!({
+                        "filename": file["filename"],
+                        "status": file["status"],
+                        "additions": file["additions"],
+                        "deletions": file["deletions"],
+                    })
                 })
-                .unwrap_or_default();
+                .collect();
             Ok(json!({
                 "status": compared["status"],
                 "ahead_by": compared["ahead_by"],
@@ -366,6 +351,10 @@ async fn run_operation(
 fn number(spec: &GithubSpec) -> Result<u64, JobError> {
     spec.number
         .ok_or_else(|| invalid("input.github.number is required for this operation".to_owned()))
+}
+
+fn items(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
 }
 
 fn bounded(text: &str, max: usize) -> String {
