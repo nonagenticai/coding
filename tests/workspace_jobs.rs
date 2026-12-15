@@ -478,6 +478,139 @@ async fn evaluate_multi_slice_runs_the_selected_kind_without_mutating() {
 }
 
 #[tokio::test]
+async fn multi_slice_evaluate_edits_only_the_target() {
+    let db = TestDb::new().await;
+    let ws_tree = tree(&[
+        ("Cargo.toml", "[package]\nname = \"x\"\n"),
+        ("src/lib.rs", "pub fn f() -> i32 { 1 }\n"),
+    ]);
+    let base = NewWorkspaceBase {
+        kind: "empty",
+        repo: None,
+        git_ref: None,
+        commit: None,
+    };
+    let workspace = workspace_store::create(&db.pool, TENANT, None, base, &ws_tree)
+        .await
+        .expect("create workspace");
+    let protected_tree = tree(&[
+        (
+            "sources/billing/pyproject.toml",
+            "[project]\nname = \"billing\"\n",
+        ),
+        (
+            "sources/billing/app.py",
+            "def test_ok():\n    assert True\n",
+        ),
+    ]);
+    workspace_store::import_with_root(
+        &db.pool,
+        TENANT,
+        &workspace.id,
+        Some(1),
+        &protected_tree,
+        false,
+        None,
+        Some(&workspace_store::ImportRoot {
+            root: "sources/billing",
+            origin_kind: "upload",
+            repo: None,
+            git_ref: None,
+            commit: None,
+            read_only: true,
+        }),
+    )
+    .await
+    .expect("import protected source root");
+
+    let stub = succeeded_stub();
+    let sandbox = sandbox_for(&stub).await;
+    let executor = worker::sandbox_executor(
+        sandbox,
+        db.pool.clone(),
+        Some("http://api.test".to_owned()),
+        None,
+    );
+    let evaluate = |changes: Value| {
+        json!({
+            "sources": [
+                {"name": "target", "profile": "rust", "source": {"kind": "workspace", "id": workspace.id}},
+                {"name": "billing", "profile": "python", "root": "sources/billing", "source": {"kind": "workspace", "id": workspace.id}}
+            ],
+            "evaluate": {
+                "target": "target",
+                "kind": "test",
+                "changes": changes
+            }
+        })
+    };
+    let id = enqueue(
+        &db.pool,
+        JobKind::Evaluate,
+        evaluate(json!([{
+            "op": "edit",
+            "path": "src/lib.rs",
+            "old_text": "1",
+            "new_text": "2"
+        }])),
+    )
+    .await;
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(15)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert_eq!(status, "succeeded", "{result:?}");
+    let result = result.expect("result");
+    assert_eq!(result["diff"]["files_changed"], 1);
+    let spec = first_pod_spec(&stub);
+    let sources = spec["input"]["sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[1]["root"], "sources/billing");
+    let (meta, current) = workspace_store::load_snapshot(&db.pool, TENANT, &workspace.id)
+        .await
+        .expect("snapshot");
+    assert_eq!(meta.revision, 2);
+    assert_eq!(
+        current["sources/billing/app.py"].data,
+        b"def test_ok():\n    assert True\n"
+    );
+
+    // A trial edit under the read-only root fails before any Pod is created.
+    let pods_before = stub.inner.lock().expect("stub").created.len();
+    let bad = enqueue(
+        &db.pool,
+        JobKind::Evaluate,
+        evaluate(json!([{
+            "op": "write",
+            "path": "sources/billing/app.py",
+            "text": "broken\n"
+        }])),
+    )
+    .await;
+    let sandbox = sandbox_for(&stub).await;
+    let executor = worker::sandbox_executor(
+        sandbox,
+        db.pool.clone(),
+        Some("http://api.test".to_owned()),
+        None,
+    );
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    let (status, result) = wait_terminal(&db.pool, &bad, Duration::from_secs(15)).await;
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert_eq!(status, "failed", "{result:?}");
+    let error: (Option<Value>,) = sqlx::query_as("SELECT error FROM jobs WHERE id = $1::uuid")
+        .bind(&bad)
+        .fetch_one(&db.pool)
+        .await
+        .expect("read error");
+    let error = error.0.expect("error");
+    assert_eq!(error["code"], "path_protected", "{error}");
+    assert_eq!(stub.inner.lock().expect("stub").created.len(), pods_before);
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn l7_evaluate_detects_new_profiles() {
     let db = TestDb::new().await;
     for (expected, files) in [

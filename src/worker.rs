@@ -303,6 +303,37 @@ fn parse_revision_pin(source: &Value) -> Result<Option<i64>, JobError> {
 /// transport once, and let the Pod run the selected plan for every slice.
 // reason: one linear flow over the single-source and multi-slice forms; the order is the contract.
 #[allow(clippy::too_many_lines)]
+/// Refuse trial changes that target a path inside a read-only workspace root.
+async fn check_evaluate_writable(
+    pool: &PgPool,
+    tenant: &str,
+    workspace_id: &str,
+    changes: &[workspace::EditOp],
+) -> Result<(), JobError> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let roots = workspace_store::roots(pool, tenant, workspace_id)
+        .await
+        .map_err(app_to_job)?;
+    for op in changes {
+        for path in workspace::op_paths(op) {
+            if let Some(root) = workspace_store::protected_root(&roots, path) {
+                return Err(JobError {
+                    code: "path_protected".to_owned(),
+                    message: format!(
+                        "path {path:?} is inside the read-only workspace root {:?}",
+                        root.root
+                    ),
+                    details: None,
+                    retryable: false,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn prepare_evaluate(
     pool: &PgPool,
     api_url: Option<&str>,
@@ -332,6 +363,7 @@ async fn prepare_evaluate(
             .map_err(app_to_job)?;
         check_revision_pin(&id, meta.revision, revision)?;
         check_revision_pin(&id, meta.revision, spec.expected_revision)?;
+        check_evaluate_writable(pool, &claim.tenant_id, &id, &spec.changes).await?;
         let (tree, outcomes) = if spec.changes.is_empty() {
             (original.clone(), Vec::new())
         } else {
@@ -433,6 +465,7 @@ async fn prepare_evaluate(
         check_revision_pin(id, meta.revision, pinned)?;
         let tree = if *id == target_id {
             check_revision_pin(id, meta.revision, spec.expected_revision)?;
+            check_evaluate_writable(pool, &claim.tenant_id, id, &spec.changes).await?;
             let (tree, outcomes) = if spec.changes.is_empty() {
                 (original.clone(), Vec::new())
             } else {

@@ -171,6 +171,15 @@ pub async fn execute_with_allowlist(
         _ => return Err(invalid("github_op requires a source tree".to_owned())),
     }
 
+    if let Some(workspace_id) = workspace_id.as_deref() {
+        let roots = workspace_store::roots(pool, &claim.tenant_id, workspace_id)
+            .await
+            .map_err(deliver_app_error)?;
+        for output in &outputs {
+            check_delivery_protection(&roots, output, &dir)?;
+        }
+    }
+
     let token = app.installation_token().await.map_err(|err| JobError {
         code: "github_app_error".to_owned(),
         message: err,
@@ -255,7 +264,6 @@ async fn deliver_one(
             files.len()
         )));
     }
-
     let repo = output.repo.clone();
     ensure_time(context.deadline)?;
     let visible = github(
@@ -1036,6 +1044,50 @@ pub fn git_blob_sha1(data: &[u8]) -> String {
 }
 
 /// Map a workspace-store refusal onto the job error envelope.
+/// Refuse a delivery whose output root or any selected file lies inside a read-only workspace
+/// root, before the App token is minted or any GitHub call is made.
+fn check_delivery_protection(
+    roots: &[workspace_store::WorkspaceRoot],
+    output: &OutputSpec,
+    dir: &Path,
+) -> Result<(), JobError> {
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let root = output.root.as_deref().unwrap_or("");
+    if let Some(protected) = workspace_store::protected_root(roots, root) {
+        return Err(protected_delivery(root, &protected.root));
+    }
+    let subdir = match output.root.as_deref() {
+        Some(root) => dir.join(root),
+        None => dir.to_path_buf(),
+    };
+    if !subdir.is_dir() {
+        return Ok(());
+    }
+    let files = collect_files(&subdir)?;
+    for file in files {
+        let full = if root.is_empty() {
+            file.relative
+        } else {
+            format!("{root}/{}", file.relative)
+        };
+        if let Some(protected) = workspace_store::protected_root(roots, &full) {
+            return Err(protected_delivery(&full, &protected.root));
+        }
+    }
+    Ok(())
+}
+
+fn protected_delivery(path: &str, root: &str) -> JobError {
+    JobError {
+        code: "path_protected".to_owned(),
+        message: format!("delivery path {path:?} is inside the read-only workspace root {root:?}"),
+        details: Some(json!({"path": path, "root": root})),
+        retryable: false,
+    }
+}
+
 fn deliver_app_error(error: crate::error::AppError) -> JobError {
     match error {
         crate::error::AppError::Coded {
