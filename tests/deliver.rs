@@ -527,6 +527,7 @@ fn workspace_claim(workspace_id: &str) -> JobClaim {
 /// DL.5: a workspace delivery is a full-tree sync against the target base — unchanged files are
 /// not re-uploaded, vanished paths become `sha: null` deletions — and an explicit branch is
 /// reused across deliveries (one branch, one PR).
+#[allow(clippy::too_many_lines)] // reason: one end-to-end delivery journey over two attempts.
 #[tokio::test]
 async fn a_workspace_delivery_syncs_deletions_and_reuses_an_explicit_branch() {
     let db = TestDb::new().await;
@@ -685,40 +686,41 @@ async fn a_workspace_symlink_is_delivered_as_git_mode_120000_with_target_text() 
             .expect("symlink delivery succeeds");
     assert_eq!(result["pr_number"], 7);
 
-    let inner = stub.inner.lock().expect("stub lock");
-    let entries = inner.tree_bodies[0]["tree"].as_array().expect("entries");
-    let link = entries
-        .iter()
-        .find(|entry| entry["path"] == "link.txt")
-        .expect("link entry");
-    assert_eq!(link["mode"], "120000", "{link}");
-    let target = entries
-        .iter()
-        .find(|entry| entry["path"] == "target.txt")
-        .expect("target entry");
-    assert_eq!(target["mode"], "100644", "{target}");
-    let decoded_blobs: Vec<Vec<u8>> = inner
-        .blob_bodies
-        .iter()
-        .map(|body| {
-            let encoded = body["content"].as_str().expect("blob content");
-            coding::workspace::base64_decode(encoded).expect("base64 blob")
-        })
-        .collect();
-    assert_eq!(decoded_blobs.len(), 2, "{decoded_blobs:?}");
-    assert!(
-        decoded_blobs
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        let entries = inner.tree_bodies[0]["tree"].as_array().expect("entries");
+        let link = entries
             .iter()
-            .any(|bytes| bytes.as_slice() == b"target.txt"),
-        "the symlink blob carries its target text: {decoded_blobs:?}"
-    );
-    assert!(
-        decoded_blobs
+            .find(|entry| entry["path"] == "link.txt")
+            .expect("link entry");
+        assert_eq!(link["mode"], "120000", "{link}");
+        let target = entries
             .iter()
-            .any(|bytes| bytes.as_slice() == b"target content\n"),
-        "the regular file blob carries its bytes: {decoded_blobs:?}"
-    );
-    drop(inner);
+            .find(|entry| entry["path"] == "target.txt")
+            .expect("target entry");
+        assert_eq!(target["mode"], "100644", "{target}");
+        let decoded_blobs: Vec<Vec<u8>> = inner
+            .blob_bodies
+            .iter()
+            .map(|body| {
+                let encoded = body["content"].as_str().expect("blob content");
+                coding::workspace::base64_decode(encoded).expect("base64 blob")
+            })
+            .collect();
+        assert_eq!(decoded_blobs.len(), 2, "{decoded_blobs:?}");
+        assert!(
+            decoded_blobs
+                .iter()
+                .any(|bytes| bytes.as_slice() == b"target.txt"),
+            "the symlink blob carries its target text: {decoded_blobs:?}"
+        );
+        assert!(
+            decoded_blobs
+                .iter()
+                .any(|bytes| bytes.as_slice() == b"target content\n"),
+            "the regular file blob carries its bytes: {decoded_blobs:?}"
+        );
+    }
     db.finish().await;
 }
 
