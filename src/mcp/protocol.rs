@@ -32,7 +32,7 @@ impl Server {
             Ok(value) => value,
             Err(_) => {
                 return Some(rpc_error(
-                    Value::Null,
+                    &Value::Null,
                     -32_700,
                     "parse error",
                     ErrorClass::InvalidArgument,
@@ -41,7 +41,7 @@ impl Server {
         };
         if parsed.is_array() {
             return Some(rpc_error(
-                Value::Null,
+                &Value::Null,
                 -32_600,
                 "batch requests are not supported",
                 ErrorClass::InvalidArgument,
@@ -49,7 +49,7 @@ impl Server {
         }
         let Some(object) = parsed.as_object() else {
             return Some(rpc_error(
-                Value::Null,
+                &Value::Null,
                 -32_600,
                 "request must be a JSON object",
                 ErrorClass::InvalidArgument,
@@ -57,12 +57,13 @@ impl Server {
         };
         let id = object.get("id").cloned();
         let is_notification = id.is_none();
+        let id_for_error = id.clone().unwrap_or(Value::Null);
         let Some(method) = object.get("method").and_then(Value::as_str) else {
             if is_notification {
                 return None;
             }
             return Some(rpc_error(
-                id.unwrap_or(Value::Null),
+                &id_for_error,
                 -32_600,
                 "missing method",
                 ErrorClass::InvalidArgument,
@@ -73,7 +74,7 @@ impl Server {
                 return None;
             }
             return Some(rpc_error(
-                id.unwrap_or(Value::Null),
+                &id_for_error,
                 -32_600,
                 "jsonrpc must be 2.0",
                 ErrorClass::InvalidArgument,
@@ -83,25 +84,25 @@ impl Server {
         match method {
             "initialize" => {
                 let id = id?;
-                Some(rpc_result(id, initialize_result(&params)))
+                Some(rpc_result(&id, &initialize_result(&params)))
             }
             "notifications/initialized" | "notifications/cancelled" => None,
             "ping" => {
                 let id = id?;
-                Some(rpc_result(id, json!({})))
+                Some(rpc_result(&id, &json!({})))
             }
             "tools/list" => {
                 let id = id?;
-                Some(rpc_result(id, json!({"tools": tools::definitions()})))
+                Some(rpc_result(&id, &json!({"tools": tools::definitions()})))
             }
             "tools/call" => {
                 let id = id?;
-                Some(self.handle_tool_call(id, &params).await)
+                Some(self.handle_tool_call(&id, &params).await)
             }
             _ => {
                 let id = id?;
                 Some(rpc_error(
-                    id,
+                    &id,
                     -32_601,
                     format!("method not found: {method}"),
                     ErrorClass::Unsupported,
@@ -110,7 +111,7 @@ impl Server {
         }
     }
 
-    async fn handle_tool_call(&self, id: Value, params: &Value) -> Value {
+    async fn handle_tool_call(&self, id: &Value, params: &Value) -> Value {
         let Some(params) = params.as_object() else {
             return rpc_error(
                 id,
@@ -140,8 +141,8 @@ impl Server {
             );
         }
         match tools::call(&self.ctx, name, &args).await {
-            Ok(value) => rpc_result(id, tool_ok(value)),
-            Err(error) => rpc_result(id, tool_error(&error)),
+            Ok(value) => rpc_result(id, &tool_ok(&value)),
+            Err(error) => rpc_result(id, &tool_error(&error)),
         }
     }
 }
@@ -159,8 +160,8 @@ fn initialize_result(params: &Value) -> Value {
     })
 }
 
-fn tool_ok(value: Value) -> Value {
-    let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned());
+fn tool_ok(value: &Value) -> Value {
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned());
     json!({
         "content": [{"type": "text", "text": text}],
         "structuredContent": value,
@@ -178,11 +179,11 @@ fn tool_error(error: &AdapterError) -> Value {
     })
 }
 
-fn rpc_result(id: Value, result: Value) -> Value {
+fn rpc_result(id: &Value, result: &Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-fn rpc_error(id: Value, code: i64, message: impl Into<String>, class: ErrorClass) -> Value {
+fn rpc_error(id: &Value, code: i64, message: impl Into<String>, class: ErrorClass) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -206,7 +207,7 @@ async fn serve_stdio() -> io::Result<()> {
         let response = match &server {
             Ok(server) => server.handle_line(&line).await,
             Err(error) => Some(rpc_error(
-                Value::Null,
+                &Value::Null,
                 -32_000,
                 format!("adapter initialisation failed: {error}"),
                 ErrorClass::InfraTransient,

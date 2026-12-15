@@ -532,7 +532,7 @@ async fn workspace_tools_and_journal_aliases() {
     assert_eq!(import_request.body["id"], WS);
     assert_eq!(import_request.body["expected_revision"], 3);
     assert_eq!(import_request.body["prefix"], "sub");
-    assert_eq!(import_request.body["replace"], true);
+    assert_eq!(import_request.body["replace"], json!(true));
 
     let status = client
         .ok("workspace_status", json!({"workspace": "demo"}))
@@ -572,7 +572,7 @@ async fn workspace_tools_and_journal_aliases() {
     let deleted = client
         .ok("workspace_delete", json!({"workspace": "demo"}))
         .await;
-    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["deleted"], json!(true));
     let missing = client
         .err("workspace_use", json!({"workspace": "demo"}))
         .await;
@@ -656,10 +656,10 @@ async fn file_tools_and_revision_pin() {
             json!({"workspace": "w", "pattern": "fn", "regex": true, "max_results": 10}),
         )
         .await;
-    assert_eq!(hits["truncated"], false);
+    assert_eq!(hits["truncated"], json!(false));
     let search_request = mock.requests("/api/workspaces/search").remove(0);
     assert_eq!(search_request.body["pattern"], "fn");
-    assert_eq!(search_request.body["regex"], true);
+    assert_eq!(search_request.body["regex"], json!(true));
     assert_eq!(search_request.body["max_results"], 10);
 
     let read = client
@@ -748,7 +748,7 @@ async fn file_tools_and_revision_pin() {
         )
         .await;
     assert_eq!(conflict["class"], "conflict_revision");
-    assert_eq!(conflict["retryable"], false);
+    assert_eq!(conflict["retryable"], json!(false));
     assert_eq!(conflict["server_code"], "revision_conflict");
     assert_eq!(conflict["http_status"], 409);
     assert_eq!(
@@ -873,7 +873,7 @@ async fn job_tools_and_bounded_wait() {
         .err("job_wait", json!({"job": "job-2", "wait_seconds": 5}))
         .await;
     assert_eq!(failed["class"], "code_failed");
-    assert_eq!(failed["retryable"], false);
+    assert_eq!(failed["retryable"], json!(false));
 
     client
         .ok(
@@ -907,7 +907,7 @@ async fn job_tools_and_bounded_wait() {
         .ok("job_wait", json!({"job": "job-4", "wait_seconds": 0}))
         .await;
     assert_eq!(still_running["status"], "running");
-    assert_eq!(still_running["wait_timed_out"], true);
+    assert_eq!(still_running["wait_timed_out"], json!(true));
     assert_eq!(
         mock.requests("/api/jobs/status").len(),
         polls_before + 1,
@@ -1008,14 +1008,17 @@ async fn run_helpers_cover_gates_and_reports() {
             request.body
         );
     }
-    assert_eq!(submits[0].body["input"]["options"]["skip_doc_tests"], true);
+    assert_eq!(
+        submits[0].body["input"]["options"]["skip_doc_tests"],
+        json!(true)
+    );
     assert_eq!(submits[1].body["input"]["options"]["test_filter"], "name");
     assert_eq!(submits[3].body["input"]["profile"], "python");
     let evaluate = &submits[6].body["input"]["evaluate"];
     assert_eq!(evaluate["kind"], "test");
     assert_eq!(evaluate["expected_revision"], 1);
     assert_eq!(evaluate["changes"][0]["op"], "write");
-    assert_eq!(submits[9].body["input"]["upgrade"]["apply"], true);
+    assert_eq!(submits[9].body["input"]["upgrade"]["apply"], json!(true));
     assert_eq!(
         submits[9].body["input"]["upgrade"]["packages"],
         json!(["serde"])
@@ -1231,8 +1234,11 @@ async fn deliver_create_repo_and_error_classes() {
     assert_eq!(submits[0].body["input"]["output"]["repo"], "acme/app");
     assert_eq!(submits[0].body["input"]["output"]["title"], "Fix");
     assert_eq!(submits[0].body["input"]["output"]["base"], "main");
-    assert_eq!(submits[0].body["input"]["output"]["draft"], true);
-    assert_eq!(submits[0].body["input"]["output"]["mark_ready"], true);
+    assert_eq!(submits[0].body["input"]["output"]["draft"], json!(true));
+    assert_eq!(
+        submits[0].body["input"]["output"]["mark_ready"],
+        json!(true)
+    );
     assert_eq!(
         submits[0].body["input"]["output"]["include"],
         json!(["src/**"])

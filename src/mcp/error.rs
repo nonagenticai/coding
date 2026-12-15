@@ -77,21 +77,6 @@ impl AdapterError {
     }
 
     #[must_use]
-    pub(crate) fn auth(message: impl Into<String>) -> Self {
-        Self::new(ErrorClass::Auth, message)
-    }
-
-    #[must_use]
-    pub(crate) fn conflict_revision(message: impl Into<String>) -> Self {
-        Self::new(ErrorClass::ConflictRevision, message)
-    }
-
-    #[must_use]
-    pub(crate) fn conflict_content(message: impl Into<String>) -> Self {
-        Self::new(ErrorClass::ConflictContent, message)
-    }
-
-    #[must_use]
     pub(crate) fn limit(message: impl Into<String>) -> Self {
         Self::new(ErrorClass::Limit, message)
     }
@@ -158,14 +143,16 @@ impl AdapterError {
             .and_then(|error| error.get("message"))
             .and_then(Value::as_str)
             .filter(|message| !message.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                if raw.trim().is_empty() {
-                    format!("coding API answered HTTP {status}")
-                } else {
-                    raw.trim().chars().take(500).collect()
-                }
-            });
+            .map_or_else(
+                || {
+                    if raw.trim().is_empty() {
+                        format!("coding API answered HTTP {status}")
+                    } else {
+                        raw.trim().chars().take(500).collect()
+                    }
+                },
+                str::to_owned,
+            );
         let class = classify(status, code);
         let retryable = match class {
             ErrorClass::InfraTransient => true,

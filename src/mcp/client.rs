@@ -29,8 +29,10 @@ impl Config {
         let journal = Journal::new(Journal::default_path());
         let poll_interval = env_nonempty("CODING_MCP_POLL_MS")
             .and_then(|value| value.parse::<u64>().ok())
-            .map(|millis| Duration::from_millis(millis.clamp(10, 5_000)))
-            .unwrap_or_else(|| Duration::from_millis(500));
+            .map_or_else(
+                || Duration::from_millis(500),
+                |millis| Duration::from_millis(millis.clamp(10, 5_000)),
+            );
         Self {
             base_url,
             tenant,

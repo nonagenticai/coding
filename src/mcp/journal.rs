@@ -22,11 +22,8 @@ static PROCESS_LOCK: Mutex<()> = Mutex::new(());
 /// One job snapshot recorded at submit time: enough to pin `job_apply_files` later.
 #[derive(Debug, Clone)]
 pub(crate) struct JobRecord {
-    pub(crate) job_id: String,
-    pub(crate) kind: String,
     pub(crate) workspace_id: Option<String>,
     pub(crate) revision: Option<i64>,
-    pub(crate) idempotency_key: Option<String>,
 }
 
 /// The materialised view of the append-only journal, rebuilt by replaying every line.
@@ -115,19 +112,15 @@ impl Record {
             }
             Self::Job {
                 job_id,
-                kind,
                 workspace_id,
                 revision,
-                idempotency_key,
+                ..
             } => {
                 snapshot.jobs.insert(
-                    job_id.clone(),
+                    job_id,
                     JobRecord {
-                        job_id,
-                        kind,
                         workspace_id,
                         revision,
-                        idempotency_key,
                     },
                 );
             }

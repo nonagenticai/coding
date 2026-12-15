@@ -409,47 +409,38 @@ pub(crate) fn definitions() -> Vec<Value> {
         }),
         run_tool_definition(
             "run_check",
-            "check",
             "Run the repository check gate on a workspace and wait up to 45 seconds.",
         ),
         run_tool_definition(
             "run_test",
-            "test",
             "Run the test gate on a workspace and wait up to 45 seconds.",
         ),
         run_tool_definition(
             "run_lint",
-            "lint",
             "Run the lint gate on a workspace and wait up to 45 seconds.",
         ),
         run_tool_definition(
             "run_build",
-            "build",
             "Run the build gate on a workspace and wait up to 45 seconds.",
         ),
         run_tool_definition(
             "run_format",
-            "format",
             "Run the formatter on a workspace and wait up to 45 seconds; changed files are in the job result.",
         ),
         run_tool_definition(
             "run_lock",
-            "lock",
             "Re-resolve the lockfile on a workspace and wait up to 45 seconds; changed files are in the job result.",
         ),
         run_tool_definition(
             "run_evaluate",
-            "evaluate",
             "Trial-evaluate edits against a workspace at a pinned revision and wait up to 45 seconds.",
         ),
         run_tool_definition(
             "run_scan",
-            "scan",
             "Run secret/dependency/IaC scanning on a workspace and wait up to 45 seconds.",
         ),
         run_tool_definition(
             "run_analyze",
-            "analyze",
             "Run static analysis on a workspace and wait up to 45 seconds.",
         ),
         json!({
@@ -558,7 +549,7 @@ pub(crate) fn definitions() -> Vec<Value> {
     ]
 }
 
-fn run_tool_definition(name: &str, kind: &str, description: &str) -> Value {
+fn run_tool_definition(name: &str, description: &str) -> Value {
     json!({
         "name": name,
         "description": description,
@@ -1162,7 +1153,11 @@ async fn read_file(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ada
     let id = resolve_workspace_id(ctx, map)?;
     let path = opt_str(map, "path")?;
     let paths = opt_str_array(map, "paths")?;
-    if path.is_none() && paths.as_ref().is_none_or(|items| items.is_empty()) {
+    let has_paths = match &paths {
+        None => false,
+        Some(items) => !items.is_empty(),
+    };
+    if path.is_none() && !has_paths {
         return Err(AdapterError::invalid_argument(
             "read_file needs path or paths",
         ));
