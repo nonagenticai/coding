@@ -456,8 +456,8 @@ pub async fn list_jobs(
     )
     .await
     {
-        Ok(jobs) => {
-            let next = if jobs.len() == limit as usize {
+        Ok((jobs, has_more)) => {
+            let next = if has_more {
                 jobs.last().map(|job| job.id.clone())
             } else {
                 None

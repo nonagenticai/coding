@@ -229,7 +229,7 @@ pub async fn list_jobs(
     after: Option<&str>,
     kind: Option<JobKind>,
     status: Option<JobStatus>,
-) -> Result<Vec<Job>, AppError> {
+) -> Result<(Vec<Job>, bool), AppError> {
     let sql = format!(
         r"
         SELECT {JOB_COLUMNS} FROM jobs
@@ -243,7 +243,7 @@ pub async fn list_jobs(
     );
     let rows: Vec<JobRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(tenant)
-        .bind(i64::from(limit))
+        .bind(i64::from(limit) + 1)
         .bind(after)
         .bind(kind.map(JobKind::as_str))
         .bind(status.map(JobStatus::as_str))
@@ -257,7 +257,13 @@ pub async fn list_jobs(
             }
             other => AppError::Database(other),
         })?;
-    rows.into_iter().map(Job::try_from).collect()
+    let has_more = rows.len() > limit as usize;
+    let jobs: Vec<Job> = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(Job::try_from)
+        .collect::<Result<_, _>>()?;
+    Ok((jobs, has_more))
 }
 
 /// Ask a queued job to stop. Terminal jobs are returned unchanged.

@@ -401,7 +401,7 @@ async fn report_and_mutating_kinds_accept_multi_source_validation() {
         "scan",
     ] {
         let resp = post_job(
-            state(),
+            state_allowlisting(&["o/*"]),
             "contract-tenant",
             serde_json::json!({
                 "kind": kind,
