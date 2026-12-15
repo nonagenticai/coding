@@ -1,20 +1,20 @@
-//! Bounded JUnit XML parsing for structured test results.
+//! Bounded `JUnit` XML parsing for structured test results.
 //!
-//! The runner writes pytest's and nextest's JUnit reports to files under the job scratch and
+//! The runner writes `pytest`'s and `nextest`'s `JUnit` reports to files under the job scratch and
 //! parses only the facts an agent needs: counts and failing test names/messages. The parser is
 //! deliberately small and tolerant (attribute order, nested suites, CDATA, escaped entities); a
 //! malformed report is an error string, never a panic and never a verdict change.
 
 use crate::runner::result::{TestFailure, TestReport};
 
-/// The largest JUnit report read into memory. A report larger than this is treated as unreadable.
+/// The largest `JUnit` report read into memory. A report larger than this is treated as unreadable.
 pub const MAX_REPORT_BYTES: u64 = 16 * 1024 * 1024;
 /// The most failures one report lists before truncating (counts still describe the whole run).
 pub const MAX_FAILURES: usize = 50;
 /// The longest failure message kept.
 pub const MAX_MESSAGE_CHARS: usize = 2_000;
 
-/// Read and parse a JUnit report file.
+/// Read and parse a `JUnit` report file.
 ///
 /// # Errors
 ///
@@ -40,11 +40,12 @@ pub fn parse_file(
     parse(&text, source, check)
 }
 
-/// Parse a JUnit XML document into a bounded [`TestReport`].
+/// Parse a `JUnit` XML document into a bounded [`TestReport`].
 ///
 /// # Errors
 ///
 /// A message when the document contains no `testsuite`/`testcase` and is not recognised.
+#[allow(clippy::missing_panics_doc)] // reason: slice indices are maintained within the string.
 pub fn parse(text: &str, source: Option<&str>, check: &str) -> Result<TestReport, String> {
     let mut total = 0usize;
     let mut failed = 0usize;
@@ -67,9 +68,8 @@ pub fn parse(text: &str, source: Option<&str>, check: &str) -> Result<TestReport
             continue;
         }
         saw_testcase = true;
-        let tag_end_rel = match find_tag_end(text, tag_start) {
-            Some(end) => end,
-            None => return Err("unterminated <testcase> tag".to_owned()),
+        let Some(tag_end_rel) = find_tag_end(text, tag_start) else {
+            return Err("unterminated <testcase> tag".to_owned());
         };
         let tag = &text[tag_start..tag_end_rel];
         let self_closing = tag.trim_end().ends_with("/>");
@@ -83,10 +83,11 @@ pub fn parse(text: &str, source: Option<&str>, check: &str) -> Result<TestReport
         let (body_end, body) = if self_closing {
             (tag_end_rel, "")
         } else {
-            match find_matching_close(text, tag_end_rel, "testcase") {
-                Some((close_start, close_end)) => (close_end, &text[tag_end_rel..close_start]),
-                None => return Err("unterminated <testcase> element".to_owned()),
-            }
+            let Some((close_start, close_end)) = find_matching_close(text, tag_end_rel, "testcase")
+            else {
+                return Err("unterminated <testcase> element".to_owned());
+            };
+            (close_end, &text[tag_end_rel..close_start])
         };
         let failure = child_element(body, "failure");
         let error = child_element(body, "error");
@@ -153,10 +154,9 @@ fn find_tag_end(text: &str, start: usize) -> Option<usize> {
         let byte = bytes[index];
         match quote {
             Some(q) if byte == q => quote = None,
-            Some(_) => {}
             None if byte == b'"' || byte == b'\'' => quote = Some(byte),
             None if byte == b'>' => return Some(index + 1),
-            None => {}
+            _ => {}
         }
         index += 1;
     }
@@ -176,9 +176,7 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     let bytes = tag.as_bytes();
     let mut index = 0usize;
     while index < bytes.len() {
-        let Some(rel) = tag[index..].find(name) else {
-            return None;
-        };
+        let rel = tag[index..].find(name)?;
         let start = index + rel;
         let before = start.checked_sub(1).and_then(|i| bytes.get(i)).copied();
         let after_pos = start + name.len();

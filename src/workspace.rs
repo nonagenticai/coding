@@ -1475,10 +1475,10 @@ mod tests {
     fn write_accepts_gzip_base64_payloads_from_job_results() {
         use std::io::Write as _;
         let text = "formatted source\n";
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(text.as_bytes()).unwrap();
-        let compressed = encoder.finish().unwrap();
-        let encoded = {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(text.as_bytes()).unwrap();
+        let compressed = gz.finish().unwrap();
+        let payload = {
             const TABLE: &[u8; 64] =
                 b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
             let mut out = String::new();
@@ -1506,7 +1506,7 @@ mod tests {
         let ops = vec![EditOp::Write {
             path: "src/main.rs".to_owned(),
             text: None,
-            base64: Some(encoded.clone()),
+            base64: Some(payload.clone()),
             encoding: Some("gzip+base64".to_owned()),
             executable: None,
         }];
@@ -1525,6 +1525,6 @@ mod tests {
             Err(WorkspaceError::Invalid(_))
         ));
         assert!(apply_ops(&Tree::new(), 0, 0, &ops).is_ok());
-        let _ = encoded;
+        let _ = payload;
     }
 }

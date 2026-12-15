@@ -280,7 +280,6 @@ pub async fn execute_with_allowlist(
     // A workspace delivery is a full-tree sync: compare against the target base tree so only
     // added/modified files are uploaded, and delete base paths the workspace no longer carries.
     // Upload/inline sources keep the original overlay semantics (every file they carry).
-    let mut files = files;
     let mut deletion_entries: Vec<Value> = Vec::new();
     if workspace_source {
         ensure_time(deadline)?;
@@ -1121,22 +1120,21 @@ async fn mark_ready(
     if draft == Some(false) {
         return Ok(());
     }
-    let node_id = match node_id {
-        Some(id) => id.to_owned(),
-        None => {
-            let path = format!("/repos/{repo}/pulls/{number}");
-            let response = github(client, api, token, Method::GET, &path, None).await?;
-            if !response.status.is_success() {
-                return Err(github_failed(response.status, &response.body, &path));
-            }
-            if response.body["draft"].as_bool() == Some(false) {
-                return Ok(());
-            }
-            response.body["node_id"]
-                .as_str()
-                .ok_or_else(|| invalid("the PR has no node_id".to_owned()))?
-                .to_owned()
+    let node_id = if let Some(id) = node_id {
+        id.to_owned()
+    } else {
+        let path = format!("/repos/{repo}/pulls/{number}");
+        let response = github(client, api, token, Method::GET, &path, None).await?;
+        if !response.status.is_success() {
+            return Err(github_failed(response.status, &response.body, &path));
         }
+        if response.body["draft"].as_bool() == Some(false) {
+            return Ok(());
+        }
+        response.body["node_id"]
+            .as_str()
+            .ok_or_else(|| invalid("the PR has no node_id".to_owned()))?
+            .to_owned()
     };
     let graphql = if let Some(base) = api.strip_suffix("/api/v3") {
         format!("{base}/api/graphql")

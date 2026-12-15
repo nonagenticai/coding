@@ -998,6 +998,7 @@ impl Sandbox {
     /// `SandboxError::ForeignPod` or `SandboxError::ForeignPodName` when a `409` names a Pod
     /// that is not this job's, and `SandboxError::Transport` or `SandboxError::Api` when the
     /// create request fails.
+    #[allow(clippy::too_many_lines)] // reason: one linear pre-Pod gate over every capability flag.
     pub async fn create_run(
         &self,
         job_id: &str,

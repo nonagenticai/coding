@@ -358,7 +358,7 @@ pub struct TestFailure {
     pub message: String,
 }
 
-/// The structured result of one test plan step, parsed from its JUnit report.
+/// The structured result of one test plan step, parsed from its `JUnit` report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TestReport {
     /// The source this plan ran against, for a multi-source job.
@@ -419,7 +419,7 @@ pub struct RunnerResult {
     /// a job carries several reports and overflows.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sboms: Vec<SbomReport>,
-    /// Structured test results parsed from the JUnit reports of `pytest`/`nextest` steps.
+    /// Structured test results parsed from the `JUnit` reports of `pytest`/`nextest` steps.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<TestReport>,
     /// Files a mutating job (`format`, `lock`) changed in the tree, each gzip-compressed and
