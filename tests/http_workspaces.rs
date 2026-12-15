@@ -1360,8 +1360,8 @@ async fn gc_keeps_concurrently_referenced_blobs() {
         "GC must wait for a mutation holding the shared blob lock"
     );
     tx.commit().await.expect("commit mutation");
-    let deleted = deleter.await.expect("join").expect("delete");
-    assert!(deleted);
+    let removed = deleter.await.expect("join").expect("delete");
+    assert!(removed);
     let (_, tree) = coding::workspace_store::load_snapshot(&db.pool, TENANT, &a)
         .await
         .expect("the surviving workspace's blob is readable");
