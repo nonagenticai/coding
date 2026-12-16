@@ -4401,6 +4401,154 @@ exit 0"#,
 }
 
 #[tokio::test]
+async fn java_maven_integration_runs_verify_with_failsafe_reports_and_build_args() {
+    let work = WorkDir::new("java-maven-integration");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let mvn_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$3" = "verify" ]; then
+  mkdir -p target/failsafe-reports
+  printf '%s' '<testsuite name="CalcIT" tests="2"><testcase classname="com.example.CalcIT" name="one"/><testcase classname="com.example.CalcIT" name="two"/></testsuite>' > target/failsafe-reports/TEST-com.example.CalcIT.xml
+fi
+exit 0"#,
+        log = log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        mvn: fake_tool(&dir, "mvn", &mvn_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("pom.xml", "<project/>\n"),
+        ("src/test/java/com/example/CalcIT.java", "class CalcIT {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Java;
+    request.input.options.integration = true;
+    request.input.options.build_args = vec!["-Pintegration".to_owned()];
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["mvn verify"]);
+    assert_eq!(
+        log_lines(work.source()),
+        ["-B -Dstyle.color=never verify -Pintegration"]
+    );
+    let report = result.tests.first().expect("failsafe report");
+    assert_eq!(report.check, "mvn verify");
+    assert_eq!(report.total, 2);
+    assert_eq!(report.passed, 2);
+}
+
+#[tokio::test]
+async fn java_gradle_integration_runs_integration_test_task_and_reads_its_reports() {
+    let work = WorkDir::new("java-gradle-integration");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let gradle_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$2" = "integrationTest" ]; then
+  mkdir -p build/test-results/integrationTest
+  printf '%s' '<testsuite name="FlowIT" tests="1"><testcase classname="com.example.FlowIT" name="one"/></testsuite>' > build/test-results/integrationTest/TEST-com.example.FlowIT.xml
+fi
+exit 0"#,
+        log = log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        gradle: fake_tool(&dir, "gradle", &gradle_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("build.gradle.kts", "plugins {}\n"),
+        (
+            "src/integrationTest/java/com/example/FlowIT.java",
+            "class FlowIT {}\n",
+        ),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Java;
+    request.input.options.integration = true;
+    request.input.options.build_args = vec!["--info".to_owned()];
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["gradle integrationTest"]);
+    assert_eq!(
+        log_lines(work.source()),
+        ["--no-daemon integrationTest --info"]
+    );
+    let report = result.tests.first().expect("gradle integration report");
+    assert_eq!(report.check, "gradle integrationTest");
+    assert_eq!(report.total, 1);
+    assert_eq!(report.passed, 1);
+}
+
+#[tokio::test]
+async fn go_and_csharp_integration_and_build_args_use_the_allowlisted_tool() {
+    let work = WorkDir::new("go-integration");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let go_body = format!(
+        "printf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"test\" ]; then echo '{{\"Action\":\"pass\",\"Package\":\"example/p\",\"Test\":\"TestFlows\"}}'; fi\nexit 0",
+        log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(&dir, "go", &go_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("go.mod", "module example/p\n\ngo 1.23\n"),
+        ("main.go", "package main\n\nfunc main() {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Go;
+    request.input.options.integration = true;
+    request.input.options.build_args = vec!["-tags=integration".to_owned()];
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(
+        log_lines(work.source()),
+        ["test -tags=integration -json -count=1 ./..."]
+    );
+    let report = result.tests.first().expect("go integration report");
+    assert_eq!(report.total, 1);
+    assert_eq!(report.passed, 1);
+
+    let work = WorkDir::new("csharp-integration");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let dotnet_body = format!("printf '%s\\n' \"$*\" >> '{}'\nexit 0", log.display());
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", &dotnet_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("App.csproj", "<Project/>\n"),
+        ("Program.cs", "class Program {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::CSharp;
+    request.input.options.integration = true;
+    request.input.options.build_args = vec!["--configuration=Release".to_owned()];
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "dotnet test");
+    let lines = log_lines(work.source());
+    assert!(
+        lines[0].starts_with(
+            "test --filter Category=Integration --configuration=Release --logger \
+             trx;LogFileName="
+        ),
+        "dotnet integration argv: {}",
+        lines[0]
+    );
+}
+
+#[tokio::test]
 async fn java_lint_without_google_java_format_is_unsupported() {
     let work = WorkDir::new("java-lint-missing-formatter");
     let tools = coding::runner::security::Tools {

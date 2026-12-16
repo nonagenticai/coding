@@ -252,13 +252,17 @@ pub fn discover_js_tests(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Whether `path` is a `JUnit` test source: a `.java` file below a `src/test/java` directory
+/// Whether `path` is a `JUnit` test source: a `.java` file below a test source root
+/// (`src/test/java`, `src/integrationTest/java`, `src/integration-test/java` or `src/it/java`)
 /// whose class name ends in `Test`, `Tests` or `IT` (Surefire and Failsafe conventions).
 fn is_java_test_path(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     let has_test_root = parts.iter().enumerate().any(|(index, part)| {
         *part == "src"
-            && parts.get(index + 1) == Some(&"test")
+            && matches!(
+                parts.get(index + 1).copied(),
+                Some("test" | "integrationTest" | "integration-test" | "it")
+            )
             && parts.get(index + 2) == Some(&"java")
     });
     if !has_test_root {
@@ -579,6 +583,47 @@ mod tests {
                 "com.example.CalcTest.adds",
                 "com.example.CalcTest.subtracts",
                 "com.example.OtherTests.one",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn java_static_discovery_includes_integration_source_roots() {
+        let dir = fixture(
+            "java-integration-tree",
+            &[
+                ("pom.xml", "<project/>"),
+                (
+                    "src/main/java/com/example/App.java",
+                    "package com.example;\nclass App {}\n",
+                ),
+                (
+                    "src/integration-test/java/com/example/ApiIT.java",
+                    "package com.example;\nclass ApiIT {}\n",
+                ),
+                (
+                    "src/integrationTest/java/com/example/DbIntegrationTest.java",
+                    "package com.example;\nclass DbIntegrationTest {}\n",
+                ),
+                (
+                    "src/it/java/com/example/FlowIT.java",
+                    "package com.example;\nclass FlowIT {}\n",
+                ),
+                (
+                    "src/test/java/com/example/UnitTest.java",
+                    "package com.example;\nclass UnitTest {}\n",
+                ),
+            ],
+        );
+        let names = discover_java_tests(&dir);
+        assert_eq!(
+            names,
+            vec![
+                "com.example.ApiIT",
+                "com.example.DbIntegrationTest",
+                "com.example.FlowIT",
+                "com.example.UnitTest",
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use tokio::time::Instant;
 
-use crate::domain::CommandSpec;
+use crate::domain::{CommandSpec, Profile};
 use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, run_child};
 use crate::runner::mutate;
 use crate::runner::result::{ChangedFile, Check, CheckStatus, MAX_CHECK_OUTPUT_BYTES, Status};
@@ -37,6 +37,10 @@ pub const MAX_ARGV_TOTAL_BYTES: usize = 16 * 1024;
 pub const MAX_STDOUT_BYTES: usize = 32 * 1024;
 /// Captured stderr cap carried in the result.
 pub const MAX_STDERR_BYTES: usize = 16 * 1024;
+/// The most `input.options.build_args` entries a job may carry.
+pub const MAX_BUILD_ARGS: usize = 16;
+/// The most bytes one `input.options.build_args` entry may carry.
+pub const MAX_BUILD_ARG_BYTES: usize = 256;
 /// The longest command rendering used in a check summary.
 const MAX_DISPLAY_BYTES: usize = 200;
 
@@ -61,6 +65,10 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "ctest",
     "clang-format",
     "sqlx",
+    "java",
+    "mvn",
+    "gradle",
+    "dotnet",
 ];
 
 /// Safe cargo subcommands, including the explicitly listed mutating ones.
@@ -331,6 +339,10 @@ pub fn validate_argv(argv: &[String]) -> Result<(), String> {
         "ctest" => validate_ctest(tokens),
         "clang-format" => validate_clang_format(tokens),
         "sqlx" => validate_sqlx(tokens),
+        "java" => validate_java(tokens),
+        "mvn" => validate_mvn_command(tokens),
+        "gradle" => validate_gradle_command(tokens),
+        "dotnet" => validate_dotnet_command(tokens),
         _ => Err(format!("program {program:?} is not on the allowlist")),
     }
 }
@@ -361,6 +373,21 @@ pub fn validate_side_argv(argv: &[String]) -> Result<(), String> {
     if matches!(program, "python" | "python3") && python_uvicorn_start(tokens).is_some() {
         return validate_python_uvicorn(program, tokens);
     }
+    // The parity-side Java/C#/Maven/Gradle allowlists are wider than the `command` kind's (they
+    // start services and run migrations), so they are routed before the shared program list.
+    if matches!(program, "java" | "mvn" | "gradle" | "dotnet") {
+        reject_remote_specs(program, tokens)?;
+        reject_shell_metacharacters(program, tokens)?;
+        return match program {
+            "java" => validate_java(tokens),
+            "mvn" => validate_mvn(tokens),
+            "gradle" => validate_gradle(tokens),
+            "dotnet" => validate_dotnet(tokens),
+            _ => Err(format!(
+                "program {program:?} is not on the parity-side allowlist"
+            )),
+        };
+    }
     if ALLOWED_PROGRAMS.contains(&program) {
         return validate_argv(argv);
     }
@@ -369,10 +396,6 @@ pub fn validate_side_argv(argv: &[String]) -> Result<(), String> {
     }
     reject_remote_specs(program, tokens)?;
     match program {
-        "java" => validate_java(tokens),
-        "mvn" => validate_mvn(tokens),
-        "gradle" => validate_gradle(tokens),
-        "dotnet" => validate_dotnet(tokens),
         "uvicorn" => validate_uvicorn_args(tokens),
         _ => Err(format!(
             "program {program:?} is not on the parity-side allowlist; shells and arbitrary \
@@ -530,6 +553,7 @@ fn validate_class_name(value: &str) -> Result<(), String> {
 }
 
 fn validate_java(args: &[String]) -> Result<(), String> {
+    reject_shell_metacharacters("java", args)?;
     if is_help_or_version(args) || (args.len() == 1 && args[0].as_str() == "-version") {
         return Ok(());
     }
@@ -593,6 +617,7 @@ const PARITY_MVN_GOALS: &[&str] = &[
 ];
 
 fn validate_mvn(args: &[String]) -> Result<(), String> {
+    reject_shell_metacharacters("mvn", args)?;
     if is_help_or_version(args) {
         return Ok(());
     }
@@ -634,6 +659,7 @@ const PARITY_GRADLE_TASKS: &[&str] = &[
 ];
 
 fn validate_gradle(args: &[String]) -> Result<(), String> {
+    reject_shell_metacharacters("gradle", args)?;
     if is_help_or_version(args) {
         return Ok(());
     }
@@ -723,6 +749,7 @@ fn validate_dotnet_ef(args: &[String]) -> Result<(), String> {
 }
 
 fn validate_dotnet(args: &[String]) -> Result<(), String> {
+    reject_shell_metacharacters("dotnet", args)?;
     if is_help_or_version(args) {
         return Ok(());
     }
@@ -1087,6 +1114,25 @@ fn reject_option_prefixes(program: &str, args: &[String], prefixes: &[&str]) -> 
     Ok(())
 }
 
+/// Refuse shell metacharacters in build-tool argv. The child is executed without a shell, so these
+/// are literal bytes — refusing them keeps a script-injection argument out of the allowlist and
+/// out of logs.
+fn reject_shell_metacharacters(program: &str, args: &[String]) -> Result<(), String> {
+    for arg in args {
+        if arg.chars().any(|ch| {
+            matches!(
+                ch,
+                ';' | '|' | '&' | '$' | '`' | '>' | '<' | '\n' | '\r' | '\0'
+            )
+        }) {
+            return Err(format!(
+                "{program}: argument {arg:?} contains a shell metacharacter"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn reject_remote_specs(program: &str, args: &[String]) -> Result<(), String> {
     for arg in args {
         let lower = arg.to_ascii_lowercase();
@@ -1394,6 +1440,7 @@ fn validate_pnpm(args: &[String]) -> Result<(), String> {
 }
 
 fn validate_go(args: &[String]) -> Result<(), String> {
+    reject_shell_metacharacters("go", args)?;
     if is_help_or_version(args) {
         return Ok(());
     }
@@ -1601,4 +1648,642 @@ fn validate_sqlx(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+// ── Java/C#/Go build-tool allowlist and bounded `build_args` ───────────────────────────────
+
+/// Safe `mvn` flags accepted by the `command` kind and `input.options.build_args`.
+const MVN_COMMAND_FLAGS: &[&str] = &[
+    "-B",
+    "-q",
+    "-ntp",
+    "--batch-mode",
+    "--quiet",
+    "--no-transfer-progress",
+    "-e",
+    "--errors",
+];
+/// Safe `mvn` goals accepted by the `command` kind and `input.options.build_args`.
+const MVN_COMMAND_GOALS: &[&str] = &[
+    "test",
+    "verify",
+    "package",
+    "compile",
+    "test-compile",
+    "integration-test",
+    "clean",
+    "failsafe:integration-test",
+    "failsafe:verify",
+    "jacoco:report",
+    "checkstyle:check",
+    "spotbugs:check",
+    "pmd:check",
+];
+/// Maven `-D` property keys accepted from callers; anything else (e.g. `exec.mainClass`) is
+/// refused so a property cannot choose a plugin main class or an external path.
+const MVN_PROPERTY_KEYS: &[&str] = &[
+    "test",
+    "it.test",
+    "skipTests",
+    "skipITs",
+    "failIfNoTests",
+    "maven.test.failure.ignore",
+    "maven.test.skip",
+    "style.color",
+    "skip",
+    "checkstyle.skip",
+    "spotbugs.skip",
+    "pmd.skip",
+    "jacoco.skip",
+    "maven.compiler.release",
+    "project.build.sourceEncoding",
+];
+/// Safe `gradle` flags accepted by the `command` kind and `input.options.build_args`.
+const GRADLE_COMMAND_FLAGS: &[&str] = &[
+    "--no-daemon",
+    "-q",
+    "--quiet",
+    "--console=plain",
+    "--info",
+    "--stacktrace",
+    "--continue",
+];
+/// Safe `gradle` tasks accepted by the `command` kind and `input.options.build_args`.
+const GRADLE_COMMAND_TASKS: &[&str] = &[
+    "test",
+    "check",
+    "build",
+    "assemble",
+    "run",
+    "bootRun",
+    "integrationTest",
+    "integrationTestClasses",
+    "testClasses",
+    "verify",
+    "jacocoTestReport",
+    "clean",
+    "flywayMigrate",
+    "liquibaseUpdate",
+];
+/// Safe `dotnet` subcommands accepted by the `command` kind.
+const DOTNET_COMMAND_SUBCOMMANDS: &[&str] = &["test", "build", "format", "restore"];
+/// Safe `dotnet` flags accepted by the `command` kind and `input.options.build_args`.
+const DOTNET_COMMAND_FLAGS: &[&str] = &[
+    "--no-restore",
+    "--no-build",
+    "--no-dependencies",
+    "--verify-no-changes",
+];
+
+fn safe_token_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(
+                    ch,
+                    '_' | '.' | ':' | ',' | '=' | '+' | '-' | '*' | '(' | ')' | '[' | ']' | '!'
+                )
+        })
+}
+
+fn safe_profile_list(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.split(',').all(|profile| {
+            !profile.is_empty()
+                && profile.len() <= 64
+                && profile
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+        })
+}
+
+fn maven_flag_or_property(token: &str) -> bool {
+    if MVN_COMMAND_FLAGS.contains(&token) {
+        return true;
+    }
+    if let Some(profiles) = token.strip_prefix("-P") {
+        return safe_profile_list(profiles);
+    }
+    let Some(property) = token.strip_prefix("-D") else {
+        return false;
+    };
+    if let Some((key, value)) = property.split_once('=') {
+        MVN_PROPERTY_KEYS.contains(&key) && safe_token_value(value)
+    } else {
+        matches!(property, "skipTests" | "skipITs")
+    }
+}
+
+fn mvn_build_arg_ok(arg: &str) -> bool {
+    maven_flag_or_property(arg) || MVN_COMMAND_GOALS.contains(&arg)
+}
+
+fn validate_mvn_command(args: &[String]) -> Result<(), String> {
+    if is_help_or_version(args) {
+        return Ok(());
+    }
+    reject_shell_metacharacters("mvn", args)?;
+    if args.is_empty() {
+        return Err("mvn: expected a bounded goal such as test or verify".to_owned());
+    }
+    let mut goal = false;
+    for arg in args {
+        let value = arg.as_str();
+        if maven_flag_or_property(value) {
+            continue;
+        }
+        if MVN_COMMAND_GOALS.contains(&value) {
+            goal = true;
+            continue;
+        }
+        return Err(format!(
+            "mvn: argument {value:?} is not on the command allowlist (flags, -P<profile>, \
+             allowlisted -D<property> and goals test/verify/package/compile)"
+        ));
+    }
+    if !goal {
+        return Err("mvn: expected at least one allowlisted goal".to_owned());
+    }
+    Ok(())
+}
+
+fn gradle_property_arg(token: &str) -> bool {
+    let Some(property) = token.strip_prefix("-P") else {
+        return false;
+    };
+    let Some((key, value)) = property.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+        && safe_token_value(value)
+}
+
+fn gradle_build_arg_ok(arg: &str) -> bool {
+    GRADLE_COMMAND_FLAGS.contains(&arg)
+        || GRADLE_COMMAND_TASKS.contains(&arg)
+        || gradle_property_arg(arg)
+}
+
+fn validate_gradle_command(args: &[String]) -> Result<(), String> {
+    if is_help_or_version(args) {
+        return Ok(());
+    }
+    reject_shell_metacharacters("gradle", args)?;
+    if args.is_empty() {
+        return Err("gradle: expected a bounded task such as test or integrationTest".to_owned());
+    }
+    let mut task = false;
+    for arg in args {
+        let value = arg.as_str();
+        if GRADLE_COMMAND_FLAGS.contains(&value) || gradle_property_arg(value) {
+            continue;
+        }
+        if GRADLE_COMMAND_TASKS.contains(&value) {
+            task = true;
+            continue;
+        }
+        return Err(format!(
+            "gradle: argument {value:?} is not on the command allowlist (flags, \
+             -P<key>=<value> and tasks test/check/build/assemble/integrationTest)"
+        ));
+    }
+    if !task {
+        return Err("gradle: expected at least one allowlisted task".to_owned());
+    }
+    Ok(())
+}
+
+fn dotnet_framework_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value.starts_with("net")
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))
+}
+
+fn dotnet_verbosity_value(value: &str) -> bool {
+    matches!(
+        value,
+        "quiet" | "minimal" | "normal" | "detailed" | "diagnostic"
+    )
+}
+
+fn dotnet_configuration_value(value: &str) -> bool {
+    matches!(value, "Debug" | "Release")
+}
+
+fn dotnet_safe_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(
+                    ch,
+                    '_' | '.' | '=' | ',' | ';' | '-' | ':' | ' ' | '(' | ')' | '*'
+                )
+        })
+}
+
+fn dotnet_option_token(arg: &str) -> bool {
+    if DOTNET_COMMAND_FLAGS.contains(&arg) {
+        return true;
+    }
+    let Some((name, value)) = arg.split_once('=') else {
+        return false;
+    };
+    match name {
+        "-c" | "--configuration" => dotnet_configuration_value(value),
+        "--framework" => dotnet_framework_value(value),
+        "--verbosity" => dotnet_verbosity_value(value),
+        "--collect" | "--filter" => dotnet_safe_value(value),
+        _ => false,
+    }
+}
+
+fn dotnet_build_arg_ok(arg: &str) -> bool {
+    dotnet_option_token(arg)
+}
+
+// reason: one linear walk over the allowlisted dotnet subcommands and their bounded options.
+#[allow(clippy::too_many_lines)]
+fn validate_dotnet_command(args: &[String]) -> Result<(), String> {
+    if is_help_or_version(args) {
+        return Ok(());
+    }
+    reject_shell_metacharacters("dotnet", args)?;
+    let Some(first) = args.first() else {
+        return Err(format!(
+            "dotnet: expected one of {}",
+            DOTNET_COMMAND_SUBCOMMANDS.join(", ")
+        ));
+    };
+    let subcommand = first.as_str();
+    if !DOTNET_COMMAND_SUBCOMMANDS.contains(&subcommand) {
+        return Err(format!(
+            "dotnet: subcommand {subcommand:?} is not on the command allowlist (arbitrary dlls \
+             and installs are refused)"
+        ));
+    }
+    let mut index = 1usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if dotnet_option_token(arg) {
+            index += 1;
+            continue;
+        }
+        match arg {
+            "-c" | "--configuration" => {
+                let Some(value) = args.get(index + 1).map(String::as_str) else {
+                    return Err(format!("dotnet: {arg} requires Debug or Release"));
+                };
+                if !dotnet_configuration_value(value) {
+                    return Err(format!(
+                        "dotnet: configuration {value:?} must be Debug or Release"
+                    ));
+                }
+                index += 2;
+            }
+            "--framework" => {
+                let Some(value) = args.get(index + 1).map(String::as_str) else {
+                    return Err("dotnet: --framework requires a value such as net8.0".to_owned());
+                };
+                if !dotnet_framework_value(value) {
+                    return Err(format!("dotnet: framework {value:?} is not allowed"));
+                }
+                index += 2;
+            }
+            "--verbosity" => {
+                let Some(value) = args.get(index + 1).map(String::as_str) else {
+                    return Err("dotnet: --verbosity requires a level".to_owned());
+                };
+                if !dotnet_verbosity_value(value) {
+                    return Err(format!("dotnet: verbosity {value:?} is not allowed"));
+                }
+                index += 2;
+            }
+            "--collect" | "--filter" => {
+                let Some(value) = args.get(index + 1).map(String::as_str) else {
+                    return Err(format!("dotnet: {arg} requires a value"));
+                };
+                if !dotnet_safe_value(value) {
+                    return Err(format!("dotnet: {arg} value {value:?} is not allowed"));
+                }
+                index += 2;
+            }
+            "--results-directory" => {
+                let Some(value) = args.get(index + 1).map(String::as_str) else {
+                    return Err("dotnet: --results-directory requires a relative path".to_owned());
+                };
+                validate_relative_path_arg("dotnet", value)?;
+                index += 2;
+            }
+            value if value.starts_with('-') => {
+                return Err(format!(
+                    "dotnet: option {value:?} is not on the command allowlist"
+                ));
+            }
+            value => {
+                validate_relative_path_arg("dotnet", value)?;
+                index += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn safe_go_pattern(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(
+                    ch,
+                    '_' | '.'
+                        | '-'
+                        | '/'
+                        | '*'
+                        | '?'
+                        | '+'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '^'
+                        | ','
+                        | ':'
+                        | ' '
+                        | '='
+                )
+        })
+}
+
+fn go_build_arg_ok(arg: &str) -> bool {
+    if matches!(arg, "-v" | "-short" | "-race") {
+        return true;
+    }
+    let Some((flag, value)) = arg.split_once('=') else {
+        return false;
+    };
+    match flag {
+        "-count" => {
+            !value.is_empty() && value.len() <= 4 && value.chars().all(|ch| ch.is_ascii_digit())
+        }
+        "-tags" => safe_profile_list(value),
+        "-run" | "-bench" => safe_go_pattern(value),
+        "-benchtime" | "-timeout" => {
+            !value.is_empty()
+                && value.len() <= 32
+                && value
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '.')
+        }
+        _ => false,
+    }
+}
+
+/// Whether one `input.options.build_args` entry is accepted for `program` (`mvn`, `gradle`,
+/// `dotnet` or `go`).
+#[must_use]
+pub fn build_arg_allowed(program: &str, arg: &str) -> bool {
+    match program {
+        "mvn" => mvn_build_arg_ok(arg),
+        "gradle" => gradle_build_arg_ok(arg),
+        "dotnet" => dotnet_build_arg_ok(arg),
+        "go" => go_build_arg_ok(arg),
+        _ => false,
+    }
+}
+
+fn build_arg_programs(profile: Profile) -> &'static [&'static str] {
+    match profile {
+        Profile::Java => &["mvn", "gradle"],
+        Profile::CSharp => &["dotnet"],
+        Profile::Go => &["go"],
+        _ => &[],
+    }
+}
+
+/// Validate `input.options.build_args`: bounded count and length, no control or shell
+/// metacharacters, and every entry accepted by at least one build tool of the job's profiles.
+///
+/// # Errors
+///
+/// A human-readable reason naming the first entry or profile that breaks a rule.
+pub fn validate_build_args(profiles: &[Profile], args: &[String]) -> Result<(), String> {
+    if args.len() > MAX_BUILD_ARGS {
+        return Err(format!(
+            "input.options.build_args carries {} entries, over the {MAX_BUILD_ARGS}-entry cap",
+            args.len()
+        ));
+    }
+    let mut programs: Vec<&'static str> = Vec::new();
+    for profile in profiles {
+        let supported = build_arg_programs(*profile);
+        if supported.is_empty() {
+            return Err(format!(
+                "input.options.build_args is not supported for profile {}; it applies to java, \
+                 csharp and go",
+                profile.as_str()
+            ));
+        }
+        for program in supported {
+            if !programs.contains(program) {
+                programs.push(program);
+            }
+        }
+    }
+    if programs.is_empty() && !args.is_empty() {
+        return Err("input.options.build_args requires a java, csharp or go profile".to_owned());
+    }
+    for arg in args {
+        if arg.is_empty() || arg.len() > MAX_BUILD_ARG_BYTES {
+            return Err(format!(
+                "input.options.build_args entry {arg:?} must be 1..={MAX_BUILD_ARG_BYTES} bytes"
+            ));
+        }
+        if arg.chars().any(char::is_control) {
+            return Err(format!(
+                "input.options.build_args entry {arg:?} contains a control character"
+            ));
+        }
+        reject_shell_metacharacters("build_args", std::slice::from_ref(arg))?;
+        if !programs
+            .iter()
+            .any(|program| build_arg_allowed(program, arg))
+        {
+            return Err(format!(
+                "input.options.build_args entry {arg:?} is not on the bounded allowlist for {}",
+                programs.join("/")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The subset of `build_args` the given build tool accepts, in order, for appending to its plan
+/// steps.
+#[must_use]
+pub fn build_args_for_program(program: &str, args: &[String]) -> Vec<String> {
+    args.iter()
+        .filter(|arg| build_arg_allowed(program, arg))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn java_build_tool_commands_are_allowlisted_and_bounded() {
+        for allowed in [
+            &["mvn", "test"][..],
+            &["mvn", "verify"][..],
+            &["mvn", "-B", "verify"][..],
+            &["mvn", "-B", "-Pintegration", "-Dtest=CalcTest", "verify"][..],
+            &["mvn", "-B", "-Dit.test=CalcIT", "verify"][..],
+            &["mvn", "-B", "-DskipITs=false", "verify"][..],
+            &["mvn", "clean", "verify"][..],
+            &["mvn", "--batch-mode", "failsafe:integration-test"][..],
+            &["gradle", "test"][..],
+            &["gradle", "check"][..],
+            &["gradle", "build"][..],
+            &["gradle", "integrationTest"][..],
+            &["gradle", "--no-daemon", "integrationTest"][..],
+            &["gradle", "-Penv=ci", "--info", "check"][..],
+            &["dotnet", "test"][..],
+            &["dotnet", "build"][..],
+            &["dotnet", "format", "--verify-no-changes"][..],
+            &[
+                "dotnet",
+                "test",
+                "--filter",
+                "Category=Integration",
+                "--no-build",
+            ][..],
+            &["dotnet", "test", "-c", "Release", "--framework", "net8.0"][..],
+            &["dotnet", "format", "src/App.csproj", "--verify-no-changes"][..],
+            &["go", "test", "./..."][..],
+            &["go", "build", "./..."][..],
+            &["go", "vet", "./..."][..],
+            &["go", "test", "-json", "-count=1", "./..."][..],
+            &["java", "-jar", "app.jar"][..],
+            &["java", "--version"][..],
+        ] {
+            assert!(
+                validate_argv(&argv(allowed)).is_ok(),
+                "{allowed:?} must be accepted: {:?}",
+                validate_argv(&argv(allowed))
+            );
+        }
+        for refused in [
+            &["mvn", "deploy"][..],
+            &["mvn", "publish"][..],
+            &["mvn", "-Dexec.mainClass=evil", "test"][..],
+            &["mvn", "-Dmaven.repo.local=/tmp/x", "test"][..],
+            &["mvn", "-f", "/etc/pom.xml", "test"][..],
+            &["mvn", "test", ";", "rm", "-rf", "/"][..],
+            &["mvn", "-P../../evil", "verify"][..],
+            &["mvn", "-B"][..],
+            &["gradle", "publish"][..],
+            &["gradle", "--init-script", "evil.gradle", "test"][..],
+            &["gradle", "test", "$(id)"][..],
+            &["gradle", "-Penv=a;b", "test"][..],
+            &["gradle", "-B"][..],
+            &["dotnet", "run"][..],
+            &["dotnet", "bin/App.dll"][..],
+            &["dotnet", "tool", "install", "x"][..],
+            &["dotnet", "ef", "database", "update"][..],
+            &["dotnet", "test", "/abs/App.csproj"][..],
+            &["dotnet", "test", "--configuration", "Evil"][..],
+            &["dotnet", "test", "--filter", "a|b"][..],
+            &["dotnet", "test", "--filter", "$(id)"][..],
+            &["go", "get", "example.com/pkg"][..],
+            &["go", "test", "-run=foo|bar", "./..."][..],
+            &["go", "test", ";", "sh", "-c", "id"][..],
+            &["java", "-jar", "../escape.jar"][..],
+            &["java", "-jar", "app.jar", ";", "id"][..],
+        ] {
+            assert!(
+                validate_argv(&argv(refused)).is_err(),
+                "{refused:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn build_args_are_bounded_and_profile_scoped() {
+        assert!(
+            validate_build_args(
+                &[Profile::Java],
+                &argv(&[
+                    "-Pintegration",
+                    "-Dtest=CalcTest",
+                    "-Dit.test=CalcIT",
+                    "verify",
+                    "-B",
+                ])
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_build_args(
+                &[Profile::Java],
+                &argv(&["--no-daemon", "integrationTest", "-Penv=ci"])
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_build_args(
+                &[Profile::CSharp],
+                &argv(&[
+                    "--configuration=Release",
+                    "--framework=net8.0",
+                    "--no-restore"
+                ])
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_build_args(
+                &[Profile::Go],
+                &argv(&["-count=1", "-tags=integration", "-run=TestAdd", "-bench=."])
+            )
+            .is_ok()
+        );
+        for (profiles, args) in [
+            (&[Profile::Rust][..], &["-Pintegration"][..]),
+            (&[Profile::Python][..], &["-Pintegration"][..]),
+            (&[Profile::Java][..], &["deploy"][..]),
+            (&[Profile::Java][..], &["-Dexec.mainClass=x"][..]),
+            (&[Profile::Java][..], &["-Pintegration;id"][..]),
+            (&[Profile::CSharp][..], &["--configuration=Evil"][..]),
+            (&[Profile::CSharp][..], &["/abs/path"][..]),
+            (&[Profile::Go][..], &["-run=TestA|TestB"][..]),
+            (&[Profile::Go][..], &["-exec=evil"][..]),
+            (&[Profile::Java][..], &["$(id)"][..]),
+        ] {
+            assert!(
+                validate_build_args(profiles, &argv(args)).is_err(),
+                "{profiles:?} {args:?} must be refused"
+            );
+        }
+        let many: Vec<String> = (0..=MAX_BUILD_ARGS).map(|_| "-B".to_owned()).collect();
+        assert!(validate_build_args(&[Profile::Java], &many).is_err());
+        let long = "x".repeat(MAX_BUILD_ARG_BYTES + 1);
+        assert!(validate_build_args(&[Profile::Java], &[format!("-P{long}")]).is_err());
+        assert!(validate_build_args(&[Profile::Java], &argv(&[""])).is_err());
+        assert!(validate_build_args(&[Profile::Java], &argv(&["-Pbad\nvalue"])).is_err());
+    }
 }

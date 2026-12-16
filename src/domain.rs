@@ -441,6 +441,21 @@ pub struct JobOptions {
     /// use the `go` profile may set it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub race: bool,
+    /// Run the integration-test plan instead of the unit-test plan: Java Maven `mvn -B
+    /// -Dstyle.color=never verify` (Failsafe, reads `target/failsafe-reports`), Gradle `gradle
+    /// --no-daemon integrationTest`, Go `go test -json -count=1 ./...` (uncached), C# `dotnet
+    /// test --filter Category=Integration`. Only `test`/`check` jobs on the `java`, `go` or
+    /// `csharp` profiles may set it; rejected with `coverage` or `list_tests`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub integration: bool,
+    /// Extra bounded arguments appended to the profile's build-tool steps (`mvn`, `gradle`,
+    /// `dotnet`, `go`) for `test`, `check`, `build` and `lint` jobs on the `java`, `csharp` and
+    /// `go` profiles. Each entry is a self-contained argument validated against that tool's
+    /// compiled-in allowlist (Maven `-P<profile>`, allowlisted `-D<property>` and goals; Gradle
+    /// tasks/flags/`-P<key>=<value>`; dotnet options; Go test flags such as `-count=1`,
+    /// `-tags=…`, `-bench=…`). Shell metacharacters, URLs and unknown flags are refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_args: Vec<String>,
 }
 
 impl JobOptions {
@@ -2782,6 +2797,45 @@ impl JobInput {
             crate::workspace::PathFilter::for_delivery(&paths.include, &paths.exclude).map_err(
                 |error| InputError::new(format!("input.options.paths include/exclude: {error}")),
             )?;
+        }
+        if self.options.integration {
+            if !matches!(kind, JobKind::Test | JobKind::Check) {
+                return Err(InputError::new(
+                    "input.options.integration is only valid for kind test or check",
+                ));
+            }
+            if let Some(profile) = profiles
+                .iter()
+                .copied()
+                .find(|profile| !matches!(profile, Profile::Java | Profile::Go | Profile::CSharp))
+            {
+                return Err(InputError::new(format!(
+                    "input.options.integration is not supported for profile {}: integration                      plans exist for java, go and csharp",
+                    profile.as_str()
+                )));
+            }
+            if self.options.coverage {
+                return Err(InputError::new(
+                    "input.options.integration and input.options.coverage are mutually exclusive",
+                ));
+            }
+            if self.options.list_tests {
+                return Err(InputError::new(
+                    "input.options.integration and input.options.list_tests are mutually                      exclusive: listing tests does not run them",
+                ));
+            }
+        }
+        if !self.options.build_args.is_empty() {
+            if !matches!(
+                kind,
+                JobKind::Test | JobKind::Check | JobKind::Build | JobKind::Lint
+            ) {
+                return Err(InputError::new(
+                    "input.options.build_args is only valid for kind test, check, build or lint",
+                ));
+            }
+            crate::runner::command::validate_build_args(&profiles, &self.options.build_args)
+                .map_err(InputError::new)?;
         }
         Ok(())
     }
@@ -5289,5 +5343,130 @@ mod tests {
         );
         let error = reject(&none, JobKind::ParityBehaviour);
         assert!(error.message.contains("behaviour"), "{}", error.message);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // reason: one table over kind/profile/allowlist refusals.
+    fn integration_and_build_args_validate_by_kind_profile_and_allowlist() {
+        let source = Source::Inline {
+            files: vec![InlineFile {
+                path: "pom.xml".to_owned(),
+                text: "<project/>\n".to_owned(),
+            }],
+        };
+        let input = |profile: Profile, options: JobOptions| JobInput {
+            profile,
+            source: Some(source.clone()),
+            options,
+            ..JobInput::default()
+        };
+        let wire = serde_json::to_string(&JobOptions::default()).unwrap();
+        assert!(
+            !wire.contains("integration") && !wire.contains("build_args"),
+            "defaults stay off the wire: {wire}"
+        );
+        let integration = JobOptions {
+            integration: true,
+            ..JobOptions::default()
+        };
+        for profile in [Profile::Java, Profile::Go, Profile::CSharp] {
+            assert!(
+                input(profile, integration.clone())
+                    .validate(JobKind::Test)
+                    .is_ok(),
+                "{profile:?} test integration"
+            );
+            assert!(
+                input(profile, integration.clone())
+                    .validate(JobKind::Check)
+                    .is_ok(),
+                "{profile:?} check integration"
+            );
+            assert!(
+                input(profile, integration.clone())
+                    .validate(JobKind::Build)
+                    .is_err(),
+                "{profile:?} build integration must be refused"
+            );
+        }
+        for profile in [Profile::Rust, Profile::Python, Profile::Js, Profile::C] {
+            assert!(
+                input(profile, integration.clone())
+                    .validate(JobKind::Test)
+                    .is_err(),
+                "{profile:?} has no integration plan"
+            );
+        }
+        assert!(
+            input(
+                Profile::Java,
+                JobOptions {
+                    integration: true,
+                    coverage: true,
+                    ..JobOptions::default()
+                }
+            )
+            .validate(JobKind::Test)
+            .is_err(),
+            "integration and coverage are mutually exclusive"
+        );
+        assert!(
+            input(
+                Profile::Java,
+                JobOptions {
+                    integration: true,
+                    list_tests: true,
+                    ..JobOptions::default()
+                }
+            )
+            .validate(JobKind::Test)
+            .is_err(),
+            "integration and list_tests are mutually exclusive"
+        );
+        let args = |values: &[&str]| JobOptions {
+            build_args: values.iter().map(|value| (*value).to_owned()).collect(),
+            ..JobOptions::default()
+        };
+        for kind in [JobKind::Test, JobKind::Check, JobKind::Build, JobKind::Lint] {
+            assert!(
+                input(Profile::Java, args(&["-Pintegration", "verify"]))
+                    .validate(kind)
+                    .is_ok(),
+                "java build_args on {kind:?}"
+            );
+        }
+        assert!(
+            input(Profile::Java, args(&["-Pintegration"]))
+                .validate(JobKind::Format)
+                .is_err(),
+            "build_args are not valid on format"
+        );
+        assert!(
+            input(Profile::CSharp, args(&["--configuration=Release"]))
+                .validate(JobKind::Build)
+                .is_ok()
+        );
+        assert!(
+            input(Profile::Go, args(&["-tags=integration", "-count=1"]))
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        for (profile, values) in [
+            (Profile::Rust, &["-Pintegration"][..]),
+            (Profile::Python, &["-Pintegration"][..]),
+            (Profile::Js, &["--no-restore"][..]),
+            (Profile::C, &["-Pintegration"][..]),
+            (Profile::Java, &["deploy"][..]),
+            (Profile::Java, &["-Dexec.mainClass=evil"][..]),
+            (Profile::Go, &["-exec=evil"][..]),
+            (Profile::CSharp, &["--filter=a|b"][..]),
+        ] {
+            assert!(
+                input(profile, args(values))
+                    .validate(JobKind::Build)
+                    .is_err(),
+                "{profile:?} {values:?} must be refused"
+            );
+        }
     }
 }

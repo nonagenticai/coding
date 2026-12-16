@@ -1450,6 +1450,7 @@ pub async fn run_in_with(
                     spec.input.options.test_filter.as_deref(),
                     spec.input.options.race,
                 );
+                crate::runner::apply_build_args(step, &spec.input.options.build_args, &mut argv);
                 let mut nextest_config: Option<PathBuf> = None;
                 if step.program == "clang-format" {
                     for file in crate::runner::c_source_files(&plan_dir) {
@@ -1658,20 +1659,40 @@ pub async fn run_in_with(
                                     println!("== tests: {error}");
                                 }
                             }
-                        } else if step.name == "mvn test" || step.name == "gradle test" {
-                            // Surefire and Gradle write one JUnit XML per test class. Without them
-                            // (an early build failure, or a tool that never reached the test phase)
-                            // fall back to the console summary line when the output carries one.
-                            let report_dir = match java_build {
-                                crate::runner::JavaBuild::Maven => {
-                                    plan_dir.join("target").join("surefire-reports")
+                        } else if matches!(
+                            step.name,
+                            "mvn test" | "mvn verify" | "gradle test" | "gradle integrationTest"
+                        ) {
+                            // Surefire, Failsafe and Gradle write one JUnit XML per test class.
+                            // Without them (an early build failure, or a tool that never reached
+                            // the test phase) fall back to the console summary line when the
+                            // output carries one.
+                            let report_dirs: Vec<std::path::PathBuf> = match (java_build, step.name)
+                            {
+                                (crate::runner::JavaBuild::Maven, "mvn verify") => vec![
+                                    plan_dir.join("target").join("surefire-reports"),
+                                    plan_dir.join("target").join("failsafe-reports"),
+                                ],
+                                (crate::runner::JavaBuild::Maven, _) => {
+                                    vec![plan_dir.join("target").join("surefire-reports")]
                                 }
-                                crate::runner::JavaBuild::Gradle => {
-                                    plan_dir.join("build").join("test-results").join("test")
+                                (crate::runner::JavaBuild::Gradle, "gradle integrationTest") => {
+                                    vec![
+                                        plan_dir
+                                            .join("build")
+                                            .join("test-results")
+                                            .join("integrationTest"),
+                                    ]
+                                }
+                                (crate::runner::JavaBuild::Gradle, _) => {
+                                    vec![plan_dir.join("build").join("test-results").join("test")]
                                 }
                             };
-                            let report_files =
-                                crate::runner::junit::find_junit_reports(&report_dir);
+                            let mut report_files = Vec::new();
+                            for report_dir in &report_dirs {
+                                report_files
+                                    .extend(crate::runner::junit::find_junit_reports(report_dir));
+                            }
                             if !report_files.is_empty() {
                                 match crate::runner::junit::parse_file_list(
                                     &report_files,

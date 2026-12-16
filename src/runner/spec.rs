@@ -158,6 +158,56 @@ impl RunnerSpec {
                 self.kind.as_str()
             )));
         }
+        let profiles: Vec<crate::domain::Profile> = if self.input.sources.is_empty() {
+            vec![self.input.profile]
+        } else {
+            self.input
+                .sources
+                .iter()
+                .map(|named| named.profile)
+                .collect()
+        };
+        if self.input.options.integration {
+            if !matches!(self.kind, JobKind::Test | JobKind::Check) {
+                return Err(SpecError::Invalid(
+                    "input.options.integration is only valid for kind test or check".to_owned(),
+                ));
+            }
+            if profiles.iter().copied().any(|profile| {
+                !matches!(
+                    profile,
+                    crate::domain::Profile::Java
+                        | crate::domain::Profile::Go
+                        | crate::domain::Profile::CSharp
+                )
+            }) {
+                return Err(SpecError::Invalid(
+                    "input.options.integration is only valid for the java, go and csharp \
+                     profiles"
+                        .to_owned(),
+                ));
+            }
+            if self.input.options.coverage || self.input.options.list_tests {
+                return Err(SpecError::Invalid(
+                    "input.options.integration is mutually exclusive with coverage and \
+                     list_tests"
+                        .to_owned(),
+                ));
+            }
+        }
+        if !self.input.options.build_args.is_empty() {
+            if !matches!(
+                self.kind,
+                JobKind::Test | JobKind::Check | JobKind::Build | JobKind::Lint
+            ) {
+                return Err(SpecError::Invalid(
+                    "input.options.build_args is only valid for kind test, check, build or lint"
+                        .to_owned(),
+                ));
+            }
+            crate::runner::command::validate_build_args(&profiles, &self.input.options.build_args)
+                .map_err(SpecError::Invalid)?;
+        }
         if self.input.source.is_some() && !self.input.sources.is_empty() {
             return Err(SpecError::Invalid(
                 "input.source and input.sources are mutually exclusive".to_owned(),

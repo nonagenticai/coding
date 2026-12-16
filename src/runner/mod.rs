@@ -959,11 +959,24 @@ const GO_TEST_LIST_STEP: Planned = Planned {
     capture_stdout: true,
     fail_on_stdout: false,
 };
+/// Go integration tests run uncached (`-count=1`) so tests that hit external services are not
+/// answered from the test cache.
+const GO_INTEGRATION_TEST_STEP: Planned = Planned {
+    name: "go test",
+    program: "go",
+    args: &["test", "-json", "-count=1", "./..."],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
 const GO_LINT: &[Planned] = &[GO_FMT, GO_VET];
 const GO_TEST_PLAN: &[Planned] = &[GO_TEST_STEP];
 const GO_COVERAGE: &[Planned] = &[GO_COVERAGE_STEP];
 const GO_TEST_LIST: &[Planned] = &[GO_TEST_LIST_STEP];
 const GO_CHECK: &[Planned] = &[GO_FMT, GO_VET, GO_TEST_STEP];
+const GO_INTEGRATION_TEST_PLAN: &[Planned] = &[GO_INTEGRATION_TEST_STEP];
+const GO_INTEGRATION_CHECK: &[Planned] = &[GO_FMT, GO_VET, GO_INTEGRATION_TEST_STEP];
 const GO_BUILD: &[Planned] = &[GO_BUILD_STEP];
 
 // ── C/C++ plans ──
@@ -1196,6 +1209,32 @@ const JAVA_MAVEN_CHECK: &[Planned] = &[JAVA_GOOGLE_FORMAT, MAVEN_TEST_STEP];
 const JAVA_GRADLE_TEST: &[Planned] = &[GRADLE_TEST_STEP];
 const JAVA_GRADLE_BUILD: &[Planned] = &[GRADLE_BUILD_STEP];
 const JAVA_GRADLE_CHECK: &[Planned] = &[JAVA_GOOGLE_FORMAT, GRADLE_TEST_STEP];
+/// Maven Failsafe integration tests: `verify` runs the integration-test phase and reads
+/// `target/failsafe-reports`.
+const MAVEN_VERIFY_STEP: Planned = Planned {
+    name: "mvn verify",
+    program: "mvn",
+    args: &["-B", "-Dstyle.color=never", "verify"],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+/// Gradle integration tests: the conventional `integrationTest` task.
+const GRADLE_INTEGRATION_TEST_STEP: Planned = Planned {
+    name: "gradle integrationTest",
+    program: "gradle",
+    args: &["--no-daemon", "integrationTest"],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const JAVA_MAVEN_INTEGRATION_TEST: &[Planned] = &[MAVEN_VERIFY_STEP];
+const JAVA_MAVEN_INTEGRATION_CHECK: &[Planned] = &[JAVA_GOOGLE_FORMAT, MAVEN_VERIFY_STEP];
+const JAVA_GRADLE_INTEGRATION_TEST: &[Planned] = &[GRADLE_INTEGRATION_TEST_STEP];
+const JAVA_GRADLE_INTEGRATION_CHECK: &[Planned] =
+    &[JAVA_GOOGLE_FORMAT, GRADLE_INTEGRATION_TEST_STEP];
 
 // ── C# plans ──
 const DOTNET_FORMAT_STEP: Planned = Planned {
@@ -1252,11 +1291,24 @@ const DOTNET_BUILD_STEP: Planned = Planned {
     capture_stdout: false,
     fail_on_stdout: false,
 };
+/// C# integration tests: `dotnet test --filter Category=Integration` selects tests marked with
+/// the conventional `Category=Integration` trait.
+const DOTNET_INTEGRATION_TEST_STEP: Planned = Planned {
+    name: "dotnet test",
+    program: "dotnet",
+    args: &["test", "--filter", "Category=Integration"],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
 const CSHARP_LINT: &[Planned] = &[DOTNET_FORMAT_STEP];
 const CSHARP_TEST_PLAN: &[Planned] = &[DOTNET_TEST_STEP];
 const CSHARP_COVERAGE: &[Planned] = &[DOTNET_COVERAGE_STEP];
 const CSHARP_BUILD: &[Planned] = &[DOTNET_BUILD_STEP];
 const CSHARP_CHECK: &[Planned] = &[DOTNET_FORMAT_STEP, DOTNET_TEST_STEP];
+const CSHARP_INTEGRATION_TEST: &[Planned] = &[DOTNET_INTEGRATION_TEST_STEP];
+const CSHARP_INTEGRATION_CHECK: &[Planned] = &[DOTNET_FORMAT_STEP, DOTNET_INTEGRATION_TEST_STEP];
 
 /// The command plan for a `(profile, kind)` pair. `None` means this runner cannot execute it —
 /// an unimplemented kind, or a kind the profile has no gate for — and the runner reports
@@ -1269,8 +1321,9 @@ pub fn plan(profile: Profile, kind: JobKind) -> Option<&'static [Planned]> {
 /// The argv a planned step runs with under this job's options: the step's static argv plus the
 /// test filter where the step honours one (cargo nextest and llvm-cov get `-E <filter>`; `pytest`
 /// gets `-k <filter>`; `go test` gets `-run`; `ctest` gets `-R`; `dotnet test` gets `--filter`;
-/// Maven gets `-Dtest=<filter>`; Gradle gets `--tests <filter>`). The filter is one argv element
-/// — no shell is involved.
+/// Maven `test` gets `-Dtest=<filter>` and `verify` gets `-Dit.test=<filter>`; Gradle `test` and
+/// `integrationTest` get `--tests <filter>` after the task). The filter is one argv element — no
+/// shell is involved.
 #[must_use]
 pub fn step_argv<'a>(step: &'a Planned, test_filter: Option<&'a str>) -> Vec<String> {
     step_argv_with_race(step, test_filter, false)
@@ -1312,13 +1365,20 @@ pub fn step_argv_with_race<'a>(
             argv.push(filter.to_owned());
         } else if step.name == "mvn test" {
             argv.push(format!("-Dtest={filter}"));
-        } else if step.name == "gradle test" {
+        } else if step.name == "mvn verify" {
+            argv.push(format!("-Dit.test={filter}"));
+        } else if step.name == "gradle test" || step.name == "gradle integrationTest" {
             // Gradle binds `--tests` to the task immediately before it. In the coverage plan
             // `test jacocoTestReport` follows each other, so putting `--tests` at the end would
             // filter jacocoTestReport (an unknown option) instead of the test task. Insert the
-            // option immediately after the `test` task token in both the normal and coverage
-            // argv.
-            if let Some(index) = argv.iter().position(|arg| arg == "test") {
+            // option immediately after the test task token (`test` or `integrationTest`) in both
+            // the normal and coverage argv.
+            let task = if step.name == "gradle integrationTest" {
+                "integrationTest"
+            } else {
+                "test"
+            };
+            if let Some(index) = argv.iter().position(|arg| arg == task) {
                 argv.insert(index + 1, filter.to_owned());
                 argv.insert(index + 1, "--tests".to_owned());
             } else {
@@ -1328,6 +1388,47 @@ pub fn step_argv_with_race<'a>(
         }
     }
     argv
+}
+
+/// Append the job's allowlisted `input.options.build_args` to a planned step's argv in the
+/// position its tool expects: Go flags right after the subcommand (before package patterns) and
+/// Maven, Gradle and `dotnet` arguments at the end. Entries meant for another tool are skipped.
+pub fn apply_build_args(step: &Planned, build_args: &[String], argv: &mut Vec<String>) {
+    let extra = crate::runner::command::build_args_for_program(step.program, build_args);
+    if extra.is_empty() {
+        return;
+    }
+    if step.program == "go" {
+        let at = usize::from(!argv.is_empty());
+        for (offset, arg) in extra.into_iter().enumerate() {
+            argv.insert(at + offset, arg);
+        }
+    } else {
+        argv.extend(extra);
+    }
+}
+
+/// The integration-test plan for a `(profile, kind)` pair when `input.options.integration` is set.
+fn integration_plan(
+    profile: Profile,
+    kind: JobKind,
+    java: JavaBuild,
+) -> Option<&'static [Planned]> {
+    Some(match (profile, kind) {
+        (Profile::Java, JobKind::Test) => match java {
+            JavaBuild::Maven => JAVA_MAVEN_INTEGRATION_TEST,
+            JavaBuild::Gradle => JAVA_GRADLE_INTEGRATION_TEST,
+        },
+        (Profile::Java, JobKind::Check) => match java {
+            JavaBuild::Maven => JAVA_MAVEN_INTEGRATION_CHECK,
+            JavaBuild::Gradle => JAVA_GRADLE_INTEGRATION_CHECK,
+        },
+        (Profile::Go, JobKind::Test) => GO_INTEGRATION_TEST_PLAN,
+        (Profile::Go, JobKind::Check) => GO_INTEGRATION_CHECK,
+        (Profile::CSharp, JobKind::Test) => CSHARP_INTEGRATION_TEST,
+        (Profile::CSharp, JobKind::Check) => CSHARP_INTEGRATION_CHECK,
+        _ => return None,
+    })
 }
 
 /// The bounded command test-name discovery plan for a `(profile, toolchain)` pair, when one
@@ -1406,6 +1507,9 @@ pub fn plan_with_toolchains(
     c: CBuild,
     java: JavaBuild,
 ) -> Option<&'static [Planned]> {
+    if options.integration {
+        return integration_plan(profile, kind, java);
+    }
     // A coverage run uses the profile's coverage-aware test plan. JavaScript coverage only has a
     // plan for bun; npm/pnpm keep their normal test plan and `coverage.rs` reports the explicit
     // `computed: false` reason.
@@ -2279,5 +2383,140 @@ mod tests {
         assert_eq!(csharp[1].args, ["test"]);
         let build = plan(Profile::CSharp, JobKind::Build).expect("csharp build");
         assert_eq!(build[0].args, ["build"]);
+    }
+
+    #[test]
+    fn integration_plans_cover_java_maven_gradle_go_and_csharp() {
+        let options = JobOptions {
+            integration: true,
+            ..JobOptions::default()
+        };
+        let java = |build| {
+            plan_with_toolchains(
+                Profile::Java,
+                JobKind::Test,
+                &options,
+                JsManager::Npm,
+                CBuild::Cmake,
+                build,
+            )
+            .expect("java integration test")
+        };
+        let maven = java(JavaBuild::Maven);
+        assert_eq!(maven[0].name, "mvn verify");
+        assert_eq!(maven[0].args, ["-B", "-Dstyle.color=never", "verify"]);
+        let gradle = java(JavaBuild::Gradle);
+        assert_eq!(gradle[0].name, "gradle integrationTest");
+        assert_eq!(gradle[0].args, ["--no-daemon", "integrationTest"]);
+        for (profile, expected) in [
+            (Profile::Java, "mvn verify"),
+            (Profile::Go, "go test"),
+            (Profile::CSharp, "dotnet test"),
+        ] {
+            let planned = plan_with(profile, JobKind::Test, &options).expect("integration test");
+            assert_eq!(planned[0].name, expected, "{profile:?}");
+            let last = planned.last().expect("last");
+            assert!(
+                last.needs_database && last.needs_redis,
+                "{profile:?}: the integration test step asks for the throwaway services"
+            );
+        }
+        let go = plan_with(Profile::Go, JobKind::Test, &options).expect("go integration");
+        assert_eq!(go[0].args, ["test", "-json", "-count=1", "./..."]);
+        let csharp = plan_with(Profile::CSharp, JobKind::Test, &options).expect("csharp");
+        assert_eq!(csharp[0].args, ["test", "--filter", "Category=Integration"]);
+        let java_check = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Check,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("java integration check");
+        let names: Vec<&str> = java_check.iter().map(|step| step.name).collect();
+        assert_eq!(names, ["google-java-format", "mvn verify"]);
+        assert!(
+            plan_with(Profile::Rust, JobKind::Test, &options).is_none(),
+            "rust has no integration plan"
+        );
+    }
+
+    #[test]
+    fn integration_test_filters_attach_to_the_integration_step() {
+        let options = JobOptions {
+            integration: true,
+            test_filter: Some("CalcIT".to_owned()),
+            ..JobOptions::default()
+        };
+        let maven = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("maven integration");
+        let argv = step_argv(&maven[0], options.test_filter.as_deref());
+        assert_eq!(argv.last().map(String::as_str), Some("-Dit.test=CalcIT"));
+        let gradle = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Gradle,
+        )
+        .expect("gradle integration");
+        let argv = step_argv(&gradle[0], options.test_filter.as_deref());
+        assert_eq!(
+            argv,
+            ["--no-daemon", "integrationTest", "--tests", "CalcIT"].map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn build_args_apply_only_to_their_tool_and_in_the_right_position() {
+        let mvn = plan(Profile::Java, JobKind::Test).expect("java test");
+        let mut with_args = step_argv(&mvn[0], Some("CalcTest"));
+        apply_build_args(
+            &mvn[0],
+            &["-Pintegration".to_owned(), "verify".to_owned()],
+            &mut with_args,
+        );
+        assert_eq!(
+            with_args,
+            [
+                "-B",
+                "-Dstyle.color=never",
+                "test",
+                "-Dtest=CalcTest",
+                "-Pintegration",
+                "verify",
+            ]
+            .map(str::to_owned)
+        );
+        let go = plan_with(Profile::Go, JobKind::Test, &JobOptions::default()).expect("go test");
+        let mut argv = step_argv(&go[0], None);
+        apply_build_args(
+            &go[0],
+            &["-tags=integration".to_owned(), "--no-daemon".to_owned()],
+            &mut argv,
+        );
+        assert_eq!(
+            argv,
+            ["test", "-tags=integration", "-json", "./..."].map(str::to_owned),
+            "go flags precede package patterns; flags for another tool are skipped"
+        );
+        let dotnet =
+            plan_with(Profile::CSharp, JobKind::Test, &JobOptions::default()).expect("dotnet");
+        let mut argv = step_argv(&dotnet[0], None);
+        apply_build_args(
+            &dotnet[0],
+            &["--configuration=Release".to_owned()],
+            &mut argv,
+        );
+        assert_eq!(argv, ["test", "--configuration=Release"].map(str::to_owned));
     }
 }

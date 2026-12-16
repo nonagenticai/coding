@@ -273,8 +273,8 @@ pub fn parse_console_summary(
     source: Option<&str>,
 ) -> Option<TestReport> {
     let (total, failed, skipped) = match check {
-        "mvn test" => parse_maven_summary(stdout)?,
-        "gradle test" => parse_gradle_summary(stdout)?,
+        "mvn test" | "mvn verify" => parse_maven_summary(stdout)?,
+        "gradle test" | "gradle integrationTest" => parse_gradle_summary(stdout)?,
         "dotnet test" => parse_dotnet_summary(stdout)?,
         _ => return None,
     };

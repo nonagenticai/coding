@@ -109,6 +109,20 @@ cancel poll.
   `ctest -N`) but `test_list_plan` returns `None` for it, so the runner answers
   `status: unsupported` at run rather than at validation.
 - `input.options.race` (`test` only, `go` profile only): add `-race` to the `go test` step.
+- `input.options.integration` (`test` and `check` only, `java`/`go`/`csharp` profiles; exclusive
+  with `coverage` and `list_tests`): run the integration plan — Java Maven `mvn -B
+  -Dstyle.color=never verify` (Failsafe, reports read from `target/failsafe-reports` beside
+  surefire), Gradle `gradle --no-daemon integrationTest` (`build/test-results/integrationTest`),
+  Go `go test -json -count=1 ./...` (uncached), C# `dotnet test --filter Category=Integration`.
+  A `test_filter` attaches as `-Dit.test=<filter>` (Maven verify), `--tests <filter>` after the
+  `integrationTest` task (Gradle), `--filter` (C#) or `-run` (Go).
+- `input.options.build_args` (up to 16 self-contained entries, 256 bytes each; `test`/`check`/
+  `build`/`lint` on `java`/`csharp`/`go`): extra allowlisted arguments appended to the matching
+  build-tool steps only (`mvn` `-P<profile>`, allowlisted `-D<property>` and goals; `gradle`
+  tasks/flags/`-P<key>=<value>`; `dotnet` options such as `--configuration=Release`,
+  `--framework=net8.0`; `go` test flags such as `-count=1`, `-tags=integration`, `-run=…`,
+  `-bench=…`, inserted before package patterns). Shell metacharacters, URLs, arbitrary flags and
+  unknown properties (e.g. `-Dexec.mainClass`) are refused at create and in the runner spec.
 - `GET /api/capabilities`: each profile reports its markers, job kinds, tools, test types,
   coverage support and formats, and `list_tests` discovery support; the document also lists
   accepted/refused job kinds and static compiled-in `runner_capabilities` flags (including
@@ -155,8 +169,8 @@ Plans are compiled-in tables (`src/runner/mod.rs`), never a shell string:
   `<pm> run lint`, `<pm> test` or `<pm> run build`; `bun test` also writes a JUnit report. Format
   is `<pm> run format`; lock is `<pm> install`.
 - go: `gofmt -l .` (any stdout fails the step), `go vet ./...`, `go build ./...`, and
-  `go test -json ./...`; the JSON event stream is parsed into `result.tests`. Format is
-  `gofmt -w .`; lock is `go mod tidy`.
+  `go test -json ./...` (`go test -json -count=1 ./...` with `options.integration`); the JSON
+  event stream is parsed into `result.tests`. Format is `gofmt -w .`; lock is `go mod tidy`.
 - c: a `CMakeLists.txt` tree runs `cmake -S . -B .coding-build -DCMAKE_BUILD_TYPE=Debug`,
   `cmake --build .coding-build` and `ctest --test-dir .coding-build --output-on-failure
   --output-junit <path>`; a Makefile-only tree runs `make` and `make test`. Lint and format run
@@ -164,17 +178,24 @@ Plans are compiled-in tables (`src/runner/mod.rs`), never a shell string:
   for format). `lock` is `unsupported` for C/C++ (there is no lockfile).
 - java: the build tool is selected from the materialised tree — `pom.xml` → Maven,
   `build.gradle`/`build.gradle.kts` → Gradle. Maven runs `mvn -B -Dstyle.color=never test` for
-  test and `mvn -B -DskipTests package` for build; Gradle runs `gradle --no-daemon test` and
-  `gradle --no-daemon assemble`. Lint and the check plan run
+  test, `mvn -B -Dstyle.color=never verify` with `options.integration` (Failsafe) and `mvn -B
+  -DskipTests package` for build; Gradle runs `gradle --no-daemon test`,
+  `gradle --no-daemon integrationTest` with `options.integration` and `gradle --no-daemon
+  assemble`. Lint and the check plan run
   `google-java-format --dry-run --set-exit-if-changed` over the discovered `.java` sources; when
   the formatter is absent from the runner image the step is reported `unavailable` (and a lint
   job with no other check is `unsupported`) rather than failing the tree. Test reports are read
-  from `target/surefire-reports/TEST-*.xml` (Maven) or `build/test-results/test/TEST-*.xml`
-  (Gradle); when no XML report exists and the console carries a `Tests run:` / `tests completed`
-  summary, that honest count is parsed instead. Format is `google-java-format --replace` over the
-  discovered `.java` sources; `lock` is `unsupported` (Maven/Gradle resolve during build).
+  from `target/surefire-reports/TEST-*.xml` (Maven), `target/failsafe-reports/TEST-*.xml` (Maven
+  `verify`), `build/test-results/test/TEST-*.xml` (Gradle) or
+  `build/test-results/integrationTest/TEST-*.xml` (Gradle `integrationTest`); when no XML report
+  exists and the console carries a `Tests run:` / `tests completed` summary, that honest count is
+  parsed instead. Static test discovery also walks `src/integrationTest/java`,
+  `src/integration-test/java` and `src/it/java` beside `src/test/java`. Format is
+  `google-java-format --replace` over the discovered `.java` sources; `lock` is `unsupported`
+  (Maven/Gradle resolve during build).
 - csharp: `dotnet format --verify-no-changes` (lint), `dotnet build` (build) and `dotnet test`
-  (test), with the test step writing a TRX report (`--logger trx;LogFileName=…`) that is parsed
+  (test; `dotnet test --filter Category=Integration` with `options.integration`), with the test
+  step writing a TRX report (`--logger trx;LogFileName=…`) that is parsed
   into `result.tests`; when no TRX file exists, the console summary (`Passed! - Failed: …,
   Passed: …, Skipped: …, Total: …`) is parsed instead. Format is `dotnet format`; `lock` is
   `unsupported`.
@@ -250,15 +271,20 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
 ```
 
 - `argv` is exec'd directly — never through `sh -c` — so `;`, `|`, `$()`, backticks and newlines
-  in an argument are literal bytes of that argument. `argv[0]` must be a bare program name from
-  the compiled-in allowlist (`cargo`, `rustc`, `rustfmt`, `uv`, `ruff`, `python`/`python3`,
+  in an argument are literal bytes of that argument (the Java/C#/Go build-tool rules additionally
+  refuse shell metacharacters outright). `argv[0]` must be a bare program name from the
+  compiled-in allowlist (`cargo`, `rustc`, `rustfmt`, `uv`, `ruff`, `python`/`python3`,
   `pytest`, `node`, `bun`, `npm`, `pnpm`, `go`, `cmake`, `make`, `ctest`, `clang-format`,
-  `sqlx`); its subcommand and flags are checked by an explicit per-program rule. Shells, path
-  binaries, `publish`/`login`, interpreter `-c`/`-e` eval flags, `--git` dependency flags and any
-  argument carrying a URL or remote scheme are refused at create (`400 invalid_job_input`) and
-  again inside the Pod. Caps: 64 argv elements, 4 KiB per argument, 16 KiB total; captured
-  stdout ≤ 32 KiB and stderr ≤ 16 KiB (`stdout`/`stderr`/`stdout_truncated`/`stderr_truncated`
-  on the result).
+  `sqlx`, `java`, `mvn`, `gradle`, `dotnet`); its subcommand and flags are checked by an explicit
+  per-program rule (`mvn` allowlisted flags, `-P<profile>`, allowlisted `-D<property>` and goals
+  `test`/`verify`/`package`/`compile`/`test-compile`/`integration-test`/`clean`; `gradle`
+  allowlisted flags, `-P<key>=<value>` and tasks `test`/`check`/`build`/`assemble`/`integrationTest`;
+  `dotnet` `test`/`build`/`format`/`restore` with bounded options; `java` `-jar <relative.jar>`,
+  `-cp <relative path> <MainClass>` or `--version`). Shells, path binaries, `publish`/`login`,
+  interpreter `-c`/`-e` eval flags, `--git` dependency flags and any argument carrying a URL or
+  remote scheme are refused at create (`400 invalid_job_input`) and again inside the Pod. Caps: 64
+  argv elements, 4 KiB per argument, 16 KiB total; captured stdout ≤ 32 KiB and stderr ≤ 16 KiB
+  (`stdout`/`stderr`/`stdout_truncated`/`stderr_truncated` on the result).
 - The command runs on one `input.source`; `cwd` is a relative path inside that source (symlinks
   that leave the tree are refused). `timeout` bounds the command (`1..=86400` seconds), capped by
   the job deadline; a timeout reports `status: timeout`, SIGTERM reports `cancelled`.

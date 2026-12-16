@@ -154,7 +154,13 @@ const PROFILES: &[ProfileCapability] = &[
         name: "java",
         markers: &["pom.xml", "build.gradle", "build.gradle.kts"],
         job_kinds: &["test", "lint", "build", "check", "format"],
-        tools: &["google-java-format", "mvn", "gradle"],
+        tools: &[
+            "google-java-format",
+            "mvn",
+            "gradle",
+            "mvn verify",
+            "gradle integrationTest",
+        ],
         test_types: &["unit", "integration"],
         coverage: true,
         coverage_formats: &["jacoco-xml"],
@@ -165,7 +171,12 @@ const PROFILES: &[ProfileCapability] = &[
         name: "csharp",
         markers: &[".sln", ".csproj"],
         job_kinds: &["test", "lint", "build", "check", "format"],
-        tools: &["dotnet format", "dotnet build", "dotnet test"],
+        tools: &[
+            "dotnet format",
+            "dotnet build",
+            "dotnet test",
+            "dotnet test --filter",
+        ],
         test_types: &["unit", "integration"],
         coverage: true,
         coverage_formats: &["cobertura-xml"],
@@ -414,6 +425,10 @@ mod tests {
         assert_eq!(java.coverage_formats, &["jacoco-xml"]);
         assert!(java.test_discovery && java.list_tests, "java static lister");
         assert_eq!(java.test_types, &["unit", "integration"]);
+        assert!(
+            java.tools.contains(&"mvn verify") && java.tools.contains(&"gradle integrationTest"),
+            "java capabilities name the integration plans"
+        );
         assert!(java.job_kinds.contains(&"format"));
         assert!(!java.job_kinds.contains(&"lock"));
         let csharp = doc
