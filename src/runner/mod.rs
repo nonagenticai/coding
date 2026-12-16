@@ -957,7 +957,7 @@ const C_CMAKE_COVERAGE: &[Planned] = &[
 ];
 const C_MAKE_COVERAGE: &[Planned] = &[MAKE_BUILD_STEP, MAKE_TEST_STEP, GCOVR_STEP];
 
-/// C test discovery through CTest's registered test list (CMake trees only).
+/// C test discovery through `CTest`'s registered test list (`CMake` trees only).
 const CTEST_LIST_STEP: Planned = Planned {
     name: "ctest -N",
     program: "ctest",

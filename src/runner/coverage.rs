@@ -9,7 +9,7 @@
 //! * Go — `go test -coverprofile=…` (Go cover profile)
 //! * JS — `bun test --coverage --coverage-reporter=lcov` (lcov, or Istanbul JSON)
 //! * C — `gcovr --xml` (Cobertura XML, or gcov text)
-//! * Java — JaCoCo XML ([`parse_jacoco_xml`], wired by the Java profile slice)
+//! * Java — `JaCoCo` XML ([`parse_jacoco_xml`], wired by the Java profile slice)
 //! * C# — coverlet/Cobertura XML ([`parse_cobertura_xml`], wired by the C# profile slice)
 //!
 //! Every parser is a pure function over report text so unit tests feed fixtures. A request that
@@ -49,6 +49,7 @@ pub struct CoverageMetric {
 
 impl CoverageMetric {
     #[must_use]
+    #[allow(clippy::cast_precision_loss)]
     pub fn new(covered: u64, total: u64) -> Self {
         let percent = if total == 0 {
             None
@@ -186,6 +187,7 @@ fn normalize_path(path: &str) -> String {
         .to_owned()
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn json_u64(value: &serde_json::Value) -> Option<u64> {
     value
         .as_u64()
@@ -272,7 +274,7 @@ struct LcovRecord {
     brda_covered: u64,
 }
 
-fn lcov_record_to_file(record: LcovRecord) -> FileCoverage {
+fn lcov_record_to_file(record: &LcovRecord) -> FileCoverage {
     let line_total = record.lf.unwrap_or(record.da_total);
     let line_covered = record.lh.unwrap_or(record.da_covered);
     let fn_total = record.fnf.unwrap_or(record.fnda_total);
@@ -299,7 +301,7 @@ pub fn parse_lcov(text: &str) -> CoverageReport {
         let line = raw.trim();
         if let Some(path) = line.strip_prefix("SF:") {
             if let Some(record) = current.take() {
-                files.push(lcov_record_to_file(record));
+                files.push(lcov_record_to_file(&record));
             }
             current = Some(LcovRecord {
                 path: path.to_owned(),
@@ -309,7 +311,7 @@ pub fn parse_lcov(text: &str) -> CoverageReport {
         }
         if line == "end_of_record" {
             if let Some(record) = current.take() {
-                files.push(lcov_record_to_file(record));
+                files.push(lcov_record_to_file(&record));
             }
             continue;
         }
@@ -354,7 +356,7 @@ pub fn parse_lcov(text: &str) -> CoverageReport {
         }
     }
     if let Some(record) = current.take() {
-        files.push(lcov_record_to_file(record));
+        files.push(lcov_record_to_file(&record));
     }
     if files.is_empty() {
         return CoverageReport::uncomputed("lcov report contained no SF records");
@@ -531,7 +533,7 @@ pub fn parse_istanbul_json(text: &str) -> CoverageReport {
         let s_total = statements.len() as u64;
         let s_covered = statements
             .values()
-            .filter(|v| json_u64(*v).is_some_and(|n| n > 0))
+            .filter(|v| json_u64(v).is_some_and(|n| n > 0))
             .count() as u64;
         let functions = entry_object
             .get("f")
@@ -540,7 +542,7 @@ pub fn parse_istanbul_json(text: &str) -> CoverageReport {
                 let total = map.len() as u64;
                 let covered = map
                     .values()
-                    .filter(|v| json_u64(*v).is_some_and(|n| n > 0))
+                    .filter(|v| json_u64(v).is_some_and(|n| n > 0))
                     .count() as u64;
                 CoverageMetric::new(covered, total)
             });
@@ -556,7 +558,7 @@ pub fn parse_istanbul_json(text: &str) -> CoverageReport {
                         covered = covered.saturating_add(
                             counts
                                 .iter()
-                                .filter(|v| json_u64(*v).is_some_and(|n| n > 0))
+                                .filter(|v| json_u64(v).is_some_and(|n| n > 0))
                                 .count() as u64,
                         );
                     } else if let Some(hits) = json_u64(value) {
@@ -673,8 +675,9 @@ fn remove_blocks(text: &str, name: &str) -> String {
 
 // ── Java JaCoCo XML ───────────────────────────────────────────────────────────────────────
 
-/// Parse a JaCoCo XML report (`target/site/jacoco/jacoco.xml`).
+/// Parse a `JaCoCo` XML report (`target/site/jacoco/jacoco.xml`).
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn parse_jacoco_xml(text: &str) -> CoverageReport {
     let packages = blocks(text, "package");
     let mut files = Vec::new();
@@ -801,8 +804,7 @@ pub fn parse_cobertura_xml(text: &str) -> CoverageReport {
         let lines_scope = blocks(class_inner, "lines")
             .into_iter()
             .next()
-            .map(|(_, inner)| inner)
-            .unwrap_or(class_inner);
+            .map_or(class_inner, |(_, inner)| inner);
         let mut line_total = 0u64;
         let mut line_covered = 0u64;
         let mut branch_total = 0u64;
@@ -1008,7 +1010,7 @@ pub fn read_profile_report(
     }
 }
 
-/// Read a JaCoCo report at the conventional path (for the Java profile slice).
+/// Read a `JaCoCo` report at the conventional path (for the Java profile slice).
 #[must_use]
 pub fn read_jacoco_report(plan_dir: &Path) -> CoverageReport {
     let path = plan_dir.join(JACOCO_REPORT);
@@ -1063,8 +1065,9 @@ pub fn merge_coverage(reports: Vec<(Option<String>, CoverageReport)>) -> Coverag
         );
     }
     if reports.len() == 1 {
-        let (_, report) = reports.into_iter().next().expect("one report");
-        return report;
+        if let Some((_, report)) = reports.into_iter().next() {
+            return report;
+        }
     }
     let multi = reports.len() > 1;
     let mut files = Vec::new();

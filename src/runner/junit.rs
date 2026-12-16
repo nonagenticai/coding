@@ -47,7 +47,7 @@ fn read_report_text(path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Find the `TEST-*.xml` JUnit files under `dir` (surefire and Gradle both use that naming),
+/// Find the `TEST-*.xml` `JUnit` files under `dir` (surefire and Gradle both use that naming),
 /// sorted so the aggregate report is deterministic. Bounded in depth and count.
 #[must_use]
 pub fn find_junit_reports(dir: &Path) -> Vec<PathBuf> {
@@ -73,7 +73,11 @@ pub fn find_junit_reports(dir: &Path) -> Vec<PathBuf> {
                 walk(&entry.path(), depth + 1, out);
             } else if kind.is_file() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("TEST-") && name.ends_with(".xml") {
+                if name.starts_with("TEST-")
+                    && std::path::Path::new(&name)
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("xml"))
+                {
                     out.push(entry.path());
                 }
             }
@@ -85,7 +89,7 @@ pub fn find_junit_reports(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Parse several JUnit XML files into one bounded [`TestReport`] (Maven surefire and Gradle write
+/// Parse several `JUnit` XML files into one bounded [`TestReport`] (Maven surefire and Gradle write
 /// one file per test class).
 ///
 /// # Errors
@@ -334,10 +338,7 @@ fn parse_gradle_summary(stdout: &str) -> Option<(usize, usize, usize)> {
         for part in rest.split(',') {
             let part = part.trim();
             let lower_part = part.to_ascii_lowercase();
-            let leading: String = part
-                .chars()
-                .take_while(|character| character.is_ascii_digit())
-                .collect();
+            let leading: String = part.chars().take_while(char::is_ascii_digit).collect();
             let count = leading.parse::<usize>().unwrap_or(0);
             if lower_part.ends_with("failed") {
                 failed = count;
@@ -370,10 +371,7 @@ fn parse_dotnet_summary(stdout: &str) -> Option<(usize, usize, usize)> {
                 .unwrap_or("")
                 .trim_matches(|character: char| !character.is_ascii_alphabetic())
                 .to_ascii_lowercase();
-            let digits: String = value
-                .chars()
-                .filter(|character| character.is_ascii_digit())
-                .collect();
+            let digits: String = value.chars().filter(char::is_ascii_digit).collect();
             let Ok(count) = digits.parse::<usize>() else {
                 continue;
             };

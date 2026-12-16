@@ -27,6 +27,7 @@ pub struct ProfileCapability {
 /// build's compiled-in runner plans. `coverage`, `list_tests` and `race` describe the job options
 /// accepted by the runner in this release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct RunnerCapabilities {
     pub profiles: &'static [&'static str],
     pub multi_source: bool,

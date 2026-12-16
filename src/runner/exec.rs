@@ -355,7 +355,7 @@ async fn run_test_discovery(
                         break;
                     }
                     if step_index == last_index {
-                        stdout_capture = outcome.stdout;
+                        stdout_capture.clone_from(&outcome.stdout);
                     }
                 }
                 Stop::TimedOut => {
@@ -401,7 +401,8 @@ async fn run_test_discovery(
             Profile::Js | Profile::Java | Profile::CSharp => Vec::new(),
         };
         if let Some(last) = steps.last() {
-            check_name = last.name.to_owned();
+            check_name.clear();
+            check_name.push_str(last.name);
         }
         all_names.extend(names);
     }
@@ -1338,10 +1339,10 @@ pub async fn run_in_with(
                 }
                 if let Some(trx_path) = &dotnet_trx_path {
                     let _ = std::fs::remove_file(trx_path);
-                    let file_name = trx_path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| format!("dotnet-{unit_tag}.trx"));
+                    let file_name = trx_path.file_name().map_or_else(
+                        || format!("dotnet-{unit_tag}.trx"),
+                        |name| name.to_string_lossy().into_owned(),
+                    );
                     argv.push("--logger".to_owned());
                     argv.push(format!("trx;LogFileName={file_name}"));
                     argv.push("--results-directory".to_owned());

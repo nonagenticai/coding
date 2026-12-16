@@ -1016,7 +1016,6 @@ fn function_kind(lang: Lang, node: Node<'_>) -> &'static str {
             | "operator_declaration"
             | "conversion_operator_declaration",
         ) => "method",
-        (Lang::CSharp, "local_function_statement") => "function",
         _ => "function",
     }
 }

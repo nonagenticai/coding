@@ -405,6 +405,7 @@ pub enum ResultFiles {
 /// image built before a field existed denies unknown fields, so a mixed rollout must not see it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct JobOptions {
     /// Run the Rust `check`/`test` plan without the doctest step. That step is what makes a large
     /// workspace exceed a 900 s job deadline on a cold cache.

@@ -98,7 +98,7 @@ pub async fn execute(
     Ok(Value::Object(object))
 }
 
-fn serialize_error(error: serde_json::Error) -> JobError {
+fn serialize_error(error: &serde_json::Error) -> JobError {
     invalid_spec(format!(
         "the intelligence document could not be serialised: {error}"
     ))
