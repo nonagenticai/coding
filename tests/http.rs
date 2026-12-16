@@ -101,6 +101,7 @@ async fn openapi_documents_the_job_contract() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one document asserts the full static capability contract.
 async fn capabilities_route_is_static_and_in_openapi() {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
