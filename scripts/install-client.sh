@@ -1,45 +1,68 @@
 #!/usr/bin/env bash
-# Build the `coding` client on the build host and install it here.
+# Install `coding` and `coding-mcp` from a PINNED nonagenticai/coding commit.
 #
-# The estate forbids cargo on mini3 inside a Cargo project — the shim refuses — so the binary is
-# built through rbuild on the build host and copied back. The script proves the install by
-# executing the result: a build script that reports success without running what it produced is
-# exactly the kind of gate that cannot fail.
+#   CODING_CLIENT_REF=<40-hex commit> scripts/install-client.sh [DEST]
 #
-#   scripts/install-client.sh              # -> ~/.local/bin/coding
-#   scripts/install-client.sh /some/path   # -> /some/path
+# DEST is a directory; default ~/.local/bin. The script installs with
+# `cargo install --git https://github.com/nonagenticai/coding --locked --rev "$CODING_CLIENT_REF"`
+# and proves the install by running what it produced (coding --version and a coding-mcp
+# tools/list smoke over stdin) — a build script that reports success without running its output
+# is a gate that cannot fail.
 #
-# The build hosts are darwin/arm64 like this box, so the artifact runs here unchanged.
+# Local Rust compilation is retired on this estate: the script refuses outside CI (CI unset)
+# unless CODING_ALLOW_LOCAL_BUILD=1 is set for an interactive build on m4. CI uses the reusable
+# workflow nonagenticai/ci-workflows/.github/workflows/coding-mcp.yml; see docs/CLAUDE-CODE-CI.md.
 set -euo pipefail
 
-DEST="${1:-$HOME/.local/bin/coding}"
-HOST="${RBUILD_HOST:-m1}"
+DEST="${1:-$HOME/.local/bin}"
+REF="${CODING_CLIENT_REF:-}"
 
-root=$(cd "$(dirname "$0")/.." && pwd -P)
-# rbuild names its remote build slot after the project directory's basename.
-repo=$(basename "$root")
-
-cd "$root"
-echo "==> building coding on $HOST"
-rbuild -- build --release --locked --bin coding
-
-echo "==> locating the artifact on $HOST"
-# rbuild keeps slot 0 in <root>/{src,target} and slot N in <root>/s<N>/{src,target}: `target` is a
-# SIBLING of `src`, never a child of it.
-artifact=$(ssh -o BatchMode=yes "$HOST" \
-    "ls -t ~/build/$repo/target/release/coding ~/build/$repo/s*/target/release/coding 2>/dev/null | head -1")
-if [ -z "$artifact" ]; then
-    echo "ERROR: no target/release/coding under ~/build/$repo on $HOST." >&2
-    echo "       Refusing to guess where it went; check 'rbuild --status'." >&2
-    exit 1
+case "$REF" in
+  ''|*[!0-9a-f]*)
+    echo "ERROR: CODING_CLIENT_REF must be a full 40-hex nonagenticai/coding commit sha." >&2
+    exit 2
+    ;;
+esac
+if [ "${#REF}" -ne 40 ]; then
+  echo "ERROR: CODING_CLIENT_REF must be a full 40-hex commit sha, got ${#REF} chars." >&2
+  exit 2
 fi
 
-echo "==> copying $HOST:$artifact -> $DEST"
-mkdir -p "$(dirname "$DEST")"
-ssh -o BatchMode=yes "$HOST" "cat '$artifact'" >"$DEST.tmp"
-chmod 0755 "$DEST.tmp"
-mv "$DEST.tmp" "$DEST"
+if [ -z "${CI:-}" ] && [ "${CODING_ALLOW_LOCAL_BUILD:-}" != "1" ]; then
+  echo "ERROR: refusing to compile Rust outside CI. Local Rust compilation is retired;" >&2
+  echo "       run this in a GitHub-hosted workflow, or set CODING_ALLOW_LOCAL_BUILD=1 for" >&2
+  echo "       an interactive build on m4 (docs/CLAUDE-CODE-CI.md)." >&2
+  exit 2
+fi
 
-# Proof, not a claim: the installed binary answers on this machine.
-"$DEST" --version
-echo "installed $("$DEST" --version) at $DEST"
+ROOT="$(mktemp -d "${RUNNER_TEMP:-/tmp}/coding-install.XXXXXX")"
+trap 'rm -rf "$ROOT"' EXIT
+
+echo "==> installing coding + coding-mcp at $REF"
+cargo install --git https://github.com/nonagenticai/coding --locked --rev "$REF" \
+  --bin coding --bin coding-mcp --root "$ROOT"
+
+mkdir -p "$DEST"
+install -m 0755 "$ROOT/bin/coding" "$DEST/coding"
+install -m 0755 "$ROOT/bin/coding-mcp" "$DEST/coding-mcp"
+
+version="$("$DEST/coding" --version)"
+echo "==> coding: $version"
+
+# Smoke the stdio adapter without touching the network: initialize + tools/list on stdin.
+out="$ROOT/mcp-out.ndjson"
+in="$ROOT/mcp-in.ndjson"
+cat >"$in" <<'JSONL'
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"install-smoke","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+JSONL
+env CODING_URL="${CODING_URL:-http://127.0.0.1:1}" CODING_TENANT="${CODING_TENANT:-local}" \
+  CODING_MCP_JOURNAL="$ROOT/journal.ndjson" \
+  "$DEST/coding-mcp" <"$in" >"$out"
+grep -q '"tools"' "$out" || {
+  echo "ERROR: coding-mcp tools/list answered without a tools array." >&2
+  exit 1
+}
+echo "==> coding-mcp: tools/list ok"
+echo "installed coding $version and coding-mcp at $DEST"
