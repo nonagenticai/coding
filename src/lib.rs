@@ -13,6 +13,7 @@ pub mod error;
 pub mod github;
 pub mod github_app;
 pub mod github_gateway;
+pub mod intelligence;
 pub mod limits;
 pub mod mcp;
 pub mod parity;
@@ -131,6 +132,11 @@ fn workspace_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::workspaces::workspace_restore))
         .routes(routes!(routes::workspaces::workspace_revisions))
         .routes(routes!(routes::workspaces::workspace_checkpoint))
+        .routes(routes!(routes::workspaces::workspace_graph))
+        .routes(routes!(routes::workspaces::workspace_architecture))
+        .routes(routes!(routes::workspaces::workspace_diagrams))
+        .routes(routes!(routes::workspaces::workspace_traceability))
+        .routes(routes!(routes::workspaces::workspace_impact))
         .layer(axum::extract::DefaultBodyLimit::max(
             limits::MAX_WORKSPACE_REQUEST_BYTES,
         ))

@@ -63,6 +63,11 @@ All tool names are exposed under the MCP server name `coding`, so Claude Code se
 | `workspace_checkpoint` | `POST /api/workspaces/checkpoint` |
 | `workspace_blob` | `POST /api/workspaces/blob` (base64 byte range) |
 | `github_call` | `POST /api/github` (typed gateway op + fields) |
+| `workspace_graph` | `POST /api/workspaces/graph` (code graph + optional analyses) |
+| `workspace_architecture` | `POST /api/workspaces/architecture` (architecture bundle) |
+| `workspace_diagrams` | `POST /api/workspaces/diagrams` (class/package/component/sequence/er/use_case → conveyor-uml/mermaid/plantuml/dot) |
+| `workspace_traceability` | `POST /api/workspaces/traceability` (Gherkin scenarios + artifact anchors + conformance gaps) |
+| `workspace_impact` | `POST /api/workspaces/impact` (affected symbols/components/routes/tests/scenarios for changed paths) |
 
 `workspace_open` and `workspace_import` accept `read_only: true`; `/api/workspaces/status`
 returns the workspace's `roots[]` with each root's origin and `read_only` flag. A mutation under

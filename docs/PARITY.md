@@ -261,6 +261,26 @@ The workspace surface also has one shared limits table (`src/limits.rs`), per-en
 reports `skipped: [{path, reason, size}]`, safe relative symlink link entries (git mode `120000`)
 with escaping links skipped, base64 binary reads and chunked `POST /api/workspaces/blob`.
 
+## Code intelligence (2026-12-16)
+
+The retired fleet's value beyond jobs was the code-graph product (`coding-analysis`/`coding-gateway`
+tree-sitter graphs, UML/architecture views). That capability is re-established inside this service
+without the graph DB or containers (`src/intelligence/`, issue #111):
+
+- deterministic multi-language code graph (`coding.graph/1`) across Rust, Python, JS/TS, Go, C/C++,
+  Gherkin and SQL facts, plus Java/C# symbols once the Java/C# profile lane lands;
+- graph analyses: module cycles, coupling, route inventory, dead-code candidates and glob boundary
+  rules (`.coding/architecture.json`);
+- programmatic UML/architecture diagrams (`coding.diagram/1`) as conveyor-uml JSON
+  (`conveyor-uml-2.5.1-v1` profile: class, package, component, sequence, use_case) and Mermaid /
+  PlantUML / DOT text, deterministic and anchored to code;
+- an architecture bundle (`coding.architecture/1`), BDD `@verify` scenario↔test traceability with
+  caller anchor resolution (`coding.traceability/1`: ArchiMate/BPMN/UML/BDD ids → code anchors,
+  `matched|missing|ambiguous`), and change impact (`coding.impact/1`).
+
+The code graph is job/workspace-scoped and stateless (no long-lived container, no graph database);
+retired orchestration, AI-insight, realtime and IDE surfaces remain out of scope.
+
 ## Method / evidence
 
 - Route inventories read from each repo's `origin/main` at the pinned SHAs (FastAPI decorators in

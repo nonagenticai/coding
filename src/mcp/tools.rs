@@ -293,6 +293,87 @@ pub(crate) fn definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "workspace_graph",
+            "description": "Build the deterministic multi-language code graph (nodes, edges, anchors, digest) over a workspace snapshot, optionally with graph analyses (cycles, coupling, routes, dead_code, boundaries).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "path_prefix": {"type": "string"},
+                    "include": {"type": "array", "items": {"type": "string"}},
+                    "exclude": {"type": "array", "items": {"type": "string"}},
+                    "languages": {"type": "array", "items": {"type": "string"}},
+                    "analyses": {"type": "array", "items": {"type": "string", "enum": ["cycles", "coupling", "routes", "dead_code", "boundaries"]}}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "workspace_architecture",
+            "description": "Return the low-level architecture bundle (components, interfaces/routes, data entities, external dependencies, env integrations, entrypoints) for a workspace snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "path_prefix": {"type": "string"},
+                    "include": {"type": "array", "items": {"type": "string"}},
+                    "exclude": {"type": "array", "items": {"type": "string"}},
+                    "languages": {"type": "array", "items": {"type": "string"}}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "workspace_diagrams",
+            "description": "Generate UML/architecture diagrams (class, package, component, sequence, er, use_case) as conveyor-uml JSON, Mermaid, PlantUML and DOT.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "path_prefix": {"type": "string"},
+                    "include": {"type": "array", "items": {"type": "string"}},
+                    "exclude": {"type": "array", "items": {"type": "string"}},
+                    "languages": {"type": "array", "items": {"type": "string"}},
+                    "diagrams": {"type": "array", "items": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["class", "package", "component", "sequence", "er", "use_case"]}, "formats": {"type": "array", "items": {"type": "string", "enum": ["conveyor_uml", "mermaid", "plantuml", "dot"]}}}, "required": ["kind"]}}
+                },
+                "required": ["diagrams"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "workspace_traceability",
+            "description": "Resolve Gherkin @verify scenarios and caller-supplied artifact anchors (ArchiMate/BPMN/UML/BDD) to code anchors and compute conformance gaps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "path_prefix": {"type": "string"},
+                    "include": {"type": "array", "items": {"type": "string"}},
+                    "exclude": {"type": "array", "items": {"type": "string"}},
+                    "languages": {"type": "array", "items": {"type": "string"}},
+                    "anchors": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "kind": {"type": "string"}, "paths": {"type": "array", "items": {"type": "string"}}, "symbols": {"type": "array", "items": {"type": "string"}}, "routes": {"type": "array", "items": {"type": "string"}}, "tests": {"type": "array", "items": {"type": "string"}}, "verify": {"type": "array", "items": {"type": "string"}}}, "required": ["id"]}}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "workspace_impact",
+            "description": "Report code elements affected by changed workspace paths (or the workspace diff): symbols, components, routes, tests and BDD scenarios.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "paths": {"type": "array", "items": {"type": "string"}},
+                    "include_workspace_diff": {"type": "boolean"},
+                    "path_prefix": {"type": "string"},
+                    "include": {"type": "array", "items": {"type": "string"}},
+                    "exclude": {"type": "array", "items": {"type": "string"}},
+                    "languages": {"type": "array", "items": {"type": "string"}}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "write",
             "description": "Create or replace a file in a workspace with a pinned expected_revision.",
             "inputSchema": {
@@ -702,6 +783,27 @@ pub(crate) async fn call(ctx: &Context, name: &str, args: &Value) -> Result<Valu
         "jobs_list" => jobs_list(ctx, map).await,
         "job_files_list" => job_files_list(ctx, map).await,
         "github_call" => github_call(ctx, map).await,
+        "workspace_graph" => {
+            intelligence_tool(ctx, map, "/api/workspaces/graph", &["analyses"]).await
+        }
+        "workspace_architecture" => {
+            intelligence_tool(ctx, map, "/api/workspaces/architecture", &[]).await
+        }
+        "workspace_diagrams" => {
+            intelligence_tool(ctx, map, "/api/workspaces/diagrams", &["diagrams"]).await
+        }
+        "workspace_traceability" => {
+            intelligence_tool(ctx, map, "/api/workspaces/traceability", &["anchors"]).await
+        }
+        "workspace_impact" => {
+            intelligence_tool(
+                ctx,
+                map,
+                "/api/workspaces/impact",
+                &["paths", "include_workspace_diff"],
+            )
+            .await
+        }
         "run_check" => run_gate(ctx, "check", map).await,
         "run_test" => run_gate(ctx, "test", map).await,
         "run_lint" => run_gate(ctx, "lint", map).await,
@@ -1971,6 +2073,39 @@ async fn github_call(ctx: &Context, map: &Map<String, Value>) -> Result<Value, A
     ctx.http
         .post("/api/github", &Value::Object(map.clone()), None)
         .await
+}
+
+async fn intelligence_tool(
+    ctx: &Context,
+    map: &Map<String, Value>,
+    path: &str,
+    extra_keys: &[&str],
+) -> Result<Value, AdapterError> {
+    let mut allowed: Vec<&str> = vec![
+        "workspace",
+        "path_prefix",
+        "include",
+        "exclude",
+        "languages",
+    ];
+    allowed.extend_from_slice(extra_keys);
+    check_keys(map, &allowed)?;
+    let id = resolve_workspace_id(ctx, map)?;
+    let mut body = Map::new();
+    body.insert("id".to_owned(), json!(id));
+    insert_str(&mut body, "path_prefix", opt_str(map, "path_prefix")?);
+    let include = opt_str_array(map, "include")?;
+    let exclude = opt_str_array(map, "exclude")?;
+    let languages = opt_str_array(map, "languages")?;
+    insert_str_array(&mut body, "include", include.as_deref());
+    insert_str_array(&mut body, "exclude", exclude.as_deref());
+    insert_str_array(&mut body, "languages", languages.as_deref());
+    for key in extra_keys {
+        if let Some(value) = map.get(*key) {
+            body.insert((*key).to_owned(), value.clone());
+        }
+    }
+    ctx.http.post(path, &Value::Object(body), None).await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
