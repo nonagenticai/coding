@@ -1431,6 +1431,58 @@ async fn delivery_selection_by_owning_root() {
     db.finish().await;
 }
 
+/// COD.DELIVER.ROOT: the delivery contract accepts `root` (confining the delivered paths) and
+/// `prune` (deleting base-recorded paths absent from the delivered tree); an escaping root is
+/// refused before any GitHub request, and prune is overlay-only for a non-workspace source.
+#[tokio::test]
+async fn delivery_root_and_prune_contract_is_validated_and_confines_output() {
+    let db = TestDb::new().await;
+    let stub = Stub::default();
+    let api = serve(stub.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", &api, |_| Ok(vec![1u8; 256]));
+    let allow = vec![REPO.to_owned()];
+
+    let mut bad_claim = claim_inline(&json!([
+        {"path": "sub/keep.txt", "text": "keep\n"}
+    ]));
+    bad_claim.input["output"]["root"] = json!("../escape");
+    let error = execute_with_allowlist(&db.pool, Some(&app), bad_claim, &allow)
+        .await
+        .expect_err("an escaping output root is refused");
+    assert_eq!(error.code, "invalid_job_spec");
+    assert!(error.message.contains("output.root"), "{}", error.message);
+    assert_eq!(stub.inner.lock().expect("stub lock").requests, 0);
+
+    let mut claim = claim_inline(&json!([
+        {"path": "sub/keep.txt", "text": "keep\n"},
+        {"path": "outside.txt", "text": "outside\n"}
+    ]));
+    claim.input["output"]["root"] = json!("sub");
+    claim.input["output"]["prune"] = json!(true);
+    execute_with_allowlist(&db.pool, Some(&app), claim, &allow)
+        .await
+        .expect("a rooted inline delivery succeeds");
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        let body = inner.tree_bodies.last().expect("one tree POST");
+        let entries = body["tree"].as_array().expect("tree entries");
+        let paths: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry["path"].as_str().expect("entry path"))
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["keep.txt"],
+            "root confines the delivered paths: {paths:?}"
+        );
+        assert!(
+            entries.iter().all(|entry| !entry["sha"].is_null()),
+            "an inline delivery is overlay-only; prune never deletes for a non-workspace source"
+        );
+    }
+    db.finish().await;
+}
+
 /// L1.5: a reused PR that is already ready triggers no mark-ready mutation.
 #[tokio::test]
 async fn mark_ready_already_ready_noop() {

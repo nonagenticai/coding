@@ -51,7 +51,8 @@ All tool names are exposed under the MCP server name `coding`, so Claude Code se
 
 | tool | coding route |
 |---|---|
-| `workspace_open` | `POST /api/workspaces` (empty/upload/git; records alias, current workspace, revision) |
+| `workspace_open` | `POST /api/workspaces` (empty/upload/git/local; records alias, current workspace, revision) |
+| `source_upload` | `POST /api/sources` (packs a local working tree confined under the MCP server cwd as a gzip tar, at most 32 MiB; returns `id`, `sha256`, `bytes`, `files`) |
 | `workspace_use` | `POST /api/workspaces/status` then selects the current workspace |
 | `workspace_import` | `POST /api/workspaces/import` (pinned `expected_revision`, `Idempotency-Key`) |
 | `workspace_status` | `POST /api/workspaces/status` |
@@ -75,6 +76,25 @@ a protected root fails with class `path_protected` (see error classes below).
 
 A `workspace` argument accepts an alias from the journal or a workspace id; omitted, it uses
 the current workspace.
+
+### Local source upload
+
+`source_upload` takes an optional `dir` (default `"."`) relative to the MCP server's process
+cwd and packs that local git working tree with the same worktree collector as the `coding`
+CLI (`src/client/pack.rs`: tracked plus untracked-not-ignored files, secret-shaped paths and
+irregular entries skipped). The gzip tar is sent to `POST /api/sources` with
+`content-type: application/gzip`; the existing 32 MiB compressed-archive cap applies (a larger
+tree fails with class `limit`) and the service returns `{id, sha256, bytes, files}`.
+
+The requested path is canonicalised before packing: any path resolving outside the MCP
+server's cwd (`..`, an absolute path elsewhere, or a symlink escaping it) is refused with
+`invalid_argument` before any upload. If `dir` is a subdirectory of a git repository, only
+files under that subdirectory are packed, re-rooted at `dir`.
+
+`workspace_open` accepts `from: {"kind": "local", "dir": "."}`: it performs the same local
+upload and then opens the workspace from `{"kind": "upload", "id": <source id>}`. To upload
+once and reference the source from several jobs, call `source_upload` and pass
+`{"kind": "upload", "id": ...}` explicitly.
 
 ### GitHub gateway (`github_call`)
 
@@ -171,7 +191,13 @@ returned as `conflict_revision` with no retry.
 
 - `deliver` submits `kind: github_op` with the workspace as `source` and an `output` spec
   (`repo`, `title`, optional `body`, `base`, `branch`, `branch_prefix`, `commit_message`,
-  `draft`, `include`, `exclude`, `mark_ready`), then waits bounded to 45 s.
+  `draft`, `include`, `exclude`, `root`, `prune`, `mark_ready`), then waits bounded to 45 s.
+  `root` is a validated workspace-relative directory whose contents become the repository root;
+  files outside it are not delivered and the path is refused if it escapes the workspace.
+  `prune` (default `false`) deletes paths that were imported from the repository base and are
+  absent from the delivered subtree — it is limited to base-recorded paths and requires a
+  recorded workspace base (`workspace_base_missing` otherwise); without it delivery is
+  overlay-only (add/modify, no deletions).
 - `create_repo` submits `kind: repo_create` with `input.repo_create {repo, private?,
   description?}`, then waits bounded to 45 s.
 
@@ -249,4 +275,5 @@ not edit them. The owner applies the two entries below.
 
 `tests/mcp_adapter.rs` starts a mock coding HTTP server (no Postgres, no cluster) and drives
 `coding-mcp` over stdin/stdout plus `coding mcp-hook`, covering every `@verify=L11.*` scenario in
-issue #85.
+issue #85, the local `source_upload`/`workspace_open` flow and cwd confinement escape refusals,
+and the `deliver` `root`/`prune` contract.

@@ -1,10 +1,12 @@
 //! The coding MCP tool surface: JSON schemas and dispatch over the coding HTTP API.
 
 use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
+use crate::client::pack::{self, Snapshot};
 use crate::workspace;
 
 use super::client::{CodingHttp, Config};
@@ -92,15 +94,26 @@ pub(crate) fn definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "workspace_open",
-            "description": "Open a workspace from empty, an uploaded source id or an allowlisted git repo; records the alias, current workspace and revision in the local journal.",
+            "description": "Open a workspace from empty, an uploaded source id, an allowlisted git repo or a local working tree; records the alias, current workspace and revision in the local journal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "from": {"type": "object", "description": "{\"kind\":\"empty\"} | {\"kind\":\"upload\",\"id\":...} | {\"kind\":\"git\",\"repo\":...,\"ref\":...}"},
+                    "from": {"type": "object", "description": "{\"kind\":\"empty\"} | {\"kind\":\"upload\",\"id\":...} | {\"kind\":\"git\",\"repo\":...,\"ref\":...} | {\"kind\":\"local\",\"dir\":\".\"}"},
                     "name": {"type": "string"},
                     "alias": {"type": "string", "description": "Local journal alias for this workspace"},
                     "read_only": {"type": "boolean", "description": "Mark the workspace's whole-tree root read-only"},
                     "idempotency_key": idempotency
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "source_upload",
+            "description": "Pack a local git working tree under the MCP server's current directory as a gzip tar (at most 32 MiB) and upload it to POST /api/sources; returns the source id, sha256, bytes and file count. A path escaping the server cwd is refused.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": {"type": "string", "description": "Directory relative to (or equal to) the MCP server cwd; default \".\". Paths escaping the cwd are refused."}
                 },
                 "additionalProperties": false
             }
@@ -729,6 +742,8 @@ pub(crate) fn definitions() -> Vec<Value> {
                     "draft": {"type": "boolean"},
                     "include": {"type": "array", "items": {"type": "string"}},
                     "exclude": {"type": "array", "items": {"type": "string"}},
+                    "root": {"type": "string", "description": "Workspace subtree whose contents become the repository root; paths outside it are not delivered"},
+                    "prune": {"type": "boolean", "description": "Delete paths imported from the repository base that are absent from the delivered subtree; default false (overlay only). Requires a recorded workspace base"},
                     "mark_ready": {"type": "boolean"},
                     "timeout_seconds": {"type": "integer"},
                     "wait_seconds": {"type": "integer"},
@@ -798,6 +813,7 @@ pub(crate) async fn call(ctx: &Context, name: &str, args: &Value) -> Result<Valu
         .ok_or_else(|| AdapterError::invalid_argument("arguments must be a JSON object"))?;
     match name {
         "workspace_open" => workspace_open(ctx, map).await,
+        "source_upload" => source_upload(ctx, map).await,
         "workspace_use" => workspace_use(ctx, map).await,
         "workspace_import" => workspace_import(ctx, map).await,
         "workspace_status" => workspace_status(ctx, map).await,
@@ -1123,6 +1139,144 @@ fn validate_from_map(from: &Value, allowed_kinds: &[&str]) -> Result<(), Adapter
     Ok(())
 }
 
+/// Resolve a local source directory against the MCP server's process cwd and refuse any path
+/// that canonically escapes it (including `..`, absolute paths outside and symlinks).
+fn confine_local_dir(dir: &str) -> Result<PathBuf, AdapterError> {
+    if dir.is_empty() || dir.contains('\0') {
+        return Err(AdapterError::invalid_argument(
+            "dir must be a non-empty path under the MCP server working directory",
+        ));
+    }
+    let cwd = std::env::current_dir()
+        .and_then(|cwd| cwd.canonicalize())
+        .map_err(|error| {
+            AdapterError::invalid_argument(format!(
+                "cannot resolve the MCP server working directory: {error}"
+            ))
+        })?;
+    let requested = Path::new(dir);
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        cwd.join(requested)
+    };
+    let canonical = candidate.canonicalize().map_err(|error| {
+        AdapterError::invalid_argument(format!("local directory {dir:?} is unavailable: {error}"))
+    })?;
+    if !canonical.starts_with(&cwd) {
+        return Err(AdapterError::invalid_argument(format!(
+            "local directory {dir:?} escapes the MCP server working directory"
+        )));
+    }
+    if !canonical.is_dir() {
+        return Err(AdapterError::invalid_argument(format!(
+            "local path {dir:?} is not a directory"
+        )));
+    }
+    Ok(canonical)
+}
+
+/// Keep only files under the requested directory when that directory is a subdirectory of the
+/// git repository root `pack::collect` reported, re-rooting their paths at the requested dir.
+fn restrict_tree_to_dir(tree: &mut pack::Tree, dir: &Path) -> Result<(), AdapterError> {
+    let tree_root = tree
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| tree.root.clone());
+    let relative = dir.strip_prefix(&tree_root).map_err(|_| {
+        AdapterError::invalid_argument("local source directory is outside the git repository root")
+    })?;
+    if relative.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let prefix = format!(
+        "{}/",
+        relative.to_str().ok_or_else(|| {
+            AdapterError::invalid_argument("local source directory path is not valid UTF-8")
+        })?
+    );
+    tree.files.retain(|file| file.path.starts_with(&prefix));
+    for file in &mut tree.files {
+        file.path = file.path[prefix.len()..].to_owned();
+    }
+    tree.skipped_secrets
+        .retain(|path| path.starts_with(&prefix));
+    tree.skipped_irregular
+        .retain(|path| path.starts_with(&prefix));
+    tree.root = dir.to_path_buf();
+    if tree.files.is_empty() {
+        return Err(AdapterError::invalid_argument(
+            "the local source directory has no files to upload",
+        ));
+    }
+    Ok(())
+}
+
+/// Pack a local working tree confined under the MCP server cwd and upload it to
+/// `POST /api/sources`, returning the service's `{id, sha256, bytes, files}` response.
+async fn local_upload(ctx: &Context, dir: &str) -> Result<Value, AdapterError> {
+    let canonical = confine_local_dir(dir)?;
+    let mut tree = pack::collect(&canonical, Snapshot::Worktree).map_err(|error| match error {
+        pack::PackError::Usage(message) => AdapterError::invalid_argument(message),
+        pack::PackError::Io(message) => {
+            AdapterError::invalid_argument(format!("local source: {message}"))
+        }
+    })?;
+    restrict_tree_to_dir(&mut tree, &canonical)?;
+    let blob = pack::pack(&tree).map_err(|error| match error {
+        pack::PackError::Usage(message) => AdapterError::invalid_argument(message),
+        pack::PackError::Io(message) => {
+            if message.contains("-byte cap") || message.contains("-entry cap") {
+                AdapterError::limit(message)
+            } else {
+                AdapterError::invalid_argument(message)
+            }
+        }
+    })?;
+    if !crate::limits::compressed_fits(blob.len()) {
+        return Err(AdapterError::limit(format!(
+            "source archive is {} bytes, over the {}-byte cap",
+            blob.len(),
+            crate::limits::MAX_COMPRESSED_BYTES
+        )));
+    }
+    let response = ctx.http.post_archive("/api/sources", blob).await?;
+    let has_id = response
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty());
+    if !has_id {
+        return Err(
+            AdapterError::infra_transient("source upload response has no id").with_retryable(false),
+        );
+    }
+    Ok(response)
+}
+
+fn local_from_dir(from: &Value) -> Result<String, AdapterError> {
+    let object = from
+        .as_object()
+        .ok_or_else(|| AdapterError::invalid_argument("from must be a JSON object with a kind"))?;
+    for key in object.keys() {
+        if key != "kind" && key != "dir" {
+            return Err(AdapterError::invalid_argument(format!(
+                "unknown local source argument {key:?}"
+            )));
+        }
+    }
+    match object.get("dir") {
+        None | Some(Value::Null) => Ok(".".to_owned()),
+        Some(Value::String(dir)) => Ok(dir.clone()),
+        Some(_) => Err(AdapterError::invalid_argument("from.dir must be a string")),
+    }
+}
+
+async fn source_upload(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["dir"])?;
+    let dir = opt_str(map, "dir")?.unwrap_or(".");
+    local_upload(ctx, dir).await
+}
+
 async fn workspace_open(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     check_keys(
         map,
@@ -1132,20 +1286,28 @@ async fn workspace_open(ctx: &Context, map: &Map<String, Value>) -> Result<Value
         .get("from")
         .cloned()
         .unwrap_or_else(|| json!({"kind": "empty"}));
-    validate_from_map(&from, &["empty", "upload", "git"])?;
+    validate_from_map(&from, &["empty", "upload", "git", "local"])?;
     let alias = opt_str(map, "alias")?;
     if let Some(alias) = alias {
         validate_alias(alias)?;
     }
     let name = opt_str(map, "name")?;
+    let read_only = opt_bool(map, "read_only")?;
+    let workspace_from = if from.get("kind").and_then(Value::as_str) == Some("local") {
+        let dir = local_from_dir(&from)?;
+        let uploaded = local_upload(ctx, &dir).await?;
+        let source_id = uploaded
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        json!({"kind": "upload", "id": source_id})
+    } else {
+        from
+    };
     let mut body = Map::new();
-    body.insert("from".to_owned(), from);
+    body.insert("from".to_owned(), workspace_from);
     insert_str(&mut body, "name", name);
-    insert_opt(
-        &mut body,
-        "read_only",
-        opt_bool(map, "read_only")?.map(Value::Bool),
-    );
+    insert_opt(&mut body, "read_only", read_only.map(Value::Bool));
     let payload = Value::Object(body);
     let fingerprint = json!({"payload": payload, "alias": alias});
     let key = idempotency_key(
@@ -2563,6 +2725,8 @@ async fn deliver(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Adapt
             "draft",
             "include",
             "exclude",
+            "root",
+            "prune",
             "mark_ready",
             "timeout_seconds",
             "wait_seconds",
@@ -2598,6 +2762,16 @@ async fn deliver(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Adapt
     let exclude = opt_str_array(map, "exclude")?;
     insert_str_array(&mut output, "include", include.as_deref());
     insert_str_array(&mut output, "exclude", exclude.as_deref());
+    if let Some(root) = opt_str(map, "root")? {
+        workspace::validate_path(root)
+            .map_err(|error| AdapterError::invalid_argument(format!("root: {error}")))?;
+        output.insert("root".to_owned(), json!(root));
+    }
+    insert_opt(
+        &mut output,
+        "prune",
+        opt_bool(map, "prune")?.map(Value::Bool),
+    );
     let input = json!({
         "source": {"kind": "workspace", "id": workspace_id},
         "output": Value::Object(output)
