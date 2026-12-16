@@ -255,14 +255,21 @@ jobs:
             grep 'SKIP parity' "$log" >&2
             exit 1
           fi
+          # `--nocapture` interleaves each test's own stdout with the harness line, so the "ok"
+          # arrives on a later line; the exit code above is the pass verdict, and this asserts the
+          # named tests actually ran (not filtered out) and the harness reported zero failures.
           for test_name in \
             a_parity_behaviour_http_job_replays_requests_against_fresh_tossables \
             a_parity_schema_job_introspects_and_diffs_two_fresh_databases; do
-            if ! grep -Eq "^test ${test_name} \.\.\. ok$" "$log"; then
-              echo "parity integration test did not run and pass: $test_name" >&2
+            if ! grep -Eq "^test ${test_name} \.\.\." "$log"; then
+              echo "parity integration test did not run: $test_name" >&2
               exit 1
             fi
           done
+          if ! grep -Eq '^test result: ok\. [0-9]+ passed; 0 failed;' "$log"; then
+            echo "parity integration harness did not report a passing result" >&2
+            exit 1
+          fi
 
   # Build the image on every run; PUSH it only when the repository is deployed.
   # ⛔ The build is not optional. Gating the whole job on `PUBLISH_IMAGE` meant a repo that is
