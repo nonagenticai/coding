@@ -5374,7 +5374,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     #[allow(clippy::too_many_lines)] // reason: one table over kind/profile/allowlist refusals.
     fn integration_and_build_args_validate_by_kind_profile_and_allowlist() {
         let source = Source::Inline {
@@ -5500,7 +5499,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     #[allow(clippy::too_many_lines)] // reason: one table of evaluate option/kind/profile cases.
     fn evaluate_options_follow_the_underlying_plan_kind_and_profile() {
         let workspace_source = Source::Workspace {
@@ -5610,7 +5608,6 @@ mod tests {
         );
     }
 
-    #[test]
     #[test]
     fn image_scan_accepts_an_image_or_a_dockerfile_tree_but_not_both() {
         let inline = Source::Inline {
