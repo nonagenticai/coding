@@ -60,8 +60,8 @@ From `conveyor@origin/main`:
 - Input schema: `CodingJobCreateIn` in `external.rs` mirrors `coding/src/domain.rs`
   (`JobInput`, `Source`, `NamedSource`, `OutputSpec`, `ParitySpec`, `ReadSpec`) field for field.
   `CodingJobKind` lists **15 of the 17** kinds: it has no `sbom` or `image_scan` variant. Its
-  `parity` input is typed only for `parity_openapi`; `parity_schema`, `parity_behaviour` and
-  `parity_perf` are bare enum values with no input shape.
+  `parity` input carries the `OpenAPI` shape; this service now also types `parity.schema` and
+  `parity.behaviour`, while `parity_perf` remains refused at create with no input shape.
 - Rewrite process definitions name coding capabilities in acceptance prose only:
   - `seed/processes/types/rewrite_slice.yaml` — `workspace_imported`,
     `workspace_test_run_green` ("the unified workspace run — pytest against the sources and
@@ -69,8 +69,9 @@ From `conveyor@origin/main`:
   - `seed/processes/types/rewrite_parity_qa.yaml` — `schema_diff_equal`,
     `openapi_diff_equal_to_source_union`, `behaviour_replay_equal` (three comparisons: database
     schema, API against the source union, recorded behaviour).
-  These map onto the job kinds `parity_openapi` (implemented, `src/parity.rs`), `parity_schema`,
-  `parity_behaviour` (stubs — see gap 1) and the multi-source `check` kind (pytest + nextest in
+  These map onto the job kinds `parity_openapi` (`src/parity.rs`), `parity_schema`
+  (`src/parity_schema.rs`), `parity_behaviour` (`src/parity_behaviour.rs`) and the multi-source
+  `check` kind (pytest + nextest in
   one Pod). The templates themselves invoke only `agent.run`/`cards.move` and permit no coding
   action, so the checks are not wired to a job dispatch.
 - Conveyor never writes the returned coding job id to `run.external_ref` (column
@@ -134,7 +135,7 @@ Status legend: **ported** = a job kind does the work; **partial** = job kind exi
 | Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build` kinds with `rust`/`python`/`js`/`go`/`c` profiles | **ported** |
 | Results store/history/archive, orchestration suites and plans | **absent** | **drop** — conveyor's flow records job ids; `GET /api/jobs/{id}` + events is the durable record |
 | AI test insights (`/api/tests/ai/*`, 26 routes) | **absent** | **drop** |
-| Parity harness (`/api/parity/*`: openapi, schema, behaviour, perf) | **partial** — `parity_openapi` implemented (`src/parity.rs`); `parity_schema`, `parity_behaviour`, `parity_perf` are **stubs** | **fix** — backlog item 1 |
+| Parity harness (`/api/parity/*`: openapi, schema, behaviour, perf) | **partial** — `parity_openapi` (`src/parity.rs`), `parity_schema` (`src/parity_schema.rs`) and `parity_behaviour` (`src/parity_behaviour.rs`) implemented; `parity_perf` refused at create (`parity_perf` has no consumer) | **fix** — backlog item 1 (done for schema/behaviour) |
 
 ### coding-gateway (port 8687)
 
@@ -177,13 +178,12 @@ extractor, `src/github_app.rs`, `src/client/`; there is no Python service left t
 
 These are advertised to conveyor and do not work as advertised:
 
-1. **`parity_schema`, `parity_behaviour`, `parity_perf` are stubs.** Accepted by
-   `domain::JobKind::parse` and by `validate` (no rejection), listed in conveyor's `CodingJobKind`,
-   but `runner::mod.rs` has no plan and `runner::exec.rs` has no branch → the job is created, a Pod
-   spawns, and the answer is `unsupported`. Conveyor's `rewrite_parity_qa` process type names the
-   schema and behaviour comparisons in its acceptance text (`schema_diff_equal`,
-   `behaviour_replay_equal`), and the create schema accepts the corresponding kinds with no typed
-   input; nothing dispatches them yet, so the failure is latent, not observed.
+1. **`parity_schema` and `parity_behaviour` are implemented; `parity_perf` stays refused.**
+   `parity_schema` and `parity_behaviour` now carry typed `input.parity.schema` and
+   `input.parity.behaviour` contracts and run in the Pod (see "Parity schema and behaviour"
+   below). `parity_perf` is still refused at create (`400 unsupported_job_kind`) because no
+   consumer requests a latency/throughput comparison and shared-hardware timing is not a
+   deterministic parity verdict.
 2. **`workspace` is silently dropped; `workspace_id` has no creator.** `CreateJobRequest` takes
    both (`src/domain.rs`); `routes/jobs.rs` passes only `workspace_id` to `store::create_job` (which
    FK-checks it), so `workspace` never reaches a job. No route creates a workspace, and the runner
@@ -233,7 +233,7 @@ The report above is the point-in-time audit; this section records what has since
 
 | # | Item | Status | Evidence |
 |---|---|---|---|
-| 1 | Make parity kinds honest | **done** | `parity_schema`/`parity_behaviour`/`parity_perf` are refused at create (`400 unsupported_job_kind`, PR #62); conveyor's `CodingJobKind` drops them (conveyor #2588) |
+| 1 | Make parity kinds honest | **done** | `parity_schema`/`parity_behaviour` implemented (`src/parity_schema.rs`, `src/parity_behaviour.rs`, slice C3); `parity_perf` remains refused at create (`400 unsupported_job_kind`) — no consumer and no deterministic contract; conveyor's `CodingJobKind` drops `parity_perf` (conveyor #2588) |
 | 2 | Make the workspace fields honest | **done** | top-level `workspace_id`/`workspace` removed, `source: {kind: "workspace", id}` added, workspace routes + `evaluate` + workspace delivery in PRs #61/#62; symbols #64; import/idempotency/split allowlists #65 |
 | 3 | Dependency upgrade apply | **done** | `input.upgrade {apply: true, packages?}` rewrites the lockfile within manifest constraints and returns the changed files (PR #68); manifest edits are applied to the workspace and resolved with `lock` (PR #66) |
 | 4 | `github_op` options | **done** | `JobKind::GithubOp` doc corrected; `output.branch`/`commit_message`/`draft` and workspace full-tree sync with `sha: null` deletions (PR #62) |
@@ -260,6 +260,49 @@ protected `sources/<name>` roots delivers only its own files and never commits a
 The workspace surface also has one shared limits table (`src/limits.rs`), per-entry import that
 reports `skipped: [{path, reason, size}]`, safe relative symlink link entries (git mode `120000`)
 with escaping links skipped, base64 binary reads and chunked `POST /api/workspaces/blob`.
+
+
+## Parity schema and behaviour (2026-12-16)
+
+### `parity_schema`
+
+`input.sources` names the target and at least one origin; `input.parity` is
+`{"target": "target", "schema": {"mapping": {<source>: {"schema"?, "table_prefix"?}}, "ignore": {<source>:
+["name" | "schema.name" | "enum:name" | "sequence:name"]}}}` (`schema` may be omitted). Each side
+gets its own fresh throwaway PostgreSQL 19 cluster from `src/runner/postgres.rs`, migrated by a
+compiled-in per-profile step — Python `uv run alembic upgrade head` when `alembic.ini` (or
+`migrations/env.py`) is present, Rust `sqlx migrate run` when `migrations/` and `sqlx` in
+`Cargo.toml` are present, otherwise `schema.sql` through `psql`. Catalogs are introspected into a
+deterministic snapshot of tables, columns (type, nullability, default, ordinal), primary/foreign/
+unique/check constraints, non-constraint indexes, enums and sequences; per-source mapping
+normalizes schema/table-prefix and ignore lists drop named objects. The target is diffed against
+the union of origins; target-only objects fail equality. The report (`result.parity_schema`)
+carries `computed`, `reason` when it could not run (DB binaries, migration or introspection
+unavailable), `equal` (true only when computed and zero differences), `counts`, bounded `objects[]`
+with differences and `truncated`. The job is `failed` when not equal or not computed.
+
+### `parity_behaviour`
+
+`input.parity.behaviour` is closed: `cases` (1..=100, ordered), optional `ignore_paths` (JSON
+Pointers), `compare_stderr` (default false), and `sides` keyed by every source in `input.sources`.
+A side is `{"kind": "cli"|"http", "workdir"?, "start": [argv...], "migrate"?: [argv...],
+"health"?: "/health", "env"?: {...}, "headers"?: {...}}`. Every `start` and `migrate` argv is
+validated against the compiled-in `runner::command` allowlist (never a shell). CLI cases add
+`args` to `start` and compare exit/stdout (and stderr when `compare_stderr`) with a 1 MiB capture
+cap. HTTP sides start against fresh throwaway PostgreSQL and Redis, poll the health path, and
+replay ordered requests (`{method?, path, headers?, body?}`), comparing status, an expected header
+subset and JSON body (`ignore_paths` applied). Expectations come from inline `expected_exit` /
+`expected_status` / `expected_headers` / `expected_stdout` / `expected_stderr` / `expected_body`
+or a relative `recording` JSON file (inline fields override the recording). Origin sides run
+first, target last. Every case is reported (`result.parity_behaviour.cases[]`, none dropped),
+differences and errors are bounded, and `equal` is true only when computed and every case matched.
+
+### Why `parity_perf` stays refused
+
+`rewrite_parity_qa` names schema and behaviour comparisons, not latency or throughput; no consumer
+asks for a perf comparison, and wall-clock timing on shared hardware is not a deterministic
+verdict. `parity_perf` is rejected at create with `400 unsupported_job_kind` and by domain
+validation.
 
 ## Code intelligence (2026-12-16)
 

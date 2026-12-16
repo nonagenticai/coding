@@ -112,12 +112,16 @@ journal remains the job index for `job_apply_files` revision snapshots.
 Run helpers submit a job against the current/named workspace and wait bounded to 45 s:
 
 `run_check`, `run_test`, `run_lint`, `run_build`, `run_format`, `run_lock`, `run_evaluate`,
-`run_scan`, `run_analyze`, `run_upgrade`, `run_report`.
+`run_scan`, `run_analyze`, `run_upgrade`, `run_report`, `run_parity`.
 
 `run_evaluate` sends `input.evaluate.changes`, `kind`, `profile` and a pinned
 `expected_revision`. `run_upgrade` sends `input.upgrade {apply?, packages?}`. `run_report`
 selects a report kind via `report` (or `kind`): `crate_map`, `sbom`, `image_scan`
 (`image` argument), `repo_tree`/`repo_file` (`read` argument), `scan` or `analyze`.
+`run_parity` submits `kind` `parity_schema` or `parity_behaviour` (also `parity_openapi`) with
+`sources` (or `source`/`workspace`), `parity`, and optional `schema`/`behaviour`/`target`
+arguments, then waits bounded to 45 s. `parity_perf` remains unsupported and is refused early
+with class `unsupported`.
 
 `job_apply_files` is the mutating-job write-back: it looks up the journal-recorded job snapshot,
 refuses a missing/mismatched snapshot with `stale_snapshot` (also when the result's

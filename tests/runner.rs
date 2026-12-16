@@ -5,6 +5,7 @@
 //! the exit-code rule end to end: a failing test is a *result* with `status: failed`, not a
 //! broken runner.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -93,9 +94,9 @@ impl Drop for WorkDir {
 async fn a_kind_without_a_plan_is_unsupported() {
     let work = WorkDir::new("unsupported");
     let mut cancel = Cancellation::new().expect("signal handler");
-    // `parity_schema` is a declared placeholder: no command plan, and no report branch either.
+    // `parity_perf` remains a declared placeholder: no command plan, and no report branch either.
     let result = exec::run_in(
-        &spec(JobKind::ParitySchema, Some(crate_source(false))),
+        &spec(JobKind::ParityPerf, Some(crate_source(false))),
         &mut cancel,
         work.source(),
     )
@@ -688,6 +689,8 @@ fn parity_spec(target: &str, routes: &[(&str, &str)]) -> coding::domain::ParityS
                 path: (*path).to_owned(),
             })
             .collect(),
+        schema: None,
+        behaviour: None,
     }
 }
 
@@ -769,6 +772,310 @@ async fn a_parity_job_without_its_documents_is_a_failed_check_not_a_crash() {
         report.errors[0].contains("openapi.json"),
         "{:?}",
         report.errors
+    );
+}
+
+// ── parity_schema / parity_behaviour ───────────────────────────────────────────────────────
+
+fn cli_side(start: &[&str]) -> coding::domain::ParityBehaviourSide {
+    coding::domain::ParityBehaviourSide {
+        kind: coding::domain::ParitySideKind::Cli,
+        workdir: None,
+        start: start.iter().map(|arg| (*arg).to_owned()).collect(),
+        migrate: None,
+        health: None,
+        env: BTreeMap::new(),
+        headers: BTreeMap::new(),
+    }
+}
+
+fn http_side(start: &[&str]) -> coding::domain::ParityBehaviourSide {
+    coding::domain::ParityBehaviourSide {
+        kind: coding::domain::ParitySideKind::Http,
+        workdir: None,
+        start: start.iter().map(|arg| (*arg).to_owned()).collect(),
+        migrate: None,
+        health: None,
+        env: BTreeMap::new(),
+        headers: BTreeMap::new(),
+    }
+}
+
+fn cli_case_ok() -> coding::domain::ParityBehaviourCase {
+    coding::domain::ParityBehaviourCase {
+        name: "ok".to_owned(),
+        args: vec!["ok".to_owned()],
+        request: None,
+        expected_exit: Some(0),
+        expected_status: None,
+        expected_headers: BTreeMap::new(),
+        expected_stdout: Some("{\"ok\": true}\n".to_owned()),
+        expected_stderr: None,
+        expected_body: None,
+        recording: None,
+    }
+}
+
+fn cli_script(ok: bool) -> Source {
+    let payload = if ok { "true" } else { "false" };
+    let text = format!(
+        "import json, sys\nif sys.argv[1:] == ['ok']:\n    print(json.dumps({{'ok': {payload}}}))\n"
+    );
+    inline_source(&[("cli.py", text.as_str())])
+}
+
+fn behaviour_parity(
+    sides: BTreeMap<String, coding::domain::ParityBehaviourSide>,
+    cases: Vec<coding::domain::ParityBehaviourCase>,
+) -> coding::domain::ParitySpec {
+    coding::domain::ParitySpec {
+        target: "target".to_owned(),
+        routes: Vec::new(),
+        schema: None,
+        behaviour: Some(coding::domain::ParityBehaviourSpec {
+            cases,
+            ignore_paths: Vec::new(),
+            compare_stderr: false,
+            sides,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn a_parity_behaviour_cli_job_replays_ordered_cases_on_both_sides() {
+    let work = WorkDir::new("parity-behaviour-cli");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let mut runner_spec = sources_spec(
+        JobKind::ParityBehaviour,
+        &[
+            ("target", Profile::Rust, cli_script(true)),
+            ("source-1", Profile::Python, cli_script(true)),
+        ],
+    );
+    let mut sides = BTreeMap::new();
+    sides.insert("target".to_owned(), cli_side(&["python3", "cli.py"]));
+    sides.insert("source-1".to_owned(), cli_side(&["python3", "cli.py"]));
+    runner_spec.input.parity = Some(behaviour_parity(sides, vec![cli_case_ok()]));
+
+    let result = exec::run_in(&runner_spec, &mut cancel, work.source()).await;
+
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result
+        .parity_behaviour
+        .expect("a behaviour result carries its report");
+    assert!(report.computed);
+    assert!(report.equal);
+    assert_eq!(report.counts.cases, 1);
+    assert_eq!(report.counts.equal, 1);
+    assert_eq!(report.cases.len(), 1);
+    assert_eq!(report.cases[0].sides.len(), 2);
+}
+
+#[tokio::test]
+async fn a_parity_behaviour_difference_fails_and_names_the_side() {
+    let work = WorkDir::new("parity-behaviour-differ");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let mut runner_spec = sources_spec(
+        JobKind::ParityBehaviour,
+        &[
+            ("target", Profile::Rust, cli_script(false)),
+            ("source-1", Profile::Python, cli_script(true)),
+        ],
+    );
+    let mut sides = BTreeMap::new();
+    sides.insert("target".to_owned(), cli_side(&["python3", "cli.py"]));
+    sides.insert("source-1".to_owned(), cli_side(&["python3", "cli.py"]));
+    runner_spec.input.parity = Some(behaviour_parity(sides, vec![cli_case_ok()]));
+
+    let result = exec::run_in(&runner_spec, &mut cancel, work.source()).await;
+
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let report = result.parity_behaviour.expect("report");
+    assert!(report.computed);
+    assert!(!report.equal);
+    assert_eq!(report.counts.differ, 1);
+    let case = &report.cases[0];
+    assert_eq!(case.status, coding::parity_behaviour::CaseStatus::Differ);
+    assert_eq!(case.differences[0].source, "target");
+    assert_eq!(case.differences[0].pointer, "/stdout");
+}
+
+#[tokio::test]
+async fn a_parity_behaviour_http_job_replays_requests_against_fresh_tossables() {
+    if !coding::runner::postgres::available() || !coding::runner::redis::available() {
+        return;
+    }
+    let script = r#"import http.server, json, os
+count = 0
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        global count
+        if self.path == "/health":
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        count += 1
+        body = json.dumps({"count": count, "path": self.path, "db": bool(os.environ.get("DATABASE_URL")), "port": os.environ.get("PORT")}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+"#;
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    let case = |name: &str, path: &str, count: u64| coding::domain::ParityBehaviourCase {
+        name: name.to_owned(),
+        args: Vec::new(),
+        request: Some(coding::domain::ParityBehaviourRequest {
+            method: "GET".to_owned(),
+            path: path.to_owned(),
+            headers: BTreeMap::new(),
+            body: None,
+        }),
+        expected_exit: None,
+        expected_status: Some(200),
+        expected_headers: headers.clone(),
+        expected_stdout: None,
+        expected_stderr: None,
+        expected_body: Some(serde_json::json!({
+            "count": count,
+            "path": path,
+            "db": true,
+            "port": "ignored"
+        })),
+        recording: None,
+    };
+    let work = WorkDir::new("parity-behaviour-http");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let mut runner_spec = sources_spec(
+        JobKind::ParityBehaviour,
+        &[
+            (
+                "target",
+                Profile::Rust,
+                inline_source(&[("server.py", script)]),
+            ),
+            (
+                "source-1",
+                Profile::Python,
+                inline_source(&[("server.py", script)]),
+            ),
+        ],
+    );
+    let mut sides = BTreeMap::new();
+    sides.insert("target".to_owned(), http_side(&["python3", "server.py"]));
+    sides.insert("source-1".to_owned(), http_side(&["python3", "server.py"]));
+    runner_spec.input.parity = Some(coding::domain::ParitySpec {
+        target: "target".to_owned(),
+        routes: Vec::new(),
+        schema: None,
+        behaviour: Some(coding::domain::ParityBehaviourSpec {
+            cases: vec![case("first", "/a", 1), case("second", "/b", 2)],
+            ignore_paths: vec!["/port".to_owned()],
+            compare_stderr: false,
+            sides,
+        }),
+    });
+
+    let result = exec::run_in(&runner_spec, &mut cancel, work.source()).await;
+
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.parity_behaviour.expect("report");
+    assert!(report.computed);
+    assert!(report.equal, "{report:?}");
+    assert_eq!(report.counts.cases, 2);
+}
+
+const SCHEMA_SQL: &str = "CREATE TABLE users (id integer PRIMARY KEY, email text NOT NULL UNIQUE);\n\
+CREATE TABLE posts (id serial PRIMARY KEY, user_id integer REFERENCES users(id), title text);\n\
+CREATE INDEX posts_user_idx ON posts (user_id);\n\
+CREATE TYPE role AS ENUM ('admin', 'member');\n";
+
+fn schema_parity() -> coding::domain::ParitySpec {
+    coding::domain::ParitySpec {
+        target: "target".to_owned(),
+        routes: Vec::new(),
+        schema: None,
+        behaviour: None,
+    }
+}
+
+#[tokio::test]
+async fn a_parity_schema_job_introspects_and_diffs_two_fresh_databases() {
+    if !coding::runner::postgres::available() || !coding::runner::postgres::binary("psql").is_file()
+    {
+        return;
+    }
+    let work = WorkDir::new("parity-schema-equal");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let mut runner_spec = sources_spec(
+        JobKind::ParitySchema,
+        &[
+            (
+                "target",
+                Profile::Rust,
+                inline_source(&[("schema.sql", SCHEMA_SQL)]),
+            ),
+            (
+                "source-1",
+                Profile::Python,
+                inline_source(&[("schema.sql", SCHEMA_SQL)]),
+            ),
+        ],
+    );
+    runner_spec.input.parity = Some(schema_parity());
+
+    let result = exec::run_in(&runner_spec, &mut cancel, work.source()).await;
+
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result
+        .parity_schema
+        .expect("a schema result carries its report");
+    assert!(report.computed, "{report:?}");
+    assert!(report.equal, "{report:?}");
+    assert_eq!(report.counts.objects, 4);
+
+    // A differing column type fails the comparison and names the object.
+    let work = WorkDir::new("parity-schema-differ");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let other = SCHEMA_SQL.replace("email text NOT NULL", "email varchar(255) NOT NULL");
+    let mut runner_spec = sources_spec(
+        JobKind::ParitySchema,
+        &[
+            (
+                "target",
+                Profile::Rust,
+                inline_source(&[("schema.sql", other.as_str())]),
+            ),
+            (
+                "source-1",
+                Profile::Python,
+                inline_source(&[("schema.sql", SCHEMA_SQL)]),
+            ),
+        ],
+    );
+    runner_spec.input.parity = Some(schema_parity());
+    let result = exec::run_in(&runner_spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let report = result.parity_schema.expect("report");
+    assert!(report.computed, "{report:?}");
+    assert!(!report.equal);
+    assert!(report.counts.differ >= 1, "{report:?}");
+    assert!(
+        report
+            .objects
+            .iter()
+            .any(|object| object.name == "public.users"
+                && object
+                    .differences
+                    .iter()
+                    .any(|diff| diff.pointer.contains("data_type"))),
+        "{report:?}"
     );
 }
 

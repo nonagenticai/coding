@@ -77,6 +77,12 @@ impl Cancellation {
             () = std::future::ready(()) => false,
         }
     }
+
+    /// Wait until SIGTERM arrives. Used by the in-process parity steps to select on cancel
+    /// alongside a child or service wait without firing when no signal has arrived.
+    pub async fn cancelled(&mut self) {
+        let _ = self.signal.recv().await;
+    }
 }
 
 /// Why a child stopped.
@@ -241,6 +247,8 @@ pub async fn run_in_with(
         if !matches!(
             spec.kind,
             JobKind::ParityOpenapi
+                | JobKind::ParitySchema
+                | JobKind::ParityBehaviour
                 | JobKind::Scan
                 | JobKind::Analyze
                 | JobKind::CrateMap
@@ -341,6 +349,34 @@ pub async fn run_in_with(
             .map(|unit| (unit.name.unwrap_or("src").to_owned(), unit_plan_dir(unit)))
             .collect();
         return crate::parity::execute(&spec.input, &pairs, deadline, cancel, result).await;
+    }
+
+    // `parity_schema` and `parity_behaviour` also run in-process on the materialised trees, with
+    // no command plan: each side gets fresh tossables from the throwaway helpers, and the
+    // comparison modules own every compiled-in/allowlisted step and its bounds.
+    if matches!(spec.kind, JobKind::ParitySchema | JobKind::ParityBehaviour) {
+        let sides: Vec<crate::parity_schema::Side> = units
+            .iter()
+            .map(|unit| crate::parity_schema::Side {
+                name: unit.name.unwrap_or("src").to_owned(),
+                profile: unit.profile,
+                dir: unit_plan_dir(unit),
+            })
+            .collect();
+        return if spec.kind == JobKind::ParitySchema {
+            crate::parity_schema::execute(&spec.input, &sides, work_dir, deadline, cancel, result)
+                .await
+        } else {
+            crate::parity_behaviour::execute(
+                &spec.input,
+                &sides,
+                work_dir,
+                deadline,
+                cancel,
+                result,
+            )
+            .await
+        };
     }
 
     // `image_scan` names a registry reference and carries no source tree at all, so the report

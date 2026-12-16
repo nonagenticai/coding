@@ -55,18 +55,14 @@ pub async fn create_job(
         return AppError::BadRequest("timeout_seconds must be between 1 and 86400".into())
             .into_response();
     }
-    if matches!(
-        req.kind,
-        JobKind::ParitySchema | JobKind::ParityBehaviour | JobKind::ParityPerf
-    ) {
+    if req.kind == JobKind::ParityPerf {
         return AppError::coded(
             StatusCode::BAD_REQUEST,
             "unsupported_job_kind",
-            format!(
-                "kind {} is not implemented: parity_openapi is the only parity kind this \
-                 service runs",
-                req.kind.as_str()
-            ),
+            "kind parity_perf is not implemented: no consumer requests a latency/throughput \
+             comparison and shared-hardware timing is not a deterministic parity verdict; \
+             parity_openapi, parity_schema and parity_behaviour are the supported parity kinds"
+                .to_owned(),
         )
         .into_response();
     }

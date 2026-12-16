@@ -17,6 +17,8 @@ pub mod intelligence;
 pub mod limits;
 pub mod mcp;
 pub mod parity;
+pub mod parity_behaviour;
+pub mod parity_schema;
 pub mod read;
 pub mod repo_create;
 pub mod routes;
