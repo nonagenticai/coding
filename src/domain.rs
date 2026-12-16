@@ -779,6 +779,51 @@ pub struct ParitySpec {
     /// The `parity_behaviour` contract: ordered replay cases and per-source side configs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behaviour: Option<ParityBehaviourSpec>,
+    /// `parity_openapi` only: prefix rewrites applied to origin route paths before matching the
+    /// target, e.g. `{"/api": "/v2/api"}`. Longest matching prefix wins.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub path_prefix_map: BTreeMap<String, String>,
+    /// `parity_openapi` only: ignored route rules (path/operation patterns).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "ignore",
+        alias = "openapi_ignore"
+    )]
+    pub ignore_routes: Vec<ParityIgnoreRule>,
+    /// `parity_openapi` only: how security requirements are compared; default `ignore`.
+    #[serde(default)]
+    pub auth: ParityAuthMode,
+    /// `parity_openapi` only: per-source document path override (default `openapi.json`).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        alias = "documents",
+        alias = "openapi_paths"
+    )]
+    pub document_paths: BTreeMap<String, String>,
+}
+
+/// How `parity_openapi` compares operation security requirements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ParityAuthMode {
+    /// Security requirements are annotations and do not affect the comparison.
+    #[default]
+    Ignore,
+    /// Security requirements (and the document-level default) are compared verbatim.
+    Require,
+}
+
+/// One `parity_openapi` ignore rule: a path pattern and an optional operation method.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParityIgnoreRule {
+    /// HTTP method to ignore (`GET`, `POST`, ...); any method when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Path literal or `*`/`?` wildcard pattern matched against the OpenAPI path.
+    pub path: String,
 }
 
 /// The `parity_schema` contract: optional per-source normalization applied to each snapshot.
@@ -821,6 +866,62 @@ pub struct ParityBehaviourSpec {
     pub compare_stderr: bool,
     /// Per-source side configuration, keyed by every named source in `input.sources`.
     pub sides: BTreeMap<String, ParityBehaviourSide>,
+    /// Recorded/upstream request paths mapped to local side paths. Exact or longest-prefix
+    /// match; a side's own `route_map` overrides this map for that side.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub route_map: BTreeMap<String, String>,
+    /// Stubbed upstream responses served on a local loopback server for the target side.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "stubs")]
+    pub upstream_stubs: Vec<ParityUpstreamStub>,
+    /// Capture origin-side outputs into recordings that the target side compares against.
+    #[serde(default)]
+    pub record: bool,
+    /// Seconds an HTTP side may take to answer its health path; default 60.
+    #[serde(default = "default_startup_timeout")]
+    pub startup_timeout: u64,
+    /// Seconds one migration command may run; default 300.
+    #[serde(default = "default_migrate_timeout")]
+    pub migrate_timeout: u64,
+}
+
+/// Default health-wait bound for a `parity_behaviour` HTTP side, in seconds.
+pub const DEFAULT_PARITY_STARTUP_TIMEOUT: u64 = 60;
+/// Default migration-command bound for a `parity_behaviour` side, in seconds.
+pub const DEFAULT_PARITY_MIGRATE_TIMEOUT: u64 = 300;
+
+fn default_startup_timeout() -> u64 {
+    DEFAULT_PARITY_STARTUP_TIMEOUT
+}
+
+fn default_migrate_timeout() -> u64 {
+    DEFAULT_PARITY_MIGRATE_TIMEOUT
+}
+
+/// One stubbed upstream response served locally for a `parity_behaviour` target side.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParityUpstreamStub {
+    /// HTTP method matched on the stub server; default `GET`.
+    #[serde(default = "default_parity_method")]
+    pub method: String,
+    /// Request path matched on the stub server.
+    pub path: String,
+    /// Response status; default 200.
+    #[serde(default = "default_stub_status")]
+    pub status: u16,
+    /// Response headers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// JSON response body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Value>,
+    /// Env var injected into the target side with the stub server base URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+}
+
+fn default_stub_status() -> u16 {
+    200
 }
 
 /// How one `parity_behaviour` side is driven.
@@ -858,6 +959,9 @@ pub struct ParityBehaviourSide {
     /// [`MAX_PARITY_SIDE_HEADERS`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// Per-side route map overriding `input.parity.behaviour.route_map` for this side.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub route_map: BTreeMap<String, String>,
 }
 
 /// One ordered `parity_behaviour` case.
@@ -920,6 +1024,12 @@ pub const MAX_PARITY_SIDE_ENV: usize = 32;
 pub const MAX_PARITY_SIDE_HEADERS: usize = 32;
 /// Bounds on the `parity_schema` contract.
 pub const MAX_PARITY_SCHEMA_IGNORE: usize = 256;
+/// Bounds on the `parity_openapi` ignore and prefix rules.
+const MAX_PARITY_OPENAPI_RULES: usize = 256;
+const MAX_PARITY_PREFIX_MAP: usize = 128;
+/// Bounds on the `parity_behaviour` route maps and upstream stubs.
+const MAX_PARITY_ROUTE_MAP: usize = 128;
+const MAX_PARITY_UPSTREAM_STUBS: usize = 64;
 
 fn default_parity_method() -> String {
     "GET".to_owned()
@@ -995,6 +1105,74 @@ fn validate_parity_target(
     Ok(())
 }
 
+/// OpenAPI-only fields must not be set on the schema or behaviour contracts.
+fn reject_openapi_fields(parity: &ParitySpec, kind: JobKind) -> Result<(), InputError> {
+    if !parity.path_prefix_map.is_empty()
+        || !parity.ignore_routes.is_empty()
+        || parity.auth != ParityAuthMode::Ignore
+        || !parity.document_paths.is_empty()
+    {
+        return Err(InputError::new(format!(
+            "kind {} must not set input.parity.path_prefix_map, ignore_routes, auth or \
+             document_paths; only parity_openapi reads them",
+            kind.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Validate one OpenAPI path literal or wildcard pattern.
+fn validate_openapi_path_value(
+    field: &str,
+    path: &str,
+    wildcards: bool,
+    max: usize,
+) -> Result<(), InputError> {
+    let valid = path.starts_with('/')
+        && path.len() <= max
+        && !path.chars().any(char::is_control)
+        && !path.chars().any(char::is_whitespace)
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'.' | b'_' | b'-' | b'{' | b'}')
+                || (wildcards && matches!(b, b'*' | b'?'))
+        });
+    if valid {
+        return Ok(());
+    }
+    Err(InputError::new(format!(
+        "{field} {path:?} must start '/', be 1..={max} bytes of path characters{}",
+        if wildcards {
+            " (and * ? wildcards)"
+        } else {
+            ""
+        }
+    )))
+}
+
+/// Validate one behaviour route map: keys/values are request paths.
+fn validate_route_map(field: &str, map: &BTreeMap<String, String>) -> Result<(), InputError> {
+    if map.len() > MAX_PARITY_ROUTE_MAP {
+        return Err(InputError::new(format!(
+            "{field} carries {} entries, over the {MAX_PARITY_ROUTE_MAP}-entry cap",
+            map.len()
+        )));
+    }
+    for (from, to) in map {
+        validate_http_path(&format!("{field} key"), from, 1024)?;
+        validate_http_path(&format!("{field}[{from:?}]"), to, 1024)?;
+    }
+    Ok(())
+}
+
+/// The allowed HTTP methods named by stub and ignore rules.
+fn valid_http_method_name(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE"
+    )
+}
+
 /// The `parity_openapi` contract: its target plus its optional named routes.
 fn validate_parity_openapi(parity: &ParitySpec, sources: &[NamedSource]) -> Result<(), InputError> {
     validate_parity_target(parity, sources, JobKind::ParityOpenapi)?;
@@ -1003,6 +1181,60 @@ fn validate_parity_openapi(parity: &ParitySpec, sources: &[NamedSource]) -> Resu
             "kind parity_openapi must not set input.parity.schema or input.parity.behaviour; \
              only parity_schema and parity_behaviour set them",
         ));
+    }
+    if parity.path_prefix_map.len() > MAX_PARITY_PREFIX_MAP {
+        return Err(InputError::new(format!(
+            "input.parity.path_prefix_map carries {} entries, over the \
+             {MAX_PARITY_PREFIX_MAP}-entry cap",
+            parity.path_prefix_map.len()
+        )));
+    }
+    for (from, to) in &parity.path_prefix_map {
+        validate_openapi_path_value(
+            "input.parity.path_prefix_map key",
+            from,
+            false,
+            MAX_PARITY_PATH_BYTES,
+        )?;
+        validate_openapi_path_value(
+            &format!("input.parity.path_prefix_map[{from:?}]"),
+            to,
+            false,
+            MAX_PARITY_PATH_BYTES,
+        )?;
+    }
+    if parity.ignore_routes.len() > MAX_PARITY_OPENAPI_RULES {
+        return Err(InputError::new(format!(
+            "input.parity.ignore_routes carries {} entries, over the \
+             {MAX_PARITY_OPENAPI_RULES}-entry cap",
+            parity.ignore_routes.len()
+        )));
+    }
+    for rule in &parity.ignore_routes {
+        if let Some(method) = &rule.method
+            && !valid_http_method_name(method)
+        {
+            return Err(InputError::new(format!(
+                "input.parity.ignore_routes method {method:?} must be GET, POST, PUT, PATCH, \
+                 DELETE, HEAD, OPTIONS or TRACE"
+            )));
+        }
+        validate_openapi_path_value(
+            "input.parity.ignore_routes path",
+            &rule.path,
+            true,
+            MAX_PARITY_PATH_BYTES,
+        )?;
+    }
+    for (source, path) in &parity.document_paths {
+        if !sources.iter().any(|named| named.name == *source) {
+            return Err(InputError::new(format!(
+                "input.parity.document_paths names no source {source:?} in input.sources"
+            )));
+        }
+        crate::workspace::validate_path(path).map_err(|error| {
+            InputError::new(format!("input.parity.document_paths.{source}: {error}"))
+        })?;
     }
     if parity.routes.len() > MAX_PARITY_ROUTES {
         return Err(InputError::new(format!(
@@ -1047,6 +1279,7 @@ fn validate_parity_schema(
     sources: &[NamedSource],
 ) -> Result<(), InputError> {
     validate_parity_target(parity, sources, JobKind::ParitySchema)?;
+    reject_openapi_fields(parity, JobKind::ParitySchema)?;
     if !parity.routes.is_empty() {
         return Err(InputError::new(
             "kind parity_schema must not set input.parity.routes; only parity_openapi reads routes",
@@ -1192,6 +1425,61 @@ fn validate_parity_behaviour(
     sources: &[NamedSource],
 ) -> Result<(), InputError> {
     validate_parity_target(parity, sources, JobKind::ParityBehaviour)?;
+    reject_openapi_fields(parity, JobKind::ParityBehaviour)?;
+    let max_timeout = crate::runner::spec::MAX_DEADLINE_SECONDS;
+    for (field, value) in [
+        ("startup_timeout", behaviour.startup_timeout),
+        ("migrate_timeout", behaviour.migrate_timeout),
+    ] {
+        if value == 0 || value > max_timeout {
+            return Err(InputError::new(format!(
+                "input.parity.behaviour.{field} must be between 1 and {max_timeout} seconds"
+            )));
+        }
+    }
+    validate_route_map("input.parity.behaviour.route_map", &behaviour.route_map)?;
+    if behaviour.upstream_stubs.len() > MAX_PARITY_UPSTREAM_STUBS {
+        return Err(InputError::new(format!(
+            "input.parity.behaviour.upstream_stubs carries {} entries, over the \
+             {MAX_PARITY_UPSTREAM_STUBS}-entry cap",
+            behaviour.upstream_stubs.len()
+        )));
+    }
+    for (index, stub) in behaviour.upstream_stubs.iter().enumerate() {
+        let field = format!("input.parity.behaviour.upstream_stubs[{index}]");
+        if !valid_http_method_name(&stub.method) {
+            return Err(InputError::new(format!(
+                "{field}.method {:?} must be GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS or TRACE",
+                stub.method
+            )));
+        }
+        validate_http_path(&format!("{field}.path"), &stub.path, 1024)?;
+        if !(100..=599).contains(&stub.status) {
+            return Err(InputError::new(format!(
+                "{field}.status {} must be an HTTP status 100..=599",
+                stub.status
+            )));
+        }
+        validate_headers(&format!("{field}.headers"), &stub.headers)?;
+        if let Some(env) = &stub.env
+            && !valid_env_key(env)
+        {
+            return Err(InputError::new(format!(
+                "{field}.env {env:?} must match [A-Za-z_][A-Za-z0-9_]* up to 128 bytes"
+            )));
+        }
+        if let Some(body) = &stub.body {
+            let too_large = match serde_json::to_vec(body) {
+                Ok(bytes) => bytes.len() > 1024 * 1024,
+                Err(_) => false,
+            };
+            if too_large {
+                return Err(InputError::new(format!(
+                    "{field}.body must serialise to at most 1 MiB of JSON"
+                )));
+            }
+        }
+    }
     if !parity.routes.is_empty() {
         return Err(InputError::new(
             "kind parity_behaviour must not set input.parity.routes; only parity_openapi reads \
@@ -1294,6 +1582,7 @@ fn validate_parity_behaviour(
                 )));
             }
         }
+        validate_route_map(&format!("{field}.route_map"), &side.route_map)?;
         if side.kind == ParitySideKind::Http {
             if let Some(health) = &side.health {
                 validate_http_path(&format!("{field}.health"), health, 512)?;
@@ -1354,7 +1643,8 @@ fn validate_parity_behaviour(
                         case.name
                     )));
                 }
-                if case.expected_exit.is_none()
+                if !behaviour.record
+                    && case.expected_exit.is_none()
                     && case.expected_stdout.is_none()
                     && case.expected_stderr.is_none()
                     && case.recording.is_none()
@@ -1423,7 +1713,8 @@ fn validate_parity_behaviour(
                     &format!("case {:?} expected_headers", case.name),
                     &case.expected_headers,
                 )?;
-                if case.expected_status.is_none()
+                if !behaviour.record
+                    && case.expected_status.is_none()
                     && case.expected_body.is_none()
                     && case.expected_headers.is_empty()
                     && case.recording.is_none()
@@ -4155,6 +4446,10 @@ mod tests {
             routes,
             schema: None,
             behaviour: None,
+            path_prefix_map: std::collections::BTreeMap::new(),
+            ignore_routes: Vec::new(),
+            auth: ParityAuthMode::Ignore,
+            document_paths: std::collections::BTreeMap::new(),
         }
     }
 
@@ -4658,6 +4953,10 @@ mod tests {
             routes: Vec::new(),
             schema: Some(schema),
             behaviour: None,
+            path_prefix_map: std::collections::BTreeMap::new(),
+            ignore_routes: Vec::new(),
+            auth: ParityAuthMode::Ignore,
+            document_paths: std::collections::BTreeMap::new(),
         }
     }
 
@@ -4760,6 +5059,7 @@ mod tests {
             health: None,
             env: std::collections::BTreeMap::new(),
             headers: std::collections::BTreeMap::new(),
+            route_map: std::collections::BTreeMap::new(),
         }
     }
 
@@ -4789,6 +5089,11 @@ mod tests {
             ignore_paths: Vec::new(),
             compare_stderr: false,
             sides,
+            route_map: std::collections::BTreeMap::new(),
+            upstream_stubs: Vec::new(),
+            record: false,
+            startup_timeout: DEFAULT_PARITY_STARTUP_TIMEOUT,
+            migrate_timeout: DEFAULT_PARITY_MIGRATE_TIMEOUT,
         }
     }
 
@@ -4798,6 +5103,10 @@ mod tests {
             routes: Vec::new(),
             schema: None,
             behaviour: Some(behaviour),
+            path_prefix_map: std::collections::BTreeMap::new(),
+            ignore_routes: Vec::new(),
+            auth: ParityAuthMode::Ignore,
+            document_paths: std::collections::BTreeMap::new(),
         }
     }
 
@@ -4910,6 +5219,10 @@ mod tests {
                 routes: Vec::new(),
                 schema: None,
                 behaviour: None,
+                path_prefix_map: std::collections::BTreeMap::new(),
+                ignore_routes: Vec::new(),
+                auth: ParityAuthMode::Ignore,
+                document_paths: std::collections::BTreeMap::new(),
             }),
             origin_and_target(),
         );
