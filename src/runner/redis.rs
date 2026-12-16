@@ -46,6 +46,20 @@ pub fn available() -> bool {
     std::env::split_paths(&path).any(|dir| dir.join("redis-server").is_file())
 }
 
+/// Pick a currently free loopback TCP port for an ephemeral throwaway server.
+///
+/// # Errors
+///
+/// A `String` naming the OS error when no loopback socket can be bound.
+pub fn free_port() -> Result<u16, String> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|err| format!("could not reserve a free port: {err}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|err| format!("could not read the reserved port: {err}"))?;
+    Ok(addr.port())
+}
+
 /// A Redis the environment already provides, which this process must **use instead of starting a
 /// second one**.
 ///
@@ -83,6 +97,12 @@ pub fn port_of(url: &str) -> Option<u16> {
     authority.rsplit_once(':')?.1.parse().ok()
 }
 
+/// The URL a Redis on `port` is addressed by. A helper so the spelling is testable without a
+/// running server.
+fn url_for_port(port: u16) -> String {
+    format!("redis://127.0.0.1:{port}/")
+}
+
 /// A running Redis, stopped when this value is dropped.
 pub struct ThrowawayRedis {
     port: u16,
@@ -93,13 +113,9 @@ pub struct ThrowawayRedis {
 }
 
 impl ThrowawayRedis {
-    /// The URL a test harness should use.
+    /// The URL a test harness should use. It names the port this server actually listens on.
     pub fn url(&self) -> String {
-        if self.port == PRIVATE_PORT {
-            PRIVATE_DSN.to_owned()
-        } else {
-            DSN.to_owned()
-        }
+        url_for_port(self.port)
     }
 
     /// The child's pid, for diagnostics only.
@@ -190,6 +206,29 @@ pub async fn start(scratch: &Path, port: u16) -> Result<ThrowawayRedis, String> 
     Ok(redis)
 }
 
+/// Start a throwaway Redis on an ephemeral loopback port.
+///
+/// Used where a server must not collide with the job's own Redis on [`PORT`] — the parity
+/// harness runs inside a Pod whose outer job Redis already owns 6379.
+///
+/// # Errors
+///
+/// A `String` naming the last failure when every attempt failed.
+pub async fn start_ephemeral(scratch: &Path) -> Result<ThrowawayRedis, String> {
+    const ATTEMPTS: usize = 5;
+    let mut last_error = String::new();
+    for _ in 0..ATTEMPTS {
+        let port = free_port()?;
+        match start(scratch, port).await {
+            Ok(redis) => return Ok(redis),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(format!(
+        "could not start an ephemeral Redis after {ATTEMPTS} attempts: {last_error}"
+    ))
+}
+
 /// Whether the server on `port` is accepting connections right now. Used just before a plan runs,
 /// so a "Connection refused" from a test can be told apart from a server that stopped.
 pub async fn accepting_connections(port: u16) -> bool {
@@ -235,6 +274,12 @@ mod tests {
         // The constants, never a handle: a handle's Drop stops whatever server its dir names.
         assert_eq!(DSN, "redis://127.0.0.1:6379/");
         assert_eq!(PRIVATE_DSN, "redis://127.0.0.1:6380/");
+    }
+
+    #[test]
+    fn the_url_names_an_ephemeral_port_too() {
+        assert_eq!(url_for_port(16_379), "redis://127.0.0.1:16379/");
+        assert!(free_port().unwrap() > 0);
     }
 
     #[test]

@@ -88,7 +88,7 @@ The tree decides the toolchain; there is no language-specific job kind.
 | profile | detected by | the `check` plan |
 |---|---|---|
 | `rust` | `Cargo.toml` + `Cargo.lock` | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked` |
-| `python` | `pyproject.toml` + `uv.lock` | `uv lock --check`, `uv sync --all-extras --locked`, `ruff check`, `ruff format --check`, `ty check src`, `pytest -v --tb=short` |
+| `python` | `pyproject.toml` | `uv lock --check`, `uv sync --all-extras --locked`, `ruff check`, `ruff format --check`, `ty check src`, `pytest -v --tb=short` |
 | `js` | `package.json` or `tsconfig.json` | lockfile-selected bun/npm/pnpm install, `<pm> run lint`, `<pm> test` (bun emits JUnit), `<pm> run build` |
 | `go` | `go.mod` | `gofmt -l .`, `go vet ./...`, `go test -json ./...` (JSON parsed), `go build ./...` |
 | `c` | `CMakeLists.txt` or `Makefile` | `clang-format --dry-run --Werror`, `cmake` configure/build + `ctest` (JUnit) or `make` + `make test` |
@@ -96,10 +96,13 @@ The tree decides the toolchain; there is no language-specific job kind.
 | `csharp` | a root `.sln` or `.csproj` | `dotnet format --verify-no-changes`, `dotnet build`, `dotnet test` (TRX report or console summary) |
 
 Coverage (`options.coverage`) has a compiled-in plan and parser for every profile — Rust
-`cargo llvm-cov`, Python pytest-cov, Go `go test -coverprofile`, JS bun lcov, C `gcovr --xml`,
-Java JaCoCo XML (Maven plugin coordinates or Gradle `jacocoTestReport`) and C# coverlet
+`cargo llvm-cov`, Python `uv run --with pytest-cov` (injected unpinned so a project pin cannot
+conflict), Go `go test -coverprofile`, JS bun lcov, C `gcovr --xml`, Java JaCoCo XML (Maven
+plugin coordinates or Gradle `gradle --no-daemon --init-script .coding-jacoco.init.gradle test
+jacocoTestReport`, where the runner-owned init script enables the XML report) and C# coverlet
 `XPlat Code Coverage` Cobertura XML. `options.list_tests` is bounded for Rust, Python, Go, C
-(`ctest -N`) and C# (`dotnet test --list-tests`); JS and Java answer `unsupported`. `format`
+(`ctest -N`; a Makefile-only C tree answers `unsupported` at run) and C# (`dotnet test
+--list-tests`); JS and Java answer `unsupported`. `format`
 covers all profiles (Java runs `google-java-format --replace`, C# `dotnet format`); `lock` covers
 Rust, Python, JS and Go.
 

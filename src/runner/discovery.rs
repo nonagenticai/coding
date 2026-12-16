@@ -174,20 +174,43 @@ pub fn parse_ctest_list(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parse `dotnet test --list-tests`: one fully qualified name per line after the header.
+/// Parse `dotnet test --list-tests`: one fully qualified name per line after the
+/// `The following Tests are available:` header.
+///
+/// Parameterized test names contain spaces (`Demo.Tests.Calc.Adds(x: 1)`), so whitespace is
+/// never a rejection criterion: lines are trimmed, known banner/summary noise is skipped, and a
+/// remaining line is kept when it looks like a qualified test name (it contains a dot and is not
+/// a header ending in `:`).
 #[must_use]
 pub fn parse_dotnet_list_tests(stdout: &str) -> Vec<String> {
-    stdout
+    let after_header = stdout
+        .split_once("The following Tests are available:")
+        .map_or(stdout, |(_, rest)| rest);
+    after_header
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .filter(|line| {
-            line.contains('.')
-                && !line.contains(' ')
-                && !line.starts_with("Test run for")
+            !line.starts_with("Test run for")
                 && !line.starts_with("Microsoft")
-                && !line.ends_with(':')
+                && !line.starts_with("Copyright")
+                && !line.starts_with("A total of")
+                && !line.starts_with("Passed!")
+                && !line.starts_with("Failed!")
+                && !line.starts_with("Skipped!")
+                && !line.starts_with("Total tests")
+                && !line.starts_with("Test Run")
+                && !line.starts_with("Starting test execution")
+                && !line.starts_with("Test Execution Command Line")
+                && !line.starts_with("VSTest")
+                && !line.starts_with("Build succeeded")
+                && !line.starts_with("Build FAILED")
+                && !line.starts_with("Determining")
+                && !line.starts_with("Restored")
+                && !line.starts_with("MSBuild")
+                && !line.starts_with("The following Tests are available:")
         })
+        .filter(|line| line.contains('.') && !line.ends_with(':'))
         .map(str::to_owned)
         .collect()
 }
@@ -236,11 +259,18 @@ mod tests {
                      Total Tests: 2\n";
         assert_eq!(parse_ctest_list(ctest), vec!["adds", "subtracts"]);
         let dotnet = "Test run for /app/bin/Debug/Demo.dll (.NETCoreApp,Version=v8.0)\n\
+                      Microsoft (R) Test Execution Command Line Tool Version 17.8.0\n\
                       The following Tests are available:\n  Demo.Tests.Calc.Adds\n\
-                      Demo.Tests.Calc.Subs\n";
+                      Demo.Tests.Calc.Subs[1]\n\
+                      Demo.Tests.Calc.Adds(x: 1, y: 2)\n\
+                      A total of 3 tests were run\n";
         assert_eq!(
             parse_dotnet_list_tests(dotnet),
-            vec!["Demo.Tests.Calc.Adds", "Demo.Tests.Calc.Subs"]
+            vec![
+                "Demo.Tests.Calc.Adds",
+                "Demo.Tests.Calc.Subs[1]",
+                "Demo.Tests.Calc.Adds(x: 1, y: 2)",
+            ]
         );
     }
 

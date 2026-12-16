@@ -671,7 +671,7 @@ async fn run_side(
             ));
         }
         let handle = tokio::select! {
-            result = postgres::start(&scratch) => result,
+            result = postgres::start_ephemeral(&scratch) => result,
             () = tokio::time::sleep_until(deadline) => {
                 return Err(SideRunError::Stopped(
                     Status::Timeout,
@@ -701,7 +701,7 @@ async fn run_side(
             ));
         }
         let handle = tokio::select! {
-            result = redis::start(&scratch, redis::PORT) => result,
+            result = redis::start_ephemeral(&scratch) => result,
             () = tokio::time::sleep_until(deadline) => {
                 return Err(SideRunError::Stopped(
                     Status::Timeout,

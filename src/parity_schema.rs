@@ -498,7 +498,7 @@ async fn snapshot_side(
             scratch.display()
         ));
     }
-    let cluster = match postgres::start(&scratch).await {
+    let cluster = match postgres::start_ephemeral(&scratch).await {
         Ok(cluster) => cluster,
         Err(error) => return SideSnapshot::Unavailable(format!("throwaway Postgres: {error}")),
     };

@@ -940,13 +940,114 @@ async fn a_parity_behaviour_difference_fails_and_names_the_side() {
     assert_eq!(case.differences[0].pointer, "/stdout");
 }
 
+/// What one throwaway service looks like on this host for a parity integration test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClusterState {
+    /// Binaries present and neither an exported URL nor an occupied fixed port.
+    Ready,
+    /// The database binaries (`initdb`/`psql`) or `redis-server` are unavailable.
+    Unavailable,
+    /// `TEST_DATABASE_URL` / `TEST_REDIS_URL` already names the job's service.
+    Exported,
+    /// The fixed loopback port already accepts connections.
+    Busy,
+}
+
+/// Why a parity integration test must not start its own throwaway clusters, when it must not.
+///
+/// The parity harness binds ephemeral ports of its own, but a test running inside a runner Pod
+/// (the dogfood `gate` job) or on a host with services already listening cannot rely on the
+/// host's own binaries/ports behaving like a clean CI runner: `TEST_DATABASE_URL` / `REDIS_URL`
+/// name the job's already-running services. Skipping with a printed reason keeps the test an
+/// honest skip instead of a bind failure reported as a repository defect.
+fn parity_throwaway_skip_reason(
+    postgres: ClusterState,
+    redis: ClusterState,
+) -> Option<&'static str> {
+    if postgres == ClusterState::Unavailable || redis == ClusterState::Unavailable {
+        return Some(
+            "throwaway PostgreSQL 19 binaries and/or redis-server on PATH are unavailable on \
+             this host (set CODING_PG_BIN_DIR to the PostgreSQL bin directory)",
+        );
+    }
+    if postgres == ClusterState::Exported {
+        return Some(
+            "TEST_DATABASE_URL is exported: the job's database already owns the throwaway \
+             cluster's resources, so a second cluster is not started",
+        );
+    }
+    if redis == ClusterState::Exported {
+        return Some(
+            "TEST_REDIS_URL/REDIS_URL is exported: the job's Redis is already running, so a \
+             second server is not started",
+        );
+    }
+    if postgres == ClusterState::Busy {
+        return Some("port 5432 already accepts connections; the throwaway Postgres would collide");
+    }
+    if redis == ClusterState::Busy {
+        return Some("port 6379 already accepts connections; the throwaway Redis would collide");
+    }
+    None
+}
+
+#[test]
+fn parity_skip_reason_names_binaries_exported_urls_and_busy_ports() {
+    use ClusterState::{Busy, Exported, Ready, Unavailable};
+    assert!(
+        parity_throwaway_skip_reason(Unavailable, Ready)
+            .is_some_and(|reason| reason.contains("unavailable"))
+    );
+    assert!(
+        parity_throwaway_skip_reason(Ready, Unavailable)
+            .is_some_and(|reason| reason.contains("unavailable"))
+    );
+    assert!(
+        parity_throwaway_skip_reason(Exported, Ready)
+            .is_some_and(|reason| reason.contains("TEST_DATABASE_URL"))
+    );
+    assert!(
+        parity_throwaway_skip_reason(Ready, Exported)
+            .is_some_and(|reason| reason.contains("TEST_REDIS_URL"))
+    );
+    assert!(
+        parity_throwaway_skip_reason(Busy, Ready).is_some_and(|reason| reason.contains("5432"))
+    );
+    assert!(
+        parity_throwaway_skip_reason(Ready, Busy).is_some_and(|reason| reason.contains("6379"))
+    );
+    assert!(parity_throwaway_skip_reason(Ready, Ready).is_none());
+}
+
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end HTTP parity fixture with its setup script.
 async fn a_parity_behaviour_http_job_replays_requests_against_fresh_tossables() {
-    if !coding::runner::postgres::available() || !coding::runner::redis::available() {
+    let postgres = if coding::runner::postgres::available() {
+        if coding::runner::postgres::exported_url().is_some() {
+            ClusterState::Exported
+        } else if coding::runner::postgres::accepting_connections().await {
+            ClusterState::Busy
+        } else {
+            ClusterState::Ready
+        }
+    } else {
+        ClusterState::Unavailable
+    };
+    let redis = if coding::runner::redis::available() {
+        if coding::runner::redis::exported_url().is_some() {
+            ClusterState::Exported
+        } else if coding::runner::redis::accepting_connections(coding::runner::redis::PORT).await {
+            ClusterState::Busy
+        } else {
+            ClusterState::Ready
+        }
+    } else {
+        ClusterState::Unavailable
+    };
+    if let Some(reason) = parity_throwaway_skip_reason(postgres, redis) {
         eprintln!(
-            "SKIP parity_behaviour HTTP integration test: throwaway PostgreSQL 19 binaries at {} \
-             and/or redis-server on PATH are unavailable on this host (set CODING_PG_BIN_DIR to \
-             the PostgreSQL bin directory); CLI behaviour tests still run",
+            "SKIP parity_behaviour HTTP integration test: {reason} (PostgreSQL binaries at {}); \
+             CLI behaviour tests still run",
             coding::runner::postgres::binary("initdb").display()
         );
         return;
@@ -1053,12 +1154,23 @@ fn schema_parity() -> coding::domain::ParitySpec {
 
 #[tokio::test]
 async fn a_parity_schema_job_introspects_and_diffs_two_fresh_databases() {
-    if !coding::runner::postgres::available() || !coding::runner::postgres::binary("psql").is_file()
+    let postgres = if coding::runner::postgres::available()
+        && coding::runner::postgres::binary("psql").is_file()
     {
+        if coding::runner::postgres::exported_url().is_some() {
+            ClusterState::Exported
+        } else if coding::runner::postgres::accepting_connections().await {
+            ClusterState::Busy
+        } else {
+            ClusterState::Ready
+        }
+    } else {
+        ClusterState::Unavailable
+    };
+    if let Some(reason) = parity_throwaway_skip_reason(postgres, ClusterState::Ready) {
         eprintln!(
-            "SKIP parity_schema integration test: throwaway PostgreSQL 19 binaries at {} are \
-             unavailable on this host (set CODING_PG_BIN_DIR to their directory); the pure diff \
-             and migration-detection tests still run",
+            "SKIP parity_schema integration test: {reason} (PostgreSQL binaries at {}); the pure \
+             diff and migration-detection tests still run",
             coding::runner::postgres::binary("initdb").display()
         );
         return;
@@ -3051,7 +3163,8 @@ fn l7_runner_image_pins_language_toolchains() {
         "ARG GCOVR_VERSION=8.2",
         "ARG PYTEST_COV_VERSION=7.0.0",
         "cargo-llvm-cov",
-        "llvm-tools-preview",
+        "rustup component add llvm-tools-preview",
+        "grep -q '^llvm-tools'",
         "gcovr==${GCOVR_VERSION}",
         "pytest-cov==${PYTEST_COV_VERSION}",
         "FROM node:${NODE_VERSION}-bookworm-slim AS node-tools",
@@ -4346,17 +4459,22 @@ exit 0"#,
         "the report file is cleaned up after reading"
     );
 
-    // Gradle with the jacoco plugin runs jacocoTestReport and reads its report.
+    // Gradle with the jacoco plugin runs jacocoTestReport with the runner-owned init script that
+    // enables the XML report, and reads the report that script makes the plugin write.
     let work = WorkDir::new("java-coverage-gradle");
     let dir = work.source().join(".tools");
     let log = work.source().join("invocations");
     let gradle_body = format!(
         r#"printf '%s\n' "$*" >> '{log}'
-if [ "$2" = "test" ]; then
-  mkdir -p build/reports/jacoco/test
-  cat <<'EOF' > build/reports/jacoco/test/jacocoTestReport.xml
+if [ -f .coding-jacoco.init.gradle ] \
+  && grep -q 'reports.xml.required = true' .coding-jacoco.init.gradle; then
+  printf 'init-script-xml-required\n' >> '{log}'
+  if [ "$*" = "--no-daemon --init-script .coding-jacoco.init.gradle test jacocoTestReport" ]; then
+    mkdir -p build/reports/jacoco/test
+    cat <<'EOF' > build/reports/jacoco/test/jacocoTestReport.xml
 {jacoco}
 EOF
+  fi
 fi
 exit 0"#,
         log = log.display(),
@@ -4378,7 +4496,14 @@ exit 0"#,
     assert_eq!(result.status, Status::Succeeded, "{result:?}");
     assert_eq!(
         log_lines(work.source()),
-        ["--no-daemon test jacocoTestReport"]
+        [
+            "--no-daemon --init-script .coding-jacoco.init.gradle test jacocoTestReport",
+            "init-script-xml-required",
+        ]
+    );
+    assert!(
+        !work.source().join(".coding-jacoco.init.gradle").exists(),
+        "the runner-owned Gradle init script is cleaned up after the step"
     );
     let coverage = result.coverage.expect("gradle coverage report");
     assert!(coverage.computed, "{coverage:?}");
@@ -4534,7 +4659,7 @@ exit 0"#;
     let dotnet_body = r#"if [ "$1" = "test" ] && [ "$2" = "--list-tests" ]; then
   printf 'Test run for /app/bin/Debug/Demo.dll (.NETCoreApp,Version=v8.0)\n'
   printf 'The following Tests are available:\n'
-  printf '  Demo.Tests.Calc.Adds\n  Demo.Tests.Calc.Subs\n'
+  printf '  Demo.Tests.Calc.Adds\n  Demo.Tests.Calc.Subs\n  Demo.Tests.Calc.Adds(x: 1, y: 2)\n'
 fi
 exit 0"#;
     let tools = coding::runner::security::Tools {
@@ -4555,8 +4680,80 @@ exit 0"#;
     assert_eq!(report.check, "dotnet test --list-tests");
     assert_eq!(
         report.names,
-        ["Demo.Tests.Calc.Adds", "Demo.Tests.Calc.Subs"]
+        [
+            "Demo.Tests.Calc.Adds",
+            "Demo.Tests.Calc.Adds(x: 1, y: 2)",
+            "Demo.Tests.Calc.Subs",
+        ]
     );
+}
+
+#[tokio::test]
+async fn list_tests_attributes_multi_source_names_and_single_named_source() {
+    let go_source = || Source::Inline {
+        files: vec![
+            InlineFile {
+                path: "go.mod".to_owned(),
+                text: "module example.com/x\n".to_owned(),
+            },
+            InlineFile {
+                path: "main.go".to_owned(),
+                text: "package main\n".to_owned(),
+            },
+        ],
+    };
+    let go_body = r#"if [ "$1" = "test" ] && [ "$2" = "-list" ]; then
+  printf 'TestAdd\nTestSub\n'
+fi
+exit 0"#;
+
+    let work = WorkDir::new("list-tests-multi");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(&dir, "go", go_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = sources_spec(
+        JobKind::Test,
+        &[
+            ("api", Profile::Go, go_source()),
+            ("worker", Profile::Go, go_source()),
+        ],
+    );
+    request.input.options.list_tests = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.list_tests.expect("multi-source list report");
+    assert_eq!(
+        report.source, None,
+        "prefixes carry the source on multi-source jobs"
+    );
+    assert_eq!(
+        report.names,
+        [
+            "api/TestAdd",
+            "api/TestSub",
+            "worker/TestAdd",
+            "worker/TestSub",
+        ]
+    );
+    assert_eq!(report.count, 4);
+
+    let work = WorkDir::new("list-tests-single-named");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(&dir, "go", go_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = sources_spec(JobKind::Test, &[("target", Profile::Go, go_source())]);
+    request.input.options.list_tests = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.list_tests.expect("single named source report");
+    assert_eq!(report.source.as_deref(), Some("target"));
+    assert_eq!(report.names, ["TestAdd", "TestSub"]);
 }
 
 #[tokio::test]

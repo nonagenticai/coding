@@ -81,14 +81,18 @@ cancel poll.
   test step and return `result.coverage` — `{computed, error?, files: [{path, lines?,
   functions?, branches?}], totals: {lines?, functions?, branches?}, files_clipped}`, each metric
   `{covered, total, percent}` (percent null when total is 0). Python runs
-  `uv run --with pytest-cov==7.0.0 pytest --cov --cov-fail-under=0 --cov-report=json:…` (pytest-cov
-  JSON), Rust `cargo llvm-cov nextest --lcov` (lcov or llvm-cov JSON parse), Go
-  `go test -coverprofile`, JS `bun test --coverage` (lcov or Istanbul JSON; npm/pnpm answer explicit
-  `computed:false`), C `gcovr --xml` (Cobertura XML), Java JaCoCo XML — Maven runs
+  `uv run --with pytest-cov pytest --cov --cov-fail-under=0 --cov-report=json:…` (pytest-cov is
+  injected unpinned via uv so it cannot conflict with a project's own pin; pytest-cov JSON), Rust
+  `cargo llvm-cov nextest --lcov` (lcov or llvm-cov JSON parse), Go `go test -coverprofile`, JS
+  `bun test --coverage` (lcov or Istanbul JSON; npm/pnpm answer explicit `computed:false`), C
+  `gcovr --xml` (Cobertura XML), Java JaCoCo XML — Maven runs
   `mvn -B -Dstyle.color=never org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent test
-  org.jacoco:jacoco-maven-plugin:0.8.12:report` and Gradle runs `gradle --no-daemon test
-  jacocoTestReport` only when the build script mentions `jacoco` (otherwise the normal test plan
-  runs and coverage is an explicit `computed:false`) — and C#
+  org.jacoco:jacoco-maven-plugin:0.8.12:report` and Gradle runs `gradle --no-daemon --init-script
+  .coding-jacoco.init.gradle test jacocoTestReport` only when the build script mentions `jacoco`
+  (otherwise the normal test plan runs and coverage is an explicit `computed:false`). The runner
+  writes the fixed compiled-in `.coding-jacoco.init.gradle` in the source tree before the Gradle
+  step and removes it afterwards; it sets `reports.xml.required = true` on `JacocoReport` tasks
+  because the plugin otherwise writes only HTML. And C#
   `dotnet test --collect:XPlat Code Coverage --results-directory .coding-coverage` with the
   coverlet Cobertura XML under `.coding-coverage/`. Requested but uncomputed is always an explicit
   `computed:false` with `error`, never a silent omission. Files are capped at 500
@@ -97,9 +101,13 @@ cancel poll.
   profile's compiled-in lister without tests, database or Redis (`cargo nextest list`,
   `pytest --collect-only -q`, `go test -list . ./...`, `ctest -N`, `dotnet test --list-tests`) and
   return bounded sorted names in `result.list_tests` (`{check, names, count, truncated, source?,
-  reason?}`, cap 500) usable with `test_filter`. Profiles without a bounded lister (JS, Java, and
-  Makefile-only C) are refused at validation (`Profile::supports_list_tests`) and also return
-  `status: unsupported` with the reason when called directly.
+  reason?}`, cap 500) usable with `test_filter`. Multi-source jobs prefix each name with its
+  source (`<source>/<test>`) and report `source` absent; a single named source reports `source`.
+  Profiles without a bounded lister (JS and Java) are refused at validation
+  (`Profile::supports_list_tests`) and also return `status: unsupported` with the reason when
+  called directly. Makefile-only C passes validation (the C profile supports listing through
+  `ctest -N`) but `test_list_plan` returns `None` for it, so the runner answers
+  `status: unsupported` at run rather than at validation.
 - `input.options.race` (`test` only, `go` profile only): add `-race` to the `go test` step.
 - `GET /api/capabilities`: each profile reports its markers, job kinds, tools, test types,
   coverage support and formats, and `list_tests` discovery support; the document also lists
@@ -173,9 +181,11 @@ Plans are compiled-in tables (`src/runner/mod.rs`), never a shell string:
 
 With `input.options.coverage`, the test step writes the profile's report and
 `src/runner/coverage.rs` parses it: Rust `cargo llvm-cov nextest --lcov` (one step, no doctests),
-Python pytest-cov JSON, Go `go test -coverprofile`, JS `bun test --coverage-reporter=lcov`, C
-gcov-instrumented build plus `gcovr --xml`, Java JaCoCo XML (Maven plugin goals or Gradle
-`jacocoTestReport`) and C# coverlet Cobertura XML under `.coding-coverage/`. With
+Python pytest-cov JSON (via `uv run --with pytest-cov`), Go `go test -coverprofile`, JS
+`bun test --coverage-reporter=lcov`, C gcov-instrumented build plus `gcovr --xml`, Java JaCoCo XML
+(Maven plugin goals, or Gradle `jacocoTestReport` with the runner-owned
+`.coding-jacoco.init.gradle` init script enabling `reports.xml.required`) and C# coverlet
+Cobertura XML under `.coding-coverage/`. With
 `input.options.list_tests`, `src/runner/discovery.rs` parses the lister output
 (`cargo nextest list --message-format short`, `pytest --collect-only -q`,
 `go test -list . ./...`, `ctest -N`, `dotnet test --list-tests`).

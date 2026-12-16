@@ -92,7 +92,7 @@ const PROFILES: &[ProfileCapability] = &[
     },
     ProfileCapability {
         name: "python",
-        markers: &["pyproject.toml", "uv.lock"],
+        markers: &["pyproject.toml"],
         job_kinds: &["test", "lint", "check", "format", "lock"],
         tools: &[
             "uv lock",

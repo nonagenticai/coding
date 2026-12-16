@@ -10,7 +10,8 @@
 //! * JS — `bun test --coverage --coverage-reporter=lcov` (lcov, or Istanbul JSON)
 //! * C — `gcovr --xml` (Cobertura XML)
 //! * Java — `JaCoCo` XML from Maven (`target/site/jacoco/jacoco.xml`) or Gradle
-//!   (`build/reports/jacoco/test/jacocoTestReport.xml`)
+//!   (`build/reports/jacoco/test/jacocoTestReport.xml`, enabled by the runner-owned
+//!   `.coding-jacoco.init.gradle` init script because the plugin defaults to HTML only)
 //! * C# — coverlet `XPlat Code Coverage` Cobertura XML under `.coding-coverage/`
 //!
 //! Every parser is a pure function over report text so unit tests feed fixtures. A request that
@@ -36,7 +37,8 @@ pub const RUST_LCOV_REPORT: &str = ".coding-coverage.lcov";
 pub const GO_PROFILE_REPORT: &str = ".coding-coverage-go.out";
 pub const JS_BUN_COVERAGE_DIR: &str = ".coding-coverage-bun";
 pub const C_GCOVR_REPORT: &str = ".coding-coverage-c.xml";
-/// Java `JaCoCo` report written by `jacoco-maven-plugin` and by Gradle's `jacocoTestReport`.
+/// Java `JaCoCo` report written by `jacoco-maven-plugin` and by Gradle's `jacocoTestReport`
+/// (with the XML report enabled by the runner-owned init script `.coding-jacoco.init.gradle`).
 pub const JACOCO_REPORT: &str = "target/site/jacoco/jacoco.xml";
 pub const GRADLE_JACOCO_REPORT: &str = "build/reports/jacoco/test/jacocoTestReport.xml";
 /// C# coverlet results directory and the report file name inside it.
@@ -911,7 +913,8 @@ pub fn read_profile_report(
             match read_report_text(&path) {
                 Ok(text) => parse_pytest_json(&text),
                 Err(reason) => CoverageReport::uncomputed(format!(
-                    "{reason} (is pytest-cov in the project's dev dependencies?)"
+                    "{reason} (pytest-cov is injected with `uv run --with pytest-cov`; the \
+                     report is written to {PYTEST_JSON_REPORT})"
                 )),
             }
         }
@@ -969,7 +972,8 @@ pub fn read_jacoco_report(plan_dir: &Path) -> CoverageReport {
     } else {
         return CoverageReport::uncomputed(
             "no JaCoCo report was written: Maven coverage runs jacoco-maven-plugin prepare-agent/test/\
-             report; Gradle needs the jacoco plugin so test jacocoTestReport writes \
+             report; Gradle coverage needs the jacoco plugin and runs with the runner-owned \
+             .coding-jacoco.init.gradle so test jacocoTestReport writes \
              build/reports/jacoco/test/jacocoTestReport.xml",
         );
     };
@@ -1048,6 +1052,7 @@ pub fn cleanup_profile_report(profile: Profile, plan_dir: &Path, js: JsManager, 
         Profile::Java => {
             let _ = std::fs::remove_file(plan_dir.join(JACOCO_REPORT));
             let _ = std::fs::remove_file(plan_dir.join(GRADLE_JACOCO_REPORT));
+            let _ = std::fs::remove_file(plan_dir.join(crate::runner::GRADLE_JACOCO_INIT_SCRIPT));
         }
         Profile::CSharp => {
             let _ = std::fs::remove_dir_all(plan_dir.join(COBERTURA_RESULTS_DIR));

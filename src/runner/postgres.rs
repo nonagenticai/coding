@@ -50,6 +50,23 @@ pub fn binary(name: &str) -> PathBuf {
     bin_dir().join(name)
 }
 
+/// Pick a currently free loopback TCP port for an ephemeral throwaway cluster.
+///
+/// The listener is bound with port 0 and dropped immediately; the OS may reuse the port, which
+/// is why [`start_ephemeral`] retries on a bind failure instead of trusting one probe.
+///
+/// # Errors
+///
+/// A `String` naming the OS error when no loopback socket can be bound.
+pub fn free_port() -> Result<u16, String> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|err| format!("could not reserve a free port: {err}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|err| format!("could not read the reserved port: {err}"))?;
+    Ok(addr.port())
+}
+
 /// A database the environment already provides, which this process must **use instead of
 /// starting a second one**.
 ///
@@ -81,6 +98,11 @@ pub fn exported_url() -> Option<String> {
 pub struct ThrowawayPostgres {
     data_dir: PathBuf,
     log_path: PathBuf,
+    /// The TCP port the postmaster listens on. The job's cluster uses [`PORT`]; the parity
+    /// harness binds an ephemeral port so it cannot collide with a job database already running
+    /// on the fixed port (measured inside the runner Pod, where the outer job exports
+    /// `TEST_DATABASE_URL` on 5432).
+    port: u16,
     /// Whether **this** handle started the cluster. Only an owned handle stops it on drop; a
     /// hand-made value is a view of a directory, not an owner of the server in it.
     owned: bool,
@@ -91,10 +113,14 @@ impl ThrowawayPostgres {
     /// cluster — see the warning on the struct.
     pub const DSN: &'static str = "postgres://postgres:postgres@127.0.0.1:5432/postgres";
 
-    /// The DSN a test harness should use.
+    /// The DSN a test harness should use. It names the port this cluster actually listens on,
+    /// not always [`PORT`]: parity clusters bind an ephemeral port.
     #[must_use]
     pub fn url(&self) -> String {
-        Self::DSN.to_owned()
+        format!(
+            "postgres://postgres:postgres@127.0.0.1:{}/postgres",
+            self.port
+        )
     }
 
     /// Stop the cluster, keeping the log so a caller can report why it died.
@@ -184,7 +210,8 @@ impl Drop for ThrowawayPostgres {
     }
 }
 
-/// Start a cluster under `scratch` and wait until it accepts connections.
+/// Start a cluster on the fixed job port [`PORT`] under `scratch` and wait until it accepts
+/// connections.
 ///
 /// # Errors
 ///
@@ -192,6 +219,15 @@ impl Drop for ThrowawayPostgres {
 /// `initdb` fails or exceeds its 60s limit, `pg_ctl` refuses to start the cluster, or the
 /// socket never accepts a connection.
 pub async fn start(scratch: &Path) -> Result<ThrowawayPostgres, String> {
+    start_on_port(scratch, PORT).await
+}
+
+/// Start a cluster under `scratch` on an explicitly chosen `port`.
+///
+/// # Errors
+///
+/// The same failures as [`start`], plus a port already in use when `pg_ctl` cannot bind.
+pub async fn start_on_port(scratch: &Path, port: u16) -> Result<ThrowawayPostgres, String> {
     let data_dir = scratch.join("pgdata");
     let log_path = scratch.join("postgres.log");
     if data_dir.exists() {
@@ -230,7 +266,7 @@ pub async fn start(scratch: &Path) -> Result<ThrowawayPostgres, String> {
     // Debian's `/var/run/postgresql`, and the Pod's root filesystem is read-only, so the server
     // dies with `could not create lock file … Read-only file system` after initdb succeeds.
     let settings = format!(
-        "-p {PORT} -c listen_addresses=127.0.0.1 -c unix_socket_directories={} -c fsync=off \
+        "-p {port} -c listen_addresses=127.0.0.1 -c unix_socket_directories={} -c fsync=off \
          -c synchronous_commit=off -c max_connections=300 -c max_parallel_workers_per_gather=0",
         data_dir.display()
     );
@@ -256,32 +292,62 @@ pub async fn start(scratch: &Path) -> Result<ThrowawayPostgres, String> {
     let postgres = ThrowawayPostgres {
         data_dir,
         log_path,
+        port,
         owned: true,
     };
-    if let Err(error) = wait_for_socket().await {
+    if let Err(error) = wait_for_socket(port).await {
         return Err(format!("{error}\n{}", postgres.log_tail()));
     }
     Ok(postgres)
 }
 
+/// Start a throwaway cluster on an ephemeral loopback port.
+///
+/// Used where a cluster must not collide with the job's own database on [`PORT`] — the parity
+/// harness runs inside a Pod whose outer job database already owns 5432. Bounded retries cover
+/// the race between [`free_port`] releasing its probe listener and `pg_ctl` binding the port.
+///
+/// # Errors
+///
+/// A `String` naming the last failure when every attempt failed.
+pub async fn start_ephemeral(scratch: &Path) -> Result<ThrowawayPostgres, String> {
+    const ATTEMPTS: usize = 5;
+    let mut last_error = String::new();
+    for _ in 0..ATTEMPTS {
+        let port = free_port()?;
+        match start_on_port(scratch, port).await {
+            Ok(postgres) => return Ok(postgres),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(format!(
+        "could not start an ephemeral Postgres after {ATTEMPTS} attempts: {last_error}"
+    ))
+}
+
 /// Whether the cluster is accepting connections right now. Used just before a plan runs, so a
 /// "Connection refused" from a test can be told apart from a server that stopped.
 pub async fn accepting_connections() -> bool {
-    tokio::net::TcpStream::connect(("127.0.0.1", PORT))
+    accepting_connections_on(PORT).await
+}
+
+/// Whether a TCP listener on `port` is accepting connections right now.
+pub async fn accepting_connections_on(port: u16) -> bool {
+    tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .is_ok()
 }
 
 /// Wait until the port accepts a TCP connection — `pg_ctl -w` returns before the socket answers
 /// in some kata guests, and a harness that starts a fraction early reports a connection error.
-async fn wait_for_socket() -> Result<(), String> {
+async fn wait_for_socket(port: u16) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        match tokio::net::TcpStream::connect(("127.0.0.1", PORT)).await {
+        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
             Ok(_) => return Ok(()),
             Err(err) if Instant::now() >= deadline => {
                 return Err(format!(
-                    "the throwaway Postgres never accepted a connection on port {PORT}: {err}"
+                    "the throwaway Postgres never accepted a connection on port {port}: {err}"
                 ));
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -313,6 +379,7 @@ mod tests {
         let postgres = ThrowawayPostgres {
             data_dir: dir.clone(),
             log_path: dir.join("postgres.log"),
+            port: PORT,
             owned: false,
         };
         assert_eq!(postgres.pid(), None, "no file means no guess");
@@ -343,6 +410,21 @@ mod tests {
             "a cut inside a character moves to the next boundary"
         );
         assert_eq!(tail(text, 0), "", "a zero keep is empty, not a panic");
+    }
+
+    #[test]
+    fn the_dsn_names_the_port_the_cluster_binds() {
+        let postgres = ThrowawayPostgres {
+            data_dir: std::env::temp_dir().join("coding-pg-port-view"),
+            log_path: std::env::temp_dir().join("coding-pg-port-view.log"),
+            port: 55_432,
+            owned: false,
+        };
+        assert_eq!(
+            postgres.url(),
+            "postgres://postgres:postgres@127.0.0.1:55432/postgres"
+        );
+        assert!(free_port().unwrap() > 0);
     }
 
     #[tokio::test]

@@ -137,6 +137,15 @@ pub async fn run(spec: &RunnerSpec, cancel: &mut Cancellation) -> RunnerResult {
     run_in(spec, cancel, Path::new(WORK_DIR)).await
 }
 
+/// A scratch file removed when the guard drops, including on an early return from the plan.
+struct ScopedFile(PathBuf);
+
+impl Drop for ScopedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// [`run`] with the image's scanner binaries.
 pub async fn run_in(spec: &RunnerSpec, cancel: &mut Cancellation, work_dir: &Path) -> RunnerResult {
     run_in_with(
@@ -244,20 +253,28 @@ async fn run_test_discovery(
     let mut check_name = "test discovery".to_owned();
     let mut any_failed = false;
     let mut summaries: Vec<String> = Vec::new();
-    let mut any_unavailable: Option<String> = None;
-    let mut saw_source = false;
+    let mut any_unavailable: Option<(Option<String>, String)> = None;
+    let source_count = units.iter().filter(|unit| unit.source.is_some()).count();
+    let multi_source = source_count > 1;
+    let single_source_name = if source_count == 1 {
+        units
+            .iter()
+            .find(|unit| unit.source.is_some())
+            .and_then(|unit| unit.name.map(str::to_owned))
+    } else {
+        None
+    };
     for unit in units {
         if unit.source.is_none() {
             continue;
         }
-        saw_source = true;
         let plan_dir = unit_plan_dir(unit);
         let target_dir = target_dir_for(&plan_dir);
         let js_manager = crate::runner::detect_js_manager(&plan_dir);
         let c_build =
             crate::runner::detect_c_build(&plan_dir).unwrap_or(crate::runner::CBuild::Cmake);
         let Some(steps) = crate::runner::test_list_plan(unit.profile, js_manager, c_build) else {
-            any_unavailable = Some(match unit.name {
+            let reason = match unit.name {
                 Some(name) => format!(
                     "test discovery is not supported for profile {} (source {name:?}): no bounded \
                      lister",
@@ -267,7 +284,8 @@ async fn run_test_discovery(
                     "test discovery is not supported for profile {}: no bounded lister",
                     unit.profile.as_str()
                 ),
-            });
+            };
+            any_unavailable = Some((unit.name.map(str::to_owned), reason));
             continue;
         };
         let python = unit.profile == Profile::Python;
@@ -413,18 +431,34 @@ async fn run_test_discovery(
             check_name.clear();
             check_name.push_str(last.name);
         }
+        // One report carries every source's names; when the job has several sources, prefix
+        // each name with its source so a caller can attribute a node/filter back to a tree.
+        let names = if multi_source {
+            match unit.name {
+                Some(name) => names
+                    .into_iter()
+                    .map(|test_name| format!("{name}/{test_name}"))
+                    .collect(),
+                None => names,
+            }
+        } else {
+            names
+        };
         all_names.extend(names);
     }
     result.checks = checks;
-    if let Some(reason) = any_unavailable {
+    if let Some((source, reason)) = any_unavailable {
         result.status = Status::Unsupported;
         result.summary.clone_from(&reason);
+        let report_source = if multi_source { None } else { source };
         result.list_tests = Some(crate::runner::discovery::TestListReport::unavailable(
-            None, check_name, reason,
+            report_source,
+            check_name,
+            reason,
         ));
         return result;
     }
-    if !saw_source {
+    if source_count == 0 {
         result.status = Status::Unsupported;
         "kind test needs a source tree and this job carried none".clone_into(&mut result.summary);
         result.list_tests = Some(crate::runner::discovery::TestListReport::unavailable(
@@ -434,7 +468,13 @@ async fn run_test_discovery(
         ));
         return result;
     }
-    let report = crate::runner::discovery::TestListReport::bounded(None, check_name, all_names);
+    let report_source = if multi_source {
+        None
+    } else {
+        single_source_name
+    };
+    let report =
+        crate::runner::discovery::TestListReport::bounded(report_source, check_name, all_names);
     if any_failed {
         result.status = Status::Failed;
         result.summary = summaries.join("; ");
@@ -1081,6 +1121,24 @@ pub async fn run_in_with(
             java_build,
         ) else {
             continue;
+        };
+        // Gradle's jacoco plugin writes only HTML unless XML is enabled. The runner owns one
+        // fixed init script at a fixed relative path; the plan passes it with `--init-script`
+        // and the guard below removes it when this source's plan ends (or returns early).
+        let _gradle_jacoco_init = if plan_options.coverage
+            && unit.profile == Profile::Java
+            && java_build == crate::runner::JavaBuild::Gradle
+        {
+            let path = plan_dir.join(crate::runner::GRADLE_JACOCO_INIT_SCRIPT);
+            if let Err(error) = std::fs::write(&path, crate::runner::GRADLE_JACOCO_INIT_CONTENT) {
+                result.status = Status::Failed;
+                result.summary = "could not write the Gradle JaCoCo init script".to_owned();
+                result.error = Some(format!("{}: {error}", path.display()));
+                return result;
+            }
+            Some(ScopedFile(path))
+        } else {
+            None
         };
         let python = unit.profile == Profile::Python;
         let go = unit.profile == Profile::Go;

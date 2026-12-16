@@ -391,7 +391,7 @@ RUN /opt/cargo/bin/rustc --version \
     && /opt/cargo/bin/cargo fmt --version \
     && /opt/cargo/bin/cargo clippy --version \
     && /opt/cargo/bin/cargo llvm-cov --version \
-    && rustup component list --installed | grep -q llvm-tools-preview \
+    && rustup component list --installed | grep -q '^llvm-tools' \
     && uv --version \
     && python --version \
     && python3 --version \

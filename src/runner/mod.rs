@@ -312,7 +312,9 @@ const PYTHON_TEST: &[Planned] = &[
 ];
 
 /// Python coverage: the archetype pytest run plus coverage.py's JSON report. `--cov-fail-under=0`
-/// keeps a project's own `fail_under` from turning a measured run red.
+/// keeps a project's own `fail_under` from turning a measured run red. `pytest-cov` is injected
+/// with `uv run --with pytest-cov` (unpinned): pinning a version here conflicts with a project
+/// that pins another pytest-cov in its own lockfile.
 const PYTHON_COVERAGE: &[Planned] = &[
     Planned {
         name: "uv sync",
@@ -329,7 +331,7 @@ const PYTHON_COVERAGE: &[Planned] = &[
         args: &[
             "run",
             "--with",
-            "pytest-cov==7.0.0",
+            "pytest-cov",
             "pytest",
             "-v",
             "--tb=short",
@@ -1017,10 +1019,28 @@ const GRADLE_BUILD_STEP: Planned = Planned {
     capture_stdout: false,
     fail_on_stdout: false,
 };
+/// The fixed, runner-owned Gradle init script written beside a Gradle coverage tree before its
+/// test step runs. Gradle's `jacoco` plugin writes only the HTML report unless XML is enabled;
+/// this script enables `reports.xml.required` for every `JaCoCoReport` task so
+/// `jacocoTestReport` produces `build/reports/jacoco/test/jacocoTestReport.xml`. Both the path
+/// and the content are compiled in: a job payload cannot choose a script path or arguments.
+pub const GRADLE_JACOCO_INIT_SCRIPT: &str = ".coding-jacoco.init.gradle";
+/// The content written to [`GRADLE_JACOCO_INIT_SCRIPT`].
+pub const GRADLE_JACOCO_INIT_CONTENT: &str = "allprojects {
+  plugins.withId('jacoco') {
+    tasks.withType(org.gradle.testing.jacoco.tasks.JacocoReport).configureEach {
+      reports.xml.required = true
+    }
+  }
+}
+";
+
 /// Java coverage: `JaCoCo`'s Maven plugin is invoked by full coordinates so a project whose `pom`
 /// does not configure `JaCoCo` still instruments, runs tests and writes
 /// `target/site/jacoco/jacoco.xml`. The Gradle plan needs the project's `jacoco` plugin (checked
-/// at plan time by [`gradle_has_jacoco`]) and writes the report via `jacocoTestReport`.
+/// at plan time by [`gradle_has_jacoco`]), runs with the runner-owned init script
+/// [`GRADLE_JACOCO_INIT_SCRIPT`] that enables the XML report, and writes the report via
+/// `jacocoTestReport`.
 const MAVEN_COVERAGE_STEP: Planned = Planned {
     name: "mvn test",
     program: "mvn",
@@ -1039,7 +1059,13 @@ const MAVEN_COVERAGE_STEP: Planned = Planned {
 const GRADLE_COVERAGE_STEP: Planned = Planned {
     name: "gradle test",
     program: "gradle",
-    args: &["--no-daemon", "test", "jacocoTestReport"],
+    args: &[
+        "--no-daemon",
+        "--init-script",
+        GRADLE_JACOCO_INIT_SCRIPT,
+        "test",
+        "jacocoTestReport",
+    ],
     needs_database: true,
     needs_redis: true,
     capture_stdout: true,
@@ -1171,8 +1197,18 @@ pub fn step_argv_with_race<'a>(
         } else if step.name == "mvn test" {
             argv.push(format!("-Dtest={filter}"));
         } else if step.name == "gradle test" {
-            argv.push("--tests".to_owned());
-            argv.push(filter.to_owned());
+            // Gradle binds `--tests` to the task immediately before it. In the coverage plan
+            // `test jacocoTestReport` follows each other, so putting `--tests` at the end would
+            // filter jacocoTestReport (an unknown option) instead of the test task. Insert the
+            // option immediately after the `test` task token in both the normal and coverage
+            // argv.
+            if let Some(index) = argv.iter().position(|arg| arg == "test") {
+                argv.insert(index + 1, filter.to_owned());
+                argv.insert(index + 1, "--tests".to_owned());
+            } else {
+                argv.push("--tests".to_owned());
+                argv.push(filter.to_owned());
+            }
         }
     }
     argv
@@ -1563,8 +1599,44 @@ mod tests {
         .expect("java gradle test");
         let argv = step_argv(&gradle[0], options.test_filter.as_deref());
         assert_eq!(
-            argv[argv.len() - 2..],
-            ["--tests".to_owned(), "test(needle)".to_owned()]
+            argv,
+            ["--no-daemon", "test", "--tests", "test(needle)"].map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn a_gradle_coverage_test_filter_attaches_to_the_test_task_not_jacoco() {
+        let options = JobOptions {
+            coverage: true,
+            test_filter: Some("test(needle)".to_owned()),
+            ..JobOptions::default()
+        };
+        let gradle = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Gradle,
+        )
+        .expect("java gradle coverage");
+        let argv = step_argv(&gradle[0], options.test_filter.as_deref());
+        assert_eq!(
+            argv,
+            [
+                "--no-daemon",
+                "--init-script",
+                ".coding-jacoco.init.gradle",
+                "test",
+                "--tests",
+                "test(needle)",
+                "jacocoTestReport",
+            ]
+            .map(str::to_owned)
+        );
+        assert!(
+            crate::runner::GRADLE_JACOCO_INIT_CONTENT.contains("reports.xml.required = true"),
+            "the runner-owned init script must enable the XML report"
         );
     }
 
@@ -1833,7 +1905,16 @@ mod tests {
             JavaBuild::Gradle,
         )
         .expect("java gradle coverage");
-        assert_eq!(gradle[0].args, ["--no-daemon", "test", "jacocoTestReport"]);
+        assert_eq!(
+            gradle[0].args,
+            [
+                "--no-daemon",
+                "--init-script",
+                ".coding-jacoco.init.gradle",
+                "test",
+                "jacocoTestReport",
+            ]
+        );
         let csharp = plan(Profile::CSharp, JobKind::Test).expect("csharp test");
         let csharp_cov = plan_with_toolchains(
             Profile::CSharp,
