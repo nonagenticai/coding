@@ -64,7 +64,8 @@ cancel poll.
   `Cargo.lock` tree; a manifest without a resolved lock is `unsupported`, and the check fails
   rather than reporting an empty "current" when
   the lookup could not run), `sbom` (a `CycloneDX` catalog of the materialised tree by syft),
-  `image_scan` (trivy over the container image reference in `input.image`; it carries no tree),
+  `sbom_vulns` (syft then grype over the materialised tree, bounded findings), `image_scan`
+  (trivy over `input.image` or the `FROM` base images of a Dockerfile tree in `input.source`),
   and the code-intelligence batch kinds `graph`, `diagram`, `architecture`, `traceability` and
   `impact` (worker-side, no Pod; each returns the same document as its workspace route, plus
   `status: "succeeded"` and, for a workspace source, `workspaces`).
@@ -72,8 +73,8 @@ cancel poll.
 - `input.options.test_filter`: restrict a `test`/`check` run to matching tests where the
   compiled-in argv can honour it — Rust nextest/llvm-cov `-E`, Python pytest `-k`, Go `go test
   -run`, C `ctest -R`, C# `dotnet test --filter`, Java Maven `-Dtest=<filter>` and Gradle
-  `--tests <filter>`; Rust doctests are skipped. JavaScript (`js`) refuses `test_filter` at
-  validation because its package-script test command cannot accept a bounded filter argv. Gated
+  `--tests <filter>`; Rust doctests are skipped. JavaScript (`js`) honours `test_filter` (`bun test -t <filter>`; npm/pnpm test scripts get the
+  filter after `--`). Gated
   on the runner image's `CODING_RUNNER_TEST_FILTER` flag. `input.options.paths` filters a mutating job's
   returned changed files by `prefix`/`include`/`exclude`; `input.options.result_files`
   (`inline|artifact`) keeps small results inline or forces the artifact transport.
@@ -103,9 +104,8 @@ cancel poll.
   return bounded sorted names in `result.list_tests` (`{check, names, count, truncated, source?,
   reason?}`, cap 500) usable with `test_filter`. Multi-source jobs prefix each name with its
   source (`<source>/<test>`) and report `source` absent; a single named source reports `source`.
-  Profiles without a bounded lister (JS and Java) are refused at validation
-  (`Profile::supports_list_tests`) and also return `status: unsupported` with the reason when
-  called directly. Makefile-only C passes validation (the C profile supports listing through
+  JS/TS and Java are discovered statically without invoking a tool (jest/vitest test-file
+  conventions; JUnit `src/test/java` classes and `@Test` methods). Makefile-only C passes validation (the C profile supports listing through
   `ctest -N`) but `test_list_plan` returns `None` for it, so the runner answers
   `status: unsupported` at run rather than at validation.
 - `input.options.race` (`test` only, `go` profile only): add `-race` to the `go test` step.
@@ -226,12 +226,12 @@ source's root `openapi.json` and compares them in-process, bounded by document s
 and a capped report. It runs inside the Pod on purpose — the documents are untrusted input, and
 the Pod is where untrusted input is parsed. Its marker is the document itself, not a build file.
 
-## Report kinds (`crate_map`, `dependency_upgrade`, `sbom`, `image_scan`)
+## Report kinds (`crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns`, `image_scan`)
 
-Like the security kinds, none of these executes a command plan. The three tree kinds run after
+Like the security kinds, none of these executes a command plan. The four tree kinds run after
 the sources materialise and **before** the profile-marker gate: the ecosystem is detected from
 the tree, not from `input.profile`, so a Python repository sent as `rust` is still answered.
-`image_scan` carries no tree at all.
+`image_scan` accepts `input.image` or a Dockerfile tree in `input.source`.
 
 - `crate_map` maps a `uv.lock` tree's direct `PyPI` dependencies through the compiled-in table
   (`data/pypi_to_crates.toml`), reporting unknown names `unmapped`; a tree without a resolved
@@ -245,12 +245,15 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   (gated on `CODING_RUNNER_MUTATE`); crossing a manifest constraint is done by editing the
   manifest and running a `lock` job.
 - `sbom` runs syft `dir:.` for a `CycloneDX` report; a report that does not parse is `failed`.
-- `image_scan` runs trivy's vulnerability scanner over `input.image` (OS packages only; language
-  packages are the dependency scanners' business). Public images only: the estate registry needs
-  credentials the runner does not carry, and that reference is refused as `unsupported`.
-- All four are gated on the worker's runner image and refused **before a Pod exists** when the
+- `sbom_vulns` runs syft then grype `sbom:<tmp>` and returns bounded findings; missing tools are
+  `unsupported`, an unparseable report or nonzero exit is `failed`, never green.
+- `image_scan` runs trivy's vulnerability scanner over `input.image`, or over the `FROM` base
+  images parsed from Dockerfiles in `input.source` (bounded: 16 files / 256 KiB each / 8 distinct
+  images; stages, `scratch` and resolved `ARG` defaults are handled). Public images only: private
+  registries get an explicit `unsupported` (no registry credential is configured).
+- All five are gated on the worker's runner image and refused **before a Pod exists** when the
   flag is off: `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`,
-  `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN`. `format` and `lock` are gated the same way on
+  `CODING_RUNNER_SBOM` (shared by `sbom` and `sbom_vulns`), `CODING_RUNNER_IMAGE_SCAN`. `format` and `lock` are gated the same way on
   `CODING_RUNNER_MUTATE`: small results carry `files: [{path, sha256, size,
   encoding:"gzip+base64", data}]` inline; results over 64 files or 96 KiB compressed+encoded are
   uploaded to the job artifact transport and returned as `files_artifact: {count, total_bytes}`.
@@ -321,8 +324,9 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     Tree-sitter parses Rust, Python, JS/TS/TSX, Go, C/C++, Java and C#.
   - `complexity` — per-function cyclomatic complexity and line span from the same tree-sitter
     parse, bounded top-N (`complexity`).
-  - `dependency` — bounded lockfile/manifest inventory (`dependencies`, `items[]` with
-    `{name, version?, kind, path}`) reusing the scan/crate-map manifest detection.
+  - `dependency` — bounded recursive lockfile/manifest inventory (`dependencies`, `items[]` with
+    `{name, version?, kind, path}`) covering uv/poetry/Pipenv/conda, npm/yarn/pnpm/bun, Cargo,
+    Go, Maven/Gradle, NuGet, composer and Bundler, with per-manifest paths.
   - `quality` — clippy (Rust), ruff `--isolated` diagnostics (Python), eslint (JavaScript/
     TypeScript), `go vet ./...` (Go), `google-java-format --dry-run --set-exit-if-changed`
     (Java) and `dotnet format --verify-no-changes` (C#). A binary the runner image does not carry
@@ -375,7 +379,7 @@ forgotten:
 | async scan/poll/report model | not ported | a job already is the async unit — POST, `POST /api/jobs/status`, events; a nested scan lifecycle would duplicate it. |
 | system-dependency file generation | not ported | the runner toolchain is fixed at image build time; generating OS package manifests belongs to the image build, not to a job. |
 | HTML/shell SAST | not ported | the pinned ruleset has no dependable rules for them; `analyze` answers `unsupported` naming the tree instead of a misleading pass. |
-| grype dependency scanning | replaced | one scanner (trivy) covers image OS CVEs, IaC and fallback lockfiles, so the estate pins one vulnerability DB instead of two. |
+| grype dependency scanning | adopted | `sbom_vulns` runs syft + grype; trivy remains for OS image CVEs, IaC and fallback lockfiles. |
 
 ## Sandbox
 
@@ -388,7 +392,7 @@ codegen and builds fit; everything else 500m / 1 CPU / 2 GiB. Profile and multi-
 capability are refused
 **before a Pod exists** when the pinned runner image predates them (`CODING_RUNNER_PROFILES`,
 `CODING_RUNNER_MULTI_SOURCE`), and so is every kind an image may or may not implement:
-`scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `image_scan`, the bounded
+`scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns`, `image_scan`, the bounded
 `command` kind and the mutating `format`/`lock` kinds each need their own `CODING_RUNNER_*`
 flag, off by default. The new language profiles are also gated by their own capability flags —
 `CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C`, `CODING_RUNNER_JAVA` and
@@ -485,7 +489,8 @@ No-op restores write no manifest and do not move the revision. Blob garbage coll
 blobs referenced by revision manifests as well as by the current tree and base snapshot.
 
 - `POST /api/workspaces/apply` takes 1–200 operations (`write`, `edit`, `patch`, `delete`,
-  `move`) in one transaction under the workspace row lock. `expected_revision` turns a lost
+  `move`, `mkdir`; `move`/`delete` operate on a directory prefix when the path is not a file) in
+  one transaction under the workspace row lock. `expected_revision` turns a lost
   update into `409 revision_conflict`. `edit` requires a unique anchor unless `replace_all`;
   `patch` is a strict unified diff with no fuzz. Caps: 100 000 entries, 128 MiB total, 8 MiB per
   file.
@@ -572,7 +577,8 @@ tests, evaluation and delivery validate the exact revision the caller inspected.
 
 `kind: evaluate` trials proposed edits against a workspace without mutating it. Its input is
 `source: {kind: workspace, id}`, plus `evaluate: {changes: [edit ops], expected_revision?,
-profile?}`. The worker applies `changes` to an in-memory copy (the same op engine as
+profile?, kind?}`; `evaluate.kind` selects `check` (default), `test`, `lint` or `build`, and
+`options.coverage`/`list_tests`/`race` follow that underlying kind (`test` accepts them). The worker applies `changes` to an in-memory copy (the same op engine as
 `/api/workspaces/apply`), packs the overlay, and sends the Pod an ordinary **check** spec for the
 profile detected from the edited tree in precedence order: `Cargo.toml` → rust, `pyproject.toml` →
 python, `package.json`/`tsconfig.json` → js, `go.mod` → go, `CMakeLists.txt`/`Makefile` → c,
@@ -660,11 +666,11 @@ than silently downgrading to the primary identity.
 | `runner/` | the in-Pod executor: materialise, plans, throwaway PG/Redis, result |
 | `runner/security.rs` | `scan`/`analyze`: tree detection, scanner argv, JSON parsers, bounded findings |
 | `runner/analysis.rs` | `analyze` families: structure, complexity, dependency, quality, hunts |
-| `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom` and `image_scan` reports |
+| `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns` and `image_scan` reports |
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
 | `runner/command.rs` | the `command` kind: compiled-in allowlist, direct-argv execution, output caps, changed files |
 | `runner/coverage.rs` | normalized coverage: profile report paths and pure parsers (pytest JSON, lcov, llvm-cov JSON, Go coverprofile, Istanbul, JaCoCo, Cobertura/gcovr) |
-| `runner/discovery.rs` | bounded `list_tests` parsers (pytest collect, nextest/cargo list, go test -list, ctest -N, dotnet test --list-tests) |
+| `runner/discovery.rs` | bounded `list_tests` parsers (pytest collect, nextest/cargo list, go test -list, ctest -N, dotnet test --list-tests) plus static JS/TS and Java discovery |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
 | `parity_schema.rs` | the in-Pod database schema snapshot/diff for `parity_schema` |
 | `parity_behaviour.rs` | the in-Pod bounded CLI/HTTP replay for `parity_behaviour` |
