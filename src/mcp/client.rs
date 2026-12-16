@@ -76,13 +76,7 @@ impl CodingHttp {
         })
     }
 
-    /// `POST` a JSON body to a coding route and return the parsed JSON response.
-    pub(crate) async fn post(
-        &self,
-        path: &str,
-        body: &Value,
-        idempotency_key: Option<&str>,
-    ) -> Result<Value, AdapterError> {
+    fn base_url(&self) -> Result<&str, AdapterError> {
         let base = self.base_url.as_deref().ok_or_else(|| {
             AdapterError::invalid_argument(
                 "CODING_URL is not set; point it at the coding service, e.g. http://127.0.0.1:8687",
@@ -93,7 +87,17 @@ impl CodingHttp {
                 "CODING_URL must start with http:// or https://",
             ));
         }
-        let url = format!("{base}{path}");
+        Ok(base)
+    }
+
+    /// `POST` a JSON body to a coding route and return the parsed JSON response.
+    pub(crate) async fn post(
+        &self,
+        path: &str,
+        body: &Value,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, AdapterError> {
+        let url = format!("{}{path}", self.base_url()?);
         let mut request = self
             .client
             .post(url)
@@ -109,26 +113,55 @@ impl CodingHttp {
             AdapterError::infra_transient(format!("coding API request failed: {error}"))
                 .with_retryable(true)
         })?;
-        let status = response.status().as_u16();
-        let text = response.text().await.map_err(|error| {
-            AdapterError::infra_transient(format!("coding API response body failed: {error}"))
+        decode_response(response).await
+    }
+
+    /// `POST` a raw gzip archive to a coding route (for `POST /api/sources`) and return the
+    /// parsed JSON response.
+    pub(crate) async fn post_archive(
+        &self,
+        path: &str,
+        blob: Vec<u8>,
+    ) -> Result<Value, AdapterError> {
+        let url = format!("{}{path}", self.base_url()?);
+        let mut request = self
+            .client
+            .post(url)
+            .header("x-tenant-id", &self.tenant)
+            .header("content-type", "application/gzip")
+            .timeout(Duration::from_secs(300))
+            .body(blob);
+        if let Some(token) = &self.token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = request.send().await.map_err(|error| {
+            AdapterError::infra_transient(format!("coding API request failed: {error}"))
                 .with_retryable(true)
         })?;
-        let parsed = if text.trim().is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_str::<Value>(&text).unwrap_or(Value::Null)
-        };
-        if (200..=299).contains(&status) {
-            if parsed.is_null() && !text.trim().is_empty() {
-                return Err(AdapterError::infra_transient(
-                    "coding API answered a non-JSON success body",
-                )
-                .with_retryable(true));
-            }
-            Ok(parsed)
-        } else {
-            Err(AdapterError::from_http(status, &parsed, &text))
+        decode_response(response).await
+    }
+}
+
+async fn decode_response(response: reqwest::Response) -> Result<Value, AdapterError> {
+    let status = response.status().as_u16();
+    let text = response.text().await.map_err(|error| {
+        AdapterError::infra_transient(format!("coding API response body failed: {error}"))
+            .with_retryable(true)
+    })?;
+    let parsed = if text.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str::<Value>(&text).unwrap_or(Value::Null)
+    };
+    if (200..=299).contains(&status) {
+        if parsed.is_null() && !text.trim().is_empty() {
+            return Err(AdapterError::infra_transient(
+                "coding API answered a non-JSON success body",
+            )
+            .with_retryable(true));
         }
+        Ok(parsed)
+    } else {
+        Err(AdapterError::from_http(status, &parsed, &text))
     }
 }
