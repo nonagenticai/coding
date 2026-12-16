@@ -62,14 +62,26 @@ jobs:
           echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
       - name: run Claude with the coding MCP server and fail-closed hook
         env:
-          # Claude Code agent auth (separate from the coding service token): pick ONE.
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          # CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Claude Code agent auth (separate from the coding service token) through the estate
+          # inference-router. No Anthropic API key: ANTHROPIC_AUTH_TOKEN is a 43-char licence
+          # bearer on an `inference-router` licence.
+          ANTHROPIC_BASE_URL: https://api.nonagentic.ai/inference-router
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.INFERENCE_ROUTER_TOKEN }}
+          ANTHROPIC_MODEL: local-llm
+          ANTHROPIC_DEFAULT_OPUS_MODEL: local-llm
+          ANTHROPIC_DEFAULT_SONNET_MODEL: local-llm
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: local-llm
+          CLAUDE_CODE_SUBAGENT_MODEL: local-llm
+          CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1"
         run: |
+          unset ANTHROPIC_API_KEY || true
           claude -p "<task>" \
             --mcp-config "$RUNNER_TEMP/coding-mcp/mcp.json" \
             --settings "$RUNNER_TEMP/coding-mcp/settings.json"
 ```
+
+The concrete consumer workflow using this configuration is
+`nonagenticai/conveyor:.github/workflows/coding-claude-ci.yml`.
 
 The step above installs the Claude Code CLI with the official installer
 (`curl -fsSL https://claude.ai/install.sh | bash`, which places it under `~/.local/bin`;
@@ -116,10 +128,26 @@ is never printed; the generated files are `chmod 0600` and live under `$RUNNER_T
   `nonagentic`; the worker's `CODING_DEFAULT_TENANT` supplies the tenant when no header is sent,
   and `CODING_TENANT` is still sent as `X-Tenant-Id`.
 
-### Claude Code CLI auth (`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`)
+### Claude Code CLI auth (`INFERENCE_ROUTER_TOKEN` via the inference-router)
 
-Claude Code authenticates separately from the coding service. For non-interactive `-p` CI
-runs, use one of:
+Claude Code authenticates separately from the coding service. The working CI route is the estate
+inference-router: Claude Code CLI speaks the Anthropic Messages dialect to it, with
+`ANTHROPIC_BASE_URL=https://api.nonagentic.ai/inference-router`. The router serves
+`/v1/messages` and `/v1/messages/count_tokens` and meters calls the same way as
+`/v1/chat/completions`.
+
+- **`ANTHROPIC_BASE_URL`**: `https://api.nonagentic.ai/inference-router`
+- **`ANTHROPIC_AUTH_TOKEN`**: a 43-char licence bearer on an `inference-router` licence, stored
+  as the repo secret `INFERENCE_ROUTER_TOKEN` and exposed to the `claude` step only.
+- **Models**: set `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL`,
+  `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL` and
+  `CLAUDE_CODE_SUBAGENT_MODEL` all to `local-llm`.
+- **`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`**: `1`.
+- **`ANTHROPIC_API_KEY`**: unset (`unset ANTHROPIC_API_KEY || true` in the step), so the CLI
+  cannot fall back to a real Anthropic key.
+
+**Alternative only — direct Anthropic auth.** If a consumer cannot use the router, it can instead
+use one of:
 
 - **API key**: create a key in the Claude Console and set `ANTHROPIC_API_KEY` on the `claude`
   step (repo secret `ANTHROPIC_API_KEY`). In `-p` mode the key is always used when present.
@@ -183,9 +211,12 @@ not written by this repository.
   `deliver` `root`/`prune` forwarding against a mock HTTP server (`tests/mcp_adapter.rs`);
   server-side delivery `root`/`prune` behaviour (`tests/deliver.rs`); the client pack/upload
   path used by the CLI. `preflight.yml` runs `cargo fmt --check` and clippy on this tree.
-- **Not proven here**: the reusable workflow
-  `nonagenticai/ci-workflows/.github/workflows/coding-mcp.yml`, a live Claude Code CLI session
-  run from GitHub Actions, and an end-to-end call against a deployed coding service with real
-  `CODING_GATE_TOKEN` / `ANTHROPIC_API_KEY` (or `CLAUDE_CODE_OAUTH_TOKEN`) secrets. Those live
-  in the consumer repository and must be confirmed by a run there; nothing in this document
-  claims they have already passed.
+- **Router path (probed)**: `POST https://api.nonagentic.ai/inference-router/v1/messages` with
+  model `local-llm` returned HTTP 200. The router serves `/v1/messages` and
+  `/v1/messages/count_tokens` and meters calls like `/v1/chat/completions`.
+- **Not proven in this repository**: the reusable workflow
+  `nonagenticai/ci-workflows/.github/workflows/coding-mcp.yml` and a full consumer Claude Code
+  CLI workflow run live in the consumer repository; the full consumer workflow run is proven in
+  `nonagenticai/conveyor:.github/workflows/coding-claude-ci.yml`, not here. An end-to-end call
+  against a deployed coding service with real `CODING_GATE_TOKEN` secrets is likewise confirmed
+  by a run there.
