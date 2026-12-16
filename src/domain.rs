@@ -822,7 +822,7 @@ pub struct ParityIgnoreRule {
     /// HTTP method to ignore (`GET`, `POST`, ...); any method when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
-    /// Path literal or `*`/`?` wildcard pattern matched against the OpenAPI path.
+    /// Path literal or `*`/`?` wildcard pattern matched against the `OpenAPI` path.
     pub path: String,
 }
 
@@ -1121,7 +1121,7 @@ fn reject_openapi_fields(parity: &ParitySpec, kind: JobKind) -> Result<(), Input
     Ok(())
 }
 
-/// Validate one OpenAPI path literal or wildcard pattern.
+/// Validate one `OpenAPI` path literal or wildcard pattern.
 fn validate_openapi_path_value(
     field: &str,
     path: &str,

@@ -2143,15 +2143,13 @@ mod tests {
             path: "/api/jobs".to_owned(),
         }));
 
-        let default_error = match load(&root, "origin", None) {
-            Ok(_) => panic!("default document must be absent"),
-            Err(error) => error,
+        let Err(default_error) = load(&root, "origin", None) else {
+            panic!("default document must be absent");
         };
         assert!(default_error.contains("openapi.json"), "{default_error}");
 
-        let escape_error = match load(&root, "origin", Some("../escape.json")) {
-            Ok(_) => panic!("traversal must be refused"),
-            Err(error) => error,
+        let Err(escape_error) = load(&root, "origin", Some("../escape.json")) else {
+            panic!("traversal must be refused");
         };
         assert!(
             escape_error.contains("document path") || escape_error.contains("escape"),
