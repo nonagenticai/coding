@@ -181,6 +181,26 @@ const JOB_KINDS: &[JobKindCapability] = &[
         name: "repo_file",
         execution: "worker",
     },
+    JobKindCapability {
+        name: "graph",
+        execution: "worker",
+    },
+    JobKindCapability {
+        name: "diagram",
+        execution: "worker",
+    },
+    JobKindCapability {
+        name: "architecture",
+        execution: "worker",
+    },
+    JobKindCapability {
+        name: "traceability",
+        execution: "worker",
+    },
+    JobKindCapability {
+        name: "impact",
+        execution: "worker",
+    },
 ];
 
 const UNSUPPORTED_KINDS: &[&str] = &["parity_schema", "parity_behaviour", "parity_perf"];
@@ -240,6 +260,16 @@ mod tests {
             doc.job_kinds
                 .iter()
                 .any(|kind| kind.name == "test" && kind.execution == "pod")
+        );
+        assert!(
+            doc.job_kinds
+                .iter()
+                .any(|kind| kind.name == "graph" && kind.execution == "worker")
+        );
+        assert!(
+            doc.job_kinds
+                .iter()
+                .any(|kind| kind.name == "diagram" && kind.execution == "worker")
         );
         assert!(doc.unsupported_kinds.contains(&"parity_schema"));
         assert!(doc.schemas.contains(&"coding.graph/1"));

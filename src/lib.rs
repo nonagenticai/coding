@@ -14,6 +14,7 @@ pub mod github;
 pub mod github_app;
 pub mod github_gateway;
 pub mod intelligence;
+pub mod intelligence_jobs;
 pub mod limits;
 pub mod mcp;
 pub mod parity;

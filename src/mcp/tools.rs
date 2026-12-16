@@ -37,6 +37,11 @@ const JOB_KINDS: &[&str] = &[
     "parity_openapi",
     "repo_tree",
     "repo_file",
+    "graph",
+    "diagram",
+    "architecture",
+    "traceability",
+    "impact",
 ];
 /// Kinds refused by the service at create time; the adapter names them unsupported early.
 const UNSUPPORTED_KINDS: &[&str] = &["parity_schema", "parity_behaviour", "parity_perf"];

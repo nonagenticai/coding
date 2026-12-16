@@ -62,8 +62,11 @@ cancel poll.
   `uv.lock` tree, `cargo metadata` plus the crates.io sparse index for a
   `Cargo.lock` tree; a manifest without a resolved lock is `unsupported`, and the check fails
   rather than reporting an empty "current" when
-  the lookup could not run), `sbom` (a `CycloneDX` catalog of the materialised tree by syft) and
-  `image_scan` (trivy over the container image reference in `input.image`; it carries no tree).
+  the lookup could not run), `sbom` (a `CycloneDX` catalog of the materialised tree by syft),
+  `image_scan` (trivy over the container image reference in `input.image`; it carries no tree),
+  and the code-intelligence batch kinds `graph`, `diagram`, `architecture`, `traceability` and
+  `impact` (worker-side, no Pod; each returns the same document as its workspace route, plus
+  `status: "succeeded"` and, for a workspace source, `workspaces`).
 - `github`: worker-side (no Pod) PR feedback loop. `input.github {operation, repo, number?, ref?, base?, body?, page?, per_page?}`: reads `pr_state`, `pr_checks`, `pr_files`, `pr_comments`, `issue`, `issue_comments`, `branch`, `compare` (repo on `CODING_SOURCE_REPOS`) and comments `pr_comment`, `issue_comment` (repo on `CODING_OUTPUT_REPOS`). Lists are capped at 100 items with `next`. A comment carries a hidden `<!-- coding-job:<id> -->` marker so a lease retry returns the existing comment instead of posting twice. No merge/fork/branch write exists.
 - `input.options.test_filter`: restrict a `test`/`check` run to matching tests (nextest `-E`
   expression for Rust, pytest `-k` expression for Python; Rust doctests are skipped); gated on the
@@ -74,6 +77,16 @@ cancel poll.
   of `structure`, `complexity`, `dependency`, `quality` and `hunts`; omitted/empty means every
   family applicable to the tree's detected ecosystem. Only `analyze` may set it; unknown, repeated
   or non-`analyze` use is `400 invalid_job_input`.
+- `input.intelligence`: closed options for the five code-intelligence batch kinds, only those
+  kinds may set it. Shared scope fields `path_prefix`, `include`, `exclude`, `languages` (same
+  semantics as the workspace intelligence routes) and per-kind fields: `analyses` (only `graph`;
+  `cycles`, `coupling`, `routes`, `dead_code`, `boundaries`), `diagrams` (required non-empty for
+  `diagram`; `{kind, formats?}` with kind `class|package|component|sequence|er|use_case` and
+  formats `conveyor_uml|mermaid|plantuml|dot`, default `conveyor_uml` + `mermaid`), `anchors`
+  (only `traceability`; caller `AnchorInput`s), `paths` and `include_workspace_diff` (only
+  `impact`; `include_workspace_diff` defaults true and applies when the source is a workspace).
+  These kinds take one `source` (inline, upload, workspace or a github.com git source — git is
+  fetched with the App through the `CODING_SOURCE_REPOS` allowlist); `input.sources` is refused.
 - `JobInput`: exactly one of `source` (single) or `sources` (1–8 named sources, each with its own
   `profile`); both together or neither is a 422 `invalid_job_input`.
 - `Source`: `inline` (paths + content, 48 KiB summed), `git` (url, ref, depth), `upload`
@@ -339,6 +352,16 @@ All five are pure over the workspace `Tree`: deterministic ordering, bounded cap
 `workspace_architecture`, `workspace_diagrams`, `workspace_traceability` and
 `workspace_impact`.
 
+The same documents are available as worker-side batch job kinds (no Pod, no process execution):
+`graph`, `diagram`, `architecture`, `traceability` and `impact`. The worker materialises the
+job's single source (inline, uploaded archive, workspace snapshot or github.com git tree via the
+App), calls the same `src/intelligence/` pipeline functions the routes call, and returns the
+route's JSON document — same schema id, caps and deterministic digest — with `status:
+"succeeded"` and `workspaces: [{id, revision}]` added for a workspace source. Options ride in
+`input.intelligence` (scope filters plus `analyses` / `diagrams` / `anchors` / `paths` /
+`include_workspace_diff`); `job_submit` accepts the five kinds, and the workspace MCP tools above
+remain the direct route-backed alternative.
+
 ## Workspaces
 
 A workspace is a durable, revisioned, tenant-scoped working tree stored in Postgres — the
@@ -533,6 +556,7 @@ than silently downgrading to the primary identity.
 | `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped) |
 | `symbols.rs` | tree-sitter outline (Rust/Python/JS/TS/Go/C/C++ definitions and imports) for `/symbols` |
 | `intelligence/` | pure code intelligence: graph, analyses, architecture bundle, diagrams, traceability/anchors, impact |
+| `intelligence_jobs.rs` | worker-side `graph`/`diagram`/`architecture`/`traceability`/`impact` batch jobs (no Pod) |
 | `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |
 | `routes/workspaces.rs` | the workspace HTTP handlers |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |

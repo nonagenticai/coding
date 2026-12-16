@@ -39,6 +39,19 @@ impl AnalysisKind {
             Self::Boundaries => "boundaries",
         }
     }
+
+    /// Parse the wire spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "cycles" => Self::Cycles,
+            "coupling" => Self::Coupling,
+            "routes" => Self::Routes,
+            "dead_code" => Self::DeadCode,
+            "boundaries" => Self::Boundaries,
+            _ => return None,
+        })
+    }
 }
 
 /// Strongly connected module cycles.

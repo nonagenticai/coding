@@ -61,6 +61,21 @@ pub enum JobKind {
     RepoTree,
     /// Return one file's exact UTF-8 text at a full commit, with its blob sha and sha256.
     RepoFile,
+    /// Deterministic multi-language code graph (`coding.graph/1`) over a source tree
+    /// (worker-side; no Pod).
+    Graph,
+    /// Programmatic UML / architecture diagrams (`coding.diagram/1`) over a source tree
+    /// (worker-side; no Pod).
+    Diagram,
+    /// Architecture artifact bundle (`coding.architecture/1`) over a source tree
+    /// (worker-side; no Pod).
+    Architecture,
+    /// BDD and artifact-anchor traceability (`coding.traceability/1`) over a source tree
+    /// (worker-side; no Pod).
+    Traceability,
+    /// Change impact (`coding.impact/1`) for changed paths over a source tree
+    /// (worker-side; no Pod).
+    Impact,
 }
 
 impl JobKind {
@@ -91,6 +106,11 @@ impl JobKind {
             Self::ParityPerf => "parity_perf",
             Self::RepoTree => "repo_tree",
             Self::RepoFile => "repo_file",
+            Self::Graph => "graph",
+            Self::Diagram => "diagram",
+            Self::Architecture => "architecture",
+            Self::Traceability => "traceability",
+            Self::Impact => "impact",
         }
     }
 
@@ -122,6 +142,11 @@ impl JobKind {
             "parity_perf" => Self::ParityPerf,
             "repo_tree" => Self::RepoTree,
             "repo_file" => Self::RepoFile,
+            "graph" => Self::Graph,
+            "diagram" => Self::Diagram,
+            "architecture" => Self::Architecture,
+            "traceability" => Self::Traceability,
+            "impact" => Self::Impact,
             _ => return None,
         })
     }
@@ -284,6 +309,14 @@ const MAX_EVALUATE_CHANGES_BYTES: usize = 8 * 1024 * 1024;
 
 /// The longest `input.options.test_filter` accepted.
 const MAX_TEST_FILTER_BYTES: usize = 512;
+/// The most include/exclude globs `input.intelligence` accepts per list.
+const MAX_INTELLIGENCE_GLOBS: usize = 64;
+/// The most diagrams one `diagram` job may request.
+const MAX_INTELLIGENCE_DIAGRAMS: usize = 32;
+/// The most caller anchors one `traceability` job may carry.
+const MAX_INTELLIGENCE_ANCHORS: usize = 200;
+/// The most changed paths one `impact` job may name.
+const MAX_INTELLIGENCE_PATHS: usize = 500;
 
 /// The most encoded bytes one job's changed-file artifact may carry.
 pub const MAX_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
@@ -429,6 +462,10 @@ pub struct JobInput {
     /// The analysis family selection for `analyze`. Only that kind may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyze: Option<AnalyzeSpec>,
+    /// The code-intelligence options for `graph`, `diagram`, `architecture`, `traceability` and
+    /// `impact`. Only those worker-side kinds may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intelligence: Option<IntelligenceSpec>,
 }
 
 /// The `repo_create` settings: a new repository in an allowlisted organisation.
@@ -564,6 +601,54 @@ pub struct AnalyzeSpec {
     /// The families to run; empty/omitted means all applicable ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub families: Vec<AnalyzeFamily>,
+}
+
+/// One diagram request for a `diagram` job: kind and optional output formats (default
+/// `conveyor_uml` and `mermaid`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IntelligenceDiagram {
+    /// Diagram family: `class`, `package`, `component`, `sequence`, `er` or `use_case`.
+    pub kind: String,
+    /// Output formats: `conveyor_uml`, `mermaid`, `plantuml` or `dot`; empty means the default pair.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub formats: Vec<String>,
+}
+
+/// The code-intelligence options for the batch kinds `graph`, `diagram`, `architecture`,
+/// `traceability` and `impact`. Closed and `deny_unknown_fields`: scope fields apply to all five
+/// and each kind-specific field is refused for the other kinds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IntelligenceSpec {
+    /// Restrict analysis to files under this relative directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    /// Keep only paths matching these globs (at most 64).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// Skip paths matching these globs (at most 64).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// Restrict analysis to these language names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+    /// For `graph`: analyses to run (`cycles`, `coupling`, `routes`, `dead_code`, `boundaries`);
+    /// empty means the graph alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub analyses: Vec<String>,
+    /// For `diagram`: the diagrams to generate; required non-empty for `diagram`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagrams: Vec<IntelligenceDiagram>,
+    /// For `traceability`: caller-supplied artifact anchors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<crate::intelligence::traceability::AnchorInput>,
+    /// For `impact`: changed paths relative to the tree root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// For `impact`: include the workspace diff when the source is a workspace (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_workspace_diff: Option<bool>,
 }
 
 /// How many tree entries a read returns when the request does not say.
@@ -1160,6 +1245,23 @@ fn needs_source(kind: JobKind) -> bool {
             | JobKind::CrateMap
             | JobKind::DependencyUpgrade
             | JobKind::Sbom
+            | JobKind::Graph
+            | JobKind::Diagram
+            | JobKind::Architecture
+            | JobKind::Traceability
+            | JobKind::Impact
+    )
+}
+
+/// The worker-side code-intelligence batch kinds that accept `input.intelligence`.
+fn is_intelligence_kind(kind: JobKind) -> bool {
+    matches!(
+        kind,
+        JobKind::Graph
+            | JobKind::Diagram
+            | JobKind::Architecture
+            | JobKind::Traceability
+            | JobKind::Impact
     )
 }
 
@@ -1369,6 +1471,7 @@ impl JobInput {
             )));
         }
         self.validate_analyze(kind)?;
+        self.validate_intelligence(kind)?;
         if kind == JobKind::ParityOpenapi {
             let Some(parity) = &self.parity else {
                 return Err(InputError::new(
@@ -1648,6 +1751,170 @@ impl JobInput {
                     "input.upgrade.packages entry {package:?} must be 1..=128 characters of \
                      [A-Za-z0-9_.-]"
                 )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `input.intelligence` is only for the five code-intelligence batch kinds; diagram kinds
+    /// and formats and analysis names are closed, and a source is required (single form).
+    #[allow(clippy::too_many_lines)] // reason: one closed per-kind schema check; splitting hides the rules.
+    fn validate_intelligence(&self, kind: JobKind) -> Result<(), InputError> {
+        if !is_intelligence_kind(kind) {
+            if self.intelligence.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.intelligence; only graph, diagram, architecture, \
+                     traceability and impact read code intelligence",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        if !self.sources.is_empty() {
+            return Err(InputError::new(format!(
+                "kind {} runs over one source: input.sources is not supported; send input.source",
+                kind.as_str()
+            )));
+        }
+        let Some(source) = &self.source else {
+            return Err(InputError::new(format!(
+                "kind {} requires input.source {{kind: inline|upload|workspace|git}}",
+                kind.as_str()
+            )));
+        };
+        if let Source::Git { url, .. } = source
+            && crate::github_app::github_repo_from_url(url).is_none()
+        {
+            return Err(InputError::new(format!(
+                "kind {} runs worker-side with no Pod: a git source must be a github.com \
+                 repository URL",
+                kind.as_str()
+            )));
+        }
+        let Some(spec) = &self.intelligence else {
+            if kind == JobKind::Diagram {
+                return Err(InputError::new(
+                    "kind diagram requires input.intelligence.diagrams naming at least one diagram",
+                ));
+            }
+            return Ok(());
+        };
+        if spec.include.len() > MAX_INTELLIGENCE_GLOBS
+            || spec.exclude.len() > MAX_INTELLIGENCE_GLOBS
+        {
+            return Err(InputError::new(format!(
+                "input.intelligence include/exclude accept at most {MAX_INTELLIGENCE_GLOBS} globs"
+            )));
+        }
+        for glob in spec.include.iter().chain(spec.exclude.iter()) {
+            if glob.is_empty() || glob.len() > 256 {
+                return Err(InputError::new(
+                    "input.intelligence include/exclude entries must be 1..=256 bytes",
+                ));
+            }
+        }
+        crate::workspace::PathFilter::new(
+            spec.path_prefix.as_deref(),
+            &spec.include,
+            &spec.exclude,
+        )
+        .map_err(|error| InputError::new(format!("input.intelligence: {error}")))?;
+        if !spec.analyses.is_empty() {
+            if kind != JobKind::Graph {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.intelligence.analyses; only graph runs analyses",
+                    kind.as_str()
+                )));
+            }
+            for name in &spec.analyses {
+                if crate::intelligence::analyses::AnalysisKind::parse(name).is_none() {
+                    return Err(InputError::new(format!(
+                        "input.intelligence.analyses entry {name:?}; expected cycles, coupling, \
+                         routes, dead_code or boundaries"
+                    )));
+                }
+            }
+        }
+        if !spec.diagrams.is_empty() || kind == JobKind::Diagram {
+            if kind != JobKind::Diagram {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.intelligence.diagrams; only diagram generates \
+                     diagrams",
+                    kind.as_str()
+                )));
+            }
+            if spec.diagrams.is_empty() {
+                return Err(InputError::new(
+                    "kind diagram requires input.intelligence.diagrams naming at least one diagram",
+                ));
+            }
+            if spec.diagrams.len() > MAX_INTELLIGENCE_DIAGRAMS {
+                return Err(InputError::new(format!(
+                    "input.intelligence.diagrams carries {} entries, over the \
+                     {MAX_INTELLIGENCE_DIAGRAMS}-diagram cap",
+                    spec.diagrams.len()
+                )));
+            }
+            for item in &spec.diagrams {
+                let kind_name = item.kind.as_str();
+                if crate::intelligence::diagrams::parse_kind(kind_name).is_none() {
+                    return Err(InputError::new(format!(
+                        "input.intelligence.diagrams kind {kind_name:?}; expected class, \
+                         package, component, sequence, er or use_case"
+                    )));
+                }
+                for format in &item.formats {
+                    if crate::intelligence::diagrams::parse_format(format).is_none() {
+                        return Err(InputError::new(format!(
+                            "input.intelligence.diagrams format {format:?}; expected \
+                             conveyor_uml, mermaid, plantuml or dot"
+                        )));
+                    }
+                }
+            }
+        }
+        if !spec.anchors.is_empty() {
+            if kind != JobKind::Traceability {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.intelligence.anchors; only traceability resolves \
+                     anchors",
+                    kind.as_str()
+                )));
+            }
+            if spec.anchors.len() > MAX_INTELLIGENCE_ANCHORS {
+                return Err(InputError::new(format!(
+                    "input.intelligence.anchors carries {} entries, over the \
+                     {MAX_INTELLIGENCE_ANCHORS}-anchor cap",
+                    spec.anchors.len()
+                )));
+            }
+        }
+        if !spec.paths.is_empty() || spec.include_workspace_diff.is_some() {
+            if kind != JobKind::Impact {
+                if !spec.paths.is_empty() {
+                    return Err(InputError::new(format!(
+                        "kind {} must not set input.intelligence.paths; only impact reports \
+                         changed paths",
+                        kind.as_str()
+                    )));
+                }
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.intelligence.include_workspace_diff; only impact \
+                     uses the workspace diff",
+                    kind.as_str()
+                )));
+            }
+            if spec.paths.len() > MAX_INTELLIGENCE_PATHS {
+                return Err(InputError::new(format!(
+                    "input.intelligence.paths carries {} entries, over the \
+                     {MAX_INTELLIGENCE_PATHS}-path cap",
+                    spec.paths.len()
+                )));
+            }
+            for path in &spec.paths {
+                crate::workspace::validate_path(path).map_err(|error| {
+                    InputError::new(format!("input.intelligence.paths: {error}"))
+                })?;
             }
         }
         Ok(())
@@ -2085,6 +2352,154 @@ mod tests {
     }
 
     #[test]
+    fn intelligence_batch_kinds_and_spec_are_closed() {
+        for (kind, name) in [
+            (JobKind::Graph, "graph"),
+            (JobKind::Diagram, "diagram"),
+            (JobKind::Architecture, "architecture"),
+            (JobKind::Traceability, "traceability"),
+            (JobKind::Impact, "impact"),
+        ] {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(JobKind::parse(name), Some(kind));
+        }
+        let inline = Source::Inline {
+            files: vec![InlineFile {
+                path: "src/lib.rs".to_owned(),
+                text: "pub fn f() {}\n".to_owned(),
+            }],
+        };
+        let bare = JobInput {
+            source: Some(inline.clone()),
+            ..JobInput::default()
+        };
+        assert!(bare.validate(JobKind::Graph).is_ok());
+        assert!(bare.validate(JobKind::Architecture).is_ok());
+        assert!(bare.validate(JobKind::Traceability).is_ok());
+        assert!(bare.validate(JobKind::Impact).is_ok());
+        assert!(
+            bare.validate(JobKind::Diagram).is_err(),
+            "diagram requires at least one diagram"
+        );
+        assert!(
+            bare.validate(JobKind::Check).is_ok(),
+            "a plain check input still validates"
+        );
+
+        let diagram = JobInput {
+            source: Some(inline.clone()),
+            intelligence: Some(IntelligenceSpec {
+                diagrams: vec![IntelligenceDiagram {
+                    kind: "class".to_owned(),
+                    formats: Vec::new(),
+                }],
+                ..IntelligenceSpec::default()
+            }),
+            ..JobInput::default()
+        };
+        assert!(diagram.validate(JobKind::Diagram).is_ok());
+        assert!(
+            diagram.validate(JobKind::Graph).is_err(),
+            "diagrams are only for diagram"
+        );
+        let mut bad_diagram = diagram.clone();
+        bad_diagram.intelligence = Some(IntelligenceSpec {
+            diagrams: vec![IntelligenceDiagram {
+                kind: "flow".to_owned(),
+                formats: Vec::new(),
+            }],
+            ..IntelligenceSpec::default()
+        });
+        assert!(bad_diagram.validate(JobKind::Diagram).is_err());
+        let mut bad_format = diagram;
+        bad_format.intelligence = Some(IntelligenceSpec {
+            diagrams: vec![IntelligenceDiagram {
+                kind: "class".to_owned(),
+                formats: vec!["svg".to_owned()],
+            }],
+            ..IntelligenceSpec::default()
+        });
+        assert!(bad_format.validate(JobKind::Diagram).is_err());
+
+        let graph = JobInput {
+            source: Some(inline.clone()),
+            intelligence: Some(IntelligenceSpec {
+                analyses: vec!["cycles".to_owned(), "routes".to_owned()],
+                ..IntelligenceSpec::default()
+            }),
+            ..JobInput::default()
+        };
+        assert!(graph.validate(JobKind::Graph).is_ok());
+        assert!(
+            graph.validate(JobKind::Architecture).is_err(),
+            "analyses are only for graph"
+        );
+        let mut bad_analysis = graph;
+        bad_analysis.intelligence = Some(IntelligenceSpec {
+            analyses: vec!["nope".to_owned()],
+            ..IntelligenceSpec::default()
+        });
+        assert!(bad_analysis.validate(JobKind::Graph).is_err());
+
+        let impact = JobInput {
+            source: Some(inline.clone()),
+            intelligence: Some(IntelligenceSpec {
+                paths: vec!["src/lib.rs".to_owned()],
+                include_workspace_diff: Some(false),
+                ..IntelligenceSpec::default()
+            }),
+            ..JobInput::default()
+        };
+        assert!(impact.validate(JobKind::Impact).is_ok());
+        assert!(
+            impact.validate(JobKind::Graph).is_err(),
+            "paths are only for impact"
+        );
+        let mut bad_path = impact;
+        bad_path.intelligence = Some(IntelligenceSpec {
+            paths: vec!["../escape".to_owned()],
+            ..IntelligenceSpec::default()
+        });
+        assert!(bad_path.validate(JobKind::Impact).is_err());
+
+        let on_check = JobInput {
+            source: Some(inline.clone()),
+            intelligence: Some(IntelligenceSpec::default()),
+            ..JobInput::default()
+        };
+        assert!(
+            on_check.validate(JobKind::Check).is_err(),
+            "non-intelligence kinds must not set input.intelligence"
+        );
+        let multi = JobInput {
+            sources: vec![NamedSource {
+                name: "target".to_owned(),
+                profile: Profile::Rust,
+                source: inline.clone(),
+                root: None,
+            }],
+            ..JobInput::default()
+        };
+        assert!(
+            multi.validate(JobKind::Graph).is_err(),
+            "batch kinds take one source"
+        );
+        let non_github = JobInput {
+            source: Some(Source::Git {
+                url: "https://example.com/org/repo".to_owned(),
+                git_ref: "main".to_owned(),
+                depth: 1,
+                token: None,
+            }),
+            ..JobInput::default()
+        };
+        assert!(
+            non_github.validate(JobKind::Graph).is_err(),
+            "a worker-side git source must be github.com"
+        );
+    }
+
+    #[test]
     fn test_filter_is_omitted_when_absent_and_validated_when_set() {
         let source = Source::Inline {
             files: vec![InlineFile {
@@ -2264,6 +2679,7 @@ mod tests {
             upgrade: None,
             command: None,
             analyze: None,
+            intelligence: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -2292,6 +2708,7 @@ mod tests {
             upgrade: None,
             command: None,
             analyze: None,
+            intelligence: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -2528,6 +2945,7 @@ mod tests {
                 upgrade: None,
                 command: None,
                 analyze: None,
+                intelligence: None,
                 profile: Profile::Rust,
                 output: None,
                 outputs: Vec::new(),
@@ -2557,6 +2975,7 @@ mod tests {
             upgrade: None,
             command: None,
             analyze: None,
+            intelligence: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -2600,6 +3019,7 @@ mod tests {
             upgrade: None,
             command: None,
             analyze: None,
+            intelligence: None,
             profile: Profile::Rust,
             output: output_spec,
             outputs: Vec::new(),
@@ -2764,6 +3184,7 @@ mod tests {
             upgrade: None,
             command: None,
             analyze: None,
+            intelligence: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -2939,6 +3360,7 @@ mod tests {
             upgrade: None,
             command: None,
             analyze: None,
+            intelligence: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -3024,6 +3446,7 @@ mod tests {
             upgrade: None,
             command: None,
             analyze: None,
+            intelligence: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
