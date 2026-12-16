@@ -7,7 +7,9 @@ compiled-in plans in its own kata Pods.
 
 No configuration is committed to the consumer repository: the reusable workflow
 `nonagenticai/ci-workflows/.github/workflows/coding-mcp.yml` builds `coding` + `coding-mcp` at
-a pinned commit and writes both config files under `$RUNNER_TEMP`.
+a pinned commit, smoke-tests them, and publishes a **binaries-only** artifact. The consumer
+job downloads that artifact into its own `$RUNNER_TEMP` and generates `mcp.json` +
+`settings.json` there (paths from the setup job's `$RUNNER_TEMP` do not exist in another job).
 
 ## 1. Call the reusable workflow
 
@@ -38,22 +40,35 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: nonagenticai/ci-workflows
+          ref: main
+          path: .ci-workflows
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.coding-mcp.outputs.artifact_name }}
+          path: ${{ runner.temp }}/coding-mcp/bin
+      - name: generate coding MCP config in this job
+        env:
+          CODING_TOKEN: ${{ secrets.CODING_GATE_TOKEN }}
+          CODING_URL: https://api.nonagentic.ai/coding
+          CODING_TENANT: nonagentic
+        run: bash .ci-workflows/${{ needs.coding-mcp.outputs.configure_script }}
       - name: install Claude Code CLI
         run: |
           curl -fsSL https://claude.ai/install.sh | bash
           echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
       - name: run Claude with the coding MCP server and fail-closed hook
         env:
-          CODING_MCP_CONFIG: ${{ needs.coding-mcp.outputs.mcp_config }}
-          CODING_MCP_SETTINGS: ${{ needs.coding-mcp.outputs.settings }}
-          CODING_BIN_DIR: ${{ needs.coding-mcp.outputs.bin_dir }}
           # Claude Code agent auth (separate from the coding service token): pick ONE.
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           # CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           claude -p "<task>" \
-            --mcp-config "$CODING_MCP_CONFIG" \
-            --settings "$CODING_MCP_SETTINGS"
+            --mcp-config "$RUNNER_TEMP/coding-mcp/mcp.json" \
+            --settings "$RUNNER_TEMP/coding-mcp/settings.json"
 ```
 
 The step above installs the Claude Code CLI with the official installer
@@ -64,14 +79,21 @@ on macOS).
 
 The workflow outputs:
 
-| output | file / value |
+| output | value |
 |---|---|
-| `mcp_config` | `$RUNNER_TEMP/coding-mcp/mcp.json` — `mcpServers.coding` (`command`: the installed `coding-mcp`, env: `CODING_URL`, `CODING_TENANT`, `CODING_TOKEN`, `CODING_MCP_JOURNAL`) |
-| `settings` | `$RUNNER_TEMP/coding-mcp/settings.json` — `PreToolUse` hook `coding mcp-hook` (allows only `mcp__coding__*`, denies built-ins and other MCP servers) |
-| `bin_dir` | `$RUNNER_TEMP/coding-mcp-install/bin` (also holds the `coding` client) |
+| `artifact_name` | the binaries-only artifact (`coding`, `coding-mcp`) for the consumer job to download |
+| `configure_script` | repo-relative path of the generator script in `ci-workflows` (`scripts/coding-mcp-configure.sh`) |
 
-A missing `CODING_TOKEN` is recorded as a workflow notice; the config is written without a
-bearer token and only an unauthenticated/in-cluster URL will work.
+Running the configure script in the consumer job writes:
+
+| file / value | content |
+|---|---|
+| `$RUNNER_TEMP/coding-mcp/mcp.json` | `mcpServers.coding` (`command`: the installed `coding-mcp`, env: `CODING_URL`, `CODING_TENANT`, `CODING_TOKEN`, `CODING_MCP_JOURNAL`), mode `0600` |
+| `$RUNNER_TEMP/coding-mcp/settings.json` | `PreToolUse` hook `coding mcp-hook` (allows only `mcp__coding__*`, denies built-ins and other MCP servers), mode `0600` |
+
+`CODING_TOKEN` is read from the consumer job's own environment and is never put in the
+artifact. A missing `CODING_TOKEN` is recorded as a workflow notice; the config is written
+without a bearer token and only an unauthenticated/in-cluster URL will work.
 
 ## 2. URLs and credentials
 
