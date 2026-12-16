@@ -1461,7 +1461,7 @@ fn finish_go_vet(outcome: ToolRun, dir: &Path) -> Result<FamilyRun, security::Ve
             if !matches!(code, Some(0 | 1)) {
                 return Ok(FamilyRun::failed(format!(
                     "go vet exited {}: {}",
-                    code.map_or_else(|| "by signal".to_owned(), ToString::to_string),
+                    code.map_or_else(|| "by signal".to_owned(), |code| code.to_string()),
                     security::first_line(&outcome.tail)
                 )));
             }
@@ -1550,7 +1550,7 @@ async fn run_google_java_format(
             if !matches!(code, Some(0 | 1)) {
                 return Ok(FamilyRun::failed(format!(
                     "google-java-format exited {}: {}",
-                    code.map_or_else(|| "by signal".to_owned(), ToString::to_string),
+                    code.map_or_else(|| "by signal".to_owned(), |code| code.to_string()),
                     security::first_line(&outcome.tail)
                 )));
             }
@@ -1627,7 +1627,7 @@ async fn run_dotnet_format(
             if !matches!(code, Some(0..=2)) {
                 return Ok(FamilyRun::failed(format!(
                     "dotnet format exited {}: {}",
-                    code.map_or_else(|| "by signal".to_owned(), ToString::to_string),
+                    code.map_or_else(|| "by signal".to_owned(), |code| code.to_string()),
                     security::first_line(&outcome.tail)
                 )));
             }
@@ -1641,7 +1641,7 @@ async fn run_dotnet_format(
             if code != Some(0) && findings.count == 0 && !text.trim().is_empty() {
                 findings = Findings::bounded(vec![Finding {
                     id: "dotnet-format".to_owned(),
-                    title: security::first_line(text).to_owned(),
+                    title: security::first_line(text).clone(),
                     severity: Some("warning".to_owned()),
                     path: None,
                     line: None,
