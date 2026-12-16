@@ -832,6 +832,10 @@ fn tools_with(
         ctest: "ctest",
         make: "make",
         clang_format: "clang-format",
+        mvn: "mvn",
+        gradle: "gradle",
+        google_java_format: "google-java-format",
+        dotnet: "dotnet",
     }
 }
 
@@ -1465,6 +1469,10 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
         ctest: "ctest",
         make: "make",
         clang_format: "clang-format",
+        mvn: "mvn",
+        gradle: "gradle",
+        google_java_format: "google-java-format",
+        dotnet: "dotnet",
     }
 }
 
@@ -2675,9 +2683,18 @@ fn l7_runner_image_pins_language_toolchains() {
         "ARG PNPM_VERSION=9.15.3",
         "ARG BUN_VERSION=1.1.38",
         "ARG GO_VERSION=1.23.4",
+        "ARG JAVA_VERSION=21.0.5_11",
+        "ARG MAVEN_VERSION=3.9.9",
+        "ARG GRADLE_VERSION=8.10.2",
+        "ARG DOTNET_VERSION=8.0.404",
+        "ARG GOOGLE_JAVA_FORMAT_VERSION=1.22.0",
         "FROM node:${NODE_VERSION}-bookworm-slim AS node-tools",
         "FROM oven/bun:${BUN_VERSION} AS bun",
         "FROM golang:${GO_VERSION}-bookworm AS go",
+        "FROM eclipse-temurin:${JAVA_VERSION}-jdk-jammy AS jdk",
+        "FROM maven:${MAVEN_VERSION}-eclipse-temurin-21 AS maven",
+        "FROM gradle:${GRADLE_VERSION}-jdk21 AS gradle",
+        "FROM mcr.microsoft.com/dotnet/sdk:${DOTNET_VERSION} AS dotnet",
         "clang-format",
         "cmake",
         "ctest",
@@ -2686,6 +2703,11 @@ fn l7_runner_image_pins_language_toolchains() {
         "pnpm --version",
         "bun --version",
         "go version",
+        "java -version",
+        "mvn --version",
+        "gradle --version",
+        "google-java-format --version",
+        "dotnet --version",
         "cmake --version",
         "clang-format --version",
     ] {
@@ -2699,9 +2721,13 @@ fn l7_runner_image_pins_language_toolchains() {
         "`js`",
         "`go`",
         "`c`",
+        "`java`",
+        "`csharp`",
         "CODING_RUNNER_JS",
         "CODING_RUNNER_GO",
         "CODING_RUNNER_C",
+        "CODING_RUNNER_JAVA",
+        "CODING_RUNNER_CSHARP",
     ] {
         assert!(
             architecture.contains(needle),
@@ -2709,7 +2735,13 @@ fn l7_runner_image_pins_language_toolchains() {
         );
     }
     let runbook = include_str!("../docs/RUNBOOK.md");
-    for needle in ["CODING_RUNNER_JS", "CODING_RUNNER_GO", "CODING_RUNNER_C"] {
+    for needle in [
+        "CODING_RUNNER_JS",
+        "CODING_RUNNER_GO",
+        "CODING_RUNNER_C",
+        "CODING_RUNNER_JAVA",
+        "CODING_RUNNER_CSHARP",
+    ] {
         assert!(runbook.contains(needle), "RUNBOOK must document {needle}");
     }
 }
@@ -3558,4 +3590,293 @@ async fn analyze_output_is_bounded() {
         MAX_FINDING_ITEMS
     );
     assert!(serde_json::to_string(&result).unwrap().len() <= RESULT_LINE_BUDGET + 64);
+}
+
+// ── language profiles: java, csharp (C1) ─────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn java_profile_runs_maven_and_gradle() {
+    // Maven check: google-java-format then mvn test, with surefire JUnit XML parsed.
+    let work = WorkDir::new("java-maven-check");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let mvn_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$3" = "test" ]; then
+  mkdir -p target/surefire-reports
+  printf '%s' '<testsuite name="AppTest" tests="2"><testcase classname="com.example.AppTest" name="one"/><testcase classname="com.example.AppTest" name="two"/></testsuite>' > target/surefire-reports/TEST-com.example.AppTest.xml
+fi
+exit 0"#,
+        log = log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        mvn: fake_tool(&dir, "mvn", &mvn_body),
+        google_java_format: fake_tool(
+            &dir,
+            "google-java-format",
+            &log_script(work.source(), "exit 0"),
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("pom.xml", "<project/>\n"),
+        ("src/main/java/App.java", "public class App {}\n"),
+    ]);
+    let mut request = spec(JobKind::Check, Some(source.clone()));
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["google-java-format", "mvn test"]);
+    let lines = log_lines(work.source());
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].starts_with("--dry-run --set-exit-if-changed")
+            && lines[0].ends_with("src/main/java/App.java"),
+        "google-java-format argv: {}",
+        lines[0]
+    );
+    assert_eq!(lines[1], "-B -Dstyle.color=never test");
+    let report = result.tests.first().expect("surefire report");
+    assert_eq!(report.check, "mvn test");
+    assert_eq!(report.total, 2);
+    assert_eq!(report.passed, 2);
+
+    // Maven build.
+    let work = WorkDir::new("java-maven-build");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let tools = coding::runner::security::Tools {
+        mvn: fake_tool(&dir, "mvn", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = spec(
+        JobKind::Build,
+        Some(inline_source(&[("pom.xml", "<project/>\n")])),
+    );
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "mvn package");
+    assert_eq!(log_lines(work.source()), ["-B -DskipTests package"]);
+
+    // Gradle check with a build/test-results JUnit XML report.
+    let work = WorkDir::new("java-gradle-check");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let gradle_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$2" = "test" ]; then
+  mkdir -p build/test-results/test
+  printf '%s' '<testsuite name="AppTest" tests="1"><testcase classname="com.example.AppTest" name="one"/></testsuite>' > build/test-results/test/TEST-com.example.AppTest.xml
+fi
+exit 0"#,
+        log = log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        gradle: fake_tool(&dir, "gradle", &gradle_body),
+        google_java_format: fake_tool(
+            &dir,
+            "google-java-format",
+            &log_script(work.source(), "exit 0"),
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("build.gradle.kts", "plugins {}\n"),
+        ("src/main/java/App.java", "public class App {}\n"),
+    ]);
+    let mut request = spec(JobKind::Check, Some(source.clone()));
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["google-java-format", "gradle test"]);
+    let lines = log_lines(work.source());
+    assert_eq!(lines[1], "--no-daemon test");
+    let report = result.tests.first().expect("gradle JUnit report");
+    assert_eq!(report.total, 1);
+    assert_eq!(report.passed, 1);
+
+    // Gradle build.
+    let work = WorkDir::new("java-gradle-build");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let tools = coding::runner::security::Tools {
+        gradle: fake_tool(&dir, "gradle", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = spec(
+        JobKind::Build,
+        Some(inline_source(&[("build.gradle", "plugins {}\n")])),
+    );
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "gradle assemble");
+    assert_eq!(log_lines(work.source()), ["--no-daemon assemble"]);
+}
+
+#[tokio::test]
+async fn java_lint_without_google_java_format_is_unsupported() {
+    let work = WorkDir::new("java-lint-missing-formatter");
+    let tools = coding::runner::security::Tools {
+        google_java_format: "/nonexistent/google-java-format",
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("pom.xml", "<project/>\n"),
+        ("src/main/java/App.java", "public class App {}\n"),
+    ]);
+    let mut request = spec(JobKind::Lint, Some(source));
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains("google-java-format"),
+        "{}",
+        result.summary
+    );
+    assert_eq!(result.checks.len(), 1, "{result:?}");
+    assert_eq!(
+        result.checks[0].status,
+        coding::runner::result::CheckStatus::Unavailable
+    );
+}
+
+#[tokio::test]
+async fn java_and_csharp_missing_markers_are_unsupported() {
+    let work = WorkDir::new("java-csharp-markers");
+    let tools = language_tools(work.source());
+    let mut request = spec(
+        JobKind::Lint,
+        Some(inline_source(&[("App.java", "public class App {}\n")])),
+    );
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains("pom.xml") && result.summary.contains("build.gradle"),
+        "{}",
+        result.summary
+    );
+
+    let work = WorkDir::new("csharp-marker-missing");
+    let tools = language_tools(work.source());
+    let mut request = spec(
+        JobKind::Lint,
+        Some(inline_source(&[("Program.cs", "class Program {}\n")])),
+    );
+    request.input.profile = Profile::CSharp;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains(".sln") && result.summary.contains(".csproj"),
+        "{}",
+        result.summary
+    );
+}
+
+#[tokio::test]
+async fn csharp_profile_runs_dotnet_build_test_and_format() {
+    let work = WorkDir::new("csharp-check");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let dotnet_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "test" ]; then
+  outdir="."
+  logger=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--results-directory" ]; then outdir="$arg"; fi
+    if [ "$prev" = "--logger" ]; then logger="$arg"; fi
+    prev="$arg"
+  done
+  if [ -n "$logger" ]; then
+    file=$(printf '%s' "$logger" | sed 's/^.*LogFileName=//')
+    printf '%s' '<TestRun><Results><UnitTestResult testName="Demo.Tests.Adds" outcome="Passed"/><UnitTestResult testName="Demo.Tests.Fails" outcome="Failed"><Output><ErrorInfo><Message>boom</Message></ErrorInfo></Output></UnitTestResult></Results></TestRun>' > "$outdir/$file"
+  fi
+  exit 1
+fi
+exit 0"#,
+        log = log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", &dotnet_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("App.csproj", "<Project/>\n"),
+        ("Program.cs", "class Program {}\n"),
+    ]);
+    let mut request = spec(JobKind::Check, Some(source.clone()));
+    request.input.profile = Profile::CSharp;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["dotnet format", "dotnet test"]);
+    let lines = log_lines(work.source());
+    assert_eq!(lines[0], "format --verify-no-changes");
+    assert!(
+        lines[1].starts_with("test --logger trx;LogFileName=dotnet-src.trx --results-directory "),
+        "dotnet test argv: {}",
+        lines[1]
+    );
+    let report = result.tests.first().expect("trx report");
+    assert_eq!(report.check, "dotnet test");
+    assert_eq!(report.total, 2);
+    assert_eq!(report.passed, 1);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.failures[0].name, "Demo.Tests.Fails");
+    assert!(report.failures[0].message.contains("boom"));
+
+    // Build.
+    let work = WorkDir::new("csharp-build");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = spec(
+        JobKind::Build,
+        Some(inline_source(&[("App.csproj", "<Project/>\n")])),
+    );
+    request.input.profile = Profile::CSharp;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "dotnet build");
+    assert_eq!(log_lines(work.source()), ["build"]);
+
+    // Console summary fallback when no TRX file is produced.
+    let work = WorkDir::new("csharp-test-summary");
+    let dir = work.source().join(".tools");
+    let body = "if [ \"$1\" = \"test\" ]; then printf '%s\\n' 'Failed!  - Failed:     1, Passed:     2, Skipped:     1, Total:     4, Duration: 1 s - App.dll'; fi; exit 0";
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", body),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = spec(
+        JobKind::Test,
+        Some(inline_source(&[("App.sln", "Microsoft Visual Studio\n")])),
+    );
+    request.input.profile = Profile::CSharp;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.tests.first().expect("console summary report");
+    assert_eq!(report.total, 4);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.passed, 2);
+    assert_eq!(report.skipped, 1);
 }

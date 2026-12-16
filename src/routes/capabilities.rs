@@ -98,6 +98,24 @@ const PROFILES: &[ProfileCapability] = &[
         coverage: false,
         test_discovery: false,
     },
+    ProfileCapability {
+        name: "java",
+        markers: &["pom.xml", "build.gradle", "build.gradle.kts"],
+        job_kinds: &["test", "lint", "build", "check"],
+        tools: &["google-java-format", "mvn", "gradle"],
+        test_types: &["unit"],
+        coverage: false,
+        test_discovery: false,
+    },
+    ProfileCapability {
+        name: "csharp",
+        markers: &[".sln", ".csproj"],
+        job_kinds: &["test", "lint", "build", "check"],
+        tools: &["dotnet format", "dotnet build", "dotnet test"],
+        test_types: &["unit"],
+        coverage: false,
+        test_discovery: false,
+    },
 ];
 
 const JOB_KINDS: &[JobKindCapability] = &[
@@ -223,7 +241,10 @@ mod tests {
     fn document_lists_profiles_kinds_and_schemas() {
         let doc = capabilities_doc();
         let names: Vec<&str> = doc.profiles.iter().map(|profile| profile.name).collect();
-        assert_eq!(names, vec!["rust", "python", "js", "go", "c"]);
+        assert_eq!(
+            names,
+            vec!["rust", "python", "js", "go", "c", "java", "csharp"]
+        );
         let rust = doc
             .profiles
             .iter()

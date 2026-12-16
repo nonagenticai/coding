@@ -1103,12 +1103,16 @@ async fn l7_profile_capabilities_are_refused_before_any_pod() {
         ("js", coding::sandbox::JS_ENV),
         ("go", coding::sandbox::GO_ENV),
         ("c", coding::sandbox::C_ENV),
+        ("java", coding::sandbox::JAVA_ENV),
+        ("csharp", coding::sandbox::CSHARP_ENV),
     ] {
         let stub = stub(StubInner::default());
         let sandbox = sandbox_with(&stub, |config| match profile {
             "js" => config.js = false,
             "go" => config.go = false,
             "c" => config.c = false,
+            "java" => config.java = false,
+            "csharp" => config.csharp = false,
             other => panic!("unexpected profile {other}"),
         })
         .await;
@@ -1126,6 +1130,8 @@ async fn l7_profile_capabilities_are_refused_before_any_pod() {
             "js" => matches!(error, SandboxError::JsNotEnabled),
             "go" => matches!(error, SandboxError::GoNotEnabled),
             "c" => matches!(error, SandboxError::CNotEnabled),
+            "java" => matches!(error, SandboxError::JavaNotEnabled),
+            "csharp" => matches!(error, SandboxError::CSharpNotEnabled),
             other => panic!("unexpected profile {other}"),
         };
         assert!(refused, "{profile}: unexpected refusal {error:?}");

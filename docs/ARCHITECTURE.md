@@ -82,7 +82,8 @@ cancel poll.
   revision into the upload transport at claim time and reports `workspaces: [{id, revision}]` on
   the result). `parity_schema`, `parity_behaviour` and `parity_perf` are refused at create
   (`400 unsupported_job_kind`) until implemented.
-- `Profile`: `rust` (default, omitted on the wire) | `python` | `js` | `go` | `c`.
+- `Profile`: `rust` (default, omitted on the wire) | `python` | `js` | `go` | `c` | `java` |
+  `csharp`.
 
 ## Runner plans
 
@@ -106,13 +107,28 @@ Plans are compiled-in tables (`src/runner/mod.rs`), never a shell string:
   --output-junit <path>`; a Makefile-only tree runs `make` and `make test`. Lint and format run
   `clang-format` over the tree's discovered C/C++ sources (`--dry-run --Werror` for lint, `-i`
   for format). `lock` is `unsupported` for C/C++ (there is no lockfile).
+- java: the build tool is selected from the materialised tree — `pom.xml` → Maven,
+  `build.gradle`/`build.gradle.kts` → Gradle. Maven runs `mvn -B -Dstyle.color=never test` for
+  test and `mvn -B -DskipTests package` for build; Gradle runs `gradle --no-daemon test` and
+  `gradle --no-daemon assemble`. Lint and the check plan run
+  `google-java-format --dry-run --set-exit-if-changed` over the discovered `.java` sources; when
+  the formatter is absent from the runner image the step is reported `unavailable` (and a lint
+  job with no other check is `unsupported`) rather than failing the tree. Test reports are read
+  from `target/surefire-reports/TEST-*.xml` (Maven) or `build/test-results/test/TEST-*.xml`
+  (Gradle); when no XML report exists and the console carries a `Tests run:` / `tests completed`
+  summary, that honest count is parsed instead.
+- csharp: `dotnet format --verify-no-changes` (lint), `dotnet build` (build) and `dotnet test`
+  (test), with the test step writing a TRX report (`--logger trx;LogFileName=…`) that is parsed
+  into `result.tests`; when no TRX file exists, the console summary (`Passed! - Failed: …,
+  Passed: …, Skipped: …, Total: …`) is parsed instead.
 
 Single-source jobs materialise at `/tmp/src`; multi-source jobs at `/tmp/sources/<name>` with a
 per-source `.target`. One Pod serves every source, so a Rust target and its pinned Python sources
 share one throwaway PostgreSQL/Redis and one result.
 
 A source that does not carry any marker its profile needs (`Cargo.toml` / `pyproject.toml` /
-`package.json` or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile`) is `unsupported`
+`package.json` or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile` / `pom.xml`,
+`build.gradle` or `build.gradle.kts` / a root `.sln` or `.csproj`) is `unsupported`
 (exit 2) for the whole job before any step runs — never a misleading failing check. A service
 that will not start or dies mid-step is exit 3, not a verdict about the code.
 
@@ -207,20 +223,22 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
   `ran|failed|unsupported` and a reason when not ran, and mirrored as a check for the shared
   verdict:
   - `structure` — bounded file/symbol/LOC counts and per-language file counts (`structure`).
+    Tree-sitter parses Rust, Python, JS/TS/TSX, Go, C/C++, Java and C#.
   - `complexity` — per-function cyclomatic complexity and line span from the same tree-sitter
     parse, bounded top-N (`complexity`).
   - `dependency` — bounded lockfile/manifest inventory (`dependencies`, `items[]` with
     `{name, version?, kind, path}`) reusing the scan/crate-map manifest detection.
   - `quality` — clippy (Rust), ruff `--isolated` diagnostics (Python), eslint (JavaScript/
-    TypeScript), `go vet ./...` (Go). A binary the runner image does not carry is `unsupported`
-    with a reason naming the missing tool.
+    TypeScript), `go vet ./...` (Go), `google-java-format --dry-run --set-exit-if-changed`
+    (Java) and `dotnet format --verify-no-changes` (C#). A binary the runner image does not carry
+    is `unsupported` with a reason naming the missing tool.
   - `hunts` — clippy security lints (Rust), ruff `--select S` (Python), semgrep with the pinned
     community ruleset for the other semgrep languages (JavaScript/TypeScript, Go, Java, Ruby, PHP,
     C#, C/C++). A missing ruleset is `unsupported`, naming the ecosystem.
-  A family an ecosystem cannot run (C/C++ quality/dependency; tree-sitter-less languages'
-  structure/complexity; HTML/shell) is never in the default set and answers `unsupported` with a
-  reason when requested. An HTML-only or shell-only tree with no default family is `unsupported`,
-  naming what was detected.
+  A family an ecosystem cannot run (C/C++ quality/dependency; Ruby/PHP structure/complexity;
+  Java/C# dependency inventory; HTML/shell) is never in the default set and answers `unsupported`
+  with a reason when requested. An HTML-only or shell-only tree with no default family is
+  `unsupported`, naming what was detected.
 - Findings live on the check and the family report (`findings {count, truncated, items}`); each
   item carries the rule (`id`), message (`title`), file/target path (`path`, relative to the tree
   root) and `line` when the tool reports one. Finding, report and inventory lists are bounded, and
@@ -240,10 +258,12 @@ sha256; the trivy vulnerability DB is fetched per job into `/tmp`, never baked, 
 cannot serve a stale DB silently.
 
 The language profiles pin their toolchains too: Node.js 22.12.0 (with npm), pnpm 9.15.3,
-Bun 1.1.38 and Go 1.23.4 (go + gofmt) come from version-pinned official images; CMake/CTest and
-clang-format come from the Debian trixie apt packages of the `postgres:19` runtime base. The
-runner image build smoke-checks `node`, `npm`, `pnpm`, `bun`, `go`, `gofmt`, `cmake`, `ctest` and
-`clang-format` versions.
+Bun 1.1.38, Go 1.23.4 (go + gofmt), Eclipse Temurin JDK 21.0.5_11, Maven 3.9.9, Gradle 8.10.2,
+google-java-format 1.22.0 (sha256-pinned all-deps jar) and .NET SDK 8.0.404 come from
+version-pinned official images or release assets; CMake/CTest and clang-format come from the
+Debian trixie apt packages of the `postgres:19` runtime base. The runner image build smoke-checks
+`node`, `npm`, `pnpm`, `bun`, `go`, `gofmt`, `java`, `mvn`, `gradle`, `google-java-format`,
+`dotnet`, `cmake`, `ctest` and `clang-format` versions.
 
 ### Deliberately not ported from `coding-security`
 
@@ -273,10 +293,10 @@ capability are refused
 `scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `image_scan`, the bounded
 `command` kind and the mutating `format`/`lock` kinds each need their own `CODING_RUNNER_*`
 flag, off by default. The new language profiles are also gated by their own capability flags —
-`CODING_RUNNER_JS`, `CODING_RUNNER_GO` and `CODING_RUNNER_C` — and the profile must also appear
-in `CODING_RUNNER_PROFILES`; with a flag off a job naming that profile is refused before a Pod
-exists. `CODING_RUNNER_MUTATE` gates `format`/`lock` for every profile, including `js`, `go` and
-`c`.
+`CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C`, `CODING_RUNNER_JAVA` and
+`CODING_RUNNER_CSHARP` — and the profile must also appear in `CODING_RUNNER_PROFILES`; with a
+flag off a job naming that profile is refused before a Pod exists. `CODING_RUNNER_MUTATE` gates
+`format`/`lock` for every profile, including `js`, `go` and `c`.
 
 A Pod waiting on an image or config reason, or one the scheduler calls `Unschedulable`, is
 `Stuck`: retryable infrastructure reported before the job timeout, never a verdict about the
@@ -377,9 +397,10 @@ blobs referenced by revision manifests as well as by the current tree and base s
   with the base snapshot in batches and caps the unified text at 1 MiB.
 - `tree` lists sorted entries with a keyset cursor (`after`) and each entry's `symlink` flag and
   git-style `mode` (`100644`, `100755`, `120000`). Symlinks are never followed.
-- `symbols` parses Rust, Python, JavaScript/TypeScript (JS/TS/TSX), Go and C/C++ workspace files
-  with tree-sitter and returns definitions (functions, methods, structs, enums, traits, impls,
-  classes, interfaces, namespaces; name, kind, parent, line range, signature) plus imports —
+- `symbols` parses Rust, Python, JavaScript/TypeScript (JS/TS/TSX), Go, C/C++, Java and C#
+  workspace files with tree-sitter and returns definitions (functions, methods, structs, enums,
+  traits, impls, classes, interfaces, namespaces, Java/C# fields and properties; name, kind,
+  parent, line range, signature) plus imports —
   navigation, not a verdict. Caps are aggregate across files (2 000 symbols, 1 000 per file,
   2 000 imports of at most 500 bytes each, 2 000 files; `truncated` set when any cap binds). A file
   in a language with no parser is listed in `unsupported[{path, language}]` (bounded) rather than
@@ -447,7 +468,7 @@ profile?}`. The worker applies `changes` to an in-memory copy (the same op engin
 `/api/workspaces/apply`), packs the overlay, and sends the Pod an ordinary **check** spec for the
 profile detected from the edited tree in precedence order: `Cargo.toml` → rust, `pyproject.toml` →
 python, `package.json`/`tsconfig.json` → js, `go.mod` → go, `CMakeLists.txt`/`Makefile` → c,
-else rust. The result merges `diff` (unified
+`pom.xml`/`build.gradle`/`build.gradle.kts` → java, a root `.sln`/`.csproj` → csharp, else rust. The result merges `diff` (unified
 diff + stats of the trial edits) and `changes` (per-op outcomes) onto the check result; the
 workspace revision never changes. A stale `expected_revision` fails with `revision_conflict`.
 

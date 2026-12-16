@@ -29,13 +29,13 @@ built for.
 | `CODING_WORKER_CONCURRENCY` | worker | default 4, max 8 (bounded by the kata quota) |
 | `CODING_RUNS_NAMESPACE` | worker | where job Pods are created (`coding-runs`) |
 | `CODING_RUNNER_IMAGE` | worker | the pinned runner digest |
-| `CODING_RUNNER_PROFILES` | worker | e.g. `rust,python,js,go,c` (unset means `rust`) |
+| `CODING_RUNNER_PROFILES` | worker | e.g. `rust,python,js,go,c,java,csharp` (unset means `rust`) |
 | `CODING_RUNNER_MULTI_SOURCE` | worker | `1` enables `input.sources` |
 | `CODING_RUNNER_SCAN`, `CODING_RUNNER_ANALYZE` | worker | `1` enables the `scan`/`analyze` kinds |
 | `CODING_RUNNER_OPTIONS` | worker | `1` enables `input.options` |
 | `CODING_RUNNER_TEST_FILTER` | worker | `1` enables `input.options.test_filter` (nextest `-E` / pytest `-k`) |
 | `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN` | worker | each `1` enables its report kind; all off by default |
-| `CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C` | worker | each `1` enables that language toolchain (`js` node/npm/pnpm/bun, `go` go/gofmt, `c` cmake/ctest/make/clang-format); off by default and the profile must also be listed in `CODING_RUNNER_PROFILES` |
+| `CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C`, `CODING_RUNNER_JAVA`, `CODING_RUNNER_CSHARP` | worker | each `1` enables that language toolchain (`js` node/npm/pnpm/bun, `go` go/gofmt, `c` cmake/ctest/make/clang-format, `java` jdk/mvn/gradle/google-java-format, `csharp` dotnet SDK); off by default and the profile must also be listed in `CODING_RUNNER_PROFILES` |
 | `CODING_RUNNER_MUTATE` | worker | `1` enables the mutating `format`/`lock` kinds (return changed files inline or via `POST /api/jobs/files`) for every profile including `js`/`go`/`c`; off by default |
 | `CODING_RUNNER_COMMAND` | worker | `1` enables the bounded `command` kind (allowlisted argv, no shell, lazy services, optional changed files); off by default |
 | `CODING_RUNNER_ROOTS` | worker | `1` enables a named source's `root` subdirectory (multi-project workspaces); off by default |
@@ -104,7 +104,7 @@ external `$ref`, a malformed node), not infrastructure.
 |---|---|
 | 400 / 422 `invalid_job_input` | the closed contract refused the body; read the message |
 | `sandbox_not_configured` | the job needs a runner capability whose flag is off |
-| `unsupported` (exit 2) | the tree lacks any marker its profile needs (`Cargo.toml` / `pyproject.toml` / `package.json` or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile`), or the kind is not applicable (`build` for Python, `lock` for C/C++) |
+| `unsupported` (exit 2) | the tree lacks any marker its profile needs (`Cargo.toml` / `pyproject.toml` / `package.json` or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile` / `pom.xml`, `build.gradle` or `build.gradle.kts` / a root `.sln` or `.csproj`), or the kind is not applicable (`build` for Python, `lock` for C/C++/Java/C#), or a required linter such as `google-java-format` is absent from the image |
 | exit 3 | a throwaway PostgreSQL/Redis died or never started — infrastructure, not the code |
 | `runner_failed` | the Pod ended without a result line |
 | `timeout` / status `timed_out` | the job's `timeout_seconds` (default 900) expired; the Pod is reaped |
@@ -193,10 +193,13 @@ run.
   static `POST /api/workspaces/blob` with `{id, path, offset?, length?}` for base64 chunks up to
   the 8 MiB file cap (`truncated`, `next_offset`).
 - `check`/`test` results include structured `tests[]` parsed from `pytest`/`nextest` JUnit reports,
-  Bun's JUnit reporter, CTest's `--output-junit` report and Go's `go test -json` stream.
+  Bun's JUnit reporter, CTest's `--output-junit` report, Maven surefire / Gradle JUnit XML
+  (falling back to their console summaries), Go's `go test -json` stream and dotnet's TRX report
+  (falling back to its console summary).
 - `js` selects bun/npm/pnpm from the lockfile or `package.json` `packageManager`; `go` runs
-  gofmt/vet/build/test; `c` runs cmake/ctest or make plus clang-format. `evaluate` detects the
-  new profiles from the workspace root markers in the order rust, python, js, go, c.
+  gofmt/vet/build/test; `c` runs cmake/ctest or make plus clang-format; `java` runs Maven or
+  Gradle plus google-java-format; `csharp` runs dotnet format/build/test. `evaluate` detects the
+  profiles from the workspace root markers in the order rust, python, js, go, c, java, csharp.
 - `github_op` `output` accepts `include`/`exclude` path globs, `root` (workspace subtree mapped
   to the repo root), `prune` (opt-in deletions limited to the recorded import base), and
   `mark_ready`; an existing open PR has its title/body updated only when changed and an
@@ -225,8 +228,8 @@ report (`file`/target `path`, `line`, rule `id`, message `title`); a green job m
 ran, not that the tree is clean. A missing analyzer binary/ruleset or an unsupported ecosystem
 family reports `unsupported` with the reason — never a silent empty result.
 
-`POST /api/workspaces/symbols` outlines Rust, Python, JS/TS, Go and C/C++ definitions and
-imports with aggregate caps across files; an unsupported file language is named in
+`POST /api/workspaces/symbols` outlines Rust, Python, JS/TS, Go, C/C++, Java and C# definitions
+and imports with aggregate caps across files; an unsupported file language is named in
 `unsupported[]`.
 
 The report kinds answer beside them: `crate_map` (a `uv.lock` tree's direct `PyPI` dependencies
@@ -238,8 +241,8 @@ job — never an empty pass.
 The capabilities are flags on the worker and are raised only with the image that carries them:
 `CODING_RUNNER_SCAN`, `CODING_RUNNER_ANALYZE`, `CODING_RUNNER_OPTIONS` (the `skip_doc_tests`
 option), `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`,
-`CODING_RUNNER_IMAGE_SCAN`, `CODING_RUNNER_JS`, `CODING_RUNNER_GO` and `CODING_RUNNER_C`. All are
-off unless set. A job of a kind the image does not
+`CODING_RUNNER_IMAGE_SCAN`, `CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C`,
+`CODING_RUNNER_JAVA` and `CODING_RUNNER_CSHARP`. All are off unless set. A job of a kind the image does not
 implement is refused at create time with `sandbox_not_configured`, before a Pod exists. Roll a
 capability in **one** gitops commit — the new runner digest and the flag together; setting a flag
 against an old digest is a deployment error, not a job failure.
@@ -248,8 +251,9 @@ The runner image bakes betterleaks 1.10.1, cargo-audit 0.22.2, ruff 0.17.6, pip-
 trivy 0.76.2, syft 1.57.0 and semgrep 1.188.0 with the community ruleset pinned at commit
 `a5ad1714f00c9f7fde980cab0ea1d6dc6d414fd2`; the fleet betterleaks config is vendored at
 `/opt/betterleaks/fleet.toml`. The language toolchains are pinned as Node.js 22.12.0,
-pnpm 9.15.3, Bun 1.1.38 and Go 1.23.4, with cmake/ctest/clang-format from the Debian trixie apt
-set; the image build smoke-checks every version.
+pnpm 9.15.3, Bun 1.1.38, Go 1.23.4, Eclipse Temurin JDK 21.0.5_11, Maven 3.9.9, Gradle 8.10.2,
+google-java-format 1.22.0 and .NET SDK 8.0.404, with cmake/ctest/clang-format from the Debian
+trixie apt set; the image build smoke-checks every version.
 
 ### Which failure class is this?
 

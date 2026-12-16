@@ -636,6 +636,20 @@ async fn l7_evaluate_detects_new_profiles() {
                 ("main.c", "int main(void) { return 0; }\n"),
             ][..],
         ),
+        (
+            "java",
+            &[
+                ("pom.xml", "<project/>\n"),
+                ("src/main/java/App.java", "public class App {}\n"),
+            ][..],
+        ),
+        (
+            "csharp",
+            &[
+                ("App.csproj", "<Project/>\n"),
+                ("Program.cs", "class Program {}\n"),
+            ][..],
+        ),
     ] {
         let ws_tree = tree(files);
         let base = NewWorkspaceBase {

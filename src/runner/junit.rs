@@ -6,6 +6,7 @@
 //! malformed report is an error string, never a panic and never a verdict change.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use crate::runner::result::{TestFailure, TestReport};
 
@@ -27,6 +28,11 @@ pub fn parse_file(
     source: Option<&str>,
     check: &str,
 ) -> Result<TestReport, String> {
+    let text = read_report_text(path)?;
+    parse(&text, source, check)
+}
+
+fn read_report_text(path: &Path) -> Result<String, String> {
     let meta = std::fs::metadata(path)
         .map_err(|error| format!("cannot stat {}: {error}", path.display()))?;
     if meta.len() > MAX_REPORT_BYTES {
@@ -38,8 +44,353 @@ pub fn parse_file(
     }
     let bytes =
         std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let text = String::from_utf8_lossy(&bytes);
-    parse(&text, source, check)
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Find the `TEST-*.xml` JUnit files under `dir` (surefire and Gradle both use that naming),
+/// sorted so the aggregate report is deterministic. Bounded in depth and count.
+#[must_use]
+pub fn find_junit_reports(dir: &Path) -> Vec<PathBuf> {
+    const MAX_DEPTH: usize = 3;
+    const MAX_FILES: usize = 500;
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > MAX_DEPTH || out.len() >= MAX_FILES {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
+            if out.len() >= MAX_FILES {
+                return;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                walk(&entry.path(), depth + 1, out);
+            } else if kind.is_file() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("TEST-") && name.ends_with(".xml") {
+                    out.push(entry.path());
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, 0, &mut out);
+    out.sort();
+    out
+}
+
+/// Parse several JUnit XML files into one bounded [`TestReport`] (Maven surefire and Gradle write
+/// one file per test class).
+///
+/// # Errors
+///
+/// A message when `paths` is empty or any report cannot be read or parsed.
+pub fn parse_file_list(
+    paths: &[PathBuf],
+    source: Option<&str>,
+    check: &str,
+) -> Result<TestReport, String> {
+    if paths.is_empty() {
+        return Err("no JUnit report files were found".to_owned());
+    }
+    let mut total = 0usize;
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut failures: Vec<TestFailure> = Vec::new();
+    let mut truncated = false;
+    for path in paths {
+        let report = parse_file(path, source, check)?;
+        total += report.total;
+        passed += report.passed;
+        failed += report.failed;
+        skipped += report.skipped;
+        truncated |= report.truncated;
+        for failure in report.failures {
+            if failures.len() < MAX_FAILURES {
+                failures.push(failure);
+            } else {
+                truncated = true;
+            }
+        }
+    }
+    if failed > failures.len() {
+        truncated = true;
+    }
+    Ok(TestReport {
+        source: source.map(str::to_owned),
+        check: check.to_owned(),
+        total,
+        passed,
+        failed,
+        skipped,
+        failures,
+        truncated,
+    })
+}
+
+/// Read and parse a Visual Studio `.trx` report (`dotnet test --logger trx`).
+///
+/// # Errors
+///
+/// A message when the file cannot be read, is over [`MAX_REPORT_BYTES`], or is not a TRX
+/// document.
+pub fn parse_trx_file(
+    path: &Path,
+    source: Option<&str>,
+    check: &str,
+) -> Result<TestReport, String> {
+    let text = read_report_text(path)?;
+    parse_trx(&text, source, check)
+}
+
+/// Parse a TRX XML document into a bounded [`TestReport`]. Each `<UnitTestResult>` is one test;
+/// its `outcome` classifies it and an `<ErrorInfo><Message>` is the failure message.
+///
+/// # Errors
+///
+/// A message when the document carries no `<TestRun>`/`<UnitTestResult>` root.
+#[allow(clippy::missing_panics_doc)] // reason: slice indices are maintained within the string.
+pub fn parse_trx(text: &str, source: Option<&str>, check: &str) -> Result<TestReport, String> {
+    let mut total = 0usize;
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut failures = Vec::new();
+    let mut truncated = false;
+    let mut saw_result = false;
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let Some(rel) = text[index..].find("<UnitTestResult") else {
+            break;
+        };
+        let tag_start = index + rel;
+        let after = tag_start + "<UnitTestResult".len();
+        if !matches!(
+            bytes.get(after).copied(),
+            Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')
+        ) {
+            index = after;
+            continue;
+        }
+        saw_result = true;
+        let Some(tag_end) = find_tag_end(text, tag_start) else {
+            return Err("unterminated <UnitTestResult> tag".to_owned());
+        };
+        let tag = &text[tag_start..tag_end];
+        let self_closing = tag.trim_end().ends_with("/>");
+        let name = attr(tag, "testName").unwrap_or_else(|| "<unnamed>".to_owned());
+        let outcome = attr(tag, "outcome").unwrap_or_default();
+        let (body_end, body) = if self_closing {
+            (tag_end, "")
+        } else {
+            let Some((close_start, close_end)) =
+                find_matching_close(text, tag_end, "UnitTestResult")
+            else {
+                return Err("unterminated <UnitTestResult> element".to_owned());
+            };
+            (close_end, &text[tag_end..close_start])
+        };
+        total += 1;
+        match outcome.to_ascii_lowercase().as_str() {
+            "passed" | "completed" | "warning" => passed += 1,
+            "failed" | "error" | "timeout" | "aborted" | "passedbutrunaborted" => {
+                failed += 1;
+                if failures.len() < MAX_FAILURES {
+                    let message = trx_failure_message(body);
+                    let path = name.rsplit_once('.').map(|(class, _)| class.to_owned());
+                    failures.push(TestFailure {
+                        name: name.clone(),
+                        path,
+                        message: truncate_chars(&message, MAX_MESSAGE_CHARS),
+                    });
+                } else {
+                    truncated = true;
+                }
+            }
+            _ => skipped += 1,
+        }
+        index = body_end;
+    }
+    if !saw_result && !text.contains("<TestRun") {
+        return Err("the report is not TRX XML: no <TestRun> or <UnitTestResult>".to_owned());
+    }
+    if failed > failures.len() {
+        truncated = true;
+    }
+    Ok(TestReport {
+        source: source.map(str::to_owned),
+        check: check.to_owned(),
+        total,
+        passed,
+        failed,
+        skipped,
+        failures,
+        truncated,
+    })
+}
+
+fn trx_failure_message(body: &str) -> String {
+    let nested = child_element(body, "ErrorInfo")
+        .and_then(|info| child_element(info, "Message"))
+        .map(element_text)
+        .filter(|message| !message.is_empty());
+    let direct = child_element(body, "Message")
+        .map(element_text)
+        .filter(|message| !message.is_empty());
+    nested
+        .or(direct)
+        .unwrap_or_else(|| "test failed".to_owned())
+}
+
+/// The decoded text content of one XML element (its opening tag, body and closing tag).
+fn element_text(element: &str) -> String {
+    let Some(open_end) = element.find('>') else {
+        return String::new();
+    };
+    let rest = &element[open_end + 1..];
+    let close = rest.rfind("</").unwrap_or(rest.len());
+    decode_entities(rest[..close].trim())
+}
+
+/// Parse a console test summary from a tool that did not produce a structured report file. Honest
+/// counts only: when no summary line is present the answer is `None`, never a fabricated total.
+#[must_use]
+pub fn parse_console_summary(
+    check: &str,
+    stdout: &str,
+    source: Option<&str>,
+) -> Option<TestReport> {
+    let (total, failed, skipped) = match check {
+        "mvn test" => parse_maven_summary(stdout)?,
+        "gradle test" => parse_gradle_summary(stdout)?,
+        "dotnet test" => parse_dotnet_summary(stdout)?,
+        _ => return None,
+    };
+    let passed = total.saturating_sub(failed).saturating_sub(skipped);
+    Some(TestReport {
+        source: source.map(str::to_owned),
+        check: check.to_owned(),
+        total,
+        passed,
+        failed,
+        skipped,
+        failures: Vec::new(),
+        truncated: failed > 0,
+    })
+}
+
+fn parse_maven_summary(stdout: &str) -> Option<(usize, usize, usize)> {
+    for line in stdout.lines().rev() {
+        if !line.contains("Tests run:") || !line.contains("Failures:") {
+            continue;
+        }
+        let Some(total) = number_after(line, "Tests run:") else {
+            continue;
+        };
+        let failures = number_after(line, "Failures:").unwrap_or(0);
+        let errors = number_after(line, "Errors:").unwrap_or(0);
+        let skipped = number_after(line, "Skipped:").unwrap_or(0);
+        return Some((total, failures + errors, skipped));
+    }
+    None
+}
+
+fn number_after(line: &str, key: &str) -> Option<usize> {
+    let start = line.find(key)? + key.len();
+    let rest = line[start..].trim_start_matches([':', ' ', '\t']);
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+fn parse_gradle_summary(stdout: &str) -> Option<(usize, usize, usize)> {
+    for line in stdout.lines().rev() {
+        let lower = line.to_ascii_lowercase();
+        let (index, marker_length) = if let Some(index) = lower.find("tests completed") {
+            (index, "tests completed".len())
+        } else if let Some(index) = lower.find("test completed") {
+            (index, "test completed".len())
+        } else {
+            continue;
+        };
+        let prefix = line[..index].trim();
+        let Some(last) = prefix.split_whitespace().last() else {
+            continue;
+        };
+        let digits: String = last.chars().filter(char::is_ascii_digit).collect();
+        let Ok(total) = digits.parse::<usize>() else {
+            continue;
+        };
+        let rest = &line[index + marker_length..];
+        let mut failed = 0usize;
+        let mut skipped = 0usize;
+        for part in rest.split(',') {
+            let part = part.trim();
+            let lower_part = part.to_ascii_lowercase();
+            let leading: String = part
+                .chars()
+                .take_while(|character| character.is_ascii_digit())
+                .collect();
+            let count = leading.parse::<usize>().unwrap_or(0);
+            if lower_part.ends_with("failed") {
+                failed = count;
+            } else if lower_part.ends_with("skipped") {
+                skipped = count;
+            }
+        }
+        return Some((total, failed, skipped));
+    }
+    None
+}
+
+fn parse_dotnet_summary(stdout: &str) -> Option<(usize, usize, usize)> {
+    let mut found = None;
+    for line in stdout.lines() {
+        if !line.contains("Failed:") || !line.contains("Passed:") || !line.contains("Total:") {
+            continue;
+        }
+        let mut failed = None;
+        let mut passed = None;
+        let mut skipped = 0usize;
+        let mut total = None;
+        for part in line.split(',') {
+            let Some((key, value)) = part.split_once(':') else {
+                continue;
+            };
+            let key = key
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_matches(|character: char| !character.is_ascii_alphabetic())
+                .to_ascii_lowercase();
+            let digits: String = value
+                .chars()
+                .filter(|character| character.is_ascii_digit())
+                .collect();
+            let Ok(count) = digits.parse::<usize>() else {
+                continue;
+            };
+            match key.as_str() {
+                "failed" => failed = Some(count),
+                "passed" => passed = Some(count),
+                "skipped" => skipped = count,
+                "total" => total = Some(count),
+                _ => {}
+            }
+        }
+        if let (Some(failed), Some(passed)) = (failed, passed) {
+            let total = total.unwrap_or(failed.saturating_add(passed).saturating_add(skipped));
+            found = Some((total, failed, skipped));
+        }
+    }
+    found
 }
 
 /// Parse a `JUnit` XML document into a bounded [`TestReport`].
@@ -497,5 +848,98 @@ mod tests {
         assert_eq!(report.failures[0].name, "example/p");
         assert!(report.failures[0].message.contains("undefined"));
         assert!(parse_go_test_json("not json at all", None, "go test").is_err());
+    }
+
+    #[test]
+    fn parses_a_trx_report_with_pass_fail_and_skip() {
+        let trx = r#"<?xml version="1.0" encoding="utf-8"?>
+<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Results>
+    <UnitTestResult testName="Demo.Tests.Adds" outcome="Passed" />
+    <UnitTestResult testName="Demo.Tests.Fails" outcome="Failed">
+      <Output>
+        <ErrorInfo>
+          <Message>Assert.Equal() Failure &amp; expected</Message>
+        </ErrorInfo>
+      </Output>
+    </UnitTestResult>
+    <UnitTestResult testName="Demo.Tests.Skipped" outcome="NotExecuted" />
+  </Results>
+</TestRun>"#;
+        let report = parse_trx(trx, Some("target"), "dotnet test").expect("parses");
+        assert_eq!(report.total, 3);
+        assert_eq!(report.passed, 1);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].name, "Demo.Tests.Fails");
+        assert_eq!(report.failures[0].path.as_deref(), Some("Demo.Tests"));
+        assert!(
+            report.failures[0]
+                .message
+                .contains("Assert.Equal() Failure & expected")
+        );
+        assert!(parse_trx("not trx at all", None, "dotnet test").is_err());
+    }
+
+    #[test]
+    fn parses_console_summaries_for_maven_gradle_and_dotnet() {
+        let maven = parse_console_summary(
+            "mvn test",
+            "[INFO] Tests run: 3, Failures: 1, Errors: 0, Skipped: 1, Time elapsed: 0.01 s\n",
+            None,
+        )
+        .expect("maven summary");
+        assert_eq!(maven.total, 3);
+        assert_eq!(maven.failed, 1);
+        assert_eq!(maven.passed, 1);
+        assert_eq!(maven.skipped, 1);
+        assert!(maven.truncated);
+
+        let gradle = parse_console_summary(
+            "gradle test",
+            "3 tests completed, 1 failed, 1 skipped\n",
+            None,
+        )
+        .expect("gradle summary");
+        assert_eq!(gradle.total, 3);
+        assert_eq!(gradle.failed, 1);
+        assert_eq!(gradle.skipped, 1);
+        assert_eq!(gradle.passed, 1);
+
+        let dotnet = parse_console_summary(
+            "dotnet test",
+            "Passed!  - Failed:     1, Passed:     2, Skipped:     1, Total:     4, Duration: 1 s\n",
+            Some("svc"),
+        )
+        .expect("dotnet summary");
+        assert_eq!(dotnet.total, 4);
+        assert_eq!(dotnet.failed, 1);
+        assert_eq!(dotnet.passed, 2);
+        assert_eq!(dotnet.skipped, 1);
+        assert!(parse_console_summary("mvn test", "no summary here\n", None).is_none());
+    }
+
+    #[test]
+    fn aggregates_junit_reports_from_a_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-junit-dir-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join("TEST-ForReports.xml"),
+            r#"<testsuite name="a" tests="2"><testcase classname="A" name="ok"/><testcase classname="A" name="bad"><failure message="boom"/></testcase></testsuite>"#,
+        )
+        .expect("report");
+        let files = find_junit_reports(&dir);
+        assert_eq!(files.len(), 1);
+        let report = parse_file_list(&files, None, "mvn test").expect("aggregate");
+        assert_eq!(report.total, 2);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.failures[0].name, "A::bad");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

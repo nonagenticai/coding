@@ -377,6 +377,37 @@ impl CBuild {
     }
 }
 
+/// The Java build tool selected by its marker file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JavaBuild {
+    Maven,
+    Gradle,
+}
+
+impl JavaBuild {
+    /// Stable spelling for logs and tests.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Maven => "maven",
+            Self::Gradle => "gradle",
+        }
+    }
+}
+
+/// Detect the Java build tool from the materialised tree: a `pom.xml` selects Maven, otherwise
+/// a `build.gradle(.kts)` selects Gradle.
+#[must_use]
+pub fn detect_java_build(dir: &Path) -> Option<JavaBuild> {
+    if dir.join("pom.xml").is_file() {
+        Some(JavaBuild::Maven)
+    } else if dir.join("build.gradle").is_file() || dir.join("build.gradle.kts").is_file() {
+        Some(JavaBuild::Gradle)
+    } else {
+        None
+    }
+}
+
 /// Detect the JavaScript package manager from the materialised tree: a lockfile first, then
 /// `package.json`'s `packageManager` field, defaulting to npm when neither names one.
 #[must_use]
@@ -425,15 +456,15 @@ pub fn detect_c_build(dir: &Path) -> Option<CBuild> {
 
 /// Extensions `clang-format` and the C lint step cover.
 const C_SOURCE_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx"];
-/// A bound on C/C++ files discovered in one tree.
-const C_SOURCE_MAX_FILES: usize = 2_000;
+/// Extensions `google-java-format` covers.
+const JAVA_SOURCE_EXTENSIONS: &[&str] = &["java"];
+/// A bound on source files discovered in one tree.
+const SOURCE_MAX_FILES: usize = 2_000;
 
-/// C/C++ source files below `dir`, relative and sorted. The list feeds the compiled-in
-/// `clang-format` argv; no payload names a file or flag.
-#[must_use]
-pub fn c_source_files(dir: &Path) -> Vec<String> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
-        if out.len() >= C_SOURCE_MAX_FILES {
+/// Source files below `dir` with one of `extensions`, relative and sorted.
+fn source_files(dir: &Path, extensions: &[&str]) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, extensions: &[&str], out: &mut Vec<String>) {
+        if out.len() >= SOURCE_MAX_FILES {
             return;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -442,7 +473,7 @@ pub fn c_source_files(dir: &Path) -> Vec<String> {
         let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
         entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
-            if out.len() >= C_SOURCE_MAX_FILES {
+            if out.len() >= SOURCE_MAX_FILES {
                 return;
             }
             let name = entry.file_name();
@@ -460,10 +491,12 @@ pub fn c_source_files(dir: &Path) -> Vec<String> {
                         | "target"
                         | "node_modules"
                         | "dist"
+                        | ".gradle"
+                        | "obj"
                 ) {
                     continue;
                 }
-                walk(root, &entry.path(), out);
+                walk(root, &entry.path(), extensions, out);
             } else if file_type.is_file()
                 && entry
                     .path()
@@ -471,7 +504,7 @@ pub fn c_source_files(dir: &Path) -> Vec<String> {
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| {
                         let lower = ext.to_ascii_lowercase();
-                        C_SOURCE_EXTENSIONS.contains(&lower.as_str())
+                        extensions.contains(&lower.as_str())
                     })
                 && let Ok(relative) = entry.path().strip_prefix(root)
             {
@@ -486,9 +519,23 @@ pub fn c_source_files(dir: &Path) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    walk(dir, dir, &mut out);
+    walk(dir, dir, extensions, &mut out);
     out.sort();
     out
+}
+
+/// C/C++ source files below `dir`, relative and sorted. The list feeds the compiled-in
+/// `clang-format` argv; no payload names a file or flag.
+#[must_use]
+pub fn c_source_files(dir: &Path) -> Vec<String> {
+    source_files(dir, C_SOURCE_EXTENSIONS)
+}
+
+/// Java source files below `dir`, relative and sorted. The list feeds the compiled-in
+/// `google-java-format` argv; no payload names a file or flag.
+#[must_use]
+pub fn java_source_files(dir: &Path) -> Vec<String> {
+    source_files(dir, JAVA_SOURCE_EXTENSIONS)
 }
 
 // ── JavaScript/TypeScript plans ──
@@ -731,6 +778,93 @@ const C_MAKE_BUILD: &[Planned] = &[MAKE_BUILD_STEP];
 const C_MAKE_TEST: &[Planned] = &[MAKE_BUILD_STEP, MAKE_TEST_STEP];
 const C_MAKE_CHECK: &[Planned] = &[CLANG_FORMAT_CHECK, MAKE_BUILD_STEP, MAKE_TEST_STEP];
 
+// ── Java plans ──
+const JAVA_GOOGLE_FORMAT: Planned = Planned {
+    name: "google-java-format",
+    program: "google-java-format",
+    args: &["--dry-run", "--set-exit-if-changed"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const MAVEN_TEST_STEP: Planned = Planned {
+    name: "mvn test",
+    program: "mvn",
+    args: &["-B", "-Dstyle.color=never", "test"],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const MAVEN_BUILD_STEP: Planned = Planned {
+    name: "mvn package",
+    program: "mvn",
+    args: &["-B", "-DskipTests", "package"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const GRADLE_TEST_STEP: Planned = Planned {
+    name: "gradle test",
+    program: "gradle",
+    args: &["--no-daemon", "test"],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const GRADLE_BUILD_STEP: Planned = Planned {
+    name: "gradle assemble",
+    program: "gradle",
+    args: &["--no-daemon", "assemble"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JAVA_LINT: &[Planned] = &[JAVA_GOOGLE_FORMAT];
+const JAVA_MAVEN_TEST: &[Planned] = &[MAVEN_TEST_STEP];
+const JAVA_MAVEN_BUILD: &[Planned] = &[MAVEN_BUILD_STEP];
+const JAVA_MAVEN_CHECK: &[Planned] = &[JAVA_GOOGLE_FORMAT, MAVEN_TEST_STEP];
+const JAVA_GRADLE_TEST: &[Planned] = &[GRADLE_TEST_STEP];
+const JAVA_GRADLE_BUILD: &[Planned] = &[GRADLE_BUILD_STEP];
+const JAVA_GRADLE_CHECK: &[Planned] = &[JAVA_GOOGLE_FORMAT, GRADLE_TEST_STEP];
+
+// ── C# plans ──
+const DOTNET_FORMAT_STEP: Planned = Planned {
+    name: "dotnet format",
+    program: "dotnet",
+    args: &["format", "--verify-no-changes"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const DOTNET_TEST_STEP: Planned = Planned {
+    name: "dotnet test",
+    program: "dotnet",
+    args: &["test"],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const DOTNET_BUILD_STEP: Planned = Planned {
+    name: "dotnet build",
+    program: "dotnet",
+    args: &["build"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const CSHARP_LINT: &[Planned] = &[DOTNET_FORMAT_STEP];
+const CSHARP_TEST_PLAN: &[Planned] = &[DOTNET_TEST_STEP];
+const CSHARP_BUILD: &[Planned] = &[DOTNET_BUILD_STEP];
+const CSHARP_CHECK: &[Planned] = &[DOTNET_FORMAT_STEP, DOTNET_TEST_STEP];
+
 /// The command plan for a `(profile, kind)` pair. `None` means this runner cannot execute it —
 /// an unimplemented kind, or a kind the profile has no gate for — and the runner reports
 /// `unsupported` rather than guessing.
@@ -770,13 +904,20 @@ pub fn plan_with(
     kind: JobKind,
     options: &JobOptions,
 ) -> Option<&'static [Planned]> {
-    plan_with_toolchains(profile, kind, options, JsManager::Npm, CBuild::Cmake)
+    plan_with_toolchains(
+        profile,
+        kind,
+        options,
+        JsManager::Npm,
+        CBuild::Cmake,
+        JavaBuild::Maven,
+    )
 }
 
 /// The command plan for a `(profile, kind)` pair with the lockfile-selected JavaScript package
-/// manager and the marker-selected C/C++ build tool. `None` means this runner cannot execute it
-/// — an unimplemented kind, or a kind the profile has no gate for — and the runner reports
-/// `unsupported` rather than guessing.
+/// manager, the marker-selected C/C++ build tool and the marker-selected Java build tool. `None`
+/// means this runner cannot execute it — an unimplemented kind, or a kind the profile has no gate
+/// for — and the runner reports `unsupported` rather than guessing.
 #[must_use]
 pub fn plan_with_toolchains(
     profile: Profile,
@@ -784,6 +925,7 @@ pub fn plan_with_toolchains(
     options: &JobOptions,
     js: JsManager,
     c: CBuild,
+    java: JavaBuild,
 ) -> Option<&'static [Planned]> {
     // A filtered run skips doctests as well: `cargo test --doc` has no nextest filter, and a
     // full doctest compile is the cost a targeted run exists to avoid.
@@ -838,9 +980,27 @@ pub fn plan_with_toolchains(
             CBuild::Cmake => C_CMAKE_CHECK,
             CBuild::Make => C_MAKE_CHECK,
         },
+        (Profile::Java, JobKind::Lint) => JAVA_LINT,
+        (Profile::Java, JobKind::Test) => match java {
+            JavaBuild::Maven => JAVA_MAVEN_TEST,
+            JavaBuild::Gradle => JAVA_GRADLE_TEST,
+        },
+        (Profile::Java, JobKind::Build) => match java {
+            JavaBuild::Maven => JAVA_MAVEN_BUILD,
+            JavaBuild::Gradle => JAVA_GRADLE_BUILD,
+        },
+        (Profile::Java, JobKind::Check) => match java {
+            JavaBuild::Maven => JAVA_MAVEN_CHECK,
+            JavaBuild::Gradle => JAVA_GRADLE_CHECK,
+        },
+        (Profile::CSharp, JobKind::Lint) => CSHARP_LINT,
+        (Profile::CSharp, JobKind::Test) => CSHARP_TEST_PLAN,
+        (Profile::CSharp, JobKind::Build) => CSHARP_BUILD,
+        (Profile::CSharp, JobKind::Check) => CSHARP_CHECK,
         // Python has no `build` gate in the estate's archetype. Inventing one would produce a
-        // verdict CI never gives, so this runner says `unsupported` instead. C has no lockfile,
-        // and the remaining kinds belong to other milestones (analysis, scans, GitHub, parity).
+        // verdict CI never gives, so this runner says `unsupported` instead. C and C# have no
+        // lockfile gate, and the remaining kinds belong to other milestones (analysis, scans,
+        // GitHub, parity).
         _ => return None,
     })
 }
@@ -880,6 +1040,8 @@ mod tests {
             Profile::Js,
             Profile::Go,
             Profile::C,
+            Profile::Java,
+            Profile::CSharp,
         ] {
             for kind in [JobKind::Test, JobKind::Check] {
                 let plan = plan(profile, kind).expect("runnable kind");
@@ -909,6 +1071,10 @@ mod tests {
             (Profile::Go, JobKind::Build),
             (Profile::C, JobKind::Lint),
             (Profile::C, JobKind::Build),
+            (Profile::Java, JobKind::Lint),
+            (Profile::Java, JobKind::Build),
+            (Profile::CSharp, JobKind::Lint),
+            (Profile::CSharp, JobKind::Build),
         ] {
             for step in plan(profile, kind).expect("runnable kind") {
                 assert!(
@@ -928,12 +1094,21 @@ mod tests {
             Profile::Js,
             Profile::Go,
             Profile::C,
+            Profile::Java,
+            Profile::CSharp,
         ] {
             for kind in [JobKind::Test, JobKind::Lint, JobKind::Check] {
                 assert!(plan(profile, kind).is_some(), "{profile:?}/{kind:?}");
             }
         }
-        for profile in [Profile::Rust, Profile::Js, Profile::Go, Profile::C] {
+        for profile in [
+            Profile::Rust,
+            Profile::Js,
+            Profile::Go,
+            Profile::C,
+            Profile::Java,
+            Profile::CSharp,
+        ] {
             assert!(plan(profile, JobKind::Build).is_some(), "{profile:?}/build");
         }
         assert!(
@@ -944,12 +1119,22 @@ mod tests {
             plan(Profile::C, JobKind::Lock).is_none(),
             "C/C++ has no lockfile kind"
         );
+        assert!(
+            plan(Profile::Java, JobKind::Lock).is_none(),
+            "Java has no lockfile kind"
+        );
+        assert!(
+            plan(Profile::CSharp, JobKind::Lock).is_none(),
+            "C# has no lockfile kind"
+        );
         for profile in [
             Profile::Rust,
             Profile::Python,
             Profile::Js,
             Profile::Go,
             Profile::C,
+            Profile::Java,
+            Profile::CSharp,
         ] {
             for kind in [
                 JobKind::Format,
@@ -1029,6 +1214,8 @@ mod tests {
             Profile::Js,
             Profile::Go,
             Profile::C,
+            Profile::Java,
+            Profile::CSharp,
         ] {
             for kind in [JobKind::Test, JobKind::Lint, JobKind::Build, JobKind::Check] {
                 let Some(planned) = plan(profile, kind) else {
@@ -1088,6 +1275,7 @@ mod tests {
                 &JobOptions::default(),
                 manager,
                 CBuild::Cmake,
+                JavaBuild::Maven,
             )
             .expect("js lint")
             .iter()
@@ -1134,6 +1322,7 @@ mod tests {
             &JobOptions::default(),
             JsManager::Npm,
             CBuild::Cmake,
+            JavaBuild::Maven,
         )
         .expect("c check");
         let names: Vec<&str> = cmake.iter().map(|step| step.name).collect();
@@ -1147,6 +1336,7 @@ mod tests {
             &JobOptions::default(),
             JsManager::Npm,
             CBuild::Make,
+            JavaBuild::Maven,
         )
         .expect("c make check");
         let names: Vec<&str> = make.iter().map(|step| step.name).collect();
@@ -1158,8 +1348,67 @@ mod tests {
                 &JobOptions::default(),
                 JsManager::Npm,
                 CBuild::Cmake,
+                JavaBuild::Maven,
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn java_and_csharp_plans_select_fixed_toolchain_argv() {
+        let maven = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Check,
+            &JobOptions::default(),
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("java maven check");
+        let names: Vec<&str> = maven.iter().map(|step| step.name).collect();
+        assert_eq!(names, ["google-java-format", "mvn test"]);
+        assert_eq!(maven[0].args, ["--dry-run", "--set-exit-if-changed"]);
+        assert_eq!(maven[1].args, ["-B", "-Dstyle.color=never", "test"]);
+        let maven_build = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Build,
+            &JobOptions::default(),
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("java maven build");
+        assert_eq!(maven_build[0].args, ["-B", "-DskipTests", "package"]);
+
+        let gradle = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Check,
+            &JobOptions::default(),
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Gradle,
+        )
+        .expect("java gradle check");
+        let names: Vec<&str> = gradle.iter().map(|step| step.name).collect();
+        assert_eq!(names, ["google-java-format", "gradle test"]);
+        assert_eq!(gradle[1].args, ["--no-daemon", "test"]);
+        let gradle_build = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Build,
+            &JobOptions::default(),
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Gradle,
+        )
+        .expect("java gradle build");
+        assert_eq!(gradle_build[0].args, ["--no-daemon", "assemble"]);
+
+        let csharp = plan(Profile::CSharp, JobKind::Check).expect("csharp check");
+        let names: Vec<&str> = csharp.iter().map(|step| step.name).collect();
+        assert_eq!(names, ["dotnet format", "dotnet test"]);
+        assert_eq!(csharp[0].args, ["format", "--verify-no-changes"]);
+        assert_eq!(csharp[1].args, ["test"]);
+        let build = plan(Profile::CSharp, JobKind::Build).expect("csharp build");
+        assert_eq!(build[0].args, ["build"]);
     }
 }
