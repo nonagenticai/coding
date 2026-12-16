@@ -789,7 +789,8 @@ pub struct ParitySchemaSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mapping: BTreeMap<String, ParitySchemaMapping>,
     /// Per-source excluded object names, keyed by a named source in `input.sources`. An entry
-    /// matches `table`, `schema.table`, `enum:name` or `sequence:name`.
+    /// matches `name`, `schema.name`, or a `<kind>:`-prefixed form for `table`, `enum`,
+    /// `sequence`, `view`, `function`, `trigger`, `policy` or `extension`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ignore: BTreeMap<String, Vec<String>>,
 }
@@ -801,9 +802,17 @@ pub struct ParitySchemaMapping {
     /// The schema in this source whose objects are normalized to `public`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
+    /// Additional source-schema → output-schema renames, applied alongside `schema`. When both
+    /// name the same source schema, `schemas` wins.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub schemas: BTreeMap<String, String>,
     /// A table-name prefix stripped from this source's tables, sequences and references.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_prefix: Option<String>,
+    /// Additional table-name prefixes stripped alongside `table_prefix`; the longest matching
+    /// prefix wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_prefixes: Vec<String>,
 }
 
 /// The `parity_behaviour` contract: an ordered, bounded replay against every side.
@@ -920,6 +929,8 @@ pub const MAX_PARITY_SIDE_ENV: usize = 32;
 pub const MAX_PARITY_SIDE_HEADERS: usize = 32;
 /// Bounds on the `parity_schema` contract.
 pub const MAX_PARITY_SCHEMA_IGNORE: usize = 256;
+/// The most schema renames or extra prefixes one source mapping may carry.
+pub const MAX_PARITY_SCHEMA_MAPPING_ENTRIES: usize = 64;
 
 fn default_parity_method() -> String {
     "GET".to_owned()
@@ -1075,6 +1086,39 @@ fn validate_parity_schema(
         if let Some(prefix) = &mapping.table_prefix {
             validate_schema_name(
                 &format!("input.parity.schema.mapping.{source}.table_prefix"),
+                prefix,
+                128,
+            )?;
+        }
+        if mapping.schemas.len() > MAX_PARITY_SCHEMA_MAPPING_ENTRIES {
+            return Err(InputError::new(format!(
+                "input.parity.schema.mapping.{source}.schemas carries {} entries, over the \
+                 {MAX_PARITY_SCHEMA_MAPPING_ENTRIES}-entry cap",
+                mapping.schemas.len()
+            )));
+        }
+        for (from, to) in &mapping.schemas {
+            validate_schema_name(
+                &format!("input.parity.schema.mapping.{source}.schemas"),
+                from,
+                63,
+            )?;
+            validate_schema_name(
+                &format!("input.parity.schema.mapping.{source}.schemas"),
+                to,
+                63,
+            )?;
+        }
+        if mapping.table_prefixes.len() > MAX_PARITY_SCHEMA_MAPPING_ENTRIES {
+            return Err(InputError::new(format!(
+                "input.parity.schema.mapping.{source}.table_prefixes carries {} entries, over \
+                 the {MAX_PARITY_SCHEMA_MAPPING_ENTRIES}-entry cap",
+                mapping.table_prefixes.len()
+            )));
+        }
+        for prefix in &mapping.table_prefixes {
+            validate_schema_name(
+                &format!("input.parity.schema.mapping.{source}.table_prefixes"),
                 prefix,
                 128,
             )?;
@@ -4662,6 +4706,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // reason: one contract matrix over mapping, ignore and routes.
     fn parity_schema_contract_is_closed_and_bounded() {
         let empty = ParitySchemaSpec::default();
         assert!(
@@ -4675,6 +4720,7 @@ mod tests {
             ParitySchemaMapping {
                 schema: Some("app".to_owned()),
                 table_prefix: Some("legacy_".to_owned()),
+                ..ParitySchemaMapping::default()
             },
         );
         let mut ignore = std::collections::BTreeMap::new();
@@ -4684,6 +4730,35 @@ mod tests {
             origin_and_target(),
         );
         assert!(input.validate(JobKind::ParitySchema).is_ok());
+
+        // The extended mapping shape (multi-schema plus additive prefixes) validates and the
+        // legacy single-map JSON still deserializes with the defaults.
+        let mut extended = std::collections::BTreeMap::new();
+        extended.insert(
+            "source-1".to_owned(),
+            ParitySchemaMapping {
+                schemas: std::collections::BTreeMap::from([
+                    ("app".to_owned(), "public".to_owned()),
+                    ("billing".to_owned(), "public".to_owned()),
+                ]),
+                table_prefixes: vec!["legacy_".to_owned(), "old_".to_owned()],
+                ..ParitySchemaMapping::default()
+            },
+        );
+        let input = parity_job(
+            Some(schema_parity(ParitySchemaSpec {
+                mapping: extended,
+                ignore: std::collections::BTreeMap::new(),
+            })),
+            origin_and_target(),
+        );
+        assert!(input.validate(JobKind::ParitySchema).is_ok());
+        let legacy: ParitySchemaMapping =
+            serde_json::from_str(r#"{"schema":"app","table_prefix":"legacy_"}"#)
+                .expect("legacy mapping shape deserializes");
+        assert_eq!(legacy.schema.as_deref(), Some("app"));
+        assert!(legacy.schemas.is_empty());
+        assert!(legacy.table_prefixes.is_empty());
 
         let mut bad = std::collections::BTreeMap::new();
         bad.insert("unknown".to_owned(), ParitySchemaMapping::default());
