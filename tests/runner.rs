@@ -5,6 +5,7 @@
 //! the exit-code rule end to end: a failing test is a *result* with `status: failed`, not a
 //! broken runner.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -93,15 +94,55 @@ impl Drop for WorkDir {
 async fn a_kind_without_a_plan_is_unsupported() {
     let work = WorkDir::new("unsupported");
     let mut cancel = Cancellation::new().expect("signal handler");
-    // `parity_schema` is a declared placeholder: no command plan, and no report branch either.
+    // `parity_perf` remains a declared placeholder: no command plan, and no report branch either.
     let result = exec::run_in(
-        &spec(JobKind::ParitySchema, Some(crate_source(false))),
+        &spec(JobKind::ParityPerf, Some(crate_source(false))),
         &mut cancel,
         work.source(),
     )
     .await;
     assert_eq!(result.status, Status::Unsupported);
     assert!(result.checks.is_empty());
+}
+
+#[tokio::test]
+async fn list_tests_for_js_is_an_honest_unsupported_result() {
+    let work = WorkDir::new("list-tests-js");
+    let source = Source::Inline {
+        files: vec![InlineFile {
+            path: "package.json".to_owned(),
+            text: "{\"name\": \"demo\", \"scripts\": {\"test\": \"bun test\"}}\n".to_owned(),
+        }],
+    };
+    let mut spec = spec(JobKind::Test, Some(source));
+    spec.input.profile = Profile::Js;
+    spec.input.options.list_tests = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    let report = result.list_tests.as_ref().expect("list_tests report");
+    assert_eq!(report.names.len(), 0);
+    assert!(
+        report
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("no bounded lister")),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn requested_coverage_is_explicitly_uncomputed_when_the_job_stops_early() {
+    let work = WorkDir::new("coverage-early");
+    let mut spec = spec(JobKind::Test, Some(crate_source(false)));
+    spec.input.profile = Profile::Python;
+    spec.input.options.coverage = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    let coverage = result.coverage.as_ref().expect("explicit coverage object");
+    assert!(!coverage.computed);
+    assert!(coverage.error.is_some(), "{coverage:?}");
 }
 
 #[tokio::test]
@@ -688,6 +729,8 @@ fn parity_spec(target: &str, routes: &[(&str, &str)]) -> coding::domain::ParityS
                 path: (*path).to_owned(),
             })
             .collect(),
+        schema: None,
+        behaviour: None,
     }
 }
 
@@ -772,6 +815,434 @@ async fn a_parity_job_without_its_documents_is_a_failed_check_not_a_crash() {
     );
 }
 
+// ── parity_schema / parity_behaviour ───────────────────────────────────────────────────────
+
+fn cli_side(start: &[&str]) -> coding::domain::ParityBehaviourSide {
+    coding::domain::ParityBehaviourSide {
+        kind: coding::domain::ParitySideKind::Cli,
+        workdir: None,
+        start: start.iter().map(|arg| (*arg).to_owned()).collect(),
+        migrate: None,
+        health: None,
+        env: BTreeMap::new(),
+        headers: BTreeMap::new(),
+    }
+}
+
+fn http_side(start: &[&str]) -> coding::domain::ParityBehaviourSide {
+    coding::domain::ParityBehaviourSide {
+        kind: coding::domain::ParitySideKind::Http,
+        workdir: None,
+        start: start.iter().map(|arg| (*arg).to_owned()).collect(),
+        migrate: None,
+        health: None,
+        env: BTreeMap::new(),
+        headers: BTreeMap::new(),
+    }
+}
+
+fn cli_case_ok() -> coding::domain::ParityBehaviourCase {
+    coding::domain::ParityBehaviourCase {
+        name: "ok".to_owned(),
+        args: vec!["ok".to_owned()],
+        request: None,
+        expected_exit: Some(0),
+        expected_status: None,
+        expected_headers: BTreeMap::new(),
+        expected_stdout: Some("{\"ok\": true}\n".to_owned()),
+        expected_stderr: None,
+        expected_body: None,
+        recording: None,
+    }
+}
+
+fn cli_script(ok: bool) -> Source {
+    let payload = if ok { "True" } else { "False" };
+    let text = format!(
+        "import json, sys\nif sys.argv[1:] == ['ok']:\n    print(json.dumps({{'ok': {payload}}}))\n"
+    );
+    inline_source(&[("cli.py", text.as_str())])
+}
+
+fn behaviour_parity(
+    sides: BTreeMap<String, coding::domain::ParityBehaviourSide>,
+    cases: Vec<coding::domain::ParityBehaviourCase>,
+) -> coding::domain::ParitySpec {
+    coding::domain::ParitySpec {
+        target: "target".to_owned(),
+        routes: Vec::new(),
+        schema: None,
+        behaviour: Some(coding::domain::ParityBehaviourSpec {
+            cases,
+            ignore_paths: Vec::new(),
+            compare_stderr: false,
+            sides,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn a_parity_behaviour_cli_job_replays_ordered_cases_on_both_sides() {
+    let work = WorkDir::new("parity-behaviour-cli");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let mut runner_spec = sources_spec(
+        JobKind::ParityBehaviour,
+        &[
+            ("target", Profile::Rust, cli_script(true)),
+            ("source-1", Profile::Python, cli_script(true)),
+        ],
+    );
+    let mut sides = BTreeMap::new();
+    sides.insert("target".to_owned(), cli_side(&["python3", "cli.py"]));
+    sides.insert("source-1".to_owned(), cli_side(&["python3", "cli.py"]));
+    runner_spec.input.parity = Some(behaviour_parity(sides, vec![cli_case_ok()]));
+
+    let result = exec::run_in(&runner_spec, &mut cancel, work.source()).await;
+
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result
+        .parity_behaviour
+        .expect("a behaviour result carries its report");
+    assert!(report.computed);
+    assert!(report.equal);
+    assert_eq!(report.counts.cases, 1);
+    assert_eq!(report.counts.equal, 1);
+    assert_eq!(report.cases.len(), 1);
+    assert_eq!(report.cases[0].sides.len(), 2);
+}
+
+#[tokio::test]
+async fn a_parity_behaviour_difference_fails_and_names_the_side() {
+    let work = WorkDir::new("parity-behaviour-differ");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let mut runner_spec = sources_spec(
+        JobKind::ParityBehaviour,
+        &[
+            ("target", Profile::Rust, cli_script(false)),
+            ("source-1", Profile::Python, cli_script(true)),
+        ],
+    );
+    let mut sides = BTreeMap::new();
+    sides.insert("target".to_owned(), cli_side(&["python3", "cli.py"]));
+    sides.insert("source-1".to_owned(), cli_side(&["python3", "cli.py"]));
+    runner_spec.input.parity = Some(behaviour_parity(sides, vec![cli_case_ok()]));
+
+    let result = exec::run_in(&runner_spec, &mut cancel, work.source()).await;
+
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let report = result.parity_behaviour.expect("report");
+    assert!(report.computed);
+    assert!(!report.equal);
+    assert_eq!(report.counts.differ, 1);
+    let case = &report.cases[0];
+    assert_eq!(case.status, coding::parity_behaviour::CaseStatus::Differ);
+    assert_eq!(case.differences[0].source, "target");
+    assert_eq!(case.differences[0].pointer, "/stdout");
+}
+
+/// What one throwaway service looks like on this host for a parity integration test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClusterState {
+    /// Binaries present and neither an exported URL nor an occupied fixed port.
+    Ready,
+    /// The database binaries (`initdb`/`psql`) or `redis-server` are unavailable.
+    Unavailable,
+    /// `TEST_DATABASE_URL` / `TEST_REDIS_URL` already names the job's service.
+    Exported,
+    /// The fixed loopback port already accepts connections.
+    Busy,
+}
+
+/// Why a parity integration test must not start its own throwaway clusters, when it must not.
+///
+/// The parity harness binds ephemeral ports of its own, but a test running inside a runner Pod
+/// (the dogfood `gate` job) or on a host with services already listening cannot rely on the
+/// host's own binaries/ports behaving like a clean CI runner: `TEST_DATABASE_URL` / `REDIS_URL`
+/// name the job's already-running services. Skipping with a printed reason keeps the test an
+/// honest skip instead of a bind failure reported as a repository defect.
+fn parity_throwaway_skip_reason(
+    postgres: ClusterState,
+    redis: ClusterState,
+) -> Option<&'static str> {
+    if postgres == ClusterState::Unavailable || redis == ClusterState::Unavailable {
+        return Some(
+            "throwaway PostgreSQL 19 binaries and/or redis-server on PATH are unavailable on \
+             this host (set CODING_PG_BIN_DIR to the PostgreSQL bin directory)",
+        );
+    }
+    if postgres == ClusterState::Exported {
+        return Some(
+            "TEST_DATABASE_URL is exported: the job's database already owns the throwaway \
+             cluster's resources, so a second cluster is not started",
+        );
+    }
+    if redis == ClusterState::Exported {
+        return Some(
+            "TEST_REDIS_URL/REDIS_URL is exported: the job's Redis is already running, so a \
+             second server is not started",
+        );
+    }
+    if postgres == ClusterState::Busy {
+        return Some("port 5432 already accepts connections; the throwaway Postgres would collide");
+    }
+    if redis == ClusterState::Busy {
+        return Some("port 6379 already accepts connections; the throwaway Redis would collide");
+    }
+    None
+}
+
+#[test]
+fn parity_skip_reason_names_binaries_exported_urls_and_busy_ports() {
+    use ClusterState::{Busy, Exported, Ready, Unavailable};
+    assert!(
+        parity_throwaway_skip_reason(Unavailable, Ready)
+            .is_some_and(|reason| reason.contains("unavailable"))
+    );
+    assert!(
+        parity_throwaway_skip_reason(Ready, Unavailable)
+            .is_some_and(|reason| reason.contains("unavailable"))
+    );
+    assert!(
+        parity_throwaway_skip_reason(Exported, Ready)
+            .is_some_and(|reason| reason.contains("TEST_DATABASE_URL"))
+    );
+    assert!(
+        parity_throwaway_skip_reason(Ready, Exported)
+            .is_some_and(|reason| reason.contains("TEST_REDIS_URL"))
+    );
+    assert!(
+        parity_throwaway_skip_reason(Busy, Ready).is_some_and(|reason| reason.contains("5432"))
+    );
+    assert!(
+        parity_throwaway_skip_reason(Ready, Busy).is_some_and(|reason| reason.contains("6379"))
+    );
+    assert!(parity_throwaway_skip_reason(Ready, Ready).is_none());
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end HTTP parity fixture with its setup script.
+async fn a_parity_behaviour_http_job_replays_requests_against_fresh_tossables() {
+    let postgres = if coding::runner::postgres::available() {
+        if coding::runner::postgres::exported_url().is_some() {
+            ClusterState::Exported
+        } else if coding::runner::postgres::accepting_connections().await {
+            ClusterState::Busy
+        } else {
+            ClusterState::Ready
+        }
+    } else {
+        ClusterState::Unavailable
+    };
+    let redis = if coding::runner::redis::available() {
+        if coding::runner::redis::exported_url().is_some() {
+            ClusterState::Exported
+        } else if coding::runner::redis::accepting_connections(coding::runner::redis::PORT).await {
+            ClusterState::Busy
+        } else {
+            ClusterState::Ready
+        }
+    } else {
+        ClusterState::Unavailable
+    };
+    if let Some(reason) = parity_throwaway_skip_reason(postgres, redis) {
+        eprintln!(
+            "SKIP parity_behaviour HTTP integration test: {reason} (PostgreSQL binaries at {}); \
+             CLI behaviour tests still run",
+            coding::runner::postgres::binary("initdb").display()
+        );
+        return;
+    }
+    let script = r#"import http.server, json, os
+count = 0
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        global count
+        if self.path == "/health":
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        count += 1
+        body = json.dumps({"count": count, "path": self.path, "db": bool(os.environ.get("DATABASE_URL")), "port": os.environ.get("PORT")}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+"#;
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    let case = |name: &str, path: &str, count: u64| coding::domain::ParityBehaviourCase {
+        name: name.to_owned(),
+        args: Vec::new(),
+        request: Some(coding::domain::ParityBehaviourRequest {
+            method: "GET".to_owned(),
+            path: path.to_owned(),
+            headers: BTreeMap::new(),
+            body: None,
+        }),
+        expected_exit: None,
+        expected_status: Some(200),
+        expected_headers: headers.clone(),
+        expected_stdout: None,
+        expected_stderr: None,
+        expected_body: Some(serde_json::json!({
+            "count": count,
+            "path": path,
+            "db": true,
+            "port": "ignored"
+        })),
+        recording: None,
+    };
+    let work = WorkDir::new("parity-behaviour-http");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let mut runner_spec = sources_spec(
+        JobKind::ParityBehaviour,
+        &[
+            (
+                "target",
+                Profile::Rust,
+                inline_source(&[("server.py", script)]),
+            ),
+            (
+                "source-1",
+                Profile::Python,
+                inline_source(&[("server.py", script)]),
+            ),
+        ],
+    );
+    let mut sides = BTreeMap::new();
+    sides.insert("target".to_owned(), http_side(&["python3", "server.py"]));
+    sides.insert("source-1".to_owned(), http_side(&["python3", "server.py"]));
+    runner_spec.input.parity = Some(coding::domain::ParitySpec {
+        target: "target".to_owned(),
+        routes: Vec::new(),
+        schema: None,
+        behaviour: Some(coding::domain::ParityBehaviourSpec {
+            cases: vec![case("first", "/a", 1), case("second", "/b", 2)],
+            ignore_paths: vec!["/port".to_owned()],
+            compare_stderr: false,
+            sides,
+        }),
+    });
+
+    let result = exec::run_in(&runner_spec, &mut cancel, work.source()).await;
+
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.parity_behaviour.expect("report");
+    assert!(report.computed);
+    assert!(report.equal, "{report:?}");
+    assert_eq!(report.counts.cases, 2);
+}
+
+const SCHEMA_SQL: &str = "CREATE TABLE users (id integer PRIMARY KEY, email text NOT NULL UNIQUE);\n\
+CREATE TABLE posts (id serial PRIMARY KEY, user_id integer REFERENCES users(id), title text);\n\
+CREATE INDEX posts_user_idx ON posts (user_id);\n\
+CREATE TYPE role AS ENUM ('admin', 'member');\n";
+
+fn schema_parity() -> coding::domain::ParitySpec {
+    coding::domain::ParitySpec {
+        target: "target".to_owned(),
+        routes: Vec::new(),
+        schema: None,
+        behaviour: None,
+    }
+}
+
+#[tokio::test]
+async fn a_parity_schema_job_introspects_and_diffs_two_fresh_databases() {
+    let postgres = if coding::runner::postgres::available()
+        && coding::runner::postgres::binary("psql").is_file()
+    {
+        if coding::runner::postgres::exported_url().is_some() {
+            ClusterState::Exported
+        } else if coding::runner::postgres::accepting_connections().await {
+            ClusterState::Busy
+        } else {
+            ClusterState::Ready
+        }
+    } else {
+        ClusterState::Unavailable
+    };
+    if let Some(reason) = parity_throwaway_skip_reason(postgres, ClusterState::Ready) {
+        eprintln!(
+            "SKIP parity_schema integration test: {reason} (PostgreSQL binaries at {}); the pure \
+             diff and migration-detection tests still run",
+            coding::runner::postgres::binary("initdb").display()
+        );
+        return;
+    }
+    let work = WorkDir::new("parity-schema-equal");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let mut runner_spec = sources_spec(
+        JobKind::ParitySchema,
+        &[
+            (
+                "target",
+                Profile::Rust,
+                inline_source(&[("schema.sql", SCHEMA_SQL)]),
+            ),
+            (
+                "source-1",
+                Profile::Python,
+                inline_source(&[("schema.sql", SCHEMA_SQL)]),
+            ),
+        ],
+    );
+    runner_spec.input.parity = Some(schema_parity());
+
+    let result = exec::run_in(&runner_spec, &mut cancel, work.source()).await;
+
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result
+        .parity_schema
+        .expect("a schema result carries its report");
+    assert!(report.computed, "{report:?}");
+    assert!(report.equal, "{report:?}");
+    assert_eq!(report.counts.objects, 4);
+
+    // A differing column type fails the comparison and names the object.
+    let work = WorkDir::new("parity-schema-differ");
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let other = SCHEMA_SQL.replace("email text NOT NULL", "email varchar(255) NOT NULL");
+    let mut runner_spec = sources_spec(
+        JobKind::ParitySchema,
+        &[
+            (
+                "target",
+                Profile::Rust,
+                inline_source(&[("schema.sql", other.as_str())]),
+            ),
+            (
+                "source-1",
+                Profile::Python,
+                inline_source(&[("schema.sql", SCHEMA_SQL)]),
+            ),
+        ],
+    );
+    runner_spec.input.parity = Some(schema_parity());
+    let result = exec::run_in(&runner_spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let report = result.parity_schema.expect("report");
+    assert!(report.computed, "{report:?}");
+    assert!(!report.equal);
+    assert!(report.counts.differ >= 1, "{report:?}");
+    assert!(
+        report
+            .objects
+            .iter()
+            .any(|object| object.name == "public.users"
+                && object
+                    .differences
+                    .iter()
+                    .any(|diff| diff.pointer.contains("data_type"))),
+        "{report:?}"
+    );
+}
+
 // ── scan / analyze ─────────────────────────────────────────────────────────────────────────
 
 /// Write an executable fixture scanner and return its leaked path (`Tools` holds `'static`).
@@ -832,6 +1303,10 @@ fn tools_with(
         ctest: "ctest",
         make: "make",
         clang_format: "clang-format",
+        mvn: "mvn",
+        gradle: "gradle",
+        google_java_format: "google-java-format",
+        dotnet: "dotnet",
     }
 }
 
@@ -1465,6 +1940,10 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
         ctest: "ctest",
         make: "make",
         clang_format: "clang-format",
+        mvn: "mvn",
+        gradle: "gradle",
+        google_java_format: "google-java-format",
+        dotnet: "dotnet",
     }
 }
 
@@ -2675,9 +3154,26 @@ fn l7_runner_image_pins_language_toolchains() {
         "ARG PNPM_VERSION=9.15.3",
         "ARG BUN_VERSION=1.1.38",
         "ARG GO_VERSION=1.23.4",
+        "ARG JAVA_VERSION=21.0.5_11",
+        "ARG MAVEN_VERSION=3.9.9",
+        "ARG GRADLE_VERSION=8.10.2",
+        "ARG DOTNET_VERSION=8.0.404",
+        "ARG GOOGLE_JAVA_FORMAT_VERSION=1.22.0",
+        "ARG CARGO_LLVM_COV_VERSION=0.6.19",
+        "ARG GCOVR_VERSION=8.2",
+        "ARG PYTEST_COV_VERSION=7.0.0",
+        "cargo-llvm-cov",
+        "rustup component add llvm-tools-preview",
+        "grep -q '^llvm-tools'",
+        "gcovr==${GCOVR_VERSION}",
+        "pytest-cov==${PYTEST_COV_VERSION}",
         "FROM node:${NODE_VERSION}-bookworm-slim AS node-tools",
         "FROM oven/bun:${BUN_VERSION} AS bun",
         "FROM golang:${GO_VERSION}-bookworm AS go",
+        "FROM eclipse-temurin:${JAVA_VERSION}-jdk-jammy AS jdk",
+        "FROM maven:${MAVEN_VERSION}-eclipse-temurin-21 AS maven",
+        "FROM gradle:${GRADLE_VERSION}-jdk21 AS gradle",
+        "FROM mcr.microsoft.com/dotnet/sdk:${DOTNET_VERSION} AS dotnet",
         "clang-format",
         "cmake",
         "ctest",
@@ -2686,8 +3182,16 @@ fn l7_runner_image_pins_language_toolchains() {
         "pnpm --version",
         "bun --version",
         "go version",
+        "java -version",
+        "mvn --version",
+        "gradle --version",
+        "google-java-format --version",
+        "dotnet --version",
         "cmake --version",
         "clang-format --version",
+        "cargo llvm-cov --version",
+        "gcovr --version",
+        "import pytest_cov",
     ] {
         assert!(
             dockerfile.contains(needle),
@@ -2699,9 +3203,13 @@ fn l7_runner_image_pins_language_toolchains() {
         "`js`",
         "`go`",
         "`c`",
+        "`java`",
+        "`csharp`",
         "CODING_RUNNER_JS",
         "CODING_RUNNER_GO",
         "CODING_RUNNER_C",
+        "CODING_RUNNER_JAVA",
+        "CODING_RUNNER_CSHARP",
     ] {
         assert!(
             architecture.contains(needle),
@@ -2709,7 +3217,13 @@ fn l7_runner_image_pins_language_toolchains() {
         );
     }
     let runbook = include_str!("../docs/RUNBOOK.md");
-    for needle in ["CODING_RUNNER_JS", "CODING_RUNNER_GO", "CODING_RUNNER_C"] {
+    for needle in [
+        "CODING_RUNNER_JS",
+        "CODING_RUNNER_GO",
+        "CODING_RUNNER_C",
+        "CODING_RUNNER_JAVA",
+        "CODING_RUNNER_CSHARP",
+    ] {
         assert!(runbook.contains(needle), "RUNBOOK must document {needle}");
     }
 }
@@ -3558,4 +4072,751 @@ async fn analyze_output_is_bounded() {
         MAX_FINDING_ITEMS
     );
     assert!(serde_json::to_string(&result).unwrap().len() <= RESULT_LINE_BUDGET + 64);
+}
+
+// ── language profiles: java, csharp (C1) ─────────────────────────────────────────────────────
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn java_profile_runs_maven_and_gradle() {
+    // Maven check: google-java-format then mvn test, with surefire JUnit XML parsed.
+    let work = WorkDir::new("java-maven-check");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let mvn_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$3" = "test" ]; then
+  mkdir -p target/surefire-reports
+  printf '%s' '<testsuite name="AppTest" tests="2"><testcase classname="com.example.AppTest" name="one"/><testcase classname="com.example.AppTest" name="two"/></testsuite>' > target/surefire-reports/TEST-com.example.AppTest.xml
+fi
+exit 0"#,
+        log = log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        mvn: fake_tool(&dir, "mvn", &mvn_body),
+        google_java_format: fake_tool(
+            &dir,
+            "google-java-format",
+            &log_script(work.source(), "exit 0"),
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("pom.xml", "<project/>\n"),
+        ("src/main/java/App.java", "public class App {}\n"),
+    ]);
+    let mut request = spec(JobKind::Check, Some(source.clone()));
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["google-java-format", "mvn test"]);
+    let lines = log_lines(work.source());
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].starts_with("--dry-run --set-exit-if-changed")
+            && lines[0].ends_with("src/main/java/App.java"),
+        "google-java-format argv: {}",
+        lines[0]
+    );
+    assert_eq!(lines[1], "-B -Dstyle.color=never test");
+    let report = result.tests.first().expect("surefire report");
+    assert_eq!(report.check, "mvn test");
+    assert_eq!(report.total, 2);
+    assert_eq!(report.passed, 2);
+
+    // Maven build.
+    let work = WorkDir::new("java-maven-build");
+    let dir = work.source().join(".tools");
+    let _log = work.source().join("invocations");
+    let tools = coding::runner::security::Tools {
+        mvn: fake_tool(&dir, "mvn", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = spec(
+        JobKind::Build,
+        Some(inline_source(&[("pom.xml", "<project/>\n")])),
+    );
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "mvn package");
+    assert_eq!(log_lines(work.source()), ["-B -DskipTests package"]);
+
+    // Gradle check with a build/test-results JUnit XML report.
+    let work = WorkDir::new("java-gradle-check");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let gradle_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$2" = "test" ]; then
+  mkdir -p build/test-results/test
+  printf '%s' '<testsuite name="AppTest" tests="1"><testcase classname="com.example.AppTest" name="one"/></testsuite>' > build/test-results/test/TEST-com.example.AppTest.xml
+fi
+exit 0"#,
+        log = log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        gradle: fake_tool(&dir, "gradle", &gradle_body),
+        google_java_format: fake_tool(
+            &dir,
+            "google-java-format",
+            &log_script(work.source(), "exit 0"),
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("build.gradle.kts", "plugins {}\n"),
+        ("src/main/java/App.java", "public class App {}\n"),
+    ]);
+    let mut request = spec(JobKind::Check, Some(source.clone()));
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["google-java-format", "gradle test"]);
+    let lines = log_lines(work.source());
+    assert_eq!(lines[1], "--no-daemon test");
+    let report = result.tests.first().expect("gradle JUnit report");
+    assert_eq!(report.total, 1);
+    assert_eq!(report.passed, 1);
+
+    // Gradle build.
+    let work = WorkDir::new("java-gradle-build");
+    let dir = work.source().join(".tools");
+    let _log = work.source().join("invocations");
+    let tools = coding::runner::security::Tools {
+        gradle: fake_tool(&dir, "gradle", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = spec(
+        JobKind::Build,
+        Some(inline_source(&[("build.gradle", "plugins {}\n")])),
+    );
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "gradle assemble");
+    assert_eq!(log_lines(work.source()), ["--no-daemon assemble"]);
+}
+
+#[tokio::test]
+async fn java_lint_without_google_java_format_is_unsupported() {
+    let work = WorkDir::new("java-lint-missing-formatter");
+    let tools = coding::runner::security::Tools {
+        google_java_format: "/nonexistent/google-java-format",
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("pom.xml", "<project/>\n"),
+        ("src/main/java/App.java", "public class App {}\n"),
+    ]);
+    let mut request = spec(JobKind::Lint, Some(source));
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains("google-java-format"),
+        "{}",
+        result.summary
+    );
+    assert_eq!(result.checks.len(), 1, "{result:?}");
+    assert_eq!(
+        result.checks[0].status,
+        coding::runner::result::CheckStatus::Unavailable
+    );
+}
+
+#[tokio::test]
+async fn java_and_csharp_missing_markers_are_unsupported() {
+    let work = WorkDir::new("java-csharp-markers");
+    let tools = language_tools(work.source());
+    let mut request = spec(
+        JobKind::Lint,
+        Some(inline_source(&[("App.java", "public class App {}\n")])),
+    );
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains("pom.xml") && result.summary.contains("build.gradle"),
+        "{}",
+        result.summary
+    );
+
+    let work = WorkDir::new("csharp-marker-missing");
+    let tools = language_tools(work.source());
+    let mut request = spec(
+        JobKind::Lint,
+        Some(inline_source(&[("Program.cs", "class Program {}\n")])),
+    );
+    request.input.profile = Profile::CSharp;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains(".sln") && result.summary.contains(".csproj"),
+        "{}",
+        result.summary
+    );
+}
+
+#[tokio::test]
+async fn csharp_profile_runs_dotnet_build_test_and_format() {
+    let work = WorkDir::new("csharp-check");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let dotnet_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "test" ]; then
+  outdir="."
+  logger=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--results-directory" ]; then outdir="$arg"; fi
+    if [ "$prev" = "--logger" ]; then logger="$arg"; fi
+    prev="$arg"
+  done
+  if [ -n "$logger" ]; then
+    file=$(printf '%s' "$logger" | sed 's/^.*LogFileName=//')
+    printf '%s' '<TestRun><Results><UnitTestResult testName="Demo.Tests.Adds" outcome="Passed"/><UnitTestResult testName="Demo.Tests.Fails" outcome="Failed"><Output><ErrorInfo><Message>boom</Message></ErrorInfo></Output></UnitTestResult></Results></TestRun>' > "$outdir/$file"
+  fi
+  exit 1
+fi
+exit 0"#,
+        log = log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", &dotnet_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("App.csproj", "<Project/>\n"),
+        ("Program.cs", "class Program {}\n"),
+    ]);
+    let mut request = spec(JobKind::Check, Some(source.clone()));
+    request.input.profile = Profile::CSharp;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["dotnet format", "dotnet test"]);
+    let lines = log_lines(work.source());
+    assert_eq!(lines[0], "format --verify-no-changes");
+    assert!(
+        lines[1].starts_with("test --logger trx;LogFileName=dotnet-src.trx --results-directory "),
+        "dotnet test argv: {}",
+        lines[1]
+    );
+    let report = result.tests.first().expect("trx report");
+    assert_eq!(report.check, "dotnet test");
+    assert_eq!(report.total, 2);
+    assert_eq!(report.passed, 1);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.failures[0].name, "Demo.Tests.Fails");
+    assert!(report.failures[0].message.contains("boom"));
+
+    // Build.
+    let work = WorkDir::new("csharp-build");
+    let dir = work.source().join(".tools");
+    let _log = work.source().join("invocations");
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = spec(
+        JobKind::Build,
+        Some(inline_source(&[("App.csproj", "<Project/>\n")])),
+    );
+    request.input.profile = Profile::CSharp;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "dotnet build");
+    assert_eq!(log_lines(work.source()), ["build"]);
+
+    // Console summary fallback when no TRX file is produced.
+    let work = WorkDir::new("csharp-test-summary");
+    let dir = work.source().join(".tools");
+    let body = "if [ \"$1\" = \"test\" ]; then printf '%s\\n' 'Failed!  - Failed:     1, Passed:     2, Skipped:     1, Total:     4, Duration: 1 s - App.dll'; fi; exit 0";
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", body),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = spec(
+        JobKind::Test,
+        Some(inline_source(&[("App.sln", "Microsoft Visual Studio\n")])),
+    );
+    request.input.profile = Profile::CSharp;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.tests.first().expect("console summary report");
+    assert_eq!(report.total, 4);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.passed, 2);
+    assert_eq!(report.skipped, 1);
+}
+
+// ── Java/C# coverage, discovery and format end-to-end (C2 / C1 / format) ──────────────────────
+
+const JACOCO_FIXTURE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<report name="demo">
+  <package name="com/example">
+    <class name="com/example/Foo" sourcefilename="Foo.java">
+      <method name="run" desc="()V">
+        <counter type="METHOD" missed="0" covered="1"/>
+      </method>
+    </class>
+    <sourcefile name="Foo.java">
+      <line nr="1" mi="0" ci="2" mb="0" cb="0"/>
+      <line nr="2" mi="1" ci="0" mb="0" cb="0"/>
+    </sourcefile>
+  </package>
+  <counter type="LINE" missed="1" covered="1"/>
+  <counter type="METHOD" missed="0" covered="1"/>
+</report>"#;
+
+const COBERTURA_FIXTURE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<coverage line-rate="0.5" branch-rate="0.5" version="1.9">
+  <packages>
+    <package name="Demo" line-rate="0.5" branch-rate="0.5">
+      <classes>
+        <class name="Demo.Calc" filename="src/Calc.cs" line-rate="0.5" branch-rate="0.5">
+          <methods/>
+          <lines>
+            <line number="1" hits="1" branch="false"/>
+            <line number="2" hits="0" branch="true" condition-coverage="50% (1/2)"/>
+          </lines>
+        </class>
+      </classes>
+    </package>
+  </packages>
+</coverage>"#;
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one fixture matrix over Maven and Gradle coverage.
+async fn java_coverage_runs_jacoco_and_parses_the_report() {
+    let work = WorkDir::new("java-coverage-maven");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let mvn_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$3" = "org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent" ]; then
+  mkdir -p target/site/jacoco target/surefire-reports
+  cat <<'EOF' > target/site/jacoco/jacoco.xml
+{jacoco}
+EOF
+  printf '%s' '<testsuite name="FooTest" tests="1"><testcase classname="com.example.FooTest" name="one"/></testsuite>' > target/surefire-reports/TEST-com.example.FooTest.xml
+fi
+exit 0"#,
+        log = log.display(),
+        jacoco = JACOCO_FIXTURE
+    );
+    let tools = coding::runner::security::Tools {
+        mvn: fake_tool(&dir, "mvn", &mvn_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("pom.xml", "<project/>\n"),
+        ("src/main/java/Foo.java", "class Foo {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Java;
+    request.input.options.coverage = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let lines = log_lines(work.source());
+    assert!(
+        lines[0].contains("org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent")
+            && lines[0].contains("org.jacoco:jacoco-maven-plugin:0.8.12:report"),
+        "maven coverage argv: {lines:?}"
+    );
+    let coverage = result.coverage.expect("coverage report");
+    assert!(coverage.computed, "{coverage:?}");
+    assert_eq!(coverage.files.len(), 1);
+    assert_eq!(coverage.files[0].path, "com/example/Foo.java");
+    assert_eq!(
+        coverage.totals.lines,
+        Some(coding::runner::coverage::CoverageMetric::new(1, 2))
+    );
+    assert_eq!(
+        coverage.totals.functions,
+        Some(coding::runner::coverage::CoverageMetric::new(1, 1))
+    );
+    assert!(
+        !work
+            .source()
+            .join("src/target/site/jacoco/jacoco.xml")
+            .exists(),
+        "the report file is cleaned up after reading"
+    );
+
+    // Gradle with the jacoco plugin runs jacocoTestReport with the runner-owned init script that
+    // enables the XML report, and reads the report that script makes the plugin write.
+    let work = WorkDir::new("java-coverage-gradle");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let gradle_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ -f .coding-jacoco.init.gradle ] \
+  && grep -q 'reports.xml.required = true' .coding-jacoco.init.gradle; then
+  printf 'init-script-xml-required\n' >> '{log}'
+  if [ "$*" = "--no-daemon --init-script .coding-jacoco.init.gradle test jacocoTestReport" ]; then
+    mkdir -p build/reports/jacoco/test
+    cat <<'EOF' > build/reports/jacoco/test/jacocoTestReport.xml
+{jacoco}
+EOF
+  fi
+fi
+exit 0"#,
+        log = log.display(),
+        jacoco = JACOCO_FIXTURE
+    );
+    let tools = coding::runner::security::Tools {
+        gradle: fake_tool(&dir, "gradle", &gradle_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("build.gradle", "plugins { id 'jacoco' }\n"),
+        ("src/main/java/Foo.java", "class Foo {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Java;
+    request.input.options.coverage = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(
+        log_lines(work.source()),
+        [
+            "--no-daemon --init-script .coding-jacoco.init.gradle test jacocoTestReport",
+            "init-script-xml-required",
+        ]
+    );
+    assert!(
+        !work.source().join(".coding-jacoco.init.gradle").exists(),
+        "the runner-owned Gradle init script is cleaned up after the step"
+    );
+    let coverage = result.coverage.expect("gradle coverage report");
+    assert!(coverage.computed, "{coverage:?}");
+    assert_eq!(
+        coverage.totals.lines,
+        Some(coding::runner::coverage::CoverageMetric::new(1, 2))
+    );
+}
+
+#[tokio::test]
+async fn java_coverage_without_gradle_jacoco_plugin_is_explicitly_uncomputed() {
+    let work = WorkDir::new("java-coverage-gradle-missing-plugin");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        gradle: fake_tool(&dir, "gradle", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("build.gradle", "plugins { id 'java' }\n"),
+        ("src/main/java/Foo.java", "class Foo {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Java;
+    request.input.options.coverage = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(
+        log_lines(work.source()),
+        ["--no-daemon test"],
+        "without jacoco the normal test plan runs"
+    );
+    let coverage = result.coverage.expect("explicit uncomputed report");
+    assert!(!coverage.computed, "{coverage:?}");
+    assert!(
+        coverage
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("JaCoCo")),
+        "{coverage:?}"
+    );
+}
+
+#[tokio::test]
+async fn csharp_coverage_runs_coverlet_collector_and_parses_cobertura() {
+    let work = WorkDir::new("csharp-coverage");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let dotnet_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "test" ]; then
+  mkdir -p .coding-coverage/2f4a2b8e
+  cat <<'EOF' > .coding-coverage/2f4a2b8e/coverage.cobertura.xml
+{cobertura}
+EOF
+fi
+exit 0"#,
+        log = log.display(),
+        cobertura = COBERTURA_FIXTURE
+    );
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", &dotnet_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("App.csproj", "<Project/>\n"),
+        ("src/Calc.cs", "class Calc {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::CSharp;
+    request.input.options.coverage = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let lines = log_lines(work.source());
+    assert!(
+        lines[0].contains("--collect:XPlat Code Coverage")
+            && lines[0].contains("--results-directory .coding-coverage"),
+        "dotnet coverage argv: {lines:?}"
+    );
+    let coverage = result.coverage.expect("coverage report");
+    assert!(coverage.computed, "{coverage:?}");
+    assert_eq!(coverage.files.len(), 1);
+    assert_eq!(coverage.files[0].path, "src/Calc.cs");
+    assert_eq!(
+        coverage.totals.lines,
+        Some(coding::runner::coverage::CoverageMetric::new(1, 2))
+    );
+    assert_eq!(
+        coverage.totals.branches,
+        Some(coding::runner::coverage::CoverageMetric::new(1, 2))
+    );
+    assert!(
+        !work.source().join("src/.coding-coverage").exists(),
+        "the coverage results directory is cleaned up"
+    );
+}
+
+#[tokio::test]
+async fn csharp_coverage_without_report_is_explicitly_uncomputed() {
+    let work = WorkDir::new("csharp-coverage-missing");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[("App.csproj", "<Project/>\n")]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::CSharp;
+    request.input.options.coverage = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let coverage = result.coverage.expect("explicit uncomputed report");
+    assert!(!coverage.computed, "{coverage:?}");
+    assert!(
+        coverage
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("coverlet")),
+        "{coverage:?}"
+    );
+}
+
+#[tokio::test]
+async fn list_tests_runs_bounded_listers_for_go_and_csharp() {
+    let work = WorkDir::new("list-tests-go");
+    let dir = work.source().join(".tools");
+    let go_body = r#"if [ "$1" = "test" ] && [ "$2" = "-list" ]; then
+  printf 'TestAdd\nTestSub\nok  \texample.com/x\t0.002s\n'
+fi
+exit 0"#;
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(&dir, "go", go_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("go.mod", "module example.com/x\n"),
+        ("main.go", "package main\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Go;
+    request.input.options.list_tests = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.list_tests.expect("go list report");
+    assert_eq!(report.check, "go test -list");
+    assert_eq!(report.names, ["TestAdd", "TestSub"]);
+
+    let work = WorkDir::new("list-tests-csharp");
+    let dir = work.source().join(".tools");
+    let dotnet_body = r#"if [ "$1" = "test" ] && [ "$2" = "--list-tests" ]; then
+  printf 'Test run for /app/bin/Debug/Demo.dll (.NETCoreApp,Version=v8.0)\n'
+  printf 'The following Tests are available:\n'
+  printf '  Demo.Tests.Calc.Adds\n  Demo.Tests.Calc.Subs\n  Demo.Tests.Calc.Adds(x: 1, y: 2)\n'
+fi
+exit 0"#;
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", dotnet_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("App.csproj", "<Project/>\n"),
+        ("Program.cs", "class Program {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::CSharp;
+    request.input.options.list_tests = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.list_tests.expect("csharp list report");
+    assert_eq!(report.check, "dotnet test --list-tests");
+    assert_eq!(
+        report.names,
+        [
+            "Demo.Tests.Calc.Adds",
+            "Demo.Tests.Calc.Adds(x: 1, y: 2)",
+            "Demo.Tests.Calc.Subs",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn list_tests_attributes_multi_source_names_and_single_named_source() {
+    let go_source = || Source::Inline {
+        files: vec![
+            InlineFile {
+                path: "go.mod".to_owned(),
+                text: "module example.com/x\n".to_owned(),
+            },
+            InlineFile {
+                path: "main.go".to_owned(),
+                text: "package main\n".to_owned(),
+            },
+        ],
+    };
+    let go_body = r#"if [ "$1" = "test" ] && [ "$2" = "-list" ]; then
+  printf 'TestAdd\nTestSub\n'
+fi
+exit 0"#;
+
+    let work = WorkDir::new("list-tests-multi");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(&dir, "go", go_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = sources_spec(
+        JobKind::Test,
+        &[
+            ("api", Profile::Go, go_source()),
+            ("worker", Profile::Go, go_source()),
+        ],
+    );
+    request.input.options.list_tests = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.list_tests.expect("multi-source list report");
+    assert_eq!(
+        report.source, None,
+        "prefixes carry the source on multi-source jobs"
+    );
+    assert_eq!(
+        report.names,
+        [
+            "api/TestAdd",
+            "api/TestSub",
+            "worker/TestAdd",
+            "worker/TestSub",
+        ]
+    );
+    assert_eq!(report.count, 4);
+
+    let work = WorkDir::new("list-tests-single-named");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(&dir, "go", go_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let mut request = sources_spec(JobKind::Test, &[("target", Profile::Go, go_source())]);
+    request.input.options.list_tests = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.list_tests.expect("single named source report");
+    assert_eq!(report.source.as_deref(), Some("target"));
+    assert_eq!(report.names, ["TestAdd", "TestSub"]);
+}
+
+#[tokio::test]
+async fn java_and_csharp_format_jobs_edit_sources_and_lock_is_unsupported() {
+    let work = WorkDir::new("format-java");
+    let dir = work.source().join(".tools");
+    let body = log_script(
+        work.source(),
+        "if [ \"$1\" = \"--replace\" ]; then printf 'public class App {}\\n' > src/main/java/App.java; fi\nexit 0",
+    );
+    let tools = coding::runner::security::Tools {
+        google_java_format: fake_tool(&dir, "google-java-format", &body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("pom.xml", "<project/>\n"),
+        ("src/main/java/App.java", "public class App {   }\n"),
+    ]);
+    let mut request = spec(JobKind::Format, Some(source.clone()));
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "format");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "src/main/java/App.java");
+    let lines = log_lines(work.source());
+    assert_eq!(lines, ["--replace src/main/java/App.java"]);
+
+    let mut request = spec(JobKind::Lock, Some(source));
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(result.summary.contains("Java"), "{}", result.summary);
+
+    let work = WorkDir::new("format-csharp");
+    let dir = work.source().join(".tools");
+    let body = log_script(
+        work.source(),
+        "if [ \"$1\" = \"format\" ]; then printf 'class Program {}\\n' > Program.cs; fi\nexit 0",
+    );
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", &body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("App.csproj", "<Project/>\n"),
+        ("Program.cs", "class Program {   }\n"),
+    ]);
+    let mut request = spec(JobKind::Format, Some(source.clone()));
+    request.input.profile = Profile::CSharp;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "Program.cs");
+    assert_eq!(log_lines(work.source()), ["format"]);
+
+    let mut request = spec(JobKind::Lock, Some(source));
+    request.input.profile = Profile::CSharp;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(result.summary.contains("C#"), "{}", result.summary);
 }

@@ -77,6 +77,12 @@ impl Cancellation {
             () = std::future::ready(()) => false,
         }
     }
+
+    /// Wait until SIGTERM arrives. Used by the in-process parity steps to select on cancel
+    /// alongside a child or service wait without firing when no signal has arrived.
+    pub async fn cancelled(&mut self) {
+        let _ = self.signal.recv().await;
+    }
 }
 
 /// Why a child stopped.
@@ -129,6 +135,15 @@ const REPORT_CAPTURE_CAP: usize = 32 * 1024 * 1024;
 /// Run a job. Always returns a result; a crash is the only way to get no result line.
 pub async fn run(spec: &RunnerSpec, cancel: &mut Cancellation) -> RunnerResult {
     run_in(spec, cancel, Path::new(WORK_DIR)).await
+}
+
+/// A scratch file removed when the guard drops, including on an early return from the plan.
+struct ScopedFile(PathBuf);
+
+impl Drop for ScopedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// [`run`] with the image's scanner binaries.
@@ -221,6 +236,265 @@ fn elapsed_millis(started: TokioInstant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).expect("elapsed ms fit in u64")
 }
 
+/// Bounded test-name discovery for a `test` job with `input.options.list_tests`: run each
+/// profile's compiled-in lister (no database, no Redis), parse its stdout, and return the names
+/// in `result.list_tests`. A profile without a bounded lister answers `unsupported` with a reason.
+#[allow(clippy::too_many_lines)] // reason: per-unit lister loop mirrors the main plan loop.
+async fn run_test_discovery(
+    tools: &crate::runner::security::Tools,
+    spec: &RunnerSpec,
+    units: &[Unit<'_>],
+    deadline: TokioInstant,
+    cancel: &mut Cancellation,
+    mut result: RunnerResult,
+) -> RunnerResult {
+    let mut all_names: Vec<String> = Vec::new();
+    let mut checks: Vec<Check> = Vec::new();
+    let mut check_name = "test discovery".to_owned();
+    let mut any_failed = false;
+    let mut summaries: Vec<String> = Vec::new();
+    let mut any_unavailable: Option<(Option<String>, String)> = None;
+    let source_count = units.iter().filter(|unit| unit.source.is_some()).count();
+    let multi_source = source_count > 1;
+    let single_source_name = if source_count == 1 {
+        units
+            .iter()
+            .find(|unit| unit.source.is_some())
+            .and_then(|unit| unit.name.map(str::to_owned))
+    } else {
+        None
+    };
+    for unit in units {
+        if unit.source.is_none() {
+            continue;
+        }
+        let plan_dir = unit_plan_dir(unit);
+        let target_dir = target_dir_for(&plan_dir);
+        let js_manager = crate::runner::detect_js_manager(&plan_dir);
+        let c_build =
+            crate::runner::detect_c_build(&plan_dir).unwrap_or(crate::runner::CBuild::Cmake);
+        let Some(steps) = crate::runner::test_list_plan(unit.profile, js_manager, c_build) else {
+            let reason = match unit.name {
+                Some(name) => format!(
+                    "test discovery is not supported for profile {} (source {name:?}): no bounded \
+                     lister",
+                    unit.profile.as_str()
+                ),
+                None => format!(
+                    "test discovery is not supported for profile {}: no bounded lister",
+                    unit.profile.as_str()
+                ),
+            };
+            any_unavailable = Some((unit.name.map(str::to_owned), reason));
+            continue;
+        };
+        let python = unit.profile == Profile::Python;
+        let go = unit.profile == Profile::Go;
+        let c = unit.profile == Profile::C;
+        let csharp = unit.profile == Profile::CSharp;
+        let mut stdout_capture = String::new();
+        let mut failed = false;
+        let last_index = steps.len().saturating_sub(1);
+        for (step_index, step) in steps.iter().enumerate() {
+            let label = step_label(unit, step.name);
+            let env: Vec<(&str, &str)> = {
+                let mut env = Vec::new();
+                if python {
+                    env.push(("HOME", "/tmp"));
+                    env.push(("UV_CACHE_DIR", "/tmp/uv-cache"));
+                    env.push(("UV_PYTHON_INSTALL_DIR", crate::runner::PYTHON_INSTALL_DIR));
+                    env.push(("UV_PYTHON_DOWNLOADS", "never"));
+                }
+                if go {
+                    env.push(("HOME", "/tmp"));
+                    env.push(("GOCACHE", "/tmp/go-cache"));
+                    env.push(("GOPATH", "/tmp/go"));
+                    env.push(("GOMODCACHE", "/tmp/go/pkg/mod"));
+                    env.push(("GOTOOLCHAIN", "local"));
+                }
+                if c {
+                    env.push(("HOME", "/tmp"));
+                }
+                if csharp {
+                    env.push(("HOME", "/tmp"));
+                    env.push(("DOTNET_CLI_HOME", "/tmp"));
+                    env.push(("NUGET_PACKAGES", "/tmp/nuget"));
+                    env.push(("DOTNET_CLI_TELEMETRY_OPTOUT", "1"));
+                    env.push(("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1"));
+                }
+                env
+            };
+            let started = TokioInstant::now();
+            let argv_refs: Vec<&str> = step.args.to_vec();
+            let outcome = run_child(
+                Mode::StreamCapture,
+                tools.program(step.program),
+                &argv_refs,
+                &ChildCtx {
+                    dir: &plan_dir,
+                    target_dir: &target_dir,
+                    env: env.as_slice(),
+                },
+                deadline,
+                cancel,
+            )
+            .await;
+            let duration_ms = elapsed_millis(started);
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    result.status = Status::Failed;
+                    result.error = Some(format!("{label} could not start: {err}"));
+                    result.summary = format!("{label} could not start");
+                    result.checks = checks;
+                    return result;
+                }
+            };
+            match outcome.stop {
+                Stop::Exited(code) => {
+                    let step_failed = code != Some(0);
+                    checks.push(Check {
+                        source: unit.name.map(str::to_owned),
+                        name: step.name.to_owned(),
+                        status: if step_failed {
+                            CheckStatus::Failed
+                        } else {
+                            CheckStatus::Passed
+                        },
+                        exit_code: code,
+                        duration_ms,
+                        output_tail: if step_failed {
+                            Some(outcome.tail.clone()).filter(|tail| !tail.is_empty())
+                        } else {
+                            None
+                        },
+                        findings: None,
+                        reason: None,
+                    });
+                    if step_failed {
+                        failed = true;
+                        any_failed = true;
+                        summaries.push(format!(
+                            "test discovery failed at {label} (exit {})",
+                            code.map_or_else(|| "signal".to_owned(), |c| c.to_string())
+                        ));
+                        break;
+                    }
+                    if step_index == last_index {
+                        stdout_capture.clone_from(&outcome.stdout);
+                    }
+                }
+                Stop::TimedOut => {
+                    result.status = Status::Timeout;
+                    result.summary = format!(
+                        "the job deadline of {}s was exceeded during {label}",
+                        spec.deadline_seconds
+                    );
+                    result.list_tests =
+                        Some(crate::runner::discovery::TestListReport::unavailable(
+                            unit.name.map(str::to_owned),
+                            step.name,
+                            result.summary.clone(),
+                        ));
+                    result.checks = checks;
+                    return result;
+                }
+                Stop::Cancelled => {
+                    result.status = Status::Cancelled;
+                    result.summary = match unit.name {
+                        Some(_) => format!("the job was cancelled while running (at {label})"),
+                        None => "the job was cancelled while running".to_owned(),
+                    };
+                    result.list_tests =
+                        Some(crate::runner::discovery::TestListReport::unavailable(
+                            unit.name.map(str::to_owned),
+                            step.name,
+                            result.summary.clone(),
+                        ));
+                    result.checks = checks;
+                    return result;
+                }
+            }
+        }
+        if failed {
+            continue;
+        }
+        let names = match unit.profile {
+            Profile::Rust => crate::runner::discovery::parse_rust_test_list(&stdout_capture),
+            Profile::Python => crate::runner::discovery::parse_pytest_collect(&stdout_capture),
+            Profile::Go => crate::runner::discovery::parse_go_test_list(&stdout_capture),
+            Profile::C => crate::runner::discovery::parse_ctest_list(&stdout_capture),
+            Profile::CSharp => crate::runner::discovery::parse_dotnet_list_tests(&stdout_capture),
+            Profile::Js | Profile::Java => Vec::new(),
+        };
+        if let Some(last) = steps.last() {
+            check_name.clear();
+            check_name.push_str(last.name);
+        }
+        // One report carries every source's names; when the job has several sources, prefix
+        // each name with its source so a caller can attribute a node/filter back to a tree.
+        let names = if multi_source {
+            match unit.name {
+                Some(name) => names
+                    .into_iter()
+                    .map(|test_name| format!("{name}/{test_name}"))
+                    .collect(),
+                None => names,
+            }
+        } else {
+            names
+        };
+        all_names.extend(names);
+    }
+    result.checks = checks;
+    if let Some((source, reason)) = any_unavailable {
+        result.status = Status::Unsupported;
+        result.summary.clone_from(&reason);
+        let report_source = if multi_source { None } else { source };
+        result.list_tests = Some(crate::runner::discovery::TestListReport::unavailable(
+            report_source,
+            check_name,
+            reason,
+        ));
+        return result;
+    }
+    if source_count == 0 {
+        result.status = Status::Unsupported;
+        "kind test needs a source tree and this job carried none".clone_into(&mut result.summary);
+        result.list_tests = Some(crate::runner::discovery::TestListReport::unavailable(
+            None,
+            check_name,
+            result.summary.clone(),
+        ));
+        return result;
+    }
+    let report_source = if multi_source {
+        None
+    } else {
+        single_source_name
+    };
+    let report =
+        crate::runner::discovery::TestListReport::bounded(report_source, check_name, all_names);
+    if any_failed {
+        result.status = Status::Failed;
+        result.summary = summaries.join("; ");
+        result.list_tests = Some(report);
+        return result;
+    }
+    result.status = Status::Succeeded;
+    result.summary = if report.truncated {
+        format!(
+            "discovered {} test names (showing {})",
+            report.count,
+            report.names.len()
+        )
+    } else {
+        format!("discovered {} test names", report.count)
+    };
+    result.list_tests = Some(report);
+    result
+}
+
 /// [`run`] against an explicit work base. Tests use this; the Pod uses [`WORK_DIR`].
 // reason: the measured step sequence (clone -> services -> run -> classify) reads as one flow.
 #[allow(clippy::too_many_lines)]
@@ -241,6 +515,8 @@ pub async fn run_in_with(
         if !matches!(
             spec.kind,
             JobKind::ParityOpenapi
+                | JobKind::ParitySchema
+                | JobKind::ParityBehaviour
                 | JobKind::Scan
                 | JobKind::Analyze
                 | JobKind::CrateMap
@@ -303,6 +579,14 @@ pub async fn run_in_with(
     );
 
     let mut result = RunnerResult::new(Status::Succeeded, String::new());
+    let coverage_requested = spec.kind == JobKind::Test && spec.input.options.coverage;
+    if coverage_requested {
+        // Present from the start so every early exit (timeout, cancel, setup failure) still
+        // reports an explicit computed:false with a reason instead of silently omitting coverage.
+        result.coverage = Some(crate::runner::coverage::CoverageReport::uncomputed(
+            "coverage was requested but the test plan ended before a report was produced",
+        ));
+    }
     for (index, unit) in units.iter().enumerate() {
         let Some(source) = unit.source else {
             continue;
@@ -341,6 +625,34 @@ pub async fn run_in_with(
             .map(|unit| (unit.name.unwrap_or("src").to_owned(), unit_plan_dir(unit)))
             .collect();
         return crate::parity::execute(&spec.input, &pairs, deadline, cancel, result).await;
+    }
+
+    // `parity_schema` and `parity_behaviour` also run in-process on the materialised trees, with
+    // no command plan: each side gets fresh tossables from the throwaway helpers, and the
+    // comparison modules own every compiled-in/allowlisted step and its bounds.
+    if matches!(spec.kind, JobKind::ParitySchema | JobKind::ParityBehaviour) {
+        let sides: Vec<crate::parity_schema::Side> = units
+            .iter()
+            .map(|unit| crate::parity_schema::Side {
+                name: unit.name.unwrap_or("src").to_owned(),
+                profile: unit.profile,
+                dir: unit_plan_dir(unit),
+            })
+            .collect();
+        return if spec.kind == JobKind::ParitySchema {
+            crate::parity_schema::execute(&spec.input, &sides, work_dir, deadline, cancel, result)
+                .await
+        } else {
+            crate::parity_behaviour::execute(
+                &spec.input,
+                &sides,
+                work_dir,
+                deadline,
+                cancel,
+                result,
+            )
+            .await
+        };
     }
 
     // `image_scan` names a registry reference and carries no source tree at all, so the report
@@ -687,7 +999,7 @@ pub async fn run_in_with(
         for unit in &units {
             let markers = unit.profile.marker_files();
             let plan_dir = unit_plan_dir(unit);
-            if markers.iter().any(|marker| plan_dir.join(marker).is_file()) {
+            if unit.profile.has_marker(&plan_dir) {
                 continue;
             }
             let marker = markers.join(" or ");
@@ -704,6 +1016,12 @@ pub async fn run_in_with(
             };
             return result;
         }
+    }
+
+    // `list_tests` discovers test names without running the suite and without a database or
+    // Redis; profiles with no bounded lister answer an explicit `unsupported`.
+    if spec.kind == JobKind::Test && spec.input.options.list_tests {
+        return run_test_discovery(tools, spec, &units, deadline, cancel, result).await;
     }
 
     // A plan that runs a test suite gets a throwaway database, exactly as CI and rbuild give one:
@@ -764,6 +1082,8 @@ pub async fn run_in_with(
     // The port the started Redis actually listens on, for the Python suite's REDIS_HOST/REDIS_PORT.
     let mut redis_port: Option<String> = None;
     let mut private_redis_url: Option<String> = None;
+    let mut coverage_reports: Vec<(Option<String>, crate::runner::coverage::CoverageReport)> =
+        Vec::new();
     // One plan per source, in the order the job declared them. The throwaway Postgres and Redis
     // are the job's, not a source's: they start lazily at the first step anywhere that needs one
     // and every later step of every later source reuses them.
@@ -776,21 +1096,56 @@ pub async fn run_in_with(
         let js_manager = crate::runner::detect_js_manager(&plan_dir);
         let c_build =
             crate::runner::detect_c_build(&plan_dir).unwrap_or(crate::runner::CBuild::Cmake);
+        let java_build =
+            crate::runner::detect_java_build(&plan_dir).unwrap_or(crate::runner::JavaBuild::Maven);
         // Checked for every unit before a Pod ran anything; a `None` here cannot happen, and is
         // skipped rather than unwrapped because a panic costs the job its result line.
+        // A Gradle coverage request on a tree whose build script does not apply the jacoco
+        // plugin cannot write a report. Run the normal test plan and let coverage.rs report an
+        // explicit `computed: false` reason instead of failing on an unknown Gradle task.
+        let mut plan_options = spec.input.options.clone();
+        let java_gradle_without_jacoco = spec.kind == JobKind::Test
+            && plan_options.coverage
+            && unit.profile == Profile::Java
+            && java_build == crate::runner::JavaBuild::Gradle
+            && !crate::runner::gradle_has_jacoco(&plan_dir);
+        if java_gradle_without_jacoco {
+            plan_options.coverage = false;
+        }
         let Some(planned) = plan_with_toolchains(
             unit.profile,
             spec.kind,
-            &spec.input.options,
+            &plan_options,
             js_manager,
             c_build,
+            java_build,
         ) else {
             continue;
+        };
+        // Gradle's jacoco plugin writes only HTML unless XML is enabled. The runner owns one
+        // fixed init script at a fixed relative path; the plan passes it with `--init-script`
+        // and the guard below removes it when this source's plan ends (or returns early).
+        let _gradle_jacoco_init = if plan_options.coverage
+            && unit.profile == Profile::Java
+            && java_build == crate::runner::JavaBuild::Gradle
+        {
+            let path = plan_dir.join(crate::runner::GRADLE_JACOCO_INIT_SCRIPT);
+            if let Err(error) = std::fs::write(&path, crate::runner::GRADLE_JACOCO_INIT_CONTENT) {
+                result.status = Status::Failed;
+                "could not write the Gradle JaCoCo init script".clone_into(&mut result.summary);
+                result.error = Some(format!("{}: {error}", path.display()));
+                return result;
+            }
+            Some(ScopedFile(path))
+        } else {
+            None
         };
         let python = unit.profile == Profile::Python;
         let go = unit.profile == Profile::Go;
         let js = unit.profile == Profile::Js;
         let c = unit.profile == Profile::C;
+        let java = unit.profile == Profile::Java;
+        let csharp = unit.profile == Profile::CSharp;
         for step in planned {
             // Every message about this step names its source when the job has several: one Pod
             // can run four plans, and "pytest timed out" does not say which tree hung.
@@ -803,7 +1158,7 @@ pub async fn run_in_with(
             let unit_tag = unit.name.unwrap_or("src");
             let junit_report_path = if step.name == "pytest" {
                 Some(work_dir.join(format!("pytest-{unit_tag}.xml")))
-            } else if step.program == "cargo-nextest" {
+            } else if step.program == "cargo-nextest" || step.name == "cargo llvm-cov" {
                 Some(work_dir.join(format!("nextest-{unit_tag}.xml")))
             } else if step.name == "bun test" {
                 Some(work_dir.join(format!("bun-{unit_tag}.xml")))
@@ -812,6 +1167,43 @@ pub async fn run_in_with(
             } else {
                 None
             };
+            let csharp_coverage = coverage_requested && unit.profile == Profile::CSharp;
+            let dotnet_trx_path = if step.name == "dotnet test" {
+                if csharp_coverage {
+                    // The coverage plan already passes --results-directory .coding-coverage; the
+                    // TRX lands in that directory beside the coverlet report.
+                    Some(
+                        plan_dir
+                            .join(crate::runner::coverage::COBERTURA_RESULTS_DIR)
+                            .join(format!("dotnet-{unit_tag}.trx")),
+                    )
+                } else {
+                    Some(work_dir.join(format!("dotnet-{unit_tag}.trx")))
+                }
+            } else {
+                None
+            };
+            // `google-java-format` is optional in the runner image. A missing formatter is an
+            // honest `unavailable`, never a failed check about the repository's code.
+            if step.program == "google-java-format"
+                && !crate::runner::security::tool_available(tools.program(step.program))
+            {
+                result.checks.push(Check {
+                    source: unit.name.map(str::to_owned),
+                    name: step.name.to_owned(),
+                    status: CheckStatus::Unavailable,
+                    exit_code: None,
+                    duration_ms: 0,
+                    output_tail: None,
+                    findings: None,
+                    reason: Some(
+                        "google-java-format is not installed in this runner image; the java \
+                         format check did not run"
+                            .to_owned(),
+                    ),
+                });
+                continue;
+            }
             let mut attempt: u32 = 0;
             let mut duration_ms = 0u64;
             'attempt: loop {
@@ -971,6 +1363,25 @@ pub async fn run_in_with(
                     }
                     if c {
                         env.push(("HOME", "/tmp"));
+                        if spec.input.options.coverage {
+                            env.push(("CFLAGS", "--coverage"));
+                            env.push(("CXXFLAGS", "--coverage"));
+                            env.push(("LDFLAGS", "--coverage"));
+                        }
+                    }
+                    if java {
+                        // Maven and Gradle write their caches under HOME / GRADLE_USER_HOME, both
+                        // under the Pod's writable /tmp scratch.
+                        env.push(("HOME", "/tmp"));
+                        env.push(("GRADLE_USER_HOME", "/tmp/gradle"));
+                        env.push(("MAVEN_OPTS", "-Duser.home=/tmp"));
+                    }
+                    if csharp {
+                        env.push(("HOME", "/tmp"));
+                        env.push(("DOTNET_CLI_HOME", "/tmp"));
+                        env.push(("NUGET_PACKAGES", "/tmp/nuget"));
+                        env.push(("DOTNET_CLI_TELEMETRY_OPTOUT", "1"));
+                        env.push(("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1"));
                     }
                     if let (true, Some(url)) = (step.needs_database, database_url.as_deref()) {
                         env.push(("TEST_DATABASE_URL", url));
@@ -997,22 +1408,40 @@ pub async fn run_in_with(
                     env
                 };
                 let started = TokioInstant::now();
-                let mut argv: Vec<String> =
-                    crate::runner::step_argv(step, spec.input.options.test_filter.as_deref())
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect();
+                let mut argv: Vec<String> = crate::runner::step_argv_with_race(
+                    step,
+                    spec.input.options.test_filter.as_deref(),
+                    spec.input.options.race,
+                );
                 let mut nextest_config: Option<PathBuf> = None;
                 if step.program == "clang-format" {
                     for file in crate::runner::c_source_files(&plan_dir) {
                         argv.push(file);
                     }
                 }
+                if step.program == "google-java-format" {
+                    for file in crate::runner::java_source_files(&plan_dir) {
+                        argv.push(file);
+                    }
+                }
+                if let Some(trx_path) = &dotnet_trx_path {
+                    let _ = std::fs::remove_file(trx_path);
+                    let file_name = trx_path.file_name().map_or_else(
+                        || format!("dotnet-{unit_tag}.trx"),
+                        |name| name.to_string_lossy().into_owned(),
+                    );
+                    argv.push("--logger".to_owned());
+                    argv.push(format!("trx;LogFileName={file_name}"));
+                    if !csharp_coverage {
+                        argv.push("--results-directory".to_owned());
+                        argv.push(work_dir.display().to_string());
+                    }
+                }
                 if let Some(report_path) = &junit_report_path {
                     let _ = std::fs::remove_file(report_path);
                     if step.name == "pytest" {
                         argv.push(format!("--junitxml={}", report_path.display()));
-                    } else if step.program == "cargo-nextest" {
+                    } else if step.program == "cargo-nextest" || step.name == "cargo llvm-cov" {
                         let config_path = work_dir.join(format!("nextest-{unit_tag}.toml"));
                         let body = format!(
                             "[profile.default.junit]\npath = {:?}\n",
@@ -1192,6 +1621,64 @@ pub async fn run_in_with(
                                     println!("== tests: {error}");
                                 }
                             }
+                        } else if step.name == "mvn test" || step.name == "gradle test" {
+                            // Surefire and Gradle write one JUnit XML per test class. Without them
+                            // (an early build failure, or a tool that never reached the test phase)
+                            // fall back to the console summary line when the output carries one.
+                            let report_dir = match java_build {
+                                crate::runner::JavaBuild::Maven => {
+                                    plan_dir.join("target").join("surefire-reports")
+                                }
+                                crate::runner::JavaBuild::Gradle => {
+                                    plan_dir.join("build").join("test-results").join("test")
+                                }
+                            };
+                            let report_files =
+                                crate::runner::junit::find_junit_reports(&report_dir);
+                            if !report_files.is_empty() {
+                                match crate::runner::junit::parse_file_list(
+                                    &report_files,
+                                    unit.name,
+                                    step.name,
+                                ) {
+                                    Ok(report) => result.tests.push(report),
+                                    Err(error) => {
+                                        test_reason = Some(format!(
+                                            "JUnit report could not be parsed: {error}"
+                                        ));
+                                        println!("== tests: {error}");
+                                    }
+                                }
+                            } else if let Some(report) = crate::runner::junit::parse_console_summary(
+                                step.name,
+                                &outcome.stdout,
+                                unit.name,
+                            ) {
+                                result.tests.push(report);
+                            }
+                        } else if step.name == "dotnet test" {
+                            if let Some(trx_path) = &dotnet_trx_path
+                                && trx_path.is_file()
+                            {
+                                match crate::runner::junit::parse_trx_file(
+                                    trx_path, unit.name, step.name,
+                                ) {
+                                    Ok(report) => result.tests.push(report),
+                                    Err(error) => {
+                                        test_reason = Some(format!(
+                                            "TRX report could not be parsed: {error}"
+                                        ));
+                                        println!("== tests: {error}");
+                                    }
+                                }
+                                let _ = std::fs::remove_file(trx_path);
+                            } else if let Some(report) = crate::runner::junit::parse_console_summary(
+                                step.name,
+                                &outcome.stdout,
+                                unit.name,
+                            ) {
+                                result.tests.push(report);
+                            }
                         }
                         result.checks.push(Check {
                             source: unit.name.map(str::to_owned),
@@ -1228,6 +1715,24 @@ pub async fn run_in_with(
                 }
             }
         }
+        if coverage_requested {
+            let report = crate::runner::coverage::read_profile_report(
+                unit.profile,
+                &plan_dir,
+                js_manager,
+                c_build,
+            );
+            crate::runner::coverage::cleanup_profile_report(
+                unit.profile,
+                &plan_dir,
+                js_manager,
+                c_build,
+            );
+            coverage_reports.push((unit.name.map(str::to_owned), report));
+        }
+    }
+    if coverage_requested {
+        result.coverage = Some(crate::runner::coverage::merge_coverage(coverage_reports));
     }
 
     // Bounded evidence for the next reader: how the cluster lived and how it ended. The URL is
@@ -1253,6 +1758,10 @@ pub async fn run_in_with(
 }
 
 /// Derive the verdict and the human summary from the checks collected so far.
+///
+/// An `unavailable` check never decides the verdict by itself: a job where some checks ran and
+/// passed succeeds with the unavailable count named, and a job where nothing could run is
+/// `unsupported` rather than a zero-check pass.
 fn finish(mut result: RunnerResult) -> RunnerResult {
     let total = result.checks.len();
     let failing: Vec<&Check> = result
@@ -1260,9 +1769,32 @@ fn finish(mut result: RunnerResult) -> RunnerResult {
         .iter()
         .filter(|check| check.status == CheckStatus::Failed)
         .collect();
+    let passed = result
+        .checks
+        .iter()
+        .filter(|check| check.status == CheckStatus::Passed)
+        .count();
+    let unavailable = result
+        .checks
+        .iter()
+        .filter(|check| check.status == CheckStatus::Unavailable)
+        .count();
     if failing.is_empty() {
-        result.status = Status::Succeeded;
-        result.summary = format!("{total} of {total} checks passed");
+        if passed == 0 && unavailable > 0 {
+            result.status = Status::Unsupported;
+            result.summary = result
+                .checks
+                .iter()
+                .find_map(|check| check.reason.clone())
+                .unwrap_or_else(|| format!("none of the {total} checks could run"));
+        } else if unavailable > 0 {
+            result.status = Status::Succeeded;
+            result.summary =
+                format!("{passed} of {total} checks passed; {unavailable} unavailable");
+        } else {
+            result.status = Status::Succeeded;
+            result.summary = format!("{total} of {total} checks passed");
+        }
     } else {
         result.status = Status::Failed;
         // Name the failing sources: with several plans in one Pod, "3 of 9 checks failed" does

@@ -55,34 +55,90 @@ cancel poll.
   mutates nothing outside the Pod — `evaluate` (trial edits against a workspace, worker-side overlay
   + existing check plan), `scan`, `analyze`, `repo_create` (worker-side GitHub repo creation in
   a `CODING_CREATE_ORGS` organisation, no Pod), `github_op` (worker-side
-  delivery, no Pod), `parity_openapi` (in-Pod document comparison), `crate_map` (a Python tree's
+  delivery, no Pod), `parity_openapi` (in-Pod document comparison), `parity_schema` (in-Pod
+  per-side DB snapshot diff), `parity_behaviour` (in-Pod bounded CLI/HTTP replay), `crate_map` (a Python tree's
   direct `PyPI` dependencies mapped to Rust crates from the compiled-in table, with unknown names
   reported `unmapped` and a tree without `uv.lock` answered `unsupported`), and
   `dependency_upgrade` (direct-dependency outdated lookup: `uv tree --outdated` for a
   `uv.lock` tree, `cargo metadata` plus the crates.io sparse index for a
   `Cargo.lock` tree; a manifest without a resolved lock is `unsupported`, and the check fails
   rather than reporting an empty "current" when
-  the lookup could not run), `sbom` (a `CycloneDX` catalog of the materialised tree by syft) and
-  `image_scan` (trivy over the container image reference in `input.image`; it carries no tree).
+  the lookup could not run), `sbom` (a `CycloneDX` catalog of the materialised tree by syft),
+  `image_scan` (trivy over the container image reference in `input.image`; it carries no tree),
+  and the code-intelligence batch kinds `graph`, `diagram`, `architecture`, `traceability` and
+  `impact` (worker-side, no Pod; each returns the same document as its workspace route, plus
+  `status: "succeeded"` and, for a workspace source, `workspaces`).
 - `github`: worker-side (no Pod) PR feedback loop. `input.github {operation, repo, number?, ref?, base?, body?, page?, per_page?}`: reads `pr_state`, `pr_checks`, `pr_files`, `pr_comments`, `issue`, `issue_comments`, `branch`, `compare` (repo on `CODING_SOURCE_REPOS`) and comments `pr_comment`, `issue_comment` (repo on `CODING_OUTPUT_REPOS`). Lists are capped at 100 items with `next`. A comment carries a hidden `<!-- coding-job:<id> -->` marker so a lease retry returns the existing comment instead of posting twice. No merge/fork/branch write exists.
-- `input.options.test_filter`: restrict a `test`/`check` run to matching tests (nextest `-E`
-  expression for Rust, pytest `-k` expression for Python; Rust doctests are skipped); gated on the
-  runner image's `CODING_RUNNER_TEST_FILTER` flag. `input.options.paths` filters a mutating job's
+- `input.options.test_filter`: restrict a `test`/`check` run to matching tests where the
+  compiled-in argv can honour it — Rust nextest/llvm-cov `-E`, Python pytest `-k`, Go `go test
+  -run`, C `ctest -R`, C# `dotnet test --filter`, Java Maven `-Dtest=<filter>` and Gradle
+  `--tests <filter>`; Rust doctests are skipped. JavaScript (`js`) refuses `test_filter` at
+  validation because its package-script test command cannot accept a bounded filter argv. Gated
+  on the runner image's `CODING_RUNNER_TEST_FILTER` flag. `input.options.paths` filters a mutating job's
   returned changed files by `prefix`/`include`/`exclude`; `input.options.result_files`
   (`inline|artifact`) keeps small results inline or forces the artifact transport.
+- `input.options.coverage` (`test` only, supported profiles): run the profile's coverage-aware
+  test step and return `result.coverage` — `{computed, error?, files: [{path, lines?,
+  functions?, branches?}], totals: {lines?, functions?, branches?}, files_clipped}`, each metric
+  `{covered, total, percent}` (percent null when total is 0). Python runs
+  `uv run --with pytest-cov pytest --cov --cov-fail-under=0 --cov-report=json:…` (pytest-cov is
+  injected unpinned via uv so it cannot conflict with a project's own pin; pytest-cov JSON), Rust
+  `cargo llvm-cov nextest --lcov` (lcov or llvm-cov JSON parse), Go `go test -coverprofile`, JS
+  `bun test --coverage` (lcov or Istanbul JSON; npm/pnpm answer explicit `computed:false`), C
+  `gcovr --xml` (Cobertura XML), Java JaCoCo XML — Maven runs
+  `mvn -B -Dstyle.color=never org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent test
+  org.jacoco:jacoco-maven-plugin:0.8.12:report` and Gradle runs `gradle --no-daemon --init-script
+  .coding-jacoco.init.gradle test jacocoTestReport` only when the build script mentions `jacoco`
+  (otherwise the normal test plan runs and coverage is an explicit `computed:false`). The runner
+  writes the fixed compiled-in `.coding-jacoco.init.gradle` in the source tree before the Gradle
+  step and removes it afterwards; it sets `reports.xml.required = true` on `JacocoReport` tasks
+  because the plugin otherwise writes only HTML. And C#
+  `dotnet test --collect:XPlat Code Coverage --results-directory .coding-coverage` with the
+  coverlet Cobertura XML under `.coding-coverage/`. Requested but uncomputed is always an explicit
+  `computed:false` with `error`, never a silent omission. Files are capped at 500
+  (`files_clipped:true`) and totals still describe every file.
+- `input.options.list_tests` (`test` only, exclusive with `coverage`/`race`/`test_filter`): run the
+  profile's compiled-in lister without tests, database or Redis (`cargo nextest list`,
+  `pytest --collect-only -q`, `go test -list . ./...`, `ctest -N`, `dotnet test --list-tests`) and
+  return bounded sorted names in `result.list_tests` (`{check, names, count, truncated, source?,
+  reason?}`, cap 500) usable with `test_filter`. Multi-source jobs prefix each name with its
+  source (`<source>/<test>`) and report `source` absent; a single named source reports `source`.
+  Profiles without a bounded lister (JS and Java) are refused at validation
+  (`Profile::supports_list_tests`) and also return `status: unsupported` with the reason when
+  called directly. Makefile-only C passes validation (the C profile supports listing through
+  `ctest -N`) but `test_list_plan` returns `None` for it, so the runner answers
+  `status: unsupported` at run rather than at validation.
+- `input.options.race` (`test` only, `go` profile only): add `-race` to the `go test` step.
+- `GET /api/capabilities`: each profile reports its markers, job kinds, tools, test types,
+  coverage support and formats, and `list_tests` discovery support; the document also lists
+  accepted/refused job kinds and static compiled-in `runner_capabilities` flags (including
+  `java`, `csharp`, `coverage`, `list_tests`, `race`). Those flags describe this build's runner
+  plans, not the worker's `CODING_RUNNER_*` environment gates.
 - `input.analyze.families`: which static-analysis families an `analyze` job runs — a bounded list
   of `structure`, `complexity`, `dependency`, `quality` and `hunts`; omitted/empty means every
   family applicable to the tree's detected ecosystem. Only `analyze` may set it; unknown, repeated
   or non-`analyze` use is `400 invalid_job_input`.
+- `input.intelligence`: closed options for the five code-intelligence batch kinds, only those
+  kinds may set it. Shared scope fields `path_prefix`, `include`, `exclude`, `languages` (same
+  semantics as the workspace intelligence routes) and per-kind fields: `analyses` (only `graph`;
+  `cycles`, `coupling`, `routes`, `dead_code`, `boundaries`), `diagrams` (required non-empty for
+  `diagram`; `{kind, formats?}` with kind `class|package|component|sequence|er|use_case` and
+  formats `conveyor_uml|mermaid|plantuml|dot`, default `conveyor_uml` + `mermaid`), `anchors`
+  (only `traceability`; caller `AnchorInput`s), `paths` and `include_workspace_diff` (only
+  `impact`; `include_workspace_diff` defaults true and applies when the source is a workspace).
+  These kinds take one `source` (inline, upload, workspace or a github.com git source — git is
+  fetched with the App through the `CODING_SOURCE_REPOS` allowlist); `input.sources` is refused.
 - `JobInput`: exactly one of `source` (single) or `sources` (1–8 named sources, each with its own
   `profile`); both together or neither is a 422 `invalid_job_input`.
 - `Source`: `inline` (paths + content, 48 KiB summed), `git` (url, ref, depth), `upload`
   (`POST /api/sources` first — server fills url/token/sha256; a client-supplied one is refused),
   `workspace` (`{"kind": "workspace", "id": …}`; the worker snapshots the workspace's current
   revision into the upload transport at claim time and reports `workspaces: [{id, revision}]` on
-  the result). `parity_schema`, `parity_behaviour` and `parity_perf` are refused at create
-  (`400 unsupported_job_kind`) until implemented.
-- `Profile`: `rust` (default, omitted on the wire) | `python` | `js` | `go` | `c`.
+  the result). `parity_schema` and `parity_behaviour` carry typed contracts under `input.parity`;
+  `parity_perf` is refused at create (`400 unsupported_job_kind`) — no consumer and no
+  deterministic contract.
+- `Profile`: `rust` (default, omitted on the wire) | `python` | `js` | `go` | `c` | `java` |
+  `csharp`.
 
 ## Runner plans
 
@@ -106,13 +162,41 @@ Plans are compiled-in tables (`src/runner/mod.rs`), never a shell string:
   --output-junit <path>`; a Makefile-only tree runs `make` and `make test`. Lint and format run
   `clang-format` over the tree's discovered C/C++ sources (`--dry-run --Werror` for lint, `-i`
   for format). `lock` is `unsupported` for C/C++ (there is no lockfile).
+- java: the build tool is selected from the materialised tree — `pom.xml` → Maven,
+  `build.gradle`/`build.gradle.kts` → Gradle. Maven runs `mvn -B -Dstyle.color=never test` for
+  test and `mvn -B -DskipTests package` for build; Gradle runs `gradle --no-daemon test` and
+  `gradle --no-daemon assemble`. Lint and the check plan run
+  `google-java-format --dry-run --set-exit-if-changed` over the discovered `.java` sources; when
+  the formatter is absent from the runner image the step is reported `unavailable` (and a lint
+  job with no other check is `unsupported`) rather than failing the tree. Test reports are read
+  from `target/surefire-reports/TEST-*.xml` (Maven) or `build/test-results/test/TEST-*.xml`
+  (Gradle); when no XML report exists and the console carries a `Tests run:` / `tests completed`
+  summary, that honest count is parsed instead. Format is `google-java-format --replace` over the
+  discovered `.java` sources; `lock` is `unsupported` (Maven/Gradle resolve during build).
+- csharp: `dotnet format --verify-no-changes` (lint), `dotnet build` (build) and `dotnet test`
+  (test), with the test step writing a TRX report (`--logger trx;LogFileName=…`) that is parsed
+  into `result.tests`; when no TRX file exists, the console summary (`Passed! - Failed: …,
+  Passed: …, Skipped: …, Total: …`) is parsed instead. Format is `dotnet format`; `lock` is
+  `unsupported`.
+
+With `input.options.coverage`, the test step writes the profile's report and
+`src/runner/coverage.rs` parses it: Rust `cargo llvm-cov nextest --lcov` (one step, no doctests),
+Python pytest-cov JSON (via `uv run --with pytest-cov`), Go `go test -coverprofile`, JS
+`bun test --coverage-reporter=lcov`, C gcov-instrumented build plus `gcovr --xml`, Java JaCoCo XML
+(Maven plugin goals, or Gradle `jacocoTestReport` with the runner-owned
+`.coding-jacoco.init.gradle` init script enabling `reports.xml.required`) and C# coverlet
+Cobertura XML under `.coding-coverage/`. With
+`input.options.list_tests`, `src/runner/discovery.rs` parses the lister output
+(`cargo nextest list --message-format short`, `pytest --collect-only -q`,
+`go test -list . ./...`, `ctest -N`, `dotnet test --list-tests`).
 
 Single-source jobs materialise at `/tmp/src`; multi-source jobs at `/tmp/sources/<name>` with a
 per-source `.target`. One Pod serves every source, so a Rust target and its pinned Python sources
 share one throwaway PostgreSQL/Redis and one result.
 
 A source that does not carry any marker its profile needs (`Cargo.toml` / `pyproject.toml` /
-`package.json` or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile`) is `unsupported`
+`package.json` or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile` / `pom.xml`,
+`build.gradle` or `build.gradle.kts` / a root `.sln` or `.csproj`) is `unsupported`
 (exit 2) for the whole job before any step runs — never a misleading failing check. A service
 that will not start or dies mid-step is exit 3, not a verdict about the code.
 
@@ -150,10 +234,11 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   encoding:"gzip+base64", data}]` inline; results over 64 files or 96 KiB compressed+encoded are
   uploaded to the job artifact transport and returned as `files_artifact: {count, total_bytes}`.
   The ecosystem is detected from the manifest (`Cargo.toml` / `pyproject.toml` / `package.json`
-  or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile`), never from a lockfile the job
-  may be creating. Python format runs the baked `ruff` tool directly, so a lockless tree formats
-  deterministically without `uv run --frozen`; C/C++ has no lockfile, so `lock` is `unsupported`
-  for it.
+  or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile` / `pom.xml` or
+  `build.gradle(.kts)` / root `.sln` or `.csproj`), never from a lockfile the job may be creating.
+  Python format runs the baked `ruff` tool directly, so a lockless tree formats deterministically
+  without `uv run --frozen`; Java runs `google-java-format --replace`, C# runs `dotnet format`.
+  C/C++, Java and C# have no lockfile kind in this runner, so `lock` is `unsupported` for them.
 
 ## Bounded command kind (`command`)
 
@@ -207,20 +292,22 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
   `ran|failed|unsupported` and a reason when not ran, and mirrored as a check for the shared
   verdict:
   - `structure` — bounded file/symbol/LOC counts and per-language file counts (`structure`).
+    Tree-sitter parses Rust, Python, JS/TS/TSX, Go, C/C++, Java and C#.
   - `complexity` — per-function cyclomatic complexity and line span from the same tree-sitter
     parse, bounded top-N (`complexity`).
   - `dependency` — bounded lockfile/manifest inventory (`dependencies`, `items[]` with
     `{name, version?, kind, path}`) reusing the scan/crate-map manifest detection.
   - `quality` — clippy (Rust), ruff `--isolated` diagnostics (Python), eslint (JavaScript/
-    TypeScript), `go vet ./...` (Go). A binary the runner image does not carry is `unsupported`
-    with a reason naming the missing tool.
+    TypeScript), `go vet ./...` (Go), `google-java-format --dry-run --set-exit-if-changed`
+    (Java) and `dotnet format --verify-no-changes` (C#). A binary the runner image does not carry
+    is `unsupported` with a reason naming the missing tool.
   - `hunts` — clippy security lints (Rust), ruff `--select S` (Python), semgrep with the pinned
     community ruleset for the other semgrep languages (JavaScript/TypeScript, Go, Java, Ruby, PHP,
     C#, C/C++). A missing ruleset is `unsupported`, naming the ecosystem.
-  A family an ecosystem cannot run (C/C++ quality/dependency; tree-sitter-less languages'
-  structure/complexity; HTML/shell) is never in the default set and answers `unsupported` with a
-  reason when requested. An HTML-only or shell-only tree with no default family is `unsupported`,
-  naming what was detected.
+  A family an ecosystem cannot run (C/C++ quality/dependency; Ruby/PHP structure/complexity;
+  Java/C# dependency inventory; HTML/shell) is never in the default set and answers `unsupported`
+  with a reason when requested. An HTML-only or shell-only tree with no default family is
+  `unsupported`, naming what was detected.
 - Findings live on the check and the family report (`findings {count, truncated, items}`); each
   item carries the rule (`id`), message (`title`), file/target path (`path`, relative to the tree
   root) and `line` when the tool reports one. Finding, report and inventory lists are bounded, and
@@ -240,10 +327,15 @@ sha256; the trivy vulnerability DB is fetched per job into `/tmp`, never baked, 
 cannot serve a stale DB silently.
 
 The language profiles pin their toolchains too: Node.js 22.12.0 (with npm), pnpm 9.15.3,
-Bun 1.1.38 and Go 1.23.4 (go + gofmt) come from version-pinned official images; CMake/CTest and
-clang-format come from the Debian trixie apt packages of the `postgres:19` runtime base. The
-runner image build smoke-checks `node`, `npm`, `pnpm`, `bun`, `go`, `gofmt`, `cmake`, `ctest` and
-`clang-format` versions.
+Bun 1.1.38, Go 1.23.4 (go + gofmt), Eclipse Temurin JDK 21.0.5_11, Maven 3.9.9, Gradle 8.10.2,
+google-java-format 1.22.0 (sha256-pinned all-deps jar) and .NET SDK 8.0.404 come from
+version-pinned official images or release assets; CMake/CTest and clang-format come from the
+Debian trixie apt packages of the `postgres:19` runtime base. Coverage and discovery tools are
+installed in the build/image too: the `llvm-tools-preview` component plus `cargo-llvm-cov` 0.6.19
+(from the pinned Rust toolchain), `gcovr` 8.2 and `pytest-cov` 7.0.0 (in the baked pytest tool
+environment) via uv tool installs. The runner image build smoke-checks `node`, `npm`, `pnpm`,
+`bun`, `go`, `gofmt`, `java`, `mvn`, `gradle`, `google-java-format`, `dotnet`, `cmake`, `ctest`,
+`clang-format`, `cargo llvm-cov`, the `llvm-tools-preview` component, `gcovr` and `pytest_cov`.
 
 ### Deliberately not ported from `coding-security`
 
@@ -273,10 +365,10 @@ capability are refused
 `scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `image_scan`, the bounded
 `command` kind and the mutating `format`/`lock` kinds each need their own `CODING_RUNNER_*`
 flag, off by default. The new language profiles are also gated by their own capability flags —
-`CODING_RUNNER_JS`, `CODING_RUNNER_GO` and `CODING_RUNNER_C` — and the profile must also appear
-in `CODING_RUNNER_PROFILES`; with a flag off a job naming that profile is refused before a Pod
-exists. `CODING_RUNNER_MUTATE` gates `format`/`lock` for every profile, including `js`, `go` and
-`c`.
+`CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C`, `CODING_RUNNER_JAVA` and
+`CODING_RUNNER_CSHARP` — and the profile must also appear in `CODING_RUNNER_PROFILES`; with a
+flag off a job naming that profile is refused before a Pod exists. `CODING_RUNNER_MUTATE` gates
+`format`/`lock` for every profile, including `js`, `go` and `c`.
 
 A Pod waiting on an image or config reason, or one the scheduler calls `Unschedulable`, is
 `Stuck`: retryable infrastructure reported before the job timeout, never a verdict about the
@@ -295,7 +387,7 @@ used by the client when none is configured. Every store query is tenant-scoped.
 `/api/jobs/list` (POST),
 `/api/jobs/{id}` (GET), `/api/jobs/{id}/cancel` (POST), `/api/jobs/{id}/events` (GET),
 `/api/jobs/files` (POST), `/api/jobs/files/upload` (POST), `/api/sources` (POST),
-`/api/sources/{id}/blob` (GET), `/api/openapi.json`,
+`/api/sources/{id}/blob` (GET), `/api/capabilities` (GET, static profile/tool/kind/schema document), `/api/openapi.json`,
 `/docs/openapi.json` (the same document, unauthenticated), and the workspace routes (all POST, id
 in the body): `/api/workspaces`, `/api/workspaces/status`, `/api/workspaces/tree`,
 `/api/workspaces/read`, `/api/workspaces/blob`, `/api/workspaces/search`,
@@ -339,6 +431,16 @@ All five are pure over the workspace `Tree`: deterministic ordering, bounded cap
 `workspace_architecture`, `workspace_diagrams`, `workspace_traceability` and
 `workspace_impact`.
 
+The same documents are available as worker-side batch job kinds (no Pod, no process execution):
+`graph`, `diagram`, `architecture`, `traceability` and `impact`. The worker materialises the
+job's single source (inline, uploaded archive, workspace snapshot or github.com git tree via the
+App), calls the same `src/intelligence/` pipeline functions the routes call, and returns the
+route's JSON document — same schema id, caps and deterministic digest — with `status:
+"succeeded"` and `workspaces: [{id, revision}]` added for a workspace source. Options ride in
+`input.intelligence` (scope filters plus `analyses` / `diagrams` / `anchors` / `paths` /
+`include_workspace_diff`); `job_submit` accepts the five kinds, and the workspace MCP tools above
+remain the direct route-backed alternative.
+
 ## Workspaces
 
 A workspace is a durable, revisioned, tenant-scoped working tree stored in Postgres — the
@@ -377,9 +479,10 @@ blobs referenced by revision manifests as well as by the current tree and base s
   with the base snapshot in batches and caps the unified text at 1 MiB.
 - `tree` lists sorted entries with a keyset cursor (`after`) and each entry's `symlink` flag and
   git-style `mode` (`100644`, `100755`, `120000`). Symlinks are never followed.
-- `symbols` parses Rust, Python, JavaScript/TypeScript (JS/TS/TSX), Go and C/C++ workspace files
-  with tree-sitter and returns definitions (functions, methods, structs, enums, traits, impls,
-  classes, interfaces, namespaces; name, kind, parent, line range, signature) plus imports —
+- `symbols` parses Rust, Python, JavaScript/TypeScript (JS/TS/TSX), Go, C/C++, Java and C#
+  workspace files with tree-sitter and returns definitions (functions, methods, structs, enums,
+  traits, impls, classes, interfaces, namespaces, Java/C# fields and properties; name, kind,
+  parent, line range, signature) plus imports —
   navigation, not a verdict. Caps are aggregate across files (2 000 symbols, 1 000 per file,
   2 000 imports of at most 500 bytes each, 2 000 files; `truncated` set when any cap binds). A file
   in a language with no parser is listed in `unsupported[{path, language}]` (bounded) rather than
@@ -447,7 +550,7 @@ profile?}`. The worker applies `changes` to an in-memory copy (the same op engin
 `/api/workspaces/apply`), packs the overlay, and sends the Pod an ordinary **check** spec for the
 profile detected from the edited tree in precedence order: `Cargo.toml` → rust, `pyproject.toml` →
 python, `package.json`/`tsconfig.json` → js, `go.mod` → go, `CMakeLists.txt`/`Makefile` → c,
-else rust. The result merges `diff` (unified
+`pom.xml`/`build.gradle`/`build.gradle.kts` → java, a root `.sln`/`.csproj` → csharp, else rust. The result merges `diff` (unified
 diff + stats of the trial edits) and `changes` (per-op outcomes) onto the check result; the
 workspace revision never changes. A stale `expected_revision` fails with `revision_conflict`.
 
@@ -491,13 +594,21 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 
 ### GitHub gateway (`POST /api/github`)
 
-The typed gateway runs 38 closed operations in the worker: issues/labels/assignees/milestones,
+The typed gateway runs 42 closed operations in the worker: issues/labels/assignees/milestones,
 branches/commits/compare, pull requests/reviews/checks/merge, Actions runs and workflows, plus
 `repos_get` (one allowlisted repository's metadata) and `repos_list` (an allowlisted
 organisation's repositories, filtered to `CODING_SOURCE_REPOS`; an owner with no source
-allowlist entry is refused before any GitHub call). Reads require `CODING_SOURCE_REPOS`, writes
-`CODING_OUTPUT_REPOS`, and merge/workflow control `CODING_GITHUB_ADMIN_REPOS`. The token is
-minted per repository owner and never handed to a Pod; unknown ops and fields are refused.
+allowlist entry is refused before any GitHub call). Bounded diff reads let an agent analyze a PR
+or commit without bash: `commits_files` (changed files + patches for one commit, with
+`truncated`), `pulls_files` (changed files + patches for one pull request, with `truncated`),
+`pulls_commits_list` (paged commit list with `next` and bounded messages), and `commits_compare`
+(bounded commit list plus file/patch caps). Patches are capped at `MAX_PATCH_BYTES` (4 KiB) per
+file and `MAX_TOTAL_PATCH_BYTES` (128 KiB) per response, lists at `MAX_DIFF_FILES` /
+`MAX_COMMITS_LIST` (100), and commit summaries at `MAX_COMMIT_SUMMARY_BYTES` (4 KiB); clipped
+fields carry `patch_truncated` and the response carries `truncated`. Reads require
+`CODING_SOURCE_REPOS`, writes `CODING_OUTPUT_REPOS`, and merge/workflow control
+`CODING_GITHUB_ADMIN_REPOS`. The token is minted per repository owner and never handed to a Pod;
+unknown ops and fields are refused.
 
 ### GitHub App identities
 
@@ -526,13 +637,18 @@ than silently downgrading to the primary identity.
 | `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom` and `image_scan` reports |
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
 | `runner/command.rs` | the `command` kind: compiled-in allowlist, direct-argv execution, output caps, changed files |
+| `runner/coverage.rs` | normalized coverage: profile report paths and pure parsers (pytest JSON, lcov, llvm-cov JSON, Go coverprofile, Istanbul, JaCoCo, Cobertura/gcovr) |
+| `runner/discovery.rs` | bounded `list_tests` parsers (pytest collect, nextest/cargo list, go test -list, ctest -N, dotnet test --list-tests) |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
+| `parity_schema.rs` | the in-Pod database schema snapshot/diff for `parity_schema` |
+| `parity_behaviour.rs` | the in-Pod bounded CLI/HTTP replay for `parity_behaviour` |
 | `limits.rs` | shared caps for upload, import, pack/unpack and delivery |
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
 | `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions, history manifests, checkpoint/restore) |
 | `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped) |
-| `symbols.rs` | tree-sitter outline (Rust/Python/JS/TS/Go/C/C++ definitions and imports) for `/symbols` |
+| `symbols.rs` | tree-sitter outline (Rust/Python/JS/TS/Go/C/C++/Java/C# definitions and imports) for `/symbols` |
 | `intelligence/` | pure code intelligence: graph, analyses, architecture bundle, diagrams, traceability/anchors, impact |
+| `intelligence_jobs.rs` | worker-side `graph`/`diagram`/`architecture`/`traceability`/`impact` batch jobs (no Pod) |
 | `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |
 | `routes/workspaces.rs` | the workspace HTTP handlers |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |

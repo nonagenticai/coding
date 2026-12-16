@@ -3,6 +3,8 @@
 //! Timestamps are RFC 3339 UTC strings produced by Postgres (`to_char`), so the API needs no
 //! date crate and `--locked` stays valid.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
@@ -61,6 +63,21 @@ pub enum JobKind {
     RepoTree,
     /// Return one file's exact UTF-8 text at a full commit, with its blob sha and sha256.
     RepoFile,
+    /// Deterministic multi-language code graph (`coding.graph/1`) over a source tree
+    /// (worker-side; no Pod).
+    Graph,
+    /// Programmatic UML / architecture diagrams (`coding.diagram/1`) over a source tree
+    /// (worker-side; no Pod).
+    Diagram,
+    /// Architecture artifact bundle (`coding.architecture/1`) over a source tree
+    /// (worker-side; no Pod).
+    Architecture,
+    /// BDD and artifact-anchor traceability (`coding.traceability/1`) over a source tree
+    /// (worker-side; no Pod).
+    Traceability,
+    /// Change impact (`coding.impact/1`) for changed paths over a source tree
+    /// (worker-side; no Pod).
+    Impact,
 }
 
 impl JobKind {
@@ -91,6 +108,11 @@ impl JobKind {
             Self::ParityPerf => "parity_perf",
             Self::RepoTree => "repo_tree",
             Self::RepoFile => "repo_file",
+            Self::Graph => "graph",
+            Self::Diagram => "diagram",
+            Self::Architecture => "architecture",
+            Self::Traceability => "traceability",
+            Self::Impact => "impact",
         }
     }
 
@@ -122,6 +144,11 @@ impl JobKind {
             "parity_perf" => Self::ParityPerf,
             "repo_tree" => Self::RepoTree,
             "repo_file" => Self::RepoFile,
+            "graph" => Self::Graph,
+            "diagram" => Self::Diagram,
+            "architecture" => Self::Architecture,
+            "traceability" => Self::Traceability,
+            "impact" => Self::Impact,
             _ => return None,
         })
     }
@@ -147,6 +174,11 @@ pub enum Profile {
     Go,
     /// C/C++: clang-format with cmake/ctest or make.
     C,
+    /// Java: Maven or Gradle with google-java-format.
+    Java,
+    /// C#: dotnet build, test and format.
+    #[serde(rename = "csharp")]
+    CSharp,
 }
 
 impl Profile {
@@ -159,6 +191,8 @@ impl Profile {
             Self::Js => "js",
             Self::Go => "go",
             Self::C => "c",
+            Self::Java => "java",
+            Self::CSharp => "csharp",
         }
     }
 
@@ -170,6 +204,8 @@ impl Profile {
             "js" => Self::Js,
             "go" => Self::Go,
             "c" => Self::C,
+            "java" => Self::Java,
+            "csharp" => Self::CSharp,
             _ => return None,
         })
     }
@@ -191,7 +227,52 @@ impl Profile {
             Self::Js => &["package.json", "tsconfig.json"],
             Self::Go => &["go.mod"],
             Self::C => &["CMakeLists.txt", "Makefile"],
+            Self::Java => &["pom.xml", "build.gradle", "build.gradle.kts"],
+            // Markers starting with a dot name an extension: any root file ending in the
+            // extension proves the tree (a C# project is rarely named `*.csproj` literally).
+            Self::CSharp => &[".sln", ".csproj"],
         }
+    }
+
+    /// Whether this profile has a coverage tool plan and report reader (`coverage.rs`). Every
+    /// profile carries one; coverage is refused at validation for any profile that does not.
+    #[must_use]
+    pub fn supports_coverage(self) -> bool {
+        matches!(
+            self,
+            Self::Rust | Self::Python | Self::Js | Self::Go | Self::C | Self::Java | Self::CSharp
+        )
+    }
+
+    /// Whether this profile has a bounded test-name lister for `options.list_tests`. JavaScript
+    /// and Java have none; C# uses `dotnet test --list-tests`.
+    #[must_use]
+    pub fn supports_list_tests(self) -> bool {
+        matches!(
+            self,
+            Self::Rust | Self::Python | Self::Go | Self::C | Self::CSharp
+        )
+    }
+
+    /// Whether this profile's marker is present at the root of `dir`. A marker written with a
+    /// leading dot (`.sln`, `.csproj`) matches any file with that extension at the root; every
+    /// other marker is an exact file name.
+    #[must_use]
+    pub fn has_marker(self, dir: &std::path::Path) -> bool {
+        self.marker_files().iter().any(|marker| {
+            if let Some(extension) = marker.strip_prefix('.') {
+                std::fs::read_dir(dir).is_ok_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry.file_type().is_ok_and(|kind| kind.is_file())
+                            && entry.path().extension().is_some_and(|found| {
+                                found.to_string_lossy().eq_ignore_ascii_case(extension)
+                            })
+                    })
+                })
+            } else {
+                dir.join(marker).is_file()
+            }
+        })
     }
 }
 
@@ -284,6 +365,14 @@ const MAX_EVALUATE_CHANGES_BYTES: usize = 8 * 1024 * 1024;
 
 /// The longest `input.options.test_filter` accepted.
 const MAX_TEST_FILTER_BYTES: usize = 512;
+/// The most include/exclude globs `input.intelligence` accepts per list.
+const MAX_INTELLIGENCE_GLOBS: usize = 64;
+/// The most diagrams one `diagram` job may request.
+const MAX_INTELLIGENCE_DIAGRAMS: usize = 32;
+/// The most caller anchors one `traceability` job may carry.
+const MAX_INTELLIGENCE_ANCHORS: usize = 200;
+/// The most changed paths one `impact` job may name.
+const MAX_INTELLIGENCE_PATHS: usize = 500;
 
 /// The most encoded bytes one job's changed-file artifact may carry.
 pub const MAX_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
@@ -319,6 +408,7 @@ pub enum ResultFiles {
 /// image built before a field existed denies unknown fields, so a mixed rollout must not see it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct JobOptions {
     /// Run the Rust `check`/`test` plan without the doctest step. That step is what makes a large
     /// workspace exceed a 900 s job deadline on a cold cache.
@@ -336,6 +426,19 @@ pub struct JobOptions {
     /// Where a mutating job should return its changed files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_files: Option<ResultFiles>,
+    /// Measure test coverage and return the normalized report in `result.coverage`. Only `test`
+    /// jobs on profiles with a supported coverage tool (all current profiles) may set it; a
+    /// requested report that could not be produced is reported `computed: false` with a reason.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub coverage: bool,
+    /// List the repository's test names instead of running them, into `result.list_tests`.
+    /// Only `test` jobs may set it; a profile without a bounded lister answers `unsupported`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub list_tests: bool,
+    /// Run Go tests with the race detector (`go test -race`). Only a `test` job whose sources all
+    /// use the `go` profile may set it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub race: bool,
 }
 
 impl JobOptions {
@@ -429,6 +532,10 @@ pub struct JobInput {
     /// The analysis family selection for `analyze`. Only that kind may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyze: Option<AnalyzeSpec>,
+    /// The code-intelligence options for `graph`, `diagram`, `architecture`, `traceability` and
+    /// `impact`. Only those worker-side kinds may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intelligence: Option<IntelligenceSpec>,
 }
 
 /// The `repo_create` settings: a new repository in an allowlisted organisation.
@@ -462,7 +569,8 @@ pub struct EvaluateSpec {
     pub expected_revision: Option<i64>,
     /// Toolchain to evaluate under; when omitted, detected from the tree in precedence order
     /// (`Cargo.toml` → rust, `pyproject.toml` → python, `package.json`/`tsconfig.json` → js,
-    /// `go.mod` → go, `CMakeLists.txt`/`Makefile` → c, else rust). Single-source form only.
+    /// `go.mod` → go, `CMakeLists.txt`/`Makefile` → c, `pom.xml`/`build.gradle(.kts)` → java, a
+    /// root `.sln`/`.csproj` → csharp, else rust). Single-source form only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
     /// Which runnable plan to evaluate with: `check` (default), `test`, `lint` or `build`.
@@ -566,6 +674,54 @@ pub struct AnalyzeSpec {
     pub families: Vec<AnalyzeFamily>,
 }
 
+/// One diagram request for a `diagram` job: kind and optional output formats (default
+/// `conveyor_uml` and `mermaid`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IntelligenceDiagram {
+    /// Diagram family: `class`, `package`, `component`, `sequence`, `er` or `use_case`.
+    pub kind: String,
+    /// Output formats: `conveyor_uml`, `mermaid`, `plantuml` or `dot`; empty means the default pair.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub formats: Vec<String>,
+}
+
+/// The code-intelligence options for the batch kinds `graph`, `diagram`, `architecture`,
+/// `traceability` and `impact`. Closed and `deny_unknown_fields`: scope fields apply to all five
+/// and each kind-specific field is refused for the other kinds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IntelligenceSpec {
+    /// Restrict analysis to files under this relative directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    /// Keep only paths matching these globs (at most 64).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// Skip paths matching these globs (at most 64).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// Restrict analysis to these language names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+    /// For `graph`: analyses to run (`cycles`, `coupling`, `routes`, `dead_code`, `boundaries`);
+    /// empty means the graph alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub analyses: Vec<String>,
+    /// For `diagram`: the diagrams to generate; required non-empty for `diagram`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagrams: Vec<IntelligenceDiagram>,
+    /// For `traceability`: caller-supplied artifact anchors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<crate::intelligence::traceability::AnchorInput>,
+    /// For `impact`: changed paths relative to the tree root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// For `impact`: include the workspace diff when the source is a workspace (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_workspace_diff: Option<bool>,
+}
+
 /// How many tree entries a read returns when the request does not say.
 pub const DEFAULT_READ_LIMIT: u32 = 5_000;
 /// The largest tree entry count a read may ask for.
@@ -603,7 +759,7 @@ impl ReadSpec {
     }
 }
 
-/// The parity contract for one `parity_openapi` job.
+/// The parity contract shared by `parity_openapi`, `parity_schema` and `parity_behaviour`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ParitySpec {
@@ -613,9 +769,160 @@ pub struct ParitySpec {
     pub target: String,
     /// The routes the slice names. Empty means the union of every origin's document (the
     /// `rewrite_parity_qa` form); non-empty means exactly those routes, and a route in the
-    /// target that is not named fails (the `rewrite_slice` form).
+    /// target that is not named fails (the `rewrite_slice` form). Only `parity_openapi` uses
+    /// this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<ParityRoute>,
+    /// The `parity_schema` contract: per-source mapping and ignore lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<ParitySchemaSpec>,
+    /// The `parity_behaviour` contract: ordered replay cases and per-source side configs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behaviour: Option<ParityBehaviourSpec>,
+}
+
+/// The `parity_schema` contract: optional per-source normalization applied to each snapshot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParitySchemaSpec {
+    /// Per-source renames, keyed by a named source in `input.sources`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mapping: BTreeMap<String, ParitySchemaMapping>,
+    /// Per-source excluded object names, keyed by a named source in `input.sources`. An entry
+    /// matches `table`, `schema.table`, `enum:name` or `sequence:name`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ignore: BTreeMap<String, Vec<String>>,
+}
+
+/// One source's name normalization for `parity_schema`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParitySchemaMapping {
+    /// The schema in this source whose objects are normalized to `public`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// A table-name prefix stripped from this source's tables, sequences and references.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_prefix: Option<String>,
+}
+
+/// The `parity_behaviour` contract: an ordered, bounded replay against every side.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParityBehaviourSpec {
+    /// Ordered cases replayed against every side; 1..=[`MAX_PARITY_CASES`].
+    pub cases: Vec<ParityBehaviourCase>,
+    /// JSON Pointer paths ignored when comparing JSON bodies (at most
+    /// [`MAX_PARITY_IGNORE_PATHS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_paths: Vec<String>,
+    /// Whether CLI sides compare stderr in addition to exit code and stdout.
+    #[serde(default)]
+    pub compare_stderr: bool,
+    /// Per-source side configuration, keyed by every named source in `input.sources`.
+    pub sides: BTreeMap<String, ParityBehaviourSide>,
+}
+
+/// How one `parity_behaviour` side is driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ParitySideKind {
+    /// Run `side.start` plus case `args` as a bounded child process.
+    Cli,
+    /// Start `side.start` as an HTTP service and replay case requests against it.
+    Http,
+}
+
+/// One `parity_behaviour` side: how to run or start one named source.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParityBehaviourSide {
+    /// Whether this side is a CLI invocation or an HTTP service.
+    pub kind: ParitySideKind,
+    /// Relative working directory inside the source tree; default the source root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    /// Compiled-in allowlisted argv: the CLI program or the HTTP service start command.
+    pub start: Vec<String>,
+    /// Optional allowlisted migration argv run against a fresh throwaway database first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrate: Option<Vec<String>>,
+    /// HTTP health path polled after start; default `/health`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    /// Environment variables added to the side processes (at most
+    /// [`MAX_PARITY_SIDE_ENV`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Headers sent on health checks and every HTTP request (at most
+    /// [`MAX_PARITY_SIDE_HEADERS`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
+/// One ordered `parity_behaviour` case.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParityBehaviourCase {
+    /// Unique case name carried in the report.
+    pub name: String,
+    /// CLI sides: argv elements appended to `side.start`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// HTTP sides: the request replayed in order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<ParityBehaviourRequest>,
+    /// CLI sides: expected exit code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_exit: Option<i32>,
+    /// HTTP sides: expected status code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_status: Option<u16>,
+    /// HTTP sides: expected response header subset (compared case-insensitively by name).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expected_headers: BTreeMap<String, String>,
+    /// CLI sides: expected stdout, verbatim, bounded to 1 MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_stdout: Option<String>,
+    /// CLI sides: expected stderr when `compare_stderr` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_stderr: Option<String>,
+    /// HTTP sides: expected JSON body (ignored paths removed before comparison).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_body: Option<Value>,
+    /// Relative path to a bounded JSON recording supplying expected fields; inline
+    /// `expected_*` values override the recording per field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<String>,
+}
+
+/// One HTTP request replayed by a `parity_behaviour` case.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParityBehaviourRequest {
+    /// HTTP method; default `GET`.
+    #[serde(default = "default_parity_method")]
+    pub method: String,
+    /// Request path beginning with `/`.
+    pub path: String,
+    /// Request headers; case headers override side headers with the same name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Optional JSON request body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Value>,
+}
+
+/// Bounds on the `parity_behaviour` contract.
+pub const MAX_PARITY_CASES: usize = 100;
+pub const MAX_PARITY_IGNORE_PATHS: usize = 64;
+pub const MAX_PARITY_SIDE_ENV: usize = 32;
+pub const MAX_PARITY_SIDE_HEADERS: usize = 32;
+/// Bounds on the `parity_schema` contract.
+pub const MAX_PARITY_SCHEMA_IGNORE: usize = 256;
+
+fn default_parity_method() -> String {
+    "GET".to_owned()
 }
 
 fn default_parity_target() -> String {
@@ -666,12 +973,17 @@ const MAX_PARITY_ROUTES: usize = 500;
 const MAX_PARITY_PATH_BYTES: usize = 500;
 
 /// Why a [`ParitySpec`] was refused. The target must name a source in THIS job, because the
-/// runner reads the document from that source's materialised tree.
-fn validate_parity(parity: &ParitySpec, sources: &[NamedSource]) -> Result<(), InputError> {
+/// runner reads the compared trees from this job's materialised sources.
+fn validate_parity_target(
+    parity: &ParitySpec,
+    sources: &[NamedSource],
+    kind: JobKind,
+) -> Result<(), InputError> {
     if sources.len() < MIN_PARITY_SOURCES {
         return Err(InputError::new(format!(
-            "kind parity_openapi compares a target against at least one origin: input.sources \
-             must carry {MIN_PARITY_SOURCES} or more named sources"
+            "kind {} compares a target against at least one origin: input.sources \
+             must carry {MIN_PARITY_SOURCES} or more named sources",
+            kind.as_str()
         )));
     }
     if !sources.iter().any(|source| source.name == parity.target) {
@@ -679,6 +991,18 @@ fn validate_parity(parity: &ParitySpec, sources: &[NamedSource]) -> Result<(), I
             "input.parity.target {:?} names no source in input.sources",
             parity.target
         )));
+    }
+    Ok(())
+}
+
+/// The `parity_openapi` contract: its target plus its optional named routes.
+fn validate_parity_openapi(parity: &ParitySpec, sources: &[NamedSource]) -> Result<(), InputError> {
+    validate_parity_target(parity, sources, JobKind::ParityOpenapi)?;
+    if parity.schema.is_some() || parity.behaviour.is_some() {
+        return Err(InputError::new(
+            "kind parity_openapi must not set input.parity.schema or input.parity.behaviour; \
+             only parity_schema and parity_behaviour set them",
+        ));
     }
     if parity.routes.len() > MAX_PARITY_ROUTES {
         return Err(InputError::new(format!(
@@ -701,6 +1025,416 @@ fn validate_parity(parity: &ParitySpec, sources: &[NamedSource]) -> Result<(), I
                  1..={MAX_PARITY_PATH_BYTES} bytes of [A-Za-z0-9/._-{{}}], no whitespace, no '..'",
                 route.path
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Identifier-ish text used for schema mapping and ignore entries: short and control-free.
+fn validate_schema_name(field: &str, value: &str, max: usize) -> Result<(), InputError> {
+    if value.is_empty() || value.len() > max || value.chars().any(char::is_control) {
+        return Err(InputError::new(format!(
+            "{field} must be 1..={max} bytes with no control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// The `parity_schema` contract: per-source mappings and ignores on the declared sources.
+fn validate_parity_schema(
+    parity: &ParitySpec,
+    schema: &ParitySchemaSpec,
+    sources: &[NamedSource],
+) -> Result<(), InputError> {
+    validate_parity_target(parity, sources, JobKind::ParitySchema)?;
+    if !parity.routes.is_empty() {
+        return Err(InputError::new(
+            "kind parity_schema must not set input.parity.routes; only parity_openapi reads routes",
+        ));
+    }
+    if parity.behaviour.is_some() {
+        return Err(InputError::new(
+            "kind parity_schema must not set input.parity.behaviour; only parity_behaviour replays \
+             behaviour cases",
+        ));
+    }
+    let known = |name: &str| sources.iter().any(|source| source.name == name);
+    for (source, mapping) in &schema.mapping {
+        if !known(source) {
+            return Err(InputError::new(format!(
+                "input.parity.schema.mapping names no source {source:?} in input.sources"
+            )));
+        }
+        if let Some(name) = &mapping.schema {
+            validate_schema_name(
+                &format!("input.parity.schema.mapping.{source}.schema"),
+                name,
+                63,
+            )?;
+        }
+        if let Some(prefix) = &mapping.table_prefix {
+            validate_schema_name(
+                &format!("input.parity.schema.mapping.{source}.table_prefix"),
+                prefix,
+                128,
+            )?;
+        }
+    }
+    for (source, entries) in &schema.ignore {
+        if !known(source) {
+            return Err(InputError::new(format!(
+                "input.parity.schema.ignore names no source {source:?} in input.sources"
+            )));
+        }
+        if entries.len() > MAX_PARITY_SCHEMA_IGNORE {
+            return Err(InputError::new(format!(
+                "input.parity.schema.ignore.{source} carries {} entries, over the \
+                 {MAX_PARITY_SCHEMA_IGNORE}-entry cap",
+                entries.len()
+            )));
+        }
+        for entry in entries {
+            validate_schema_name(&format!("input.parity.schema.ignore.{source}"), entry, 256)?;
+        }
+    }
+    Ok(())
+}
+
+fn valid_env_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    let Some(first) = bytes.first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || *first == b'_')
+        && key.len() <= 128
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn validate_headers(field: &str, headers: &BTreeMap<String, String>) -> Result<(), InputError> {
+    if headers.len() > MAX_PARITY_SIDE_HEADERS {
+        return Err(InputError::new(format!(
+            "{field} carries {} headers, over the {MAX_PARITY_SIDE_HEADERS}-header cap",
+            headers.len()
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, value) in headers {
+        if !valid_header_name(name) {
+            return Err(InputError::new(format!(
+                "{field} header name {name:?} must be a valid HTTP token"
+            )));
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(InputError::new(format!(
+                "{field} repeats header {name:?} (names are case-insensitive)"
+            )));
+        }
+        if value.len() > 1024
+            || value.contains('\r')
+            || value.contains('\n')
+            || value.contains('\0')
+        {
+            return Err(InputError::new(format!(
+                "{field} header {name:?} value must be at most 1024 bytes with no CR, LF or NUL"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_http_path(field: &str, path: &str, max: usize) -> Result<(), InputError> {
+    let valid = path.starts_with('/')
+        && path.len() <= max
+        && !path.chars().any(char::is_whitespace)
+        && !path.chars().any(char::is_control);
+    if !valid {
+        return Err(InputError::new(format!(
+            "{field} {path:?} must start '/' and be 1..={max} bytes with no whitespace or \
+             control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// The `parity_behaviour` contract: bounded cases, closed side configs and allowlisted argv.
+// reason: one linear validation pass; every broken rule names its field and case.
+#[allow(clippy::too_many_lines)]
+fn validate_parity_behaviour(
+    parity: &ParitySpec,
+    behaviour: &ParityBehaviourSpec,
+    sources: &[NamedSource],
+) -> Result<(), InputError> {
+    validate_parity_target(parity, sources, JobKind::ParityBehaviour)?;
+    if !parity.routes.is_empty() {
+        return Err(InputError::new(
+            "kind parity_behaviour must not set input.parity.routes; only parity_openapi reads \
+             routes",
+        ));
+    }
+    if parity.schema.is_some() {
+        return Err(InputError::new(
+            "kind parity_behaviour must not set input.parity.schema; only parity_schema maps \
+             schemas",
+        ));
+    }
+    if behaviour.cases.is_empty() || behaviour.cases.len() > MAX_PARITY_CASES {
+        return Err(InputError::new(format!(
+            "input.parity.behaviour.cases must carry 1..={MAX_PARITY_CASES} cases"
+        )));
+    }
+    if behaviour.ignore_paths.len() > MAX_PARITY_IGNORE_PATHS {
+        return Err(InputError::new(format!(
+            "input.parity.behaviour.ignore_paths carries {} entries, over the \
+             {MAX_PARITY_IGNORE_PATHS}-entry cap",
+            behaviour.ignore_paths.len()
+        )));
+    }
+    for pointer in &behaviour.ignore_paths {
+        if !pointer.starts_with('/')
+            || pointer.len() <= 1
+            || pointer.len() > 512
+            || pointer.chars().any(char::is_control)
+        {
+            return Err(InputError::new(format!(
+                "input.parity.behaviour.ignore_paths entry {pointer:?} must be a JSON Pointer \
+                 starting '/' (1..=512 bytes, no control characters)"
+            )));
+        }
+    }
+    for named in sources {
+        if !behaviour.sides.contains_key(&named.name) {
+            return Err(InputError::new(format!(
+                "input.parity.behaviour.sides is missing source {:?}",
+                named.name
+            )));
+        }
+    }
+    for source in behaviour.sides.keys() {
+        if !sources.iter().any(|named| named.name == *source) {
+            return Err(InputError::new(format!(
+                "input.parity.behaviour.sides names no source {source:?} in input.sources"
+            )));
+        }
+    }
+    let mut side_kind: Option<ParitySideKind> = None;
+    for (name, side) in &behaviour.sides {
+        let field = format!("input.parity.behaviour.sides.{name}");
+        if let Some(expected) = side_kind {
+            if side.kind != expected {
+                return Err(InputError::new(format!(
+                    "{field}.kind differs from the other sides: every side must be cli or every \
+                     side must be http"
+                )));
+            }
+        } else {
+            side_kind = Some(side.kind);
+        }
+        if side.start.is_empty() {
+            return Err(InputError::new(format!(
+                "{field}.start must carry at least the program"
+            )));
+        }
+        crate::runner::command::validate_side_argv(&side.start)
+            .map_err(|message| InputError::new(format!("{field}.start: {message}")))?;
+        if let Some(migrate) = &side.migrate {
+            if migrate.is_empty() {
+                return Err(InputError::new(format!(
+                    "{field}.migrate must carry at least the program"
+                )));
+            }
+            crate::runner::command::validate_side_argv(migrate)
+                .map_err(|message| InputError::new(format!("{field}.migrate: {message}")))?;
+        }
+        if let Some(workdir) = &side.workdir {
+            crate::runner::command::validate_cwd(workdir)
+                .map_err(|message| InputError::new(format!("{field}.workdir: {message}")))?;
+        }
+        if side.env.len() > MAX_PARITY_SIDE_ENV {
+            return Err(InputError::new(format!(
+                "{field}.env carries {} entries, over the {MAX_PARITY_SIDE_ENV}-entry cap",
+                side.env.len()
+            )));
+        }
+        for (key, value) in &side.env {
+            if !valid_env_key(key) {
+                return Err(InputError::new(format!(
+                    "{field}.env key {key:?} must match [A-Za-z_][A-Za-z0-9_]* up to 128 bytes"
+                )));
+            }
+            if value.len() > 2048 || value.contains('\0') {
+                return Err(InputError::new(format!(
+                    "{field}.env value for {key:?} must be at most 2048 bytes with no NUL"
+                )));
+            }
+        }
+        if side.kind == ParitySideKind::Http {
+            if let Some(health) = &side.health {
+                validate_http_path(&format!("{field}.health"), health, 512)?;
+            }
+            validate_headers(&format!("{field}.headers"), &side.headers)?;
+        } else {
+            if side.health.is_some() {
+                return Err(InputError::new(format!(
+                    "{field}.health is only valid for an http side"
+                )));
+            }
+            if !side.headers.is_empty() {
+                return Err(InputError::new(format!(
+                    "{field}.headers is only valid for an http side"
+                )));
+            }
+        }
+    }
+    let kind = side_kind.unwrap_or(ParitySideKind::Cli);
+    let mut names = std::collections::BTreeSet::new();
+    for case in &behaviour.cases {
+        let valid_name = !case.name.is_empty()
+            && case.name.len() <= 128
+            && !case.name.chars().any(char::is_control);
+        if !valid_name {
+            return Err(InputError::new(format!(
+                "input.parity.behaviour.cases name {:?} must be 1..=128 bytes with no control \
+                 characters",
+                case.name
+            )));
+        }
+        if !names.insert(case.name.as_str()) {
+            return Err(InputError::new(format!(
+                "input.parity.behaviour.cases repeats the name {:?}",
+                case.name
+            )));
+        }
+        if let Some(recording) = &case.recording {
+            crate::workspace::validate_path(recording).map_err(|error| {
+                InputError::new(format!("case {:?} recording: {error}", case.name))
+            })?;
+        }
+        match kind {
+            ParitySideKind::Cli => {
+                if case.request.is_some() {
+                    return Err(InputError::new(format!(
+                        "case {:?} sets request, which is only valid for an http side",
+                        case.name
+                    )));
+                }
+                if case.expected_status.is_some()
+                    || case.expected_body.is_some()
+                    || !case.expected_headers.is_empty()
+                {
+                    return Err(InputError::new(format!(
+                        "case {:?} sets an http expectation (expected_status, expected_headers \
+                         or expected_body) on a cli side",
+                        case.name
+                    )));
+                }
+                if case.expected_exit.is_none()
+                    && case.expected_stdout.is_none()
+                    && case.expected_stderr.is_none()
+                    && case.recording.is_none()
+                {
+                    return Err(InputError::new(format!(
+                        "case {:?} must carry expected_exit, expected_stdout, expected_stderr or \
+                         a recording",
+                        case.name
+                    )));
+                }
+                for (source, side) in &behaviour.sides {
+                    let mut argv = side.start.clone();
+                    argv.extend(case.args.iter().cloned());
+                    crate::runner::command::validate_side_argv(&argv).map_err(|message| {
+                        InputError::new(format!(
+                            "case {:?} on side {source:?} argv: {message}",
+                            case.name
+                        ))
+                    })?;
+                }
+            }
+            ParitySideKind::Http => {
+                if !case.args.is_empty() {
+                    return Err(InputError::new(format!(
+                        "case {:?} sets args, which is only valid for a cli side",
+                        case.name
+                    )));
+                }
+                if case.expected_exit.is_some()
+                    || case.expected_stdout.is_some()
+                    || case.expected_stderr.is_some()
+                {
+                    return Err(InputError::new(format!(
+                        "case {:?} sets a cli expectation (expected_exit, expected_stdout or \
+                         expected_stderr) on an http side",
+                        case.name
+                    )));
+                }
+                let Some(request) = &case.request else {
+                    return Err(InputError::new(format!(
+                        "case {:?} requires request {{method?, path, headers?, body?}} on an http \
+                         side",
+                        case.name
+                    )));
+                };
+                if !matches!(
+                    request.method.as_str(),
+                    "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+                ) {
+                    return Err(InputError::new(format!(
+                        "case {:?} request.method {:?} must be GET, POST, PUT, PATCH, DELETE, \
+                         HEAD or OPTIONS",
+                        case.name, request.method
+                    )));
+                }
+                validate_http_path(
+                    &format!("case {:?} request.path", case.name),
+                    &request.path,
+                    1024,
+                )?;
+                validate_headers(
+                    &format!("case {:?} request.headers", case.name),
+                    &request.headers,
+                )?;
+                validate_headers(
+                    &format!("case {:?} expected_headers", case.name),
+                    &case.expected_headers,
+                )?;
+                if case.expected_status.is_none()
+                    && case.expected_body.is_none()
+                    && case.expected_headers.is_empty()
+                    && case.recording.is_none()
+                {
+                    return Err(InputError::new(format!(
+                        "case {:?} must carry expected_status, expected_headers, expected_body \
+                         or a recording",
+                        case.name
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -1160,6 +1894,23 @@ fn needs_source(kind: JobKind) -> bool {
             | JobKind::CrateMap
             | JobKind::DependencyUpgrade
             | JobKind::Sbom
+            | JobKind::Graph
+            | JobKind::Diagram
+            | JobKind::Architecture
+            | JobKind::Traceability
+            | JobKind::Impact
+    )
+}
+
+/// The worker-side code-intelligence batch kinds that accept `input.intelligence`.
+fn is_intelligence_kind(kind: JobKind) -> bool {
+    matches!(
+        kind,
+        JobKind::Graph
+            | JobKind::Diagram
+            | JobKind::Architecture
+            | JobKind::Traceability
+            | JobKind::Impact
     )
 }
 
@@ -1314,7 +2065,7 @@ impl JobInput {
                 kind.as_str()
             )));
         }
-        self.validate_options()?;
+        self.validate_options(kind)?;
         if kind == JobKind::ImageScan {
             match &self.image {
                 Some(image) => validate_image_ref(image)?,
@@ -1369,19 +2120,62 @@ impl JobInput {
             )));
         }
         self.validate_analyze(kind)?;
-        if kind == JobKind::ParityOpenapi {
-            let Some(parity) = &self.parity else {
-                return Err(InputError::new(
-                    "kind parity_openapi requires input.parity {target, routes?}: there is \
-                     nothing to compare without it",
-                ));
-            };
-            validate_parity(parity, &self.sources)?;
-        } else if self.parity.is_some() {
-            return Err(InputError::new(format!(
-                "kind {} must not set input.parity; only parity_openapi compares",
-                kind.as_str()
-            )));
+        self.validate_intelligence(kind)?;
+        if kind == JobKind::ParityPerf {
+            return Err(InputError::new(
+                "kind parity_perf is not implemented: no consumer requests a latency/throughput \
+                 comparison and shared-hardware timing is not a deterministic parity verdict; \
+                 use parity_openapi, parity_schema or parity_behaviour",
+            ));
+        }
+        match kind {
+            JobKind::ParityOpenapi => {
+                let Some(parity) = &self.parity else {
+                    return Err(InputError::new(
+                        "kind parity_openapi requires input.parity {target, routes?}: there is \
+                         nothing to compare without it",
+                    ));
+                };
+                validate_parity_openapi(parity, &self.sources)?;
+            }
+            JobKind::ParitySchema => {
+                let Some(parity) = &self.parity else {
+                    return Err(InputError::new(
+                        "kind parity_schema requires input.parity {target?, schema?}: there is \
+                         nothing to compare without it",
+                    ));
+                };
+                let default = ParitySchemaSpec::default();
+                validate_parity_schema(
+                    parity,
+                    parity.schema.as_ref().unwrap_or(&default),
+                    &self.sources,
+                )?;
+            }
+            JobKind::ParityBehaviour => {
+                let Some(parity) = &self.parity else {
+                    return Err(InputError::new(
+                        "kind parity_behaviour requires input.parity {target?, behaviour}: there \
+                         is nothing to compare without it",
+                    ));
+                };
+                let Some(behaviour) = &parity.behaviour else {
+                    return Err(InputError::new(
+                        "kind parity_behaviour requires input.parity.behaviour {cases, sides}: \
+                         there is nothing to replay without it",
+                    ));
+                };
+                validate_parity_behaviour(parity, behaviour, &self.sources)?;
+            }
+            _ => {
+                if self.parity.is_some() {
+                    return Err(InputError::new(format!(
+                        "kind {} must not set input.parity; only parity_openapi, parity_schema and \
+                         parity_behaviour compare",
+                        kind.as_str()
+                    )));
+                }
+            }
         }
         if kind == JobKind::Evaluate {
             let Some(evaluate) = &self.evaluate else {
@@ -1548,7 +2342,83 @@ impl JobInput {
     }
 
     /// The option fields a job may set, checked before a row exists.
-    fn validate_options(&self) -> Result<(), InputError> {
+    #[allow(clippy::too_many_lines)]
+    fn validate_options(&self, kind: JobKind) -> Result<(), InputError> {
+        let profiles: Vec<Profile> = if self.sources.is_empty() {
+            vec![self.profile]
+        } else {
+            self.sources.iter().map(|named| named.profile).collect()
+        };
+        if self.options.coverage {
+            if kind != JobKind::Test {
+                return Err(InputError::new(
+                    "input.options.coverage is only valid for kind test",
+                ));
+            }
+            if let Some(profile) = profiles.iter().find(|profile| !profile.supports_coverage()) {
+                return Err(InputError::new(format!(
+                    "input.options.coverage is not supported for profile {}",
+                    profile.as_str()
+                )));
+            }
+        }
+        if self.options.list_tests {
+            if kind != JobKind::Test {
+                return Err(InputError::new(
+                    "input.options.list_tests is only valid for kind test",
+                ));
+            }
+            if let Some(profile) = profiles
+                .iter()
+                .find(|profile| !profile.supports_list_tests())
+            {
+                return Err(InputError::new(format!(
+                    "input.options.list_tests is not supported for profile {}: no bounded test \
+                     lister is compiled in",
+                    profile.as_str()
+                )));
+            }
+            if self.options.coverage {
+                return Err(InputError::new(
+                    "input.options.list_tests and input.options.coverage are mutually exclusive: \
+                     listing tests does not run them",
+                ));
+            }
+            if self.options.race {
+                return Err(InputError::new(
+                    "input.options.list_tests and input.options.race are mutually exclusive: \
+                     listing tests does not run them",
+                ));
+            }
+            if self.options.test_filter.is_some() {
+                return Err(InputError::new(
+                    "input.options.test_filter is not valid with input.options.list_tests; list \
+                     the tests first, then send a filtered test job",
+                ));
+            }
+        }
+        if self.options.race {
+            if kind != JobKind::Test {
+                return Err(InputError::new(
+                    "input.options.race is only valid for a go test job",
+                ));
+            }
+            if let Some(profile) = profiles.iter().find(|profile| **profile != Profile::Go) {
+                return Err(InputError::new(format!(
+                    "input.options.race is only valid for profile go, not {}",
+                    profile.as_str()
+                )));
+            }
+        }
+        if self.options.test_filter.is_some()
+            && let Some(profile) = profiles.iter().find(|profile| **profile == Profile::Js)
+        {
+            return Err(InputError::new(format!(
+                "input.options.test_filter is not supported for profile {}: the js test \
+                 command cannot be filtered by a compiled-in argv addition",
+                profile.as_str()
+            )));
+        }
         if let Some(filter) = &self.options.test_filter
             && (filter.trim().is_empty()
                 || filter.len() > MAX_TEST_FILTER_BYTES
@@ -1648,6 +2518,170 @@ impl JobInput {
                     "input.upgrade.packages entry {package:?} must be 1..=128 characters of \
                      [A-Za-z0-9_.-]"
                 )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `input.intelligence` is only for the five code-intelligence batch kinds; diagram kinds
+    /// and formats and analysis names are closed, and a source is required (single form).
+    #[allow(clippy::too_many_lines)] // reason: one closed per-kind schema check; splitting hides the rules.
+    fn validate_intelligence(&self, kind: JobKind) -> Result<(), InputError> {
+        if !is_intelligence_kind(kind) {
+            if self.intelligence.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.intelligence; only graph, diagram, architecture, \
+                     traceability and impact read code intelligence",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        if !self.sources.is_empty() {
+            return Err(InputError::new(format!(
+                "kind {} runs over one source: input.sources is not supported; send input.source",
+                kind.as_str()
+            )));
+        }
+        let Some(source) = &self.source else {
+            return Err(InputError::new(format!(
+                "kind {} requires input.source {{kind: inline|upload|workspace|git}}",
+                kind.as_str()
+            )));
+        };
+        if let Source::Git { url, .. } = source
+            && crate::github_app::github_repo_from_url(url).is_none()
+        {
+            return Err(InputError::new(format!(
+                "kind {} runs worker-side with no Pod: a git source must be a github.com \
+                 repository URL",
+                kind.as_str()
+            )));
+        }
+        let Some(spec) = &self.intelligence else {
+            if kind == JobKind::Diagram {
+                return Err(InputError::new(
+                    "kind diagram requires input.intelligence.diagrams naming at least one diagram",
+                ));
+            }
+            return Ok(());
+        };
+        if spec.include.len() > MAX_INTELLIGENCE_GLOBS
+            || spec.exclude.len() > MAX_INTELLIGENCE_GLOBS
+        {
+            return Err(InputError::new(format!(
+                "input.intelligence include/exclude accept at most {MAX_INTELLIGENCE_GLOBS} globs"
+            )));
+        }
+        for glob in spec.include.iter().chain(spec.exclude.iter()) {
+            if glob.is_empty() || glob.len() > 256 {
+                return Err(InputError::new(
+                    "input.intelligence include/exclude entries must be 1..=256 bytes",
+                ));
+            }
+        }
+        crate::workspace::PathFilter::new(
+            spec.path_prefix.as_deref(),
+            &spec.include,
+            &spec.exclude,
+        )
+        .map_err(|error| InputError::new(format!("input.intelligence: {error}")))?;
+        if !spec.analyses.is_empty() {
+            if kind != JobKind::Graph {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.intelligence.analyses; only graph runs analyses",
+                    kind.as_str()
+                )));
+            }
+            for name in &spec.analyses {
+                if crate::intelligence::analyses::AnalysisKind::parse(name).is_none() {
+                    return Err(InputError::new(format!(
+                        "input.intelligence.analyses entry {name:?}; expected cycles, coupling, \
+                         routes, dead_code or boundaries"
+                    )));
+                }
+            }
+        }
+        if !spec.diagrams.is_empty() || kind == JobKind::Diagram {
+            if kind != JobKind::Diagram {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.intelligence.diagrams; only diagram generates \
+                     diagrams",
+                    kind.as_str()
+                )));
+            }
+            if spec.diagrams.is_empty() {
+                return Err(InputError::new(
+                    "kind diagram requires input.intelligence.diagrams naming at least one diagram",
+                ));
+            }
+            if spec.diagrams.len() > MAX_INTELLIGENCE_DIAGRAMS {
+                return Err(InputError::new(format!(
+                    "input.intelligence.diagrams carries {} entries, over the \
+                     {MAX_INTELLIGENCE_DIAGRAMS}-diagram cap",
+                    spec.diagrams.len()
+                )));
+            }
+            for item in &spec.diagrams {
+                let kind_name = item.kind.as_str();
+                if crate::intelligence::diagrams::parse_kind(kind_name).is_none() {
+                    return Err(InputError::new(format!(
+                        "input.intelligence.diagrams kind {kind_name:?}; expected class, \
+                         package, component, sequence, er or use_case"
+                    )));
+                }
+                for format in &item.formats {
+                    if crate::intelligence::diagrams::parse_format(format).is_none() {
+                        return Err(InputError::new(format!(
+                            "input.intelligence.diagrams format {format:?}; expected \
+                             conveyor_uml, mermaid, plantuml or dot"
+                        )));
+                    }
+                }
+            }
+        }
+        if !spec.anchors.is_empty() {
+            if kind != JobKind::Traceability {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.intelligence.anchors; only traceability resolves \
+                     anchors",
+                    kind.as_str()
+                )));
+            }
+            if spec.anchors.len() > MAX_INTELLIGENCE_ANCHORS {
+                return Err(InputError::new(format!(
+                    "input.intelligence.anchors carries {} entries, over the \
+                     {MAX_INTELLIGENCE_ANCHORS}-anchor cap",
+                    spec.anchors.len()
+                )));
+            }
+        }
+        if !spec.paths.is_empty() || spec.include_workspace_diff.is_some() {
+            if kind != JobKind::Impact {
+                if !spec.paths.is_empty() {
+                    return Err(InputError::new(format!(
+                        "kind {} must not set input.intelligence.paths; only impact reports \
+                         changed paths",
+                        kind.as_str()
+                    )));
+                }
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.intelligence.include_workspace_diff; only impact \
+                     uses the workspace diff",
+                    kind.as_str()
+                )));
+            }
+            if spec.paths.len() > MAX_INTELLIGENCE_PATHS {
+                return Err(InputError::new(format!(
+                    "input.intelligence.paths carries {} entries, over the \
+                     {MAX_INTELLIGENCE_PATHS}-path cap",
+                    spec.paths.len()
+                )));
+            }
+            for path in &spec.paths {
+                crate::workspace::validate_path(path).map_err(|error| {
+                    InputError::new(format!("input.intelligence.paths: {error}"))
+                })?;
             }
         }
         Ok(())
@@ -2085,6 +3119,191 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn intelligence_batch_kinds_and_spec_are_closed() {
+        for (kind, name) in [
+            (JobKind::Graph, "graph"),
+            (JobKind::Diagram, "diagram"),
+            (JobKind::Architecture, "architecture"),
+            (JobKind::Traceability, "traceability"),
+            (JobKind::Impact, "impact"),
+        ] {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(JobKind::parse(name), Some(kind));
+        }
+        let inline = Source::Inline {
+            files: vec![InlineFile {
+                path: "src/lib.rs".to_owned(),
+                text: "pub fn f() {}\n".to_owned(),
+            }],
+        };
+        let bare = JobInput {
+            source: Some(inline.clone()),
+            ..JobInput::default()
+        };
+        assert!(bare.validate(JobKind::Graph).is_ok());
+        assert!(bare.validate(JobKind::Architecture).is_ok());
+        assert!(bare.validate(JobKind::Traceability).is_ok());
+        assert!(bare.validate(JobKind::Impact).is_ok());
+        assert!(
+            bare.validate(JobKind::Diagram).is_err(),
+            "diagram requires at least one diagram"
+        );
+        assert!(
+            bare.validate(JobKind::Check).is_ok(),
+            "a plain check input still validates"
+        );
+
+        let diagram = JobInput {
+            source: Some(inline.clone()),
+            intelligence: Some(IntelligenceSpec {
+                diagrams: vec![IntelligenceDiagram {
+                    kind: "class".to_owned(),
+                    formats: Vec::new(),
+                }],
+                ..IntelligenceSpec::default()
+            }),
+            ..JobInput::default()
+        };
+        assert!(diagram.validate(JobKind::Diagram).is_ok());
+        assert!(
+            diagram.validate(JobKind::Graph).is_err(),
+            "diagrams are only for diagram"
+        );
+        let mut bad_diagram = diagram.clone();
+        bad_diagram.intelligence = Some(IntelligenceSpec {
+            diagrams: vec![IntelligenceDiagram {
+                kind: "flow".to_owned(),
+                formats: Vec::new(),
+            }],
+            ..IntelligenceSpec::default()
+        });
+        assert!(bad_diagram.validate(JobKind::Diagram).is_err());
+        let mut bad_format = diagram;
+        bad_format.intelligence = Some(IntelligenceSpec {
+            diagrams: vec![IntelligenceDiagram {
+                kind: "class".to_owned(),
+                formats: vec!["svg".to_owned()],
+            }],
+            ..IntelligenceSpec::default()
+        });
+        assert!(bad_format.validate(JobKind::Diagram).is_err());
+
+        let graph = JobInput {
+            source: Some(inline.clone()),
+            intelligence: Some(IntelligenceSpec {
+                analyses: vec!["cycles".to_owned(), "routes".to_owned()],
+                ..IntelligenceSpec::default()
+            }),
+            ..JobInput::default()
+        };
+        assert!(graph.validate(JobKind::Graph).is_ok());
+        assert!(
+            graph.validate(JobKind::Architecture).is_err(),
+            "analyses are only for graph"
+        );
+        let mut bad_analysis = graph;
+        bad_analysis.intelligence = Some(IntelligenceSpec {
+            analyses: vec!["nope".to_owned()],
+            ..IntelligenceSpec::default()
+        });
+        assert!(bad_analysis.validate(JobKind::Graph).is_err());
+
+        let impact = JobInput {
+            source: Some(inline.clone()),
+            intelligence: Some(IntelligenceSpec {
+                paths: vec!["src/lib.rs".to_owned()],
+                include_workspace_diff: Some(false),
+                ..IntelligenceSpec::default()
+            }),
+            ..JobInput::default()
+        };
+        assert!(impact.validate(JobKind::Impact).is_ok());
+        assert!(
+            impact.validate(JobKind::Graph).is_err(),
+            "paths are only for impact"
+        );
+        let mut bad_path = impact;
+        bad_path.intelligence = Some(IntelligenceSpec {
+            paths: vec!["../escape".to_owned()],
+            ..IntelligenceSpec::default()
+        });
+        assert!(bad_path.validate(JobKind::Impact).is_err());
+
+        let on_check = JobInput {
+            source: Some(inline.clone()),
+            intelligence: Some(IntelligenceSpec::default()),
+            ..JobInput::default()
+        };
+        assert!(
+            on_check.validate(JobKind::Check).is_err(),
+            "non-intelligence kinds must not set input.intelligence"
+        );
+        let multi = JobInput {
+            sources: vec![NamedSource {
+                name: "target".to_owned(),
+                profile: Profile::Rust,
+                source: inline.clone(),
+                root: None,
+            }],
+            ..JobInput::default()
+        };
+        assert!(
+            multi.validate(JobKind::Graph).is_err(),
+            "batch kinds take one source"
+        );
+        let non_github = JobInput {
+            source: Some(Source::Git {
+                url: "https://example.com/org/repo".to_owned(),
+                git_ref: "main".to_owned(),
+                depth: 1,
+                token: None,
+            }),
+            ..JobInput::default()
+        };
+        assert!(
+            non_github.validate(JobKind::Graph).is_err(),
+            "a worker-side git source must be github.com"
+        );
+    }
+
+    #[test]
+    fn profile_wire_names_and_markers_round_trip() {
+        for profile in [
+            Profile::Rust,
+            Profile::Python,
+            Profile::Js,
+            Profile::Go,
+            Profile::C,
+            Profile::Java,
+            Profile::CSharp,
+        ] {
+            assert_eq!(Profile::parse(profile.as_str()), Some(profile));
+            assert_eq!(
+                serde_json::to_string(&profile).unwrap(),
+                format!("\"{}\"", profile.as_str())
+            );
+        }
+        assert_eq!(
+            Profile::Java.marker_files(),
+            &["pom.xml", "build.gradle", "build.gradle.kts"]
+        );
+        assert_eq!(Profile::CSharp.marker_files(), &[".sln", ".csproj"]);
+        let dir = std::env::temp_dir().join(format!(
+            "coding-profile-marker-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        assert!(!Profile::CSharp.has_marker(&dir));
+        std::fs::write(dir.join("App.csproj"), "<Project/>").expect("csproj");
+        assert!(Profile::CSharp.has_marker(&dir));
+        assert!(!Profile::Java.has_marker(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_filter_is_omitted_when_absent_and_validated_when_set() {
         let source = Source::Inline {
             files: vec![InlineFile {
@@ -2124,6 +3343,182 @@ mod tests {
                 "bad filter {bad:?} must be refused"
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn coverage_list_tests_and_race_validate_by_kind_and_profile() {
+        let source = Source::Inline {
+            files: vec![InlineFile {
+                path: "go.mod".to_owned(),
+                text: "module example.com/x\n\ngo 1.23\n".to_owned(),
+            }],
+        };
+        let input = |profile: Profile, options: JobOptions| JobInput {
+            profile,
+            source: Some(source.clone()),
+            options,
+            ..JobInput::default()
+        };
+        // Absent options stay off the wire.
+        let wire = serde_json::to_string(&input(Profile::Go, JobOptions::default())).unwrap();
+        assert!(
+            !wire.contains("coverage") && !wire.contains("list_tests") && !wire.contains("race"),
+            "{wire}"
+        );
+        // coverage: test kind only, supported profiles only.
+        let coverage = JobOptions {
+            coverage: true,
+            ..JobOptions::default()
+        };
+        assert!(
+            input(Profile::Rust, coverage.clone())
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        assert!(
+            input(Profile::Go, coverage.clone())
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        assert!(
+            input(Profile::Java, coverage.clone())
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        assert!(
+            input(Profile::CSharp, coverage.clone())
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        assert!(
+            input(Profile::Go, coverage.clone())
+                .validate(JobKind::Check)
+                .is_err()
+        );
+        assert!(
+            input(Profile::Go, coverage.clone())
+                .validate(JobKind::Lint)
+                .is_err()
+        );
+        // race: only a go test job.
+        let race = JobOptions {
+            race: true,
+            ..JobOptions::default()
+        };
+        assert!(
+            input(Profile::Go, race.clone())
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        assert!(
+            input(Profile::Go, race.clone())
+                .validate(JobKind::Check)
+                .is_err()
+        );
+        assert!(
+            input(Profile::Rust, race.clone())
+                .validate(JobKind::Test)
+                .is_err()
+        );
+        // coverage + race on a go test job is valid.
+        let both = JobOptions {
+            coverage: true,
+            race: true,
+            ..JobOptions::default()
+        };
+        assert!(input(Profile::Go, both).validate(JobKind::Test).is_ok());
+        // list_tests: test kind only, exclusive with running options.
+        let list = JobOptions {
+            list_tests: true,
+            ..JobOptions::default()
+        };
+        assert!(
+            input(Profile::Rust, list.clone())
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        assert!(
+            input(Profile::Rust, list.clone())
+                .validate(JobKind::Check)
+                .is_err()
+        );
+        assert!(
+            input(
+                Profile::Rust,
+                JobOptions {
+                    list_tests: true,
+                    coverage: true,
+                    ..JobOptions::default()
+                }
+            )
+            .validate(JobKind::Test)
+            .is_err()
+        );
+        assert!(
+            input(Profile::CSharp, list.clone())
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        for profile in [Profile::Js, Profile::Java] {
+            let error = input(profile, list.clone())
+                .validate(JobKind::Test)
+                .expect_err("profile has no bounded lister");
+            assert!(
+                error.message.contains("list_tests") && error.message.contains("no bounded test"),
+                "{profile:?}: {error:?}"
+            );
+        }
+        assert!(
+            input(
+                Profile::Rust,
+                JobOptions {
+                    list_tests: true,
+                    test_filter: Some("test(a)".to_owned()),
+                    ..JobOptions::default()
+                }
+            )
+            .validate(JobKind::Test)
+            .is_err()
+        );
+        // test_filter: js cannot honour a filter, Java and C# can.
+        let filter = JobOptions {
+            test_filter: Some("test(a)".to_owned()),
+            ..JobOptions::default()
+        };
+        let error = input(Profile::Js, filter.clone())
+            .validate(JobKind::Test)
+            .expect_err("js test_filter must be refused");
+        assert!(error.message.contains("test_filter"), "{error:?}");
+        for profile in [Profile::Java, Profile::CSharp] {
+            assert!(
+                input(profile, filter.clone())
+                    .validate(JobKind::Test)
+                    .is_ok(),
+                "{profile:?}"
+            );
+        }
+        // Multi-source: race requires every source to be Go.
+        let mixed = JobInput {
+            profile: Profile::Rust,
+            sources: vec![
+                NamedSource {
+                    name: "a".to_owned(),
+                    profile: Profile::Go,
+                    source: source.clone(),
+                    root: None,
+                },
+                NamedSource {
+                    name: "b".to_owned(),
+                    profile: Profile::Python,
+                    source: source.clone(),
+                    root: None,
+                },
+            ],
+            options: race,
+            ..JobInput::default()
+        };
+        assert!(mixed.validate(JobKind::Test).is_err());
     }
 
     #[test]
@@ -2264,6 +3659,7 @@ mod tests {
             upgrade: None,
             command: None,
             analyze: None,
+            intelligence: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -2292,6 +3688,7 @@ mod tests {
             upgrade: None,
             command: None,
             analyze: None,
+            intelligence: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -2368,23 +3765,24 @@ mod tests {
                 )
             );
         }
-        // The parity diffs run without code, so a source is optional there.
+        // Every parity kind now needs its contract and at least two named sources.
         for kind in [
+            JobKind::ParityOpenapi,
             JobKind::ParitySchema,
             JobKind::ParityBehaviour,
-            JobKind::ParityPerf,
         ] {
-            assert!(JobInput::default().validate(kind).is_ok(), "{kind:?}");
+            assert!(JobInput::default().validate(kind).is_err(), "{kind:?}");
         }
+        // `parity_perf` stays refused: no consumer and no deterministic contract.
+        let error = reject(&JobInput::default(), JobKind::ParityPerf);
+        assert!(
+            error.message.contains("not implemented"),
+            "{}",
+            error.message
+        );
         // `image_scan` is the one kind that needs an image reference instead of a tree.
         let error = reject(&JobInput::default(), JobKind::ImageScan);
         assert!(error.message.contains("input.image"), "{error:?}");
-        // `parity_openapi` is no longer a no-op placeholder either: it needs its contract.
-        assert!(
-            JobInput::default()
-                .validate(JobKind::ParityOpenapi)
-                .is_err()
-        );
         // `github_op` is no longer a no-op placeholder: it needs an output spec and a source.
         assert!(JobInput::default().validate(JobKind::GithubOp).is_err());
     }
@@ -2528,6 +3926,7 @@ mod tests {
                 upgrade: None,
                 command: None,
                 analyze: None,
+                intelligence: None,
                 profile: Profile::Rust,
                 output: None,
                 outputs: Vec::new(),
@@ -2557,6 +3956,7 @@ mod tests {
             upgrade: None,
             command: None,
             analyze: None,
+            intelligence: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -2600,6 +4000,7 @@ mod tests {
             upgrade: None,
             command: None,
             analyze: None,
+            intelligence: None,
             profile: Profile::Rust,
             output: output_spec,
             outputs: Vec::new(),
@@ -2752,6 +4153,8 @@ mod tests {
         ParitySpec {
             target: target.to_owned(),
             routes,
+            schema: None,
+            behaviour: None,
         }
     }
 
@@ -2764,6 +4167,7 @@ mod tests {
             upgrade: None,
             command: None,
             analyze: None,
+            intelligence: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -2939,6 +4343,7 @@ mod tests {
             upgrade: None,
             command: None,
             analyze: None,
+            intelligence: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -3024,6 +4429,7 @@ mod tests {
             upgrade: None,
             command: None,
             analyze: None,
+            intelligence: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -3244,5 +4650,270 @@ mod tests {
             serde_json::from_str::<JobInput>(r#"{"analyze":{"families":["bogus"]}}"#).is_err(),
             "an unknown family is a parse error"
         );
+    }
+
+    fn schema_parity(schema: ParitySchemaSpec) -> ParitySpec {
+        ParitySpec {
+            target: "target".to_owned(),
+            routes: Vec::new(),
+            schema: Some(schema),
+            behaviour: None,
+        }
+    }
+
+    #[test]
+    fn parity_schema_contract_is_closed_and_bounded() {
+        let empty = ParitySchemaSpec::default();
+        assert!(
+            parity_job(Some(schema_parity(empty.clone())), origin_and_target())
+                .validate(JobKind::ParitySchema)
+                .is_ok()
+        );
+        let mut mapping = std::collections::BTreeMap::new();
+        mapping.insert(
+            "source-1".to_owned(),
+            ParitySchemaMapping {
+                schema: Some("app".to_owned()),
+                table_prefix: Some("legacy_".to_owned()),
+            },
+        );
+        let mut ignore = std::collections::BTreeMap::new();
+        ignore.insert("source-1".to_owned(), vec!["alembic_version".to_owned()]);
+        let input = parity_job(
+            Some(schema_parity(ParitySchemaSpec { mapping, ignore })),
+            origin_and_target(),
+        );
+        assert!(input.validate(JobKind::ParitySchema).is_ok());
+
+        let mut bad = std::collections::BTreeMap::new();
+        bad.insert("unknown".to_owned(), ParitySchemaMapping::default());
+        let error = reject(
+            &parity_job(
+                Some(schema_parity(ParitySchemaSpec {
+                    mapping: bad,
+                    ignore: std::collections::BTreeMap::new(),
+                })),
+                origin_and_target(),
+            ),
+            JobKind::ParitySchema,
+        );
+        assert!(
+            error.message.contains("mapping names no source"),
+            "{}",
+            error.message
+        );
+
+        let mut bad_ignore = std::collections::BTreeMap::new();
+        bad_ignore.insert("unknown".to_owned(), vec!["x".to_owned()]);
+        let error = reject(
+            &parity_job(
+                Some(schema_parity(ParitySchemaSpec {
+                    mapping: std::collections::BTreeMap::new(),
+                    ignore: bad_ignore,
+                })),
+                origin_and_target(),
+            ),
+            JobKind::ParitySchema,
+        );
+        assert!(
+            error.message.contains("ignore names no source"),
+            "{}",
+            error.message
+        );
+
+        // routes belong to parity_openapi only.
+        let mut with_routes = schema_parity(empty);
+        with_routes
+            .routes
+            .push(route(ParityMethod::Get, "/api/jobs"));
+        let error = reject(
+            &parity_job(Some(with_routes), origin_and_target()),
+            JobKind::ParitySchema,
+        );
+        assert!(error.message.contains("routes"), "{}", error.message);
+
+        // A schema contract is refused on parity_behaviour and parity_openapi.
+        let error = reject(
+            &parity_job(
+                Some(schema_parity(ParitySchemaSpec::default())),
+                origin_and_target(),
+            ),
+            JobKind::ParityBehaviour,
+        );
+        assert!(error.message.contains("behaviour"), "{}", error.message);
+        let error = reject(
+            &parity_job(
+                Some(schema_parity(ParitySchemaSpec::default())),
+                origin_and_target(),
+            ),
+            JobKind::ParityOpenapi,
+        );
+        assert!(error.message.contains("schema"), "{}", error.message);
+    }
+
+    fn behaviour_side(kind: ParitySideKind, start: &[&str]) -> ParityBehaviourSide {
+        ParityBehaviourSide {
+            kind,
+            workdir: None,
+            start: start.iter().map(|arg| (*arg).to_owned()).collect(),
+            migrate: None,
+            health: None,
+            env: std::collections::BTreeMap::new(),
+            headers: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn behaviour_spec() -> ParityBehaviourSpec {
+        let mut sides = std::collections::BTreeMap::new();
+        sides.insert(
+            "target".to_owned(),
+            behaviour_side(ParitySideKind::Cli, &["python3", "cli.py"]),
+        );
+        sides.insert(
+            "source-1".to_owned(),
+            behaviour_side(ParitySideKind::Cli, &["python3", "cli.py"]),
+        );
+        ParityBehaviourSpec {
+            cases: vec![ParityBehaviourCase {
+                name: "help".to_owned(),
+                args: vec!["--help".to_owned()],
+                request: None,
+                expected_exit: Some(0),
+                expected_status: None,
+                expected_headers: std::collections::BTreeMap::new(),
+                expected_stdout: None,
+                expected_stderr: None,
+                expected_body: None,
+                recording: None,
+            }],
+            ignore_paths: Vec::new(),
+            compare_stderr: false,
+            sides,
+        }
+    }
+
+    fn behaviour_parity(behaviour: ParityBehaviourSpec) -> ParitySpec {
+        ParitySpec {
+            target: "target".to_owned(),
+            routes: Vec::new(),
+            schema: None,
+            behaviour: Some(behaviour),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // reason: one contract matrix over cli and http validation.
+    fn parity_behaviour_contract_accepts_cli_and_http_and_refuses_bad_argv() {
+        let valid = parity_job(
+            Some(behaviour_parity(behaviour_spec())),
+            origin_and_target(),
+        );
+        assert!(valid.validate(JobKind::ParityBehaviour).is_ok());
+
+        // A refused program (shell) fails validation at create time.
+        let mut bad = behaviour_spec();
+        bad.sides.insert(
+            "target".to_owned(),
+            behaviour_side(ParitySideKind::Cli, &["sh", "-c", "x"]),
+        );
+        let error = reject(
+            &parity_job(Some(behaviour_parity(bad)), origin_and_target()),
+            JobKind::ParityBehaviour,
+        );
+        assert!(error.message.contains("allowlist"), "{}", error.message);
+
+        // More than the case cap is refused.
+        let mut many = behaviour_spec();
+        many.cases = (0..=MAX_PARITY_CASES)
+            .map(|index| ParityBehaviourCase {
+                name: format!("case-{index}"),
+                args: vec!["--help".to_owned()],
+                request: None,
+                expected_exit: Some(0),
+                expected_status: None,
+                expected_headers: std::collections::BTreeMap::new(),
+                expected_stdout: None,
+                expected_stderr: None,
+                expected_body: None,
+                recording: None,
+            })
+            .collect();
+        let error = reject(
+            &parity_job(Some(behaviour_parity(many)), origin_and_target()),
+            JobKind::ParityBehaviour,
+        );
+        assert!(error.message.contains("cases"), "{}", error.message);
+
+        // Every source must have a side, and kinds cannot mix.
+        let mut missing = behaviour_spec();
+        missing.sides.remove("source-1");
+        let error = reject(
+            &parity_job(Some(behaviour_parity(missing)), origin_and_target()),
+            JobKind::ParityBehaviour,
+        );
+        assert!(
+            error.message.contains("missing source"),
+            "{}",
+            error.message
+        );
+
+        let mut mixed = behaviour_spec();
+        mixed.sides.insert(
+            "source-1".to_owned(),
+            behaviour_side(ParitySideKind::Http, &["python3", "server.py"]),
+        );
+        let error = reject(
+            &parity_job(Some(behaviour_parity(mixed)), origin_and_target()),
+            JobKind::ParityBehaviour,
+        );
+        assert!(error.message.contains("differs"), "{}", error.message);
+
+        // An http contract validates its request shape and requires the behaviour object.
+        let mut http = behaviour_spec();
+        http.sides.insert(
+            "target".to_owned(),
+            behaviour_side(ParitySideKind::Http, &["python3", "server.py"]),
+        );
+        http.sides.insert(
+            "source-1".to_owned(),
+            behaviour_side(ParitySideKind::Http, &["python3", "server.py"]),
+        );
+        http.cases = vec![ParityBehaviourCase {
+            name: "list".to_owned(),
+            args: Vec::new(),
+            request: Some(ParityBehaviourRequest {
+                method: "GET".to_owned(),
+                path: "/api/jobs".to_owned(),
+                headers: std::collections::BTreeMap::new(),
+                body: None,
+            }),
+            expected_exit: None,
+            expected_status: Some(200),
+            expected_headers: std::collections::BTreeMap::new(),
+            expected_stdout: None,
+            expected_stderr: None,
+            expected_body: None,
+            recording: None,
+        }];
+        let input = parity_job(Some(behaviour_parity(http)), origin_and_target());
+        assert!(input.validate(JobKind::ParityBehaviour).is_ok());
+        let value = serde_json::to_value(&input).unwrap();
+        assert_eq!(value["parity"]["behaviour"]["cases"][0]["name"], "list");
+        assert_eq!(
+            value["parity"]["behaviour"]["sides"]["target"]["kind"],
+            "http"
+        );
+
+        let none = parity_job(
+            Some(ParitySpec {
+                target: "target".to_owned(),
+                routes: Vec::new(),
+                schema: None,
+                behaviour: None,
+            }),
+            origin_and_target(),
+        );
+        let error = reject(&none, JobKind::ParityBehaviour);
+        assert!(error.message.contains("behaviour"), "{}", error.message);
     }
 }

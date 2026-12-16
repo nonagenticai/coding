@@ -62,7 +62,7 @@ All tool names are exposed under the MCP server name `coding`, so Claude Code se
 | `workspace_revisions` | `POST /api/workspaces/revisions` |
 | `workspace_checkpoint` | `POST /api/workspaces/checkpoint` |
 | `workspace_blob` | `POST /api/workspaces/blob` (base64 byte range) |
-| `github_call` | `POST /api/github` (typed gateway op + fields) |
+| `github_call` | `POST /api/github` (typed gateway op + fields; bounded diff ops `commits_files`, `pulls_files`, `pulls_commits_list`, `commits_compare`) |
 | `workspace_graph` | `POST /api/workspaces/graph` (code graph + optional analyses) |
 | `workspace_architecture` | `POST /api/workspaces/architecture` (architecture bundle) |
 | `workspace_diagrams` | `POST /api/workspaces/diagrams` (class/package/component/sequence/er/use_case → conveyor-uml/mermaid/plantuml/dot) |
@@ -75,6 +75,30 @@ a protected root fails with class `path_protected` (see error classes below).
 
 A `workspace` argument accepts an alias from the journal or a workspace id; omitted, it uses
 the current workspace.
+
+### GitHub gateway (`github_call`)
+
+`github_call` forwards `{op, repo, ...}` to `POST /api/github`. Its `op` schema is the closed
+`GithubOp` enum. Reads (repository on `CODING_SOURCE_REPOS`): issues, branches, commits, pulls,
+Actions runs, workflows, `repos_get` and `repos_list`. Writes need `CODING_OUTPUT_REPOS`;
+`pulls_merge` and workflow control need `CODING_GITHUB_ADMIN_REPOS`.
+
+For PR/commit analysis without bash the gateway exposes bounded reads:
+
+| op | what it returns |
+|---|---|
+| `commits_get` | raw GitHub commit (metadata plus GitHub's raw `files`) |
+| `commits_files` | `{repo, sha, files[], total_files, truncated}` for one commit; each file has `filename/status/additions/deletions/changes/previous_filename/patch/patch_truncated` |
+| `pulls_get` | raw GitHub pull request |
+| `pulls_files` | `{repo, pull_number, files[], truncated}` for one PR (bounded projection of the files endpoint) |
+| `pulls_list_files` | raw paged GitHub files array (existing pass-through) |
+| `pulls_commits_list` | `{repo, pull_number, commits[], page, per_page, next, truncated}`; commits carry `sha/message/author/author_login/date/parents/html_url` |
+| `commits_compare` | `{repo, base, head, status, ahead_by, behind_by, total_commits, commits[], files[], truncated}` with bounded commits, files and patches |
+
+Patch text is capped at 4 KiB per file and 128 KiB per response, file and commit lists at 100
+entries, and commit messages at 4 KiB; anything clipped sets `patch_truncated` and/or
+`truncated`. `pulls_files` fetches at most one 100-file page plus one probe request to set
+`truncated` accurately.
 
 ### Files
 
@@ -104,20 +128,37 @@ a deterministic `Idempotency-Key` (unless the caller supplies one) recorded in t
 | `job_files_list` | `POST /api/jobs/files` (paged stored changed-file artifacts) |
 | `job_apply_files` | `POST /api/jobs/status` → decode + verify `result.files[]` → one pinned `POST /api/workspaces/apply` |
 
+Gate/test run helpers pass `skip_doc_tests`, `test_filter`, `coverage`, `list_tests` and `race`
+through to `input.options` (the coding service validates kind/profile rules: `coverage`/`list_tests`
+are `test` only, `race` is Go `test` only, `list_tests` and `test_filter` refuse profiles without
+a supporting runner plan; `options` remains an arbitrary object pass-through too). `run_report`
+and `run_upgrade` do not run a gate or test plan, so those option keys are refused with
+`invalid_argument` rather than silently ignored.
 `job_wait` returns a terminal job; a job still queued/running at the deadline is returned with
 `wait_timed_out: true`. `job_submit` accepts every job kind the coding service accepts,
-including `command` (bounded allowlisted argv) and `github` (PR feedback loop). The adapter's
-journal remains the job index for `job_apply_files` revision snapshots.
+including `command` (bounded allowlisted argv), `github` (PR feedback loop) and the
+worker-side code-intelligence batch kinds `graph`, `diagram`, `architecture`, `traceability`
+and `impact` (no Pod; options in `input.intelligence` — `path_prefix`/`include`/`exclude`/
+`languages` plus `analyses`, `diagrams`, `anchors`, `paths`, `include_workspace_diff`; the
+result document matches the corresponding workspace route, with `status` and, for a workspace
+source, `workspaces` added). `workspace_graph`, `workspace_architecture`, `workspace_diagrams`,
+`workspace_traceability` and `workspace_impact` remain the direct route-backed tools for a
+workspace snapshot. The adapter's journal remains the job index for `job_apply_files` revision
+snapshots.
 
 Run helpers submit a job against the current/named workspace and wait bounded to 45 s:
 
 `run_check`, `run_test`, `run_lint`, `run_build`, `run_format`, `run_lock`, `run_evaluate`,
-`run_scan`, `run_analyze`, `run_upgrade`, `run_report`.
+`run_scan`, `run_analyze`, `run_upgrade`, `run_report`, `run_parity`.
 
 `run_evaluate` sends `input.evaluate.changes`, `kind`, `profile` and a pinned
 `expected_revision`. `run_upgrade` sends `input.upgrade {apply?, packages?}`. `run_report`
 selects a report kind via `report` (or `kind`): `crate_map`, `sbom`, `image_scan`
 (`image` argument), `repo_tree`/`repo_file` (`read` argument), `scan` or `analyze`.
+`run_parity` submits `kind` `parity_schema` or `parity_behaviour` (also `parity_openapi`) with
+`sources` (or `source`/`workspace`), `parity`, and optional `schema`/`behaviour`/`target`
+arguments, then waits bounded to 45 s. `parity_perf` remains unsupported and is refused early
+with class `unsupported`.
 
 `job_apply_files` is the mutating-job write-back: it looks up the journal-recorded job snapshot,
 refuses a missing/mismatched snapshot with `stale_snapshot` (also when the result's

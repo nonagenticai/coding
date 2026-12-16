@@ -16,7 +16,9 @@
 
 pub mod analysis;
 pub mod command;
+pub mod coverage;
 pub mod crate_map;
+pub mod discovery;
 pub mod exec;
 pub mod junit;
 pub mod mutate;
@@ -169,6 +171,42 @@ const RUST_NEXTEST: Planned = Planned {
 
 const RUST_TEST: &[Planned] = &[RUST_DOCTEST, RUST_NEXTEST];
 
+/// Rust coverage: `cargo llvm-cov nextest` writes an lcov report under the source tree. One step
+/// (no doctests), because doctests are not instrumented by llvm-cov.
+const RUST_COVERAGE_STEP: Planned = Planned {
+    name: "cargo llvm-cov",
+    program: "cargo",
+    args: &[
+        "llvm-cov",
+        "nextest",
+        "--lcov",
+        "--output-path",
+        ".coding-coverage.lcov",
+        "--no-tests",
+        "fail",
+        "--color",
+        "never",
+        "--locked",
+    ],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const RUST_COVERAGE: &[Planned] = &[RUST_COVERAGE_STEP];
+
+/// Rust test-name discovery through nextest's short listing.
+const RUST_TEST_LIST_STEP: Planned = Planned {
+    name: "cargo nextest list",
+    program: "cargo-nextest",
+    args: &["nextest", "list", "--message-format", "short", "--locked"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const RUST_TEST_LIST: &[Planned] = &[RUST_TEST_LIST_STEP];
+
 /// The same plans without the doctest step, for the lightweight check: the doctest run is what
 /// pushes a cold large workspace past a 900 s deadline (measured 2026-12-03 on care-bus-agents:
 /// expired at 885 s during the doc run).
@@ -269,6 +307,63 @@ const PYTHON_TEST: &[Planned] = &[
         needs_database: true,
         needs_redis: true,
         capture_stdout: false,
+        fail_on_stdout: false,
+    },
+];
+
+/// Python coverage: the archetype pytest run plus coverage.py's JSON report. `--cov-fail-under=0`
+/// keeps a project's own `fail_under` from turning a measured run red. `pytest-cov` is injected
+/// with `uv run --with pytest-cov` (unpinned): pinning a version here conflicts with a project
+/// that pins another pytest-cov in its own lockfile.
+const PYTHON_COVERAGE: &[Planned] = &[
+    Planned {
+        name: "uv sync",
+        program: "uv",
+        args: &["sync", "--all-extras", "--locked"],
+        needs_database: false,
+        needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
+    },
+    Planned {
+        name: "pytest",
+        program: "uv",
+        args: &[
+            "run",
+            "--with",
+            "pytest-cov",
+            "pytest",
+            "-v",
+            "--tb=short",
+            "--cov",
+            "--cov-fail-under=0",
+            "--cov-report=json:.coding-coverage-pytest.json",
+        ],
+        needs_database: true,
+        needs_redis: true,
+        capture_stdout: false,
+        fail_on_stdout: false,
+    },
+];
+
+/// Python test-name discovery through pytest collection.
+const PYTHON_TEST_LIST: &[Planned] = &[
+    Planned {
+        name: "uv sync",
+        program: "uv",
+        args: &["sync", "--all-extras", "--locked"],
+        needs_database: false,
+        needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
+    },
+    Planned {
+        name: "pytest --collect-only",
+        program: "uv",
+        args: &["run", "pytest", "--collect-only", "-q"],
+        needs_database: false,
+        needs_redis: false,
+        capture_stdout: true,
         fail_on_stdout: false,
     },
 ];
@@ -377,6 +472,47 @@ impl CBuild {
     }
 }
 
+/// The Java build tool selected by its marker file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JavaBuild {
+    Maven,
+    Gradle,
+}
+
+impl JavaBuild {
+    /// Stable spelling for logs and tests.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Maven => "maven",
+            Self::Gradle => "gradle",
+        }
+    }
+}
+
+/// Detect the Java build tool from the materialised tree: a `pom.xml` selects Maven, otherwise
+/// a `build.gradle(.kts)` selects Gradle.
+#[must_use]
+pub fn detect_java_build(dir: &Path) -> Option<JavaBuild> {
+    if dir.join("pom.xml").is_file() {
+        Some(JavaBuild::Maven)
+    } else if dir.join("build.gradle").is_file() || dir.join("build.gradle.kts").is_file() {
+        Some(JavaBuild::Gradle)
+    } else {
+        None
+    }
+}
+
+/// Whether a Gradle tree applies the `jacoco` plugin (its build script mentions it). Coverage
+/// for a Gradle tree without it falls back to the normal test plan and reports `computed: false`.
+#[must_use]
+pub fn gradle_has_jacoco(dir: &Path) -> bool {
+    ["build.gradle", "build.gradle.kts"].iter().any(|name| {
+        std::fs::read_to_string(dir.join(name))
+            .is_ok_and(|text| text.to_ascii_lowercase().contains("jacoco"))
+    })
+}
+
 /// Detect the JavaScript package manager from the materialised tree: a lockfile first, then
 /// `package.json`'s `packageManager` field, defaulting to npm when neither names one.
 #[must_use]
@@ -425,15 +561,15 @@ pub fn detect_c_build(dir: &Path) -> Option<CBuild> {
 
 /// Extensions `clang-format` and the C lint step cover.
 const C_SOURCE_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx"];
-/// A bound on C/C++ files discovered in one tree.
-const C_SOURCE_MAX_FILES: usize = 2_000;
+/// Extensions `google-java-format` covers.
+const JAVA_SOURCE_EXTENSIONS: &[&str] = &["java"];
+/// A bound on source files discovered in one tree.
+const SOURCE_MAX_FILES: usize = 2_000;
 
-/// C/C++ source files below `dir`, relative and sorted. The list feeds the compiled-in
-/// `clang-format` argv; no payload names a file or flag.
-#[must_use]
-pub fn c_source_files(dir: &Path) -> Vec<String> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
-        if out.len() >= C_SOURCE_MAX_FILES {
+/// Source files below `dir` with one of `extensions`, relative and sorted.
+fn source_files(dir: &Path, extensions: &[&str]) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, extensions: &[&str], out: &mut Vec<String>) {
+        if out.len() >= SOURCE_MAX_FILES {
             return;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -442,7 +578,7 @@ pub fn c_source_files(dir: &Path) -> Vec<String> {
         let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
         entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
-            if out.len() >= C_SOURCE_MAX_FILES {
+            if out.len() >= SOURCE_MAX_FILES {
                 return;
             }
             let name = entry.file_name();
@@ -460,10 +596,12 @@ pub fn c_source_files(dir: &Path) -> Vec<String> {
                         | "target"
                         | "node_modules"
                         | "dist"
+                        | ".gradle"
+                        | "obj"
                 ) {
                     continue;
                 }
-                walk(root, &entry.path(), out);
+                walk(root, &entry.path(), extensions, out);
             } else if file_type.is_file()
                 && entry
                     .path()
@@ -471,7 +609,7 @@ pub fn c_source_files(dir: &Path) -> Vec<String> {
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| {
                         let lower = ext.to_ascii_lowercase();
-                        C_SOURCE_EXTENSIONS.contains(&lower.as_str())
+                        extensions.contains(&lower.as_str())
                     })
                 && let Ok(relative) = entry.path().strip_prefix(root)
             {
@@ -486,9 +624,23 @@ pub fn c_source_files(dir: &Path) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    walk(dir, dir, &mut out);
+    walk(dir, dir, extensions, &mut out);
     out.sort();
     out
+}
+
+/// C/C++ source files below `dir`, relative and sorted. The list feeds the compiled-in
+/// `clang-format` argv; no payload names a file or flag.
+#[must_use]
+pub fn c_source_files(dir: &Path) -> Vec<String> {
+    source_files(dir, C_SOURCE_EXTENSIONS)
+}
+
+/// Java source files below `dir`, relative and sorted. The list feeds the compiled-in
+/// `google-java-format` argv; no payload names a file or flag.
+#[must_use]
+pub fn java_source_files(dir: &Path) -> Vec<String> {
+    source_files(dir, JAVA_SOURCE_EXTENSIONS)
 }
 
 // ── JavaScript/TypeScript plans ──
@@ -532,6 +684,22 @@ const JS_BUN_LINT: &[Planned] = &[JS_BUN_INSTALL, JS_BUN_LINT_STEP];
 const JS_BUN_TEST: &[Planned] = &[JS_BUN_INSTALL, JS_BUN_TEST_STEP];
 const JS_BUN_BUILD: &[Planned] = &[JS_BUN_INSTALL, JS_BUN_BUILD_STEP];
 const JS_BUN_CHECK: &[Planned] = &[JS_BUN_INSTALL, JS_BUN_LINT_STEP, JS_BUN_TEST_STEP];
+const JS_BUN_COVERAGE_TEST_STEP: Planned = Planned {
+    name: "bun test",
+    program: "bun",
+    args: &[
+        "test",
+        "--reporter=junit",
+        "--coverage",
+        "--coverage-reporter=lcov",
+        "--coverage-dir=.coding-coverage-bun",
+    ],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_BUN_COVERAGE: &[Planned] = &[JS_BUN_INSTALL, JS_BUN_COVERAGE_TEST_STEP];
 
 const JS_NPM_INSTALL: Planned = Planned {
     name: "npm ci",
@@ -652,8 +820,33 @@ const GO_BUILD_STEP: Planned = Planned {
     capture_stdout: false,
     fail_on_stdout: false,
 };
+const GO_COVERAGE_STEP: Planned = Planned {
+    name: "go test",
+    program: "go",
+    args: &[
+        "test",
+        "-json",
+        "-coverprofile=.coding-coverage-go.out",
+        "./...",
+    ],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const GO_TEST_LIST_STEP: Planned = Planned {
+    name: "go test -list",
+    program: "go",
+    args: &["test", "-list", ".", "./..."],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
 const GO_LINT: &[Planned] = &[GO_FMT, GO_VET];
 const GO_TEST_PLAN: &[Planned] = &[GO_TEST_STEP];
+const GO_COVERAGE: &[Planned] = &[GO_COVERAGE_STEP];
+const GO_TEST_LIST: &[Planned] = &[GO_TEST_LIST_STEP];
 const GO_CHECK: &[Planned] = &[GO_FMT, GO_VET, GO_TEST_STEP];
 const GO_BUILD: &[Planned] = &[GO_BUILD_STEP];
 
@@ -731,6 +924,224 @@ const C_MAKE_BUILD: &[Planned] = &[MAKE_BUILD_STEP];
 const C_MAKE_TEST: &[Planned] = &[MAKE_BUILD_STEP, MAKE_TEST_STEP];
 const C_MAKE_CHECK: &[Planned] = &[CLANG_FORMAT_CHECK, MAKE_BUILD_STEP, MAKE_TEST_STEP];
 
+/// C coverage: build with gcov instrumentation and let `gcovr` write Cobertura XML.
+const CMAKE_COVERAGE_CONFIGURE: Planned = Planned {
+    name: "cmake configure",
+    program: "cmake",
+    args: &[
+        "-S",
+        ".",
+        "-B",
+        ".coding-build",
+        "-DCMAKE_BUILD_TYPE=Debug",
+        "-DCMAKE_C_FLAGS=--coverage",
+        "-DCMAKE_CXX_FLAGS=--coverage",
+        "-DCMAKE_EXE_LINKER_FLAGS=--coverage",
+    ],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+
+// ── Java plans ──
+const JAVA_GOOGLE_FORMAT: Planned = Planned {
+    name: "google-java-format",
+    program: "google-java-format",
+    args: &["--dry-run", "--set-exit-if-changed"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const GCOVR_STEP: Planned = Planned {
+    name: "gcovr",
+    program: "gcovr",
+    args: &["--xml", "-o", ".coding-coverage-c.xml", "--root", "."],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const C_CMAKE_COVERAGE: &[Planned] = &[
+    CMAKE_COVERAGE_CONFIGURE,
+    CMAKE_BUILD_STEP,
+    CTEST_STEP,
+    GCOVR_STEP,
+];
+const C_MAKE_COVERAGE: &[Planned] = &[MAKE_BUILD_STEP, MAKE_TEST_STEP, GCOVR_STEP];
+
+/// C test discovery through `CTest`'s registered test list (`CMake` trees only).
+const CTEST_LIST_STEP: Planned = Planned {
+    name: "ctest -N",
+    program: "ctest",
+    args: &["--test-dir", ".coding-build", "-N"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const C_CMAKE_TEST_LIST: &[Planned] = &[CMAKE_CONFIGURE, CTEST_LIST_STEP];
+
+const MAVEN_TEST_STEP: Planned = Planned {
+    name: "mvn test",
+    program: "mvn",
+    args: &["-B", "-Dstyle.color=never", "test"],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const MAVEN_BUILD_STEP: Planned = Planned {
+    name: "mvn package",
+    program: "mvn",
+    args: &["-B", "-DskipTests", "package"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const GRADLE_TEST_STEP: Planned = Planned {
+    name: "gradle test",
+    program: "gradle",
+    args: &["--no-daemon", "test"],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const GRADLE_BUILD_STEP: Planned = Planned {
+    name: "gradle assemble",
+    program: "gradle",
+    args: &["--no-daemon", "assemble"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+/// The fixed, runner-owned Gradle init script written beside a Gradle coverage tree before its
+/// test step runs. Gradle's `jacoco` plugin writes only the HTML report unless XML is enabled;
+/// this script enables `reports.xml.required` for every `JaCoCoReport` task so
+/// `jacocoTestReport` produces `build/reports/jacoco/test/jacocoTestReport.xml`. Both the path
+/// and the content are compiled in: a job payload cannot choose a script path or arguments.
+pub const GRADLE_JACOCO_INIT_SCRIPT: &str = ".coding-jacoco.init.gradle";
+/// The content written to [`GRADLE_JACOCO_INIT_SCRIPT`].
+pub const GRADLE_JACOCO_INIT_CONTENT: &str = "allprojects {
+  plugins.withId('jacoco') {
+    tasks.withType(org.gradle.testing.jacoco.tasks.JacocoReport).configureEach {
+      reports.xml.required = true
+    }
+  }
+}
+";
+
+/// Java coverage: `JaCoCo`'s Maven plugin is invoked by full coordinates so a project whose `pom`
+/// does not configure `JaCoCo` still instruments, runs tests and writes
+/// `target/site/jacoco/jacoco.xml`. The Gradle plan needs the project's `jacoco` plugin (checked
+/// at plan time by [`gradle_has_jacoco`]), runs with the runner-owned init script
+/// [`GRADLE_JACOCO_INIT_SCRIPT`] that enables the XML report, and writes the report via
+/// `jacocoTestReport`.
+const MAVEN_COVERAGE_STEP: Planned = Planned {
+    name: "mvn test",
+    program: "mvn",
+    args: &[
+        "-B",
+        "-Dstyle.color=never",
+        "org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent",
+        "test",
+        "org.jacoco:jacoco-maven-plugin:0.8.12:report",
+    ],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const GRADLE_COVERAGE_STEP: Planned = Planned {
+    name: "gradle test",
+    program: "gradle",
+    args: &[
+        "--no-daemon",
+        "--init-script",
+        GRADLE_JACOCO_INIT_SCRIPT,
+        "test",
+        "jacocoTestReport",
+    ],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const JAVA_MAVEN_COVERAGE: &[Planned] = &[MAVEN_COVERAGE_STEP];
+const JAVA_GRADLE_COVERAGE: &[Planned] = &[GRADLE_COVERAGE_STEP];
+const JAVA_LINT: &[Planned] = &[JAVA_GOOGLE_FORMAT];
+const JAVA_MAVEN_TEST: &[Planned] = &[MAVEN_TEST_STEP];
+const JAVA_MAVEN_BUILD: &[Planned] = &[MAVEN_BUILD_STEP];
+const JAVA_MAVEN_CHECK: &[Planned] = &[JAVA_GOOGLE_FORMAT, MAVEN_TEST_STEP];
+const JAVA_GRADLE_TEST: &[Planned] = &[GRADLE_TEST_STEP];
+const JAVA_GRADLE_BUILD: &[Planned] = &[GRADLE_BUILD_STEP];
+const JAVA_GRADLE_CHECK: &[Planned] = &[JAVA_GOOGLE_FORMAT, GRADLE_TEST_STEP];
+
+// ── C# plans ──
+const DOTNET_FORMAT_STEP: Planned = Planned {
+    name: "dotnet format",
+    program: "dotnet",
+    args: &["format", "--verify-no-changes"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const DOTNET_TEST_STEP: Planned = Planned {
+    name: "dotnet test",
+    program: "dotnet",
+    args: &["test"],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+/// C# coverage: coverlet's `XPlat Code Coverage` collector writes
+/// `.coding-coverage/<guid>/coverage.cobertura.xml` (the test project needs coverlet.collector).
+const DOTNET_COVERAGE_STEP: Planned = Planned {
+    name: "dotnet test",
+    program: "dotnet",
+    args: &[
+        "test",
+        "--collect:XPlat Code Coverage",
+        "--results-directory",
+        ".coding-coverage",
+    ],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+/// C# test-name discovery through `dotnet test --list-tests`.
+const DOTNET_TEST_LIST_STEP: Planned = Planned {
+    name: "dotnet test --list-tests",
+    program: "dotnet",
+    args: &["test", "--list-tests"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const CSHARP_TEST_LIST: &[Planned] = &[DOTNET_TEST_LIST_STEP];
+const DOTNET_BUILD_STEP: Planned = Planned {
+    name: "dotnet build",
+    program: "dotnet",
+    args: &["build"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const CSHARP_LINT: &[Planned] = &[DOTNET_FORMAT_STEP];
+const CSHARP_TEST_PLAN: &[Planned] = &[DOTNET_TEST_STEP];
+const CSHARP_COVERAGE: &[Planned] = &[DOTNET_COVERAGE_STEP];
+const CSHARP_BUILD: &[Planned] = &[DOTNET_BUILD_STEP];
+const CSHARP_CHECK: &[Planned] = &[DOTNET_FORMAT_STEP, DOTNET_TEST_STEP];
+
 /// The command plan for a `(profile, kind)` pair. `None` means this runner cannot execute it —
 /// an unimplemented kind, or a kind the profile has no gate for — and the runner reports
 /// `unsupported` rather than guessing.
@@ -740,27 +1151,85 @@ pub fn plan(profile: Profile, kind: JobKind) -> Option<&'static [Planned]> {
 }
 
 /// The argv a planned step runs with under this job's options: the step's static argv plus the
-/// test filter where the step honours one (`cargo nextest` gets `-E <filter>`; `pytest` gets
-/// `-k <filter>`). The filter is one argv element — no shell is involved.
+/// test filter where the step honours one (cargo nextest and llvm-cov get `-E <filter>`; `pytest`
+/// gets `-k <filter>`; `go test` gets `-run`; `ctest` gets `-R`; `dotnet test` gets `--filter`;
+/// Maven gets `-Dtest=<filter>`; Gradle gets `--tests <filter>`). The filter is one argv element
+/// — no shell is involved.
 #[must_use]
-pub fn step_argv<'a>(step: &'a Planned, test_filter: Option<&'a str>) -> Vec<&'a str> {
-    let mut argv: Vec<&'a str> = step.args.to_vec();
+pub fn step_argv<'a>(step: &'a Planned, test_filter: Option<&'a str>) -> Vec<String> {
+    step_argv_with_race(step, test_filter, false)
+}
+
+/// [`step_argv`] plus the Go race detector flag (`input.options.race`): `go test` gets `-race`
+/// right after the subcommand, before package patterns.
+#[must_use]
+pub fn step_argv_with_race<'a>(
+    step: &'a Planned,
+    test_filter: Option<&'a str>,
+    race: bool,
+) -> Vec<String> {
+    let mut argv: Vec<String> = Vec::with_capacity(step.args.len() + 4);
+    if step.name == "go test" && race {
+        if let Some((first, rest)) = step.args.split_first() {
+            argv.push((*first).to_owned());
+            argv.push("-race".to_owned());
+            argv.extend(rest.iter().map(|arg| (*arg).to_owned()));
+        }
+    } else {
+        argv.extend(step.args.iter().map(|arg| (*arg).to_owned()));
+    }
     if let Some(filter) = test_filter {
-        if step.program == "cargo-nextest" {
-            argv.push("-E");
-            argv.push(filter);
+        if step.program == "cargo-nextest" || step.name == "cargo llvm-cov" {
+            argv.push("-E".to_owned());
+            argv.push(filter.to_owned());
         } else if step.name == "pytest" {
-            argv.push("-k");
-            argv.push(filter);
+            argv.push("-k".to_owned());
+            argv.push(filter.to_owned());
         } else if step.name == "go test" {
-            argv.push("-run");
-            argv.push(filter);
+            argv.push("-run".to_owned());
+            argv.push(filter.to_owned());
         } else if step.name == "ctest" {
-            argv.push("-R");
-            argv.push(filter);
+            argv.push("-R".to_owned());
+            argv.push(filter.to_owned());
+        } else if step.name == "dotnet test" {
+            argv.push("--filter".to_owned());
+            argv.push(filter.to_owned());
+        } else if step.name == "mvn test" {
+            argv.push(format!("-Dtest={filter}"));
+        } else if step.name == "gradle test" {
+            // Gradle binds `--tests` to the task immediately before it. In the coverage plan
+            // `test jacocoTestReport` follows each other, so putting `--tests` at the end would
+            // filter jacocoTestReport (an unknown option) instead of the test task. Insert the
+            // option immediately after the `test` task token in both the normal and coverage
+            // argv.
+            if let Some(index) = argv.iter().position(|arg| arg == "test") {
+                argv.insert(index + 1, filter.to_owned());
+                argv.insert(index + 1, "--tests".to_owned());
+            } else {
+                argv.push("--tests".to_owned());
+                argv.push(filter.to_owned());
+            }
         }
     }
     argv
+}
+
+/// The bounded test-name discovery plan for a `(profile, toolchain)` pair, when one exists.
+/// `None` means the profile has no bounded lister (JavaScript, Java, or a Makefile-only C tree)
+/// and the runner answers `unsupported` with that reason rather than guessing.
+#[must_use]
+pub fn test_list_plan(profile: Profile, _js: JsManager, c: CBuild) -> Option<&'static [Planned]> {
+    Some(match profile {
+        Profile::Rust => RUST_TEST_LIST,
+        Profile::Python => PYTHON_TEST_LIST,
+        Profile::Go => GO_TEST_LIST,
+        Profile::C => match c {
+            CBuild::Cmake => C_CMAKE_TEST_LIST,
+            CBuild::Make => return None,
+        },
+        Profile::CSharp => CSHARP_TEST_LIST,
+        Profile::Js | Profile::Java => return None,
+    })
 }
 
 /// The command plan for a `(profile, kind)` pair under this job's options.
@@ -770,13 +1239,20 @@ pub fn plan_with(
     kind: JobKind,
     options: &JobOptions,
 ) -> Option<&'static [Planned]> {
-    plan_with_toolchains(profile, kind, options, JsManager::Npm, CBuild::Cmake)
+    plan_with_toolchains(
+        profile,
+        kind,
+        options,
+        JsManager::Npm,
+        CBuild::Cmake,
+        JavaBuild::Maven,
+    )
 }
 
 /// The command plan for a `(profile, kind)` pair with the lockfile-selected JavaScript package
-/// manager and the marker-selected C/C++ build tool. `None` means this runner cannot execute it
-/// — an unimplemented kind, or a kind the profile has no gate for — and the runner reports
-/// `unsupported` rather than guessing.
+/// manager, the marker-selected C/C++ build tool and the marker-selected Java build tool. `None`
+/// means this runner cannot execute it — an unimplemented kind, or a kind the profile has no gate
+/// for — and the runner reports `unsupported` rather than guessing.
 #[must_use]
 pub fn plan_with_toolchains(
     profile: Profile,
@@ -784,7 +1260,33 @@ pub fn plan_with_toolchains(
     options: &JobOptions,
     js: JsManager,
     c: CBuild,
+    java: JavaBuild,
 ) -> Option<&'static [Planned]> {
+    // A coverage run uses the profile's coverage-aware test plan. JavaScript coverage only has a
+    // plan for bun; npm/pnpm keep their normal test plan and `coverage.rs` reports the explicit
+    // `computed: false` reason.
+    if options.coverage && kind == JobKind::Test {
+        match profile {
+            Profile::Rust => return Some(RUST_COVERAGE),
+            Profile::Python => return Some(PYTHON_COVERAGE),
+            Profile::Go => return Some(GO_COVERAGE),
+            Profile::Js if js == JsManager::Bun => return Some(JS_BUN_COVERAGE),
+            Profile::Js => {}
+            Profile::C => {
+                return Some(match c {
+                    CBuild::Cmake => C_CMAKE_COVERAGE,
+                    CBuild::Make => C_MAKE_COVERAGE,
+                });
+            }
+            Profile::Java => {
+                return Some(match java {
+                    JavaBuild::Maven => JAVA_MAVEN_COVERAGE,
+                    JavaBuild::Gradle => JAVA_GRADLE_COVERAGE,
+                });
+            }
+            Profile::CSharp => return Some(CSHARP_COVERAGE),
+        }
+    }
     // A filtered run skips doctests as well: `cargo test --doc` has no nextest filter, and a
     // full doctest compile is the cost a targeted run exists to avoid.
     let skip_doctests = options.skip_doc_tests || options.test_filter.is_some();
@@ -838,9 +1340,27 @@ pub fn plan_with_toolchains(
             CBuild::Cmake => C_CMAKE_CHECK,
             CBuild::Make => C_MAKE_CHECK,
         },
+        (Profile::Java, JobKind::Lint) => JAVA_LINT,
+        (Profile::Java, JobKind::Test) => match java {
+            JavaBuild::Maven => JAVA_MAVEN_TEST,
+            JavaBuild::Gradle => JAVA_GRADLE_TEST,
+        },
+        (Profile::Java, JobKind::Build) => match java {
+            JavaBuild::Maven => JAVA_MAVEN_BUILD,
+            JavaBuild::Gradle => JAVA_GRADLE_BUILD,
+        },
+        (Profile::Java, JobKind::Check) => match java {
+            JavaBuild::Maven => JAVA_MAVEN_CHECK,
+            JavaBuild::Gradle => JAVA_GRADLE_CHECK,
+        },
+        (Profile::CSharp, JobKind::Lint) => CSHARP_LINT,
+        (Profile::CSharp, JobKind::Test) => CSHARP_TEST_PLAN,
+        (Profile::CSharp, JobKind::Build) => CSHARP_BUILD,
+        (Profile::CSharp, JobKind::Check) => CSHARP_CHECK,
         // Python has no `build` gate in the estate's archetype. Inventing one would produce a
-        // verdict CI never gives, so this runner says `unsupported` instead. C has no lockfile,
-        // and the remaining kinds belong to other milestones (analysis, scans, GitHub, parity).
+        // verdict CI never gives, so this runner says `unsupported` instead. C and C# have no
+        // lockfile gate, and the remaining kinds belong to other milestones (analysis, scans,
+        // GitHub, parity).
         _ => return None,
     })
 }
@@ -880,6 +1400,8 @@ mod tests {
             Profile::Js,
             Profile::Go,
             Profile::C,
+            Profile::Java,
+            Profile::CSharp,
         ] {
             for kind in [JobKind::Test, JobKind::Check] {
                 let plan = plan(profile, kind).expect("runnable kind");
@@ -909,6 +1431,10 @@ mod tests {
             (Profile::Go, JobKind::Build),
             (Profile::C, JobKind::Lint),
             (Profile::C, JobKind::Build),
+            (Profile::Java, JobKind::Lint),
+            (Profile::Java, JobKind::Build),
+            (Profile::CSharp, JobKind::Lint),
+            (Profile::CSharp, JobKind::Build),
         ] {
             for step in plan(profile, kind).expect("runnable kind") {
                 assert!(
@@ -928,12 +1454,21 @@ mod tests {
             Profile::Js,
             Profile::Go,
             Profile::C,
+            Profile::Java,
+            Profile::CSharp,
         ] {
             for kind in [JobKind::Test, JobKind::Lint, JobKind::Check] {
                 assert!(plan(profile, kind).is_some(), "{profile:?}/{kind:?}");
             }
         }
-        for profile in [Profile::Rust, Profile::Js, Profile::Go, Profile::C] {
+        for profile in [
+            Profile::Rust,
+            Profile::Js,
+            Profile::Go,
+            Profile::C,
+            Profile::Java,
+            Profile::CSharp,
+        ] {
             assert!(plan(profile, JobKind::Build).is_some(), "{profile:?}/build");
         }
         assert!(
@@ -944,12 +1479,22 @@ mod tests {
             plan(Profile::C, JobKind::Lock).is_none(),
             "C/C++ has no lockfile kind"
         );
+        assert!(
+            plan(Profile::Java, JobKind::Lock).is_none(),
+            "Java has no lockfile kind"
+        );
+        assert!(
+            plan(Profile::CSharp, JobKind::Lock).is_none(),
+            "C# has no lockfile kind"
+        );
         for profile in [
             Profile::Rust,
             Profile::Python,
             Profile::Js,
             Profile::Go,
             Profile::C,
+            Profile::Java,
+            Profile::CSharp,
         ] {
             for kind in [
                 JobKind::Format,
@@ -1000,24 +1545,98 @@ mod tests {
             .find(|step| step.program == "cargo-nextest")
             .expect("nextest step");
         let argv = step_argv(nextest, options.test_filter.as_deref());
-        let tail: Vec<&str> = argv[argv.len() - 2..].to_vec();
-        assert_eq!(tail, vec!["-E", "test(needle)"]);
+        assert_eq!(
+            argv[argv.len() - 2..],
+            ["-E".to_owned(), "test(needle)".to_owned()]
+        );
         let python = plan(Profile::Python, JobKind::Test).expect("python test");
         let pytest = python
             .iter()
             .find(|step| step.name == "pytest")
             .expect("pytest step");
         let argv = step_argv(pytest, options.test_filter.as_deref());
-        let tail: Vec<&str> = argv[argv.len() - 2..].to_vec();
-        assert_eq!(tail, vec!["-k", "test(needle)"]);
+        assert_eq!(
+            argv[argv.len() - 2..],
+            ["-k".to_owned(), "test(needle)".to_owned()]
+        );
         let fmt = plan(Profile::Rust, JobKind::Lint)
             .expect("lint")
             .first()
             .expect("fmt step");
         assert_eq!(
             step_argv(fmt, options.test_filter.as_deref()),
-            fmt.args.to_vec(),
+            fmt.args
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect::<Vec<_>>(),
             "a lint step ignores the test filter"
+        );
+        let dotnet = plan(Profile::CSharp, JobKind::Test).expect("csharp test");
+        let argv = step_argv(&dotnet[0], options.test_filter.as_deref());
+        assert_eq!(
+            argv[argv.len() - 2..],
+            ["--filter".to_owned(), "test(needle)".to_owned()]
+        );
+        let maven = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Test,
+            &JobOptions::default(),
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("java maven test");
+        let argv = step_argv(&maven[0], options.test_filter.as_deref());
+        assert_eq!(argv.last().map(String::as_str), Some("-Dtest=test(needle)"));
+        let gradle = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Test,
+            &JobOptions::default(),
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Gradle,
+        )
+        .expect("java gradle test");
+        let argv = step_argv(&gradle[0], options.test_filter.as_deref());
+        assert_eq!(
+            argv,
+            ["--no-daemon", "test", "--tests", "test(needle)"].map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn a_gradle_coverage_test_filter_attaches_to_the_test_task_not_jacoco() {
+        let options = JobOptions {
+            coverage: true,
+            test_filter: Some("test(needle)".to_owned()),
+            ..JobOptions::default()
+        };
+        let gradle = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Gradle,
+        )
+        .expect("java gradle coverage");
+        let argv = step_argv(&gradle[0], options.test_filter.as_deref());
+        assert_eq!(
+            argv,
+            [
+                "--no-daemon",
+                "--init-script",
+                ".coding-jacoco.init.gradle",
+                "test",
+                "--tests",
+                "test(needle)",
+                "jacocoTestReport",
+            ]
+            .map(str::to_owned)
+        );
+        assert!(
+            crate::runner::GRADLE_JACOCO_INIT_CONTENT.contains("reports.xml.required = true"),
+            "the runner-owned init script must enable the XML report"
         );
     }
 
@@ -1029,6 +1648,8 @@ mod tests {
             Profile::Js,
             Profile::Go,
             Profile::C,
+            Profile::Java,
+            Profile::CSharp,
         ] {
             for kind in [JobKind::Test, JobKind::Lint, JobKind::Build, JobKind::Check] {
                 let Some(planned) = plan(profile, kind) else {
@@ -1088,6 +1709,7 @@ mod tests {
                 &JobOptions::default(),
                 manager,
                 CBuild::Cmake,
+                JavaBuild::Maven,
             )
             .expect("js lint")
             .iter()
@@ -1134,6 +1756,7 @@ mod tests {
             &JobOptions::default(),
             JsManager::Npm,
             CBuild::Cmake,
+            JavaBuild::Maven,
         )
         .expect("c check");
         let names: Vec<&str> = cmake.iter().map(|step| step.name).collect();
@@ -1147,6 +1770,7 @@ mod tests {
             &JobOptions::default(),
             JsManager::Npm,
             CBuild::Make,
+            JavaBuild::Maven,
         )
         .expect("c make check");
         let names: Vec<&str> = make.iter().map(|step| step.name).collect();
@@ -1158,8 +1782,253 @@ mod tests {
                 &JobOptions::default(),
                 JsManager::Npm,
                 CBuild::Cmake,
+                JavaBuild::Maven,
             )
             .is_none()
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn coverage_plans_switch_the_test_step_per_profile() {
+        let options = JobOptions {
+            coverage: true,
+            ..JobOptions::default()
+        };
+        let rust = plan_with_toolchains(
+            Profile::Rust,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("rust coverage");
+        assert_eq!(rust.len(), 1);
+        assert_eq!(rust[0].name, "cargo llvm-cov");
+        assert!(rust[0].needs_database && rust[0].needs_redis);
+        let python = plan_with_toolchains(
+            Profile::Python,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("python coverage");
+        assert_eq!(python.last().expect("pytest").name, "pytest");
+        assert!(
+            python
+                .last()
+                .expect("pytest")
+                .args
+                .iter()
+                .any(|arg| arg.starts_with("--cov-report=json:"))
+        );
+        let go = plan_with_toolchains(
+            Profile::Go,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("go coverage");
+        assert!(
+            go[0]
+                .args
+                .iter()
+                .any(|arg| arg.starts_with("-coverprofile="))
+        );
+        let bun = plan_with_toolchains(
+            Profile::Js,
+            JobKind::Test,
+            &options,
+            JsManager::Bun,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("bun coverage");
+        assert!(bun.last().expect("bun test").args.contains(&"--coverage"));
+        let npm = plan_with_toolchains(
+            Profile::Js,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("npm test");
+        assert_eq!(npm.last().expect("npm test").name, "npm test");
+        let c = plan_with_toolchains(
+            Profile::C,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("c coverage");
+        assert_eq!(c.last().expect("gcovr").name, "gcovr");
+        let maven = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("java maven coverage");
+        assert_eq!(maven[0].name, "mvn test");
+        assert!(
+            maven[0]
+                .args
+                .iter()
+                .any(|arg| arg == &"org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent"),
+            "{:?}",
+            maven[0].args
+        );
+        assert!(
+            maven[0]
+                .args
+                .iter()
+                .any(|arg| arg == &"org.jacoco:jacoco-maven-plugin:0.8.12:report"),
+            "{:?}",
+            maven[0].args
+        );
+        let gradle = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Gradle,
+        )
+        .expect("java gradle coverage");
+        assert_eq!(
+            gradle[0].args,
+            [
+                "--no-daemon",
+                "--init-script",
+                ".coding-jacoco.init.gradle",
+                "test",
+                "jacocoTestReport",
+            ]
+        );
+        let csharp = plan(Profile::CSharp, JobKind::Test).expect("csharp test");
+        let csharp_cov = plan_with_toolchains(
+            Profile::CSharp,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("csharp coverage");
+        assert_eq!(
+            csharp_cov[0].args,
+            [
+                "test",
+                "--collect:XPlat Code Coverage",
+                "--results-directory",
+                ".coding-coverage",
+            ]
+        );
+        assert_ne!(
+            csharp[0].args, csharp_cov[0].args,
+            "coverage uses its own dotnet test plan"
+        );
+    }
+
+    #[test]
+    fn race_adds_the_go_race_flag_before_packages() {
+        let go = plan(Profile::Go, JobKind::Test).expect("go test");
+        let argv = step_argv_with_race(&go[0], None, true);
+        assert_eq!(argv, ["test", "-race", "-json", "./..."].map(str::to_owned));
+        let filtered = step_argv_with_race(&go[0], Some("TestAdd"), true);
+        assert_eq!(
+            filtered,
+            ["test", "-race", "-json", "./...", "-run", "TestAdd"].map(str::to_owned)
+        );
+        let no_race = step_argv_with_race(&go[0], None, false);
+        assert!(!no_race.iter().any(|arg| arg == "-race"));
+        let nextest = &plan(Profile::Rust, JobKind::Test).expect("rust test")[1];
+        let argv = step_argv_with_race(nextest, Some("test(a)"), true);
+        assert_eq!(
+            argv[argv.len() - 2..],
+            ["-E".to_owned(), "test(a)".to_owned()]
+        );
+    }
+
+    #[test]
+    fn test_list_plans_exist_only_for_profiles_with_listers() {
+        assert!(test_list_plan(Profile::Rust, JsManager::Npm, CBuild::Cmake).is_some());
+        assert!(test_list_plan(Profile::Python, JsManager::Npm, CBuild::Cmake).is_some());
+        assert!(test_list_plan(Profile::Go, JsManager::Npm, CBuild::Cmake).is_some());
+        assert!(test_list_plan(Profile::C, JsManager::Npm, CBuild::Cmake).is_some());
+        assert!(test_list_plan(Profile::C, JsManager::Npm, CBuild::Make).is_none());
+        assert!(test_list_plan(Profile::Js, JsManager::Bun, CBuild::Cmake).is_none());
+        let csharp =
+            test_list_plan(Profile::CSharp, JsManager::Npm, CBuild::Cmake).expect("csharp lister");
+        assert_eq!(csharp[0].args, ["test", "--list-tests"]);
+        assert!(test_list_plan(Profile::Java, JsManager::Npm, CBuild::Cmake).is_none());
+    }
+
+    #[test]
+    fn java_and_csharp_plans_select_fixed_toolchain_argv() {
+        let maven = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Check,
+            &JobOptions::default(),
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("java maven check");
+        let names: Vec<&str> = maven.iter().map(|step| step.name).collect();
+        assert_eq!(names, ["google-java-format", "mvn test"]);
+        assert_eq!(maven[0].args, ["--dry-run", "--set-exit-if-changed"]);
+        assert_eq!(maven[1].args, ["-B", "-Dstyle.color=never", "test"]);
+        let maven_build = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Build,
+            &JobOptions::default(),
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("java maven build");
+        assert_eq!(maven_build[0].args, ["-B", "-DskipTests", "package"]);
+
+        let gradle = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Check,
+            &JobOptions::default(),
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Gradle,
+        )
+        .expect("java gradle check");
+        let names: Vec<&str> = gradle.iter().map(|step| step.name).collect();
+        assert_eq!(names, ["google-java-format", "gradle test"]);
+        assert_eq!(gradle[1].args, ["--no-daemon", "test"]);
+        let gradle_build = plan_with_toolchains(
+            Profile::Java,
+            JobKind::Build,
+            &JobOptions::default(),
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Gradle,
+        )
+        .expect("java gradle build");
+        assert_eq!(gradle_build[0].args, ["--no-daemon", "assemble"]);
+
+        let csharp = plan(Profile::CSharp, JobKind::Check).expect("csharp check");
+        let names: Vec<&str> = csharp.iter().map(|step| step.name).collect();
+        assert_eq!(names, ["dotnet format", "dotnet test"]);
+        assert_eq!(csharp[0].args, ["format", "--verify-no-changes"]);
+        assert_eq!(csharp[1].args, ["test"]);
+        let build = plan(Profile::CSharp, JobKind::Build).expect("csharp build");
+        assert_eq!(build[0].args, ["build"]);
     }
 }

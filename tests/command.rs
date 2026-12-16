@@ -766,3 +766,91 @@ async fn l10_7_throwaway_postgres_migration_happy_path_and_failure() {
         "{result:?}"
     );
 }
+
+#[test]
+fn parity_side_allowlist_is_bounded_for_service_runtimes() {
+    use coding::runner::command::validate_side_argv;
+    let argv = |parts: &[&str]| {
+        parts
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect::<Vec<String>>()
+    };
+    let allowed: &[&[&str]] = &[
+        &["java", "-jar", "app.jar"],
+        &["java", "-cp", "app.jar", "com.example.Main"],
+        &["java", "--version"],
+        &[
+            "python3",
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8000",
+        ],
+        &["uvicorn", "app.main:app", "--port", "8001"],
+        &["dotnet", "run", "--project", "src/App.csproj"],
+        &["dotnet", "bin/App.dll"],
+        &[
+            "dotnet",
+            "ef",
+            "database",
+            "update",
+            "--project",
+            "src/App.csproj",
+        ],
+        &["mvn", "-B", "flyway:migrate"],
+        &["gradle", "--no-daemon", "flywayMigrate"],
+        &[
+            "psql",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-f",
+            "schema.sql",
+            "postgres://postgres:postgres@127.0.0.1:5432/postgres",
+        ],
+        &["python3", "cli.py"],
+        &["cargo", "test"],
+    ];
+    for command in allowed {
+        let parsed = argv(command);
+        assert!(
+            validate_side_argv(&parsed).is_ok(),
+            "allowed {command:?}: {:?}",
+            validate_side_argv(&parsed)
+        );
+    }
+    let refused: &[&[&str]] = &[
+        &["sh", "-c", "echo"],
+        &["java", "-jar", "../escape.jar"],
+        &["java", "-jar", "/etc/passwd.jar"],
+        &["java", "-cp", "../classes", "Main"],
+        &["java", "-cp", "app.jar", "../Main"],
+        &["java", "-Xmx1g", "Main"],
+        &["mvn", "deploy"],
+        &["mvn", "-Dexec.mainClass=x", "test"],
+        &["gradle", "--init-script", "evil.gradle", "test"],
+        &["gradle", "publish"],
+        &["dotnet", "/abs/App.dll"],
+        &["dotnet", "run", "--project", "../App.csproj"],
+        &["dotnet", "ef", "database", "drop"],
+        &["dotnet", "tool", "install", "x"],
+        &["psql", "-c", "DROP TABLE users", "postgres://x"],
+        &["psql", "-f", "../schema.sql", "postgres://x"],
+        &["psql", "-f", "schema.sql"],
+        &["python3", "-m", "uvicorn", "../app:app"],
+        &["python3", "-c", "print(1)"],
+        &["python3", "-m", "http.server"],
+        &["uvicorn", "app:app", "--reload"],
+        &["uvicorn", "not-an-import"],
+    ];
+    for command in refused {
+        let parsed = argv(command);
+        assert!(
+            validate_side_argv(&parsed).is_err(),
+            "refused {command:?} must be rejected"
+        );
+    }
+}

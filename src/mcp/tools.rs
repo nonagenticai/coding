@@ -35,11 +35,18 @@ const JOB_KINDS: &[&str] = &[
     "crate_map",
     "repo_create",
     "parity_openapi",
+    "parity_schema",
+    "parity_behaviour",
     "repo_tree",
     "repo_file",
+    "graph",
+    "diagram",
+    "architecture",
+    "traceability",
+    "impact",
 ];
 /// Kinds refused by the service at create time; the adapter names them unsupported early.
-const UNSUPPORTED_KINDS: &[&str] = &["parity_schema", "parity_behaviour", "parity_perf"];
+const UNSUPPORTED_KINDS: &[&str] = &["parity_perf"];
 
 /// Per-call tool context.
 pub(crate) struct Context {
@@ -65,6 +72,11 @@ impl Context {
 /// The MCP `tools/list` tool definitions.
 #[allow(clippy::too_many_lines)] // reason: one explicit schema per tool is the client-facing contract.
 pub(crate) fn definitions() -> Vec<Value> {
+    let github_ops: Vec<&'static str> = crate::github_gateway::ALL_OPS
+        .iter()
+        .copied()
+        .map(crate::github_gateway::GithubOp::as_str)
+        .collect();
     let workspace = json!({
         "type": "string",
         "description": "Workspace id or alias recorded in the journal; defaults to the current workspace"
@@ -278,7 +290,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "symbols",
-            "description": "Parse Rust and Python files in a workspace into symbols and imports.",
+            "description": "Parse workspace source files (Rust, Python, JavaScript/TypeScript, Go, C/C++, Java and C#) into symbols and imports.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -565,11 +577,15 @@ pub(crate) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "github_call",
-            "description": "Run one typed POST /api/github gateway operation (issues, branches, commits, pulls, actions, workflows).",
+            "description": "Run one typed POST /api/github gateway operation (issues, branches, commits, pulls, actions, workflows), including bounded changed-file/patch reads: commits_files, pulls_files, pulls_commits_list and the bounded commits_compare.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string"},
+                    "op": {
+                        "type": "string",
+                        "enum": github_ops,
+                        "description": "Closed gateway operation (GithubOp enum)."
+                    },
                     "repo": {"type": "string"}
                 },
                 "required": ["op", "repo"],
@@ -657,6 +673,30 @@ pub(crate) fn definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "run_parity",
+            "description": "Run a parity job (parity_schema or parity_behaviour; also parity_openapi) with input.sources and wait up to 45 seconds.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "description": "parity_schema, parity_behaviour or parity_openapi"},
+                    "parity": {"type": "object", "description": "Parity contract object merged into input.parity"},
+                    "schema": {"type": "object", "description": "input.parity.schema {mapping?, ignore?}"},
+                    "behaviour": {"type": "object", "description": "input.parity.behaviour {cases, ignore_paths?, compare_stderr?, sides}"},
+                    "target": {"type": "string", "description": "input.parity.target (default target)"},
+                    "workspace": workspace,
+                    "source": {"type": "object"},
+                    "sources": {"type": "array", "items": {"type": "object"}},
+                    "root": {"type": "string"},
+                    "profile": {"type": "string"},
+                    "timeout_seconds": {"type": "integer"},
+                    "wait_seconds": {"type": "integer"},
+                    "idempotency_key": idempotency,
+                    "input": {"type": "object"}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "job_apply_files",
             "description": "Decode a succeeded mutating job's gzip+base64 result files and apply them atomically at the journal-recorded revision with an expected_revision pin.",
             "inputSchema": {
@@ -732,6 +772,9 @@ fn run_tool_definition(name: &str, description: &str) -> Value {
                 "options": {"type": "object"},
                 "skip_doc_tests": {"type": "boolean"},
                 "test_filter": {"type": "string"},
+                "coverage": {"type": "boolean", "description": "Test only: compute coverage into result.coverage"},
+                "list_tests": {"type": "boolean", "description": "Test only: list test names into result.list_tests without running them"},
+                "race": {"type": "boolean", "description": "Go test only: run go test with -race"},
                 "profile": {"type": "string"},
                 "changes": {"type": "array", "items": {"type": "object"}},
                 "expected_revision": {"type": "integer"},
@@ -815,6 +858,7 @@ pub(crate) async fn call(ctx: &Context, name: &str, args: &Value) -> Result<Valu
         "run_analyze" => run_gate(ctx, "analyze", map).await,
         "run_upgrade" => run_upgrade(ctx, map).await,
         "run_report" => run_report(ctx, map).await,
+        "run_parity" => run_parity(ctx, map).await,
         "job_apply_files" => job_apply_files(ctx, map).await,
         "deliver" => deliver(ctx, map).await,
         "create_repo" => create_repo(ctx, map).await,
@@ -2112,6 +2156,113 @@ async fn intelligence_tool(
 // Run helpers, deliver, create_repo, job_apply_files
 // ─────────────────────────────────────────────────────────────────────────────
 
+const PARITY_KEYS: &[&str] = &[
+    "kind",
+    "parity",
+    "schema",
+    "behaviour",
+    "target",
+    "workspace",
+    "source",
+    "sources",
+    "root",
+    "profile",
+    "timeout_seconds",
+    "wait_seconds",
+    "idempotency_key",
+    "input",
+];
+
+fn parity_kind_hint(input: &Map<String, Value>) -> Option<String> {
+    let parity = input.get("parity")?.as_object()?;
+    if parity.get("behaviour").is_some() {
+        Some("parity_behaviour".to_owned())
+    } else if parity.get("schema").is_some() {
+        Some("parity_schema".to_owned())
+    } else if parity.contains_key("routes") {
+        Some("parity_openapi".to_owned())
+    } else {
+        None
+    }
+}
+
+async fn run_parity(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, PARITY_KEYS)?;
+    let mut input = base_input(map)?;
+    if let Some(source) = map.get("source")
+        && !source.is_null()
+    {
+        input.insert("source".to_owned(), source.clone());
+    }
+    if let Some(sources) = map.get("sources")
+        && !sources.is_null()
+    {
+        input.insert("sources".to_owned(), sources.clone());
+    }
+    let profile = opt_str(map, "profile")?.map(str::to_owned);
+    if !input.contains_key("source")
+        && !input.contains_key("sources")
+        && map.contains_key("workspace")
+    {
+        insert_workspace_source(ctx, map, &mut input, profile.as_deref())?;
+    }
+    if let Some(profile) = profile.as_deref()
+        && profile != "rust"
+        && !input.contains_key("sources")
+    {
+        input.insert("profile".to_owned(), json!(profile));
+    }
+    let mut parity = match map.get("parity") {
+        Some(Value::Object(object)) => object.clone(),
+        _ => Map::new(),
+    };
+    if let Some(Value::Object(object)) = input.get("parity") {
+        for (key, value) in object {
+            parity.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(target) = opt_str(map, "target")? {
+        parity.insert("target".to_owned(), json!(target));
+    } else if !parity.contains_key("target") {
+        parity.insert("target".to_owned(), json!("target"));
+    }
+    if let Some(schema) = map.get("schema")
+        && !schema.is_null()
+    {
+        parity.insert("schema".to_owned(), schema.clone());
+    }
+    if let Some(behaviour) = map.get("behaviour")
+        && !behaviour.is_null()
+    {
+        parity.insert("behaviour".to_owned(), behaviour.clone());
+    }
+    if !parity.is_empty() {
+        input.insert("parity".to_owned(), Value::Object(parity));
+    }
+    let kind = if let Some(kind) = opt_str(map, "kind")? {
+        kind.to_owned()
+    } else if let Some(kind) = parity_kind_hint(&input) {
+        kind
+    } else {
+        return Err(AdapterError::invalid_argument(
+            "run_parity requires kind: parity_openapi, parity_schema or parity_behaviour",
+        ));
+    };
+    if !matches!(
+        kind.as_str(),
+        "parity_openapi" | "parity_schema" | "parity_behaviour"
+    ) {
+        return Err(AdapterError::invalid_argument(format!(
+            "run_parity supports parity_openapi, parity_schema or parity_behaviour, not {kind:?}"
+        )));
+    }
+    let timeout = opt_timeout(map)?;
+    let key = opt_str(map, "idempotency_key")?;
+    let response = submit_job(ctx, &kind, Value::Object(input), timeout, key).await?;
+    let wait_seconds = opt_u64(map, "wait_seconds")?.unwrap_or(MAX_WAIT_SECONDS);
+    finish_wait(ctx, &response, wait_seconds).await
+}
+
 const RUN_KEYS: &[&str] = &[
     "workspace",
     "source",
@@ -2120,6 +2271,9 @@ const RUN_KEYS: &[&str] = &[
     "options",
     "skip_doc_tests",
     "test_filter",
+    "coverage",
+    "list_tests",
+    "race",
     "profile",
     "changes",
     "expected_revision",
@@ -2203,6 +2357,11 @@ fn apply_options(
     if let Some(filter) = opt_str(map, "test_filter")? {
         options.insert("test_filter".to_owned(), json!(filter));
     }
+    for key in ["coverage", "list_tests", "race"] {
+        if let Some(value) = opt_bool(map, key)? {
+            options.insert(key.to_owned(), json!(value));
+        }
+    }
     if !options.is_empty() {
         input.insert("options".to_owned(), Value::Object(options));
     }
@@ -2267,8 +2426,32 @@ async fn run_gate(
     finish_wait(ctx, &response, wait_seconds).await
 }
 
+/// Keys that only the test/gate run helpers apply through `apply_options`. `run_report` and
+/// `run_upgrade` share `RUN_KEYS` for the workspace/source/profile args but never apply options,
+/// so accepting these keys would silently ignore them; they are refused with a clear error.
+const GATE_ONLY_KEYS: &[&str] = &[
+    "skip_doc_tests",
+    "test_filter",
+    "coverage",
+    "list_tests",
+    "race",
+];
+
+fn reject_gate_only_keys(tool: &str, map: &Map<String, Value>) -> Result<(), AdapterError> {
+    for key in GATE_ONLY_KEYS {
+        if map.contains_key(*key) {
+            return Err(AdapterError::invalid_argument(format!(
+                "{tool} does not run a test or gate job, so {key} is not valid here; {key} \
+                 belongs on run_check/run_test/run_lint/run_build/run_format/run_lock/run_evaluate"
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn run_upgrade(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     check_keys(map, RUN_KEYS)?;
+    reject_gate_only_keys("run_upgrade", map)?;
     let mut input = base_input(map)?;
     let profile = opt_str(map, "profile")?;
     insert_workspace_source(ctx, map, &mut input, profile)?;
@@ -2320,6 +2503,7 @@ fn report_kind(report: &str) -> Result<&'static str, AdapterError> {
 
 async fn run_report(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     check_keys(map, RUN_KEYS)?;
+    reject_gate_only_keys("run_report", map)?;
     let report = opt_str(map, "report")?
         .or(opt_str(map, "kind")?)
         .ok_or_else(|| AdapterError::invalid_argument("run_report requires report or kind"))?;

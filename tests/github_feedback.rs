@@ -11,6 +11,10 @@ use serde_json::{Value, json};
 use coding::domain::JobKind;
 use coding::github::execute_with_allowlist;
 use coding::github_app::GitHubApp;
+use coding::github_gateway::{
+    self, GithubAllowlists, GithubRequest, MAX_COMMIT_SUMMARY_BYTES, MAX_DIFF_FILES,
+    MAX_PATCH_BYTES,
+};
 use coding::store::{JobClaim, LeaseOwner};
 
 const READ: &str = "read/repo";
@@ -330,5 +334,342 @@ async fn a_sandbox_owner_read_uses_the_public_app_token() {
             .iter()
             .any(|path| path == "/app/installations/170529260/access_tokens"),
         "the public App installation mints the token: {paths:?}"
+    );
+}
+
+#[derive(Clone, Default)]
+struct GatewayStub {
+    inner: Arc<Mutex<GatewayInner>>,
+}
+
+#[derive(Default)]
+struct GatewayInner {
+    requests: Vec<String>,
+}
+
+async fn serve_gateway(stub: GatewayStub) -> String {
+    let app = Router::new().fallback(gateway_api).with_state(stub);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind gateway stub");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{address}")
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn gateway_file(index: usize, patch: String) -> Value {
+    json!({
+        "filename": format!("src/file{index}.rs"),
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "changes": 2,
+        "patch": patch,
+    })
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn gateway_commit(sha: &str, message: String, author: &str, login: Option<&str>) -> Value {
+    json!({
+        "sha": sha,
+        "commit": {
+            "message": message,
+            "author": {"name": author, "date": "2026-12-15T00:00:00Z"}
+        },
+        "author": login.map(|login| json!({"login": login})),
+        "parents": [{"sha": "p0"}],
+        "html_url": format!("https://example.test/commit/{sha}"),
+    })
+}
+
+async fn gateway_api(State(stub): State<GatewayStub>, request: Request) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let target = request
+        .uri()
+        .path_and_query()
+        .map_or_else(|| path.clone(), |value| value.as_str().to_owned());
+    stub.inner
+        .lock()
+        .expect("gateway stub")
+        .requests
+        .push(format!("{method} {target}"));
+    if path.starts_with("/app/installations/") {
+        return Json(json!({"token": "ghs_gateway"})).into_response();
+    }
+    let page_two = request
+        .uri()
+        .query()
+        .is_some_and(|query| query.split('&').any(|pair| pair == "page=2"));
+    match path.as_str() {
+        "/repos/gateway/repo/commits/abc" => {
+            let mut files = vec![gateway_file(0, "x".repeat(MAX_PATCH_BYTES + 64))];
+            for index in 1..=MAX_DIFF_FILES {
+                files.push(gateway_file(index, "@@ -1 +1 @@".to_owned()));
+            }
+            Json(json!({"sha": "abc123", "files": files})).into_response()
+        }
+        "/repos/gateway/repo/pulls/7/files" => {
+            if page_two {
+                return Json(json!([gateway_file(999, "@@ -2 +2 @@".to_owned())])).into_response();
+            }
+            let mut files = vec![gateway_file(0, "x".repeat(MAX_PATCH_BYTES + 64))];
+            for index in 1..MAX_DIFF_FILES {
+                files.push(gateway_file(index, "@@ -1 +1 @@".to_owned()));
+            }
+            Json(Value::Array(files)).into_response()
+        }
+        "/repos/gateway/repo/pulls/7/commits" => Json(json!([
+            gateway_commit(
+                "c1",
+                "x".repeat(MAX_COMMIT_SUMMARY_BYTES + 16),
+                "Ann",
+                Some("ann")
+            ),
+            gateway_commit("c2", "second".to_owned(), "Bob", None),
+        ]))
+        .into_response(),
+        "/repos/gateway/repo/compare/main...feature" => {
+            let mut files = vec![gateway_file(0, "y".repeat(MAX_PATCH_BYTES + 32))];
+            for index in 1..=MAX_DIFF_FILES {
+                files.push(gateway_file(index, "@@ -1 +1 @@".to_owned()));
+            }
+            Json(json!({
+                "status": "ahead",
+                "ahead_by": 2,
+                "behind_by": 0,
+                "total_commits": 2,
+                "commits": [
+                    gateway_commit("c1", "one".to_owned(), "Ann", Some("ann")),
+                    gateway_commit("c2", "two".to_owned(), "Bob", None),
+                ],
+                "files": files,
+            }))
+            .into_response()
+        }
+        _ => (StatusCode::NOT_FOUND, format!("unexpected {method} {path}")).into_response(),
+    }
+}
+
+async fn run_gateway(
+    base: &str,
+    source: &[String],
+    output: &[String],
+    body: Value,
+) -> Result<Value, coding::error::AppError> {
+    let app = GitHubApp::with_signer("1", "2", base, |_| Ok(vec![1u8; 256]));
+    let admin: Vec<String> = Vec::new();
+    let lists = GithubAllowlists {
+        source,
+        output,
+        admin: &admin,
+    };
+    let req: GithubRequest = serde_json::from_value(body).expect("gateway request parses");
+    github_gateway::execute(Some(&app), &lists, &req).await
+}
+
+fn assert_gateway_denied(error: coding::error::AppError) {
+    match error {
+        coding::error::AppError::Coded { status, code, .. } => {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(code, "github_permission_denied");
+        }
+        other => panic!("expected github_permission_denied, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn gateway_commits_files_bounds_files_and_patches() {
+    let stub = GatewayStub::default();
+    let base = serve_gateway(stub.clone()).await;
+    let value = run_gateway(
+        &base,
+        &["gateway/repo".to_owned()],
+        &[],
+        json!({"op": "commits_files", "repo": "gateway/repo", "sha": "abc"}),
+    )
+    .await
+    .expect("commits_files read");
+    assert_eq!(value["sha"], "abc123");
+    assert_eq!(value["total_files"], MAX_DIFF_FILES + 1);
+    assert_eq!(
+        value["files"].as_array().expect("files").len(),
+        MAX_DIFF_FILES
+    );
+    assert_eq!(value["truncated"], true);
+    let first = &value["files"][0];
+    assert_eq!(first["patch_truncated"], true);
+    assert!(first["patch"].as_str().expect("patch").len() <= MAX_PATCH_BYTES);
+    let requests = stub.inner.lock().expect("gateway stub").requests.clone();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request == "GET /repos/gateway/repo/commits/abc"),
+        "{requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn gateway_pulls_files_and_commits_are_bounded() {
+    let stub = GatewayStub::default();
+    let base = serve_gateway(stub.clone()).await;
+    let files = run_gateway(
+        &base,
+        &["gateway/repo".to_owned()],
+        &[],
+        json!({"op": "pulls_files", "repo": "gateway/repo", "pull_number": 7}),
+    )
+    .await
+    .expect("pulls_files read");
+    assert_eq!(
+        files["files"].as_array().expect("files").len(),
+        MAX_DIFF_FILES
+    );
+    assert_eq!(files["truncated"], true);
+    assert_eq!(files["files"][0]["patch_truncated"], true);
+    assert!(files["files"][0]["patch"].as_str().expect("patch").len() <= MAX_PATCH_BYTES);
+
+    let commits = run_gateway(
+        &base,
+        &["gateway/repo".to_owned()],
+        &[],
+        json!({
+            "op": "pulls_commits_list",
+            "repo": "gateway/repo",
+            "pull_number": 7,
+            "page": 1,
+            "per_page": 2
+        }),
+    )
+    .await
+    .expect("pulls_commits_list read");
+    assert_eq!(commits["commits"].as_array().expect("commits").len(), 2);
+    assert_eq!(commits["commits"][0]["sha"], "c1");
+    assert_eq!(commits["commits"][0]["author"], "Ann");
+    assert_eq!(commits["commits"][0]["author_login"], "ann");
+    assert_eq!(commits["commits"][0]["parents"], json!(["p0"]));
+    assert!(
+        commits["commits"][0]["message"]
+            .as_str()
+            .expect("message")
+            .len()
+            <= MAX_COMMIT_SUMMARY_BYTES
+    );
+    assert_eq!(commits["truncated"], true);
+    assert_eq!(commits["next"], 2);
+    assert!(commits["commits"][1]["author_login"].is_null());
+
+    let requests = stub.inner.lock().expect("gateway stub").requests.clone();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request == "GET /repos/gateway/repo/pulls/7/files?per_page=100&page=2"),
+        "pulls_files probes the next page for truncation: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request == "GET /repos/gateway/repo/pulls/7/commits?per_page=2&page=1"),
+        "{requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn gateway_commits_compare_bounds_files_and_patches() {
+    let stub = GatewayStub::default();
+    let base = serve_gateway(stub.clone()).await;
+    let value = run_gateway(
+        &base,
+        &["gateway/repo".to_owned()],
+        &[],
+        json!({
+            "op": "commits_compare",
+            "repo": "gateway/repo",
+            "base": "main",
+            "head": "feature"
+        }),
+    )
+    .await
+    .expect("commits_compare read");
+    assert_eq!(value["status"], "ahead");
+    assert_eq!(value["ahead_by"], 2);
+    assert_eq!(value["behind_by"], 0);
+    assert_eq!(value["total_commits"], 2);
+    assert_eq!(
+        value["files"].as_array().expect("files").len(),
+        MAX_DIFF_FILES
+    );
+    assert_eq!(value["truncated"], true);
+    assert_eq!(value["files"][0]["patch_truncated"], true);
+    assert!(value["files"][0]["patch"].as_str().expect("patch").len() <= MAX_PATCH_BYTES);
+    assert_eq!(value["commits"][0]["sha"], "c1");
+    assert_eq!(value["commits"][1]["message"], "two");
+}
+
+#[tokio::test]
+async fn gateway_diff_reads_refuse_off_allowlist_and_missing_fields() {
+    let stub = GatewayStub::default();
+    let base = serve_gateway(stub.clone()).await;
+    // The output list contains the repo, but a read must be authorised by CODING_SOURCE_REPOS.
+    let source = vec!["other/repo".to_owned()];
+    let output = vec!["gateway/repo".to_owned()];
+    for body in [
+        json!({"op": "commits_files", "repo": "gateway/repo", "sha": "abc"}),
+        json!({"op": "pulls_files", "repo": "gateway/repo", "pull_number": 7}),
+        json!({"op": "pulls_commits_list", "repo": "gateway/repo", "pull_number": 7}),
+        json!({
+            "op": "commits_compare",
+            "repo": "gateway/repo",
+            "base": "main",
+            "head": "feature"
+        }),
+    ] {
+        let error = run_gateway(&base, &source, &output, body)
+            .await
+            .expect_err("off-allowlist diff read");
+        assert_gateway_denied(error);
+    }
+    assert!(
+        stub.inner.lock().expect("gateway stub").requests.is_empty(),
+        "allowlist refusal runs before the App or any GitHub call"
+    );
+
+    for (body, needle) in [
+        (
+            json!({"op": "commits_files", "repo": "gateway/repo"}),
+            "sha",
+        ),
+        (
+            json!({"op": "pulls_files", "repo": "gateway/repo"}),
+            "pull_number",
+        ),
+        (
+            json!({"op": "pulls_commits_list", "repo": "gateway/repo"}),
+            "pull_number",
+        ),
+        (
+            json!({
+                "op": "commits_compare",
+                "repo": "gateway/repo",
+                "base": "main"
+            }),
+            "head",
+        ),
+    ] {
+        let req: GithubRequest = serde_json::from_value(body).expect("gateway request parses");
+        let error = req.validate().expect_err("missing required field");
+        match error {
+            coding::error::AppError::BadRequest(message) => {
+                assert!(message.contains(needle), "{message} should name {needle}");
+            }
+            other => panic!("expected a bad request, got {other:?}"),
+        }
+    }
+    assert!(
+        stub.inner.lock().expect("gateway stub").requests.is_empty(),
+        "validation refusal runs before any GitHub call"
     );
 }

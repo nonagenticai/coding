@@ -1045,8 +1045,20 @@ async fn jobs_accept_a_workspace_source_and_reject_foreign_or_stub_kinds() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(body_json(resp).await["error"]["code"], "invalid_job_input");
 
-    // The three unimplemented parity kinds are refused at create, not accepted as unsupported jobs.
-    for kind in ["parity_schema", "parity_behaviour", "parity_perf"] {
+    // `parity_perf` stays refused at create; the schema/behaviour kinds validate their contract.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/jobs",
+        json!({"kind": "parity_perf", "input": {"sources": []}}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(resp).await["error"]["code"],
+        "unsupported_job_kind"
+    );
+    for kind in ["parity_schema", "parity_behaviour"] {
         let resp = post_json(
             &state,
             TENANT,
@@ -1057,7 +1069,7 @@ async fn jobs_accept_a_workspace_source_and_reject_foreign_or_stub_kinds() {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{kind}");
         assert_eq!(
             body_json(resp).await["error"]["code"],
-            "unsupported_job_kind",
+            "invalid_job_input",
             "{kind}"
         );
     }

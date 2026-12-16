@@ -111,11 +111,18 @@ impl AnalyzeEcosystem {
             AnalyzeFamily::Complexity,
             AnalyzeFamily::Hunts,
         ];
+        const JAVA_CSHARP_FAMILIES: &[AnalyzeFamily] = &[
+            AnalyzeFamily::Structure,
+            AnalyzeFamily::Complexity,
+            AnalyzeFamily::Quality,
+            AnalyzeFamily::Hunts,
+        ];
         const HUNTS_ONLY: &[AnalyzeFamily] = &[AnalyzeFamily::Hunts];
         match self {
             Self::Rust | Self::Python | Self::JavaScript | Self::TypeScript | Self::Go => FULL,
             Self::C => C_FAMILIES,
-            Self::Java | Self::Ruby | Self::Php | Self::CSharp => HUNTS_ONLY,
+            Self::Java | Self::CSharp => JAVA_CSHARP_FAMILIES,
+            Self::Ruby | Self::Php => HUNTS_ONLY,
             Self::Html | Self::Shell | Self::Unknown => &[],
         }
     }
@@ -147,16 +154,18 @@ impl AnalyzeEcosystem {
             (Self::C, AnalyzeFamily::Dependency) => {
                 "no dependency lockfile or manifest inventory for C/C++ trees".to_owned()
             }
-            (
-                Self::Java | Self::Ruby | Self::Php | Self::CSharp,
-                AnalyzeFamily::Structure | AnalyzeFamily::Complexity,
-            ) => format!("no tree-sitter grammar for {} trees", self.display()),
-            (
-                Self::Java | Self::Ruby | Self::Php | Self::CSharp,
-                AnalyzeFamily::Quality | AnalyzeFamily::Dependency,
-            ) => format!(
-                "no {} analyzer for {} trees",
-                family.as_str(),
+            (Self::Ruby | Self::Php, AnalyzeFamily::Structure | AnalyzeFamily::Complexity) => {
+                format!("no tree-sitter grammar for {} trees", self.display())
+            }
+            (Self::Ruby | Self::Php, AnalyzeFamily::Quality | AnalyzeFamily::Dependency) => {
+                format!(
+                    "no {} analyzer for {} trees",
+                    family.as_str(),
+                    self.display()
+                )
+            }
+            (Self::Java | Self::CSharp, AnalyzeFamily::Dependency) => format!(
+                "no dependency lockfile or manifest inventory for {} trees",
                 self.display()
             ),
             _ => format!(
@@ -377,6 +386,8 @@ fn skip_dir(name: &str) -> bool {
             | ".cache"
             | "coverage"
             | "__pycache__"
+            | ".gradle"
+            | "obj"
     )
 }
 
@@ -1052,6 +1063,12 @@ async fn run_quality(
             run_eslint(tools, dir, source, target_dir, deadline, cancel).await
         }
         AnalyzeEcosystem::Go => run_go_vet(tools, dir, source, target_dir, deadline, cancel).await,
+        AnalyzeEcosystem::Java => {
+            run_google_java_format(tools, dir, source, target_dir, deadline, cancel).await
+        }
+        AnalyzeEcosystem::CSharp => {
+            run_dotnet_format(tools, dir, source, target_dir, deadline, cancel).await
+        }
         other => Ok(FamilyRun::unsupported(format!(
             "analyze family quality is not supported for {} trees: {}",
             other.display(),
@@ -1478,6 +1495,282 @@ fn finish_go_vet(outcome: ToolRun, dir: &Path) -> Result<FamilyRun, security::Ve
     }
 }
 
+fn csharp_quality_env() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("HOME", "/tmp"),
+        ("DOTNET_CLI_HOME", "/tmp"),
+        ("NUGET_PACKAGES", "/tmp/nuget"),
+        ("DOTNET_CLI_TELEMETRY_OPTOUT", "1"),
+        ("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1"),
+    ]
+}
+
+async fn run_google_java_format(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Result<FamilyRun, security::Verdict> {
+    if !security::tool_available(tools.google_java_format) {
+        return Ok(FamilyRun::unsupported(tool_missing_reason(
+            "google-java-format",
+            AnalyzeEcosystem::Java,
+            "quality",
+        )));
+    }
+    let mut args: Vec<String> = vec!["--dry-run".to_owned(), "--set-exit-if-changed".to_owned()];
+    args.extend(crate::runner::java_source_files(dir));
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = security::run_tool(
+        tools.google_java_format,
+        &arg_refs,
+        dir,
+        target_dir,
+        &[("HOME", "/tmp")],
+        deadline,
+        cancel,
+    )
+    .await;
+    let _ = source;
+    match outcome {
+        ToolRun::TimedOut(text) => Err(security::Verdict::TimedOut(text)),
+        ToolRun::Cancelled(text) => Err(security::Verdict::Cancelled(text)),
+        ToolRun::CouldNotStart(error) => Ok(FamilyRun::unsupported(format!(
+            "google-java-format could not start: {error}"
+        ))),
+        ToolRun::Exited(outcome) => {
+            let code = match outcome.stop {
+                Stop::Exited(code) => code,
+                Stop::TimedOut | Stop::Cancelled => {
+                    unreachable!("run_tool maps those stops to separate variants")
+                }
+            };
+            if !matches!(code, Some(0 | 1)) {
+                return Ok(FamilyRun::failed(format!(
+                    "google-java-format exited {}: {}",
+                    code.map_or_else(|| "by signal".to_owned(), |code| code.to_string()),
+                    security::first_line(&outcome.tail)
+                )));
+            }
+            let text = if outcome.stdout.trim().is_empty() {
+                outcome.tail.as_str()
+            } else {
+                outcome.stdout.as_str()
+            };
+            let mut findings = Findings::bounded(parse_google_java_format(text));
+            findings.truncated |= outcome.truncated;
+            if code == Some(1) && findings.count == 0 && !text.trim().is_empty() {
+                return Ok(FamilyRun::failed(format!(
+                    "google-java-format exited 1 but produced no parseable diagnostics: {}",
+                    security::first_line(text)
+                )));
+            }
+            for item in &mut findings.items {
+                if let Some(path) = item.path.as_mut() {
+                    *path = normalise_path(path, dir);
+                }
+            }
+            Ok(FamilyRun {
+                status: FamilyStatus::Ran,
+                reason: None,
+                findings: Some(findings),
+                structure: None,
+                complexity: None,
+                dependencies: None,
+            })
+        }
+    }
+}
+
+async fn run_dotnet_format(
+    tools: &Tools,
+    dir: &Path,
+    source: Option<&str>,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Result<FamilyRun, security::Verdict> {
+    if !security::tool_available(tools.dotnet) {
+        return Ok(FamilyRun::unsupported(tool_missing_reason(
+            "dotnet",
+            AnalyzeEcosystem::CSharp,
+            "quality",
+        )));
+    }
+    let env = csharp_quality_env();
+    let outcome = security::run_tool(
+        tools.dotnet,
+        &["format", "--verify-no-changes"],
+        dir,
+        target_dir,
+        &env,
+        deadline,
+        cancel,
+    )
+    .await;
+    let _ = source;
+    match outcome {
+        ToolRun::TimedOut(text) => Err(security::Verdict::TimedOut(text)),
+        ToolRun::Cancelled(text) => Err(security::Verdict::Cancelled(text)),
+        ToolRun::CouldNotStart(error) => Ok(FamilyRun::unsupported(format!(
+            "dotnet format could not start: {error}"
+        ))),
+        ToolRun::Exited(outcome) => {
+            let code = match outcome.stop {
+                Stop::Exited(code) => code,
+                Stop::TimedOut | Stop::Cancelled => {
+                    unreachable!("run_tool maps those stops to separate variants")
+                }
+            };
+            if !matches!(code, Some(0..=2)) {
+                return Ok(FamilyRun::failed(format!(
+                    "dotnet format exited {}: {}",
+                    code.map_or_else(|| "by signal".to_owned(), |code| code.to_string()),
+                    security::first_line(&outcome.tail)
+                )));
+            }
+            let text = if outcome.stdout.trim().is_empty() {
+                outcome.tail.as_str()
+            } else {
+                outcome.stdout.as_str()
+            };
+            let mut findings = Findings::bounded(parse_dotnet_format(text));
+            findings.truncated |= outcome.truncated;
+            if code != Some(0) && findings.count == 0 && !text.trim().is_empty() {
+                findings = Findings::bounded(vec![Finding {
+                    id: "dotnet-format".to_owned(),
+                    title: security::first_line(text).clone(),
+                    severity: Some("warning".to_owned()),
+                    path: None,
+                    line: None,
+                    package: None,
+                    version: None,
+                    latest_version: None,
+                    fixed_version: None,
+                }]);
+            }
+            for item in &mut findings.items {
+                if let Some(path) = item.path.as_mut() {
+                    *path = normalise_path(path, dir);
+                }
+            }
+            Ok(FamilyRun {
+                status: FamilyStatus::Ran,
+                reason: None,
+                findings: Some(findings),
+                structure: None,
+                complexity: None,
+                dependencies: None,
+            })
+        }
+    }
+}
+
+/// `google-java-format --dry-run --set-exit-if-changed`: one file path per file it would change.
+fn parse_google_java_format(text: &str) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cleaned = line
+            .strip_prefix("Would reformat:")
+            .or_else(|| line.strip_prefix("Would reformat "))
+            .unwrap_or(line)
+            .trim();
+        let path = cleaned
+            .split_whitespace()
+            .map(|token| token.trim_matches(|character| character == '"' || character == '\''))
+            .find(|token| token.to_ascii_lowercase().ends_with(".java"))
+            .map(str::to_owned);
+        let title = if path.is_some() {
+            "file is not formatted with google-java-format".to_owned()
+        } else {
+            line.to_owned()
+        };
+        findings.push(Finding {
+            id: "google-java-format".to_owned(),
+            title,
+            severity: Some("warning".to_owned()),
+            path,
+            line: None,
+            package: None,
+            version: None,
+            latest_version: None,
+            fixed_version: None,
+        });
+    }
+    findings
+}
+
+/// `dotnet format --verify-no-changes` diagnostics: `path(line,col): severity RULE: message`, plus
+/// a plain `.cs` path per file when the tool prints only paths.
+fn parse_dotnet_format(text: &str) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((location, rest)) = line.split_once("):")
+            && let Some((path, coords)) = location.rsplit_once('(')
+            && let Ok(line_no) = coords
+                .split(',')
+                .next()
+                .unwrap_or(coords)
+                .trim()
+                .parse::<u32>()
+        {
+            let rest = rest.trim();
+            let (tag, message) = rest
+                .split_once(':')
+                .map_or(("", rest), |(tag, message)| (tag.trim(), message.trim()));
+            let mut words = tag.split_whitespace();
+            let severity = match words.next().unwrap_or("").to_ascii_lowercase().as_str() {
+                "error" => Some("error".to_owned()),
+                "warning" => Some("warning".to_owned()),
+                "info" => Some("low".to_owned()),
+                _ => None,
+            };
+            let rule = words.next().unwrap_or("diagnostic");
+            let title = if message.is_empty() {
+                rest.to_owned()
+            } else {
+                message.to_owned()
+            };
+            findings.push(Finding {
+                id: format!("dotnet-format:{rule}"),
+                title,
+                severity,
+                path: Some(path.trim().to_owned()),
+                line: Some(line_no),
+                package: None,
+                version: None,
+                latest_version: None,
+                fixed_version: None,
+            });
+            continue;
+        }
+        if line.to_ascii_lowercase().ends_with(".cs") && !line.contains(' ') {
+            findings.push(Finding {
+                id: "dotnet-format".to_owned(),
+                title: "file is not formatted with dotnet format".to_owned(),
+                severity: Some("warning".to_owned()),
+                path: Some(line.to_owned()),
+                line: None,
+                package: None,
+                version: None,
+                latest_version: None,
+                fixed_version: None,
+            });
+        }
+    }
+    findings
+}
+
 /// eslint JSON: `[{filePath, messages[].{ruleId, message, line, severity}}]`.
 fn parse_eslint(stdout: &str) -> Result<Vec<Finding>, String> {
     let value: Value = serde_json::from_str(stdout)
@@ -1652,7 +1945,35 @@ mod tests {
         );
         assert_eq!(AnalyzeEcosystem::Html.applicable().len(), 0);
         assert_eq!(AnalyzeEcosystem::Shell.applicable().len(), 0);
-        assert_eq!(AnalyzeEcosystem::Java.applicable(), &[AnalyzeFamily::Hunts]);
+        let java_families = &[
+            AnalyzeFamily::Structure,
+            AnalyzeFamily::Complexity,
+            AnalyzeFamily::Quality,
+            AnalyzeFamily::Hunts,
+        ];
+        assert_eq!(AnalyzeEcosystem::Java.applicable(), java_families);
+        assert_eq!(AnalyzeEcosystem::CSharp.applicable(), java_families);
+    }
+
+    #[test]
+    fn java_and_csharp_format_diagnostics_are_parsed() {
+        let java = parse_google_java_format(
+            "Would reformat: src/main/java/App.java\nsrc/main/java/Other.java\n",
+        );
+        assert_eq!(java.len(), 2);
+        assert_eq!(java[0].id, "google-java-format");
+        assert_eq!(java[0].path.as_deref(), Some("src/main/java/App.java"));
+        assert_eq!(java[1].path.as_deref(), Some("src/main/java/Other.java"));
+
+        let csharp = parse_dotnet_format(
+            "Program.cs(5,9): error WHITESPACE: Fix whitespace formatting.\nsrc/Lib.cs\n",
+        );
+        assert_eq!(csharp.len(), 2);
+        assert_eq!(csharp[0].id, "dotnet-format:WHITESPACE");
+        assert_eq!(csharp[0].path.as_deref(), Some("Program.cs"));
+        assert_eq!(csharp[0].line, Some(5));
+        assert_eq!(csharp[0].severity.as_deref(), Some("error"));
+        assert_eq!(csharp[1].path.as_deref(), Some("src/Lib.cs"));
     }
 
     #[test]

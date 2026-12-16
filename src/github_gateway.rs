@@ -67,6 +67,17 @@ pub const MAX_PAGE: u32 = 10_000;
 pub const MAX_PER_PAGE: u32 = 100;
 /// Largest `expected_checks` floor accepted.
 pub const MAX_EXPECTED_CHECKS: u32 = 1_000;
+/// Largest changed-file list returned by a bounded diff read (`commits_files`, `pulls_files`,
+/// `commits_compare`).
+pub const MAX_DIFF_FILES: usize = 100;
+/// Largest patch text kept for one file by a bounded diff read.
+pub const MAX_PATCH_BYTES: usize = 4_096;
+/// Largest total patch text kept across one bounded diff read.
+pub const MAX_TOTAL_PATCH_BYTES: usize = 128 * 1024;
+/// Largest commit list returned by `pulls_commits_list` or `commits_compare`.
+pub const MAX_COMMITS_LIST: usize = 100;
+/// Largest commit message kept in a bounded commit summary.
+pub const MAX_COMMIT_SUMMARY_BYTES: usize = 4_096;
 
 const MAX_REPO_BYTES: usize = 140;
 const MAX_REF_BYTES: usize = 255;
@@ -138,7 +149,10 @@ pub enum GithubOp {
     /// Read one commit.
     #[serde(rename = "commits_get")]
     CommitsGet,
-    /// Compare two refs or commits.
+    /// List the files changed by a commit with bounded patches.
+    #[serde(rename = "commits_files")]
+    CommitsFiles,
+    /// Compare two refs or commits with a bounded commit and file/patch list.
     #[serde(rename = "commits_compare")]
     CommitsCompare,
     /// Create or update files in one commit on a non-default branch.
@@ -150,12 +164,18 @@ pub enum GithubOp {
     /// Read one pull request.
     #[serde(rename = "pulls_get")]
     PullsGet,
+    /// List the changed files of a pull request with bounded patches.
+    #[serde(rename = "pulls_files")]
+    PullsFiles,
     /// List pull requests.
     #[serde(rename = "pulls_list")]
     PullsList,
-    /// List the files changed by a pull request.
+    /// List the files changed by a pull request (raw GitHub page).
     #[serde(rename = "pulls_list_files")]
     PullsListFiles,
+    /// List the commits in a pull request, paged and bounded.
+    #[serde(rename = "pulls_commits_list")]
+    PullsCommitsList,
     /// Update a pull request's title, body, state or base.
     #[serde(rename = "pulls_update")]
     PullsUpdate,
@@ -207,7 +227,7 @@ pub enum GithubOp {
 }
 
 /// Every [`GithubOp`], in declaration order.
-pub const ALL_OPS: [GithubOp; 39] = [
+pub const ALL_OPS: [GithubOp; 42] = [
     GithubOp::IssuesCreate,
     GithubOp::IssuesGet,
     GithubOp::IssuesList,
@@ -225,12 +245,15 @@ pub const ALL_OPS: [GithubOp; 39] = [
     GithubOp::BranchesCreate,
     GithubOp::BranchesDelete,
     GithubOp::CommitsGet,
+    GithubOp::CommitsFiles,
     GithubOp::CommitsCompare,
     GithubOp::CommitsCreateFileChanges,
     GithubOp::PullsCreate,
     GithubOp::PullsGet,
+    GithubOp::PullsFiles,
     GithubOp::PullsList,
     GithubOp::PullsListFiles,
+    GithubOp::PullsCommitsList,
     GithubOp::PullsUpdate,
     GithubOp::PullsReview,
     GithubOp::PullsComment,
@@ -282,12 +305,15 @@ impl GithubOp {
             Self::BranchesCreate => "branches_create",
             Self::BranchesDelete => "branches_delete",
             Self::CommitsGet => "commits_get",
+            Self::CommitsFiles => "commits_files",
             Self::CommitsCompare => "commits_compare",
             Self::CommitsCreateFileChanges => "commits_create_file_changes",
             Self::PullsCreate => "pulls_create",
             Self::PullsGet => "pulls_get",
+            Self::PullsFiles => "pulls_files",
             Self::PullsList => "pulls_list",
             Self::PullsListFiles => "pulls_list_files",
+            Self::PullsCommitsList => "pulls_commits_list",
             Self::PullsUpdate => "pulls_update",
             Self::PullsReview => "pulls_review",
             Self::PullsComment => "pulls_comment",
@@ -323,10 +349,13 @@ impl GithubOp {
             | Self::BranchesList
             | Self::BranchesGet
             | Self::CommitsGet
+            | Self::CommitsFiles
             | Self::CommitsCompare
             | Self::PullsGet
+            | Self::PullsFiles
             | Self::PullsList
             | Self::PullsListFiles
+            | Self::PullsCommitsList
             | Self::PullsChecks
             | Self::ActionsRunsList
             | Self::ActionsRunsGet
@@ -762,7 +791,7 @@ impl GithubRequest {
                     return Err(bad("branches_create takes sha or base, not both".to_owned()));
                 }
             }
-            GithubOp::CommitsGet => {
+            GithubOp::CommitsGet | GithubOp::CommitsFiles => {
                 required_text("sha", self.sha.as_deref(), MAX_REF_BYTES)?;
             }
             GithubOp::CommitsCompare => {
@@ -783,7 +812,9 @@ impl GithubRequest {
                 required_text("head", self.head.as_deref(), MAX_REF_BYTES)?;
             }
             GithubOp::PullsGet
+            | GithubOp::PullsFiles
             | GithubOp::PullsListFiles
+            | GithubOp::PullsCommitsList
             | GithubOp::PullsChecks
             | GithubOp::PullsMerge => {
                 require_number("pull_number", self.pull_number)?;
@@ -1030,13 +1061,16 @@ pub async fn execute(
         | GithubOp::BranchesGet
         | GithubOp::BranchesCreate
         | GithubOp::BranchesDelete => branches_group(&api, req, repo_meta.as_ref()).await,
-        GithubOp::CommitsGet | GithubOp::CommitsCompare | GithubOp::CommitsCreateFileChanges => {
-            commits_group(&api, req).await
-        }
+        GithubOp::CommitsGet
+        | GithubOp::CommitsFiles
+        | GithubOp::CommitsCompare
+        | GithubOp::CommitsCreateFileChanges => commits_group(&api, req).await,
         GithubOp::PullsCreate
         | GithubOp::PullsGet
+        | GithubOp::PullsFiles
         | GithubOp::PullsList
         | GithubOp::PullsListFiles
+        | GithubOp::PullsCommitsList
         | GithubOp::PullsUpdate
         | GithubOp::PullsReview
         | GithubOp::PullsComment
@@ -1638,6 +1672,23 @@ async fn commits_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
             let path = format!("/repos/{repo}/commits/{}", encode_path(sha));
             api.expect_ok(Method::GET, &path, None).await
         }
+        GithubOp::CommitsFiles => {
+            let sha = need(req.sha.as_deref(), "sha")?;
+            let path = format!("/repos/{repo}/commits/{}", encode_path(sha));
+            let commit = api.expect_ok(Method::GET, &path, None).await?;
+            let (files, truncated, total_files) =
+                project_files(array_field(&commit, "files"), MAX_DIFF_FILES);
+            Ok(json!({
+                "repo": repo,
+                "sha": commit
+                    .get("sha")
+                    .cloned()
+                    .unwrap_or_else(|| json!(sha)),
+                "files": files,
+                "total_files": total_files,
+                "truncated": truncated,
+            }))
+        }
         GithubOp::CommitsCompare => {
             let base = normalize_branch(need(req.base.as_deref(), "base")?);
             let head = normalize_branch(need(req.head.as_deref(), "head")?);
@@ -1646,7 +1697,34 @@ async fn commits_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
                 encode_path(&base),
                 encode_path(&head)
             );
-            api.expect_ok(Method::GET, &path, None).await
+            let compared = api.expect_ok(Method::GET, &path, None).await?;
+            let (files, files_truncated, _) =
+                project_files(array_field(&compared, "files"), MAX_DIFF_FILES);
+            let commit_items = array_field(&compared, "commits");
+            let mut truncated = files_truncated || commit_items.len() > MAX_COMMITS_LIST;
+            let commits: Vec<Value> = commit_items
+                .iter()
+                .take(MAX_COMMITS_LIST)
+                .map(|item| {
+                    let (commit, message_truncated) = project_commit(item);
+                    if message_truncated {
+                        truncated = true;
+                    }
+                    commit
+                })
+                .collect();
+            Ok(json!({
+                "repo": repo,
+                "base": base,
+                "head": head,
+                "status": compared.get("status").cloned().unwrap_or(Value::Null),
+                "ahead_by": compared.get("ahead_by").cloned().unwrap_or(Value::Null),
+                "behind_by": compared.get("behind_by").cloned().unwrap_or(Value::Null),
+                "total_commits": compared.get("total_commits").cloned().unwrap_or(Value::Null),
+                "commits": commits,
+                "files": files,
+                "truncated": truncated,
+            }))
         }
         GithubOp::CommitsCreateFileChanges => {
             let branch = normalize_branch(need(req.branch.as_deref(), "branch")?);
@@ -1813,6 +1891,55 @@ async fn pulls_group(
             api.expect_ok(Method::GET, &format!("/repos/{repo}/pulls/{number}"), None)
                 .await
         }
+        GithubOp::PullsFiles => {
+            let number = need(req.pull_number, "pull_number")?;
+            let per_page = MAX_PER_PAGE;
+            let per_page_usize = usize::try_from(per_page).unwrap_or(usize::MAX);
+            let mut page = 1u32;
+            let mut raw_files: Vec<Value> = Vec::new();
+            let mut truncated = false;
+            loop {
+                let path =
+                    format!("/repos/{repo}/pulls/{number}/files?per_page={per_page}&page={page}");
+                let body = api.expect_ok(Method::GET, &path, None).await?;
+                let Some(batch) = body.as_array() else {
+                    break;
+                };
+                let batch_len = batch.len();
+                let remaining = MAX_DIFF_FILES.saturating_sub(raw_files.len());
+                if batch_len > remaining {
+                    raw_files.extend_from_slice(&batch[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                raw_files.extend_from_slice(batch);
+                if batch_len < per_page_usize {
+                    break;
+                }
+                if raw_files.len() >= MAX_DIFF_FILES {
+                    // The page filled the cap; probe once so `truncated` names whether more exist.
+                    let probe_path = format!(
+                        "/repos/{repo}/pulls/{number}/files?per_page={per_page}&page={}",
+                        page.saturating_add(1)
+                    );
+                    let probe = api.expect_ok(Method::GET, &probe_path, None).await?;
+                    truncated = probe.as_array().is_some_and(|items| !items.is_empty());
+                    break;
+                }
+                page = page.saturating_add(1);
+                if page > MAX_PAGE {
+                    truncated = true;
+                    break;
+                }
+            }
+            let (files, patch_truncated, _) = project_files(&raw_files, MAX_DIFF_FILES);
+            Ok(json!({
+                "repo": repo,
+                "pull_number": number,
+                "files": files,
+                "truncated": truncated || patch_truncated,
+            }))
+        }
         GithubOp::PullsList => {
             let mut pairs: Vec<(&str, String)> = Vec::new();
             if let Some(state) = req.state {
@@ -1834,6 +1961,39 @@ async fn pulls_group(
             push_paging(&mut pairs, req);
             let path = format!("/repos/{repo}/pulls/{number}/files{}", query_string(&pairs));
             api.expect_ok(Method::GET, &path, None).await
+        }
+        GithubOp::PullsCommitsList => {
+            let number = need(req.pull_number, "pull_number")?;
+            let per_page = req.per_page.unwrap_or(MAX_PER_PAGE);
+            let page = req.page.unwrap_or(1);
+            let path =
+                format!("/repos/{repo}/pulls/{number}/commits?per_page={per_page}&page={page}");
+            let body = api.expect_ok(Method::GET, &path, None).await?;
+            let items: &[Value] = body.as_array().map_or(&[], Vec::as_slice);
+            let mut truncated = items.len() > MAX_COMMITS_LIST;
+            let commits: Vec<Value> = items
+                .iter()
+                .take(MAX_COMMITS_LIST)
+                .map(|item| {
+                    let (commit, message_truncated) = project_commit(item);
+                    if message_truncated {
+                        truncated = true;
+                    }
+                    commit
+                })
+                .collect();
+            let per_page_usize = usize::try_from(per_page).unwrap_or(usize::MAX);
+            let next = (items.len() >= per_page_usize && page < MAX_PAGE)
+                .then_some(page.saturating_add(1));
+            Ok(json!({
+                "repo": repo,
+                "pull_number": number,
+                "commits": commits,
+                "page": page,
+                "per_page": per_page,
+                "next": next,
+                "truncated": truncated,
+            }))
         }
         GithubOp::PullsUpdate => {
             let number = need(req.pull_number, "pull_number")?;
@@ -2242,6 +2402,108 @@ pub fn evaluate_checks(
         "running_required": running_required,
         "unsatisfied_required": unsatisfied_required,
     })
+}
+
+/// Clip `text` to at most `max` bytes on a UTF-8 character boundary.
+fn clip_text(text: &str, max: usize) -> (String, bool) {
+    if text.len() <= max {
+        return (text.to_owned(), false);
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_owned(), true)
+}
+
+/// Borrow a JSON array field, or an empty slice when the field is absent or not an array.
+fn array_field<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Project one GitHub changed-file entry into a bounded file summary and consume its patch
+/// budget. Returns the entry and whether its patch was clipped.
+fn project_file(item: &Value, budget: &mut usize) -> (Value, bool) {
+    let mut patch = Value::Null;
+    let mut patch_truncated = false;
+    if let Some(text) = item.get("patch").and_then(Value::as_str) {
+        let cap = MAX_PATCH_BYTES.min(*budget);
+        let (kept, clipped) = clip_text(text, cap);
+        *budget = (*budget).saturating_sub(kept.len());
+        patch_truncated = clipped;
+        patch = Value::String(kept);
+    }
+    (
+        json!({
+            "filename": item.get("filename").cloned().unwrap_or(Value::Null),
+            "status": item.get("status").cloned().unwrap_or(Value::Null),
+            "additions": item.get("additions").cloned().unwrap_or(Value::Null),
+            "deletions": item.get("deletions").cloned().unwrap_or(Value::Null),
+            "changes": item.get("changes").cloned().unwrap_or(Value::Null),
+            "previous_filename": item
+                .get("previous_filename")
+                .cloned()
+                .unwrap_or(Value::Null),
+            "patch": patch,
+            "patch_truncated": patch_truncated,
+        }),
+        patch_truncated,
+    )
+}
+
+/// Project a changed-file array: cap the list and per-file/total patch bytes.
+/// Returns `(files, truncated, total_files_reported_by_github)`.
+fn project_files(items: &[Value], max_files: usize) -> (Vec<Value>, bool, usize) {
+    let total = items.len();
+    let mut truncated = total > max_files;
+    let mut budget = MAX_TOTAL_PATCH_BYTES;
+    let mut files = Vec::with_capacity(total.min(max_files));
+    for item in items.iter().take(max_files) {
+        let (entry, patch_truncated) = project_file(item, &mut budget);
+        if patch_truncated {
+            truncated = true;
+        }
+        files.push(entry);
+    }
+    (files, truncated, total)
+}
+
+/// Project one GitHub commit entry into a bounded summary. Returns `(commit, message_truncated)`.
+fn project_commit(item: &Value) -> (Value, bool) {
+    let raw_message = item
+        .get("commit")
+        .and_then(|commit| commit.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (message, truncated) = clip_text(raw_message, MAX_COMMIT_SUMMARY_BYTES);
+    let author = item
+        .get("commit")
+        .and_then(|commit| commit.get("author"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut parents: Vec<Value> = Vec::new();
+    if let Some(items) = item.get("parents").and_then(Value::as_array) {
+        parents.extend(items.iter().filter_map(|parent| parent.get("sha").cloned()));
+    }
+    (
+        json!({
+            "sha": item.get("sha").cloned().unwrap_or(Value::Null),
+            "message": message,
+            "author": author.get("name").cloned().unwrap_or(Value::Null),
+            "author_login": item
+                .get("author")
+                .and_then(|author| author.get("login"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "date": author.get("date").cloned().unwrap_or(Value::Null),
+            "parents": parents,
+            "html_url": item.get("html_url").cloned().unwrap_or(Value::Null),
+        }),
+        truncated,
+    )
 }
 
 fn strip_pull_requests(value: Value) -> Value {

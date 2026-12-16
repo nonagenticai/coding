@@ -8,19 +8,24 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tower::ServiceExt;
 
-use coding::db;
 use coding::domain::JobKind;
 use coding::error::AppError;
+use coding::source_archive::{self, PackFile};
 use coding::store;
 use coding::worker::{self, WorkerSettings};
 use coding::workspace::{EditOp, Tree, TreeFile};
 use coding::workspace_store::{self, NewWorkspaceBase};
+use coding::{AppState, db};
 
 mod support;
 
@@ -156,6 +161,83 @@ fn tree(files: &[(&str, &str)]) -> Tree {
             )
         })
         .collect()
+}
+
+fn app_state(pool: &PgPool) -> AppState {
+    AppState {
+        pool: pool.clone(),
+        default_tenant: None,
+        source_repos: Vec::new(),
+        output_repos: Vec::new(),
+        github_app: None,
+        create_orgs: Vec::new(),
+        github_admin_repos: Vec::new(),
+    }
+}
+
+async fn post_route(state: &AppState, path: &str, body: Value) -> (StatusCode, Value) {
+    let response = coding::app(state.clone())
+        .oneshot(
+            Request::post(path)
+                .header("content-type", "application/json")
+                .header("x-tenant-id", TENANT)
+                .body(Body::from(body.to_string()))
+                .expect("request"),
+        )
+        .await
+        .expect("route");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let document = serde_json::from_slice(&bytes).expect("json body");
+    (status, document)
+}
+
+/// A small multi-language fixture: Rust routes, Python, Gherkin `@verify`, a test and SQL.
+const INTELLIGENCE_FIXTURE: &[(&str, &str)] = &[
+    (
+        "crates/svc/Cargo.toml",
+        "[package]\nname = \"svc\"\n\n[dependencies]\nserde = \"1\"\naxum = \"0.8\"\n",
+    ),
+    (
+        "crates/svc/src/lib.rs",
+        "pub fn run() {\n    helper();\n}\n\nfn helper() {}\n",
+    ),
+    (
+        "crates/svc/src/routes.rs",
+        "pub fn router() -> axum::Router {\n    axum::Router::new().route(\"/api/items\", get(list_items))\n}\n\npub fn list_items() {}\n",
+    ),
+    (
+        "py/svc/pyproject.toml",
+        "[project]\nname = \"py-svc\"\ndependencies = [\"fastapi>=0.1\"]\n",
+    ),
+    (
+        "py/svc/app.py",
+        "import os\nfrom app import helper\n\n@app.get(\"/health\")\ndef health():\n    return helper()\n\ndef helper():\n    return {\"ok\": True}\n",
+    ),
+    (
+        "specs/verify.feature",
+        "Feature: sample\n\n  @verify=CI1.1\n  Scenario: graph works\n    Given a tree\n    When graph runs\n    Then nodes exist\n",
+    ),
+    (
+        "tests/test_graph.py",
+        "def test_ci11_graph():\n    assert True\n",
+    ),
+    (
+        "migrations/0001.sql",
+        "CREATE TABLE items (\n  id uuid PRIMARY KEY,\n  name text NOT NULL\n);\n",
+    ),
+];
+
+fn job_document(mut result: Value) -> Value {
+    let object = result.as_object_mut().expect("job result object");
+    object.remove("status");
+    object.remove("workspaces");
+    result
 }
 
 fn succeeded_stub() -> support::Stub {
@@ -636,6 +718,20 @@ async fn l7_evaluate_detects_new_profiles() {
                 ("main.c", "int main(void) { return 0; }\n"),
             ][..],
         ),
+        (
+            "java",
+            &[
+                ("pom.xml", "<project/>\n"),
+                ("src/main/java/App.java", "public class App {}\n"),
+            ][..],
+        ),
+        (
+            "csharp",
+            &[
+                ("App.csproj", "<Project/>\n"),
+                ("Program.cs", "class Program {}\n"),
+            ][..],
+        ),
     ] {
         let ws_tree = tree(files);
         let base = NewWorkspaceBase {
@@ -939,6 +1035,213 @@ async fn reaper_keeps_multi_source_workspace_refs() {
         workspace_store::exists(&db.pool, TENANT, &workspace.id)
             .await
             .expect("exists")
+    );
+    db.finish().await;
+}
+
+/// The five code-intelligence batch kinds run worker-side with no Pod and return the same
+/// JSON document (schema, caps, deterministic digest) as the matching workspace route for the
+/// same tree. Inline and uploaded sources yield the same graph document too.
+#[allow(clippy::too_many_lines)] // reason: one equivalence journey across all five kinds and source forms.
+#[tokio::test]
+async fn intelligence_batch_jobs_match_the_workspace_routes() {
+    let db = TestDb::new().await;
+    let ws_tree = tree(INTELLIGENCE_FIXTURE);
+    let workspace = workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        NewWorkspaceBase {
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
+        },
+        &ws_tree,
+    )
+    .await
+    .expect("create workspace");
+    let state = app_state(&db.pool);
+
+    let graph_options = json!({
+        "analyses": ["cycles", "coupling", "routes", "dead_code", "boundaries"]
+    });
+    let cases = vec![
+        (
+            JobKind::Graph,
+            "/api/workspaces/graph",
+            graph_options,
+            "coding.graph/1",
+        ),
+        (
+            JobKind::Architecture,
+            "/api/workspaces/architecture",
+            json!({}),
+            "coding.architecture/1",
+        ),
+        (
+            JobKind::Diagram,
+            "/api/workspaces/diagrams",
+            json!({
+                "diagrams": [
+                    {"kind": "class"},
+                    {"kind": "component", "formats": ["mermaid", "dot"]},
+                    {"kind": "er"},
+                    {"kind": "sequence"},
+                    {"kind": "package"},
+                    {"kind": "use_case"}
+                ]
+            }),
+            "coding.diagram/1",
+        ),
+        (
+            JobKind::Traceability,
+            "/api/workspaces/traceability",
+            json!({
+                "anchors": [{
+                    "id": "A1",
+                    "kind": "archimate",
+                    "symbols": ["run"],
+                    "routes": ["GET /api/items"],
+                    "verify": ["CI1.1"]
+                }]
+            }),
+            "coding.traceability/1",
+        ),
+        (
+            JobKind::Impact,
+            "/api/workspaces/impact",
+            json!({
+                "paths": ["crates/svc/src/lib.rs"],
+                "include_workspace_diff": false
+            }),
+            "coding.impact/1",
+        ),
+    ];
+
+    let mut expected: Vec<(JobKind, Value, &str, String)> = Vec::new();
+    let mut graph_route: Option<Value> = None;
+    for (kind, route, options, schema) in cases {
+        let mut body = options.clone();
+        body["id"] = json!(workspace.id);
+        let (status, route_doc) = post_route(&state, route, body).await;
+        assert_eq!(status, StatusCode::OK, "{kind:?}: {route_doc}");
+        if kind == JobKind::Graph {
+            graph_route = Some(route_doc.clone());
+        }
+        let job_id = enqueue(
+            &db.pool,
+            kind,
+            json!({
+                "source": {"kind": "workspace", "id": workspace.id},
+                "intelligence": options,
+            }),
+        )
+        .await;
+        expected.push((kind, route_doc, schema, job_id));
+    }
+
+    // The same fixture through an inline source and an uploaded archive gives the same graph.
+    let inline_files: Vec<Value> = INTELLIGENCE_FIXTURE
+        .iter()
+        .map(|(path, text)| json!({"path": path, "text": text}))
+        .collect();
+    let inline_id = enqueue(
+        &db.pool,
+        JobKind::Graph,
+        json!({
+            "source": {"kind": "inline", "files": inline_files},
+            "intelligence": {
+                "analyses": ["cycles", "coupling", "routes", "dead_code", "boundaries"]
+            },
+        }),
+    )
+    .await;
+    let packed: Vec<PackFile> = ws_tree
+        .iter()
+        .map(|(path, file)| PackFile {
+            path: path.clone(),
+            data: file.data.clone(),
+            executable: file.executable,
+            symlink: file.symlink,
+        })
+        .collect();
+    let blob = source_archive::pack(&packed).expect("pack fixture");
+    let sha = source_archive::sha256_hex(&blob);
+    let upload_id = store::create_source(
+        &db.pool,
+        TENANT,
+        &sha,
+        i64::try_from(blob.len()).expect("blob length"),
+        i32::try_from(packed.len()).expect("file count"),
+        &blob,
+    )
+    .await
+    .expect("store upload source");
+    let upload_job = enqueue(
+        &db.pool,
+        JobKind::Graph,
+        json!({
+            "source": {"kind": "upload", "id": upload_id},
+            "intelligence": {
+                "analyses": ["cycles", "coupling", "routes", "dead_code", "boundaries"]
+            },
+        }),
+    )
+    .await;
+
+    let stub = stub(StubInner::default());
+    let sandbox = sandbox_for(&stub).await;
+    let executor = worker::sandbox_executor(
+        sandbox,
+        db.pool.clone(),
+        Some("http://api.test".to_owned()),
+        None,
+    );
+    let (handle, stop) = spawn_worker(&db.pool, executor);
+    for (kind, route_doc, schema, job_id) in &expected {
+        let (status, result) = wait_terminal(&db.pool, job_id, Duration::from_secs(15)).await;
+        assert_eq!(status, "succeeded", "{kind:?}: {result:?}");
+        let result = result.expect("result");
+        assert_eq!(result["status"], "succeeded", "{kind:?}");
+        assert_eq!(result["workspaces"][0]["id"], workspace.id, "{kind:?}");
+        assert_eq!(result["workspaces"][0]["revision"], 1, "{kind:?}");
+        let document = job_document(result);
+        assert_eq!(
+            &document, route_doc,
+            "{kind:?} job document differs from its workspace route"
+        );
+        if *kind == JobKind::Graph {
+            assert_eq!(document["graph"]["schema"], *schema);
+            assert!(
+                !document["graph"]["digest"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .is_empty(),
+                "{document}"
+            );
+            assert!(document["analyses"].is_object(), "{document}");
+        } else {
+            assert_eq!(document["schema"], *schema);
+            assert!(
+                !document["digest"].as_str().unwrap_or_default().is_empty(),
+                "{document}"
+            );
+        }
+    }
+    let graph_route = graph_route.expect("graph route response");
+    for job_id in [inline_id, upload_job] {
+        let (status, result) = wait_terminal(&db.pool, &job_id, Duration::from_secs(15)).await;
+        assert_eq!(status, "succeeded", "{result:?}");
+        let result = result.expect("result");
+        assert!(result.get("workspaces").is_none(), "{result}");
+        assert_eq!(job_document(result), graph_route);
+    }
+    let _ = stop.send(());
+    handle.await.expect("worker").expect("loop");
+    assert!(
+        stub.inner.lock().expect("stub lock").created.is_empty(),
+        "code-intelligence batch kinds must never create a Pod"
     );
     db.finish().await;
 }

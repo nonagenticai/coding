@@ -58,6 +58,9 @@ const SKIP_DIRS: &[&str] = &[
     "__pycache__",
     "dist",
     "build",
+    "bin",
+    "obj",
+    ".gradle",
 ];
 
 /// What running one mutating unit produced.
@@ -267,6 +270,17 @@ pub async fn run_unit(
             args.extend(c_source_files(dir));
             (FORMAT_CHECK, tools.clang_format, args, c_env())
         }
+        (crate::domain::JobKind::Format, MutateEcosystem::Java) => {
+            let mut args = vec!["--replace".to_owned()];
+            args.extend(crate::runner::java_source_files(dir));
+            (FORMAT_CHECK, tools.google_java_format, args, java_env())
+        }
+        (crate::domain::JobKind::Format, MutateEcosystem::CSharp) => (
+            FORMAT_CHECK,
+            tools.dotnet,
+            vec!["format".to_owned()],
+            csharp_env(),
+        ),
         (crate::domain::JobKind::Lock, MutateEcosystem::Rust) => (
             LOCK_CHECK,
             tools.cargo,
@@ -294,6 +308,20 @@ pub async fn run_unit(
         (crate::domain::JobKind::Lock, MutateEcosystem::C(_)) => {
             return Outcome::Unsupported(
                 "kind lock is not applicable to C/C++ trees: there is no lockfile to resolve"
+                    .to_owned(),
+            );
+        }
+        (crate::domain::JobKind::Lock, MutateEcosystem::Java) => {
+            return Outcome::Unsupported(
+                "kind lock is not applicable to Java trees: Maven and Gradle resolve dependencies \
+                 during the build, with no lockfile mutation this kind can return"
+                    .to_owned(),
+            );
+        }
+        (crate::domain::JobKind::Lock, MutateEcosystem::CSharp) => {
+            return Outcome::Unsupported(
+                "kind lock is not applicable to C# trees: dotnet restore resolves the lockfile \
+                 graph, with no bounded lock mutation command this kind can return"
                     .to_owned(),
             );
         }
@@ -532,7 +560,11 @@ pub async fn run_upgrade(
     let upgrade_ecosystem = match ecosystem {
         MutateEcosystem::Rust => UpgradeEcosystem::Rust,
         MutateEcosystem::Python => UpgradeEcosystem::Python,
-        MutateEcosystem::Js(_) | MutateEcosystem::Go | MutateEcosystem::C(_) => {
+        MutateEcosystem::Js(_)
+        | MutateEcosystem::Go
+        | MutateEcosystem::C(_)
+        | MutateEcosystem::Java
+        | MutateEcosystem::CSharp => {
             return Outcome::Unsupported(format!(
                 "dependency_upgrade apply has no command for this tree: detected {}",
                 describe_tree(dir)
@@ -750,6 +782,8 @@ enum MutateEcosystem {
     Js(JsManager),
     Go,
     C(CBuild),
+    Java,
+    CSharp,
 }
 
 /// The environment every `uv` step runs with: the image's read-only `CPython`, and no downloads.
@@ -790,6 +824,22 @@ fn c_env() -> Vec<(&'static str, &'static str)> {
     vec![("HOME", "/tmp")]
 }
 
+/// The environment `google-java-format` runs with.
+fn java_env() -> Vec<(&'static str, &'static str)> {
+    vec![("HOME", "/tmp"), ("MAVEN_OPTS", "-Duser.home=/tmp")]
+}
+
+/// The environment `dotnet format` runs with: writable `HOME` and `NUGET_PACKAGES` caches under `/tmp`.
+fn csharp_env() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("HOME", "/tmp"),
+        ("DOTNET_CLI_HOME", "/tmp"),
+        ("NUGET_PACKAGES", "/tmp/nuget"),
+        ("DOTNET_CLI_TELEMETRY_OPTOUT", "1"),
+        ("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1"),
+    ]
+}
+
 /// Detect a tree's ecosystem from its manifest markers (never from a lockfile the job creates).
 fn detect_ecosystem(dir: &Path) -> Option<MutateEcosystem> {
     if dir.join("Cargo.toml").is_file() {
@@ -800,8 +850,17 @@ fn detect_ecosystem(dir: &Path) -> Option<MutateEcosystem> {
         Some(MutateEcosystem::Js(detect_js_manager(dir)))
     } else if dir.join("go.mod").is_file() {
         Some(MutateEcosystem::Go)
+    } else if let Some(c_build) = detect_c_build(dir) {
+        Some(MutateEcosystem::C(c_build))
+    } else if dir.join("pom.xml").is_file()
+        || dir.join("build.gradle").is_file()
+        || dir.join("build.gradle.kts").is_file()
+    {
+        Some(MutateEcosystem::Java)
+    } else if crate::domain::Profile::CSharp.has_marker(dir) {
+        Some(MutateEcosystem::CSharp)
     } else {
-        detect_c_build(dir).map(MutateEcosystem::C)
+        None
     }
 }
 
@@ -816,10 +875,16 @@ fn describe_tree(dir: &Path) -> String {
         "go.mod",
         "CMakeLists.txt",
         "Makefile",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
     ] {
         if dir.join(marker).is_file() {
             markers.push(marker);
         }
+    }
+    if crate::domain::Profile::CSharp.has_marker(dir) {
+        markers.push(".sln/.csproj");
     }
     if markers.is_empty() {
         "no supported manifest marker".to_owned()

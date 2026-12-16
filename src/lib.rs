@@ -14,9 +14,12 @@ pub mod github;
 pub mod github_app;
 pub mod github_gateway;
 pub mod intelligence;
+pub mod intelligence_jobs;
 pub mod limits;
 pub mod mcp;
 pub mod parity;
+pub mod parity_behaviour;
+pub mod parity_schema;
 pub mod read;
 pub mod repo_create;
 pub mod routes;
@@ -87,6 +90,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::health::health))
         .routes(routes!(routes::health::api_health))
         .routes(routes!(routes::health::ready))
+        .routes(routes!(routes::capabilities::capabilities))
         .routes(routes!(routes::jobs::create_job))
         .routes(routes!(routes::jobs::job_status))
         .routes(routes!(routes::jobs::get_job))

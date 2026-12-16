@@ -368,6 +368,7 @@ fn hook_decision(input: &str) -> String {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn stdio_jsonrpc_and_tools_list() {
     let (_mock, url) = spawn_mock().await;
     let journal = temp_journal("stdio");
@@ -421,6 +422,7 @@ async fn stdio_jsonrpc_and_tools_list() {
         "run_format",
         "run_lint",
         "run_lock",
+        "run_parity",
         "run_report",
         "run_scan",
         "run_test",
@@ -448,7 +450,27 @@ async fn stdio_jsonrpc_and_tools_list() {
     .map(str::to_owned)
     .collect();
     assert_eq!(names, expected);
-    assert_eq!(tools.len(), 48);
+    assert_eq!(tools.len(), expected.len());
+    let github_call = tools
+        .iter()
+        .find(|tool| tool["name"] == "github_call")
+        .expect("github_call tool");
+    let ops = github_call["inputSchema"]["properties"]["op"]["enum"]
+        .as_array()
+        .expect("github_call op enum");
+    for op in [
+        "commits_get",
+        "commits_files",
+        "commits_compare",
+        "pulls_get",
+        "pulls_files",
+        "pulls_commits_list",
+    ] {
+        assert!(
+            ops.iter().any(|value| value.as_str() == Some(op)),
+            "github_call op enum is missing {op}"
+        );
+    }
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
     }
@@ -960,7 +982,16 @@ async fn run_helpers_cover_gates_and_reports() {
         )
         .await;
     client
-        .ok("run_test", json!({"workspace": "w", "test_filter": "name"}))
+        .ok(
+            "run_test",
+            json!({
+                "workspace": "w",
+                "test_filter": "name",
+                "coverage": true,
+                "list_tests": true,
+                "race": true
+            }),
+        )
         .await;
     client.ok("run_lint", json!({"workspace": "w"})).await;
     client
@@ -1024,6 +1055,12 @@ async fn run_helpers_cover_gates_and_reports() {
         json!(true)
     );
     assert_eq!(submits[1].body["input"]["options"]["test_filter"], "name");
+    assert_eq!(submits[1].body["input"]["options"]["coverage"], json!(true));
+    assert_eq!(
+        submits[1].body["input"]["options"]["list_tests"],
+        json!(true)
+    );
+    assert_eq!(submits[1].body["input"]["options"]["race"], json!(true));
     assert_eq!(submits[3].body["input"]["profile"], "python");
     let evaluate = &submits[6].body["input"]["evaluate"];
     assert_eq!(evaluate["kind"], "test");
@@ -1036,6 +1073,51 @@ async fn run_helpers_cover_gates_and_reports() {
     );
     assert_eq!(submits[10].body["input"]["source"]["id"], WS);
     assert_eq!(mock.requests("/api/workspaces/status").len(), 0);
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+async fn run_report_and_run_upgrade_refuse_gate_only_option_keys() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 1));
+    let journal = temp_journal("gate-only-options");
+    let mut client = Harness::spawn(&url, &journal, None);
+    client.ok("workspace_open", json!({"alias": "w"})).await;
+    for key in [
+        "coverage",
+        "list_tests",
+        "race",
+        "test_filter",
+        "skip_doc_tests",
+    ] {
+        let value = if key == "test_filter" {
+            json!("name")
+        } else {
+            json!(true)
+        };
+        let mut report_args = serde_json::Map::new();
+        report_args.insert("workspace".to_owned(), json!("w"));
+        report_args.insert("report".to_owned(), json!("sbom"));
+        report_args.insert(key.to_owned(), value.clone());
+        let error = client.err("run_report", Value::Object(report_args)).await;
+        assert_eq!(error["class"], "invalid_argument", "{key}: {error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(key)),
+            "{key}: {error}"
+        );
+        let mut upgrade_args = serde_json::Map::new();
+        upgrade_args.insert("workspace".to_owned(), json!("w"));
+        upgrade_args.insert("apply".to_owned(), json!(false));
+        upgrade_args.insert(key.to_owned(), value);
+        let error = client.err("run_upgrade", Value::Object(upgrade_args)).await;
+        assert_eq!(error["class"], "invalid_argument", "{key}: {error}");
+    }
+    assert!(
+        mock.requests("/api/jobs").is_empty(),
+        "a refused option must not submit a job"
+    );
     let _ = std::fs::remove_file(&journal);
 }
 
@@ -1336,7 +1418,7 @@ async fn deliver_create_repo_and_error_classes() {
         .await;
     assert_eq!(unknown_kind["class"], "invalid_argument");
     let parity = client
-        .err("job_submit", json!({"kind": "parity_schema", "input": {}}))
+        .err("job_submit", json!({"kind": "parity_perf", "input": {}}))
         .await;
     assert_eq!(parity["class"], "unsupported");
     let _ = std::fs::remove_file(&journal);
@@ -1508,6 +1590,77 @@ async fn new_tools_and_complete_surface() {
     assert_eq!(protected["class"], "path_protected", "{protected}");
     assert_eq!(protected["server_code"], "path_protected", "{protected}");
 
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+async fn run_parity_submits_schema_and_behaviour_jobs() {
+    let (mock, url) = spawn_mock().await;
+    let journal = temp_journal("parity");
+    let mut client = Harness::spawn(&url, &journal, None);
+    for (id, kind) in [
+        ("parity-schema-job", "parity_schema"),
+        ("parity-behaviour-job", "parity_behaviour"),
+    ] {
+        mock.push("/api/jobs", 202, job(id, kind, "queued", None));
+        mock.push(
+            "/api/jobs/status",
+            200,
+            job(
+                id,
+                kind,
+                "succeeded",
+                Some(json!({"status": "succeeded", "checks": [], "parity_schema": {"computed": true, "equal": true}})),
+            ),
+        );
+    }
+    client
+        .ok(
+            "run_parity",
+            json!({
+                "kind": "parity_schema",
+                "sources": [
+                    {"name": "target", "profile": "rust", "source": {"kind": "git", "url": "https://github.com/o/t", "ref": "main"}},
+                    {"name": "source-1", "profile": "python", "source": {"kind": "git", "url": "https://github.com/o/s", "ref": "main"}}
+                ],
+                "parity": {"target": "target"},
+                "schema": {"ignore": {"source-1": ["alembic_version"]}}
+            }),
+        )
+        .await;
+    client
+        .ok(
+            "run_parity",
+            json!({
+                "kind": "parity_behaviour",
+                "sources": [
+                    {"name": "target", "profile": "rust", "source": {"kind": "git", "url": "https://github.com/o/t", "ref": "main"}},
+                    {"name": "source-1", "profile": "python", "source": {"kind": "git", "url": "https://github.com/o/s", "ref": "main"}}
+                ],
+                "behaviour": {
+                    "cases": [{"name": "help", "args": ["--help"], "expected_exit": 0}],
+                    "sides": {
+                        "target": {"kind": "cli", "start": ["cargo", "run"]},
+                        "source-1": {"kind": "cli", "start": ["uv", "run", "python"]}
+                    }
+                }
+            }),
+        )
+        .await;
+
+    let submits = mock.requests("/api/jobs");
+    assert_eq!(submits.len(), 2);
+    assert_eq!(submits[0].body["kind"], "parity_schema");
+    assert_eq!(
+        submits[0].body["input"]["parity"]["schema"]["ignore"]["source-1"][0],
+        "alembic_version"
+    );
+    assert_eq!(submits[1].body["kind"], "parity_behaviour");
+    assert_eq!(submits[1].body["input"]["parity"]["target"], "target");
+    assert_eq!(
+        submits[1].body["input"]["parity"]["behaviour"]["cases"][0]["name"],
+        "help"
+    );
     let _ = std::fs::remove_file(&journal);
 }
 

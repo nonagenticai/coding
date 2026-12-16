@@ -229,12 +229,8 @@ pub fn validate_spec(spec: &CommandSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate a command's argv: bounds, bare allowlisted program and its explicit subcommand/flags.
-///
-/// # Errors
-///
-/// A human-readable reason naming the offending element or rule.
-pub fn validate_argv(argv: &[String]) -> Result<(), String> {
+/// Shared argv bounds for the command kind and the parity-side allowlist.
+fn validate_argv_bounds(argv: &[String]) -> Result<(), String> {
     if argv.is_empty() {
         return Err("command.argv must carry at least the program".to_owned());
     }
@@ -268,6 +264,17 @@ pub fn validate_argv(argv: &[String]) -> Result<(), String> {
             "argv[0] {program:?} must be a bare program name from the compiled-in allowlist"
         ));
     }
+    Ok(())
+}
+
+/// Validate a command's argv: bounds, bare allowlisted program and its explicit subcommand/flags.
+///
+/// # Errors
+///
+/// A human-readable reason naming the offending element or rule.
+pub fn validate_argv(argv: &[String]) -> Result<(), String> {
+    validate_argv_bounds(argv)?;
+    let program = argv[0].as_str();
     if !ALLOWED_PROGRAMS.contains(&program) {
         return Err(format!(
             "program {program:?} is not on the compiled-in command allowlist; shells and \
@@ -296,6 +303,469 @@ pub fn validate_argv(argv: &[String]) -> Result<(), String> {
         "sqlx" => validate_sqlx(tokens),
         _ => Err(format!("program {program:?} is not on the allowlist")),
     }
+}
+
+/// Bounded parity-side allowlist for `parity_behaviour` start/migrate/case argv and
+/// `parity_schema`'s compiled-in migration check. It extends the command allowlist with the
+/// service runtimes a ported service needs (Java, Maven, Gradle, .NET, Python ASGI via uvicorn
+/// and `psql` for `schema.sql`) while keeping every path relative and every flag/goal bounded. No
+/// shell is ever allowed.
+///
+/// # Errors
+///
+/// A human-readable reason naming the offending element or rule.
+pub fn validate_side_argv(argv: &[String]) -> Result<(), String> {
+    validate_argv_bounds(argv)?;
+    let program = argv[0].as_str();
+    let tokens = &argv[1..];
+    if matches!(program, "python" | "python3") && python_uvicorn_start(tokens).is_some() {
+        return validate_python_uvicorn(program, tokens);
+    }
+    if ALLOWED_PROGRAMS.contains(&program) {
+        return validate_argv(argv);
+    }
+    if program == "psql" {
+        return validate_psql(tokens);
+    }
+    reject_remote_specs(program, tokens)?;
+    match program {
+        "java" => validate_java(tokens),
+        "mvn" => validate_mvn(tokens),
+        "gradle" => validate_gradle(tokens),
+        "dotnet" => validate_dotnet(tokens),
+        "uvicorn" => validate_uvicorn_args(tokens),
+        _ => Err(format!(
+            "program {program:?} is not on the parity-side allowlist; shells and arbitrary \
+             binaries are refused"
+        )),
+    }
+}
+
+/// Index just past `-m uvicorn` in a Python argv, if that is the module being launched.
+fn python_uvicorn_start(args: &[String]) -> Option<usize> {
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "-m" {
+            return (args.get(index + 1).map(String::as_str) == Some("uvicorn"))
+                .then_some(index + 2);
+        }
+        if matches!(
+            arg,
+            "-u" | "-B" | "-I" | "-q" | "-E" | "-s" | "-S" | "-O" | "-OO"
+        ) {
+            index += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn validate_python_uvicorn(program: &str, args: &[String]) -> Result<(), String> {
+    let Some(start) = python_uvicorn_start(args) else {
+        return Err(format!("{program}: expected -m uvicorn <module:attr>"));
+    };
+    let rest = &args[start..];
+    reject_remote_specs(program, rest)?;
+    validate_uvicorn_args(rest)
+}
+
+fn validate_app_import(program: &str, value: &str) -> Result<(), String> {
+    let Some((module, attr)) = value.split_once(':') else {
+        return Err(format!(
+            "{program}: application {value:?} must be module:attribute"
+        ));
+    };
+    let module_ok = !module.is_empty()
+        && module.len() <= 128
+        && module.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        });
+    let attr_ok = !attr.is_empty()
+        && attr.len() <= 128
+        && attr
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    if module_ok && attr_ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{program}: application {value:?} must be module:attribute with identifier segments"
+        ))
+    }
+}
+
+fn validate_host_value(program: &str, value: &str) -> Result<(), String> {
+    let valid = !value.is_empty()
+        && value.len() <= 255
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '-' | '[' | ']'));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("{program}: host value {value:?} is not allowed"))
+    }
+}
+
+fn validate_uvicorn_args(args: &[String]) -> Result<(), String> {
+    if is_help_or_version(args) {
+        return Ok(());
+    }
+    if args.is_empty() {
+        return Err("uvicorn: expected an application import string (module:attr)".to_owned());
+    }
+    let mut index = 0usize;
+    let mut saw_app = false;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--host" | "--port" | "--log-level" | "--app-dir" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(format!("uvicorn: option {arg:?} requires a value"));
+                };
+                match arg {
+                    "--host" => validate_host_value("uvicorn", value)?,
+                    "--port" => {
+                        if value.parse::<u16>().is_err() {
+                            return Err(format!("uvicorn: port {value:?} must be 1..=65535"));
+                        }
+                    }
+                    "--log-level" => {
+                        if !matches!(
+                            value.as_str(),
+                            "critical" | "error" | "warning" | "info" | "debug" | "trace"
+                        ) {
+                            return Err(format!("uvicorn: log level {value:?} is not allowed"));
+                        }
+                    }
+                    "--app-dir" => validate_relative_path_arg("uvicorn", value)?,
+                    _ => {}
+                }
+                index += 2;
+            }
+            "--no-access-log" => index += 1,
+            option if option.starts_with('-') => {
+                return Err(format!(
+                    "uvicorn: option {option:?} is not on the parity-side allowlist"
+                ));
+            }
+            value => {
+                if saw_app {
+                    return Err(format!("uvicorn: unexpected argument {value:?}"));
+                }
+                validate_app_import("uvicorn", value)?;
+                saw_app = true;
+                index += 1;
+            }
+        }
+    }
+    if !saw_app {
+        return Err("uvicorn: expected an application import string (module:attr)".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_class_name(value: &str) -> Result<(), String> {
+    let valid = !value.is_empty()
+        && value.len() <= 256
+        && value.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$'))
+                && !segment.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "java: main class {value:?} is not a valid class name"
+        ))
+    }
+}
+
+fn validate_java(args: &[String]) -> Result<(), String> {
+    if is_help_or_version(args) || (args.len() == 1 && args[0].as_str() == "-version") {
+        return Ok(());
+    }
+    let Some(first) = args.first() else {
+        return Err(
+            "java: expected -jar <relative.jar>, -cp <relative path> <MainClass> or --version"
+                .to_owned(),
+        );
+    };
+    match first.as_str() {
+        "-jar" => {
+            let Some(jar) = args.get(1) else {
+                return Err("java: -jar requires a relative jar path".to_owned());
+            };
+            validate_relative_path_arg("java", jar)?;
+            if !jar.to_ascii_lowercase().ends_with(".jar") {
+                return Err(format!("java: -jar path {jar:?} must end with .jar"));
+            }
+            Ok(())
+        }
+        "-cp" | "-classpath" => {
+            let Some(classpath) = args.get(1) else {
+                return Err("java: -cp requires a relative classpath".to_owned());
+            };
+            for entry in classpath.split(':') {
+                validate_relative_path_arg("java", entry)?;
+            }
+            let Some(main) = args.get(2) else {
+                return Err("java: -cp requires a main class after the classpath".to_owned());
+            };
+            validate_class_name(main)
+        }
+        other => Err(format!(
+            "java: argument {other:?} is not on the parity-side allowlist; use -jar \
+             <relative.jar>, -cp <relative path> <MainClass> or --version"
+        )),
+    }
+}
+
+const PARITY_MVN_FLAGS: &[&str] = &[
+    "-B",
+    "-q",
+    "-ntp",
+    "--batch-mode",
+    "--quiet",
+    "--no-transfer-progress",
+    "-Dstyle.color=never",
+    "-DskipTests",
+    "-DskipTests=true",
+    "-Dmaven.test.skip=true",
+];
+const PARITY_MVN_GOALS: &[&str] = &[
+    "test",
+    "compile",
+    "package",
+    "verify",
+    "test-compile",
+    "spring-boot:run",
+    "flyway:migrate",
+    "liquibase:update",
+];
+
+fn validate_mvn(args: &[String]) -> Result<(), String> {
+    if is_help_or_version(args) {
+        return Ok(());
+    }
+    if args.is_empty() {
+        return Err("mvn: expected a bounded goal such as test or flyway:migrate".to_owned());
+    }
+    let mut goal = false;
+    for arg in args {
+        let value = arg.as_str();
+        if value.starts_with('-') {
+            if !PARITY_MVN_FLAGS.contains(&value) {
+                return Err(format!(
+                    "mvn: option {value:?} is not on the parity-side allowlist"
+                ));
+            }
+        } else if PARITY_MVN_GOALS.contains(&value) {
+            goal = true;
+        } else {
+            return Err(format!(
+                "mvn: goal {value:?} is not on the parity-side allowlist"
+            ));
+        }
+    }
+    if !goal {
+        return Err("mvn: expected at least one allowlisted goal".to_owned());
+    }
+    Ok(())
+}
+
+const PARITY_GRADLE_FLAGS: &[&str] = &["--no-daemon", "--quiet", "-q", "--console=plain"];
+const PARITY_GRADLE_TASKS: &[&str] = &[
+    "test",
+    "build",
+    "run",
+    "bootRun",
+    "check",
+    "flywayMigrate",
+    "liquibaseUpdate",
+];
+
+fn validate_gradle(args: &[String]) -> Result<(), String> {
+    if is_help_or_version(args) {
+        return Ok(());
+    }
+    if args.is_empty() {
+        return Err("gradle: expected a bounded task such as test or flywayMigrate".to_owned());
+    }
+    let mut task = false;
+    for arg in args {
+        let value = arg.as_str();
+        if value.starts_with('-') {
+            if !PARITY_GRADLE_FLAGS.contains(&value) {
+                return Err(format!(
+                    "gradle: option {value:?} is not on the parity-side allowlist"
+                ));
+            }
+        } else if PARITY_GRADLE_TASKS.contains(&value) {
+            task = true;
+        } else {
+            return Err(format!(
+                "gradle: task {value:?} is not on the parity-side allowlist"
+            ));
+        }
+    }
+    if !task {
+        return Err("gradle: expected at least one allowlisted task".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_dotnet_run(args: &[String]) -> Result<(), String> {
+    let mut index = 0usize;
+    let mut after_separator = false;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if after_separator {
+            index += 1;
+            continue;
+        }
+        match arg {
+            "--" => {
+                after_separator = true;
+                index += 1;
+            }
+            "--no-build" | "--no-restore" => index += 1,
+            "--project" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("dotnet run: --project requires a relative path".to_owned());
+                };
+                validate_relative_path_arg("dotnet", value)?;
+                index += 2;
+            }
+            other => {
+                return Err(format!(
+                    "dotnet run: argument {other:?} is not on the parity-side allowlist"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_dotnet_ef(args: &[String]) -> Result<(), String> {
+    if args.len() < 2 || args[0].as_str() != "database" || args[1].as_str() != "update" {
+        return Err(
+            "dotnet ef: only `ef database update` is on the parity-side allowlist".to_owned(),
+        );
+    }
+    let mut index = 2usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--no-build" => index += 1,
+            option @ ("--project" | "--startup-project") => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(format!("dotnet ef: {option} requires a relative path"));
+                };
+                validate_relative_path_arg("dotnet", value)?;
+                index += 2;
+            }
+            other => {
+                return Err(format!(
+                    "dotnet ef: argument {other:?} is not on the parity-side allowlist"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_dotnet(args: &[String]) -> Result<(), String> {
+    if is_help_or_version(args) {
+        return Ok(());
+    }
+    let Some(first) = args.first() else {
+        return Err(
+            "dotnet: expected run, build, test, ef database update, <relative.dll> or --version"
+                .to_owned(),
+        );
+    };
+    match first.as_str() {
+        "run" => validate_dotnet_run(&args[1..]),
+        "ef" => validate_dotnet_ef(&args[1..]),
+        "build" | "test" => {
+            for arg in &args[1..] {
+                if !matches!(arg.as_str(), "--no-restore" | "--no-build") {
+                    return Err(format!(
+                        "dotnet {first}: argument {arg:?} is not on the parity-side allowlist"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        value => {
+            validate_relative_path_arg("dotnet", value)?;
+            if !value.to_ascii_lowercase().ends_with(".dll") {
+                return Err(format!(
+                    "dotnet: argument {value:?} is not on the parity-side allowlist; use run, \
+                     build, test, ef database update, <relative.dll> or --version"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_psql(args: &[String]) -> Result<(), String> {
+    if is_help_or_version(args) || (args.len() == 1 && args[0].as_str() == "--version") {
+        return Ok(());
+    }
+    let mut index = 0usize;
+    let mut saw_dsn = false;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-X" | "--no-psqlrc" | "-q" | "--quiet" => index += 1,
+            "-v" => {
+                if args.get(index + 1).map(String::as_str) != Some("ON_ERROR_STOP=1") {
+                    return Err("psql: -v only accepts ON_ERROR_STOP=1".to_owned());
+                }
+                index += 2;
+            }
+            "-f" => {
+                let Some(path) = args.get(index + 1) else {
+                    return Err("psql: -f requires a relative .sql path".to_owned());
+                };
+                validate_relative_path_arg("psql", path)?;
+                if !path.to_ascii_lowercase().ends_with(".sql") {
+                    return Err(format!("psql: -f path {path:?} must end with .sql"));
+                }
+                index += 2;
+            }
+            option if option.starts_with('-') => {
+                return Err(format!(
+                    "psql: option {option:?} is not on the parity-side allowlist"
+                ));
+            }
+            dsn => {
+                if saw_dsn {
+                    return Err("psql: expected exactly one database argument".to_owned());
+                }
+                if !(dsn.starts_with("postgres://") || dsn.starts_with("postgresql://"))
+                    || dsn.chars().any(char::is_whitespace)
+                {
+                    return Err("psql: database argument must be a postgres:// DSN".to_owned());
+                }
+                saw_dsn = true;
+                index += 1;
+            }
+        }
+    }
+    if !saw_dsn {
+        return Err("psql: expected a postgres:// database argument".to_owned());
+    }
+    Ok(())
 }
 
 /// Validate a relative `cwd`: inside the source tree, with no way out.

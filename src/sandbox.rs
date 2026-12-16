@@ -94,6 +94,12 @@ pub const GO_ENV: &str = "CODING_RUNNER_GO";
 /// `CODING_RUNNER_C`: whether the pinned runner image carries the C/C++ toolchain (cmake,
 /// ctest, make, clang-format). Off unless set, same refusal as [`JS_ENV`].
 pub const C_ENV: &str = "CODING_RUNNER_C";
+/// `CODING_RUNNER_JAVA`: whether the pinned runner image carries the Java toolchain (JDK, Maven,
+/// Gradle, google-java-format). Off unless set, same refusal as [`JS_ENV`].
+pub const JAVA_ENV: &str = "CODING_RUNNER_JAVA";
+/// `CODING_RUNNER_CSHARP`: whether the pinned runner image carries the .NET SDK (dotnet)
+/// toolchain. Off unless set, same refusal as [`JS_ENV`].
+pub const CSHARP_ENV: &str = "CODING_RUNNER_CSHARP";
 /// `CODING_KATA_RUNTIME_CLASS`: the `RuntimeClass` that puts the Pod on the kata runtime.
 pub const RUNTIME_CLASS_ENV: &str = "CODING_KATA_RUNTIME_CLASS";
 /// `CODING_KATA_RUNTIME_CLASS_LARGE`: the `RuntimeClass` used for the compile kinds (`build`,
@@ -310,6 +316,17 @@ pub enum SandboxError {
          does)"
     )]
     CNotEnabled,
+    /// The job asks for the `java` profile and the pinned runner image has no Java toolchain.
+    #[error(
+        "this worker's runner image does not carry the Java toolchain (set {JAVA_ENV}=1 when it \
+         does)"
+    )]
+    JavaNotEnabled,
+    /// The job asks for the `csharp` profile and the pinned runner image has no .NET SDK.
+    #[error(
+        "this worker's runner image does not carry the .NET SDK (set {CSHARP_ENV}=1 when it does)"
+    )]
+    CSharpNotEnabled,
 }
 
 /// The compilation-cache settings carried into every runner Pod.
@@ -408,6 +425,10 @@ pub struct SandboxConfig {
     pub go: bool,
     /// Whether that image carries the C/C++ toolchain. `false` unless `CODING_RUNNER_C` says so.
     pub c: bool,
+    /// Whether that image carries the Java toolchain. `false` unless `CODING_RUNNER_JAVA` says so.
+    pub java: bool,
+    /// Whether that image carries the .NET SDK. `false` unless `CODING_RUNNER_CSHARP` says so.
+    pub csharp: bool,
     /// The `RuntimeClass` that selects the kata runtime.
     pub runtime_class: String,
     /// The `RuntimeClass` for compile kinds and `lint`, whose VMs must boot with their tier's
@@ -493,6 +514,8 @@ impl SandboxConfig {
         let js = flag_from(get(JS_ENV).as_deref());
         let go = flag_from(get(GO_ENV).as_deref());
         let c = flag_from(get(C_ENV).as_deref());
+        let java = flag_from(get(JAVA_ENV).as_deref());
+        let csharp = flag_from(get(CSHARP_ENV).as_deref());
 
         let api_url = if let Some(url) = get(API_URL_ENV) {
             url
@@ -621,6 +644,8 @@ impl SandboxConfig {
             js,
             go,
             c,
+            java,
+            csharp,
             runtime_class,
             runtime_class_large,
             api_url,
@@ -647,7 +672,9 @@ fn profiles_from(value: Option<&str>) -> Result<Vec<Profile>, SandboxError> {
     {
         let profile = Profile::parse(name).ok_or_else(|| SandboxError::Invalid {
             name: PROFILES_ENV,
-            reason: format!("unknown profile {name:?} (known: rust, python, js, go, c)"),
+            reason: format!(
+                "unknown profile {name:?} (known: rust, python, js, go, c, java, csharp)"
+            ),
         })?;
         if !profiles.contains(&profile) {
             profiles.push(profile);
@@ -1132,6 +1159,10 @@ impl Sandbox {
                 Profile::Js if !self.config.js => return Err(SandboxError::JsNotEnabled),
                 Profile::Go if !self.config.go => return Err(SandboxError::GoNotEnabled),
                 Profile::C if !self.config.c => return Err(SandboxError::CNotEnabled),
+                Profile::Java if !self.config.java => return Err(SandboxError::JavaNotEnabled),
+                Profile::CSharp if !self.config.csharp => {
+                    return Err(SandboxError::CSharpNotEnabled);
+                }
                 _ => {}
             }
         }
@@ -1877,6 +1908,29 @@ mod tests {
                 assert_eq!(requested, "python");
             }
             other => panic!("expected ProfileNotEnabled, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn java_and_csharp_are_refused_before_any_pod_when_the_image_lacks_them() {
+        let mut pairs = base_pairs();
+        pairs.push((PROFILES_ENV, "rust,java,csharp"));
+        let sandbox = Sandbox::new(config_with(&pairs)).expect("client");
+        let spec = serde_json::json!({"input": {"profile": "java"}});
+        match sandbox
+            .create_run("job-1", "tenant", JobKind::Test, &spec)
+            .await
+        {
+            Err(SandboxError::JavaNotEnabled) => {}
+            other => panic!("expected JavaNotEnabled, got {other:?}"),
+        }
+        let spec = serde_json::json!({"input": {"profile": "csharp"}});
+        match sandbox
+            .create_run("job-2", "tenant", JobKind::Test, &spec)
+            .await
+        {
+            Err(SandboxError::CSharpNotEnabled) => {}
+            other => panic!("expected CSharpNotEnabled, got {other:?}"),
         }
     }
 }

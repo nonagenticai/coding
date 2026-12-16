@@ -13,6 +13,9 @@ use std::io::Write;
 
 use serde::Serialize;
 
+use crate::runner::coverage::CoverageReport;
+use crate::runner::discovery::TestListReport;
+
 /// The job's overall verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -534,6 +537,13 @@ pub struct RunnerResult {
     /// caller came for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parity: Option<crate::parity::Report>,
+    /// The computed database-schema comparison, for `parity_schema` only, bounded at construction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parity_schema: Option<crate::parity_schema::Report>,
+    /// The computed behaviour replay report, for `parity_behaviour` only, bounded at construction
+    /// while keeping every case entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parity_behaviour: Option<crate::parity_behaviour::Report>,
     /// The computed `PyPI`→crate map, for `crate_map` only. Each report is bounded at construction
     /// ([`CrateMapReport::bounded`]); [`bounded_line`] still halves the entry lists if a job
     /// carries several reports and overflows.
@@ -550,6 +560,13 @@ pub struct RunnerResult {
     /// Structured test results parsed from the `JUnit` reports of `pytest`/`nextest` steps.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<TestReport>,
+    /// Normalized coverage for a `test` job that set `input.options.coverage`. Present whenever
+    /// coverage was requested, `computed: false` with an `error` when it could not be produced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageReport>,
+    /// Bounded test names for a `test` job that set `input.options.list_tests`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_tests: Option<TestListReport>,
     /// Files a mutating job (`format`, `lock`) changed in the tree, each gzip-compressed and
     /// base64-encoded so the whole result stays inside [`RESULT_LINE_BUDGET`]. Empty for every
     /// other kind, and empty when the changes were stored through the artifact transport.
@@ -593,10 +610,14 @@ impl RunnerResult {
             error: None,
             cache: None,
             parity: None,
+            parity_schema: None,
+            parity_behaviour: None,
             crate_maps: Vec::new(),
             sboms: Vec::new(),
             analysis: Vec::new(),
             tests: Vec::new(),
+            coverage: None,
+            list_tests: None,
             files: Vec::new(),
             files_artifact: None,
             stdout: None,
@@ -710,6 +731,18 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
         report.drop_entries();
         line = serialise(&result)?;
     }
+    if line.len() > RESULT_LINE_BUDGET
+        && let Some(report) = result.parity_schema.as_mut()
+    {
+        report.drop_entries();
+        line = serialise(&result)?;
+    }
+    if line.len() > RESULT_LINE_BUDGET
+        && let Some(report) = result.parity_behaviour.as_mut()
+    {
+        report.drop_entries();
+        line = serialise(&result)?;
+    }
     // Findings are capped per check when built; a job with many checks can still overflow. Halve
     // the item lists (keeping the true counts and `truncated`) until the line fits. The summary
     // that matters to a reader — how many findings — is a number, and numbers survive.
@@ -760,6 +793,29 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
                 report.truncated = true;
                 trimmed = true;
             }
+        }
+        if !trimmed {
+            break;
+        }
+        line = serialise(&result)?;
+    }
+    // Coverage and test-discovery lists cap themselves at construction; halve them if a job
+    // still overflows, keeping the totals/count and marking the list clipped.
+    while line.len() > RESULT_LINE_BUDGET {
+        let mut trimmed = false;
+        if let Some(coverage) = result.coverage.as_mut()
+            && coverage.files.len() > 1
+        {
+            coverage.files.truncate(coverage.files.len() / 2);
+            coverage.files_clipped = true;
+            trimmed = true;
+        }
+        if let Some(list) = result.list_tests.as_mut()
+            && list.names.len() > 1
+        {
+            list.names.truncate(list.names.len() / 2);
+            list.truncated = true;
+            trimmed = true;
         }
         if !trimmed {
             break;

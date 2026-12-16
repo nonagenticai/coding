@@ -1,5 +1,6 @@
 //! Code-structure outline over workspace text: definitions (functions, methods, types, classes)
-//! and imports for Rust, Python, JavaScript/TypeScript, Go and C/C++ files, parsed with tree-sitter.
+//! and imports for Rust, Python, JavaScript/TypeScript, Go, C/C++, Java and C# files, parsed with
+//! tree-sitter.
 //!
 //! This is the navigation half of the agent surface: `search` finds text, `symbols` names the
 //! definitions in a file (or a subtree of a workspace) with line ranges and their one-line
@@ -95,6 +96,8 @@ enum Lang {
     Go,
     C,
     Cpp,
+    Java,
+    CSharp,
 }
 
 impl Lang {
@@ -108,6 +111,8 @@ impl Lang {
             Self::Go => "Go",
             Self::C => "C",
             Self::Cpp => "C++",
+            Self::Java => "Java",
+            Self::CSharp => "C#",
         }
     }
 }
@@ -124,6 +129,8 @@ fn language_for(path: &str) -> Option<Lang> {
         "go" => Lang::Go,
         "c" | "h" => Lang::C,
         "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Lang::Cpp,
+        "java" => Lang::Java,
+        "cs" => Lang::CSharp,
         _ => return None,
     })
 }
@@ -138,6 +145,8 @@ fn ts_language(lang: Lang) -> Language {
         Lang::Go => Language::new(tree_sitter_go::LANGUAGE),
         Lang::C => Language::new(tree_sitter_c::LANGUAGE),
         Lang::Cpp => Language::new(tree_sitter_cpp::LANGUAGE),
+        Lang::Java => Language::new(tree_sitter_java::LANGUAGE),
+        Lang::CSharp => Language::new(tree_sitter_c_sharp::LANGUAGE),
     }
 }
 
@@ -168,10 +177,8 @@ pub fn language_name(path: &str) -> String {
         "css" | "scss" | "sass" | "less" => "CSS".to_owned(),
         "sh" | "bash" | "zsh" | "fish" => "Shell".to_owned(),
         "rb" => "Ruby".to_owned(),
-        "java" => "Java".to_owned(),
         "kt" | "kts" => "Kotlin".to_owned(),
         "php" => "PHP".to_owned(),
-        "cs" => "C#".to_owned(),
         "swift" => "Swift".to_owned(),
         "scala" => "Scala".to_owned(),
         "lua" => "Lua".to_owned(),
@@ -474,13 +481,143 @@ fn walk(node: Node<'_>, ctx: &mut Walk<'_>, parent: Option<&str>) {
             "preproc_include" | "using_declaration" => ctx.push_import(node),
             _ => {}
         },
+        Lang::Java => match kind {
+            "class_declaration" | "record_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "class", parent);
+                next_parent = Some(qualified(parent, &name));
+            }
+            "interface_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "interface", parent);
+                next_parent = Some(qualified(parent, &name));
+            }
+            "enum_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "enum", parent);
+                next_parent = Some(qualified(parent, &name));
+            }
+            "method_declaration"
+            | "constructor_declaration"
+            | "compact_constructor_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                let symbol_kind = if parent.is_some() {
+                    "method"
+                } else {
+                    "function"
+                };
+                ctx.push(node, &name, symbol_kind, parent);
+                skip_children = true;
+            }
+            "field_declaration" | "constant_declaration" => {
+                ctx.push_declarators(node, "field", parent);
+                skip_children = true;
+            }
+            "package_declaration" | "import_declaration" => ctx.push_import(node),
+            _ => {}
+        },
+        Lang::CSharp => match kind {
+            "namespace_declaration" | "file_scoped_namespace_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "namespace", parent);
+                next_parent = Some(qualified(parent, &name));
+            }
+            "class_declaration" | "record_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "class", parent);
+                next_parent = Some(qualified(parent, &name));
+            }
+            "struct_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "struct", parent);
+                next_parent = Some(qualified(parent, &name));
+            }
+            "interface_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "interface", parent);
+                next_parent = Some(qualified(parent, &name));
+            }
+            "enum_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "enum", parent);
+                next_parent = Some(qualified(parent, &name));
+            }
+            "method_declaration"
+            | "constructor_declaration"
+            | "destructor_declaration"
+            | "operator_declaration"
+            | "conversion_operator_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                let symbol_kind = if parent.is_some() {
+                    "method"
+                } else {
+                    "function"
+                };
+                ctx.push(node, &name, symbol_kind, parent);
+                skip_children = true;
+            }
+            "local_function_statement" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "function", parent);
+                skip_children = true;
+            }
+            "property_declaration" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "property", parent);
+                skip_children = true;
+            }
+            "field_declaration" | "event_field_declaration" => {
+                ctx.push_declarators(node, "field", parent);
+                skip_children = true;
+            }
+            "delegate_declaration" => ctx.push_named(node, "delegate", parent),
+            "event_declaration" => ctx.push_named(node, "event", parent),
+            "using_directive" => ctx.push_import(node),
+            _ => {}
+        },
     }
     if skip_children {
         return;
     }
+    let mut sibling_parent = next_parent;
     for index in 0..node.named_child_count() {
-        if let Some(child) = node.named_child(index) {
-            walk(child, ctx, next_parent.as_deref());
+        let Some(child) = node.named_child(index) else {
+            continue;
+        };
+        let child_kind = child.kind();
+        walk(child, ctx, sibling_parent.as_deref());
+        // A C# file-scoped namespace (`namespace X;`) owns every declaration that follows it in
+        // the same scope, even though the grammar puts them beside it rather than inside it.
+        if ctx.lang == Lang::CSharp
+            && child_kind == "file_scoped_namespace_declaration"
+            && let Some(name) = field_text(child, ctx.source, "name")
+        {
+            let base = sibling_parent.take();
+            sibling_parent = Some(qualified(base.as_deref(), &name));
         }
     }
 }
@@ -593,6 +730,20 @@ impl Walk<'_> {
         self.push(node, &name, kind, parent);
     }
 
+    /// Java/C# field and constant declarations name their variables inside a
+    /// `variable_declarator` rather than a `name` field on the declaration itself; a single
+    /// declaration can carry several declarators.
+    fn push_declarators(&mut self, node: Node<'_>, kind: &str, parent: Option<&str>) {
+        let names = declarator_names(node, self.source);
+        if names.is_empty() {
+            self.push_named(node, kind, parent);
+            return;
+        }
+        for name in names {
+            self.push(node, &name, kind, parent);
+        }
+    }
+
     fn push_import(&mut self, node: Node<'_>) {
         if self.imports.len() >= self.max_imports {
             self.truncated = true;
@@ -625,6 +776,36 @@ impl Walk<'_> {
     }
 }
 
+fn declarator_names(node: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    for index in 0..node.named_child_count() {
+        let Some(child) = node.named_child(index) else {
+            continue;
+        };
+        match child.kind() {
+            "variable_declarator" => {
+                if let Some(name) = field_text(child, source, "name") {
+                    names.push(name);
+                }
+            }
+            "variable_declaration" => {
+                for inner in 0..child.named_child_count() {
+                    let Some(declarator) = child.named_child(inner) else {
+                        continue;
+                    };
+                    if declarator.kind() == "variable_declarator"
+                        && let Some(name) = field_text(declarator, source, "name")
+                    {
+                        names.push(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
 fn is_function_node(lang: Lang, kind: &str) -> bool {
     match lang {
         Lang::Rust => kind == "function_item",
@@ -641,6 +822,17 @@ fn is_function_node(lang: Lang, kind: &str) -> bool {
         ),
         Lang::Go => kind == "function_declaration" || kind == "method_declaration",
         Lang::C | Lang::Cpp => kind == "function_definition",
+        Lang::Java => matches!(
+            kind,
+            "method_declaration" | "constructor_declaration" | "compact_constructor_declaration"
+        ),
+        Lang::CSharp => matches!(
+            kind,
+            "method_declaration"
+                | "constructor_declaration"
+                | "destructor_declaration"
+                | "local_function_statement"
+        ),
     }
 }
 
@@ -655,7 +847,9 @@ fn is_branch(lang: Lang, node: Node<'_>, source: &[u8]) -> bool {
                 | Lang::Tsx
                 | Lang::Go
                 | Lang::C
-                | Lang::Cpp,
+                | Lang::Cpp
+                | Lang::Java
+                | Lang::CSharp,
             "binary_expression"
         )
     ) && operator_is_logical(node, source);
@@ -712,6 +906,31 @@ fn is_branch(lang: Lang, node: Node<'_>, source: &[u8]) -> bool {
                 | "while_statement"
                 | "do_statement"
                 | "case_statement"
+                | "catch_clause"
+                | "conditional_expression"
+        ),
+        Lang::Java => matches!(
+            kind,
+            "if_statement"
+                | "for_statement"
+                | "enhanced_for_statement"
+                | "while_statement"
+                | "do_statement"
+                | "switch_expression"
+                | "switch_label"
+                | "catch_clause"
+                | "ternary_expression"
+        ),
+        Lang::CSharp => matches!(
+            kind,
+            "if_statement"
+                | "for_statement"
+                | "while_statement"
+                | "do_statement"
+                | "switch_statement"
+                | "switch_section"
+                | "switch_expression"
+                | "switch_expression_arm"
                 | "catch_clause"
                 | "conditional_expression"
         ),
@@ -772,6 +991,7 @@ fn function_name(lang: Lang, node: Node<'_>, source: &[u8]) -> String {
     "<anonymous>".to_owned()
 }
 
+#[allow(clippy::match_same_arms)]
 fn function_kind(lang: Lang, node: Node<'_>) -> &'static str {
     let parent = node.parent().map(|parent| parent.kind());
     match (lang, node.kind()) {
@@ -785,6 +1005,18 @@ fn function_kind(lang: Lang, node: Node<'_>) -> &'static str {
         {
             "method"
         }
+        (
+            Lang::Java,
+            "method_declaration" | "constructor_declaration" | "compact_constructor_declaration",
+        )
+        | (
+            Lang::CSharp,
+            "method_declaration"
+            | "constructor_declaration"
+            | "destructor_declaration"
+            | "operator_declaration"
+            | "conversion_operator_declaration",
+        ) => "method",
         _ => "function",
     }
 }
@@ -1049,6 +1281,101 @@ mod tests {
     }
 
     #[test]
+    fn java_outline_lists_classes_methods_fields_and_imports() {
+        let source = "package com.example;\nimport java.util.List;\n\npublic class Greeter {\n    private final int count = 1;\n    public Greeter() {}\n    public String greet(String name) {\n        if (name == null || name.isEmpty()) {\n            return \"hi\";\n        }\n        return \"hi \" + name;\n    }\n}\n";
+        let mut outline = Outline::default();
+        parse_file("src/Greeter.java", source, &mut outline);
+        assert_eq!(outline.files_parsed, 1);
+        let names: Vec<(&str, &str, Option<&str>)> = outline
+            .symbols
+            .iter()
+            .map(|symbol| {
+                (
+                    symbol.name.as_str(),
+                    symbol.kind.as_str(),
+                    symbol.parent.as_deref(),
+                )
+            })
+            .collect();
+        assert!(names.contains(&("Greeter", "class", None)), "{names:?}");
+        assert!(
+            names.contains(&("count", "field", Some("Greeter"))),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("greet", "method", Some("Greeter"))),
+            "{names:?}"
+        );
+        let imports = &outline.imports[0].imports;
+        assert!(
+            imports
+                .iter()
+                .any(|line| line.contains("package com.example;")),
+            "{imports:?}"
+        );
+        assert!(
+            imports
+                .iter()
+                .any(|line| line.contains("import java.util.List;")),
+            "{imports:?}"
+        );
+        assert!(supports_path("Greeter.java"));
+    }
+
+    #[test]
+    fn csharp_outline_lists_types_members_and_usings() {
+        let source = "using System;\nusing System.Collections.Generic;\n\nnamespace Demo.App;\n\npublic interface IGreeter {\n    string Greet(string name);\n}\n\npublic enum Kind { A, B }\n\npublic class Greeter : IGreeter {\n    private int count = 1;\n    public string Name { get; set; }\n    public string Greet(string name) {\n        if (name == null || name.Length == 0) {\n            return \"hi\";\n        }\n        return name;\n    }\n}\n";
+        let mut outline = Outline::default();
+        parse_file("src/Greeter.cs", source, &mut outline);
+        assert_eq!(outline.files_parsed, 1);
+        let names: Vec<(&str, &str, Option<&str>)> = outline
+            .symbols
+            .iter()
+            .map(|symbol| {
+                (
+                    symbol.name.as_str(),
+                    symbol.kind.as_str(),
+                    symbol.parent.as_deref(),
+                )
+            })
+            .collect();
+        assert!(
+            names.contains(&("Demo.App", "namespace", None)),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("IGreeter", "interface", Some("Demo.App"))),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("Kind", "enum", Some("Demo.App"))),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("Greeter", "class", Some("Demo.App"))),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("count", "field", Some("Demo.App.Greeter"))),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("Name", "property", Some("Demo.App.Greeter"))),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("Greet", "method", Some("Demo.App.Greeter"))),
+            "{names:?}"
+        );
+        let imports = &outline.imports[0].imports;
+        assert!(
+            imports.iter().any(|line| line.contains("using System;")),
+            "{imports:?}"
+        );
+        assert!(supports_path("Greeter.cs"));
+    }
+
+    #[test]
     fn symbol_and_import_caps_are_aggregate_across_files() {
         use std::fmt::Write as _;
         let mut outline = Outline::default();
@@ -1133,6 +1460,16 @@ mod tests {
                 "a.c",
                 "int f(int x) {\n if (x > 0) { return 1; }\n return 0;\n}\n",
                 "f",
+            ),
+            (
+                "App.java",
+                "class App {\n int f(int x) {\n  if (x > 0) { return 1; }\n  return 0;\n }\n}\n",
+                "f",
+            ),
+            (
+                "App.cs",
+                "class App {\n int F(int x) {\n  if (x > 0) { return 1; }\n  return 0;\n }\n}\n",
+                "F",
             ),
         ] {
             let metrics = function_metrics(path, text, 10);

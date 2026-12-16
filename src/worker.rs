@@ -171,6 +171,15 @@ pub fn sandbox_executor(
                 crate::read::execute(github_app.as_deref(), claim).await
             } else if claim.kind == crate::domain::JobKind::RepoCreate {
                 crate::repo_create::execute(github_app.as_deref(), claim).await
+            } else if matches!(
+                claim.kind,
+                crate::domain::JobKind::Graph
+                    | crate::domain::JobKind::Diagram
+                    | crate::domain::JobKind::Architecture
+                    | crate::domain::JobKind::Traceability
+                    | crate::domain::JobKind::Impact
+            ) {
+                crate::intelligence_jobs::execute(&pool, github_app.as_deref(), claim).await
             } else {
                 execute_sandbox(
                     &sandbox,
@@ -267,7 +276,7 @@ fn revision_conflict(id: &str, current_revision: i64, expected: i64) -> JobError
 }
 
 /// Refuse a stale workspace revision pin before any snapshot upload or Pod creation.
-fn check_revision_pin(
+pub(crate) fn check_revision_pin(
     id: &str,
     current_revision: i64,
     pinned: Option<i64>,
@@ -517,7 +526,8 @@ async fn prepare_evaluate(
 
 /// Detect a workspace tree's toolchain profile for `evaluate` in the documented precedence:
 /// Rust (`Cargo.toml`), Python (`pyproject.toml`), JS (`package.json`/`tsconfig.json`), Go
-/// (`go.mod`), C/C++ (`CMakeLists.txt`/`Makefile`), else Rust (the historical default).
+/// (`go.mod`), C/C++ (`CMakeLists.txt`/`Makefile`), Java (`pom.xml`/`build.gradle(.kts)`), C#
+/// (root `.sln`/`.csproj`), else Rust (the historical default).
 fn detect_profile(tree: &Tree) -> Profile {
     if tree.contains_key("Cargo.toml") {
         Profile::Rust
@@ -529,9 +539,26 @@ fn detect_profile(tree: &Tree) -> Profile {
         Profile::Go
     } else if tree.contains_key("CMakeLists.txt") || tree.contains_key("Makefile") {
         Profile::C
+    } else if tree.contains_key("pom.xml")
+        || tree.contains_key("build.gradle")
+        || tree.contains_key("build.gradle.kts")
+    {
+        Profile::Java
+    } else if tree_has_root_extension(tree, "sln") || tree_has_root_extension(tree, "csproj") {
+        Profile::CSharp
     } else {
         Profile::Rust
     }
+}
+
+/// Whether a workspace tree carries a root file with `extension` (case-insensitive).
+fn tree_has_root_extension(tree: &Tree, extension: &str) -> bool {
+    tree.keys().any(|path| {
+        !path.contains('/')
+            && path
+                .rsplit_once('.')
+                .is_some_and(|(_, found)| found.eq_ignore_ascii_case(extension))
+    })
 }
 
 /// Give one source whatever only the server can supply: an upload's fetch URL, capability token
@@ -634,7 +661,7 @@ async fn workspace_upload_source(
 }
 
 /// Map a workspace-store refusal onto the job error envelope.
-fn app_to_job(error: AppError) -> JobError {
+pub(crate) fn app_to_job(error: AppError) -> JobError {
     match error {
         AppError::Coded {
             code,
@@ -751,7 +778,7 @@ fn is_github_git(source: &Value) -> bool {
 }
 
 /// A spec the server itself cannot satisfy. Permanent: retrying changes nothing.
-fn invalid_spec(message: String) -> JobError {
+pub(crate) fn invalid_spec(message: String) -> JobError {
     JobError {
         code: "invalid_job_spec".to_owned(),
         message,
@@ -1083,7 +1110,9 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::RootsNotEnabled
         | SandboxError::JsNotEnabled
         | SandboxError::GoNotEnabled
-        | SandboxError::CNotEnabled => ("sandbox_not_configured", false),
+        | SandboxError::CNotEnabled
+        | SandboxError::JavaNotEnabled
+        | SandboxError::CSharpNotEnabled => ("sandbox_not_configured", false),
         SandboxError::Manifest(_) | SandboxError::SpecTooLarge { .. } => {
             ("invalid_job_spec", false)
         }
@@ -1758,6 +1787,12 @@ mod tests {
         assert_eq!(detect_profile(&tree(&["go.mod"])), Profile::Go);
         assert_eq!(detect_profile(&tree(&["CMakeLists.txt"])), Profile::C);
         assert_eq!(detect_profile(&tree(&["Makefile"])), Profile::C);
+        assert_eq!(detect_profile(&tree(&["pom.xml"])), Profile::Java);
+        assert_eq!(detect_profile(&tree(&["build.gradle"])), Profile::Java);
+        assert_eq!(detect_profile(&tree(&["build.gradle.kts"])), Profile::Java);
+        assert_eq!(detect_profile(&tree(&["App.csproj"])), Profile::CSharp);
+        assert_eq!(detect_profile(&tree(&["App.sln"])), Profile::CSharp);
+        assert_eq!(detect_profile(&tree(&["src/App.csproj"])), Profile::Rust);
         assert_eq!(detect_profile(&tree(&["README.md"])), Profile::Rust);
         // Precedence is stable for multi-toolchain workspace roots.
         assert_eq!(

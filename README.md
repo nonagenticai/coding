@@ -88,14 +88,27 @@ The tree decides the toolchain; there is no language-specific job kind.
 | profile | detected by | the `check` plan |
 |---|---|---|
 | `rust` | `Cargo.toml` + `Cargo.lock` | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked` |
-| `python` | `pyproject.toml` + `uv.lock` | `uv lock --check`, `uv sync --all-extras --locked`, `ruff check`, `ruff format --check`, `ty check src`, `pytest -v --tb=short` |
+| `python` | `pyproject.toml` | `uv lock --check`, `uv sync --all-extras --locked`, `ruff check`, `ruff format --check`, `ty check src`, `pytest -v --tb=short` |
 | `js` | `package.json` or `tsconfig.json` | lockfile-selected bun/npm/pnpm install, `<pm> run lint`, `<pm> test` (bun emits JUnit), `<pm> run build` |
 | `go` | `go.mod` | `gofmt -l .`, `go vet ./...`, `go test -json ./...` (JSON parsed), `go build ./...` |
 | `c` | `CMakeLists.txt` or `Makefile` | `clang-format --dry-run --Werror`, `cmake` configure/build + `ctest` (JUnit) or `make` + `make test` |
+| `java` | `pom.xml`, `build.gradle` or `build.gradle.kts` | `google-java-format --dry-run --set-exit-if-changed`, `mvn -B -Dstyle.color=never test` (surefire JUnit) or `gradle --no-daemon test` (JUnit); build `mvn -B -DskipTests package` / `gradle --no-daemon assemble` |
+| `csharp` | a root `.sln` or `.csproj` | `dotnet format --verify-no-changes`, `dotnet build`, `dotnet test` (TRX report or console summary) |
+
+Coverage (`options.coverage`) has a compiled-in plan and parser for every profile — Rust
+`cargo llvm-cov`, Python `uv run --with pytest-cov` (injected unpinned so a project pin cannot
+conflict), Go `go test -coverprofile`, JS bun lcov, C `gcovr --xml`, Java JaCoCo XML (Maven
+plugin coordinates or Gradle `gradle --no-daemon --init-script .coding-jacoco.init.gradle test
+jacocoTestReport`, where the runner-owned init script enables the XML report) and C# coverlet
+`XPlat Code Coverage` Cobertura XML. `options.list_tests` is bounded for Rust, Python, Go, C
+(`ctest -N`; a Makefile-only C tree answers `unsupported` at run) and C# (`dotnet test
+--list-tests`); JS and Java answer `unsupported`. `format`
+covers all profiles (Java runs `google-java-format --replace`, C# `dotnet format`); `lock` covers
+Rust, Python, JS and Go.
 
 `--profile auto` (the default) detects the profile from the packed tree; a repository carrying
-several toolchains must choose with `--profile rust|python|js|go|c`, and a tree without any
-recognised marker is a usage error before anything is uploaded. `rust` is the server-side default and the field is
+several toolchains must choose with `--profile rust|python|js|go|c|java|csharp`, and a tree
+without any recognised marker is a usage error before anything is uploaded. `rust` is the server-side default and the field is
 omitted from the request for it, so a Rust job sends exactly the body it sent before profiles
 existed. The runner checks the same marker again against the materialised tree and answers
 `unsupported` (exit 2), never a failing check.
@@ -220,7 +233,7 @@ Rust 1.100.0 (pinned in `rust-toolchain.toml` and both Dockerfiles' `ARG RUST_TO
 | `src/db.rs` | pool + `MIGRATOR` (`migrations/*.sql`, run at startup) |
 | `src/error.rs` | `AppError` renders `{"detail": ...}` like FastAPI |
 | `parity.toml`, `parity/` | parity contract with the Python source(s) |
-| `images/runner/` | the job image: the Rust and Python toolchains + `coding-runner` |
+| `images/runner/` | the job image: the pinned language toolchains (Rust, Python, JS, Go, C/C++, Java, C#) + `coding-runner` |
 | `Dockerfile` | the control-plane image |
 
 ## Run and test

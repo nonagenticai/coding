@@ -101,6 +101,101 @@ async fn openapi_documents_the_job_contract() {
 }
 
 #[tokio::test]
+async fn capabilities_route_is_static_and_in_openapi() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let resp = app(state())
+        .oneshot(
+            Request::get("/api/capabilities")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(doc["service"], "coding");
+    let profiles = doc["profiles"].as_array().expect("profiles array");
+    assert_ne!(profiles.len(), 0);
+    let rust = profiles
+        .iter()
+        .find(|profile| profile["name"] == "rust")
+        .expect("rust profile");
+    assert_eq!(rust["coverage"], true);
+    assert_eq!(rust["test_discovery"], true);
+    assert!(rust["coverage_formats"].is_array());
+    assert!(rust["markers"].is_array());
+    assert!(rust["job_kinds"].is_array());
+    assert!(rust["test_types"].is_array());
+    let js = profiles
+        .iter()
+        .find(|profile| profile["name"] == "js")
+        .expect("js profile");
+    assert_eq!(js["coverage"], true);
+    assert_eq!(js["test_discovery"], false);
+    let unsupported = doc["unsupported_kinds"]
+        .as_array()
+        .expect("unsupported kinds");
+    assert!(
+        unsupported
+            .iter()
+            .any(|kind| kind.as_str() == Some("parity_perf")),
+        "parity_perf remains refused: {unsupported:?}"
+    );
+    for implemented in ["parity_schema", "parity_behaviour"] {
+        assert!(
+            !unsupported
+                .iter()
+                .any(|kind| kind.as_str() == Some(implemented)),
+            "{implemented} is implemented and must not be unsupported"
+        );
+        assert!(
+            doc["job_kinds"].as_array().is_some_and(|kinds| kinds
+                .iter()
+                .any(|kind| kind["name"] == implemented && kind["execution"] == "pod")),
+            "{implemented} must be listed as a pod job kind"
+        );
+    }
+    let java = profiles
+        .iter()
+        .find(|profile| profile["name"] == "java")
+        .expect("java profile");
+    assert_eq!(java["coverage"], true);
+    assert_eq!(java["coverage_formats"], serde_json::json!(["jacoco-xml"]));
+    assert_eq!(java["test_discovery"], false);
+    let csharp = profiles
+        .iter()
+        .find(|profile| profile["name"] == "csharp")
+        .expect("csharp profile");
+    assert_eq!(csharp["coverage"], true);
+    assert_eq!(
+        csharp["coverage_formats"],
+        serde_json::json!(["cobertura-xml"])
+    );
+    assert_eq!(csharp["test_discovery"], true);
+    assert!(
+        doc["job_kinds"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind["name"] == "test"))
+    );
+    let runner = &doc["runner_capabilities"];
+    assert_eq!(runner["coverage"], true);
+    assert_eq!(runner["list_tests"], true);
+    assert_eq!(runner["race"], true);
+    assert_eq!(runner["java"], true);
+    assert_eq!(runner["csharp"], true);
+    assert!(runner["profiles"].is_array());
+    assert!(
+        serde_json::to_value(openapi()).unwrap()["paths"]["/api/capabilities"]["get"].is_object(),
+        "GET /api/capabilities must be in the OpenAPI document"
+    );
+}
+
+#[tokio::test]
 async fn docs_openapi_json_serves_the_same_document() {
     let expected = serde_json::to_value(openapi()).unwrap();
     let mut bodies = Vec::new();
@@ -1220,10 +1315,18 @@ fn openapi_documents_the_github_gateway() {
     );
     let github_op_schema = serde_json::to_string(&spec["components"]["schemas"]["GithubOp"])
         .expect("serialize GithubOp schema");
-    assert!(
-        github_op_schema.contains("pulls_list_files"),
-        "GithubOp schema is missing pulls_list_files"
-    );
+    for op in [
+        "pulls_list_files",
+        "commits_files",
+        "pulls_files",
+        "pulls_commits_list",
+        "commits_compare",
+    ] {
+        assert!(
+            github_op_schema.contains(op),
+            "GithubOp schema is missing {op}"
+        );
+    }
 }
 
 #[tokio::test]

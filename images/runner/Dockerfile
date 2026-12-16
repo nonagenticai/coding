@@ -7,29 +7,41 @@
 #   /tmp/cargo   CARGO_HOME                            (must be writable for the registry cache)
 #   /tmp/uv-cache  uv's cache                          (set by coding-runner for Python steps)
 #
-# Five profiles share this image, chosen per job by `coding-runner`:
+# Seven profiles share this image, chosen per job by `coding-runner`:
 #   rust    cargo fmt / clippy / build / test (the Rust toolchain below)
 #   python  uv lock / sync, ruff, ty, pytest  (uv + one CPython, installed read-only below)
 #   js      bun, npm or pnpm (lockfile-selected) + the pinned Node.js runtime
 #   go      gofmt / go vet / go build / go test (the pinned Go toolchain)
 #   c       cmake / ctest or make + clang-format (C/C++)
+#   java    Maven or Gradle + google-java-format (the pinned JDK toolchain)
+#   csharp  dotnet build / test / format (the pinned .NET SDK)
 #
 # No docker, no container runtime, no cluster client: this image only runs cargo, rustfmt,
-# clippy, uv, ruff, ty, pytest, node/npm/pnpm/bun, go/gofmt, cmake/ctest/make/clang-format and git
-# on behalf of one job. Its own dependencies are installed from Debian, rustup, pinned official
-# images and pinned release packages; the job's dependencies come from their public registries
-# over the sandbox's HTTPS egress.
+# clippy, uv, ruff, ty, pytest, node/npm/pnpm/bun, go/gofmt, cmake/ctest/make/clang-format,
+# java/mvn/gradle/google-java-format, dotnet and git on behalf of one job. Its own dependencies
+# are installed from Debian, rustup, pinned official images and pinned release packages; the
+# job's dependencies come from their public registries over the sandbox's HTTPS egress.
 #
 # RUST_TOOLCHAIN must equal rust-toolchain.toml and the control-plane Dockerfile.
 ARG RUST_TOOLCHAIN=1.100.0
-# Pinned language toolchains for the js, go and c profiles.
+# Pinned language toolchains for the js, go, c, java and csharp profiles.
 ARG NODE_VERSION=22.12.0
 ARG PNPM_VERSION=9.15.3
 ARG BUN_VERSION=1.1.38
 ARG GO_VERSION=1.23.4
+ARG JAVA_VERSION=21.0.5_11
+ARG MAVEN_VERSION=3.9.9
+ARG GRADLE_VERSION=8.10.2
+ARG DOTNET_VERSION=8.0.404
+ARG GOOGLE_JAVA_FORMAT_VERSION=1.22.0
+ARG GOOGLE_JAVA_FORMAT_SHA256=16b2a1ee938686c8b1d88abf19eb83dfd0d623cee9de6fc6d09980214f816d3f
+ARG CARGO_LLVM_COV_VERSION=0.6.19
+ARG GCOVR_VERSION=8.2
+ARG PYTEST_COV_VERSION=7.0.0
 
 FROM debian:12-slim AS build
 ARG RUST_TOOLCHAIN
+ARG CARGO_LLVM_COV_VERSION
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # build-essential/ca-certificates/cmake/perl/pkg-config: linking the control plane's deps
 # (aws-lc-sys). git: `[patch.crates-io]` in Cargo.toml pins sqlx-sqlite to a git rev, so the
@@ -42,6 +54,7 @@ RUN apt-get update \
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
+    && rustup component add llvm-tools-preview --toolchain "${RUST_TOOLCHAIN}" \
     && rustc --version
 
 WORKDIR /src
@@ -67,6 +80,14 @@ RUN --mount=type=cache,target=/opt/cargo/registry \
     cargo install sqlx-cli --version "${SQLX_CLI_VERSION}" \
         --no-default-features --features postgres,rustls --root /out/sqlx \
     && install -D -m 0755 /out/sqlx/bin/sqlx /out/sqlx-bin
+
+# cargo-llvm-cov: the Rust coverage plan (`cargo llvm-cov nextest --lcov`). Pinned and installed
+# beside the toolchain whose llvm-tools-preview component it drives.
+RUN --mount=type=cache,target=/opt/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo install cargo-llvm-cov --version "${CARGO_LLVM_COV_VERSION}" --locked \
+        --root /out/llvm-cov \
+    && install -D -m 0755 /out/llvm-cov/bin/cargo-llvm-cov /out/cargo-llvm-cov-bin
 
 # sccache: the client side of the compilation cache. A static musl binary, fetched and
 # sha256-verified from the release's own asset exactly as `.github/workflows/rust-library.yml`
@@ -210,6 +231,29 @@ FROM oven/bun:${BUN_VERSION} AS bun
 # Go toolchain (go and gofmt), pinned by version tag.
 FROM golang:${GO_VERSION}-bookworm AS go
 
+# Java toolchain: pinned JDK, Maven, Gradle and google-java-format.
+FROM eclipse-temurin:${JAVA_VERSION}-jdk-jammy AS jdk
+FROM maven:${MAVEN_VERSION}-eclipse-temurin-21 AS maven
+FROM gradle:${GRADLE_VERSION}-jdk21 AS gradle
+
+# google-java-format, pinned by Maven Central release asset (all-deps jar) + sha256.
+FROM debian:12-slim AS google-java-format
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG GOOGLE_JAVA_FORMAT_VERSION
+ARG GOOGLE_JAVA_FORMAT_SHA256
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+        -o /tmp/google-java-format.jar \
+        "https://github.com/google/google-java-format/releases/download/v${GOOGLE_JAVA_FORMAT_VERSION}/google-java-format-${GOOGLE_JAVA_FORMAT_VERSION}-all-deps.jar" \
+    && echo "${GOOGLE_JAVA_FORMAT_SHA256}  /tmp/google-java-format.jar" | sha256sum -c - \
+    && install -D -m 0644 /tmp/google-java-format.jar /out/google-java-format.jar
+
+# .NET SDK (dotnet build/test/format), pinned by version tag.
+FROM mcr.microsoft.com/dotnet/sdk:${DOTNET_VERSION} AS dotnet
+
 # The runtime stage is `postgres:19` because the runner starts a throwaway Postgres 19 from it
 # (src/runner/postgres.rs). It has to be THIS base: those binaries are built for the image's
 # own Debian (trixie, ICU 76), and copying them onto a bookworm base fails on missing shared
@@ -217,6 +261,8 @@ FROM golang:${GO_VERSION}-bookworm AS go
 # built against an older glibc, which runs forward without complaint.
 FROM postgres:19
 ARG RUST_TOOLCHAIN
+ARG GCOVR_VERSION
+ARG PYTEST_COV_VERSION
 # build-essential/libssl: linking a target repo's native dependencies (aws-lc-sys, ring, …).
 # git: cloning the job's source. ca-certificates: crates.io + git over TLS.
 # redis-server: the throwaway Redis the runner starts for a test step (src/runner/redis.rs);
@@ -237,7 +283,10 @@ ENV RUSTUP_HOME=/opt/rustup \
     CARGO_NET_GIT_FETCH_WITH_CLI=true \
     GOTOOLCHAIN=local \
     RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN} \
-    PATH=/opt/cargo/bin:/usr/local/bin:/usr/local/go/bin:/usr/lib/postgresql/19/bin:/usr/bin:/bin
+    JAVA_HOME=/opt/java/openjdk \
+    DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 \
+    PATH=/opt/cargo/bin:/usr/local/bin:/usr/local/go/bin:/opt/java/openjdk/bin:/opt/maven/bin:/opt/gradle/bin:/usr/lib/postgresql/19/bin:/usr/bin:/bin
 
 COPY --from=build /opt/rustup /opt/rustup
 # Runtime CARGO_HOME is /tmp/cargo, so the build stage's registry cache is dead weight here; the
@@ -245,6 +294,7 @@ COPY --from=build /opt/rustup /opt/rustup
 COPY --from=build /opt/cargo/bin /opt/cargo/bin
 COPY --from=build /out/coding-runner /usr/local/bin/coding-runner
 COPY --from=build /out/sqlx-bin /usr/local/bin/sqlx
+COPY --from=build /out/cargo-llvm-cov-bin /usr/local/bin/cargo-llvm-cov
 # The compilation cache's client. Its endpoint and credentials arrive per job, never from here.
 COPY --from=sccache /out/sccache /usr/local/bin/sccache
 COPY --from=nextest /out/cargo-nextest /usr/local/bin/cargo-nextest
@@ -263,6 +313,19 @@ RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 # Go toolchain for the go profile (go + gofmt).
 COPY --from=go /usr/local/go /usr/local/go
+# Java toolchain for the java profile: JDK, Maven, Gradle and google-java-format.
+COPY --from=jdk /opt/java/openjdk /opt/java/openjdk
+COPY --from=maven /usr/share/maven /opt/maven
+COPY --from=gradle /opt/gradle /opt/gradle
+COPY --from=google-java-format /out/google-java-format.jar /opt/google-java-format/google-java-format.jar
+RUN printf '%s\n' \
+      '#!/bin/sh' \
+      'exec /opt/java/openjdk/bin/java --add-exports jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED --add-exports jdk.compiler/com.sun.tools.javac.file=ALL-UNNAMED --add-exports jdk.compiler/com.sun.tools.javac.parser=ALL-UNNAMED --add-exports jdk.compiler/com.sun.tools.javac.tree=ALL-UNNAMED --add-exports jdk.compiler/com.sun.tools.javac.util=ALL-UNNAMED -jar /opt/google-java-format/google-java-format.jar "$@"' \
+      > /usr/local/bin/google-java-format \
+    && chmod 0755 /usr/local/bin/google-java-format
+# .NET SDK for the csharp profile (dotnet build/test/format).
+COPY --from=dotnet /usr/share/dotnet /usr/share/dotnet
+RUN ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet
 
 # The Python profile's toolchain: uv (the public archetype's version) and the CPythons it manages.
 # 3.14 is the runner's own (the analyzers and the audit venv run under it); 3.12 serves a target
@@ -291,9 +354,11 @@ RUN uv python install 3.14 \
 ENV UV_TOOL_DIR=/opt/uv/tools
 RUN uv tool install --python 3.14 ruff==0.17.6 \
     && uv tool install --python 3.14 pip-audit==2.10.1 \
-    && uv tool install --python 3.14 pytest==8.3.0 \
+    && uv tool install --python 3.14 --with pytest-cov==${PYTEST_COV_VERSION} pytest==8.3.0 \
+    && uv tool install --python 3.14 gcovr==${GCOVR_VERSION} \
     && ln -sf /opt/uv/tools/ruff/bin/ruff /usr/local/bin/ruff \
-    && ln -sf /opt/uv/tools/pytest/bin/pytest /usr/local/bin/pytest
+    && ln -sf /opt/uv/tools/pytest/bin/pytest /usr/local/bin/pytest \
+    && ln -sf /opt/uv/tools/gcovr/bin/gcovr /usr/local/bin/gcovr
 # semgrep 1.188.0 requires Python >=3.10; installed under its own uv-managed 3.13 so it cannot
 # disturb the 3.14 environment ruff/pip-audit use. The ruleset is the pinned copy above.
 RUN uv python install 3.13 \
@@ -315,15 +380,24 @@ RUN /opt/cargo/bin/rustc --version \
     && bun --version \
     && go version \
     && test -x /usr/local/go/bin/gofmt \
+    && java -version \
+    && mvn --version \
+    && gradle --version \
+    && google-java-format --version \
+    && dotnet --version \
     && cmake --version \
     && ctest --version \
     && clang-format --version \
     && /opt/cargo/bin/cargo fmt --version \
     && /opt/cargo/bin/cargo clippy --version \
+    && /opt/cargo/bin/cargo llvm-cov --version \
+    && rustup component list --installed | grep -q '^llvm-tools' \
     && uv --version \
     && python --version \
     && python3 --version \
     && pytest --version \
+    && /opt/uv/tools/pytest/bin/python -c 'import pytest_cov' \
+    && gcovr --version \
     && ruff --version \
     && make --version \
     && sqlx --version \

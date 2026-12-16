@@ -37,9 +37,10 @@ route inspected in that tree; every claim about the Rust side cites this reposit
   rewrite/development capabilities are advertised in the create schema and named in process
   acceptance prose, not executed by a flow.
 - Therefore the useful parity target is **job-shaped capability**, not the ~430 old routes. The
-  gap that matters is inside the job contract: three job kinds the create schema accepts are
-  unimplemented stubs, two request fields are silently discarded, and three kinds are thinner than
-  the Python capability they were named after.
+  job-contract gaps identified in the 2026-12-14 audit (parity kinds, workspace fields,
+  dependency-upgrade apply, `github_op` options) have since been closed; the parity kinds,
+  workspace source, dependency-upgrade apply and `github_op` delivery options are implemented and
+  recorded in the backlog status below.
 - The large Python route families (gateway graph/cache/grammars/metrics, analysis tree-sitter
   engine, testing orchestration, realtime WS, AI insights) have **no consumer and no live
   successor**. Porting them would rebuild a retired product; the recommendation is to drop them,
@@ -60,8 +61,8 @@ From `conveyor@origin/main`:
 - Input schema: `CodingJobCreateIn` in `external.rs` mirrors `coding/src/domain.rs`
   (`JobInput`, `Source`, `NamedSource`, `OutputSpec`, `ParitySpec`, `ReadSpec`) field for field.
   `CodingJobKind` lists **15 of the 17** kinds: it has no `sbom` or `image_scan` variant. Its
-  `parity` input is typed only for `parity_openapi`; `parity_schema`, `parity_behaviour` and
-  `parity_perf` are bare enum values with no input shape.
+  `parity` input carries the `OpenAPI` shape; this service now also types `parity.schema` and
+  `parity.behaviour`, while `parity_perf` remains refused at create with no input shape.
 - Rewrite process definitions name coding capabilities in acceptance prose only:
   - `seed/processes/types/rewrite_slice.yaml` — `workspace_imported`,
     `workspace_test_run_green` ("the unified workspace run — pytest against the sources and
@@ -69,8 +70,9 @@ From `conveyor@origin/main`:
   - `seed/processes/types/rewrite_parity_qa.yaml` — `schema_diff_equal`,
     `openapi_diff_equal_to_source_union`, `behaviour_replay_equal` (three comparisons: database
     schema, API against the source union, recorded behaviour).
-  These map onto the job kinds `parity_openapi` (implemented, `src/parity.rs`), `parity_schema`,
-  `parity_behaviour` (stubs — see gap 1) and the multi-source `check` kind (pytest + nextest in
+  These map onto the job kinds `parity_openapi` (`src/parity.rs`), `parity_schema`
+  (`src/parity_schema.rs`), `parity_behaviour` (`src/parity_behaviour.rs`) and the multi-source
+  `check` kind (pytest + nextest in
   one Pod). The templates themselves invoke only `agent.run`/`cards.move` and permit no coding
   action, so the checks are not wired to a job dispatch.
 - Conveyor never writes the returned coding job id to `run.external_ref` (column
@@ -92,9 +94,9 @@ Status legend: **ported** = a job kind does the work; **partial** = job kind exi
 
 | Family (routes) | Rust status | Verdict |
 |---|---|---|
-| Workspace lifecycle: list/create/get/status/delete, mkdir/touch/write-file/files/search/move/delete (`/api/workspaces/*`) | **absent** — no route creates a workspace; jobs take a source (`git`, `upload`, `inline`) and run in one ephemeral Pod | **drop**; see gap 2 below |
+| Workspace lifecycle: list/create/get/status/delete, mkdir/touch/write-file/files/search/move/delete (`/api/workspaces/*`) | **ported** — `/api/workspaces/*` routes (`src/routes/workspaces.rs`) create, read, search, apply, import, diff and delete workspaces; a job consumes `source: {kind: "workspace", id}` and runs in one ephemeral Pod | **ported** |
 | Workspace git: status/diff/commit/restore/branch/fetch/push | **absent** | **drop** — delivery is `github_op`; there is no persistent checkout to diff |
-| `install-dependencies`, `dependency-status`, `package-upgrade`, `package-modify` | **partial** — job kinds `dependency_upgrade` (lookup only), `check` plans install deps | **fold** — see backlog item 3 |
+| `install-dependencies`, `dependency-status`, `package-upgrade`, `package-modify` | **partial** — `dependency_upgrade` supports the outdated lookup and `input.upgrade {apply: true, packages?}` (lockfile rewrite within manifest constraints, returning changed files); `check` plans install deps; arbitrary manifest add/remove/replace is absent | **fold** — see backlog status row 3 |
 | `exec`, `exec/async`, `exec/jobs/{id}` (arbitrary allowlisted command) | **absent, by design** — the runner runs compiled-in plans only (`src/runner/mod.rs`) | **drop** |
 | `execute-agent` (Claude Code / Codex), `agent-capabilities` | **absent** | **drop** — conveyor runs agents itself |
 | `repos` (secondary read-only repo) | **ported** — multi-source jobs, 1–8 named sources | **ported** |
@@ -105,7 +107,7 @@ Status legend: **ported** = a job kind does the work; **partial** = job kind exi
 | Family | Rust status | Verdict |
 |---|---|---|
 | Repo read: file/tree/`get-repository`/`get-branch`/`compare*` | **partial** — `repo_tree`, `repo_file` (allowlisted repos, App token); no compare/branch-list/search | **drop** the rest — conveyor's own code paths cover them |
-| Delivery: `fork`, `create-upstream-pr`, `apply-changes`, `create-pull-request`, `mark-pull-request-ready`, `update-pull-request-body` | **partial** — `github_op` creates a branch + PR from an overlay tree (`src/deliver.rs`); no fork, no mark-ready, no body update | **port/fold** only what conveyor flows call (see backlog item 4) |
+| Delivery: `fork`, `create-upstream-pr`, `apply-changes`, `create-pull-request`, `mark-pull-request-ready`, `update-pull-request-body` | **partial** — `github_op` creates/updates a branch + PR from an overlaid tree (`src/deliver.rs`) with `branch`, `commit_message`, `body`, `draft`, `mark_ready`, `prune`, `root` and include/exclude filters; no fork | **ported** (no fork) |
 | `validate-pull-request` (security/performance/quality/comprehensive), `pr-actions/*` callbacks, `webhooks/webhook` receiver | **absent** | **drop** — orchestration of retired analyzers and webhook-driven automation; conveyor has its own trigger path |
 | Issues/PRs API: get/list/comment/labels/close/merge/pr-checks/list-pr-files/list-workflow-runs | **absent** | **drop** — conveyor owns its GitHub client for branches/commits/PRs/checks/compare/contents (it never merges); the one genuine gap is the GitHub issues API (no method in conveyor's `integrations/github.rs`) — no consumer today |
 | `ci-wait`, `ci-wait/{id}` (durable wait for PR checks) | **absent** | **drop** — conveyor polls checks itself |
@@ -118,23 +120,23 @@ Status legend: **ported** = a job kind does the work; **partial** = job kind exi
 |---|---|---|
 | `scan/{container}` (sync/async/quick/report), `analyze-vulnerabilities`, `sbom/*`, `scan/{container}/image` | **ported** as job kinds `scan`, `analyze`, `sbom`, `image_scan` (async model = the job lifecycle) | **ported** |
 | `dependencies/*` read (inventory, outdated, vulnerable, report) | **ported** — `scan` dependency check, `dependency_upgrade` lookup | **ported** |
-| `dependencies/*` write (`upgrade`, `upgrade-major`, `upgrade-cves`, `add`, `remove`, `replace`) | **absent** — `dependency_upgrade` answers outdated only; it does not edit a manifest | **fold** (backlog item 3) |
+| `dependencies/*` write (`upgrade`, `upgrade-major`, `upgrade-cves`, `add`, `remove`, `replace`) | **partial** — `dependency_upgrade` with `input.upgrade.apply: true` rewrites the lockfile within manifest constraints and returns changed files; manifest add/remove/replace and major/CVE-targeted edits are absent | **fold** remaining into `dependency_upgrade` |
 | `validate` snippet, `sandbox-config/*`, `patterns`, `system/*` (detect/generate-script/dockerfile/ci-config/list-known) | **absent, documented as not ported** (`docs/ARCHITECTURE.md`) | **drop** — snippet execution and generated OS manifests were deliberately excluded; the runner toolchain is fixed at image build |
 
 ### coding-repo-jobs (port 8695)
 
 | Family | Rust status | Verdict |
 |---|---|---|
-| Durable bulk upgrade queue (`/api/repo-jobs/*`) applying upgrades across owned repos and driving a draft PR | **partial** — `dependency_upgrade` is a per-job lookup; `github_op` delivers a tree as a PR | **fold** into those two kinds (backlog item 3); the queue itself is conveyor's flow orchestration |
+| Durable bulk upgrade queue (`/api/repo-jobs/*`) applying upgrades across owned repos and driving a draft PR | **partial** — `dependency_upgrade` is a per-job lookup or `apply: true` lockfile rewrite; `github_op` delivers a tree as a PR/draft | **fold** into those two kinds; the queue itself is conveyor's flow orchestration |
 
 ### coding-testing (port 8689)
 
 | Family | Rust status | Verdict |
 |---|---|---|
-| Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build` kinds with `rust`/`python`/`js`/`go`/`c` profiles | **ported** |
+| Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build`, `format` and `lock` kinds with `rust`/`python`/`js`/`go`/`c`/`java`/`csharp` profiles, coverage for every profile (Gradle Java coverage writes the runner-owned `.coding-jacoco.init.gradle` init script to enable the JaCoCo XML report; Python coverage injects `pytest-cov` with `uv run --with pytest-cov`) and bounded `list_tests` for rust/python/go/c/csharp (Makefile-only C answers `unsupported` at run); plans and parsers are covered by unit and fake-tool tests, while real toolchains run in the kata runner image, not on the CI host | **ported** (guarded integration) |
 | Results store/history/archive, orchestration suites and plans | **absent** | **drop** — conveyor's flow records job ids; `GET /api/jobs/{id}` + events is the durable record |
 | AI test insights (`/api/tests/ai/*`, 26 routes) | **absent** | **drop** |
-| Parity harness (`/api/parity/*`: openapi, schema, behaviour, perf) | **partial** — `parity_openapi` implemented (`src/parity.rs`); `parity_schema`, `parity_behaviour`, `parity_perf` are **stubs** | **fix** — backlog item 1 |
+| Parity harness (`/api/parity/*`: openapi, schema, behaviour, perf) | **implemented (perf refused)** — `parity_openapi` (`src/parity.rs`), `parity_schema` (`src/parity_schema.rs`) and `parity_behaviour` (`src/parity_behaviour.rs`); `parity_perf` refused at create (`parity_perf` has no consumer). Pure diff/migration-detection and CLI behaviour tests always run in CI; the Postgres 19/Redis integration tests print an explicit `SKIP` when those binaries are absent | **done** — backlog item 1 |
 
 ### coding-gateway (port 8687)
 
@@ -151,7 +153,7 @@ single document (PR #59).
 Tree-sitter static analysis across 8 languages (`/api/analysis/*` 6 sub-routers, `/api/analysis/graphs/*`,
 `/api/analysis/visualization/*`, `/api/bug-hunter/*`, `/api/quality/*` + WS). **Absent except**
 `analyze` (bounded `structure`/`complexity`/`dependency`/`quality`/`hunts` families) and the
-workspace tree-sitter symbol outline (Rust, Python, JS/TS, Go, C/C++). **Drop** — the code-graph
+workspace tree-sitter symbol outline (Rust, Python, JS/TS, Go, C/C++, Java, C#). **Drop** — the code-graph
 engine, clone detection, contract scanning, bug hunts and quality history were the retired
 product's engine; no estate consumer.
 
@@ -175,57 +177,34 @@ extractor, `src/github_app.rs`, `src/client/`; there is no Python service left t
 
 ## Known correctness gaps in the current contract
 
-These are advertised to conveyor and do not work as advertised:
+None of the gaps in the 2026-12-14 audit remain open:
 
-1. **`parity_schema`, `parity_behaviour`, `parity_perf` are stubs.** Accepted by
-   `domain::JobKind::parse` and by `validate` (no rejection), listed in conveyor's `CodingJobKind`,
-   but `runner::mod.rs` has no plan and `runner::exec.rs` has no branch → the job is created, a Pod
-   spawns, and the answer is `unsupported`. Conveyor's `rewrite_parity_qa` process type names the
-   schema and behaviour comparisons in its acceptance text (`schema_diff_equal`,
-   `behaviour_replay_equal`), and the create schema accepts the corresponding kinds with no typed
-   input; nothing dispatches them yet, so the failure is latent, not observed.
-2. **`workspace` is silently dropped; `workspace_id` has no creator.** `CreateJobRequest` takes
-   both (`src/domain.rs`); `routes/jobs.rs` passes only `workspace_id` to `store::create_job` (which
-   FK-checks it), so `workspace` never reaches a job. No route creates a workspace, and the runner
-   has no workspace concept — `worker.rs` only copies the id into the Pod spec. Conveyor's
-   `CodingJobCreateIn` advertises both fields.
-3. **`dependency_upgrade` is a lookup, not an upgrade.** `src/runner/upgrade.rs` runs
-   `uv tree --outdated` / `cargo metadata` + crates.io index; Python `coding-repo-jobs` applied the
-   upgrade and opened a draft PR.
-4. **`github_op` delivers branch + PR only.** `src/deliver.rs` overlays files onto a base commit and
-   opens a PR; `OutputSpec` has `repo/base/branch_prefix/title/body`. The `JobKind::GithubOp` doc
-   comment claims "push, create a PR, mark ready, comment" — that overstates what is implemented.
-5. **`docs/ARCHITECTURE.md` listed a `/ready` route** that never existed (fixed in PR #59).
+1. **`parity_schema` and `parity_behaviour` are implemented; `parity_perf` is refused by design.**
+   Both carry typed `input.parity.schema` / `input.parity.behaviour` contracts and run in the Pod
+   (see "Parity schema and behaviour" below). `parity_perf` is refused at create
+   (`400 unsupported_job_kind`) because no consumer requests a latency/throughput comparison and
+   shared-hardware timing is not a deterministic parity verdict.
+2. **Workspaces are a first-class source.** `CreateJobRequest` has no top-level `workspace` or
+   `workspace_id`; a job names `source: {kind: "workspace", id}` (optionally `revision`), and the
+   workspace routes create, read, edit, import, diff and delete workspaces (`src/routes/workspaces.rs`).
+3. **`dependency_upgrade` supports apply.** Without `input.upgrade.apply` it answers the outdated
+   lookup (`src/runner/upgrade.rs`); with `input.upgrade {apply: true, packages?}` the runner
+   rewrites the lockfile within the manifest constraints and returns the changed files
+   (`src/runner/exec.rs`, `src/runner/mutate.rs`).
+4. **`github_op` options are implemented.** `OutputSpec` carries `repo`, `base`, `branch_prefix`,
+   `title`, `body`, `branch`, `commit_message`, `draft`, `mark_ready`, `include`, `exclude`,
+   `root` and `prune`, and `src/deliver.rs` honours them (including multiple outputs).
+5. **`/api/health/ready` exists** (`src/routes/health.rs`).
 
-## Recommended backlog
+## Recommendations from the 2026-12-14 audit
 
-Ordered by "what conveyor can ask for today and gets wrong" first.
-
-1. **Make parity kinds honest (coding, one lane).** Reject `parity_schema`, `parity_behaviour`,
-   `parity_perf` at create time (422) until an implementation exists, and remove them from
-   conveyor's `CodingJobKind` — a request that cannot succeed must fail at create, not as an
-   `unsupported` job. Implement a comparison only with a concrete consumer: `parity_schema` and
-   `parity_behaviour` are named by `rewrite_parity_qa`'s acceptance text, `parity_perf` by none.
-2. **Make the workspace fields honest (coding + conveyor).** `workspace_id` is stored (FK-checked)
-   and `workspace` is dropped; no route creates a workspace and no conveyor caller sends either.
-   Reject both in `domain.rs` validation and remove them from conveyor's schema (a one-shot
-   checkout is already `source: {kind: git, ref}`).
-3. **Dependency upgrade apply (coding, one lane).** Extend `dependency_upgrade` (or add an
-   `apply: true` option) so the runner rewrites the manifest/lockfile in the Pod, re-verifies with
-   the profile's install step, and returns the changed files; the caller delivers them with
-   `github_op`. That folds `coding-security`'s `dependencies/*` write routes and
-   `coding-repo-jobs`' apply step without reviving long-lived workspaces.
-4. **`github_op` options (coding, one lane).** Conveyor's `CodingOutputSpec` has only
-   `repo/base/branch_prefix/title/body` and already matches `OutputSpec`; no `draft`, `mark_ready`,
-   comment or commit-message field is asked for anywhere. Fix the `JobKind::GithubOp` doc comment
-   ("mark ready, comment") to match what `src/deliver.rs` does.
-5. **Conveyor side (conveyor repo, not this one).** Wire `coding_jobs.create/get` into the
-   rewrite/development processes (T13's "a development job calls coding through the broker" is
-   not true of any seeded flow) and record the job id in `run.external_ref`; add `sbom` and
-   `image_scan` to `CodingJobKind` only if a flow will call them.
-6. **Do not port**: the code-graph/gateway/analysis/ai/realtime/testing-orchestration surfaces
-   (see the drop verdicts above). If a future consumer appears, reopen per route family with a
-   named caller.
+The audit's recommendations for this repository have landed (see the backlog status table
+below): parity kinds implemented with `parity_perf` refused, workspace fields replaced by the
+workspace source, `dependency_upgrade` apply, and `github_op` options. The only remaining item
+is on the conveyor side — wiring `coding_jobs.create/get` into seeded flows and recording the
+job id in `run.external_ref`. The surfaces marked **drop** above remains dropped: do not port
+the code-graph/gateway/analysis/ai/realtime/testing-orchestration families; if a future consumer
+appears, reopen per route family with a named caller.
 
 ## Backlog status (2026-12-14)
 
@@ -233,7 +212,7 @@ The report above is the point-in-time audit; this section records what has since
 
 | # | Item | Status | Evidence |
 |---|---|---|---|
-| 1 | Make parity kinds honest | **done** | `parity_schema`/`parity_behaviour`/`parity_perf` are refused at create (`400 unsupported_job_kind`, PR #62); conveyor's `CodingJobKind` drops them (conveyor #2588) |
+| 1 | Make parity kinds honest | **done** | `parity_schema`/`parity_behaviour` implemented (`src/parity_schema.rs`, `src/parity_behaviour.rs`, slice C3); `parity_perf` remains refused at create (`400 unsupported_job_kind`) — no consumer and no deterministic contract; conveyor's `CodingJobKind` drops `parity_perf` (conveyor #2588) |
 | 2 | Make the workspace fields honest | **done** | top-level `workspace_id`/`workspace` removed, `source: {kind: "workspace", id}` added, workspace routes + `evaluate` + workspace delivery in PRs #61/#62; symbols #64; import/idempotency/split allowlists #65 |
 | 3 | Dependency upgrade apply | **done** | `input.upgrade {apply: true, packages?}` rewrites the lockfile within manifest constraints and returns the changed files (PR #68); manifest edits are applied to the workspace and resolved with `lock` (PR #66) |
 | 4 | `github_op` options | **done** | `JobKind::GithubOp` doc corrected; `output.branch`/`commit_message`/`draft` and workspace full-tree sync with `sha: null` deletions (PR #62) |
@@ -261,6 +240,75 @@ The workspace surface also has one shared limits table (`src/limits.rs`), per-en
 reports `skipped: [{path, reason, size}]`, safe relative symlink link entries (git mode `120000`)
 with escaping links skipped, base64 binary reads and chunked `POST /api/workspaces/blob`.
 
+
+## Parity schema and behaviour (2026-12-16)
+
+### `parity_schema`
+
+`input.sources` names the target and at least one origin; `input.parity` is
+`{"target": "target", "schema": {"mapping": {<source>: {"schema"?, "table_prefix"?}}, "ignore": {<source>:
+["name" | "schema.name" | "enum:name" | "sequence:name"]}}}` (`schema` may be omitted). Each side
+gets its own fresh throwaway PostgreSQL 19 cluster from `src/runner/postgres.rs`, migrated by a
+compiled-in per-profile step — Python `uv run alembic upgrade head` when `alembic.ini` (or
+`migrations/env.py`) is present, Rust `sqlx migrate run` when `migrations/` and `sqlx` in
+`Cargo.toml` are present, otherwise `schema.sql` through `psql` (the fallback works for any
+profile, including Java and C#). The throwaway PostgreSQL 19 binaries default to
+`/usr/lib/postgresql/19/bin` and can be overridden with `CODING_PG_BIN_DIR`. Catalogs are introspected into a
+deterministic snapshot of tables, columns (type, nullability, default, ordinal), primary/foreign/
+unique/check constraints, non-constraint indexes, enums and sequences; per-source mapping
+normalizes schema/table-prefix and ignore lists drop named objects. The target is diffed against
+the union of origins; target-only objects fail equality. The report (`result.parity_schema`)
+carries `computed`, `reason` when it could not run (DB binaries, migration or introspection
+unavailable), `equal` (true only when computed and zero differences), `counts`, bounded `objects[]`
+with differences and `truncated`. The job is `failed` when not equal or not computed.
+
+### `parity_behaviour`
+
+`input.parity.behaviour` is closed: `cases` (1..=100, ordered), optional `ignore_paths` (JSON
+Pointers), `compare_stderr` (default false), and `sides` keyed by every source in `input.sources`.
+A side is `{"kind": "cli"|"http", "workdir"?, "start": [argv...], "migrate"?: [argv...],
+"health"?: "/health", "env"?: {...}, "headers"?: {...}}`. Every `start`, `migrate` and CLI
+case argv is validated against the bounded parity-side allowlist
+(`runner::command::validate_side_argv`, never a shell): the `command`-kind allowlist plus
+`java` (`-jar <relative.jar>` or `-cp <relative path> <MainClass>` with bounded trailing args),
+`mvn` (bounded flags and goals `test`/`compile`/`package`/`verify`/`test-compile`/
+`spring-boot:run`/`flyway:migrate`/`liquibase:update`), `gradle` (bounded flags and tasks
+`test`/`build`/`run`/`bootRun`/`check`/`flywayMigrate`/`liquibaseUpdate`), `dotnet` (`run`,
+`<relative.dll>`, `build`, `test` or `ef database update`, bounded flags and relative project
+paths), `uvicorn` and `python -m uvicorn` (`module:attr`, `--host`, `--port`, `--log-level`,
+`--app-dir`, `--no-access-log`) and `psql` (`-X`/`--no-psqlrc`, `-q`/`--quiet`, `-v
+ON_ERROR_STOP=1`, `-f <relative.sql>`, one `postgres://` DSN). Every path must be relative inside
+the side's workdir; shells, absolute paths, arbitrary flags/goals and other binaries are refused.
+CLI cases add
+`args` to `start` and compare exit/stdout (and stderr when `compare_stderr`) with a 1 MiB capture
+cap. HTTP sides start against fresh throwaway PostgreSQL and Redis, poll the health path, and
+replay ordered requests (`{method?, path, headers?, body?}`), comparing status, an expected header
+subset and JSON body (`ignore_paths` applied). Expectations come from inline `expected_exit` /
+`expected_status` / `expected_headers` / `expected_stdout` / `expected_stderr` / `expected_body`
+or a relative `recording` JSON file (inline fields override the recording). Origin sides run
+first, target last. Every case is reported (`result.parity_behaviour.cases[]`, none dropped),
+differences and errors are bounded, and `equal` is true only when computed and every case matched.
+
+### Tests and CI coverage
+
+Pure tests always run without external services: schema snapshot normalization, diff and
+truncation, migration detection (`detect_migration_in`: Python `alembic.ini` or
+`migrations/env.py`, Rust `migrations/` plus `sqlx` in `Cargo.toml`, otherwise `schema.sql` for
+any profile), and the CLI `parity_behaviour` replay in `tests/runner.rs` (`python3` on the host).
+The `parity_schema` and HTTP `parity_behaviour` integration tests require throwaway PostgreSQL 19
+binaries (`/usr/lib/postgresql/19/bin`, override `CODING_PG_BIN_DIR`) and `redis-server`. The
+GitHub-hosted CI `checks` job provides Postgres/Redis as Docker services but not host PG19
+binaries, so those integration tests print an explicit `SKIP ...` line (never a silent return)
+and the pure tests remain the CI evidence; the kata runner image carries both binaries and runs
+the integration path.
+
+### Why `parity_perf` stays refused
+
+`rewrite_parity_qa` names schema and behaviour comparisons, not latency or throughput; no consumer
+asks for a perf comparison, and wall-clock timing on shared hardware is not a deterministic
+verdict. `parity_perf` is rejected at create with `400 unsupported_job_kind` and by domain
+validation.
+
 ## Code intelligence (2026-12-16)
 
 The retired fleet's value beyond jobs was the code-graph product (`coding-analysis`/`coding-gateway`
@@ -268,7 +316,7 @@ tree-sitter graphs, UML/architecture views). That capability is re-established i
 without the graph DB or containers (`src/intelligence/`, issue #111):
 
 - deterministic multi-language code graph (`coding.graph/1`) across Rust, Python, JS/TS, Go, C/C++,
-  Gherkin and SQL facts, plus Java/C# symbols once the Java/C# profile lane lands;
+  Java, C#, Gherkin and SQL facts;
 - graph analyses: module cycles, coupling, route inventory, dead-code candidates and glob boundary
   rules (`.coding/architecture.json`);
 - programmatic UML/architecture diagrams (`coding.diagram/1`) as conveyor-uml JSON
