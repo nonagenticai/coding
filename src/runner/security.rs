@@ -2113,6 +2113,8 @@ fn classify_cargo_deny(source: Option<&str>, outcome: ToolRun, started: Instant)
                     unreachable!("run_tool maps those stops to ToolRun::TimedOut/Cancelled")
                 }
             };
+            // `mode: report` keeps stderr in `tail` (the bounded capture), not `stderr`.
+            let stderr = outcome.tail.as_str();
             if code != Some(0) && code != Some(1) {
                 return failed_check(
                     source,
@@ -2120,16 +2122,16 @@ fn classify_cargo_deny(source: Option<&str>, outcome: ToolRun, started: Instant)
                     format!(
                         "cargo-deny exited {}: {}",
                         code.map_or_else(|| "by signal".to_owned(), |code| code.to_string()),
-                        first_line(&outcome.stderr)
+                        first_line(stderr)
                     ),
-                    &outcome.stderr,
+                    stderr,
                     started,
                 );
             }
-            match parse_cargo_deny(&outcome.stderr) {
+            match parse_cargo_deny(stderr) {
                 Ok(items) => {
                     let mut findings = Findings::bounded(items);
-                    findings.truncated |= outcome.stderr_truncated;
+                    findings.truncated |= outcome.truncated;
                     report_check(
                         source,
                         "cargo-deny",
@@ -2142,8 +2144,8 @@ fn classify_cargo_deny(source: Option<&str>, outcome: ToolRun, started: Instant)
                 Err(reason) => failed_check(
                     source,
                     "cargo-deny",
-                    with_tail(reason, &outcome.stderr),
-                    &outcome.stderr,
+                    with_tail(reason, stderr),
+                    stderr,
                     started,
                 ),
             }
