@@ -1427,6 +1427,7 @@ FROM ghcr.io/nonagenticai/coding:1.2.3
 
     #[test]
     fn dockerfile_base_images_resolve_defaults_and_bound_the_list() {
+        use std::fmt::Write as _;
         let parsed =
             dockerfile_base_images("FROM ${NODE:-node:22}\nFROM node:22 AS build\n").unwrap();
         assert_eq!(parsed.images, vec!["node:22".to_owned()]);
@@ -1436,7 +1437,6 @@ FROM ghcr.io/nonagenticai/coding:1.2.3
         assert_eq!(unresolved.images, vec!["alpine:3.20".to_owned()]);
         assert!(dockerfile_base_images("FROM -bad\n").is_err());
 
-        use std::fmt::Write as _;
         let mut lines = String::new();
         for index in 0..(MAX_DOCKERFILE_IMAGES + 3) {
             writeln!(lines, "FROM image-{index}:1").expect("write");

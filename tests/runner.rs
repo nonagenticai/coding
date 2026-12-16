@@ -2049,7 +2049,7 @@ fn image_tools(work: &Path, trivy: &str) -> coding::runner::security::Tools {
 
 /// The `Tools` an `sbom_vulns` job needs: `syft` and `grype` (resolved beside trivy's fixture).
 fn vuln_tools(work: &Path, syft: &str, grype: &str) -> coding::runner::security::Tools {
-    let mut tools = sbom_tools(work, syft);
+    let tools = sbom_tools(work, syft);
     let _ = fake_tool(&work.join(".tools"), "grype", grype);
     tools
 }
