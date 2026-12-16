@@ -857,7 +857,7 @@ fn cli_case_ok() -> coding::domain::ParityBehaviourCase {
 }
 
 fn cli_script(ok: bool) -> Source {
-    let payload = if ok { "true" } else { "false" };
+    let payload = if ok { "True" } else { "False" };
     let text = format!(
         "import json, sys\nif sys.argv[1:] == ['ok']:\n    print(json.dumps({{'ok': {payload}}}))\n"
     );
