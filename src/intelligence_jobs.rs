@@ -72,12 +72,12 @@ pub async fn execute(
             crate::intelligence::architecture_document(&source.tree, &scope)
                 .map_err(invalid_spec)?,
         )
-        .map_err(serialize_error)?,
+        .map_err(|error| serialize_error(&error))?,
         JobKind::Traceability => serde_json::to_value(
             crate::intelligence::traceability_document(&source.tree, &scope, &spec.anchors)
                 .map_err(invalid_spec)?,
         )
-        .map_err(serialize_error)?,
+        .map_err(|error| serialize_error(&error))?,
         JobKind::Impact => impact_document(pool, &claim, &source, &scope, &spec).await?,
         other => {
             let kind_name = other.as_str();
@@ -117,7 +117,7 @@ fn graph_document(tree: &Tree, scope: &Scope, spec: &IntelligenceSpec) -> Result
     }
     let document =
         crate::intelligence::graph_document(tree, scope, &kinds).map_err(invalid_spec)?;
-    serde_json::to_value(document).map_err(serialize_error)
+    serde_json::to_value(document).map_err(|error| serialize_error(&error))
 }
 
 fn diagram_document(
@@ -159,7 +159,7 @@ fn diagram_document(
     }
     let document =
         crate::intelligence::diagram_document(tree, scope, &requests).map_err(invalid_spec)?;
-    serde_json::to_value(document).map_err(serialize_error)
+    serde_json::to_value(document).map_err(|error| serialize_error(&error))
 }
 
 async fn impact_document(
@@ -196,7 +196,7 @@ async fn impact_document(
     let changed: Vec<String> = changed.into_iter().collect();
     let document = crate::intelligence::impact_document(&source.tree, scope, &changed)
         .map_err(invalid_spec)?;
-    serde_json::to_value(document).map_err(serialize_error)
+    serde_json::to_value(document).map_err(|error| serialize_error(&error))
 }
 
 async fn materialize(

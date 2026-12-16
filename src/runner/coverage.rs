@@ -1058,14 +1058,14 @@ pub fn cleanup_profile_report(profile: Profile, plan_dir: &Path, js: JsManager, 
 /// several merge their files (prefixing named sources) and totals; if any source failed to
 /// compute, the merged report is `computed: false` with every reason preserved.
 #[must_use]
-pub fn merge_coverage(reports: Vec<(Option<String>, CoverageReport)>) -> CoverageReport {
+pub fn merge_coverage(mut reports: Vec<(Option<String>, CoverageReport)>) -> CoverageReport {
     if reports.is_empty() {
         return CoverageReport::uncomputed(
             "coverage was requested but no source produced a report",
         );
     }
     if reports.len() == 1 {
-        if let Some((_, report)) = reports.into_iter().next() {
+        if let Some((_, report)) = reports.pop() {
             return report;
         }
     }
