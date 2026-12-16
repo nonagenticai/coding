@@ -2,7 +2,10 @@
 //!
 //! A workspace is a durable, revisioned, tenant-scoped working tree stored in Postgres
 //! ([`crate::workspace_store`]). This module is the logic both the HTTP API and the worker use:
-//! edit operations (`write`, `edit`, `patch`, `delete`, `move`), search, diff and the shared caps.
+//! edit operations (`write`, `edit`, `patch`, `mkdir`, `delete`, `move`; `delete` and `move` also
+//! work on a directory prefix), search, diff and the shared caps. Directories are implicit in a
+//! workspace: a directory exists while a file's path lies beneath it, so `mkdir` validates the
+//! path and refuses a path occupied by a file rather than storing an empty directory entry.
 //! It touches no database and spawns no process, so it is unit-testable without either.
 //!
 //! Security properties:
@@ -458,9 +461,14 @@ pub enum EditOp {
     },
     /// Apply a strict unified diff to an existing text file. No fuzz.
     Patch { path: String, diff: String },
-    /// Delete a file.
+    /// Ensure a directory exists. Workspace directories are implicit in file paths, so this
+    /// validates the path and refuses a path occupied by an existing file (or beneath one); it
+    /// stores no entry of its own and creates nothing until a file is written beneath it.
+    Mkdir { path: String },
+    /// Delete a file, or every file beneath a directory when `path` is a directory prefix.
     Delete { path: String },
-    /// Rename a file. The destination must not already exist.
+    /// Rename a file, or every file beneath a directory when `from` is a directory prefix.
+    /// The destination must not already exist.
     Move { from: String, to: String },
 }
 
@@ -484,6 +492,7 @@ pub fn op_paths(op: &EditOp) -> Vec<&str> {
         EditOp::Write { path, .. }
         | EditOp::Edit { path, .. }
         | EditOp::Patch { path, .. }
+        | EditOp::Mkdir { path }
         | EditOp::Delete { path } => vec![path.as_str()],
         EditOp::Move { from, to } => vec![from.as_str(), to.as_str()],
     }
@@ -501,6 +510,46 @@ pub struct ApplyOutcome {
     pub file_count: i64,
     /// Total bytes in the whole workspace after the batch.
     pub total_bytes: i64,
+}
+
+/// Whether `state` holds a file at exactly `path`.
+fn file_at(state: &BTreeMap<String, Option<TreeFile>>, path: &str) -> bool {
+    state.get(path).is_some_and(Option::is_some)
+}
+
+/// Every existing file whose path lies strictly beneath directory `prefix`.
+fn children_under(state: &BTreeMap<String, Option<TreeFile>>, prefix: &str) -> Vec<String> {
+    let needle = format!("{prefix}/");
+    state
+        .iter()
+        .filter(|(path, slot)| slot.is_some() && path.starts_with(&needle))
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+/// The first existing file that is a strict ancestor of `path`, if any (so a directory cannot
+/// be created or targeted beneath a file).
+fn blocking_file_ancestor(
+    state: &BTreeMap<String, Option<TreeFile>>,
+    path: &str,
+) -> Option<String> {
+    for (index, byte) in path.bytes().enumerate() {
+        if byte == b'/' {
+            let ancestor = &path[..index];
+            if file_at(state, ancestor) {
+                return Some(ancestor.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Whether `path` is `root` itself or lies beneath it (the reverse of [`path_under_root`]).
+fn path_under(prefix: &str, path: &str) -> bool {
+    path == prefix
+        || (path.len() > prefix.len()
+            && path.starts_with(prefix)
+            && path.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
 
 /// Apply edit operations atomically to the referenced subset of a workspace.
@@ -686,9 +735,39 @@ pub fn apply_ops(
                     bytes: Some(bytes),
                 });
             }
+            EditOp::Mkdir { path } => {
+                if file_at(&state, path) {
+                    return Err(WorkspaceError::EditConflict(format!(
+                        "mkdir {path}: the path is an existing file"
+                    )));
+                }
+                if let Some(file) = blocking_file_ancestor(&state, path) {
+                    return Err(WorkspaceError::EditConflict(format!(
+                        "mkdir {path}: ancestor {file:?} is a file"
+                    )));
+                }
+                outcomes.push(OpOutcome {
+                    op: "mkdir".to_owned(),
+                    path: path.clone(),
+                    from: None,
+                    sha256: None,
+                    bytes: None,
+                });
+            }
             EditOp::Delete { path } => {
-                let _ = existing_file(&state, path)?;
-                state.insert(path.clone(), None);
+                if file_at(&state, path) {
+                    state.insert(path.clone(), None);
+                } else {
+                    let children = children_under(&state, path);
+                    if children.is_empty() {
+                        return Err(WorkspaceError::EditConflict(format!(
+                            "path {path:?} does not exist in the workspace"
+                        )));
+                    }
+                    for child in children {
+                        state.insert(child, None);
+                    }
+                }
                 outcomes.push(OpOutcome {
                     op: "delete".to_owned(),
                     path: path.clone(),
@@ -703,21 +782,70 @@ pub fn apply_ops(
                         "move {from}: source and destination are the same path"
                     )));
                 }
-                let file = existing_file(&state, from)?;
-                if state.get(to).is_some_and(Option::is_some) {
-                    return Err(WorkspaceError::EditConflict(format!(
-                        "move {from} -> {to}: destination already exists"
-                    )));
+                if file_at(&state, from) {
+                    if file_at(&state, to)
+                        || !children_under(&state, to).is_empty()
+                        || blocking_file_ancestor(&state, to).is_some()
+                    {
+                        return Err(WorkspaceError::EditConflict(format!(
+                            "move {from} -> {to}: destination already exists"
+                        )));
+                    }
+                    let file = existing_file(&state, from)?;
+                    state.insert(from.clone(), None);
+                    state.insert(to.clone(), Some(file));
+                    outcomes.push(OpOutcome {
+                        op: "move".to_owned(),
+                        path: to.clone(),
+                        from: Some(from.clone()),
+                        sha256: None,
+                        bytes: None,
+                    });
+                } else {
+                    let children = children_under(&state, from);
+                    if children.is_empty() {
+                        return Err(WorkspaceError::EditConflict(format!(
+                            "path {from:?} does not exist in the workspace"
+                        )));
+                    }
+                    if path_under(from, to) || path_under(to, from) {
+                        return Err(WorkspaceError::Invalid(format!(
+                            "move {from} -> {to}: a directory cannot be moved into itself, its \
+                             descendant or its ancestor"
+                        )));
+                    }
+                    if file_at(&state, to)
+                        || !children_under(&state, to).is_empty()
+                        || blocking_file_ancestor(&state, to).is_some()
+                    {
+                        return Err(WorkspaceError::EditConflict(format!(
+                            "move {from} -> {to}: destination already exists"
+                        )));
+                    }
+                    let mut moved = Vec::with_capacity(children.len());
+                    for child in children {
+                        let suffix = &child[from.len() + 1..];
+                        let target = format!("{to}/{suffix}");
+                        if file_at(&state, &target) {
+                            return Err(WorkspaceError::EditConflict(format!(
+                                "move {from} -> {to}: destination {target:?} already exists"
+                            )));
+                        }
+                        let file = existing_file(&state, &child)?;
+                        moved.push((child, target, file));
+                    }
+                    for (source, target, file) in moved {
+                        state.insert(source, None);
+                        state.insert(target, Some(file));
+                    }
+                    outcomes.push(OpOutcome {
+                        op: "move".to_owned(),
+                        path: to.clone(),
+                        from: Some(from.clone()),
+                        sha256: None,
+                        bytes: None,
+                    });
                 }
-                state.insert(from.clone(), None);
-                state.insert(to.clone(), Some(file));
-                outcomes.push(OpOutcome {
-                    op: "move".to_owned(),
-                    path: to.clone(),
-                    from: Some(from.clone()),
-                    sha256: None,
-                    bytes: None,
-                });
             }
         }
     }
@@ -1749,5 +1877,131 @@ mod tests {
         ));
         assert!(apply_ops(&Tree::new(), 0, 0, &ops).is_ok());
         let _ = payload;
+    }
+
+    #[test]
+    fn mkdir_directory_move_and_directory_delete_work_in_one_batch() {
+        let initial = tree(&[
+            ("docs/guide.md", "guide\n"),
+            ("docs/api/ref.md", "ref\n"),
+            ("keep.txt", "keep\n"),
+        ]);
+        let ops = vec![
+            EditOp::Mkdir {
+                path: "docs/gen".to_owned(),
+            },
+            EditOp::Move {
+                from: "docs/api".to_owned(),
+                to: "reference".to_owned(),
+            },
+            EditOp::Delete {
+                path: "docs/guide.md".to_owned(),
+            },
+        ];
+        let outcome = apply_ops(&initial, 3, 17, &ops).unwrap();
+        assert_eq!(outcome.file_count, 2);
+        assert!(outcome.writes.contains_key("reference/ref.md"));
+        assert!(!outcome.writes.contains_key("docs/api/ref.md"));
+        assert!(outcome.deletes.contains(&"docs/api/ref.md".to_owned()));
+        assert!(outcome.deletes.contains(&"docs/guide.md".to_owned()));
+        assert_eq!(outcome.outcomes[0].op, "mkdir");
+        assert_eq!(outcome.outcomes[1].op, "move");
+        assert_eq!(outcome.outcomes[1].from.as_deref(), Some("docs/api"));
+        assert_eq!(outcome.outcomes[1].path, "reference");
+
+        // Whole-directory delete removes every file beneath it.
+        let after: Tree = initial
+            .iter()
+            .map(|(path, file)| (path.replace("docs/api", "reference"), file.clone()))
+            .filter(|(path, _)| path.as_str() != "docs/guide.md")
+            .collect();
+        let deleted = apply_ops(
+            &after,
+            2,
+            9,
+            &[EditOp::Delete {
+                path: "reference".to_owned(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(deleted.file_count, 1);
+        assert!(deleted.deletes.contains(&"reference/ref.md".to_owned()));
+        assert!(deleted.writes.is_empty());
+    }
+
+    #[test]
+    fn directory_ops_stay_confined_and_refuse_conflicts() {
+        let initial = tree(&[("src/a.rs", "a\n"), ("src/sub/b.rs", "b\n")]);
+        // mkdir occupied by a file or beneath one is a conflict.
+        assert!(matches!(
+            apply_ops(
+                &initial,
+                2,
+                4,
+                &[EditOp::Mkdir {
+                    path: "src/a.rs".to_owned()
+                }]
+            ),
+            Err(WorkspaceError::EditConflict(_))
+        ));
+        assert!(matches!(
+            apply_ops(
+                &initial,
+                2,
+                4,
+                &[EditOp::Mkdir {
+                    path: "src/a.rs/inner".to_owned()
+                }]
+            ),
+            Err(WorkspaceError::EditConflict(_))
+        ));
+        // Moving a directory into itself or onto an existing directory is refused.
+        assert!(matches!(
+            apply_ops(
+                &initial,
+                2,
+                4,
+                &[EditOp::Move {
+                    from: "src".to_owned(),
+                    to: "src/inner".to_owned(),
+                }]
+            ),
+            Err(WorkspaceError::Invalid(_))
+        ));
+        assert!(matches!(
+            apply_ops(
+                &initial,
+                2,
+                4,
+                &[EditOp::Move {
+                    from: "src/sub".to_owned(),
+                    to: "src".to_owned(),
+                }]
+            ),
+            Err(WorkspaceError::Invalid(_))
+        ));
+        assert!(matches!(
+            apply_ops(
+                &initial,
+                2,
+                4,
+                &[EditOp::Delete {
+                    path: "missing".to_owned(),
+                }]
+            ),
+            Err(WorkspaceError::EditConflict(_))
+        ));
+        // Path escape is still rejected by validate_path.
+        assert!(matches!(
+            apply_ops(
+                &initial,
+                2,
+                4,
+                &[EditOp::Mkdir {
+                    path: "../escape".to_owned(),
+                }]
+            ),
+            Err(WorkspaceError::PathInvalid(_))
+        ));
     }
 }

@@ -39,6 +39,7 @@ pub struct RunnerCapabilities {
     pub crate_map: bool,
     pub dependency_upgrade: bool,
     pub sbom: bool,
+    pub sbom_vulns: bool,
     pub image_scan: bool,
     pub mutate: bool,
     pub command: bool,
@@ -220,6 +221,10 @@ const JOB_KINDS: &[JobKindCapability] = &[
         execution: "pod",
     },
     JobKindCapability {
+        name: "sbom_vulns",
+        execution: "pod",
+    },
+    JobKindCapability {
         name: "image_scan",
         execution: "pod",
     },
@@ -295,6 +300,7 @@ const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
     crate_map: true,
     dependency_upgrade: true,
     sbom: true,
+    sbom_vulns: true,
     image_scan: true,
     mutate: true,
     command: true,

@@ -39,6 +39,8 @@ pub enum JobKind {
     Scan,
     /// Software bill of materials over a source tree.
     Sbom,
+    /// Catalog the source tree with syft and scan the SBOM for known vulnerabilities with grype.
+    SbomVulns,
     /// Vulnerability scan of a container image reference; needs no source tree.
     ImageScan,
     /// Deliver a bounded tree as a branch and a pull request (worker-side; no Pod).
@@ -97,6 +99,7 @@ impl JobKind {
             Self::Analyze => "analyze",
             Self::Scan => "scan",
             Self::Sbom => "sbom",
+            Self::SbomVulns => "sbom_vulns",
             Self::ImageScan => "image_scan",
             Self::GithubOp => "github_op",
             Self::Github => "github",
@@ -133,6 +136,7 @@ impl JobKind {
             "analyze" => Self::Analyze,
             "scan" => Self::Scan,
             "sbom" => Self::Sbom,
+            "sbom_vulns" => Self::SbomVulns,
             "image_scan" => Self::ImageScan,
             "github_op" => Self::GithubOp,
             "github" => Self::Github,
@@ -417,7 +421,8 @@ pub struct JobOptions {
     #[serde(default, skip_serializing_if = "is_false")]
     pub skip_doc_tests: bool,
     /// Restrict a `test`/`check` run to matching tests: a nextest filter expression (`-E`) for
-    /// Rust, a pytest `-k` expression for Python. When set, the Rust doctest step is skipped.
+    /// Rust, a pytest `-k` expression for Python, `-t` for bun tests and a positional pass-through
+    /// after `--` for npm/pnpm test scripts. When set, the Rust doctest step is skipped.
     /// Validated as 1..=512 bytes with no control characters; the tool itself rejects a malformed
     /// expression as a failed check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -429,16 +434,19 @@ pub struct JobOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_files: Option<ResultFiles>,
     /// Measure test coverage and return the normalized report in `result.coverage`. Only `test`
-    /// jobs on profiles with a supported coverage tool (all current profiles) may set it; a
+    /// jobs (including an `evaluate` whose `evaluate.kind` is `test`) on profiles with a
+    /// supported coverage tool (all current profiles) may set it; a
     /// requested report that could not be produced is reported `computed: false` with a reason.
     #[serde(default, skip_serializing_if = "is_false")]
     pub coverage: bool,
     /// List the repository's test names instead of running them, into `result.list_tests`.
-    /// Only `test` jobs may set it; a profile without a bounded lister answers `unsupported`.
+    /// Only `test` jobs (including an `evaluate` whose `evaluate.kind` is `test`) may set it; a
+    /// profile without a bounded lister answers `unsupported`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub list_tests: bool,
-    /// Run Go tests with the race detector (`go test -race`). Only a `test` job whose sources all
-    /// use the `go` profile may set it.
+    /// Run Go tests with the race detector (`go test -race`). Only a `test` job (including an
+    /// `evaluate` whose `evaluate.kind` is `test`) whose sources all use the `go` profile may
+    /// set it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub race: bool,
 }
@@ -2231,6 +2239,7 @@ fn needs_source(kind: JobKind) -> bool {
             | JobKind::CrateMap
             | JobKind::DependencyUpgrade
             | JobKind::Sbom
+            | JobKind::SbomVulns
             | JobKind::Graph
             | JobKind::Diagram
             | JobKind::Architecture
@@ -2391,20 +2400,31 @@ impl JobInput {
         }
         self.validate_options(kind)?;
         if kind == JobKind::ImageScan {
-            match &self.image {
-                Some(image) => validate_image_ref(image)?,
-                None => {
+            let has_source = self.source.is_some();
+            let has_sources = !self.sources.is_empty();
+            match (&self.image, has_source, has_sources) {
+                (Some(_), true, _) | (Some(_), _, true) => {
                     return Err(InputError::new(
-                        "kind image_scan requires input.image: the container image reference to \
-                         scan",
+                        "kind image_scan scans either input.image or a source tree with a \
+                         Dockerfile, never both; omit input.source and input.sources when \
+                         input.image is set",
                     ));
                 }
-            }
-            if self.source.is_some() || !self.sources.is_empty() {
-                return Err(InputError::new(
-                    "kind image_scan scans a container image, not a tree: input.source and \
-                     input.sources must be omitted",
-                ));
+                (Some(image), false, false) => validate_image_ref(image)?,
+                (None, true, false) => {}
+                (None, false, true) => {
+                    return Err(InputError::new(
+                        "kind image_scan with a source tree takes one input.source (with a \
+                         Dockerfile), not input.sources",
+                    ));
+                }
+                (None, false, false) => {
+                    return Err(InputError::new(
+                        "kind image_scan requires input.image (a container image reference) or \
+                         input.source (a tree containing a Dockerfile whose FROM base images are \
+                         scanned)",
+                    ));
+                }
             }
         } else if self.image.is_some() {
             return Err(InputError::new(format!(
@@ -2668,13 +2688,32 @@ impl JobInput {
     /// The option fields a job may set, checked before a row exists.
     #[allow(clippy::too_many_lines)]
     fn validate_options(&self, kind: JobKind) -> Result<(), InputError> {
+        // `evaluate` runs a runnable plan chosen by `input.evaluate.kind` (default `check`) under
+        // `input.evaluate.profile` (or the detected tree profile); its options are validated
+        // against that underlying plan, matching what the worker hands the Pod.
+        let effective_kind = if kind == JobKind::Evaluate {
+            self.evaluate
+                .as_ref()
+                .and_then(|spec| spec.kind)
+                .unwrap_or(JobKind::Check)
+        } else {
+            kind
+        };
         let profiles: Vec<Profile> = if self.sources.is_empty() {
-            vec![self.profile]
+            let profile = if kind == JobKind::Evaluate {
+                self.evaluate
+                    .as_ref()
+                    .and_then(|spec| spec.profile)
+                    .unwrap_or(self.profile)
+            } else {
+                self.profile
+            };
+            vec![profile]
         } else {
             self.sources.iter().map(|named| named.profile).collect()
         };
         if self.options.coverage {
-            if kind != JobKind::Test {
+            if effective_kind != JobKind::Test {
                 return Err(InputError::new(
                     "input.options.coverage is only valid for kind test",
                 ));
@@ -2687,7 +2726,7 @@ impl JobInput {
             }
         }
         if self.options.list_tests {
-            if kind != JobKind::Test {
+            if effective_kind != JobKind::Test {
                 return Err(InputError::new(
                     "input.options.list_tests is only valid for kind test",
                 ));
@@ -2722,7 +2761,7 @@ impl JobInput {
             }
         }
         if self.options.race {
-            if kind != JobKind::Test {
+            if effective_kind != JobKind::Test {
                 return Err(InputError::new(
                     "input.options.race is only valid for a go test job",
                 ));
@@ -2733,15 +2772,6 @@ impl JobInput {
                     profile.as_str()
                 )));
             }
-        }
-        if self.options.test_filter.is_some()
-            && let Some(profile) = profiles.iter().find(|profile| **profile == Profile::Js)
-        {
-            return Err(InputError::new(format!(
-                "input.options.test_filter is not supported for profile {}: the js test \
-                 command cannot be filtered by a compiled-in argv addition",
-                profile.as_str()
-            )));
         }
         if let Some(filter) = &self.options.test_filter
             && (filter.trim().is_empty()
@@ -3433,8 +3463,10 @@ mod tests {
         assert_eq!(JobKind::GithubOp.as_str(), "github_op");
         assert_eq!(JobKind::ParityOpenapi.as_str(), "parity_openapi");
         assert_eq!(JobKind::Sbom.as_str(), "sbom");
+        assert_eq!(JobKind::SbomVulns.as_str(), "sbom_vulns");
         assert_eq!(JobKind::ImageScan.as_str(), "image_scan");
         assert_eq!(JobKind::parse("sbom"), Some(JobKind::Sbom));
+        assert_eq!(JobKind::parse("sbom_vulns"), Some(JobKind::SbomVulns));
         assert_eq!(JobKind::parse("image_scan"), Some(JobKind::ImageScan));
         assert_eq!(
             serde_json::to_string(&JobKind::DependencyUpgrade).unwrap(),
@@ -3802,16 +3834,12 @@ mod tests {
             .validate(JobKind::Test)
             .is_err()
         );
-        // test_filter: js cannot honour a filter, Java and C# can.
+        // test_filter: js, Java and C# all honour a bounded filter.
         let filter = JobOptions {
             test_filter: Some("test(a)".to_owned()),
             ..JobOptions::default()
         };
-        let error = input(Profile::Js, filter.clone())
-            .validate(JobKind::Test)
-            .expect_err("js test_filter must be refused");
-        assert!(error.message.contains("test_filter"), "{error:?}");
-        for profile in [Profile::Java, Profile::CSharp] {
+        for profile in [Profile::Js, Profile::Java, Profile::CSharp] {
             assert!(
                 input(profile, filter.clone())
                     .validate(JobKind::Test)
@@ -5289,5 +5317,160 @@ mod tests {
         );
         let error = reject(&none, JobKind::ParityBehaviour);
         assert!(error.message.contains("behaviour"), "{}", error.message);
+    }
+
+    #[test]
+    fn evaluate_options_follow_the_underlying_plan_kind_and_profile() {
+        let workspace_source = Source::Workspace {
+            id: "00000000-0000-0000-0000-000000000001".to_owned(),
+            revision: None,
+        };
+        let evaluate =
+            |kind: Option<JobKind>, profile: Option<Profile>, options: JobOptions| JobInput {
+                source: Some(workspace_source.clone()),
+                evaluate: Some(EvaluateSpec {
+                    changes: Vec::new(),
+                    expected_revision: None,
+                    profile,
+                    kind,
+                    target: None,
+                }),
+                options,
+                ..JobInput::default()
+            };
+        // A test-plan evaluate accepts coverage, list_tests and Go race.
+        assert!(
+            evaluate(
+                Some(JobKind::Test),
+                None,
+                JobOptions {
+                    coverage: true,
+                    ..JobOptions::default()
+                }
+            )
+            .validate(JobKind::Evaluate)
+            .is_ok()
+        );
+        assert!(
+            evaluate(
+                Some(JobKind::Test),
+                None,
+                JobOptions {
+                    list_tests: true,
+                    ..JobOptions::default()
+                }
+            )
+            .validate(JobKind::Evaluate)
+            .is_ok()
+        );
+        assert!(
+            evaluate(
+                Some(JobKind::Test),
+                Some(Profile::Go),
+                JobOptions {
+                    race: true,
+                    ..JobOptions::default()
+                }
+            )
+            .validate(JobKind::Evaluate)
+            .is_ok()
+        );
+        // The default evaluate plan is `check`: a test-only option is refused there.
+        assert!(
+            evaluate(
+                None,
+                None,
+                JobOptions {
+                    coverage: true,
+                    ..JobOptions::default()
+                }
+            )
+            .validate(JobKind::Evaluate)
+            .is_err()
+        );
+        assert!(
+            evaluate(
+                Some(JobKind::Check),
+                None,
+                JobOptions {
+                    race: true,
+                    ..JobOptions::default()
+                }
+            )
+            .validate(JobKind::Evaluate)
+            .is_err()
+        );
+        // race still requires the go profile under an evaluate test plan.
+        assert!(
+            evaluate(
+                Some(JobKind::Test),
+                Some(Profile::Rust),
+                JobOptions {
+                    race: true,
+                    ..JobOptions::default()
+                }
+            )
+            .validate(JobKind::Evaluate)
+            .is_err()
+        );
+        // JS test_filter is accepted (bounded) on an evaluate test plan.
+        assert!(
+            evaluate(
+                Some(JobKind::Test),
+                Some(Profile::Js),
+                JobOptions {
+                    test_filter: Some("pattern".to_owned()),
+                    ..JobOptions::default()
+                }
+            )
+            .validate(JobKind::Evaluate)
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn image_scan_accepts_an_image_or_a_dockerfile_tree_but_not_both() {
+        let inline = Source::Inline {
+            files: vec![InlineFile {
+                path: "Dockerfile".to_owned(),
+                text: "FROM alpine:3.20\n".to_owned(),
+            }],
+        };
+        let image = JobInput {
+            image: Some("alpine:3.20".to_owned()),
+            ..JobInput::default()
+        };
+        assert!(image.validate(JobKind::ImageScan).is_ok());
+        let tree = JobInput {
+            source: Some(inline.clone()),
+            ..JobInput::default()
+        };
+        assert!(tree.validate(JobKind::ImageScan).is_ok());
+        let both = JobInput {
+            image: Some("alpine:3.20".to_owned()),
+            source: Some(inline.clone()),
+            ..JobInput::default()
+        };
+        assert!(both.validate(JobKind::ImageScan).is_err());
+        assert!(JobInput::default().validate(JobKind::ImageScan).is_err());
+
+        // sbom_vulns is a source-tree report kind; it refuses input.image.
+        assert!(JobInput::default().validate(JobKind::SbomVulns).is_err());
+        assert!(
+            JobInput {
+                source: Some(inline),
+                ..JobInput::default()
+            }
+            .validate(JobKind::SbomVulns)
+            .is_ok()
+        );
+        assert!(
+            JobInput {
+                image: Some("alpine:3.20".to_owned()),
+                ..JobInput::default()
+            }
+            .validate(JobKind::SbomVulns)
+            .is_err()
+        );
     }
 }

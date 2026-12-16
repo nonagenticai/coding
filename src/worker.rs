@@ -327,13 +327,10 @@ async fn check_evaluate_writable(
         .map_err(app_to_job)?;
     for op in changes {
         for path in workspace::op_paths(op) {
-            if let Some(root) = workspace_store::protected_root(&roots, path) {
+            if let Err(error) = workspace_store::check_op_writable(&roots, path) {
                 return Err(JobError {
-                    code: "path_protected".to_owned(),
-                    message: format!(
-                        "path {path:?} is inside the read-only workspace root {:?}",
-                        root.root
-                    ),
+                    code: error.code().to_owned(),
+                    message: error.to_string(),
                     details: None,
                     retryable: false,
                 });

@@ -1162,8 +1162,9 @@ pub fn plan(profile: Profile, kind: JobKind) -> Option<&'static [Planned]> {
 /// The argv a planned step runs with under this job's options: the step's static argv plus the
 /// test filter where the step honours one (cargo nextest and llvm-cov get `-E <filter>`; `pytest`
 /// gets `-k <filter>`; `go test` gets `-run`; `ctest` gets `-R`; `dotnet test` gets `--filter`;
-/// Maven gets `-Dtest=<filter>`; Gradle gets `--tests <filter>`). The filter is one argv element
-/// — no shell is involved.
+/// Maven gets `-Dtest=<filter>`; Gradle gets `--tests <filter>`; `bun test` gets `-t <filter>`;
+/// npm and pnpm test scripts get the filter passed through after `--`). The filter is one argv
+/// element — no shell is involved.
 #[must_use]
 pub fn step_argv<'a>(step: &'a Planned, test_filter: Option<&'a str>) -> Vec<String> {
     step_argv_with_race(step, test_filter, false)
@@ -1218,6 +1219,14 @@ pub fn step_argv_with_race<'a>(
                 argv.push("--tests".to_owned());
                 argv.push(filter.to_owned());
             }
+        } else if step.name == "bun test" {
+            argv.push("-t".to_owned());
+            argv.push(filter.to_owned());
+        } else if step.name == "npm test" || step.name == "pnpm test" {
+            // npm/pnpm run the project's test script through `npm test -- <args>`; the filter
+            // passes through as one argument to whatever runner the script invokes.
+            argv.push("--".to_owned());
+            argv.push(filter.to_owned());
         }
     }
     argv
@@ -1611,6 +1620,72 @@ mod tests {
         assert_eq!(
             argv,
             ["--no-daemon", "test", "--tests", "test(needle)"].map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn a_test_filter_passes_through_to_every_js_test_runner() {
+        let options = JobOptions {
+            test_filter: Some("needle".to_owned()),
+            ..JobOptions::default()
+        };
+        let bun = plan_with_toolchains(
+            Profile::Js,
+            JobKind::Test,
+            &options,
+            JsManager::Bun,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("bun test");
+        let bun_test = bun
+            .iter()
+            .find(|step| step.name == "bun test")
+            .expect("bun test step");
+        let argv = step_argv(bun_test, options.test_filter.as_deref());
+        assert_eq!(
+            argv[argv.len() - 2..],
+            ["-t".to_owned(), "needle".to_owned()]
+        );
+        for (manager, expected) in [(JsManager::Npm, "npm test"), (JsManager::Pnpm, "pnpm test")] {
+            let plan = plan_with_toolchains(
+                Profile::Js,
+                JobKind::Test,
+                &options,
+                manager,
+                CBuild::Cmake,
+                JavaBuild::Maven,
+            )
+            .expect("js test");
+            let test_step = plan
+                .iter()
+                .find(|step| step.name == expected)
+                .expect("test step");
+            let argv = step_argv(test_step, options.test_filter.as_deref());
+            assert_eq!(
+                argv[argv.len() - 2..],
+                ["--".to_owned(), "needle".to_owned()],
+                "{expected}"
+            );
+        }
+        let check = plan_with_toolchains(
+            Profile::Js,
+            JobKind::Check,
+            &options,
+            JsManager::Bun,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+        )
+        .expect("js check");
+        let bun_check = check
+            .iter()
+            .find(|step| step.name == "bun test")
+            .expect("check test step");
+        let argv = step_argv(bun_check, options.test_filter.as_deref());
+        assert_eq!(
+            argv[argv.len() - 2..],
+            ["-t".to_owned(), "needle".to_owned()],
+            "check's test step is filtered too"
         );
     }
 

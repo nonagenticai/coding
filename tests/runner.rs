@@ -2047,6 +2047,13 @@ fn image_tools(work: &Path, trivy: &str) -> coding::runner::security::Tools {
     tools
 }
 
+/// The `Tools` an `sbom_vulns` job needs: `syft` and `grype` (resolved beside trivy's fixture).
+fn vuln_tools(work: &Path, syft: &str, grype: &str) -> coding::runner::security::Tools {
+    let mut tools = sbom_tools(work, syft);
+    let _ = fake_tool(&work.join(".tools"), "grype", grype);
+    tools
+}
+
 #[tokio::test]
 async fn crate_map_maps_direct_pypi_dependencies_from_uv_lock() {
     let work = WorkDir::new("crate-map");
@@ -2450,6 +2457,209 @@ async fn image_scan_refuses_an_unauthenticated_registry() {
     assert_eq!(result.status, Status::Unsupported, "{result:?}");
     assert!(
         result.summary.contains("cannot authenticate"),
+        "{}",
+        result.summary
+    );
+}
+
+#[tokio::test]
+async fn sbom_vulns_runs_syft_then_grype_and_returns_bounded_findings() {
+    let work = WorkDir::new("sbom-vulns");
+    let sbom = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "metadata": {"tools": {"components": [{"name": "syft", "version": "1.57.0"}]}},
+        "components": [{
+            "type": "library",
+            "name": "pkg",
+            "version": "1.0",
+            "purl": "pkg:pypi/pkg@1.0",
+            "licenses": [{"license": {"id": "MIT"}}]
+        }]
+    });
+    let syft = format!("cat <<'EOF'\n{sbom}\nEOF\nexit 0");
+    let grype = r#"if [ "$1" = "sbom" ] && [ -f "${2#sbom:}" ]; then
+cat <<'EOF'
+{"matches":[{"vulnerability":{"id":"CVE-2026-1111","description":"bad package","severity":"High","fix":{"versions":["1.0.1"]}},"artifact":{"name":"pkg","version":"1.0"}},{"vulnerability":{"id":"CVE-2026-1112","title":"other bug","severity":"LOW"},"artifact":{"name":"util","version":"2.0"}}]}
+EOF
+else
+echo "grype received no sbom file: $2" >&2
+exit 3
+fi"#;
+    let tools = vuln_tools(work.source(), &syft, grype);
+    let source = inline_source(&[("pyproject.toml", "[project]\nname = \"x\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::SbomVulns, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let check = result.checks.first().expect("a vulnerability check");
+    assert_eq!(check.name, "sbom_vulnerabilities");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Passed);
+    let findings = check.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 2);
+    let first = &findings.items[0];
+    assert_eq!(first.id, "CVE-2026-1111");
+    assert_eq!(first.title, "bad package");
+    assert_eq!(first.severity.as_deref(), Some("high"));
+    assert_eq!(first.package.as_deref(), Some("pkg"));
+    assert_eq!(first.fixed_version.as_deref(), Some("1.0.1"));
+    let second = &findings.items[1];
+    assert_eq!(second.id, "CVE-2026-1112");
+    assert_eq!(second.title, "other bug");
+    let report = result.sboms.first().expect("the sbom report");
+    assert_eq!(report.count, 1);
+    assert_eq!(report.tool, "1.57.0");
+    assert!(
+        result.summary.contains("2 vulnerabilities"),
+        "{}",
+        result.summary
+    );
+}
+
+#[tokio::test]
+async fn sbom_vulns_without_grype_is_unsupported_not_clean() {
+    let work = WorkDir::new("sbom-vulns-no-grype");
+    // Only syft is faked: grype does not exist beside the fixture trivy.
+    let tools = sbom_tools(work.source(), "exit 0");
+    let source = inline_source(&[("pyproject.toml", "[project]\nname = \"x\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::SbomVulns, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(result.summary.contains("grype"), "{}", result.summary);
+    assert!(result.checks.is_empty());
+}
+
+#[tokio::test]
+async fn sbom_vulns_with_an_unparseable_grype_report_is_failed() {
+    let work = WorkDir::new("sbom-vulns-bad-grype");
+    let sbom = r#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[]}"#;
+    let syft = format!("echo '{sbom}'; exit 0");
+    let tools = vuln_tools(work.source(), &syft, "echo 'not json'; exit 0");
+    let source = inline_source(&[("pyproject.toml", "[project]\nname = \"x\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::SbomVulns, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let check = result.checks.first().expect("check");
+    assert_eq!(check.name, "sbom_vulnerabilities");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Failed);
+    assert!(
+        check.reason.as_deref().unwrap_or("").contains("not JSON"),
+        "{check:?}"
+    );
+    assert!(
+        result.sboms.is_empty(),
+        "a failed scan carries no sbom report"
+    );
+}
+
+#[tokio::test]
+async fn image_scan_over_a_dockerfile_scans_each_from_base_image() {
+    let work = WorkDir::new("image-scan-dockerfile");
+    let trivy = r#"case "$2" in
+  alpine:3.20)
+    cat <<'EOF'
+{"SchemaVersion":2,"Results":[{"Target":"alpine:3.20","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-2001","Title":"alpine bug","Severity":"HIGH","PkgName":"openssl","InstalledVersion":"3.3.1-r1"}]}]}
+EOF
+    ;;
+  node:22-slim)
+    cat <<'EOF'
+{"SchemaVersion":2,"Results":[{"Target":"node:22-slim","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-2002","Title":"node bug","Severity":"LOW","PkgName":"zlib","InstalledVersion":"1.3"}]}]}
+EOF
+    ;;
+  *)
+    echo "unexpected image $2" >&2
+    exit 2
+    ;;
+esac"#;
+    let tools = image_tools(work.source(), trivy);
+    let source = inline_source(&[(
+        "Dockerfile",
+        "ARG BASE=alpine:3.20\nFROM ${BASE} AS build\nRUN true\nFROM node:22-slim\nFROM build AS test\nFROM scratch AS out\n",
+    )]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::ImageScan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let check = result.checks.first().expect("an image check");
+    assert_eq!(check.name, "image");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Passed);
+    let findings = check.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 2);
+    let ids: Vec<&str> = findings.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, vec!["CVE-2026-2001", "CVE-2026-2002"]);
+    let reason = check.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("alpine:3.20"), "{reason}");
+    assert!(reason.contains("node:22-slim"), "{reason}");
+}
+
+#[tokio::test]
+async fn image_scan_over_a_dockerfile_refuses_a_private_base_registry() {
+    let work = WorkDir::new("image-scan-dockerfile-private");
+    let tools = image_tools(work.source(), "exit 0");
+    let source = inline_source(&[(
+        "Dockerfile",
+        "FROM registry.internal:5000/nonagenticai/coding:1.2.3\n",
+    )]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::ImageScan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains("cannot authenticate"),
+        "{}",
+        result.summary
+    );
+    assert!(
+        result.summary.contains("public registry"),
+        "{}",
+        result.summary
+    );
+    assert!(result.checks.is_empty());
+}
+
+#[tokio::test]
+async fn image_scan_over_a_tree_without_a_dockerfile_is_unsupported() {
+    let work = WorkDir::new("image-scan-no-dockerfile");
+    let tools = image_tools(work.source(), "exit 0");
+    let source = inline_source(&[("README.md", "no Dockerfile here\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::ImageScan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains("no Dockerfile"),
         "{}",
         result.summary
     );
