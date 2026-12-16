@@ -368,6 +368,7 @@ fn hook_decision(input: &str) -> String {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn stdio_jsonrpc_and_tools_list() {
     let (_mock, url) = spawn_mock().await;
     let journal = temp_journal("stdio");
