@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use crate::client::pack::{self, Snapshot};
+use crate::client::pack;
 use crate::workspace;
 
 use super::client::{CodingHttp, Config};
@@ -1216,12 +1216,13 @@ fn restrict_tree_to_dir(tree: &mut pack::Tree, dir: &Path) -> Result<(), Adapter
 /// `POST /api/sources`, returning the service's `{id, sha256, bytes, files}` response.
 async fn local_upload(ctx: &Context, dir: &str) -> Result<Value, AdapterError> {
     let canonical = confine_local_dir(dir)?;
-    let mut tree = pack::collect(&canonical, Snapshot::Worktree).map_err(|error| match error {
-        pack::PackError::Usage(message) => AdapterError::invalid_argument(message),
-        pack::PackError::Io(message) => {
-            AdapterError::invalid_argument(format!("local source: {message}"))
-        }
-    })?;
+    let mut tree =
+        pack::collect(&canonical, pack::Snapshot::Worktree).map_err(|error| match error {
+            pack::PackError::Usage(message) => AdapterError::invalid_argument(message),
+            pack::PackError::Io(message) => {
+                AdapterError::invalid_argument(format!("local source: {message}"))
+            }
+        })?;
     restrict_tree_to_dir(&mut tree, &canonical)?;
     let blob = pack::pack(&tree).map_err(|error| match error {
         pack::PackError::Usage(message) => AdapterError::invalid_argument(message),
