@@ -35,9 +35,13 @@ ARG GRADLE_VERSION=8.10.2
 ARG DOTNET_VERSION=8.0.404
 ARG GOOGLE_JAVA_FORMAT_VERSION=1.22.0
 ARG GOOGLE_JAVA_FORMAT_SHA256=16b2a1ee938686c8b1d88abf19eb83dfd0d623cee9de6fc6d09980214f816d3f
+ARG CARGO_LLVM_COV_VERSION=0.6.19
+ARG GCOVR_VERSION=8.2
+ARG PYTEST_COV_VERSION=7.0.0
 
 FROM debian:12-slim AS build
 ARG RUST_TOOLCHAIN
+ARG CARGO_LLVM_COV_VERSION
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # build-essential/ca-certificates/cmake/perl/pkg-config: linking the control plane's deps
 # (aws-lc-sys). git: `[patch.crates-io]` in Cargo.toml pins sqlx-sqlite to a git rev, so the
@@ -50,6 +54,7 @@ RUN apt-get update \
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
+    && rustup component add llvm-tools-preview --toolchain "${RUST_TOOLCHAIN}" \
     && rustc --version
 
 WORKDIR /src
@@ -75,6 +80,14 @@ RUN --mount=type=cache,target=/opt/cargo/registry \
     cargo install sqlx-cli --version "${SQLX_CLI_VERSION}" \
         --no-default-features --features postgres,rustls --root /out/sqlx \
     && install -D -m 0755 /out/sqlx/bin/sqlx /out/sqlx-bin
+
+# cargo-llvm-cov: the Rust coverage plan (`cargo llvm-cov nextest --lcov`). Pinned and installed
+# beside the toolchain whose llvm-tools-preview component it drives.
+RUN --mount=type=cache,target=/opt/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo install cargo-llvm-cov --version "${CARGO_LLVM_COV_VERSION}" --locked \
+        --root /out/llvm-cov \
+    && install -D -m 0755 /out/llvm-cov/bin/cargo-llvm-cov /out/cargo-llvm-cov-bin
 
 # sccache: the client side of the compilation cache. A static musl binary, fetched and
 # sha256-verified from the release's own asset exactly as `.github/workflows/rust-library.yml`
@@ -248,6 +261,8 @@ FROM mcr.microsoft.com/dotnet/sdk:${DOTNET_VERSION} AS dotnet
 # built against an older glibc, which runs forward without complaint.
 FROM postgres:19
 ARG RUST_TOOLCHAIN
+ARG GCOVR_VERSION
+ARG PYTEST_COV_VERSION
 # build-essential/libssl: linking a target repo's native dependencies (aws-lc-sys, ring, …).
 # git: cloning the job's source. ca-certificates: crates.io + git over TLS.
 # redis-server: the throwaway Redis the runner starts for a test step (src/runner/redis.rs);
@@ -279,6 +294,7 @@ COPY --from=build /opt/rustup /opt/rustup
 COPY --from=build /opt/cargo/bin /opt/cargo/bin
 COPY --from=build /out/coding-runner /usr/local/bin/coding-runner
 COPY --from=build /out/sqlx-bin /usr/local/bin/sqlx
+COPY --from=build /out/cargo-llvm-cov-bin /usr/local/bin/cargo-llvm-cov
 # The compilation cache's client. Its endpoint and credentials arrive per job, never from here.
 COPY --from=sccache /out/sccache /usr/local/bin/sccache
 COPY --from=nextest /out/cargo-nextest /usr/local/bin/cargo-nextest
@@ -338,9 +354,11 @@ RUN uv python install 3.14 \
 ENV UV_TOOL_DIR=/opt/uv/tools
 RUN uv tool install --python 3.14 ruff==0.17.6 \
     && uv tool install --python 3.14 pip-audit==2.10.1 \
-    && uv tool install --python 3.14 pytest==8.3.0 \
+    && uv tool install --python 3.14 --with pytest-cov==${PYTEST_COV_VERSION} pytest==8.3.0 \
+    && uv tool install --python 3.14 gcovr==${GCOVR_VERSION} \
     && ln -sf /opt/uv/tools/ruff/bin/ruff /usr/local/bin/ruff \
-    && ln -sf /opt/uv/tools/pytest/bin/pytest /usr/local/bin/pytest
+    && ln -sf /opt/uv/tools/pytest/bin/pytest /usr/local/bin/pytest \
+    && ln -sf /opt/uv/tools/gcovr/bin/gcovr /usr/local/bin/gcovr
 # semgrep 1.188.0 requires Python >=3.10; installed under its own uv-managed 3.13 so it cannot
 # disturb the 3.14 environment ruff/pip-audit use. The ruleset is the pinned copy above.
 RUN uv python install 3.13 \
@@ -372,10 +390,14 @@ RUN /opt/cargo/bin/rustc --version \
     && clang-format --version \
     && /opt/cargo/bin/cargo fmt --version \
     && /opt/cargo/bin/cargo clippy --version \
+    && /opt/cargo/bin/cargo llvm-cov --version \
+    && rustup component list --installed | grep -q llvm-tools-preview \
     && uv --version \
     && python --version \
     && python3 --version \
     && pytest --version \
+    && /opt/uv/tools/pytest/bin/python -c 'import pytest_cov' \
+    && gcovr --version \
     && ruff --version \
     && make --version \
     && sqlx --version \

@@ -95,6 +95,14 @@ The tree decides the toolchain; there is no language-specific job kind.
 | `java` | `pom.xml`, `build.gradle` or `build.gradle.kts` | `google-java-format --dry-run --set-exit-if-changed`, `mvn -B -Dstyle.color=never test` (surefire JUnit) or `gradle --no-daemon test` (JUnit); build `mvn -B -DskipTests package` / `gradle --no-daemon assemble` |
 | `csharp` | a root `.sln` or `.csproj` | `dotnet format --verify-no-changes`, `dotnet build`, `dotnet test` (TRX report or console summary) |
 
+Coverage (`options.coverage`) has a compiled-in plan and parser for every profile — Rust
+`cargo llvm-cov`, Python pytest-cov, Go `go test -coverprofile`, JS bun lcov, C `gcovr --xml`,
+Java JaCoCo XML (Maven plugin coordinates or Gradle `jacocoTestReport`) and C# coverlet
+`XPlat Code Coverage` Cobertura XML. `options.list_tests` is bounded for Rust, Python, Go, C
+(`ctest -N`) and C# (`dotnet test --list-tests`); JS and Java answer `unsupported`. `format`
+covers all profiles (Java runs `google-java-format --replace`, C# `dotnet format`); `lock` covers
+Rust, Python, JS and Go.
+
 `--profile auto` (the default) detects the profile from the packed tree; a repository carrying
 several toolchains must choose with `--profile rust|python|js|go|c|java|csharp`, and a tree
 without any recognised marker is a usage error before anything is uploaded. `rust` is the server-side default and the field is
@@ -222,7 +230,7 @@ Rust 1.100.0 (pinned in `rust-toolchain.toml` and both Dockerfiles' `ARG RUST_TO
 | `src/db.rs` | pool + `MIGRATOR` (`migrations/*.sql`, run at startup) |
 | `src/error.rs` | `AppError` renders `{"detail": ...}` like FastAPI |
 | `parity.toml`, `parity/` | parity contract with the Python source(s) |
-| `images/runner/` | the job image: the Rust and Python toolchains + `coding-runner` |
+| `images/runner/` | the job image: the pinned language toolchains (Rust, Python, JS, Go, C/C++, Java, C#) + `coding-runner` |
 | `Dockerfile` | the control-plane image |
 
 ## Run and test

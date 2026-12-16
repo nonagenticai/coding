@@ -234,21 +234,24 @@ impl Profile {
         }
     }
 
-    /// Whether this profile has a coverage tool plan (`coverage.rs`). Every profile this branch
-    /// carries is supported; a later profile without one can return `false` and coverage is
-    /// refused at validation rather than silently omitted.
+    /// Whether this profile has a coverage tool plan and report reader (`coverage.rs`). Every
+    /// profile carries one; coverage is refused at validation for any profile that does not.
     #[must_use]
     pub fn supports_coverage(self) -> bool {
         matches!(
             self,
-            Self::Rust | Self::Python | Self::Js | Self::Go | Self::C
+            Self::Rust | Self::Python | Self::Js | Self::Go | Self::C | Self::Java | Self::CSharp
         )
     }
 
-    /// Whether this profile has a bounded test-name lister for `options.list_tests`.
+    /// Whether this profile has a bounded test-name lister for `options.list_tests`. JavaScript
+    /// and Java have none; C# uses `dotnet test --list-tests`.
     #[must_use]
     pub fn supports_list_tests(self) -> bool {
-        matches!(self, Self::Rust | Self::Python | Self::Go | Self::C)
+        matches!(
+            self,
+            Self::Rust | Self::Python | Self::Go | Self::C | Self::CSharp
+        )
     }
 
     /// Whether this profile's marker is present at the root of `dir`. A marker written with a
@@ -1258,7 +1261,7 @@ fn validate_parity_behaviour(
                 "{field}.start must carry at least the program"
             )));
         }
-        crate::runner::command::validate_argv(&side.start)
+        crate::runner::command::validate_side_argv(&side.start)
             .map_err(|message| InputError::new(format!("{field}.start: {message}")))?;
         if let Some(migrate) = &side.migrate {
             if migrate.is_empty() {
@@ -1266,7 +1269,7 @@ fn validate_parity_behaviour(
                     "{field}.migrate must carry at least the program"
                 )));
             }
-            crate::runner::command::validate_argv(migrate)
+            crate::runner::command::validate_side_argv(migrate)
                 .map_err(|message| InputError::new(format!("{field}.migrate: {message}")))?;
         }
         if let Some(workdir) = &side.workdir {
@@ -1365,7 +1368,7 @@ fn validate_parity_behaviour(
                 for (source, side) in &behaviour.sides {
                     let mut argv = side.start.clone();
                     argv.extend(case.args.iter().cloned());
-                    crate::runner::command::validate_argv(&argv).map_err(|message| {
+                    crate::runner::command::validate_side_argv(&argv).map_err(|message| {
                         InputError::new(format!(
                             "case {:?} on side {source:?} argv: {message}",
                             case.name
@@ -2364,6 +2367,16 @@ impl JobInput {
                     "input.options.list_tests is only valid for kind test",
                 ));
             }
+            if let Some(profile) = profiles
+                .iter()
+                .find(|profile| !profile.supports_list_tests())
+            {
+                return Err(InputError::new(format!(
+                    "input.options.list_tests is not supported for profile {}: no bounded test \
+                     lister is compiled in",
+                    profile.as_str()
+                )));
+            }
             if self.options.coverage {
                 return Err(InputError::new(
                     "input.options.list_tests and input.options.coverage are mutually exclusive: \
@@ -2395,6 +2408,15 @@ impl JobInput {
                     profile.as_str()
                 )));
             }
+        }
+        if self.options.test_filter.is_some()
+            && let Some(profile) = profiles.iter().find(|profile| **profile == Profile::Js)
+        {
+            return Err(InputError::new(format!(
+                "input.options.test_filter is not supported for profile {}: the js test \
+                 command cannot be filtered by a compiled-in argv addition",
+                profile.as_str()
+            )));
         }
         if let Some(filter) = &self.options.test_filter
             && (filter.trim().is_empty()
@@ -3359,6 +3381,16 @@ mod tests {
                 .is_ok()
         );
         assert!(
+            input(Profile::Java, coverage.clone())
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        assert!(
+            input(Profile::CSharp, coverage.clone())
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        assert!(
             input(Profile::Go, coverage.clone())
                 .validate(JobKind::Check)
                 .is_err()
@@ -3423,6 +3455,20 @@ mod tests {
             .is_err()
         );
         assert!(
+            input(Profile::CSharp, list.clone())
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        for profile in [Profile::Js, Profile::Java] {
+            let error = input(profile, list.clone())
+                .validate(JobKind::Test)
+                .expect_err("profile has no bounded lister");
+            assert!(
+                error.message.contains("list_tests") && error.message.contains("no bounded test"),
+                "{profile:?}: {error:?}"
+            );
+        }
+        assert!(
             input(
                 Profile::Rust,
                 JobOptions {
@@ -3434,6 +3480,23 @@ mod tests {
             .validate(JobKind::Test)
             .is_err()
         );
+        // test_filter: js cannot honour a filter, Java and C# can.
+        let filter = JobOptions {
+            test_filter: Some("test(a)".to_owned()),
+            ..JobOptions::default()
+        };
+        let error = input(Profile::Js, filter.clone())
+            .validate(JobKind::Test)
+            .expect_err("js test_filter must be refused");
+        assert!(error.message.contains("test_filter"), "{error:?}");
+        for profile in [Profile::Java, Profile::CSharp] {
+            assert!(
+                input(profile, filter.clone())
+                    .validate(JobKind::Test)
+                    .is_ok(),
+                "{profile:?}"
+            );
+        }
         // Multi-source: race requires every source to be Go.
         let mixed = JobInput {
             profile: Profile::Rust,

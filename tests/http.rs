@@ -143,8 +143,40 @@ async fn capabilities_route_is_static_and_in_openapi() {
     assert!(
         unsupported
             .iter()
-            .any(|kind| kind.as_str() == Some("parity_schema"))
+            .any(|kind| kind.as_str() == Some("parity_perf")),
+        "parity_perf remains refused: {unsupported:?}"
     );
+    for implemented in ["parity_schema", "parity_behaviour"] {
+        assert!(
+            !unsupported
+                .iter()
+                .any(|kind| kind.as_str() == Some(implemented)),
+            "{implemented} is implemented and must not be unsupported"
+        );
+        assert!(
+            doc["job_kinds"].as_array().is_some_and(|kinds| kinds
+                .iter()
+                .any(|kind| kind["name"] == implemented && kind["execution"] == "pod")),
+            "{implemented} must be listed as a pod job kind"
+        );
+    }
+    let java = profiles
+        .iter()
+        .find(|profile| profile["name"] == "java")
+        .expect("java profile");
+    assert_eq!(java["coverage"], true);
+    assert_eq!(java["coverage_formats"], serde_json::json!(["jacoco-xml"]));
+    assert_eq!(java["test_discovery"], false);
+    let csharp = profiles
+        .iter()
+        .find(|profile| profile["name"] == "csharp")
+        .expect("csharp profile");
+    assert_eq!(csharp["coverage"], true);
+    assert_eq!(
+        csharp["coverage_formats"],
+        serde_json::json!(["cobertura-xml"])
+    );
+    assert_eq!(csharp["test_discovery"], true);
     assert!(
         doc["job_kinds"]
             .as_array()
@@ -154,6 +186,8 @@ async fn capabilities_route_is_static_and_in_openapi() {
     assert_eq!(runner["coverage"], true);
     assert_eq!(runner["list_tests"], true);
     assert_eq!(runner["race"], true);
+    assert_eq!(runner["java"], true);
+    assert_eq!(runner["csharp"], true);
     assert!(runner["profiles"].is_array());
     assert!(
         serde_json::to_value(openapi()).unwrap()["paths"]["/api/capabilities"]["get"].is_object(),

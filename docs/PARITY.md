@@ -132,10 +132,10 @@ Status legend: **ported** = a job kind does the work; **partial** = job kind exi
 
 | Family | Rust status | Verdict |
 |---|---|---|
-| Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build` kinds with `rust`/`python`/`js`/`go`/`c`/`java`/`csharp` profiles | **ported** |
+| Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build`, `format` and `lock` kinds with `rust`/`python`/`js`/`go`/`c`/`java`/`csharp` profiles, coverage for every profile and bounded `list_tests` for rust/python/go/c/csharp; plans and parsers are covered by unit and fake-tool tests, while real toolchains run in the kata runner image, not on the CI host | **ported** (guarded integration) |
 | Results store/history/archive, orchestration suites and plans | **absent** | **drop** — conveyor's flow records job ids; `GET /api/jobs/{id}` + events is the durable record |
 | AI test insights (`/api/tests/ai/*`, 26 routes) | **absent** | **drop** |
-| Parity harness (`/api/parity/*`: openapi, schema, behaviour, perf) | **partial** — `parity_openapi` (`src/parity.rs`), `parity_schema` (`src/parity_schema.rs`) and `parity_behaviour` (`src/parity_behaviour.rs`) implemented; `parity_perf` refused at create (`parity_perf` has no consumer) | **fix** — backlog item 1 (done for schema/behaviour) |
+| Parity harness (`/api/parity/*`: openapi, schema, behaviour, perf) | **implemented (perf refused)** — `parity_openapi` (`src/parity.rs`), `parity_schema` (`src/parity_schema.rs`) and `parity_behaviour` (`src/parity_behaviour.rs`); `parity_perf` refused at create (`parity_perf` has no consumer). Pure diff/migration-detection and CLI behaviour tests always run in CI; the Postgres 19/Redis integration tests print an explicit `SKIP` when those binaries are absent | **done** — backlog item 1 |
 
 ### coding-gateway (port 8687)
 
@@ -272,7 +272,9 @@ with escaping links skipped, base64 binary reads and chunked `POST /api/workspac
 gets its own fresh throwaway PostgreSQL 19 cluster from `src/runner/postgres.rs`, migrated by a
 compiled-in per-profile step — Python `uv run alembic upgrade head` when `alembic.ini` (or
 `migrations/env.py`) is present, Rust `sqlx migrate run` when `migrations/` and `sqlx` in
-`Cargo.toml` are present, otherwise `schema.sql` through `psql`. Catalogs are introspected into a
+`Cargo.toml` are present, otherwise `schema.sql` through `psql` (the fallback works for any
+profile, including Java and C#). The throwaway PostgreSQL 19 binaries default to
+`/usr/lib/postgresql/19/bin` and can be overridden with `CODING_PG_BIN_DIR`. Catalogs are introspected into a
 deterministic snapshot of tables, columns (type, nullability, default, ordinal), primary/foreign/
 unique/check constraints, non-constraint indexes, enums and sequences; per-source mapping
 normalizes schema/table-prefix and ignore lists drop named objects. The target is diffed against
@@ -286,8 +288,19 @@ with differences and `truncated`. The job is `failed` when not equal or not comp
 `input.parity.behaviour` is closed: `cases` (1..=100, ordered), optional `ignore_paths` (JSON
 Pointers), `compare_stderr` (default false), and `sides` keyed by every source in `input.sources`.
 A side is `{"kind": "cli"|"http", "workdir"?, "start": [argv...], "migrate"?: [argv...],
-"health"?: "/health", "env"?: {...}, "headers"?: {...}}`. Every `start` and `migrate` argv is
-validated against the compiled-in `runner::command` allowlist (never a shell). CLI cases add
+"health"?: "/health", "env"?: {...}, "headers"?: {...}}`. Every `start`, `migrate` and CLI
+case argv is validated against the bounded parity-side allowlist
+(`runner::command::validate_side_argv`, never a shell): the `command`-kind allowlist plus
+`java` (`-jar <relative.jar>` or `-cp <relative path> <MainClass>` with bounded trailing args),
+`mvn` (bounded flags and goals `test`/`compile`/`package`/`verify`/`test-compile`/
+`spring-boot:run`/`flyway:migrate`/`liquibase:update`), `gradle` (bounded flags and tasks
+`test`/`build`/`run`/`bootRun`/`check`/`flywayMigrate`/`liquibaseUpdate`), `dotnet` (`run`,
+`<relative.dll>`, `build`, `test` or `ef database update`, bounded flags and relative project
+paths), `uvicorn` and `python -m uvicorn` (`module:attr`, `--host`, `--port`, `--log-level`,
+`--app-dir`, `--no-access-log`) and `psql` (`-X`/`--no-psqlrc`, `-q`/`--quiet`, `-v
+ON_ERROR_STOP=1`, `-f <relative.sql>`, one `postgres://` DSN). Every path must be relative inside
+the side's workdir; shells, absolute paths, arbitrary flags/goals and other binaries are refused.
+CLI cases add
 `args` to `start` and compare exit/stdout (and stderr when `compare_stderr`) with a 1 MiB capture
 cap. HTTP sides start against fresh throwaway PostgreSQL and Redis, poll the health path, and
 replay ordered requests (`{method?, path, headers?, body?}`), comparing status, an expected header
@@ -296,6 +309,19 @@ subset and JSON body (`ignore_paths` applied). Expectations come from inline `ex
 or a relative `recording` JSON file (inline fields override the recording). Origin sides run
 first, target last. Every case is reported (`result.parity_behaviour.cases[]`, none dropped),
 differences and errors are bounded, and `equal` is true only when computed and every case matched.
+
+### Tests and CI coverage
+
+Pure tests always run without external services: schema snapshot normalization, diff and
+truncation, migration detection (`detect_migration_in`: Python `alembic.ini` or
+`migrations/env.py`, Rust `migrations/` plus `sqlx` in `Cargo.toml`, otherwise `schema.sql` for
+any profile), and the CLI `parity_behaviour` replay in `tests/runner.rs` (`python3` on the host).
+The `parity_schema` and HTTP `parity_behaviour` integration tests require throwaway PostgreSQL 19
+binaries (`/usr/lib/postgresql/19/bin`, override `CODING_PG_BIN_DIR`) and `redis-server`. The
+GitHub-hosted CI `checks` job provides Postgres/Redis as Docker services but not host PG19
+binaries, so those integration tests print an explicit `SKIP ...` line (never a silent return)
+and the pure tests remain the CI evidence; the kata runner image carries both binaries and runs
+the integration path.
 
 ### Why `parity_perf` stays refused
 

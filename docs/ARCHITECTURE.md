@@ -69,32 +69,43 @@ cancel poll.
   `impact` (worker-side, no Pod; each returns the same document as its workspace route, plus
   `status: "succeeded"` and, for a workspace source, `workspaces`).
 - `github`: worker-side (no Pod) PR feedback loop. `input.github {operation, repo, number?, ref?, base?, body?, page?, per_page?}`: reads `pr_state`, `pr_checks`, `pr_files`, `pr_comments`, `issue`, `issue_comments`, `branch`, `compare` (repo on `CODING_SOURCE_REPOS`) and comments `pr_comment`, `issue_comment` (repo on `CODING_OUTPUT_REPOS`). Lists are capped at 100 items with `next`. A comment carries a hidden `<!-- coding-job:<id> -->` marker so a lease retry returns the existing comment instead of posting twice. No merge/fork/branch write exists.
-- `input.options.test_filter`: restrict a `test`/`check` run to matching tests (nextest `-E`
-  expression for Rust, pytest `-k` expression for Python; Rust doctests are skipped); gated on the
-  runner image's `CODING_RUNNER_TEST_FILTER` flag. `input.options.paths` filters a mutating job's
+- `input.options.test_filter`: restrict a `test`/`check` run to matching tests where the
+  compiled-in argv can honour it — Rust nextest/llvm-cov `-E`, Python pytest `-k`, Go `go test
+  -run`, C `ctest -R`, C# `dotnet test --filter`, Java Maven `-Dtest=<filter>` and Gradle
+  `--tests <filter>`; Rust doctests are skipped. JavaScript (`js`) refuses `test_filter` at
+  validation because its package-script test command cannot accept a bounded filter argv. Gated
+  on the runner image's `CODING_RUNNER_TEST_FILTER` flag. `input.options.paths` filters a mutating job's
   returned changed files by `prefix`/`include`/`exclude`; `input.options.result_files`
   (`inline|artifact`) keeps small results inline or forces the artifact transport.
 - `input.options.coverage` (`test` only, supported profiles): run the profile's coverage-aware
   test step and return `result.coverage` — `{computed, error?, files: [{path, lines?,
   functions?, branches?}], totals: {lines?, functions?, branches?}, files_clipped}`, each metric
-  `{covered, total, percent}` (percent null when total is 0). Python uses pytest-cov JSON
-  (`--cov --cov-fail-under=0 --cov-report=json:…`), Rust `cargo llvm-cov nextest --lcov` (lcov or
-  llvm-cov JSON parse), Go `go test -coverprofile`, JS `bun test --coverage` (lcov or Istanbul
-  JSON; npm/pnpm answer explicit `computed:false`), C `gcovr --xml` (Cobertura XML; parsers also
-  cover gcov text, Java JaCoCo XML and C# coverlet/Cobertura XML for their profile slices).
-  Requested but uncomputed is always an explicit `computed:false` with `error`, never a silent
-  omission. Files are capped at 500 (`files_clipped:true`) and totals still describe every file.
+  `{covered, total, percent}` (percent null when total is 0). Python runs
+  `uv run --with pytest-cov==7.0.0 pytest --cov --cov-fail-under=0 --cov-report=json:…` (pytest-cov
+  JSON), Rust `cargo llvm-cov nextest --lcov` (lcov or llvm-cov JSON parse), Go
+  `go test -coverprofile`, JS `bun test --coverage` (lcov or Istanbul JSON; npm/pnpm answer explicit
+  `computed:false`), C `gcovr --xml` (Cobertura XML), Java JaCoCo XML — Maven runs
+  `mvn -B -Dstyle.color=never org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent test
+  org.jacoco:jacoco-maven-plugin:0.8.12:report` and Gradle runs `gradle --no-daemon test
+  jacocoTestReport` only when the build script mentions `jacoco` (otherwise the normal test plan
+  runs and coverage is an explicit `computed:false`) — and C#
+  `dotnet test --collect:XPlat Code Coverage --results-directory .coding-coverage` with the
+  coverlet Cobertura XML under `.coding-coverage/`. Requested but uncomputed is always an explicit
+  `computed:false` with `error`, never a silent omission. Files are capped at 500
+  (`files_clipped:true`) and totals still describe every file.
 - `input.options.list_tests` (`test` only, exclusive with `coverage`/`race`/`test_filter`): run the
   profile's compiled-in lister without tests, database or Redis (`cargo nextest list`,
-  `pytest --collect-only -q`, `go test -list . ./...`, `ctest -N`) and return bounded sorted names
-  in `result.list_tests` (`{check, names, count, truncated, source?, reason?}`, cap 500) usable
-  with `test_filter`. Profiles without a bounded lister (JS; Makefile-only C) return
-  `status: unsupported` with the reason.
+  `pytest --collect-only -q`, `go test -list . ./...`, `ctest -N`, `dotnet test --list-tests`) and
+  return bounded sorted names in `result.list_tests` (`{check, names, count, truncated, source?,
+  reason?}`, cap 500) usable with `test_filter`. Profiles without a bounded lister (JS, Java, and
+  Makefile-only C) are refused at validation (`Profile::supports_list_tests`) and also return
+  `status: unsupported` with the reason when called directly.
 - `input.options.race` (`test` only, `go` profile only): add `-race` to the `go test` step.
 - `GET /api/capabilities`: each profile reports its markers, job kinds, tools, test types,
   coverage support and formats, and `list_tests` discovery support; the document also lists
-  accepted/refused job kinds and static `runner_capabilities` flags (including `coverage`,
-  `list_tests`, `race`).
+  accepted/refused job kinds and static compiled-in `runner_capabilities` flags (including
+  `java`, `csharp`, `coverage`, `list_tests`, `race`). Those flags describe this build's runner
+  plans, not the worker's `CODING_RUNNER_*` environment gates.
 - `input.analyze.families`: which static-analysis families an `analyze` job runs — a bounded list
   of `structure`, `complexity`, `dependency`, `quality` and `hunts`; omitted/empty means every
   family applicable to the tree's detected ecosystem. Only `analyze` may set it; unknown, repeated
@@ -118,7 +129,7 @@ cancel poll.
   the result). `parity_schema` and `parity_behaviour` carry typed contracts under `input.parity`;
   `parity_perf` is refused at create (`400 unsupported_job_kind`) — no consumer and no
   deterministic contract.
-- `Profile`: `rust` (default, omitted on the wire) | `python` | `js` | `go` | `c`.
+- `Profile`: `rust` (default, omitted on the wire) | `python` | `js` | `go` | `c` | `java` |
   `csharp`.
 
 ## Runner plans
@@ -152,18 +163,22 @@ Plans are compiled-in tables (`src/runner/mod.rs`), never a shell string:
   job with no other check is `unsupported`) rather than failing the tree. Test reports are read
   from `target/surefire-reports/TEST-*.xml` (Maven) or `build/test-results/test/TEST-*.xml`
   (Gradle); when no XML report exists and the console carries a `Tests run:` / `tests completed`
-  summary, that honest count is parsed instead.
+  summary, that honest count is parsed instead. Format is `google-java-format --replace` over the
+  discovered `.java` sources; `lock` is `unsupported` (Maven/Gradle resolve during build).
 - csharp: `dotnet format --verify-no-changes` (lint), `dotnet build` (build) and `dotnet test`
   (test), with the test step writing a TRX report (`--logger trx;LogFileName=…`) that is parsed
   into `result.tests`; when no TRX file exists, the console summary (`Passed! - Failed: …,
-  Passed: …, Skipped: …, Total: …`) is parsed instead.
+  Passed: …, Skipped: …, Total: …`) is parsed instead. Format is `dotnet format`; `lock` is
+  `unsupported`.
 
 With `input.options.coverage`, the test step writes the profile's report and
 `src/runner/coverage.rs` parses it: Rust `cargo llvm-cov nextest --lcov` (one step, no doctests),
 Python pytest-cov JSON, Go `go test -coverprofile`, JS `bun test --coverage-reporter=lcov`, C
-gcov-instrumented build plus `gcovr --xml`. With `input.options.list_tests`,
-`src/runner/discovery.rs` parses the lister output (`cargo nextest list --message-format short`,
-`pytest --collect-only -q`, `go test -list . ./...`, `ctest -N`).
+gcov-instrumented build plus `gcovr --xml`, Java JaCoCo XML (Maven plugin goals or Gradle
+`jacocoTestReport`) and C# coverlet Cobertura XML under `.coding-coverage/`. With
+`input.options.list_tests`, `src/runner/discovery.rs` parses the lister output
+(`cargo nextest list --message-format short`, `pytest --collect-only -q`,
+`go test -list . ./...`, `ctest -N`, `dotnet test --list-tests`).
 
 Single-source jobs materialise at `/tmp/src`; multi-source jobs at `/tmp/sources/<name>` with a
 per-source `.target`. One Pod serves every source, so a Rust target and its pinned Python sources
@@ -209,10 +224,11 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   encoding:"gzip+base64", data}]` inline; results over 64 files or 96 KiB compressed+encoded are
   uploaded to the job artifact transport and returned as `files_artifact: {count, total_bytes}`.
   The ecosystem is detected from the manifest (`Cargo.toml` / `pyproject.toml` / `package.json`
-  or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile`), never from a lockfile the job
-  may be creating. Python format runs the baked `ruff` tool directly, so a lockless tree formats
-  deterministically without `uv run --frozen`; C/C++ has no lockfile, so `lock` is `unsupported`
-  for it.
+  or `tsconfig.json` / `go.mod` / `CMakeLists.txt` or `Makefile` / `pom.xml` or
+  `build.gradle(.kts)` / root `.sln` or `.csproj`), never from a lockfile the job may be creating.
+  Python format runs the baked `ruff` tool directly, so a lockless tree formats deterministically
+  without `uv run --frozen`; Java runs `google-java-format --replace`, C# runs `dotnet format`.
+  C/C++, Java and C# have no lockfile kind in this runner, so `lock` is `unsupported` for them.
 
 ## Bounded command kind (`command`)
 
@@ -304,9 +320,12 @@ The language profiles pin their toolchains too: Node.js 22.12.0 (with npm), pnpm
 Bun 1.1.38, Go 1.23.4 (go + gofmt), Eclipse Temurin JDK 21.0.5_11, Maven 3.9.9, Gradle 8.10.2,
 google-java-format 1.22.0 (sha256-pinned all-deps jar) and .NET SDK 8.0.404 come from
 version-pinned official images or release assets; CMake/CTest and clang-format come from the
-Debian trixie apt packages of the `postgres:19` runtime base. The runner image build smoke-checks
-`node`, `npm`, `pnpm`, `bun`, `go`, `gofmt`, `java`, `mvn`, `gradle`, `google-java-format`,
-`dotnet`, `cmake`, `ctest` and `clang-format` versions.
+Debian trixie apt packages of the `postgres:19` runtime base. Coverage and discovery tools are
+installed in the build/image too: the `llvm-tools-preview` component plus `cargo-llvm-cov` 0.6.19
+(from the pinned Rust toolchain), `gcovr` 8.2 and `pytest-cov` 7.0.0 (in the baked pytest tool
+environment) via uv tool installs. The runner image build smoke-checks `node`, `npm`, `pnpm`,
+`bun`, `go`, `gofmt`, `java`, `mvn`, `gradle`, `google-java-format`, `dotnet`, `cmake`, `ctest`,
+`clang-format`, `cargo llvm-cov`, the `llvm-tools-preview` component, `gcovr` and `pytest_cov`.
 
 ### Deliberately not ported from `coding-security`
 
@@ -608,8 +627,8 @@ than silently downgrading to the primary identity.
 | `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom` and `image_scan` reports |
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
 | `runner/command.rs` | the `command` kind: compiled-in allowlist, direct-argv execution, output caps, changed files |
-| `runner/coverage.rs` | normalized coverage: profile report paths and pure parsers (pytest JSON, lcov, llvm-cov JSON, Go coverprofile, Istanbul, JaCoCo, Cobertura/gcovr, gcov) |
-| `runner/discovery.rs` | bounded `list_tests` parsers (pytest collect, nextest/cargo list, go test -list, ctest -N, dotnet) |
+| `runner/coverage.rs` | normalized coverage: profile report paths and pure parsers (pytest JSON, lcov, llvm-cov JSON, Go coverprofile, Istanbul, JaCoCo, Cobertura/gcovr) |
+| `runner/discovery.rs` | bounded `list_tests` parsers (pytest collect, nextest/cargo list, go test -list, ctest -N, dotnet test --list-tests) |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
 | `parity_schema.rs` | the in-Pod database schema snapshot/diff for `parity_schema` |
 | `parity_behaviour.rs` | the in-Pod bounded CLI/HTTP replay for `parity_behaviour` |
@@ -617,7 +636,7 @@ than silently downgrading to the primary identity.
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
 | `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions, history manifests, checkpoint/restore) |
 | `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped) |
-| `symbols.rs` | tree-sitter outline (Rust/Python/JS/TS/Go/C/C++ definitions and imports) for `/symbols` |
+| `symbols.rs` | tree-sitter outline (Rust/Python/JS/TS/Go/C/C++/Java/C# definitions and imports) for `/symbols` |
 | `intelligence/` | pure code intelligence: graph, analyses, architecture bundle, diagrams, traceability/anchors, impact |
 | `intelligence_jobs.rs` | worker-side `graph`/`diagram`/`architecture`/`traceability`/`impact` batch jobs (no Pod) |
 | `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |

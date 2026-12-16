@@ -262,7 +262,7 @@ enum SideSnapshot {
     Stopped(Status, String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Migration {
     Alembic,
     Sqlx,
@@ -533,13 +533,19 @@ async fn snapshot_side(
 }
 
 fn detect_migration(side: &Side) -> Option<Migration> {
-    let dir = &side.dir;
-    if side.profile == Profile::Python
+    detect_migration_in(&side.dir, side.profile)
+}
+
+/// Pure migration-step choice for one materialised tree: the profile's own migration tool first,
+/// then `schema.sql` for any profile (the fallback for trees without Alembic/sqlx, including
+/// Java and C#).
+fn detect_migration_in(dir: &Path, profile: Profile) -> Option<Migration> {
+    if profile == Profile::Python
         && (dir.join("alembic.ini").is_file() || dir.join("migrations").join("env.py").is_file())
     {
         return Some(Migration::Alembic);
     }
-    if side.profile == Profile::Rust
+    if profile == Profile::Rust
         && dir.join("migrations").is_dir()
         && dir.join("Cargo.toml").is_file()
         && cargo_mentions_sqlx(&dir.join("Cargo.toml"))
@@ -622,16 +628,22 @@ async fn run_migration(
             ],
         ),
     };
-    if migration != Migration::SchemaSql {
-        let invocation: Vec<String> = std::iter::once(program.clone())
+    let invocation: Vec<String> = if migration == Migration::SchemaSql {
+        // The psql binary is an absolute image path; validate the argv as `psql` so the
+        // parity-side psql rule checks its flags, relative .sql path and DSN shape.
+        std::iter::once("psql".to_owned())
             .chain(args.clone())
-            .collect();
-        if let Err(error) = crate::runner::command::validate_argv(&invocation) {
-            return Err(SideSnapshot::Unavailable(format!(
-                "source {:?}: the compiled-in migration argv is not allowlisted: {error}",
-                side.name
-            )));
-        }
+            .collect()
+    } else {
+        std::iter::once(program.clone())
+            .chain(args.clone())
+            .collect()
+    };
+    if let Err(error) = crate::runner::command::validate_side_argv(&invocation) {
+        return Err(SideSnapshot::Unavailable(format!(
+            "source {:?}: the compiled-in migration argv is not allowlisted: {error}",
+            side.name
+        )));
     }
     let env_refs: Vec<(&str, &str)> = owned_env
         .iter()
@@ -1788,6 +1800,71 @@ mod tests {
         assert!(!report.computed);
         assert!(!report.equal);
         assert_eq!(report.reason.as_deref(), Some("no migration step"));
+    }
+
+    #[test]
+    fn migration_detection_prefers_profile_manifests_then_schema_sql() {
+        fn temp_dir(name: &str) -> PathBuf {
+            let pid = std::process::id();
+            let dir = std::env::temp_dir().join(format!("coding-parity-schema-{pid}-{name}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            dir
+        }
+        let py_alembic = temp_dir("py-alembic");
+        std::fs::write(py_alembic.join("alembic.ini"), "[alembic]\n").expect("write");
+        assert_eq!(
+            detect_migration_in(&py_alembic, Profile::Python),
+            Some(Migration::Alembic)
+        );
+        assert_eq!(detect_migration_in(&py_alembic, Profile::Rust), None);
+
+        let py_env = temp_dir("py-env");
+        std::fs::create_dir_all(py_env.join("migrations")).expect("migrations");
+        std::fs::write(py_env.join("migrations/env.py"), "").expect("write");
+        assert_eq!(
+            detect_migration_in(&py_env, Profile::Python),
+            Some(Migration::Alembic)
+        );
+
+        let rust_sqlx = temp_dir("rust-sqlx");
+        std::fs::create_dir_all(rust_sqlx.join("migrations")).expect("migrations");
+        std::fs::write(
+            rust_sqlx.join("Cargo.toml"),
+            "[package]\nname = \"x\"\n[dependencies]\nsqlx = \"0.8\"\n",
+        )
+        .expect("write");
+        assert_eq!(
+            detect_migration_in(&rust_sqlx, Profile::Rust),
+            Some(Migration::Sqlx)
+        );
+        assert_eq!(detect_migration_in(&rust_sqlx, Profile::Python), None);
+
+        let rust_plain = temp_dir("rust-plain");
+        std::fs::create_dir_all(rust_plain.join("migrations")).expect("migrations");
+        std::fs::write(rust_plain.join("Cargo.toml"), "[package]\nname = \"x\"\n").expect("write");
+        assert_eq!(detect_migration_in(&rust_plain, Profile::Rust), None);
+
+        let schema = temp_dir("schema-sql");
+        std::fs::write(schema.join("schema.sql"), "SELECT 1;\n").expect("write");
+        for profile in [
+            Profile::Rust,
+            Profile::Python,
+            Profile::Java,
+            Profile::CSharp,
+        ] {
+            assert_eq!(
+                detect_migration_in(&schema, profile),
+                Some(Migration::SchemaSql),
+                "{profile:?} falls back to schema.sql"
+            );
+        }
+
+        let empty = temp_dir("empty");
+        assert_eq!(detect_migration_in(&empty, Profile::Python), None);
+        for dir in [py_alembic, py_env, rust_sqlx, rust_plain, schema, empty] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

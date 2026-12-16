@@ -273,6 +273,7 @@ async fn run_test_discovery(
         let python = unit.profile == Profile::Python;
         let go = unit.profile == Profile::Go;
         let c = unit.profile == Profile::C;
+        let csharp = unit.profile == Profile::CSharp;
         let mut stdout_capture = String::new();
         let mut failed = false;
         let last_index = steps.len().saturating_sub(1);
@@ -295,6 +296,13 @@ async fn run_test_discovery(
                 }
                 if c {
                     env.push(("HOME", "/tmp"));
+                }
+                if csharp {
+                    env.push(("HOME", "/tmp"));
+                    env.push(("DOTNET_CLI_HOME", "/tmp"));
+                    env.push(("NUGET_PACKAGES", "/tmp/nuget"));
+                    env.push(("DOTNET_CLI_TELEMETRY_OPTOUT", "1"));
+                    env.push(("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1"));
                 }
                 env
             };
@@ -398,7 +406,8 @@ async fn run_test_discovery(
             Profile::Python => crate::runner::discovery::parse_pytest_collect(&stdout_capture),
             Profile::Go => crate::runner::discovery::parse_go_test_list(&stdout_capture),
             Profile::C => crate::runner::discovery::parse_ctest_list(&stdout_capture),
-            Profile::Js | Profile::Java | Profile::CSharp => Vec::new(),
+            Profile::CSharp => crate::runner::discovery::parse_dotnet_list_tests(&stdout_capture),
+            Profile::Js | Profile::Java => Vec::new(),
         };
         if let Some(last) = steps.last() {
             check_name.clear();
@@ -1051,10 +1060,22 @@ pub async fn run_in_with(
             crate::runner::detect_java_build(&plan_dir).unwrap_or(crate::runner::JavaBuild::Maven);
         // Checked for every unit before a Pod ran anything; a `None` here cannot happen, and is
         // skipped rather than unwrapped because a panic costs the job its result line.
+        // A Gradle coverage request on a tree whose build script does not apply the jacoco
+        // plugin cannot write a report. Run the normal test plan and let coverage.rs report an
+        // explicit `computed: false` reason instead of failing on an unknown Gradle task.
+        let mut plan_options = spec.input.options.clone();
+        let java_gradle_without_jacoco = spec.kind == JobKind::Test
+            && plan_options.coverage
+            && unit.profile == Profile::Java
+            && java_build == crate::runner::JavaBuild::Gradle
+            && !crate::runner::gradle_has_jacoco(&plan_dir);
+        if java_gradle_without_jacoco {
+            plan_options.coverage = false;
+        }
         let Some(planned) = plan_with_toolchains(
             unit.profile,
             spec.kind,
-            &spec.input.options,
+            &plan_options,
             js_manager,
             c_build,
             java_build,
@@ -1088,8 +1109,19 @@ pub async fn run_in_with(
             } else {
                 None
             };
+            let csharp_coverage = coverage_requested && unit.profile == Profile::CSharp;
             let dotnet_trx_path = if step.name == "dotnet test" {
-                Some(work_dir.join(format!("dotnet-{unit_tag}.trx")))
+                if csharp_coverage {
+                    // The coverage plan already passes --results-directory .coding-coverage; the
+                    // TRX lands in that directory beside the coverlet report.
+                    Some(
+                        plan_dir
+                            .join(crate::runner::coverage::COBERTURA_RESULTS_DIR)
+                            .join(format!("dotnet-{unit_tag}.trx")),
+                    )
+                } else {
+                    Some(work_dir.join(format!("dotnet-{unit_tag}.trx")))
+                }
             } else {
                 None
             };
@@ -1322,10 +1354,7 @@ pub async fn run_in_with(
                     step,
                     spec.input.options.test_filter.as_deref(),
                     spec.input.options.race,
-                )
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+                );
                 let mut nextest_config: Option<PathBuf> = None;
                 if step.program == "clang-format" {
                     for file in crate::runner::c_source_files(&plan_dir) {
@@ -1345,8 +1374,10 @@ pub async fn run_in_with(
                     );
                     argv.push("--logger".to_owned());
                     argv.push(format!("trx;LogFileName={file_name}"));
-                    argv.push("--results-directory".to_owned());
-                    argv.push(work_dir.display().to_string());
+                    if !csharp_coverage {
+                        argv.push("--results-directory".to_owned());
+                        argv.push(work_dir.display().to_string());
+                    }
                 }
                 if let Some(report_path) = &junit_report_path {
                     let _ = std::fs::remove_file(report_path);

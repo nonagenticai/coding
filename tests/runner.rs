@@ -943,6 +943,12 @@ async fn a_parity_behaviour_difference_fails_and_names_the_side() {
 #[tokio::test]
 async fn a_parity_behaviour_http_job_replays_requests_against_fresh_tossables() {
     if !coding::runner::postgres::available() || !coding::runner::redis::available() {
+        eprintln!(
+            "SKIP parity_behaviour HTTP integration test: throwaway PostgreSQL 19 binaries at {} \
+             and/or redis-server on PATH are unavailable on this host (set CODING_PG_BIN_DIR to \
+             the PostgreSQL bin directory); CLI behaviour tests still run",
+            coding::runner::postgres::binary("initdb").display()
+        );
         return;
     }
     let script = r#"import http.server, json, os
@@ -1049,6 +1055,12 @@ fn schema_parity() -> coding::domain::ParitySpec {
 async fn a_parity_schema_job_introspects_and_diffs_two_fresh_databases() {
     if !coding::runner::postgres::available() || !coding::runner::postgres::binary("psql").is_file()
     {
+        eprintln!(
+            "SKIP parity_schema integration test: throwaway PostgreSQL 19 binaries at {} are \
+             unavailable on this host (set CODING_PG_BIN_DIR to their directory); the pure diff \
+             and migration-detection tests still run",
+            coding::runner::postgres::binary("initdb").display()
+        );
         return;
     }
     let work = WorkDir::new("parity-schema-equal");
@@ -3035,6 +3047,13 @@ fn l7_runner_image_pins_language_toolchains() {
         "ARG GRADLE_VERSION=8.10.2",
         "ARG DOTNET_VERSION=8.0.404",
         "ARG GOOGLE_JAVA_FORMAT_VERSION=1.22.0",
+        "ARG CARGO_LLVM_COV_VERSION=0.6.19",
+        "ARG GCOVR_VERSION=8.2",
+        "ARG PYTEST_COV_VERSION=7.0.0",
+        "cargo-llvm-cov",
+        "llvm-tools-preview",
+        "gcovr==${GCOVR_VERSION}",
+        "pytest-cov==${PYTEST_COV_VERSION}",
         "FROM node:${NODE_VERSION}-bookworm-slim AS node-tools",
         "FROM oven/bun:${BUN_VERSION} AS bun",
         "FROM golang:${GO_VERSION}-bookworm AS go",
@@ -3057,6 +3076,9 @@ fn l7_runner_image_pins_language_toolchains() {
         "dotnet --version",
         "cmake --version",
         "clang-format --version",
+        "cargo llvm-cov --version",
+        "gcovr --version",
+        "import pytest_cov",
     ] {
         assert!(
             dockerfile.contains(needle),
@@ -4227,4 +4249,377 @@ exit 0"#,
     assert_eq!(report.failed, 1);
     assert_eq!(report.passed, 2);
     assert_eq!(report.skipped, 1);
+}
+
+// ── Java/C# coverage, discovery and format end-to-end (C2 / C1 / format) ──────────────────────
+
+const JACOCO_FIXTURE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<report name="demo">
+  <package name="com/example">
+    <class name="com/example/Foo" sourcefilename="Foo.java">
+      <method name="run" desc="()V">
+        <counter type="METHOD" missed="0" covered="1"/>
+      </method>
+    </class>
+    <sourcefile name="Foo.java">
+      <line nr="1" mi="0" ci="2" mb="0" cb="0"/>
+      <line nr="2" mi="1" ci="0" mb="0" cb="0"/>
+    </sourcefile>
+  </package>
+  <counter type="LINE" missed="1" covered="1"/>
+  <counter type="METHOD" missed="0" covered="1"/>
+</report>"#;
+
+const COBERTURA_FIXTURE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<coverage line-rate="0.5" branch-rate="0.5" version="1.9">
+  <packages>
+    <package name="Demo" line-rate="0.5" branch-rate="0.5">
+      <classes>
+        <class name="Demo.Calc" filename="src/Calc.cs" line-rate="0.5" branch-rate="0.5">
+          <methods/>
+          <lines>
+            <line number="1" hits="1" branch="false"/>
+            <line number="2" hits="0" branch="true" condition-coverage="50% (1/2)"/>
+          </lines>
+        </class>
+      </classes>
+    </package>
+  </packages>
+</coverage>"#;
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one fixture matrix over Maven and Gradle coverage.
+async fn java_coverage_runs_jacoco_and_parses_the_report() {
+    let work = WorkDir::new("java-coverage-maven");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let mvn_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$3" = "org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent" ]; then
+  mkdir -p target/site/jacoco target/surefire-reports
+  cat <<'EOF' > target/site/jacoco/jacoco.xml
+{jacoco}
+EOF
+  printf '%s' '<testsuite name="FooTest" tests="1"><testcase classname="com.example.FooTest" name="one"/></testsuite>' > target/surefire-reports/TEST-com.example.FooTest.xml
+fi
+exit 0"#,
+        log = log.display(),
+        jacoco = JACOCO_FIXTURE
+    );
+    let tools = coding::runner::security::Tools {
+        mvn: fake_tool(&dir, "mvn", &mvn_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("pom.xml", "<project/>\n"),
+        ("src/main/java/Foo.java", "class Foo {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Java;
+    request.input.options.coverage = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let lines = log_lines(work.source());
+    assert!(
+        lines[0].contains("org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent")
+            && lines[0].contains("org.jacoco:jacoco-maven-plugin:0.8.12:report"),
+        "maven coverage argv: {lines:?}"
+    );
+    let coverage = result.coverage.expect("coverage report");
+    assert!(coverage.computed, "{coverage:?}");
+    assert_eq!(coverage.files.len(), 1);
+    assert_eq!(coverage.files[0].path, "com/example/Foo.java");
+    assert_eq!(
+        coverage.totals.lines,
+        Some(coding::runner::coverage::CoverageMetric::new(1, 2))
+    );
+    assert_eq!(
+        coverage.totals.functions,
+        Some(coding::runner::coverage::CoverageMetric::new(1, 1))
+    );
+    assert!(
+        !work
+            .source()
+            .join("src/target/site/jacoco/jacoco.xml")
+            .exists(),
+        "the report file is cleaned up after reading"
+    );
+
+    // Gradle with the jacoco plugin runs jacocoTestReport and reads its report.
+    let work = WorkDir::new("java-coverage-gradle");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let gradle_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$2" = "test" ]; then
+  mkdir -p build/reports/jacoco/test
+  cat <<'EOF' > build/reports/jacoco/test/jacocoTestReport.xml
+{jacoco}
+EOF
+fi
+exit 0"#,
+        log = log.display(),
+        jacoco = JACOCO_FIXTURE
+    );
+    let tools = coding::runner::security::Tools {
+        gradle: fake_tool(&dir, "gradle", &gradle_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("build.gradle", "plugins { id 'jacoco' }\n"),
+        ("src/main/java/Foo.java", "class Foo {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Java;
+    request.input.options.coverage = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(
+        log_lines(work.source()),
+        ["--no-daemon test jacocoTestReport"]
+    );
+    let coverage = result.coverage.expect("gradle coverage report");
+    assert!(coverage.computed, "{coverage:?}");
+    assert_eq!(
+        coverage.totals.lines,
+        Some(coding::runner::coverage::CoverageMetric::new(1, 2))
+    );
+}
+
+#[tokio::test]
+async fn java_coverage_without_gradle_jacoco_plugin_is_explicitly_uncomputed() {
+    let work = WorkDir::new("java-coverage-gradle-missing-plugin");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        gradle: fake_tool(&dir, "gradle", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("build.gradle", "plugins { id 'java' }\n"),
+        ("src/main/java/Foo.java", "class Foo {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Java;
+    request.input.options.coverage = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(
+        log_lines(work.source()),
+        ["--no-daemon test"],
+        "without jacoco the normal test plan runs"
+    );
+    let coverage = result.coverage.expect("explicit uncomputed report");
+    assert!(!coverage.computed, "{coverage:?}");
+    assert!(
+        coverage
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("JaCoCo")),
+        "{coverage:?}"
+    );
+}
+
+#[tokio::test]
+async fn csharp_coverage_runs_coverlet_collector_and_parses_cobertura() {
+    let work = WorkDir::new("csharp-coverage");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let dotnet_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "test" ]; then
+  mkdir -p .coding-coverage/2f4a2b8e
+  cat <<'EOF' > .coding-coverage/2f4a2b8e/coverage.cobertura.xml
+{cobertura}
+EOF
+fi
+exit 0"#,
+        log = log.display(),
+        cobertura = COBERTURA_FIXTURE
+    );
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", &dotnet_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("App.csproj", "<Project/>\n"),
+        ("src/Calc.cs", "class Calc {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::CSharp;
+    request.input.options.coverage = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let lines = log_lines(work.source());
+    assert!(
+        lines[0].contains("--collect:XPlat Code Coverage")
+            && lines[0].contains("--results-directory .coding-coverage"),
+        "dotnet coverage argv: {lines:?}"
+    );
+    let coverage = result.coverage.expect("coverage report");
+    assert!(coverage.computed, "{coverage:?}");
+    assert_eq!(coverage.files.len(), 1);
+    assert_eq!(coverage.files[0].path, "src/Calc.cs");
+    assert_eq!(
+        coverage.totals.lines,
+        Some(coding::runner::coverage::CoverageMetric::new(1, 2))
+    );
+    assert_eq!(
+        coverage.totals.branches,
+        Some(coding::runner::coverage::CoverageMetric::new(1, 2))
+    );
+    assert!(
+        !work.source().join("src/.coding-coverage").exists(),
+        "the coverage results directory is cleaned up"
+    );
+}
+
+#[tokio::test]
+async fn csharp_coverage_without_report_is_explicitly_uncomputed() {
+    let work = WorkDir::new("csharp-coverage-missing");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", &log_script(work.source(), "exit 0")),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[("App.csproj", "<Project/>\n")]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::CSharp;
+    request.input.options.coverage = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let coverage = result.coverage.expect("explicit uncomputed report");
+    assert!(!coverage.computed, "{coverage:?}");
+    assert!(
+        coverage
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("coverlet")),
+        "{coverage:?}"
+    );
+}
+
+#[tokio::test]
+async fn list_tests_runs_bounded_listers_for_go_and_csharp() {
+    let work = WorkDir::new("list-tests-go");
+    let dir = work.source().join(".tools");
+    let go_body = r#"if [ "$1" = "test" ] && [ "$2" = "-list" ]; then
+  printf 'TestAdd\nTestSub\nok  \texample.com/x\t0.002s\n'
+fi
+exit 0"#;
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(&dir, "go", go_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("go.mod", "module example.com/x\n"),
+        ("main.go", "package main\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Go;
+    request.input.options.list_tests = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.list_tests.expect("go list report");
+    assert_eq!(report.check, "go test -list");
+    assert_eq!(report.names, ["TestAdd", "TestSub"]);
+
+    let work = WorkDir::new("list-tests-csharp");
+    let dir = work.source().join(".tools");
+    let dotnet_body = r#"if [ "$1" = "test" ] && [ "$2" = "--list-tests" ]; then
+  printf 'Test run for /app/bin/Debug/Demo.dll (.NETCoreApp,Version=v8.0)\n'
+  printf 'The following Tests are available:\n'
+  printf '  Demo.Tests.Calc.Adds\n  Demo.Tests.Calc.Subs\n'
+fi
+exit 0"#;
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", dotnet_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("App.csproj", "<Project/>\n"),
+        ("Program.cs", "class Program {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::CSharp;
+    request.input.options.list_tests = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.list_tests.expect("csharp list report");
+    assert_eq!(report.check, "dotnet test --list-tests");
+    assert_eq!(
+        report.names,
+        ["Demo.Tests.Calc.Adds", "Demo.Tests.Calc.Subs"]
+    );
+}
+
+#[tokio::test]
+async fn java_and_csharp_format_jobs_edit_sources_and_lock_is_unsupported() {
+    let work = WorkDir::new("format-java");
+    let dir = work.source().join(".tools");
+    let body = log_script(
+        work.source(),
+        "if [ \"$1\" = \"--replace\" ]; then printf 'public class App {}\\n' > src/main/java/App.java; fi\nexit 0",
+    );
+    let tools = coding::runner::security::Tools {
+        google_java_format: fake_tool(&dir, "google-java-format", &body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("pom.xml", "<project/>\n"),
+        ("src/main/java/App.java", "public class App {   }\n"),
+    ]);
+    let mut request = spec(JobKind::Format, Some(source.clone()));
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "format");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "src/main/java/App.java");
+    let lines = log_lines(work.source());
+    assert_eq!(lines, ["--replace src/main/java/App.java"]);
+
+    let mut request = spec(JobKind::Lock, Some(source));
+    request.input.profile = Profile::Java;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(result.summary.contains("Java"), "{}", result.summary);
+
+    let work = WorkDir::new("format-csharp");
+    let dir = work.source().join(".tools");
+    let body = log_script(
+        work.source(),
+        "if [ \"$1\" = \"format\" ]; then printf 'class Program {}\\n' > Program.cs; fi\nexit 0",
+    );
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", &body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("App.csproj", "<Project/>\n"),
+        ("Program.cs", "class Program {   }\n"),
+    ]);
+    let mut request = spec(JobKind::Format, Some(source.clone()));
+    request.input.profile = Profile::CSharp;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "Program.cs");
+    assert_eq!(log_lines(work.source()), ["format"]);
+
+    let mut request = spec(JobKind::Lock, Some(source));
+    request.input.profile = Profile::CSharp;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(result.summary.contains("C#"), "{}", result.summary);
 }

@@ -8,9 +8,10 @@
 //! * Rust — `cargo llvm-cov nextest --lcov` (lcov, or llvm-cov JSON export)
 //! * Go — `go test -coverprofile=…` (Go cover profile)
 //! * JS — `bun test --coverage --coverage-reporter=lcov` (lcov, or Istanbul JSON)
-//! * C — `gcovr --xml` (Cobertura XML, or gcov text)
-//! * Java — `JaCoCo` XML ([`parse_jacoco_xml`], wired by the Java profile slice)
-//! * C# — coverlet/Cobertura XML ([`parse_cobertura_xml`], wired by the C# profile slice)
+//! * C — `gcovr --xml` (Cobertura XML)
+//! * Java — `JaCoCo` XML from Maven (`target/site/jacoco/jacoco.xml`) or Gradle
+//!   (`build/reports/jacoco/test/jacocoTestReport.xml`)
+//! * C# — coverlet `XPlat Code Coverage` Cobertura XML under `.coding-coverage/`
 //!
 //! Every parser is a pure function over report text so unit tests feed fixtures. A request that
 //! asked for coverage but could not get a report is ALWAYS an explicit `computed: false` with a
@@ -35,8 +36,11 @@ pub const RUST_LCOV_REPORT: &str = ".coding-coverage.lcov";
 pub const GO_PROFILE_REPORT: &str = ".coding-coverage-go.out";
 pub const JS_BUN_COVERAGE_DIR: &str = ".coding-coverage-bun";
 pub const C_GCOVR_REPORT: &str = ".coding-coverage-c.xml";
-/// Conventional report locations used by the Java and C# profile slices.
+/// Java `JaCoCo` report written by `jacoco-maven-plugin` and by Gradle's `jacocoTestReport`.
 pub const JACOCO_REPORT: &str = "target/site/jacoco/jacoco.xml";
+pub const GRADLE_JACOCO_REPORT: &str = "build/reports/jacoco/test/jacocoTestReport.xml";
+/// C# coverlet results directory and the report file name inside it.
+pub const COBERTURA_RESULTS_DIR: &str = ".coding-coverage";
 pub const COBERTURA_REPORT: &str = "coverage.cobertura.xml";
 
 /// One coverage metric: `covered / total` and its percentage (`None` when `total` is 0).
@@ -852,61 +856,6 @@ pub fn parse_gcovr_xml(text: &str) -> CoverageReport {
     parse_cobertura_xml(text)
 }
 
-// ── gcov text (.gcov) ─────────────────────────────────────────────────────────────────────
-
-/// Parse one or more concatenated gcov text files (`count:line:source`).
-#[must_use]
-pub fn parse_gcov_text(text: &str) -> CoverageReport {
-    let mut per_source: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    let mut current: Option<String> = None;
-    for raw in text.lines() {
-        let mut parts = raw.splitn(3, ':');
-        let (Some(count), Some(number), Some(source)) = (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if number.trim() == "0" {
-            if let Some(path) = source.strip_prefix("Source:") {
-                let path = normalize_path(path.trim());
-                per_source.entry(path.clone()).or_insert((0, 0));
-                current = Some(path);
-            }
-            continue;
-        }
-        let Some(path) = current.as_deref() else {
-            continue;
-        };
-        let count = count.trim();
-        if count == "-" {
-            continue;
-        }
-        let entry = per_source.entry(path.to_owned()).or_insert((0, 0));
-        entry.1 = entry.1.saturating_add(1);
-        let covered = if count.starts_with('#') || count.starts_with('=') {
-            false
-        } else {
-            let digits: String = count.chars().take_while(char::is_ascii_digit).collect();
-            digits.parse::<u64>().is_ok_and(|hits| hits > 0)
-        };
-        if covered {
-            entry.0 = entry.0.saturating_add(1);
-        }
-    }
-    if per_source.is_empty() {
-        return CoverageReport::uncomputed("gcov text contained no Source records");
-    }
-    let files = per_source
-        .into_iter()
-        .map(|(path, (covered, total))| FileCoverage {
-            path,
-            lines: Some(CoverageMetric::new(covered, total)),
-            functions: None,
-            branches: None,
-        })
-        .collect();
-    build_report(true, None, files, None)
-}
-
 // ── Reading report files and normalizing per profile ─────────────────────────────────────
 
 fn read_report_text(path: &Path) -> Result<String, String> {
@@ -1003,27 +952,73 @@ pub fn read_profile_report(
                 )),
             }
         }
-        Profile::Java | Profile::CSharp => CoverageReport::uncomputed(format!(
-            "coverage is not supported for profile {}",
-            profile.as_str()
-        )),
+        Profile::Java => read_jacoco_report(plan_dir),
+        Profile::CSharp => read_cobertura_report(plan_dir),
     }
 }
 
-/// Read a `JaCoCo` report at the conventional path (for the Java profile slice).
+/// Read a `JaCoCo` XML report at the Maven or Gradle conventional path.
 #[must_use]
 pub fn read_jacoco_report(plan_dir: &Path) -> CoverageReport {
-    let path = plan_dir.join(JACOCO_REPORT);
+    let maven = plan_dir.join(JACOCO_REPORT);
+    let gradle = plan_dir.join(GRADLE_JACOCO_REPORT);
+    let path = if maven.is_file() {
+        maven
+    } else if gradle.is_file() {
+        gradle
+    } else {
+        return CoverageReport::uncomputed(
+            "no JaCoCo report was written: Maven coverage runs jacoco-maven-plugin prepare-agent/test/\
+             report; Gradle needs the jacoco plugin so test jacocoTestReport writes \
+             build/reports/jacoco/test/jacocoTestReport.xml",
+        );
+    };
     match read_report_text(&path) {
         Ok(text) => parse_jacoco_xml(&text),
         Err(reason) => CoverageReport::uncomputed(reason),
     }
 }
 
-/// Read a Cobertura report at the conventional path (for the C# profile slice).
+/// Find `name` below `dir`, bounded to a small directory walk.
+fn find_file_named(dir: &Path, name: &str, depth: usize) -> Option<std::path::PathBuf> {
+    if depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry.file_type().ok()?;
+        if file_type.is_file() && entry.file_name().to_string_lossy() == name {
+            return Some(path);
+        }
+        if file_type.is_dir()
+            && let Some(found) = find_file_named(&path, name, depth - 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Read the coverlet `XPlat Code Coverage` Cobertura report under `.coding-coverage/`.
 #[must_use]
 pub fn read_cobertura_report(plan_dir: &Path) -> CoverageReport {
-    let path = plan_dir.join(COBERTURA_REPORT);
+    let results = plan_dir.join(COBERTURA_RESULTS_DIR);
+    let path = find_file_named(&results, COBERTURA_REPORT, 6).or_else(|| {
+        let direct = plan_dir.join(COBERTURA_REPORT);
+        direct.is_file().then_some(direct)
+    });
+    let Some(path) = path else {
+        return CoverageReport::uncomputed(format!(
+            "no Cobertura report was written under {COBERTURA_RESULTS_DIR}/: dotnet test runs \
+             --collect:XPlat Code Coverage and the test project needs the coverlet.collector \
+             package"
+        ));
+    };
     match read_report_text(&path) {
         Ok(text) => parse_cobertura_xml(&text),
         Err(reason) => CoverageReport::uncomputed(reason),
@@ -1050,7 +1045,14 @@ pub fn cleanup_profile_report(profile: Profile, plan_dir: &Path, js: JsManager, 
         Profile::C => {
             let _ = std::fs::remove_file(plan_dir.join(C_GCOVR_REPORT));
         }
-        Profile::Java | Profile::CSharp => {}
+        Profile::Java => {
+            let _ = std::fs::remove_file(plan_dir.join(JACOCO_REPORT));
+            let _ = std::fs::remove_file(plan_dir.join(GRADLE_JACOCO_REPORT));
+        }
+        Profile::CSharp => {
+            let _ = std::fs::remove_dir_all(plan_dir.join(COBERTURA_RESULTS_DIR));
+            let _ = std::fs::remove_file(plan_dir.join(COBERTURA_REPORT));
+        }
     }
 }
 
@@ -1311,19 +1313,6 @@ mod tests {
         assert_eq!(report.files[0].lines, Some(CoverageMetric::new(1, 2)));
         assert_eq!(report.files[0].branches, Some(CoverageMetric::new(1, 2)));
         assert_eq!(report.totals.lines, Some(CoverageMetric::new(1, 2)));
-    }
-
-    #[test]
-    fn gcov_text_parses_source_groups() {
-        let fixture = "        -:    0:Source:src/foo.c\n\
-                           1:    1:int main(void) {\n\
-                       #####:    2:  return 1;\n\
-                           2:    3:}\n";
-        let report = parse_gcov_text(fixture);
-        assert!(report.computed, "{report:?}");
-        assert_eq!(report.files.len(), 1);
-        assert_eq!(report.files[0].path, "src/foo.c");
-        assert_eq!(report.files[0].lines, Some(CoverageMetric::new(2, 3)));
     }
 
     #[test]

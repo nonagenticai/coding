@@ -22,7 +22,16 @@ pub const PORT: u16 = 5432;
 /// How long `initdb` + `pg_ctl start` may take before the job fails as a setup error.
 const STARTUP_BUDGET: Duration = Duration::from_secs(60);
 /// Where the image puts the Postgres 19 binaries.
-const BIN_DIR: &str = "/usr/lib/postgresql/19/bin";
+const DEFAULT_BIN_DIR: &str = "/usr/lib/postgresql/19/bin";
+
+/// The directory holding the PostgreSQL 19 binaries: `CODING_PG_BIN_DIR` when set (a CI runner
+/// can point the tests at a pinned install), else the runner image's path.
+#[must_use]
+pub fn bin_dir() -> PathBuf {
+    std::env::var_os("CODING_PG_BIN_DIR")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| Path::new(DEFAULT_BIN_DIR).to_path_buf(), PathBuf::from)
+}
 
 /// Whether this host can start a cluster at all.
 ///
@@ -32,13 +41,13 @@ const BIN_DIR: &str = "/usr/lib/postgresql/19/bin";
 /// before this module existed, and says so.
 #[must_use]
 pub fn available() -> bool {
-    std::path::Path::new(BIN_DIR).join("initdb").is_file()
+    bin_dir().join("initdb").is_file()
 }
 
 /// Path to one binary shipped in the runner image's PostgreSQL 19 bin directory.
 #[must_use]
 pub fn binary(name: &str) -> PathBuf {
-    Path::new(BIN_DIR).join(name)
+    bin_dir().join(name)
 }
 
 /// A database the environment already provides, which this process must **use instead of
@@ -90,7 +99,7 @@ impl ThrowawayPostgres {
 
     /// Stop the cluster, keeping the log so a caller can report why it died.
     pub fn stop(&self) {
-        let _ = std::process::Command::new(format!("{BIN_DIR}/pg_ctl"))
+        let _ = std::process::Command::new(binary("pg_ctl"))
             .arg("-D")
             .arg(&self.data_dir)
             .args(["-m", "immediate", "stop"])
@@ -190,7 +199,7 @@ pub async fn start(scratch: &Path) -> Result<ThrowawayPostgres, String> {
             .map_err(|err| format!("cannot clear {:?}: {err}", data_dir.display()))?;
     }
 
-    let initdb = Command::new(format!("{BIN_DIR}/initdb"))
+    let initdb = Command::new(binary("initdb"))
         .args(["-D"])
         .arg(&data_dir)
         .args(["-A", "trust", "-U", "postgres", "--no-locale", "-E", "UTF8"])
@@ -225,7 +234,7 @@ pub async fn start(scratch: &Path) -> Result<ThrowawayPostgres, String> {
          -c synchronous_commit=off -c max_connections=300 -c max_parallel_workers_per_gather=0",
         data_dir.display()
     );
-    let start = Command::new(format!("{BIN_DIR}/pg_ctl"))
+    let start = Command::new(binary("pg_ctl"))
         .arg("-D")
         .arg(&data_dir)
         .args(["-o", &settings, "-l"])

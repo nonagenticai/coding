@@ -1077,6 +1077,51 @@ async fn run_helpers_cover_gates_and_reports() {
 }
 
 #[tokio::test]
+async fn run_report_and_run_upgrade_refuse_gate_only_option_keys() {
+    let (mock, url) = spawn_mock().await;
+    mock.push("/api/workspaces", 201, meta(WS, None, 1));
+    let journal = temp_journal("gate-only-options");
+    let mut client = Harness::spawn(&url, &journal, None);
+    client.ok("workspace_open", json!({"alias": "w"})).await;
+    for key in [
+        "coverage",
+        "list_tests",
+        "race",
+        "test_filter",
+        "skip_doc_tests",
+    ] {
+        let value = if key == "test_filter" {
+            json!("name")
+        } else {
+            json!(true)
+        };
+        let mut report_args = serde_json::Map::new();
+        report_args.insert("workspace".to_owned(), json!("w"));
+        report_args.insert("report".to_owned(), json!("sbom"));
+        report_args.insert(key.to_owned(), value.clone());
+        let error = client.err("run_report", Value::Object(report_args)).await;
+        assert_eq!(error["class"], "invalid_argument", "{key}: {error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(key)),
+            "{key}: {error}"
+        );
+        let mut upgrade_args = serde_json::Map::new();
+        upgrade_args.insert("workspace".to_owned(), json!("w"));
+        upgrade_args.insert("apply".to_owned(), json!(false));
+        upgrade_args.insert(key.to_owned(), value);
+        let error = client.err("run_upgrade", Value::Object(upgrade_args)).await;
+        assert_eq!(error["class"], "invalid_argument", "{key}: {error}");
+    }
+    assert!(
+        mock.requests("/api/jobs").is_empty(),
+        "a refused option must not submit a job"
+    );
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: one end-to-end journey over decode/apply/stale/conflict.
 async fn job_apply_files_is_atomic_and_pinned() {
     let (mock, url) = spawn_mock().await;

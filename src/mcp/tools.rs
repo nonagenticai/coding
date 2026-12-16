@@ -290,7 +290,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "symbols",
-            "description": "Parse Rust and Python files in a workspace into symbols and imports.",
+            "description": "Parse workspace source files (Rust, Python, JavaScript/TypeScript, Go, C/C++, Java and C#) into symbols and imports.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2424,8 +2424,32 @@ async fn run_gate(
     finish_wait(ctx, &response, wait_seconds).await
 }
 
+/// Keys that only the test/gate run helpers apply through `apply_options`. `run_report` and
+/// `run_upgrade` share `RUN_KEYS` for the workspace/source/profile args but never apply options,
+/// so accepting these keys would silently ignore them; they are refused with a clear error.
+const GATE_ONLY_KEYS: &[&str] = &[
+    "skip_doc_tests",
+    "test_filter",
+    "coverage",
+    "list_tests",
+    "race",
+];
+
+fn reject_gate_only_keys(tool: &str, map: &Map<String, Value>) -> Result<(), AdapterError> {
+    for key in GATE_ONLY_KEYS {
+        if map.contains_key(*key) {
+            return Err(AdapterError::invalid_argument(format!(
+                "{tool} does not run a test or gate job, so {key} is not valid here; {key} \
+                 belongs on run_check/run_test/run_lint/run_build/run_format/run_lock/run_evaluate"
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn run_upgrade(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     check_keys(map, RUN_KEYS)?;
+    reject_gate_only_keys("run_upgrade", map)?;
     let mut input = base_input(map)?;
     let profile = opt_str(map, "profile")?;
     insert_workspace_source(ctx, map, &mut input, profile)?;
@@ -2477,6 +2501,7 @@ fn report_kind(report: &str) -> Result<&'static str, AdapterError> {
 
 async fn run_report(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     check_keys(map, RUN_KEYS)?;
+    reject_gate_only_keys("run_report", map)?;
     let report = opt_str(map, "report")?
         .or(opt_str(map, "kind")?)
         .ok_or_else(|| AdapterError::invalid_argument("run_report requires report or kind"))?;

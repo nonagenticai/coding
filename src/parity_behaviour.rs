@@ -782,6 +782,11 @@ async fn run_side(
     }
 
     if let Some(migrate) = &side_spec.migrate {
+        if let Err(error) = crate::runner::command::validate_side_argv(migrate) {
+            return Err(SideRunError::Setup(format!(
+                "migrate argv refused: {error}"
+            )));
+        }
         let env_refs: Vec<(&str, &str)> = env
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
@@ -1028,7 +1033,7 @@ async fn run_cli_cases(
         }
         let mut argv = side_spec.start.clone();
         argv.extend(case.args.iter().cloned());
-        if let Err(error) = crate::runner::command::validate_argv(&argv) {
+        if let Err(error) = crate::runner::command::validate_side_argv(&argv) {
             outcomes.push(error_outcome(format!("argv refused: {error}")));
             continue;
         }
@@ -1304,7 +1309,7 @@ async fn run_http_cases(
     deadline: TokioInstant,
     cancel: &mut Cancellation,
 ) -> Result<Vec<CaseSideOutcome>, SideRunError> {
-    if let Err(error) = crate::runner::command::validate_argv(&side_spec.start) {
+    if let Err(error) = crate::runner::command::validate_side_argv(&side_spec.start) {
         return Err(SideRunError::Setup(format!("start argv refused: {error}")));
     }
     let program = side_spec.start.first().map_or("", String::as_str);

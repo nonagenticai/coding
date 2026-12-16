@@ -23,9 +23,10 @@ pub struct ProfileCapability {
     pub list_tests: bool,
 }
 
-/// Static runner capability flags mirrored from the worker's `CODING_RUNNER_*` gates and this
-/// build's compiled-in runner plans. `coverage`, `list_tests` and `race` describe the job options
-/// accepted by the runner in this release.
+/// Static capability flags describing this build's compiled-in runner plans. They are not
+/// runtime worker gates: the worker's `CODING_RUNNER_*` environment flags are checked separately
+/// before a Pod is created. `coverage`, `list_tests` and `race` describe the job options the
+/// runner implementation accepts in this release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct RunnerCapabilities {
@@ -46,6 +47,8 @@ pub struct RunnerCapabilities {
     pub js: bool,
     pub go: bool,
     pub c: bool,
+    pub java: bool,
+    pub csharp: bool,
     pub coverage: bool,
     pub list_tests: bool,
     pub race: bool,
@@ -73,7 +76,7 @@ const PROFILES: &[ProfileCapability] = &[
     ProfileCapability {
         name: "rust",
         markers: &["Cargo.toml"],
-        job_kinds: &["test", "lint", "build", "check"],
+        job_kinds: &["test", "lint", "build", "check", "format", "lock"],
         tools: &[
             "cargo fmt",
             "cargo clippy",
@@ -90,7 +93,7 @@ const PROFILES: &[ProfileCapability] = &[
     ProfileCapability {
         name: "python",
         markers: &["pyproject.toml", "uv.lock"],
-        job_kinds: &["test", "lint", "check"],
+        job_kinds: &["test", "lint", "check", "format", "lock"],
         tools: &[
             "uv lock",
             "uv sync",
@@ -108,7 +111,7 @@ const PROFILES: &[ProfileCapability] = &[
     ProfileCapability {
         name: "js",
         markers: &["package.json", "tsconfig.json"],
-        job_kinds: &["test", "lint", "build", "check"],
+        job_kinds: &["test", "lint", "build", "check", "format", "lock"],
         tools: &[
             "bun|npm|pnpm install",
             "<pm> run lint",
@@ -124,7 +127,7 @@ const PROFILES: &[ProfileCapability] = &[
     ProfileCapability {
         name: "go",
         markers: &["go.mod"],
-        job_kinds: &["test", "lint", "build", "check"],
+        job_kinds: &["test", "lint", "build", "check", "format", "lock"],
         tools: &["gofmt", "go vet", "go build", "go test -json"],
         test_types: &["unit"],
         coverage: true,
@@ -135,35 +138,35 @@ const PROFILES: &[ProfileCapability] = &[
     ProfileCapability {
         name: "c",
         markers: &["CMakeLists.txt", "Makefile"],
-        job_kinds: &["test", "lint", "build", "check"],
+        job_kinds: &["test", "lint", "build", "check", "format"],
         tools: &["clang-format", "cmake", "ctest", "make"],
         test_types: &["unit"],
         coverage: true,
-        coverage_formats: &["cobertura-xml", "gcov"],
+        coverage_formats: &["cobertura-xml"],
         test_discovery: true,
         list_tests: true,
     },
     ProfileCapability {
         name: "java",
         markers: &["pom.xml", "build.gradle", "build.gradle.kts"],
-        job_kinds: &["test", "lint", "build", "check"],
+        job_kinds: &["test", "lint", "build", "check", "format"],
         tools: &["google-java-format", "mvn", "gradle"],
         test_types: &["unit"],
-        coverage: false,
-        coverage_formats: &[],
+        coverage: true,
+        coverage_formats: &["jacoco-xml"],
         test_discovery: false,
         list_tests: false,
     },
     ProfileCapability {
         name: "csharp",
         markers: &[".sln", ".csproj"],
-        job_kinds: &["test", "lint", "build", "check"],
+        job_kinds: &["test", "lint", "build", "check", "format"],
         tools: &["dotnet format", "dotnet build", "dotnet test"],
         test_types: &["unit"],
-        coverage: false,
-        coverage_formats: &[],
-        test_discovery: false,
-        list_tests: false,
+        coverage: true,
+        coverage_formats: &["cobertura-xml"],
+        test_discovery: true,
+        list_tests: true,
     },
 ];
 
@@ -297,6 +300,8 @@ const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
     js: true,
     go: true,
     c: true,
+    java: true,
+    csharp: true,
     coverage: true,
     list_tests: true,
     race: true,
@@ -394,8 +399,39 @@ mod tests {
             .expect("js profile");
         assert!(js.coverage);
         assert!(!js.test_discovery, "js has no bounded lister");
+        let java = doc
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "java")
+            .expect("java profile");
+        assert!(java.coverage);
+        assert_eq!(java.coverage_formats, &["jacoco-xml"]);
+        assert!(!java.test_discovery, "java has no bounded lister");
+        assert!(java.job_kinds.contains(&"format"));
+        assert!(!java.job_kinds.contains(&"lock"));
+        let csharp = doc
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "csharp")
+            .expect("csharp profile");
+        assert!(csharp.coverage);
+        assert_eq!(csharp.coverage_formats, &["cobertura-xml"]);
+        assert!(csharp.test_discovery && csharp.list_tests);
+        assert!(csharp.job_kinds.contains(&"format"));
+        let c = doc
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "c")
+            .expect("c profile");
+        assert_eq!(c.coverage_formats, &["cobertura-xml"]);
+        assert!(c.job_kinds.contains(&"format"));
+        assert!(!c.job_kinds.contains(&"lock"));
+        assert!(rust.job_kinds.contains(&"format"));
+        assert!(rust.job_kinds.contains(&"lock"));
         assert!(doc.runner_capabilities.coverage);
         assert!(doc.runner_capabilities.list_tests);
         assert!(doc.runner_capabilities.race);
+        assert!(doc.runner_capabilities.java);
+        assert!(doc.runner_capabilities.csharp);
     }
 }
