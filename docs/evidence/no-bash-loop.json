@@ -1,15 +1,15 @@
 {
   "scenario": "no-bash multi-Python-source -> single-Rust-repo loop",
   "unit": "nonagenticai/coding#106",
-  "run_id": "20261215193110",
+  "run_id": "20261216160413",
   "url": "<configured coding service url>",
   "tenant": "nonagentic",
-  "started_at": "2026-12-15T19:31:10.483554+00:00",
+  "started_at": "2026-12-16T16:04:13.144208+00:00",
   "openapi": {
-    "paths": 31,
+    "paths": 37,
     "identical": true
   },
-  "workspace_id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+  "workspace_id": "7c472f5e-4e89-48ba-ad63-fb11578b6143",
   "workspace_revision": 5,
   "roots": [
     {
@@ -28,7 +28,7 @@
   "jobs": [
     {
       "name": "analyze_sources",
-      "id": "b9e899c1-d069-4642-aa0f-e24154f34135",
+      "id": "425f4788-888b-4e73-a31a-2970f72f0116",
       "kind": "analyze",
       "status": "succeeded",
       "checks": [
@@ -67,7 +67,7 @@
     },
     {
       "name": "format_target",
-      "id": "b236d671-7f5d-4244-99d3-22c4935f548b",
+      "id": "3dd26656-ae4e-460a-8925-6bef90638173",
       "kind": "format",
       "status": "succeeded",
       "checks": [
@@ -81,7 +81,7 @@
     },
     {
       "name": "evaluate_slices",
-      "id": "148d0cbe-c5c1-4245-b345-1943b1aaa70e",
+      "id": "0a102f14-549d-4435-8903-96078b3bd073",
       "kind": "evaluate",
       "status": "succeeded",
       "checks": [
@@ -149,19 +149,19 @@
     },
     {
       "name": "repo_create",
-      "id": "ee7866ee-bd8b-4913-a1fb-245fb56a373e",
+      "id": "c183e442-7257-4f7b-9120-dc52fb56147f",
       "kind": "repo_create",
       "status": "succeeded",
       "checks": [],
-      "summary": "created conveyor-coding/no-bash-proof-20261215193110"
+      "summary": "created conveyor-coding/no-bash-proof-20261216160413"
     },
     {
       "name": "deliver",
-      "id": "494bf61e-5ec5-4894-a414-2734dd382fcf",
+      "id": "38cdc9e4-f38a-4465-a0b7-6c019cd640a6",
       "kind": "github_op",
       "status": "succeeded",
       "checks": [],
-      "summary": "delivered to PR #1 in conveyor-coding/no-bash-proof-20261215193110"
+      "summary": "delivered to PR #1 in conveyor-coding/no-bash-proof-20261216160413"
     }
   ],
   "kinds": [
@@ -172,14 +172,14 @@
     "github_op"
   ],
   "pr": {
-    "repo": "conveyor-coding/no-bash-proof-20261215193110",
+    "repo": "conveyor-coding/no-bash-proof-20261216160413",
     "number": 1,
-    "url": "https://github.com/conveyor-coding/no-bash-proof-20261215193110/pull/1",
-    "branch": "coding/no-bash-proof/494bf61e-5ec5-4894-a414-2734dd382fcf"
+    "url": "https://github.com/conveyor-coding/no-bash-proof-20261216160413/pull/1",
+    "branch": "coding/no-bash-proof/38cdc9e4-f38a-4465-a0b7-6c019cd640a6"
   },
   "comment": {
-    "id": 7747331923,
-    "url": "https://github.com/conveyor-coding/no-bash-proof-20261215193110/pull/1#issuecomment-7747331923"
+    "id": 7777339655,
+    "url": "https://github.com/conveyor-coding/no-bash-proof-20261216160413/pull/1#issuecomment-7777339655"
   },
   "pr_files": [
     ".dockerignore",
@@ -226,7 +226,7 @@
       "status": 200,
       "response": {
         "truncated": true,
-        "preview": "{\"openapi\": \"3.1.0\", \"info\": {\"title\": \"coding\", \"description\": \"Sandboxed code-check service: queues jobs over HTTP and runs each in an isolated kata Pod\", \"license\": {\"name\": \"Apache-2.0\", \"identifier\": \"Apache-2.0\"}, \"version\": \"0.1.0\"}, \"paths\": {\"/api/github\": {\"post\": {\"tags\": [\"github\"], \"summary\": \"Run one typed GitHub operation (`issues`, `branches`, `commits`, `pulls`, `actions`,\\n`workflows`). The body is the closed [`GithubRequest`] contract; unknown fields, unknown ops\\nand out-of-bound values are 400 `invalid_request`. Allowlist refusals, public-repository\\nwrites and default-branch writes are 403 `github_permission_denied` before any GitHub call.\", \"description\": \"# Errors\\n\\nRendered in the service's single error envelope: `400 invalid_request`, `401 unauthorized`,\\n`403 github_permission_denied`, `404 github_not_found`, `503 github_not_configured`, and\\n`github_api_error` (retryable on 5xx/429/transport failures).\", \"operationId\": \"execute\", \"parameters\": [{\"name\": \"X-Tenant-Id\", \"in\": \"header\", \"description\": \"Tenant id set by the trusted edge.\", \"required\": true, \"schema\": {\"type\": \"string\"}}], \"requestBody\": {\"content\": {\"application/json\": {\"schema\": {\"$ref\": \""
+        "preview": "{\"openapi\": \"3.1.0\", \"info\": {\"title\": \"coding\", \"description\": \"Sandboxed code-check service: queues jobs over HTTP and runs each in an isolated kata Pod\", \"license\": {\"name\": \"Apache-2.0\", \"identifier\": \"Apache-2.0\"}, \"version\": \"0.1.0\"}, \"paths\": {\"/api/capabilities\": {\"get\": {\"tags\": [\"meta\"], \"summary\": \"Static service capabilities: profiles with markers/tools/kinds/test types, accepted job kinds\\nwith their execution side, refused kinds, and code-intelligence schema versions.\", \"operationId\": \"capabilities\", \"responses\": {\"200\": {\"description\": \"Static service capability document\"}}}}, \"/api/github\": {\"post\": {\"tags\": [\"github\"], \"summary\": \"Run one typed GitHub operation (`issues`, `branches`, `commits`, `pulls`, `actions`,\\n`workflows`). The body is the closed [`GithubRequest`] contract; unknown fields, unknown ops\\nand out-of-bound values are 400 `invalid_request`. Allowlist refusals, public-repository\\nwrites and default-branch writes are 403 `github_permission_denied` before any GitHub call.\", \"description\": \"# Errors\\n\\nRendered in the service's single error envelope: `400 invalid_request`, `401 unauthorized`,\\n`403 github_permission_denied`, `404 github_not_found`, `50"
       }
     },
     {
@@ -236,7 +236,7 @@
       "status": 200,
       "response": {
         "truncated": true,
-        "preview": "{\"openapi\": \"3.1.0\", \"info\": {\"title\": \"coding\", \"description\": \"Sandboxed code-check service: queues jobs over HTTP and runs each in an isolated kata Pod\", \"license\": {\"name\": \"Apache-2.0\", \"identifier\": \"Apache-2.0\"}, \"version\": \"0.1.0\"}, \"paths\": {\"/api/github\": {\"post\": {\"tags\": [\"github\"], \"summary\": \"Run one typed GitHub operation (`issues`, `branches`, `commits`, `pulls`, `actions`,\\n`workflows`). The body is the closed [`GithubRequest`] contract; unknown fields, unknown ops\\nand out-of-bound values are 400 `invalid_request`. Allowlist refusals, public-repository\\nwrites and default-branch writes are 403 `github_permission_denied` before any GitHub call.\", \"description\": \"# Errors\\n\\nRendered in the service's single error envelope: `400 invalid_request`, `401 unauthorized`,\\n`403 github_permission_denied`, `404 github_not_found`, `503 github_not_configured`, and\\n`github_api_error` (retryable on 5xx/429/transport failures).\", \"operationId\": \"execute\", \"parameters\": [{\"name\": \"X-Tenant-Id\", \"in\": \"header\", \"description\": \"Tenant id set by the trusted edge.\", \"required\": true, \"schema\": {\"type\": \"string\"}}], \"requestBody\": {\"content\": {\"application/json\": {\"schema\": {\"$ref\": \""
+        "preview": "{\"openapi\": \"3.1.0\", \"info\": {\"title\": \"coding\", \"description\": \"Sandboxed code-check service: queues jobs over HTTP and runs each in an isolated kata Pod\", \"license\": {\"name\": \"Apache-2.0\", \"identifier\": \"Apache-2.0\"}, \"version\": \"0.1.0\"}, \"paths\": {\"/api/capabilities\": {\"get\": {\"tags\": [\"meta\"], \"summary\": \"Static service capabilities: profiles with markers/tools/kinds/test types, accepted job kinds\\nwith their execution side, refused kinds, and code-intelligence schema versions.\", \"operationId\": \"capabilities\", \"responses\": {\"200\": {\"description\": \"Static service capability document\"}}}}, \"/api/github\": {\"post\": {\"tags\": [\"github\"], \"summary\": \"Run one typed GitHub operation (`issues`, `branches`, `commits`, `pulls`, `actions`,\\n`workflows`). The body is the closed [`GithubRequest`] contract; unknown fields, unknown ops\\nand out-of-bound values are 400 `invalid_request`. Allowlist refusals, public-repository\\nwrites and default-branch writes are 403 `github_permission_denied` before any GitHub call.\", \"description\": \"# Errors\\n\\nRendered in the service's single error envelope: `400 invalid_request`, `401 unauthorized`,\\n`403 github_permission_denied`, `404 github_not_found`, `50"
       }
     },
     {
@@ -250,10 +250,10 @@
         "base_ref": "main",
         "base_repo": "conveyor-coding/py2rs-fixture-svc-rs",
         "bytes": 211885,
-        "created_at": "2026-12-15T19:31:13Z",
+        "created_at": "2026-12-16T16:04:19Z",
         "files": 33,
-        "id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
-        "name": "no-bash-proof-20261215193110",
+        "id": "7c472f5e-4e89-48ba-ad63-fb11578b6143",
+        "name": "no-bash-proof-20261216160413",
         "revision": 1,
         "roots": [
           {
@@ -265,7 +265,7 @@
             "root": ""
           }
         ],
-        "updated_at": "2026-12-15T19:31:13Z"
+        "updated_at": "2026-12-16T16:04:19Z"
       }
     },
     {
@@ -277,7 +277,7 @@
         "bytes": 329868,
         "existing_skipped": 0,
         "files": 55,
-        "id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+        "id": "7c472f5e-4e89-48ba-ad63-fb11578b6143",
         "imported": 22,
         "replaced": 0,
         "revision": 2,
@@ -293,7 +293,7 @@
         "bytes": 386106,
         "existing_skipped": 0,
         "files": 64,
-        "id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+        "id": "7c472f5e-4e89-48ba-ad63-fb11578b6143",
         "imported": 9,
         "replaced": 0,
         "revision": 3,
@@ -306,8 +306,8 @@
       "path": "/api/workspaces/status",
       "status": 200,
       "response": {
-        "id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
-        "name": "no-bash-proof-20261215193110",
+        "id": "7c472f5e-4e89-48ba-ad63-fb11578b6143",
+        "name": "no-bash-proof-20261216160413",
         "base_kind": "git",
         "base_repo": "conveyor-coding/py2rs-fixture-svc-rs",
         "base_ref": "main",
@@ -315,8 +315,8 @@
         "revision": 3,
         "files": 64,
         "bytes": 386106,
-        "created_at": "2026-12-15T19:31:13Z",
-        "updated_at": "2026-12-15T19:31:21Z",
+        "created_at": "2026-12-16T16:04:19Z",
+        "updated_at": "2026-12-16T16:04:29Z",
         "roots": [
           {
             "root": "",
@@ -484,11 +484,11 @@
       "path": "/api/jobs",
       "status": 202,
       "response": {
-        "id": "b9e899c1-d069-4642-aa0f-e24154f34135",
+        "id": "425f4788-888b-4e73-a31a-2970f72f0116",
         "kind": "analyze",
         "status": "queued",
         "timings": {
-          "queued_at": "2026-12-15T19:31:28Z"
+          "queued_at": "2026-12-16T16:04:33Z"
         }
       }
     },
@@ -498,7 +498,7 @@
       "path": "/api/workspaces/apply",
       "status": 200,
       "response": {
-        "id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+        "id": "7c472f5e-4e89-48ba-ad63-fb11578b6143",
         "results": [
           {
             "bytes": 77,
@@ -516,12 +516,12 @@
       "path": "/api/jobs",
       "status": 202,
       "response": {
-        "id": "b236d671-7f5d-4244-99d3-22c4935f548b",
+        "id": "3dd26656-ae4e-460a-8925-6bef90638173",
         "kind": "format",
         "status": "queued",
-        "workspace_id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+        "workspace_id": "7c472f5e-4e89-48ba-ad63-fb11578b6143",
         "timings": {
-          "queued_at": "2026-12-15T19:31:48Z"
+          "queued_at": "2026-12-16T16:04:50Z"
         }
       }
     },
@@ -531,7 +531,7 @@
       "path": "/api/workspaces/apply",
       "status": 200,
       "response": {
-        "id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+        "id": "7c472f5e-4e89-48ba-ad63-fb11578b6143",
         "results": [
           {
             "bytes": 79,
@@ -549,11 +549,11 @@
       "path": "/api/jobs",
       "status": 202,
       "response": {
-        "id": "148d0cbe-c5c1-4245-b345-1943b1aaa70e",
+        "id": "0a102f14-549d-4435-8903-96078b3bd073",
         "kind": "evaluate",
         "status": "queued",
         "timings": {
-          "queued_at": "2026-12-15T19:32:06Z"
+          "queued_at": "2026-12-16T16:05:02Z"
         }
       }
     },
@@ -563,11 +563,11 @@
       "path": "/api/jobs",
       "status": 202,
       "response": {
-        "id": "ee7866ee-bd8b-4913-a1fb-245fb56a373e",
+        "id": "c183e442-7257-4f7b-9120-dc52fb56147f",
         "kind": "repo_create",
         "status": "queued",
         "timings": {
-          "queued_at": "2026-12-15T19:34:25Z"
+          "queued_at": "2026-12-16T16:07:12Z"
         }
       }
     },
@@ -577,12 +577,12 @@
       "path": "/api/jobs",
       "status": 202,
       "response": {
-        "id": "494bf61e-5ec5-4894-a414-2734dd382fcf",
+        "id": "38cdc9e4-f38a-4465-a0b7-6c019cd640a6",
         "kind": "github_op",
         "status": "queued",
-        "workspace_id": "313fd8f6-c236-49b0-a943-94ae9ee2f706",
+        "workspace_id": "7c472f5e-4e89-48ba-ad63-fb11578b6143",
         "timings": {
-          "queued_at": "2026-12-15T19:34:34Z"
+          "queued_at": "2026-12-16T16:07:24Z"
         }
       }
     },
@@ -593,7 +593,7 @@
       "status": 200,
       "response": {
         "truncated": true,
-        "preview": "{\"_links\": {\"comments\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/issues/1/comments\"}, \"commits\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/pulls/1/commits\"}, \"html\": {\"href\": \"https://github.com/conveyor-coding/no-bash-proof-20261215193110/pull/1\"}, \"issue\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/issues/1\"}, \"review_comment\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/pulls/comments{/number}\"}, \"review_comments\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/pulls/1/comments\"}, \"self\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/pulls/1\"}, \"statuses\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/statuses/109d2de56dd240e14c89c639ac36a743b56f33d7\"}}, \"active_lock_reason\": null, \"additions\": 6433, \"assignee\": null, \"assignees\": [], \"author_association\": \"NONE\", \"auto_merge\": null, \"base\": {\"label\": \"conveyor-coding:main\", \"ref\": \"main\", \"repo\": {\"allow_forking\": false, \"archive_url\": \"https://api.githu"
+        "preview": "{\"_links\": {\"comments\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261216160413/issues/1/comments\"}, \"commits\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261216160413/pulls/1/commits\"}, \"html\": {\"href\": \"https://github.com/conveyor-coding/no-bash-proof-20261216160413/pull/1\"}, \"issue\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261216160413/issues/1\"}, \"review_comment\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261216160413/pulls/comments{/number}\"}, \"review_comments\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261216160413/pulls/1/comments\"}, \"self\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261216160413/pulls/1\"}, \"statuses\": {\"href\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261216160413/statuses/33e200ca9d2958017c683e0fc0bcd17d030eb848\"}}, \"active_lock_reason\": null, \"additions\": 6433, \"assignee\": null, \"assignees\": [], \"author_association\": \"NONE\", \"auto_merge\": null, \"base\": {\"label\": \"conveyor-coding:main\", \"ref\": \"main\", \"repo\": {\"allow_forking\": false, \"archive_url\": \"https://api.githu"
       }
     },
     {
@@ -603,7 +603,7 @@
       "status": 200,
       "response": {
         "truncated": true,
-        "preview": "[{\"additions\": 15, \"blob_url\": \"https://github.com/conveyor-coding/no-bash-proof-20261215193110/blob/109d2de56dd240e14c89c639ac36a743b56f33d7/.dockerignore\", \"changes\": 15, \"contents_url\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/contents/.dockerignore?ref=109d2de56dd240e14c89c639ac36a743b56f33d7\", \"deletions\": 0, \"filename\": \".dockerignore\", \"patch\": \"@@ -0,0 +1,15 @@\\n+# Build outputs and other checkouts.\\n+target/\\n+.worktrees/\\n+.git/\\n+.github/\\n+# Secrets and local env files never enter the build context.\\n+.env\\n+*.env\\n+# Not part of the build.\\n+parity/\\n+parity.toml\\n+scripts/\\n+README.md\\n+Dockerfile\\n+.dockerignore\", \"raw_url\": \"https://github.com/conveyor-coding/no-bash-proof-20261215193110/raw/109d2de56dd240e14c89c639ac36a743b56f33d7/.dockerignore\", \"sha\": \"57d123981a52a1d700619903d3c3b02c34471560\", \"status\": \"added\"}, {\"additions\": 124, \"blob_url\": \"https://github.com/conveyor-coding/no-bash-proof-20261215193110/blob/109d2de56dd240e14c89c639ac36a743b56f33d7/.github%2Fworkflows%2Fci.yml\", \"changes\": 124, \"contents_url\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/contents/.github%2Fworkflows%2Fci.yml?ref"
+        "preview": "[{\"additions\": 15, \"blob_url\": \"https://github.com/conveyor-coding/no-bash-proof-20261216160413/blob/33e200ca9d2958017c683e0fc0bcd17d030eb848/.dockerignore\", \"changes\": 15, \"contents_url\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261216160413/contents/.dockerignore?ref=33e200ca9d2958017c683e0fc0bcd17d030eb848\", \"deletions\": 0, \"filename\": \".dockerignore\", \"patch\": \"@@ -0,0 +1,15 @@\\n+# Build outputs and other checkouts.\\n+target/\\n+.worktrees/\\n+.git/\\n+.github/\\n+# Secrets and local env files never enter the build context.\\n+.env\\n+*.env\\n+# Not part of the build.\\n+parity/\\n+parity.toml\\n+scripts/\\n+README.md\\n+Dockerfile\\n+.dockerignore\", \"raw_url\": \"https://github.com/conveyor-coding/no-bash-proof-20261216160413/raw/33e200ca9d2958017c683e0fc0bcd17d030eb848/.dockerignore\", \"sha\": \"57d123981a52a1d700619903d3c3b02c34471560\", \"status\": \"added\"}, {\"additions\": 124, \"blob_url\": \"https://github.com/conveyor-coding/no-bash-proof-20261216160413/blob/33e200ca9d2958017c683e0fc0bcd17d030eb848/.github%2Fworkflows%2Fci.yml\", \"changes\": 124, \"contents_url\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261216160413/contents/.github%2Fworkflows%2Fci.yml?ref"
       }
     },
     {
@@ -613,10 +613,10 @@
       "status": 200,
       "response": {
         "truncated": true,
-        "preview": "{\"author_association\": \"NONE\", \"body\": \"No-bash proof run 20261215193110: <coding-url>\", \"created_at\": \"2026-12-15T19:34:51Z\", \"html_url\": \"https://github.com/conveyor-coding/no-bash-proof-20261215193110/pull/1#issuecomment-7747331923\", \"id\": 7747331923, \"issue_url\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261215193110/issues/1\", \"minimized\": null, \"node_id\": \"IC_kwDOWU3Iz88AAAABzcbnUw\", \"performed_via_github_app\": {\"created_at\": \"2026-09-22T06:38:53Z\", \"description\": \"public app for coding repo access management\", \"events\": [], \"external_url\": \"https://nonagentic.ai\", \"html_url\": \"https://github.com/apps/nonagenticai\", \"id\": 5029921, \"name\": \"NonagenticAI\", \"node_id\": \"A_kwHODoRPGs4ATMAh\", \"owner\": {\"avatar_url\": \"https://avatars.githubusercontent.com/u/243552026?v=4\", \"events_url\": \"https://api.github.com/users/nonagenticai/events{/privacy}\", \"followers_url\": \"https://api.github.com/users/nonagenticai/followers\", \"following_url\": \"https://api.github.com/users/nonagenticai/following{/other_user}\", \"gists_url\": \"https://api.github.com/users/nonagenticai/gists{/gist_id}\", \"gravatar_id\": \"\", \"html_url\": \"https://github.com/nonagenticai\", \"id\": 2435520"
+        "preview": "{\"author_association\": \"NONE\", \"body\": \"No-bash proof run 20261216160413: http://127.0.0.1:18687\", \"created_at\": \"2026-12-16T16:07:48Z\", \"html_url\": \"https://github.com/conveyor-coding/no-bash-proof-20261216160413/pull/1#issuecomment-7777339655\", \"id\": 7777339655, \"issue_url\": \"https://api.github.com/repos/conveyor-coding/no-bash-proof-20261216160413/issues/1\", \"minimized\": null, \"node_id\": \"IC_kwDOWWA-w88AAAABz5DJBw\", \"performed_via_github_app\": {\"created_at\": \"2026-09-22T06:38:53Z\", \"description\": \"public app for coding repo access management\", \"events\": [], \"external_url\": \"https://nonagentic.ai\", \"html_url\": \"https://github.com/apps/nonagenticai\", \"id\": 5029921, \"name\": \"NonagenticAI\", \"node_id\": \"A_kwHODoRPGs4ATMAh\", \"owner\": {\"avatar_url\": \"https://avatars.githubusercontent.com/u/243552026?v=4\", \"events_url\": \"https://api.github.com/users/nonagenticai/events{/privacy}\", \"followers_url\": \"https://api.github.com/users/nonagenticai/followers\", \"following_url\": \"https://api.github.com/users/nonagenticai/following{/other_user}\", \"gists_url\": \"https://api.github.com/users/nonagenticai/gists{/gist_id}\", \"gravatar_id\": \"\", \"html_url\": \"https://github.com/nonagenticai\", \"id\": 24355202"
       }
     }
   ],
-  "finished_at": "2026-12-15T19:34:51.642364+00:00",
+  "finished_at": "2026-12-16T16:07:49.754900+00:00",
   "passed": true
 }
