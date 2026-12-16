@@ -421,6 +421,7 @@ async fn stdio_jsonrpc_and_tools_list() {
         "run_format",
         "run_lint",
         "run_lock",
+        "run_parity",
         "run_report",
         "run_scan",
         "run_test",
@@ -1371,7 +1372,7 @@ async fn deliver_create_repo_and_error_classes() {
         .await;
     assert_eq!(unknown_kind["class"], "invalid_argument");
     let parity = client
-        .err("job_submit", json!({"kind": "parity_schema", "input": {}}))
+        .err("job_submit", json!({"kind": "parity_perf", "input": {}}))
         .await;
     assert_eq!(parity["class"], "unsupported");
     let _ = std::fs::remove_file(&journal);
@@ -1543,6 +1544,77 @@ async fn new_tools_and_complete_surface() {
     assert_eq!(protected["class"], "path_protected", "{protected}");
     assert_eq!(protected["server_code"], "path_protected", "{protected}");
 
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+async fn run_parity_submits_schema_and_behaviour_jobs() {
+    let (mock, url) = spawn_mock().await;
+    let journal = temp_journal("parity");
+    let mut client = Harness::spawn(&url, &journal, None);
+    for (id, kind) in [
+        ("parity-schema-job", "parity_schema"),
+        ("parity-behaviour-job", "parity_behaviour"),
+    ] {
+        mock.push("/api/jobs", 202, job(id, kind, "queued", None));
+        mock.push(
+            "/api/jobs/status",
+            200,
+            job(
+                id,
+                kind,
+                "succeeded",
+                Some(json!({"status": "succeeded", "checks": [], "parity_schema": {"computed": true, "equal": true}})),
+            ),
+        );
+    }
+    client
+        .ok(
+            "run_parity",
+            json!({
+                "kind": "parity_schema",
+                "sources": [
+                    {"name": "target", "profile": "rust", "source": {"kind": "git", "url": "https://github.com/o/t", "ref": "main"}},
+                    {"name": "source-1", "profile": "python", "source": {"kind": "git", "url": "https://github.com/o/s", "ref": "main"}}
+                ],
+                "parity": {"target": "target"},
+                "schema": {"ignore": {"source-1": ["alembic_version"]}}
+            }),
+        )
+        .await;
+    client
+        .ok(
+            "run_parity",
+            json!({
+                "kind": "parity_behaviour",
+                "sources": [
+                    {"name": "target", "profile": "rust", "source": {"kind": "git", "url": "https://github.com/o/t", "ref": "main"}},
+                    {"name": "source-1", "profile": "python", "source": {"kind": "git", "url": "https://github.com/o/s", "ref": "main"}}
+                ],
+                "behaviour": {
+                    "cases": [{"name": "help", "args": ["--help"], "expected_exit": 0}],
+                    "sides": {
+                        "target": {"kind": "cli", "start": ["cargo", "run"]},
+                        "source-1": {"kind": "cli", "start": ["uv", "run", "python"]}
+                    }
+                }
+            }),
+        )
+        .await;
+
+    let submits = mock.requests("/api/jobs");
+    assert_eq!(submits.len(), 2);
+    assert_eq!(submits[0].body["kind"], "parity_schema");
+    assert_eq!(
+        submits[0].body["input"]["parity"]["schema"]["ignore"]["source-1"][0],
+        "alembic_version"
+    );
+    assert_eq!(submits[1].body["kind"], "parity_behaviour");
+    assert_eq!(submits[1].body["input"]["parity"]["target"], "target");
+    assert_eq!(
+        submits[1].body["input"]["parity"]["behaviour"]["cases"][0]["name"],
+        "help"
+    );
     let _ = std::fs::remove_file(&journal);
 }
 

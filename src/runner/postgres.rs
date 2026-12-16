@@ -35,6 +35,12 @@ pub fn available() -> bool {
     std::path::Path::new(BIN_DIR).join("initdb").is_file()
 }
 
+/// Path to one binary shipped in the runner image's PostgreSQL 19 bin directory.
+#[must_use]
+pub fn binary(name: &str) -> PathBuf {
+    Path::new(BIN_DIR).join(name)
+}
+
 /// A database the environment already provides, which this process must **use instead of
 /// starting a second one**.
 ///

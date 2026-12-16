@@ -1271,6 +1271,8 @@ mod tests {
                     path: (*path).to_owned(),
                 })
                 .collect(),
+            schema: None,
+            behaviour: None,
         }
     }
 

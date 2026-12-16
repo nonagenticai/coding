@@ -164,7 +164,7 @@ impl RunnerSpec {
             ));
         }
         if let Some(source) = &self.input.source {
-            return validate_source(source).map_err(SpecError::Invalid);
+            validate_source(source).map_err(SpecError::Invalid)?;
         }
         if !self.input.sources.is_empty() {
             if !self.input.profile.is_rust() {
@@ -211,13 +211,22 @@ impl RunnerSpec {
                     "inline sources total {inline_total} bytes, over the {MAX_INLINE_BYTES}-byte cap"
                 )));
             }
-            return Ok(());
-        }
-        if self.needs_source() {
+        } else if self.input.source.is_none() && self.needs_source() {
             return Err(SpecError::Invalid(format!(
                 "kind {:?} requires input.source or input.sources",
                 self.kind.as_str()
             )));
+        }
+        if matches!(
+            self.kind,
+            JobKind::ParityOpenapi
+                | JobKind::ParitySchema
+                | JobKind::ParityBehaviour
+                | JobKind::ParityPerf
+        ) {
+            self.input
+                .validate(self.kind)
+                .map_err(|error| SpecError::Invalid(error.message))?;
         }
         Ok(())
     }

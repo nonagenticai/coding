@@ -55,7 +55,8 @@ cancel poll.
   mutates nothing outside the Pod — `evaluate` (trial edits against a workspace, worker-side overlay
   + existing check plan), `scan`, `analyze`, `repo_create` (worker-side GitHub repo creation in
   a `CODING_CREATE_ORGS` organisation, no Pod), `github_op` (worker-side
-  delivery, no Pod), `parity_openapi` (in-Pod document comparison), `crate_map` (a Python tree's
+  delivery, no Pod), `parity_openapi` (in-Pod document comparison), `parity_schema` (in-Pod
+  per-side DB snapshot diff), `parity_behaviour` (in-Pod bounded CLI/HTTP replay), `crate_map` (a Python tree's
   direct `PyPI` dependencies mapped to Rust crates from the compiled-in table, with unknown names
   reported `unmapped` and a tree without `uv.lock` answered `unsupported`), and
   `dependency_upgrade` (direct-dependency outdated lookup: `uv tree --outdated` for a
@@ -114,9 +115,10 @@ cancel poll.
   (`POST /api/sources` first — server fills url/token/sha256; a client-supplied one is refused),
   `workspace` (`{"kind": "workspace", "id": …}`; the worker snapshots the workspace's current
   revision into the upload transport at claim time and reports `workspaces: [{id, revision}]` on
-  the result). `parity_schema`, `parity_behaviour` and `parity_perf` are refused at create
-  (`400 unsupported_job_kind`) until implemented.
-- `Profile`: `rust` (default, omitted on the wire) | `python` | `js` | `go` | `c` | `java` |
+  the result). `parity_schema` and `parity_behaviour` carry typed contracts under `input.parity`;
+  `parity_perf` is refused at create (`400 unsupported_job_kind`) — no consumer and no
+  deterministic contract.
+- `Profile`: `rust` (default, omitted on the wire) | `python` | `js` | `go` | `c`.
   `csharp`.
 
 ## Runner plans
@@ -609,6 +611,8 @@ than silently downgrading to the primary identity.
 | `runner/coverage.rs` | normalized coverage: profile report paths and pure parsers (pytest JSON, lcov, llvm-cov JSON, Go coverprofile, Istanbul, JaCoCo, Cobertura/gcovr, gcov) |
 | `runner/discovery.rs` | bounded `list_tests` parsers (pytest collect, nextest/cargo list, go test -list, ctest -N, dotnet) |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
+| `parity_schema.rs` | the in-Pod database schema snapshot/diff for `parity_schema` |
+| `parity_behaviour.rs` | the in-Pod bounded CLI/HTTP replay for `parity_behaviour` |
 | `limits.rs` | shared caps for upload, import, pack/unpack and delivery |
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
 | `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions, history manifests, checkpoint/restore) |

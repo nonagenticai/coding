@@ -220,6 +220,14 @@ const JOB_KINDS: &[JobKindCapability] = &[
         execution: "pod",
     },
     JobKindCapability {
+        name: "parity_schema",
+        execution: "pod",
+    },
+    JobKindCapability {
+        name: "parity_behaviour",
+        execution: "pod",
+    },
+    JobKindCapability {
         name: "github_op",
         execution: "worker",
     },
@@ -269,7 +277,7 @@ const JOB_KINDS: &[JobKindCapability] = &[
     },
 ];
 
-const UNSUPPORTED_KINDS: &[&str] = &["parity_schema", "parity_behaviour", "parity_perf"];
+const UNSUPPORTED_KINDS: &[&str] = &["parity_perf"];
 const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
     profiles: &["rust", "python", "js", "go", "c", "java", "csharp"],
     multi_source: true,
@@ -363,7 +371,18 @@ mod tests {
                 .iter()
                 .any(|kind| kind.name == "diagram" && kind.execution == "worker")
         );
-        assert!(doc.unsupported_kinds.contains(&"parity_schema"));
+        assert!(doc.unsupported_kinds.contains(&"parity_perf"));
+        assert!(!doc.unsupported_kinds.contains(&"parity_schema"));
+        assert!(
+            doc.job_kinds
+                .iter()
+                .any(|kind| kind.name == "parity_schema" && kind.execution == "pod")
+        );
+        assert!(
+            doc.job_kinds
+                .iter()
+                .any(|kind| kind.name == "parity_behaviour" && kind.execution == "pod")
+        );
         assert!(doc.schemas.contains(&"coding.graph/1"));
         assert!(rust.coverage && rust.test_discovery);
         assert!(rust.coverage_formats.contains(&"lcov"));

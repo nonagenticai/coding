@@ -537,6 +537,13 @@ pub struct RunnerResult {
     /// caller came for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parity: Option<crate::parity::Report>,
+    /// The computed database-schema comparison, for `parity_schema` only, bounded at construction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parity_schema: Option<crate::parity_schema::Report>,
+    /// The computed behaviour replay report, for `parity_behaviour` only, bounded at construction
+    /// while keeping every case entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parity_behaviour: Option<crate::parity_behaviour::Report>,
     /// The computed `PyPI`→crate map, for `crate_map` only. Each report is bounded at construction
     /// ([`CrateMapReport::bounded`]); [`bounded_line`] still halves the entry lists if a job
     /// carries several reports and overflows.
@@ -603,6 +610,8 @@ impl RunnerResult {
             error: None,
             cache: None,
             parity: None,
+            parity_schema: None,
+            parity_behaviour: None,
             crate_maps: Vec::new(),
             sboms: Vec::new(),
             analysis: Vec::new(),
@@ -718,6 +727,18 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
     // the counts and the verdict survive, the per-route detail does not.
     if line.len() > RESULT_LINE_BUDGET
         && let Some(report) = result.parity.as_mut()
+    {
+        report.drop_entries();
+        line = serialise(&result)?;
+    }
+    if line.len() > RESULT_LINE_BUDGET
+        && let Some(report) = result.parity_schema.as_mut()
+    {
+        report.drop_entries();
+        line = serialise(&result)?;
+    }
+    if line.len() > RESULT_LINE_BUDGET
+        && let Some(report) = result.parity_behaviour.as_mut()
     {
         report.drop_entries();
         line = serialise(&result)?;
