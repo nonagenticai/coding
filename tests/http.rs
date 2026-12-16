@@ -136,7 +136,12 @@ async fn capabilities_route_is_static_and_in_openapi() {
         .find(|profile| profile["name"] == "js")
         .expect("js profile");
     assert_eq!(js["coverage"], true);
-    assert_eq!(js["test_discovery"], false);
+    assert_eq!(js["test_discovery"], true);
+    assert_eq!(js["list_tests"], true);
+    assert_eq!(
+        js["test_types"],
+        serde_json::json!(["unit", "integration", "e2e"])
+    );
     let unsupported = doc["unsupported_kinds"]
         .as_array()
         .expect("unsupported kinds");
@@ -166,7 +171,12 @@ async fn capabilities_route_is_static_and_in_openapi() {
         .expect("java profile");
     assert_eq!(java["coverage"], true);
     assert_eq!(java["coverage_formats"], serde_json::json!(["jacoco-xml"]));
-    assert_eq!(java["test_discovery"], false);
+    assert_eq!(java["test_discovery"], true);
+    assert_eq!(java["list_tests"], true);
+    assert_eq!(
+        java["test_types"],
+        serde_json::json!(["unit", "integration"])
+    );
     let csharp = profiles
         .iter()
         .find(|profile| profile["name"] == "csharp")
@@ -186,6 +196,7 @@ async fn capabilities_route_is_static_and_in_openapi() {
     assert_eq!(runner["coverage"], true);
     assert_eq!(runner["list_tests"], true);
     assert_eq!(runner["race"], true);
+    assert_eq!(runner["repo_file_refs"], true);
     assert_eq!(runner["java"], true);
     assert_eq!(runner["csharp"], true);
     assert!(runner["profiles"].is_array());
