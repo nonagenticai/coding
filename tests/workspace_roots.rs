@@ -277,6 +277,11 @@ async fn protected_root_mutation_is_refused() {
         json!({"op": "delete", "path": "sources/b/app.py"}),
         json!({"op": "move", "from": "sources/a/app.py", "to": "target/app.py"}),
         json!({"op": "move", "from": "target/Cargo.toml", "to": "sources/a/Cargo.toml"}),
+        // Directory operations that would delete, move or create beneath a protected root.
+        json!({"op": "delete", "path": "sources/a"}),
+        json!({"op": "delete", "path": "sources"}),
+        json!({"op": "move", "from": "sources", "to": "moved"}),
+        json!({"op": "mkdir", "path": "sources/a/newdir"}),
     ] {
         let resp = post_json(
             &state,

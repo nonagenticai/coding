@@ -473,7 +473,15 @@ async fn image_scan_requires_an_image_ref() {
 
 #[tokio::test]
 async fn image_is_refused_on_kinds_that_scan_a_tree() {
-    for kind in ["test", "check", "scan", "analyze", "sbom", "crate_map"] {
+    for kind in [
+        "test",
+        "check",
+        "scan",
+        "analyze",
+        "sbom",
+        "sbom_vulns",
+        "crate_map",
+    ] {
         let resp = post_job(
             state(),
             "contract-tenant",
@@ -508,6 +516,7 @@ async fn report_and_mutating_kinds_accept_multi_source_validation() {
         "crate_map",
         "dependency_upgrade",
         "sbom",
+        "sbom_vulns",
         "format",
         "lock",
         "analyze",

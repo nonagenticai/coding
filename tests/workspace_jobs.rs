@@ -1245,3 +1245,90 @@ async fn intelligence_batch_jobs_match_the_workspace_routes() {
     );
     db.finish().await;
 }
+
+#[tokio::test]
+async fn evaluate_passes_test_options_through_to_the_pod_spec() {
+    let db = TestDb::new().await;
+    for (files, expected_profile, options) in [
+        (
+            &[
+                ("Cargo.toml", "[package]\nname = \"x\"\n"),
+                ("src/lib.rs", "pub fn f() {}\n"),
+            ][..],
+            None,
+            json!({"coverage": true}),
+        ),
+        (
+            &[
+                ("go.mod", "module example/p\n"),
+                ("main.go", "package main\n"),
+            ][..],
+            Some("go"),
+            json!({"coverage": true, "race": true}),
+        ),
+        (
+            &[
+                ("package.json", "{\"name\":\"x\"}\n"),
+                ("app.test.js", "test('needle', () => {});\n"),
+            ][..],
+            Some("js"),
+            json!({"test_filter": "needle"}),
+        ),
+    ] {
+        let workspace = workspace_store::create(
+            &db.pool,
+            TENANT,
+            None,
+            NewWorkspaceBase {
+                kind: "empty",
+                repo: None,
+                git_ref: None,
+                commit: None,
+            },
+            &tree(files),
+        )
+        .await
+        .expect("create workspace");
+        let stub = succeeded_stub();
+        let sandbox = sandbox_for(&stub).await;
+        let executor = worker::sandbox_executor(
+            sandbox,
+            db.pool.clone(),
+            Some("http://api.test".to_owned()),
+            None,
+        );
+        let id = enqueue(
+            &db.pool,
+            JobKind::Evaluate,
+            json!({
+                "source": {"kind": "workspace", "id": workspace.id},
+                "evaluate": {"kind": "test", "changes": []},
+                "options": options,
+            }),
+        )
+        .await;
+        let (handle, stop) = spawn_worker(&db.pool, executor);
+        let (status, result) = wait_terminal(&db.pool, &id, Duration::from_secs(15)).await;
+        let _ = stop.send(());
+        handle.await.expect("worker").expect("loop");
+        assert_eq!(status, "succeeded", "{result:?}");
+        let spec = first_pod_spec(&stub);
+        assert_eq!(spec["kind"], "test", "{spec}");
+        match expected_profile {
+            Some(profile) => assert_eq!(spec["input"]["profile"], profile, "{spec}"),
+            None => assert!(spec["input"].get("profile").is_none(), "{spec}"),
+        }
+        for (key, value) in options.as_object().expect("options object") {
+            assert_eq!(
+                &spec["input"]["options"][key.as_str()],
+                value,
+                "option {key} must reach the Pod: {spec}"
+            );
+        }
+        let (meta, _) = workspace_store::load_snapshot(&db.pool, TENANT, &workspace.id)
+            .await
+            .expect("snapshot");
+        assert_eq!(meta.revision, 1, "evaluate never mutates the workspace");
+    }
+    db.finish().await;
+}

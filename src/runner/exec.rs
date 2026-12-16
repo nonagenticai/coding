@@ -558,6 +558,7 @@ pub async fn run_in_with(
                 | JobKind::CrateMap
                 | JobKind::DependencyUpgrade
                 | JobKind::Sbom
+                | JobKind::SbomVulns
                 | JobKind::ImageScan
                 | JobKind::Format
                 | JobKind::Lock
@@ -694,13 +695,25 @@ pub async fn run_in_with(
     // `image_scan` names a registry reference and carries no source tree at all, so the report
     // loop below (which skips units without one) can never reach it: its check is the scan.
     if spec.kind == JobKind::ImageScan {
-        let outcome = crate::runner::reports::image_scan(
-            tools,
-            spec.input.image.as_deref().unwrap_or_default(),
-            deadline,
-            cancel,
-        )
-        .await;
+        let outcome = if let Some(image) = spec.input.image.as_deref() {
+            crate::runner::reports::image_scan(tools, image, deadline, cancel).await
+        } else {
+            match units.iter().find(|unit| unit.source.is_some()) {
+                Some(unit) => {
+                    crate::runner::reports::image_scan_tree(
+                        tools,
+                        &unit_plan_dir(unit),
+                        deadline,
+                        cancel,
+                    )
+                    .await
+                }
+                None => crate::runner::reports::Outcome::Unsupported(
+                    "kind image_scan needs input.image or a source tree carrying a Dockerfile"
+                        .to_owned(),
+                ),
+            }
+        };
         let (status, summary) = match outcome {
             crate::runner::reports::Outcome::Reports {
                 checks,
@@ -722,8 +735,8 @@ pub async fn run_in_with(
         return result;
     }
 
-    // The report kinds (`crate_map`, `dependency_upgrade`, `sbom`) have no command plan and read
-    // the materialised trees directly. They run BEFORE the profile-marker gate for the same reason
+    // The report kinds (`crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns`) have no command
+    // plan and read the materialised trees directly. They run BEFORE the profile-marker gate for the same reason
     // the security kinds do: they detect their ecosystem from the tree, not from
     // `input.profile`, so a Python repository sent as `rust` is still answered.
     let upgrade_apply = spec.kind == JobKind::DependencyUpgrade
@@ -734,7 +747,7 @@ pub async fn run_in_with(
             .is_some_and(|upgrade| upgrade.apply);
     if matches!(
         spec.kind,
-        JobKind::CrateMap | JobKind::DependencyUpgrade | JobKind::Sbom
+        JobKind::CrateMap | JobKind::DependencyUpgrade | JobKind::Sbom | JobKind::SbomVulns
     ) && !upgrade_apply
     {
         let mut summaries: Vec<String> = Vec::new();

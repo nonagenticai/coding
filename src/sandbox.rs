@@ -1129,7 +1129,7 @@ impl Sandbox {
         if kind == JobKind::DependencyUpgrade && !self.config.dependency_upgrade {
             return Err(SandboxError::DependencyUpgradeNotEnabled);
         }
-        if kind == JobKind::Sbom && !self.config.sbom {
+        if matches!(kind, JobKind::Sbom | JobKind::SbomVulns) && !self.config.sbom {
             return Err(SandboxError::SbomNotEnabled);
         }
         if kind == JobKind::ImageScan && !self.config.image_scan {

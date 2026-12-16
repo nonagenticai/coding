@@ -31,6 +31,7 @@ const JOB_KINDS: &[&str] = &[
     "analyze",
     "scan",
     "sbom",
+    "sbom_vulns",
     "image_scan",
     "github_op",
     "dependency_upgrade",
@@ -664,7 +665,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "run_report",
-            "description": "Run a report kind (crate_map, sbom, image_scan, repo_tree, repo_file) and wait up to 45 seconds. Select it with report (or kind).",
+            "description": "Run a report kind (crate_map, sbom, sbom_vulns, image_scan, repo_tree, repo_file) and wait up to 45 seconds. Select it with report (or kind).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2652,6 +2653,7 @@ fn report_kind(report: &str) -> Result<&'static str, AdapterError> {
     match report {
         "crate_map" => Ok("crate_map"),
         "sbom" => Ok("sbom"),
+        "sbom_vulns" => Ok("sbom_vulns"),
         "image_scan" => Ok("image_scan"),
         "dependency_upgrade" | "upgrade" => Ok("dependency_upgrade"),
         "repo_tree" => Ok("repo_tree"),
@@ -2659,7 +2661,7 @@ fn report_kind(report: &str) -> Result<&'static str, AdapterError> {
         "scan" => Ok("scan"),
         "analyze" => Ok("analyze"),
         other => Err(AdapterError::invalid_argument(format!(
-            "unknown report {other:?}; use crate_map, sbom, image_scan, dependency_upgrade, repo_tree, repo_file, scan or analyze"
+            "unknown report {other:?}; use crate_map, sbom, sbom_vulns, image_scan, dependency_upgrade, repo_tree, repo_file, scan or analyze"
         ))),
     }
 }

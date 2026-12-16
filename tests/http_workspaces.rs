@@ -2529,3 +2529,102 @@ async fn symlink_revision_round_trip_preserves_mode_and_target() {
     assert_eq!(link["text"], "target.txt", "{body}");
     db.finish().await;
 }
+
+#[tokio::test]
+async fn apply_supports_mkdir_and_directory_move_and_delete() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({
+            "id": id,
+            "ops": [
+                {"op": "write", "path": "src/a.rs", "text": "a\n"},
+                {"op": "write", "path": "src/nested/b.rs", "text": "b\n"},
+                {"op": "write", "path": "keep.txt", "text": "keep\n"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["revision"], 2);
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({
+            "id": id,
+            "expected_revision": 2,
+            "ops": [
+                {"op": "mkdir", "path": "empty/dir"},
+                {"op": "move", "from": "src/nested", "to": "lib/nested"},
+                {"op": "delete", "path": "src/a.rs"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let applied = body_json(resp).await;
+    assert_eq!(applied["revision"], 3, "{applied}");
+    assert_eq!(applied["results"][0]["op"], "mkdir");
+    assert_eq!(applied["results"][1]["op"], "move");
+    assert_eq!(applied["results"][1]["from"], "src/nested");
+    assert_eq!(applied["results"][1]["path"], "lib/nested");
+    assert_eq!(applied["results"][2]["op"], "delete");
+
+    let resp = post_json(&state, TENANT, "/api/workspaces/tree", json!({"id": id})).await;
+    let tree = body_json(resp).await;
+    let paths: Vec<&str> = tree["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["path"].as_str().expect("path"))
+        .collect();
+    assert_eq!(paths, vec!["keep.txt", "lib/nested/b.rs"]);
+
+    // Directory delete removes every file beneath the prefix and bumps the revision.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [{"op": "delete", "path": "lib"}]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["revision"], 4);
+    let resp = post_json(&state, TENANT, "/api/workspaces/tree", json!({"id": id})).await;
+    let tree = body_json(resp).await;
+    let paths: Vec<&str> = tree["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["path"].as_str().expect("path"))
+        .collect();
+    assert_eq!(paths, vec!["keep.txt"]);
+
+    // mkdir on an existing file is an edit conflict; an escaping path is path_invalid.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [{"op": "mkdir", "path": "keep.txt"}]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(resp).await["error"]["code"], "edit_conflict");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [{"op": "mkdir", "path": "../escape"}]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["error"]["code"], "path_invalid");
+
+    db.finish().await;
+}
