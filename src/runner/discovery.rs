@@ -4,7 +4,7 @@
 //! usable with the existing `input.options.test_filter` (`cargo nextest -E`, pytest `-k`,
 //! `go test -run`, `ctest -R`). Each command lister is a compiled-in argv in
 //! [`crate::runner`]; its stdout is parsed here. JavaScript/TypeScript and Java have no
-//! compiled-in lister: their test files are listed statically from Jest/Vitest and JUnit
+//! compiled-in lister: their test files are listed statically from Jest/Vitest and `JUnit`
 //! conventions with the bounded source walk, without starting a test binary. Parsers are pure
 //! functions over command output or fixture trees so unit tests feed fixtures directly. Profiles
 //! with no lister answer an explicit `unsupported` with the reason.
@@ -233,12 +233,13 @@ fn is_js_test_path(path: &str) -> bool {
     if file.ends_with(".d.ts") || file.ends_with(".d.mts") || file.ends_with(".d.cts") {
         return false;
     }
-    if dirs.iter().any(|part| *part == "__tests__") {
+    if dirs.contains(&"__tests__") {
         return true;
     }
     let stem = file.rsplit_once('.').map_or(*file, |(stem, _)| stem);
-    let lower = stem.to_ascii_lowercase();
-    lower.ends_with(".test") || lower.ends_with(".spec")
+    Path::new(stem).extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("test") || extension.eq_ignore_ascii_case("spec")
+    })
 }
 
 /// Statically list JavaScript/TypeScript test files under `root` following Jest/Vitest
@@ -251,7 +252,7 @@ pub fn discover_js_tests(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Whether `path` is a JUnit test source: a `.java` file below a `src/test/java` directory
+/// Whether `path` is a `JUnit` test source: a `.java` file below a `src/test/java` directory
 /// whose class name ends in `Test`, `Tests` or `IT` (Surefire and Failsafe conventions).
 fn is_java_test_path(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
@@ -299,7 +300,7 @@ fn java_package(source: &str) -> Option<String> {
     None
 }
 
-/// Whether a line opens a JUnit test annotation (`@Test`, `@ParameterizedTest`, `@RepeatedTest`
+/// Whether a line opens a `JUnit` test annotation (`@Test`, `@ParameterizedTest`, `@RepeatedTest`
 /// or `@TestFactory`), qualified or not.
 fn is_java_test_annotation(line: &str) -> bool {
     let Some(rest) = line.trim().strip_prefix('@') else {
@@ -374,7 +375,7 @@ fn java_test_methods(source: &str) -> Vec<String> {
     methods
 }
 
-/// Statically list Java tests under `root` following JUnit conventions: `*Test.java`,
+/// Statically list Java tests under `root` following `JUnit` conventions: `*Test.java`,
 /// `*Tests.java` and `*IT.java` below `src/test/java`, as `package.Class.method` when the
 /// package and `@Test` methods are statically visible, otherwise `package.Class`. No tool runs.
 #[must_use]
@@ -396,7 +397,10 @@ pub fn discover_java_tests(root: &Path) -> Vec<String> {
             Some(package) => format!("{package}.{class}"),
             None => class.to_owned(),
         };
-        let methods = source.as_deref().map(java_test_methods).unwrap_or_default();
+        let methods = match source.as_deref() {
+            Some(text) => java_test_methods(text),
+            None => Vec::new(),
+        };
         if methods.is_empty() {
             names.push(qualified_class);
         } else {
