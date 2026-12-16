@@ -2342,6 +2342,7 @@ impl JobInput {
     }
 
     /// The option fields a job may set, checked before a row exists.
+    #[allow(clippy::too_many_lines)]
     fn validate_options(&self, kind: JobKind) -> Result<(), InputError> {
         let profiles: Vec<Profile> = if self.sources.is_empty() {
             vec![self.profile]

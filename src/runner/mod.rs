@@ -1018,7 +1018,7 @@ const GRADLE_BUILD_STEP: Planned = Planned {
     fail_on_stdout: false,
 };
 /// Java coverage: `JaCoCo`'s Maven plugin is invoked by full coordinates so a project whose `pom`
-/// does not configure JaCoCo still instruments, runs tests and writes
+/// does not configure `JaCoCo` still instruments, runs tests and writes
 /// `target/site/jacoco/jacoco.xml`. The Gradle plan needs the project's `jacoco` plugin (checked
 /// at plan time by [`gradle_has_jacoco`]) and writes the report via `jacocoTestReport`.
 const MAVEN_COVERAGE_STEP: Planned = Planned {
@@ -1248,7 +1248,6 @@ pub fn plan_with_toolchains(
                 });
             }
             Profile::CSharp => return Some(CSHARP_COVERAGE),
-            _ => {}
         }
     }
     // A filtered run skips doctests as well: `cargo test --doc` has no nextest filter, and a
@@ -1717,6 +1716,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn coverage_plans_switch_the_test_step_per_profile() {
         let options = JobOptions {
             coverage: true,
