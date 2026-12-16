@@ -171,6 +171,15 @@ pub fn sandbox_executor(
                 crate::read::execute(github_app.as_deref(), claim).await
             } else if claim.kind == crate::domain::JobKind::RepoCreate {
                 crate::repo_create::execute(github_app.as_deref(), claim).await
+            } else if matches!(
+                claim.kind,
+                crate::domain::JobKind::Graph
+                    | crate::domain::JobKind::Diagram
+                    | crate::domain::JobKind::Architecture
+                    | crate::domain::JobKind::Traceability
+                    | crate::domain::JobKind::Impact
+            ) {
+                crate::intelligence_jobs::execute(&pool, github_app.as_deref(), claim).await
             } else {
                 execute_sandbox(
                     &sandbox,
@@ -267,7 +276,7 @@ fn revision_conflict(id: &str, current_revision: i64, expected: i64) -> JobError
 }
 
 /// Refuse a stale workspace revision pin before any snapshot upload or Pod creation.
-fn check_revision_pin(
+pub(crate) fn check_revision_pin(
     id: &str,
     current_revision: i64,
     pinned: Option<i64>,
@@ -634,7 +643,7 @@ async fn workspace_upload_source(
 }
 
 /// Map a workspace-store refusal onto the job error envelope.
-fn app_to_job(error: AppError) -> JobError {
+pub(crate) fn app_to_job(error: AppError) -> JobError {
     match error {
         AppError::Coded {
             code,
@@ -751,7 +760,7 @@ fn is_github_git(source: &Value) -> bool {
 }
 
 /// A spec the server itself cannot satisfy. Permanent: retrying changes nothing.
-fn invalid_spec(message: String) -> JobError {
+pub(crate) fn invalid_spec(message: String) -> JobError {
     JobError {
         code: "invalid_job_spec".to_owned(),
         message,

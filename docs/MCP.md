@@ -130,8 +130,15 @@ a deterministic `Idempotency-Key` (unless the caller supplies one) recorded in t
 
 `job_wait` returns a terminal job; a job still queued/running at the deadline is returned with
 `wait_timed_out: true`. `job_submit` accepts every job kind the coding service accepts,
-including `command` (bounded allowlisted argv) and `github` (PR feedback loop). The adapter's
-journal remains the job index for `job_apply_files` revision snapshots.
+including `command` (bounded allowlisted argv), `github` (PR feedback loop) and the
+worker-side code-intelligence batch kinds `graph`, `diagram`, `architecture`, `traceability`
+and `impact` (no Pod; options in `input.intelligence` — `path_prefix`/`include`/`exclude`/
+`languages` plus `analyses`, `diagrams`, `anchors`, `paths`, `include_workspace_diff`; the
+result document matches the corresponding workspace route, with `status` and, for a workspace
+source, `workspaces` added). `workspace_graph`, `workspace_architecture`, `workspace_diagrams`,
+`workspace_traceability` and `workspace_impact` remain the direct route-backed tools for a
+workspace snapshot. The adapter's journal remains the job index for `job_apply_files` revision
+snapshots.
 
 Run helpers submit a job against the current/named workspace and wait bounded to 45 s:
 

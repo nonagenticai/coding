@@ -1977,20 +1977,13 @@ pub async fn workspace_symbols(
 // Code intelligence: graph, analyses, architecture, diagrams, traceability, impact
 // ─────────────────────────────────────────────────────────────────────────────
 
-use crate::intelligence::analyses::{AnalysesReport, AnalysisKind};
+pub use crate::intelligence::GraphResponse;
+use crate::intelligence::Scope;
+use crate::intelligence::analyses::AnalysisKind;
 use crate::intelligence::architecture::ArchitectureBundle;
 use crate::intelligence::diagrams::{self, DiagramDocument, DiagramFormat, DiagramKind};
-use crate::intelligence::graph::build as build_graph_over;
 use crate::intelligence::impact::ImpactReport;
 use crate::intelligence::traceability::{AnchorInput, TraceabilityReport};
-use crate::intelligence::{Graph, Scope};
-
-#[derive(Debug, Serialize)]
-pub struct GraphResponse {
-    pub graph: Graph,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub analyses: Option<AnalysesReport>,
-}
 
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -2126,38 +2119,20 @@ pub async fn workspace_graph(
         &req.exclude,
         &req.languages,
     );
+    let mut kinds = Vec::new();
+    for name in &req.analyses {
+        let Some(kind) = AnalysisKind::parse(name) else {
+            return Err(AppError::BadRequest(format!(
+                "unknown analysis {name:?}; expected cycles, coupling, routes, dead_code or boundaries"
+            )));
+        };
+        kinds.push(kind);
+    }
     let (_meta, tree) =
         workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
-    let selected = scope.select(&tree).map_err(AppError::BadRequest)?;
-    let graph = build_graph_over(&tree, &selected);
-    let analyses = if req.analyses.is_empty() {
-        None
-    } else {
-        let mut kinds = Vec::new();
-        for name in &req.analyses {
-            let kind = match name.as_str() {
-                "cycles" => AnalysisKind::Cycles,
-                "coupling" => AnalysisKind::Coupling,
-                "routes" => AnalysisKind::Routes,
-                "dead_code" => AnalysisKind::DeadCode,
-                "boundaries" => AnalysisKind::Boundaries,
-                other => {
-                    return Err(AppError::BadRequest(format!(
-                        "unknown analysis {other:?}; expected cycles, coupling, routes, dead_code or boundaries"
-                    )));
-                }
-            };
-            kinds.push(kind);
-        }
-        let selected_refs: BTreeMap<&str, &str> =
-            selected.iter().map(|(path, text)| (*path, *text)).collect();
-        Some(crate::intelligence::analyses::analyse(
-            &graph,
-            &kinds,
-            &selected_refs,
-        ))
-    };
-    Ok(Json(GraphResponse { graph, analyses }))
+    let document =
+        crate::intelligence::graph_document(&tree, &scope, &kinds).map_err(AppError::BadRequest)?;
+    Ok(Json(document))
 }
 
 /// Build the low-level architecture artifact bundle for a pinned workspace snapshot.
@@ -2191,14 +2166,9 @@ pub async fn workspace_architecture(
     );
     let (_meta, tree) =
         workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
-    let selected = scope.select(&tree).map_err(AppError::BadRequest)?;
-    let graph = build_graph_over(&tree, &selected);
-    let selected_refs: BTreeMap<&str, &str> =
-        selected.iter().map(|(path, text)| (*path, *text)).collect();
-    Ok(Json(crate::intelligence::architecture::build(
-        &graph,
-        &selected_refs,
-    )))
+    let bundle =
+        crate::intelligence::architecture_document(&tree, &scope).map_err(AppError::BadRequest)?;
+    Ok(Json(bundle))
 }
 
 /// Generate UML / architecture diagrams from the workspace code graph.
@@ -2261,11 +2231,9 @@ pub async fn workspace_diagrams(
     );
     let (_meta, tree) =
         workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
-    let selected = scope.select(&tree).map_err(AppError::BadRequest)?;
-    let graph = build_graph_over(&tree, &selected);
-    let selected_refs: BTreeMap<&str, &str> =
-        selected.iter().map(|(path, text)| (*path, *text)).collect();
-    Ok(Json(diagrams::generate(&graph, &selected_refs, &requests)))
+    let document = crate::intelligence::diagram_document(&tree, &scope, &requests)
+        .map_err(AppError::BadRequest)?;
+    Ok(Json(document))
 }
 
 /// Resolve BDD scenarios and caller-supplied artifact anchors to code anchors.
@@ -2299,15 +2267,9 @@ pub async fn workspace_traceability(
     );
     let (_meta, tree) =
         workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
-    let selected = scope.select(&tree).map_err(AppError::BadRequest)?;
-    let graph = build_graph_over(&tree, &selected);
-    let selected_refs: BTreeMap<&str, &str> =
-        selected.iter().map(|(path, text)| (*path, *text)).collect();
-    Ok(Json(crate::intelligence::traceability::trace(
-        &graph,
-        &req.anchors,
-        &selected_refs,
-    )))
+    let report = crate::intelligence::traceability_document(&tree, &scope, &req.anchors)
+        .map_err(AppError::BadRequest)?;
+    Ok(Json(report))
 }
 
 /// Report affected code elements for changed workspace paths (and optionally the workspace diff).
@@ -2362,8 +2324,8 @@ pub async fn workspace_impact(
             }
         }
     }
-    let selected = scope.select(&tree).map_err(AppError::BadRequest)?;
-    let graph = build_graph_over(&tree, &selected);
     let changed: Vec<String> = changed.into_iter().collect();
-    Ok(Json(crate::intelligence::impact::compute(&graph, &changed)))
+    let report = crate::intelligence::impact_document(&tree, &scope, &changed)
+        .map_err(AppError::BadRequest)?;
+    Ok(Json(report))
 }

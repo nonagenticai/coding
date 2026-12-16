@@ -320,6 +320,99 @@ pub fn build_graph(tree: &Tree, scope: &Scope) -> Result<Graph, String> {
     Ok(graph::build(tree, &selected))
 }
 
+/// The `graph` document: the graph plus optional analyses, exactly as both
+/// `POST /api/workspaces/graph` and the `graph` job kind return it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphResponse {
+    pub graph: Graph,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analyses: Option<analyses::AnalysesReport>,
+}
+
+/// Build the graph and the requested analyses for the files `scope` selects.
+///
+/// # Errors
+///
+/// A message when the scope's globs or prefix are invalid.
+pub fn graph_document(
+    tree: &Tree,
+    scope: &Scope,
+    kinds: &[analyses::AnalysisKind],
+) -> Result<GraphResponse, String> {
+    let selected = scope.select(tree)?;
+    let graph = graph::build(tree, &selected);
+    let files: BTreeMap<&str, &str> = selected.iter().map(|(path, text)| (*path, *text)).collect();
+    let analyses = if kinds.is_empty() {
+        None
+    } else {
+        Some(analyses::analyse(&graph, kinds, &files))
+    };
+    Ok(GraphResponse { graph, analyses })
+}
+
+/// Build the architecture bundle (`coding.architecture/1`) for the files `scope` selects.
+///
+/// # Errors
+///
+/// A message when the scope's globs or prefix are invalid.
+pub fn architecture_document(
+    tree: &Tree,
+    scope: &Scope,
+) -> Result<architecture::ArchitectureBundle, String> {
+    let selected = scope.select(tree)?;
+    let graph = graph::build(tree, &selected);
+    let files: BTreeMap<&str, &str> = selected.iter().map(|(path, text)| (*path, *text)).collect();
+    Ok(architecture::build(&graph, &files))
+}
+
+/// Generate the requested diagrams (`coding.diagram/1`) for the files `scope` selects.
+///
+/// # Errors
+///
+/// A message when the scope's globs or prefix are invalid.
+pub fn diagram_document(
+    tree: &Tree,
+    scope: &Scope,
+    requests: &[(diagrams::DiagramKind, Vec<diagrams::DiagramFormat>)],
+) -> Result<diagrams::DiagramDocument, String> {
+    let selected = scope.select(tree)?;
+    let graph = graph::build(tree, &selected);
+    let files: BTreeMap<&str, &str> = selected.iter().map(|(path, text)| (*path, *text)).collect();
+    Ok(diagrams::generate(&graph, &files, requests))
+}
+
+/// Resolve BDD scenarios and caller anchors (`coding.traceability/1`) for the files `scope`
+/// selects.
+///
+/// # Errors
+///
+/// A message when the scope's globs or prefix are invalid.
+pub fn traceability_document(
+    tree: &Tree,
+    scope: &Scope,
+    anchors: &[traceability::AnchorInput],
+) -> Result<traceability::TraceabilityReport, String> {
+    let selected = scope.select(tree)?;
+    let graph = graph::build(tree, &selected);
+    let files: BTreeMap<&str, &str> = selected.iter().map(|(path, text)| (*path, *text)).collect();
+    Ok(traceability::trace(&graph, anchors, &files))
+}
+
+/// Compute change impact (`coding.impact/1`) for `changed` paths over the files `scope` selects.
+///
+/// # Errors
+///
+/// A message when the scope's globs or prefix are invalid.
+pub fn impact_document(
+    tree: &Tree,
+    scope: &Scope,
+    changed: &[String],
+) -> Result<impact::ImpactReport, String> {
+    let selected = scope.select(tree)?;
+    let graph = graph::build(tree, &selected);
+    Ok(impact::compute(&graph, changed))
+}
+
 /// Canonical finalisation: sort nodes and edges, cap them, and seal the digest.
 pub(crate) fn seal(mut graph: Graph) -> Graph {
     graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
