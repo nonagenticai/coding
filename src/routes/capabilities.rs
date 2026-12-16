@@ -142,6 +142,28 @@ const PROFILES: &[ProfileCapability] = &[
         test_discovery: true,
         list_tests: true,
     },
+    ProfileCapability {
+        name: "java",
+        markers: &["pom.xml", "build.gradle", "build.gradle.kts"],
+        job_kinds: &["test", "lint", "build", "check"],
+        tools: &["google-java-format", "mvn", "gradle"],
+        test_types: &["unit"],
+        coverage: false,
+        coverage_formats: &[],
+        test_discovery: false,
+        list_tests: false,
+    },
+    ProfileCapability {
+        name: "csharp",
+        markers: &[".sln", ".csproj"],
+        job_kinds: &["test", "lint", "build", "check"],
+        tools: &["dotnet format", "dotnet build", "dotnet test"],
+        test_types: &["unit"],
+        coverage: false,
+        coverage_formats: &[],
+        test_discovery: false,
+        list_tests: false,
+    },
 ];
 
 const JOB_KINDS: &[JobKindCapability] = &[
@@ -249,7 +271,7 @@ const JOB_KINDS: &[JobKindCapability] = &[
 
 const UNSUPPORTED_KINDS: &[&str] = &["parity_schema", "parity_behaviour", "parity_perf"];
 const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
-    profiles: &["rust", "python", "js", "go", "c"],
+    profiles: &["rust", "python", "js", "go", "c", "java", "csharp"],
     multi_source: true,
     nextest: true,
     scan: true,
@@ -310,7 +332,10 @@ mod tests {
     fn document_lists_profiles_kinds_and_schemas() {
         let doc = capabilities_doc();
         let names: Vec<&str> = doc.profiles.iter().map(|profile| profile.name).collect();
-        assert_eq!(names, vec!["rust", "python", "js", "go", "c"]);
+        assert_eq!(
+            names,
+            vec!["rust", "python", "js", "go", "c", "java", "csharp"]
+        );
         let rust = doc
             .profiles
             .iter()

@@ -172,6 +172,11 @@ pub enum Profile {
     Go,
     /// C/C++: clang-format with cmake/ctest or make.
     C,
+    /// Java: Maven or Gradle with google-java-format.
+    Java,
+    /// C#: dotnet build, test and format.
+    #[serde(rename = "csharp")]
+    CSharp,
 }
 
 impl Profile {
@@ -184,6 +189,8 @@ impl Profile {
             Self::Js => "js",
             Self::Go => "go",
             Self::C => "c",
+            Self::Java => "java",
+            Self::CSharp => "csharp",
         }
     }
 
@@ -195,6 +202,8 @@ impl Profile {
             "js" => Self::Js,
             "go" => Self::Go,
             "c" => Self::C,
+            "java" => Self::Java,
+            "csharp" => Self::CSharp,
             _ => return None,
         })
     }
@@ -216,6 +225,10 @@ impl Profile {
             Self::Js => &["package.json", "tsconfig.json"],
             Self::Go => &["go.mod"],
             Self::C => &["CMakeLists.txt", "Makefile"],
+            Self::Java => &["pom.xml", "build.gradle", "build.gradle.kts"],
+            // Markers starting with a dot name an extension: any root file ending in the
+            // extension proves the tree (a C# project is rarely named `*.csproj` literally).
+            Self::CSharp => &[".sln", ".csproj"],
         }
     }
 
@@ -234,6 +247,27 @@ impl Profile {
     #[must_use]
     pub fn supports_list_tests(self) -> bool {
         matches!(self, Self::Rust | Self::Python | Self::Go | Self::C)
+    }
+
+    /// Whether this profile's marker is present at the root of `dir`. A marker written with a
+    /// leading dot (`.sln`, `.csproj`) matches any file with that extension at the root; every
+    /// other marker is an exact file name.
+    #[must_use]
+    pub fn has_marker(self, dir: &std::path::Path) -> bool {
+        self.marker_files().iter().any(|marker| {
+            if let Some(extension) = marker.strip_prefix('.') {
+                std::fs::read_dir(dir).is_ok_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry.file_type().is_ok_and(|kind| kind.is_file())
+                            && entry.path().extension().is_some_and(|found| {
+                                found.to_string_lossy().eq_ignore_ascii_case(extension)
+                            })
+                    })
+                })
+            } else {
+                dir.join(marker).is_file()
+            }
+        })
     }
 }
 
@@ -529,7 +563,8 @@ pub struct EvaluateSpec {
     pub expected_revision: Option<i64>,
     /// Toolchain to evaluate under; when omitted, detected from the tree in precedence order
     /// (`Cargo.toml` → rust, `pyproject.toml` → python, `package.json`/`tsconfig.json` → js,
-    /// `go.mod` → go, `CMakeLists.txt`/`Makefile` → c, else rust). Single-source form only.
+    /// `go.mod` → go, `CMakeLists.txt`/`Makefile` → c, `pom.xml`/`build.gradle(.kts)` → java, a
+    /// root `.sln`/`.csproj` → csharp, else rust). Single-source form only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
     /// Which runnable plan to evaluate with: `check` (default), `test`, `lint` or `build`.
@@ -2583,6 +2618,42 @@ mod tests {
             non_github.validate(JobKind::Graph).is_err(),
             "a worker-side git source must be github.com"
         );
+    }
+
+    #[test]
+    fn profile_wire_names_and_markers_round_trip() {
+        for profile in [
+            Profile::Rust,
+            Profile::Python,
+            Profile::Js,
+            Profile::Go,
+            Profile::C,
+            Profile::Java,
+            Profile::CSharp,
+        ] {
+            assert_eq!(Profile::parse(profile.as_str()), Some(profile));
+            assert_eq!(
+                serde_json::to_string(&profile).unwrap(),
+                format!("\"{}\"", profile.as_str())
+            );
+        }
+        assert_eq!(
+            Profile::Java.marker_files(),
+            &["pom.xml", "build.gradle", "build.gradle.kts"]
+        );
+        assert_eq!(Profile::CSharp.marker_files(), &[".sln", ".csproj"]);
+        let dir = std::env::temp_dir().join(format!(
+            "coding-profile-marker-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        assert!(!Profile::CSharp.has_marker(&dir));
+        std::fs::write(dir.join("App.csproj"), "<Project/>").expect("csproj");
+        assert!(Profile::CSharp.has_marker(&dir));
+        assert!(!Profile::Java.has_marker(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -20,7 +20,7 @@ pub mod hook;
 pub mod pack;
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -33,7 +33,8 @@ use crate::domain::{JobKind, JobStatus, Profile};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum ProfileArg {
     /// Detect from the tree: Cargo.toml + Cargo.lock, pyproject.toml + uv.lock,
-    /// package.json/tsconfig.json, go.mod, or CMakeLists.txt/Makefile.
+    /// package.json/tsconfig.json, go.mod, CMakeLists.txt/Makefile, pom.xml/build.gradle(.kts),
+    /// or a root .sln/.csproj.
     Auto,
     /// Require Cargo.toml + Cargo.lock.
     Rust,
@@ -45,6 +46,11 @@ pub enum ProfileArg {
     Go,
     /// Require CMakeLists.txt or Makefile.
     C,
+    /// Require pom.xml, build.gradle or build.gradle.kts.
+    Java,
+    /// Require a .sln or .csproj at the tree root.
+    #[value(name = "csharp")]
+    CSharp,
 }
 
 /// The tree, check names and verdict are all in order.
@@ -772,12 +778,22 @@ fn detect_profile(tree: &pack::Tree, requested: ProfileArg) -> Result<Profile, C
     let has_js = tree.has("package.json") || tree.has("tsconfig.json");
     let has_go = tree.has("go.mod");
     let has_c = tree.has("CMakeLists.txt") || tree.has("Makefile");
+    let has_java = tree.has("pom.xml") || tree.has("build.gradle") || tree.has("build.gradle.kts");
+    let has_csharp = tree.files.iter().any(|file| {
+        !file.path.contains('/')
+            && Path::new(&file.path).extension().is_some_and(|extension| {
+                let extension = extension.to_string_lossy();
+                extension.eq_ignore_ascii_case("sln") || extension.eq_ignore_ascii_case("csproj")
+            })
+    });
     let present = |profile: Profile| match profile {
         Profile::Rust => has_rust,
         Profile::Python => has_python,
         Profile::Js => has_js,
         Profile::Go => has_go,
         Profile::C => has_c,
+        Profile::Java => has_java,
+        Profile::CSharp => has_csharp,
     };
     let files_for = |profile: Profile| match profile {
         Profile::Rust => "Cargo.toml and Cargo.lock",
@@ -785,6 +801,8 @@ fn detect_profile(tree: &pack::Tree, requested: ProfileArg) -> Result<Profile, C
         Profile::Js => "package.json or tsconfig.json",
         Profile::Go => "go.mod",
         Profile::C => "CMakeLists.txt or Makefile",
+        Profile::Java => "pom.xml, build.gradle or build.gradle.kts",
+        Profile::CSharp => ".sln or .csproj",
     };
     let explicit = match requested {
         ProfileArg::Auto => None,
@@ -793,6 +811,8 @@ fn detect_profile(tree: &pack::Tree, requested: ProfileArg) -> Result<Profile, C
         ProfileArg::Js => Some(Profile::Js),
         ProfileArg::Go => Some(Profile::Go),
         ProfileArg::C => Some(Profile::C),
+        ProfileArg::Java => Some(Profile::Java),
+        ProfileArg::CSharp => Some(Profile::CSharp),
     };
     if let Some(profile) = explicit {
         if present(profile) {
@@ -811,6 +831,8 @@ fn detect_profile(tree: &pack::Tree, requested: ProfileArg) -> Result<Profile, C
         Profile::Js,
         Profile::Go,
         Profile::C,
+        Profile::Java,
+        Profile::CSharp,
     ]
     .into_iter()
     .filter(|profile| present(*profile))
@@ -819,14 +841,16 @@ fn detect_profile(tree: &pack::Tree, requested: ProfileArg) -> Result<Profile, C
         [only] => Ok(*only),
         [] => Err(ClientError::Usage(format!(
             "{} has no recognised toolchain marker ({}); choose with \
-             --profile rust|python|js|go|c",
+             --profile rust|python|js|go|c|java|csharp",
             tree.root.display(),
             [
                 Profile::Rust,
                 Profile::Python,
                 Profile::Js,
                 Profile::Go,
-                Profile::C
+                Profile::C,
+                Profile::Java,
+                Profile::CSharp
             ]
             .iter()
             .map(|profile| format!("{}: {}", profile.as_str(), files_for(*profile)))
@@ -834,7 +858,8 @@ fn detect_profile(tree: &pack::Tree, requested: ProfileArg) -> Result<Profile, C
             .join(", ")
         ))),
         many => Err(ClientError::Usage(format!(
-            "{} carries several toolchains ({}); choose with --profile rust|python|js|go|c",
+            "{} carries several toolchains ({}); choose with \
+             --profile rust|python|js|go|c|java|csharp",
             tree.root.display(),
             many.iter()
                 .map(|profile| profile.as_str())
@@ -895,6 +920,22 @@ mod tests {
         assert_eq!(
             detect_profile(&tree(&["pyproject.toml", "uv.lock"]), ProfileArg::Auto).unwrap(),
             Profile::Python
+        );
+        assert_eq!(
+            detect_profile(&tree(&["pom.xml"]), ProfileArg::Auto).unwrap(),
+            Profile::Java
+        );
+        assert_eq!(
+            detect_profile(&tree(&["build.gradle.kts"]), ProfileArg::Auto).unwrap(),
+            Profile::Java
+        );
+        assert_eq!(
+            detect_profile(&tree(&["App.csproj"]), ProfileArg::Auto).unwrap(),
+            Profile::CSharp
+        );
+        assert_eq!(
+            detect_profile(&tree(&["App.sln"]), ProfileArg::Auto).unwrap(),
+            Profile::CSharp
         );
         // Both toolchains: the client cannot know which one the caller means.
         assert!(matches!(

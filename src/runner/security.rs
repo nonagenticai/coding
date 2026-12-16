@@ -88,6 +88,10 @@ pub struct Tools {
     pub ctest: &'static str,
     pub make: &'static str,
     pub clang_format: &'static str,
+    pub mvn: &'static str,
+    pub gradle: &'static str,
+    pub google_java_format: &'static str,
+    pub dotnet: &'static str,
 }
 
 impl Tools {
@@ -106,6 +110,10 @@ impl Tools {
             "ctest" => self.ctest,
             "make" => self.make,
             "clang-format" => self.clang_format,
+            "mvn" => self.mvn,
+            "gradle" => self.gradle,
+            "google-java-format" => self.google_java_format,
+            "dotnet" => self.dotnet,
             other => other,
         }
     }
@@ -135,6 +143,10 @@ impl Default for Tools {
             ctest: "ctest",
             make: "make",
             clang_format: "clang-format",
+            mvn: "mvn",
+            gradle: "gradle",
+            google_java_format: "google-java-format",
+            dotnet: "dotnet",
         }
     }
 }
@@ -808,7 +820,7 @@ pub(crate) fn tree_markers(dir: &Path) -> TreeMarkers {
                 "cmakelists.txt" => markers.c = true,
                 _ => {}
             }
-            if has_extension(&name, &["csproj"]) {
+            if has_extension(&name, &["csproj", "sln"]) {
                 markers.csharp = true;
             }
             if has_extension(&name, &["c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx"]) {

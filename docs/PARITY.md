@@ -131,7 +131,7 @@ Status legend: **ported** = a job kind does the work; **partial** = job kind exi
 
 | Family | Rust status | Verdict |
 |---|---|---|
-| Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build` kinds with `rust`/`python`/`js`/`go`/`c` profiles | **ported** |
+| Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build` kinds with `rust`/`python`/`js`/`go`/`c`/`java`/`csharp` profiles | **ported** |
 | Results store/history/archive, orchestration suites and plans | **absent** | **drop** — conveyor's flow records job ids; `GET /api/jobs/{id}` + events is the durable record |
 | AI test insights (`/api/tests/ai/*`, 26 routes) | **absent** | **drop** |
 | Parity harness (`/api/parity/*`: openapi, schema, behaviour, perf) | **partial** — `parity_openapi` implemented (`src/parity.rs`); `parity_schema`, `parity_behaviour`, `parity_perf` are **stubs** | **fix** — backlog item 1 |
@@ -268,7 +268,7 @@ tree-sitter graphs, UML/architecture views). That capability is re-established i
 without the graph DB or containers (`src/intelligence/`, issue #111):
 
 - deterministic multi-language code graph (`coding.graph/1`) across Rust, Python, JS/TS, Go, C/C++,
-  Gherkin and SQL facts, plus Java/C# symbols once the Java/C# profile lane lands;
+  Java, C#, Gherkin and SQL facts;
 - graph analyses: module cycles, coupling, route inventory, dead-code candidates and glob boundary
   rules (`.coding/architecture.json`);
 - programmatic UML/architecture diagrams (`coding.diagram/1`) as conveyor-uml JSON

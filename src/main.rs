@@ -100,7 +100,8 @@ struct CheckCmd {
     gates: Vec<KindArg>,
     /// The toolchain profile to run. `auto` reads the packed tree: Cargo.toml + Cargo.lock is
     /// rust; pyproject.toml + uv.lock is python; package.json/tsconfig.json is js; go.mod is go;
-    /// CMakeLists.txt/Makefile is c.
+    /// CMakeLists.txt/Makefile is c; pom.xml/build.gradle(.kts) is java; a root .sln/.csproj is
+    /// csharp.
     #[arg(long, value_enum, default_value_t = client::ProfileArg::Auto)]
     profile: client::ProfileArg,
     /// Which snapshot to check: the working tree (default), the index (what a commit would

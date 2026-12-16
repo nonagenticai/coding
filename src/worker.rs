@@ -526,7 +526,8 @@ async fn prepare_evaluate(
 
 /// Detect a workspace tree's toolchain profile for `evaluate` in the documented precedence:
 /// Rust (`Cargo.toml`), Python (`pyproject.toml`), JS (`package.json`/`tsconfig.json`), Go
-/// (`go.mod`), C/C++ (`CMakeLists.txt`/`Makefile`), else Rust (the historical default).
+/// (`go.mod`), C/C++ (`CMakeLists.txt`/`Makefile`), Java (`pom.xml`/`build.gradle(.kts)`), C#
+/// (root `.sln`/`.csproj`), else Rust (the historical default).
 fn detect_profile(tree: &Tree) -> Profile {
     if tree.contains_key("Cargo.toml") {
         Profile::Rust
@@ -538,9 +539,26 @@ fn detect_profile(tree: &Tree) -> Profile {
         Profile::Go
     } else if tree.contains_key("CMakeLists.txt") || tree.contains_key("Makefile") {
         Profile::C
+    } else if tree.contains_key("pom.xml")
+        || tree.contains_key("build.gradle")
+        || tree.contains_key("build.gradle.kts")
+    {
+        Profile::Java
+    } else if tree_has_root_extension(tree, "sln") || tree_has_root_extension(tree, "csproj") {
+        Profile::CSharp
     } else {
         Profile::Rust
     }
+}
+
+/// Whether a workspace tree carries a root file with `extension` (case-insensitive).
+fn tree_has_root_extension(tree: &Tree, extension: &str) -> bool {
+    tree.keys().any(|path| {
+        !path.contains('/')
+            && path
+                .rsplit_once('.')
+                .is_some_and(|(_, found)| found.eq_ignore_ascii_case(extension))
+    })
 }
 
 /// Give one source whatever only the server can supply: an upload's fetch URL, capability token
@@ -1092,7 +1110,9 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::RootsNotEnabled
         | SandboxError::JsNotEnabled
         | SandboxError::GoNotEnabled
-        | SandboxError::CNotEnabled => ("sandbox_not_configured", false),
+        | SandboxError::CNotEnabled
+        | SandboxError::JavaNotEnabled
+        | SandboxError::CSharpNotEnabled => ("sandbox_not_configured", false),
         SandboxError::Manifest(_) | SandboxError::SpecTooLarge { .. } => {
             ("invalid_job_spec", false)
         }
@@ -1767,6 +1787,12 @@ mod tests {
         assert_eq!(detect_profile(&tree(&["go.mod"])), Profile::Go);
         assert_eq!(detect_profile(&tree(&["CMakeLists.txt"])), Profile::C);
         assert_eq!(detect_profile(&tree(&["Makefile"])), Profile::C);
+        assert_eq!(detect_profile(&tree(&["pom.xml"])), Profile::Java);
+        assert_eq!(detect_profile(&tree(&["build.gradle"])), Profile::Java);
+        assert_eq!(detect_profile(&tree(&["build.gradle.kts"])), Profile::Java);
+        assert_eq!(detect_profile(&tree(&["App.csproj"])), Profile::CSharp);
+        assert_eq!(detect_profile(&tree(&["App.sln"])), Profile::CSharp);
+        assert_eq!(detect_profile(&tree(&["src/App.csproj"])), Profile::Rust);
         assert_eq!(detect_profile(&tree(&["README.md"])), Profile::Rust);
         // Precedence is stable for multi-toolchain workspace roots.
         assert_eq!(

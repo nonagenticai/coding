@@ -92,10 +92,12 @@ The tree decides the toolchain; there is no language-specific job kind.
 | `js` | `package.json` or `tsconfig.json` | lockfile-selected bun/npm/pnpm install, `<pm> run lint`, `<pm> test` (bun emits JUnit), `<pm> run build` |
 | `go` | `go.mod` | `gofmt -l .`, `go vet ./...`, `go test -json ./...` (JSON parsed), `go build ./...` |
 | `c` | `CMakeLists.txt` or `Makefile` | `clang-format --dry-run --Werror`, `cmake` configure/build + `ctest` (JUnit) or `make` + `make test` |
+| `java` | `pom.xml`, `build.gradle` or `build.gradle.kts` | `google-java-format --dry-run --set-exit-if-changed`, `mvn -B -Dstyle.color=never test` (surefire JUnit) or `gradle --no-daemon test` (JUnit); build `mvn -B -DskipTests package` / `gradle --no-daemon assemble` |
+| `csharp` | a root `.sln` or `.csproj` | `dotnet format --verify-no-changes`, `dotnet build`, `dotnet test` (TRX report or console summary) |
 
 `--profile auto` (the default) detects the profile from the packed tree; a repository carrying
-several toolchains must choose with `--profile rust|python|js|go|c`, and a tree without any
-recognised marker is a usage error before anything is uploaded. `rust` is the server-side default and the field is
+several toolchains must choose with `--profile rust|python|js|go|c|java|csharp`, and a tree
+without any recognised marker is a usage error before anything is uploaded. `rust` is the server-side default and the field is
 omitted from the request for it, so a Rust job sends exactly the body it sent before profiles
 existed. The runner checks the same marker again against the materialised tree and answers
 `unsupported` (exit 2), never a failing check.

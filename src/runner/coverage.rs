@@ -1001,6 +1001,10 @@ pub fn read_profile_report(
                 )),
             }
         }
+        Profile::Java | Profile::CSharp => CoverageReport::uncomputed(format!(
+            "coverage is not supported for profile {}",
+            profile.as_str()
+        )),
     }
 }
 
@@ -1044,6 +1048,7 @@ pub fn cleanup_profile_report(profile: Profile, plan_dir: &Path, js: JsManager, 
         Profile::C => {
             let _ = std::fs::remove_file(plan_dir.join(C_GCOVR_REPORT));
         }
+        Profile::Java | Profile::CSharp => {}
     }
 }
 

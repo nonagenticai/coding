@@ -392,7 +392,7 @@ async fn run_test_discovery(
             Profile::Python => crate::runner::discovery::parse_pytest_collect(&stdout_capture),
             Profile::Go => crate::runner::discovery::parse_go_test_list(&stdout_capture),
             Profile::C => crate::runner::discovery::parse_ctest_list(&stdout_capture),
-            Profile::Js => Vec::new(),
+            Profile::Js | Profile::Java | Profile::CSharp => Vec::new(),
         };
         if let Some(last) = steps.last() {
             check_name = last.name.to_owned();
@@ -913,7 +913,7 @@ pub async fn run_in_with(
         for unit in &units {
             let markers = unit.profile.marker_files();
             let plan_dir = unit_plan_dir(unit);
-            if markers.iter().any(|marker| plan_dir.join(marker).is_file()) {
+            if unit.profile.has_marker(&plan_dir) {
                 continue;
             }
             let marker = markers.join(" or ");
@@ -1010,6 +1010,8 @@ pub async fn run_in_with(
         let js_manager = crate::runner::detect_js_manager(&plan_dir);
         let c_build =
             crate::runner::detect_c_build(&plan_dir).unwrap_or(crate::runner::CBuild::Cmake);
+        let java_build =
+            crate::runner::detect_java_build(&plan_dir).unwrap_or(crate::runner::JavaBuild::Maven);
         // Checked for every unit before a Pod ran anything; a `None` here cannot happen, and is
         // skipped rather than unwrapped because a panic costs the job its result line.
         let Some(planned) = plan_with_toolchains(
@@ -1018,6 +1020,7 @@ pub async fn run_in_with(
             &spec.input.options,
             js_manager,
             c_build,
+            java_build,
         ) else {
             continue;
         };
@@ -1025,6 +1028,8 @@ pub async fn run_in_with(
         let go = unit.profile == Profile::Go;
         let js = unit.profile == Profile::Js;
         let c = unit.profile == Profile::C;
+        let java = unit.profile == Profile::Java;
+        let csharp = unit.profile == Profile::CSharp;
         for step in planned {
             // Every message about this step names its source when the job has several: one Pod
             // can run four plans, and "pytest timed out" does not say which tree hung.
@@ -1046,6 +1051,32 @@ pub async fn run_in_with(
             } else {
                 None
             };
+            let dotnet_trx_path = if step.name == "dotnet test" {
+                Some(work_dir.join(format!("dotnet-{unit_tag}.trx")))
+            } else {
+                None
+            };
+            // `google-java-format` is optional in the runner image. A missing formatter is an
+            // honest `unavailable`, never a failed check about the repository's code.
+            if step.program == "google-java-format"
+                && !crate::runner::security::tool_available(tools.program(step.program))
+            {
+                result.checks.push(Check {
+                    source: unit.name.map(str::to_owned),
+                    name: step.name.to_owned(),
+                    status: CheckStatus::Unavailable,
+                    exit_code: None,
+                    duration_ms: 0,
+                    output_tail: None,
+                    findings: None,
+                    reason: Some(
+                        "google-java-format is not installed in this runner image; the java \
+                         format check did not run"
+                            .to_owned(),
+                    ),
+                });
+                continue;
+            }
             let mut attempt: u32 = 0;
             let mut duration_ms = 0u64;
             'attempt: loop {
@@ -1211,6 +1242,20 @@ pub async fn run_in_with(
                             env.push(("LDFLAGS", "--coverage"));
                         }
                     }
+                    if java {
+                        // Maven and Gradle write their caches under HOME / GRADLE_USER_HOME, both
+                        // under the Pod's writable /tmp scratch.
+                        env.push(("HOME", "/tmp"));
+                        env.push(("GRADLE_USER_HOME", "/tmp/gradle"));
+                        env.push(("MAVEN_OPTS", "-Duser.home=/tmp"));
+                    }
+                    if csharp {
+                        env.push(("HOME", "/tmp"));
+                        env.push(("DOTNET_CLI_HOME", "/tmp"));
+                        env.push(("NUGET_PACKAGES", "/tmp/nuget"));
+                        env.push(("DOTNET_CLI_TELEMETRY_OPTOUT", "1"));
+                        env.push(("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1"));
+                    }
                     if let (true, Some(url)) = (step.needs_database, database_url.as_deref()) {
                         env.push(("TEST_DATABASE_URL", url));
                         if python {
@@ -1249,6 +1294,22 @@ pub async fn run_in_with(
                     for file in crate::runner::c_source_files(&plan_dir) {
                         argv.push(file);
                     }
+                }
+                if step.program == "google-java-format" {
+                    for file in crate::runner::java_source_files(&plan_dir) {
+                        argv.push(file);
+                    }
+                }
+                if let Some(trx_path) = &dotnet_trx_path {
+                    let _ = std::fs::remove_file(trx_path);
+                    let file_name = trx_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| format!("dotnet-{unit_tag}.trx"));
+                    argv.push("--logger".to_owned());
+                    argv.push(format!("trx;LogFileName={file_name}"));
+                    argv.push("--results-directory".to_owned());
+                    argv.push(work_dir.display().to_string());
                 }
                 if let Some(report_path) = &junit_report_path {
                     let _ = std::fs::remove_file(report_path);
@@ -1434,6 +1495,64 @@ pub async fn run_in_with(
                                     println!("== tests: {error}");
                                 }
                             }
+                        } else if step.name == "mvn test" || step.name == "gradle test" {
+                            // Surefire and Gradle write one JUnit XML per test class. Without them
+                            // (an early build failure, or a tool that never reached the test phase)
+                            // fall back to the console summary line when the output carries one.
+                            let report_dir = match java_build {
+                                crate::runner::JavaBuild::Maven => {
+                                    plan_dir.join("target").join("surefire-reports")
+                                }
+                                crate::runner::JavaBuild::Gradle => {
+                                    plan_dir.join("build").join("test-results").join("test")
+                                }
+                            };
+                            let report_files =
+                                crate::runner::junit::find_junit_reports(&report_dir);
+                            if !report_files.is_empty() {
+                                match crate::runner::junit::parse_file_list(
+                                    &report_files,
+                                    unit.name,
+                                    step.name,
+                                ) {
+                                    Ok(report) => result.tests.push(report),
+                                    Err(error) => {
+                                        test_reason = Some(format!(
+                                            "JUnit report could not be parsed: {error}"
+                                        ));
+                                        println!("== tests: {error}");
+                                    }
+                                }
+                            } else if let Some(report) = crate::runner::junit::parse_console_summary(
+                                step.name,
+                                &outcome.stdout,
+                                unit.name,
+                            ) {
+                                result.tests.push(report);
+                            }
+                        } else if step.name == "dotnet test" {
+                            if let Some(trx_path) = &dotnet_trx_path
+                                && trx_path.is_file()
+                            {
+                                match crate::runner::junit::parse_trx_file(
+                                    trx_path, unit.name, step.name,
+                                ) {
+                                    Ok(report) => result.tests.push(report),
+                                    Err(error) => {
+                                        test_reason = Some(format!(
+                                            "TRX report could not be parsed: {error}"
+                                        ));
+                                        println!("== tests: {error}");
+                                    }
+                                }
+                                let _ = std::fs::remove_file(trx_path);
+                            } else if let Some(report) = crate::runner::junit::parse_console_summary(
+                                step.name,
+                                &outcome.stdout,
+                                unit.name,
+                            ) {
+                                result.tests.push(report);
+                            }
                         }
                         result.checks.push(Check {
                             source: unit.name.map(str::to_owned),
@@ -1513,6 +1632,10 @@ pub async fn run_in_with(
 }
 
 /// Derive the verdict and the human summary from the checks collected so far.
+///
+/// An `unavailable` check never decides the verdict by itself: a job where some checks ran and
+/// passed succeeds with the unavailable count named, and a job where nothing could run is
+/// `unsupported` rather than a zero-check pass.
 fn finish(mut result: RunnerResult) -> RunnerResult {
     let total = result.checks.len();
     let failing: Vec<&Check> = result
@@ -1520,9 +1643,32 @@ fn finish(mut result: RunnerResult) -> RunnerResult {
         .iter()
         .filter(|check| check.status == CheckStatus::Failed)
         .collect();
+    let passed = result
+        .checks
+        .iter()
+        .filter(|check| check.status == CheckStatus::Passed)
+        .count();
+    let unavailable = result
+        .checks
+        .iter()
+        .filter(|check| check.status == CheckStatus::Unavailable)
+        .count();
     if failing.is_empty() {
-        result.status = Status::Succeeded;
-        result.summary = format!("{total} of {total} checks passed");
+        if passed == 0 && unavailable > 0 {
+            result.status = Status::Unsupported;
+            result.summary = result
+                .checks
+                .iter()
+                .find_map(|check| check.reason.clone())
+                .unwrap_or_else(|| format!("none of the {total} checks could run"));
+        } else if unavailable > 0 {
+            result.status = Status::Succeeded;
+            result.summary =
+                format!("{passed} of {total} checks passed; {unavailable} unavailable");
+        } else {
+            result.status = Status::Succeeded;
+            result.summary = format!("{total} of {total} checks passed");
+        }
     } else {
         result.status = Status::Failed;
         // Name the failing sources: with several plans in one Pod, "3 of 9 checks failed" does
