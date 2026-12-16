@@ -789,6 +789,10 @@ fn parity_spec(target: &str, routes: &[(&str, &str)]) -> coding::domain::ParityS
             .collect(),
         schema: None,
         behaviour: None,
+        path_prefix_map: BTreeMap::new(),
+        ignore_routes: Vec::new(),
+        auth: coding::domain::ParityAuthMode::Ignore,
+        document_paths: BTreeMap::new(),
     }
 }
 
@@ -884,6 +888,7 @@ fn cli_side(start: &[&str]) -> coding::domain::ParityBehaviourSide {
         health: None,
         env: BTreeMap::new(),
         headers: BTreeMap::new(),
+        route_map: BTreeMap::new(),
     }
 }
 
@@ -896,6 +901,7 @@ fn http_side(start: &[&str]) -> coding::domain::ParityBehaviourSide {
         health: None,
         env: BTreeMap::new(),
         headers: BTreeMap::new(),
+        route_map: BTreeMap::new(),
     }
 }
 
@@ -935,7 +941,16 @@ fn behaviour_parity(
             ignore_paths: Vec::new(),
             compare_stderr: false,
             sides,
+            route_map: BTreeMap::new(),
+            upstream_stubs: Vec::new(),
+            record: false,
+            startup_timeout: coding::domain::DEFAULT_PARITY_STARTUP_TIMEOUT,
+            migrate_timeout: coding::domain::DEFAULT_PARITY_MIGRATE_TIMEOUT,
         }),
+        path_prefix_map: BTreeMap::new(),
+        ignore_routes: Vec::new(),
+        auth: coding::domain::ParityAuthMode::Ignore,
+        document_paths: BTreeMap::new(),
     }
 }
 
@@ -1184,7 +1199,16 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever(
             ignore_paths: vec!["/port".to_owned()],
             compare_stderr: false,
             sides,
+            route_map: BTreeMap::new(),
+            upstream_stubs: Vec::new(),
+            record: false,
+            startup_timeout: coding::domain::DEFAULT_PARITY_STARTUP_TIMEOUT,
+            migrate_timeout: coding::domain::DEFAULT_PARITY_MIGRATE_TIMEOUT,
         }),
+        path_prefix_map: BTreeMap::new(),
+        ignore_routes: Vec::new(),
+        auth: coding::domain::ParityAuthMode::Ignore,
+        document_paths: BTreeMap::new(),
     });
 
     let result = exec::run_in(&runner_spec, &mut cancel, work.source()).await;
@@ -1207,6 +1231,10 @@ fn schema_parity() -> coding::domain::ParitySpec {
         routes: Vec::new(),
         schema: None,
         behaviour: None,
+        path_prefix_map: BTreeMap::new(),
+        ignore_routes: Vec::new(),
+        auth: coding::domain::ParityAuthMode::Ignore,
+        document_paths: BTreeMap::new(),
     }
 }
 

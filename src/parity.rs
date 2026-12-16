@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant as TokioInstant;
 
-use crate::domain::{JobInput, ParitySpec};
+use crate::domain::{JobInput, ParityAuthMode, ParitySpec};
 use crate::runner::exec::Cancellation;
 use crate::runner::result::{Check, CheckStatus, RunnerResult, Status};
 
@@ -295,7 +295,7 @@ pub async fn execute(
                 "the job deadline was reached during parity",
             );
         }
-        match load(dir, name) {
+        match load(dir, name, spec.document_paths.get(name).map(String::as_str)) {
             Ok(source) => loaded.push(source),
             Err(reason) => load_errors.push(format!("source {name:?}: {reason}")),
         }
@@ -459,6 +459,84 @@ fn mode_of(spec: &ParitySpec) -> Mode {
     }
 }
 
+/// One origin's operations with `path_prefix_map` applied to their paths.
+struct MappedOrigin<'a> {
+    source: &'a Loaded,
+    operations: BTreeMap<RouteRef, &'a Operation>,
+}
+
+/// Rewrite a path through the longest matching origin-prefix entry. A prefix matches on a path
+/// boundary (equal, or followed by `/`); `/` matches every path.
+fn rewrite_prefix(path: &str, map: &BTreeMap<String, String>) -> String {
+    let mut best: Option<(&str, usize)> = None;
+    for (from, to) in map {
+        if !from.starts_with('/') {
+            continue;
+        }
+        let matches = if from == "/" {
+            path.starts_with('/')
+        } else {
+            path == from
+                || path
+                    .strip_prefix(from.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if !matches {
+            continue;
+        }
+        let from_len = if from == "/" { 0 } else { from.len() };
+        if best.is_none_or(|(_, current)| from_len > current) {
+            best = Some((to.as_str(), from_len));
+        }
+    }
+    match best {
+        Some((to, from_len)) => {
+            let rest = &path[from_len..];
+            format!("{}{rest}", to.trim_end_matches('/'))
+        }
+        None => path.to_owned(),
+    }
+}
+
+/// Wildcard match supporting `*` (any sequence) and `?` (one character).
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut pattern_index, mut text_index) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while text_index < text.len() {
+        if pattern_index < pattern.len()
+            && (pattern[pattern_index] == '?' || pattern[pattern_index] == text[text_index])
+        {
+            pattern_index += 1;
+            text_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == '*' {
+            star = Some((pattern_index, text_index));
+            pattern_index += 1;
+        } else if let Some((star_pattern, star_text)) = star {
+            pattern_index = star_pattern + 1;
+            text_index = star_text + 1;
+            star = Some((star_pattern, star_text + 1));
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == '*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
+}
+
+/// Whether a route matches one of the spec's ignore rules.
+fn is_ignored(spec: &ParitySpec, route: &RouteRef) -> bool {
+    spec.ignore_routes.iter().any(|rule| {
+        rule.method
+            .as_ref()
+            .is_none_or(|method| method.eq_ignore_ascii_case(&route.method))
+            && wildcard_match(&rule.path, &route.path)
+    })
+}
+
 /// The outcome of a comparison: the report, the verdict, and the lines a failing check quotes.
 struct Comparison {
     report: Report,
@@ -585,6 +663,25 @@ fn compare_with_budget(spec: &ParitySpec, loaded: &[Loaded], node_budget: usize)
         .iter()
         .filter(|source| source.name != spec.target)
         .collect();
+    let mapped_origins: Vec<MappedOrigin> = origins
+        .iter()
+        .map(|origin| {
+            let mut operations = BTreeMap::new();
+            for (route, operation) in &origin.operations {
+                let key = RouteRef {
+                    method: route.method.clone(),
+                    path: rewrite_prefix(&route.path, &spec.path_prefix_map),
+                };
+                if !is_ignored(spec, &key) {
+                    operations.insert(key, operation);
+                }
+            }
+            MappedOrigin {
+                source: origin,
+                operations,
+            }
+        })
+        .collect();
 
     let route_set: BTreeSet<RouteRef> = match mode {
         Mode::Slice => spec
@@ -592,12 +689,13 @@ fn compare_with_budget(spec: &ParitySpec, loaded: &[Loaded], node_budget: usize)
             .iter()
             .map(|route| RouteRef {
                 method: route.method.as_str().to_owned(),
-                path: route.path.clone(),
+                path: rewrite_prefix(&route.path, &spec.path_prefix_map),
             })
+            .filter(|route| !is_ignored(spec, route))
             .collect(),
-        Mode::Union => origins
+        Mode::Union => mapped_origins
             .iter()
-            .flat_map(|source| source.operations.keys().cloned())
+            .flat_map(|origin| origin.operations.keys().cloned())
             .collect(),
     };
 
@@ -612,10 +710,9 @@ fn compare_with_budget(spec: &ParitySpec, loaded: &[Loaded], node_budget: usize)
 
     for route in &route_set {
         counts.routes += 1;
-        let against: Vec<&Loaded> = origins
+        let against: Vec<&MappedOrigin> = mapped_origins
             .iter()
-            .copied()
-            .filter(|source| source.operations.contains_key(route))
+            .filter(|origin| origin.operations.contains_key(route))
             .collect();
         let Some(target_operation) = target.operations.get(route) else {
             counts.missing += 1;
@@ -624,7 +721,10 @@ fn compare_with_budget(spec: &ParitySpec, loaded: &[Loaded], node_budget: usize)
                 method: route.method.clone(),
                 path: route.path.clone(),
                 status: RouteStatus::Missing,
-                against: against.iter().map(|source| source.name.clone()).collect(),
+                against: against
+                    .iter()
+                    .map(|origin| origin.source.name.clone())
+                    .collect(),
                 error: None,
                 differences: Vec::new(),
             });
@@ -643,7 +743,7 @@ fn compare_with_budget(spec: &ParitySpec, loaded: &[Loaded], node_budget: usize)
             });
             continue;
         }
-        let target_projection = project(&target.document, target_operation, &mut budget);
+        let target_projection = project(&target.document, target_operation, spec.auth, &mut budget);
         let mut differences = Vec::new();
         let mut error: Option<String> = None;
         match target_projection {
@@ -661,13 +761,13 @@ fn compare_with_budget(spec: &ParitySpec, loaded: &[Loaded], node_budget: usize)
                     let Some(operation) = origin.operations.get(route) else {
                         continue;
                     };
-                    match project(&origin.document, operation, &mut budget) {
+                    match project(&origin.source.document, operation, spec.auth, &mut budget) {
                         Ok(projected) => {
                             diff(
                                 &projected,
                                 &target_projected,
                                 "",
-                                &origin.name,
+                                &origin.source.name,
                                 &mut differences,
                                 MAX_DIFFERENCES_PER_ROUTE,
                             );
@@ -678,7 +778,7 @@ fn compare_with_budget(spec: &ParitySpec, loaded: &[Loaded], node_budget: usize)
                         Err(reason) => {
                             error = Some(format!(
                                 "source {:?}: the operation cannot be projected: {reason}",
-                                origin.name
+                                origin.source.name
                             ));
                         }
                     }
@@ -704,7 +804,10 @@ fn compare_with_budget(spec: &ParitySpec, loaded: &[Loaded], node_budget: usize)
             method: route.method.clone(),
             path: route.path.clone(),
             status,
-            against: against.iter().map(|source| source.name.clone()).collect(),
+            against: against
+                .iter()
+                .map(|origin| origin.source.name.clone())
+                .collect(),
             error,
             differences,
         });
@@ -716,7 +819,7 @@ fn compare_with_budget(spec: &ParitySpec, loaded: &[Loaded], node_budget: usize)
     let mut extra: Vec<RouteRef> = target
         .operations
         .keys()
-        .filter(|route| !route_set.contains(*route))
+        .filter(|route| !route_set.contains(*route) && !is_ignored(spec, route))
         .cloned()
         .collect();
     counts.extra = extra.len();
@@ -744,21 +847,34 @@ fn compare_with_budget(spec: &ParitySpec, loaded: &[Loaded], node_budget: usize)
     Comparison { report, failed }
 }
 
-/// Load one source's document and extract its operations.
-fn load(dir: &std::path::Path, name: &str) -> Result<Loaded, String> {
-    let path = dir.join(DOCUMENT_NAME);
-    let metadata = std::fs::metadata(&path)
-        .map_err(|error| format!("{DOCUMENT_NAME} is not readable: {error}"))?;
+/// Load one source's document and extract its operations. `document_path` overrides the default
+/// root `openapi.json`; it is a relative path confined to the source tree.
+fn load(dir: &std::path::Path, name: &str, document_path: Option<&str>) -> Result<Loaded, String> {
+    let relative = document_path.unwrap_or(DOCUMENT_NAME);
+    if document_path.is_some() {
+        crate::workspace::validate_path(relative)
+            .map_err(|error| format!("document path {relative:?}: {error}"))?;
+    }
+    let root = std::fs::canonicalize(dir)
+        .map_err(|error| format!("source tree is unavailable: {error}"))?;
+    let path = root.join(relative);
+    let metadata =
+        std::fs::metadata(&path).map_err(|error| format!("{relative} is not readable: {error}"))?;
     if metadata.len() > MAX_DOCUMENT_BYTES {
         return Err(format!(
-            "{DOCUMENT_NAME} is {} bytes, over the {MAX_DOCUMENT_BYTES}-byte cap",
+            "{relative} is {} bytes, over the {MAX_DOCUMENT_BYTES}-byte cap",
             metadata.len()
         ));
     }
-    let bytes = std::fs::read(&path)
-        .map_err(|error| format!("{DOCUMENT_NAME} could not be read: {error}"))?;
+    let canonical = std::fs::canonicalize(&path)
+        .map_err(|error| format!("{relative} is not readable: {error}"))?;
+    if !canonical.starts_with(&root) {
+        return Err(format!("{relative} resolves outside the source tree"));
+    }
+    let bytes = std::fs::read(&canonical)
+        .map_err(|error| format!("{relative} could not be read: {error}"))?;
     let document: Value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("{DOCUMENT_NAME} is not JSON: {error}"))?;
+        .map_err(|error| format!("{relative} is not JSON: {error}"))?;
     let operations = operations(&document)?;
     Ok(Loaded {
         name: name.to_owned(),
@@ -853,7 +969,12 @@ fn resolve_pointer<'a>(document: &'a Value, pointer: &str) -> Result<&'a Value, 
 ///
 /// Annotations are dropped here (and in [`canonical`]); everything else is compared verbatim, so
 /// "differing in one field" is reported at that field's pointer.
-fn project(document: &Value, operation: &Operation, budget: &mut usize) -> Result<Value, String> {
+fn project(
+    document: &Value,
+    operation: &Operation,
+    auth: ParityAuthMode,
+    budget: &mut usize,
+) -> Result<Value, String> {
     let mut parameters = Map::new();
     let operation_parameters = operation
         .operation
@@ -910,10 +1031,20 @@ fn project(document: &Value, operation: &Operation, budget: &mut usize) -> Resul
             );
         }
     }
+    let security: Value = match auth {
+        ParityAuthMode::Require => operation
+            .operation
+            .get("security")
+            .or_else(|| document.get("security"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        ParityAuthMode::Ignore => Value::Null,
+    };
     Ok(json!({
         "parameters": Value::Object(parameters),
         "request_body": request_body,
         "responses": Value::Object(responses),
+        "security": security,
     }))
 }
 
@@ -1207,7 +1338,7 @@ fn bounded(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{ParityMethod, ParityRoute};
+    use crate::domain::{ParityIgnoreRule, ParityMethod, ParityRoute};
 
     fn loaded(name: &str, document: Value) -> Loaded {
         let operations = operations(&document).expect("operations");
@@ -1273,6 +1404,10 @@ mod tests {
                 .collect(),
             schema: None,
             behaviour: None,
+            path_prefix_map: BTreeMap::new(),
+            ignore_routes: Vec::new(),
+            auth: ParityAuthMode::Ignore,
+            document_paths: BTreeMap::new(),
         }
     }
 
@@ -1819,5 +1954,207 @@ mod tests {
             comparison.report.truncated,
             "a report that hit the differences cap says so"
         );
+    }
+
+    #[test]
+    fn openapi_options_default_and_parse() {
+        let minimal: ParitySpec =
+            serde_json::from_value(json!({"routes": []})).expect("minimal parity spec");
+        assert!(minimal.path_prefix_map.is_empty());
+        assert!(minimal.ignore_routes.is_empty());
+        assert_eq!(minimal.auth, ParityAuthMode::Ignore);
+        assert!(minimal.document_paths.is_empty());
+        let full: ParitySpec = serde_json::from_value(json!({
+            "target": "target",
+            "path_prefix_map": {"/api": "/v2/api"},
+            "ignore_routes": [
+                {"method": "get", "path": "/api/internal/*"},
+                {"path": "/api/health"}
+            ],
+            "auth": "require",
+            "document_paths": {"origin": "spec/api.json", "target": "openapi.json"}
+        }))
+        .expect("full parity spec");
+        assert_eq!(full.path_prefix_map["/api"], "/v2/api");
+        assert_eq!(full.ignore_routes.len(), 2);
+        assert_eq!(full.auth, ParityAuthMode::Require);
+        assert_eq!(full.document_paths["origin"], "spec/api.json");
+    }
+
+    #[test]
+    fn path_prefix_map_rewrites_origin_routes_before_comparison() {
+        let origin_doc = origin();
+        let mut target_doc = origin();
+        let item = target_doc["paths"]
+            .as_object_mut()
+            .expect("paths object")
+            .remove("/api/jobs")
+            .expect("origin path item");
+        target_doc["paths"]["/v2/api/jobs"] = item;
+
+        let mut spec = one_route();
+        spec.path_prefix_map
+            .insert("/api".to_owned(), "/v2/api".to_owned());
+        let comparison = compare(
+            &spec,
+            &[
+                loaded("origin", origin_doc.clone()),
+                loaded("target", target_doc.clone()),
+            ],
+        );
+        assert!(comparison.passed(), "{:?}", comparison.report);
+        assert_eq!(comparison.report.routes[0].path, "/v2/api/jobs");
+
+        let bare = compare(
+            &one_route(),
+            &[loaded("origin", origin_doc), loaded("target", target_doc)],
+        );
+        assert!(
+            !bare.passed(),
+            "without the prefix map the route is missing"
+        );
+        assert_eq!(bare.report.counts.missing, 1);
+        assert_eq!(bare.report.counts.extra, 1);
+    }
+
+    #[test]
+    fn ignore_rules_skip_paths_and_operations() {
+        let mut target = origin();
+        target["paths"]["/api/internal/health"] =
+            json!({"get": {"responses": {"200": {"description": "ok"}}}});
+        target["paths"]["/api/jobs"]["post"] = origin()["paths"]["/api/jobs"]["get"].clone();
+
+        let mut spec = one_route();
+        spec.ignore_routes.push(ParityIgnoreRule {
+            method: None,
+            path: "/api/internal/*".to_owned(),
+        });
+        spec.ignore_routes.push(ParityIgnoreRule {
+            method: Some("POST".to_owned()),
+            path: "/api/jobs".to_owned(),
+        });
+        let comparison = compare(
+            &spec,
+            &[loaded("origin", origin()), loaded("target", target.clone())],
+        );
+        assert!(comparison.passed(), "{:?}", comparison.report);
+        assert_eq!(comparison.report.counts.extra, 0);
+
+        let mut wrong_method = one_route();
+        wrong_method.ignore_routes.push(ParityIgnoreRule {
+            method: Some("DELETE".to_owned()),
+            path: "/api/jobs".to_owned(),
+        });
+        wrong_method.ignore_routes.push(ParityIgnoreRule {
+            method: None,
+            path: "/api/internal/*".to_owned(),
+        });
+        let comparison = compare(
+            &wrong_method,
+            &[loaded("origin", origin()), loaded("target", target)],
+        );
+        assert!(
+            !comparison.passed(),
+            "a DELETE rule does not ignore the POST operation"
+        );
+        assert_eq!(comparison.report.counts.extra, 1);
+
+        let mut origin_with_internal = origin();
+        origin_with_internal["paths"]["/api/internal/secret"] =
+            json!({"get": {"responses": {"200": {"description": "ok"}}}});
+        let mut union_spec = slice(&[], "target");
+        union_spec.ignore_routes.push(ParityIgnoreRule {
+            method: None,
+            path: "/api/internal/*".to_owned(),
+        });
+        let comparison = compare(
+            &union_spec,
+            &[
+                loaded("origin", origin_with_internal),
+                loaded("target", origin()),
+            ],
+        );
+        assert!(comparison.passed(), "{:?}", comparison.report);
+        assert_eq!(comparison.report.counts.routes, 1);
+    }
+
+    #[test]
+    fn auth_mode_controls_security_requirement_comparison() {
+        let mut target = origin();
+        target["paths"]["/api/jobs"]["get"]["security"] = json!([{"bearer_auth": []}]);
+        let ignore = compare(
+            &one_route(),
+            &[loaded("origin", origin()), loaded("target", target.clone())],
+        );
+        assert!(
+            ignore.passed(),
+            "ignore mode leaves security requirements out of the comparison"
+        );
+
+        let mut require = one_route();
+        require.auth = ParityAuthMode::Require;
+        let comparison = compare(
+            &require,
+            &[loaded("origin", origin()), loaded("target", target.clone())],
+        );
+        assert!(!comparison.passed(), "require mode compares security");
+        let difference = &comparison.report.routes[0].differences[0];
+        assert_eq!(difference.pointer, "/security");
+        assert_eq!(difference.expected, Some(Value::Null));
+        assert_eq!(difference.actual, Some(json!([{"bearer_auth": []}])));
+
+        let equal = compare(
+            &require,
+            &[loaded("origin", target.clone()), loaded("target", target)],
+        );
+        assert!(equal.passed(), "{:?}", equal.report);
+
+        let mut origin_doc = origin();
+        origin_doc["security"] = json!([{"api_key": []}]);
+        let mut target_doc = origin();
+        target_doc["security"] = json!([{"oauth": []}]);
+        let document_level = compare(
+            &require,
+            &[loaded("origin", origin_doc), loaded("target", target_doc)],
+        );
+        assert!(!document_level.passed());
+        assert!(
+            document_level.report.routes[0]
+                .differences
+                .iter()
+                .any(|difference| difference.pointer.starts_with("/security")),
+            "{:?}",
+            document_level.report.routes[0].differences
+        );
+    }
+
+    #[test]
+    fn per_source_document_paths_load_each_side_document() {
+        let root = std::env::temp_dir().join(format!("coding-parity-docs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("spec")).expect("create spec dir");
+        std::fs::write(root.join("spec/api.json"), origin().to_string()).expect("write document");
+
+        let loaded_custom =
+            load(&root, "origin", Some("spec/api.json")).expect("custom document path");
+        assert_eq!(loaded_custom.name, "origin");
+        assert!(loaded_custom.operations.contains_key(&RouteRef {
+            method: "GET".to_owned(),
+            path: "/api/jobs".to_owned(),
+        }));
+
+        let Err(default_error) = load(&root, "origin", None) else {
+            panic!("default document must be absent");
+        };
+        assert!(default_error.contains("openapi.json"), "{default_error}");
+
+        let Err(escape_error) = load(&root, "origin", Some("../escape.json")) else {
+            panic!("traversal must be refused");
+        };
+        assert!(
+            escape_error.contains("document path") || escape_error.contains("escape"),
+            "{escape_error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

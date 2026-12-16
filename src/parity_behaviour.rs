@@ -13,8 +13,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::State;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
@@ -22,7 +24,7 @@ use tokio::time::Instant as TokioInstant;
 
 use crate::domain::{
     JobInput, ParityBehaviourCase, ParityBehaviourSide, ParityBehaviourSpec, ParitySideKind,
-    Profile,
+    ParityUpstreamStub, Profile,
 };
 use crate::parity_schema::Side;
 use crate::runner::exec::{Cancellation, ChildCtx, Mode, Stop, run_child};
@@ -37,8 +39,6 @@ const MAX_DIFFERENCES_PER_CASE: usize = 32;
 const MAX_VALUE_TEXT: usize = 512;
 /// The whole report stays inside the result-line budget with room for checks.
 const MAX_REPORT_BYTES: usize = 96 * 1024;
-/// How long an HTTP side may take to answer its health path.
-const HEALTH_WAIT: Duration = Duration::from_secs(60);
 /// How often the health path is polled.
 const HEALTH_POLL: Duration = Duration::from_millis(100);
 /// Capture cap for a migration child's output.
@@ -228,21 +228,277 @@ fn difference(source: &str, pointer: &str, expected: Value, actual: Value) -> Di
 }
 
 /// One recording file's expected fields.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Recording {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     exit: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     status: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     headers: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     stdout: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     stderr: Option<String>,
-    #[serde(default, alias = "json")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "json")]
     body: Option<Value>,
+}
+
+/// A local loopback stub server that answers the configured upstream routes.
+struct StubServer {
+    url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StubServer {
+    async fn start(stubs: Vec<ParityUpstreamStub>) -> Result<Self, String> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(|error| format!("bind: {error}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| format!("local address: {error}"))?
+            .port();
+        let app = axum::Router::new()
+            .fallback(serve_stub)
+            .with_state(Arc::new(stubs));
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(Self {
+            url: format!("http://127.0.0.1:{port}"),
+            task,
+        })
+    }
+}
+
+impl Drop for StubServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+// reason: axum handlers take their extractors by value.
+#[allow(clippy::needless_pass_by_value)]
+async fn serve_stub(
+    State(stubs): State<Arc<Vec<ParityUpstreamStub>>>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path().to_owned();
+    let Some(stub) = stubs
+        .iter()
+        .find(|stub| stub.method.eq_ignore_ascii_case(&method) && stub.path == path)
+    else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            "{\"error\":\"no upstream stub matched\"}",
+        )
+            .into_response();
+    };
+    let status = axum::http::StatusCode::from_u16(stub.status)
+        .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    let body = stub.body.as_ref().map_or_else(Vec::new, |value| {
+        serde_json::to_vec(value).unwrap_or_default()
+    });
+    let mut builder = axum::response::Response::builder().status(status);
+    let mut has_content_type = false;
+    for (name, value) in &stub.headers {
+        if name.eq_ignore_ascii_case("content-type") {
+            has_content_type = true;
+        }
+        if let (Ok(name), Ok(value)) = (
+            axum::http::HeaderName::from_bytes(name.as_bytes()),
+            axum::http::HeaderValue::from_str(value),
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    if !has_content_type && stub.body.is_some() {
+        builder = builder.header(axum::http::header::CONTENT_TYPE, "application/json");
+    }
+    builder
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// The env vars injected into the target side for the configured stubs.
+fn stub_env(stubs: &[ParityUpstreamStub], base_url: &str) -> Vec<(String, String)> {
+    stubs
+        .iter()
+        .filter_map(|stub| {
+            stub.env
+                .as_ref()
+                .map(|key| (key.clone(), base_url.to_owned()))
+        })
+        .collect()
+}
+
+/// Map a request path through the configured route map: exact match or longest prefix on a path
+/// boundary, leaving unmatched paths unchanged.
+fn map_route(path: &str, map: &BTreeMap<String, String>) -> String {
+    let mut best: Option<(&str, usize)> = None;
+    for (from, to) in map {
+        if !from.starts_with('/') {
+            continue;
+        }
+        let boundary_ok = if from == "/" {
+            path.starts_with('/')
+        } else {
+            path == from
+                || path
+                    .strip_prefix(from.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if !boundary_ok {
+            continue;
+        }
+        let from_len = if from == "/" { 0 } else { from.len() };
+        if best.is_none_or(|(_, current)| from_len > current) {
+            best = Some((to.as_str(), from_len));
+        }
+    }
+    match best {
+        Some((to, from_len)) => {
+            let rest = &path[from_len..];
+            format!("{}{rest}", to.trim_end_matches('/'))
+        }
+        None => path.to_owned(),
+    }
+}
+
+fn wait_deadline(deadline: TokioInstant, timeout: Duration, now: TokioInstant) -> TokioInstant {
+    std::cmp::min(deadline, now + timeout)
+}
+
+/// Resolve an allowlisted relative target binary inside `workdir`, refusing anything outside the
+/// source tree. Other allowlisted programs are returned unchanged.
+fn resolve_start_program(root: &Path, workdir: &Path, program: &str) -> Result<String, String> {
+    if !crate::runner::command::is_allowed_target_binary(program) {
+        return Ok(program.to_owned());
+    }
+    let candidate = workdir.join(program);
+    let canonical = std::fs::canonicalize(&candidate)
+        .map_err(|error| format!("target binary {program:?} is not present: {error}"))?;
+    if !canonical.starts_with(root) {
+        return Err(format!(
+            "target binary {program:?} resolves outside the source tree"
+        ));
+    }
+    if !canonical.is_file() {
+        return Err(format!("target binary {program:?} is not a file"));
+    }
+    Ok(canonical.to_string_lossy().into_owned())
+}
+
+fn sanitized_case_name(case: &ParityBehaviourCase) -> String {
+    let safe: String = case
+        .name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.trim_matches('.').is_empty() {
+        "_".to_owned()
+    } else {
+        safe
+    }
+}
+
+fn effective_recording_path(case: &ParityBehaviourCase, record: bool) -> Option<String> {
+    if let Some(path) = &case.recording {
+        return Some(path.clone());
+    }
+    if !record {
+        return None;
+    }
+    Some(format!(
+        ".parity-recordings/{}.json",
+        sanitized_case_name(case)
+    ))
+}
+
+/// The shared recording path under the job scratch directory; origins write here and the target
+/// reads here in record mode so each side's separate source tree sees the captured response.
+fn shared_recording_path(work_dir: &Path, case: &ParityBehaviourCase) -> PathBuf {
+    work_dir
+        .join("parity-recordings")
+        .join(format!("{}.json", sanitized_case_name(case)))
+}
+
+fn write_shared_recording(
+    work_dir: &Path,
+    case: &ParityBehaviourCase,
+    recording: &Recording,
+) -> Result<(), String> {
+    let path = shared_recording_path(work_dir, case);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("create directory: {error}"))?;
+    }
+    let bytes =
+        serde_json::to_vec_pretty(recording).map_err(|error| format!("serialise: {error}"))?;
+    if bytes.len() > MAX_CAPTURE_BYTES {
+        return Err(format!(
+            "recording is {} bytes, over the {MAX_CAPTURE_BYTES}-byte cap",
+            bytes.len()
+        ));
+    }
+    std::fs::write(&path, bytes).map_err(|error| format!("write: {error}"))
+}
+
+fn recordable_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    const VOLATILE: [&str; 5] = [
+        "date",
+        "server",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+    ];
+    headers
+        .iter()
+        .filter(|(name, _)| !VOLATILE.contains(&name.as_str()))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+fn write_recording(
+    workdir: &Path,
+    root: &Path,
+    path: &str,
+    recording: &Recording,
+) -> Result<(), String> {
+    crate::workspace::validate_path(path).map_err(|error| format!("path: {error}"))?;
+    let target = workdir.join(path);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("create directory: {error}"))?;
+        let canonical_parent =
+            std::fs::canonicalize(parent).map_err(|error| format!("resolve directory: {error}"))?;
+        if !canonical_parent.starts_with(root) {
+            return Err("recording path resolves outside the source tree".to_owned());
+        }
+    }
+    if let Ok(metadata) = std::fs::symlink_metadata(&target)
+        && metadata.file_type().is_symlink()
+    {
+        return Err("recording path is a symlink".to_owned());
+    }
+    let bytes =
+        serde_json::to_vec_pretty(recording).map_err(|error| format!("serialise: {error}"))?;
+    if bytes.len() > MAX_CAPTURE_BYTES {
+        return Err(format!(
+            "recording is {} bytes, over the {MAX_CAPTURE_BYTES}-byte cap",
+            bytes.len()
+        ));
+    }
+    std::fs::write(&target, bytes).map_err(|error| format!("write: {error}"))
 }
 
 /// The resolved expectation for one case on one side.
@@ -355,7 +611,14 @@ pub async fn execute(
             continue;
         };
         match run_side(
-            side, side_spec, &behaviour, index, work_dir, deadline, cancel,
+            side,
+            side_spec,
+            &behaviour,
+            index,
+            work_dir,
+            deadline,
+            cancel,
+            side.name == parity.target,
         )
         .await
         {
@@ -643,7 +906,7 @@ fn quote(value: Option<&Value>) -> String {
 
 /// Run one side: fresh tossables, optional migrate, then every case in order.
 // reason: one linear side lifecycle; setup failures are classified before any case runs.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn run_side(
     side: &Side,
     side_spec: &ParityBehaviourSide,
@@ -652,6 +915,7 @@ async fn run_side(
     work_dir: &Path,
     deadline: TokioInstant,
     cancel: &mut Cancellation,
+    is_target: bool,
 ) -> Result<Vec<CaseSideOutcome>, SideRunError> {
     let (root, resolved_dir) = resolve_workdir(&side.dir, side_spec.workdir.as_deref())
         .map_err(|error| SideRunError::Setup(format!("workdir: {error}")))?;
@@ -725,6 +989,18 @@ async fn run_side(
         }
     }
 
+    let stub_server = if is_target && !behaviour.upstream_stubs.is_empty() {
+        Some(
+            StubServer::start(behaviour.upstream_stubs.clone())
+                .await
+                .map_err(|error| {
+                    SideRunError::Setup(format!("upstream stubs could not start: {error}"))
+                })?,
+        )
+    } else {
+        None
+    };
+
     let mut env: Vec<(String, String)> = Vec::new();
     let program = side_spec.start.first().map_or("", String::as_str);
     if matches!(program, "uv" | "python" | "python3" | "pytest" | "ruff") {
@@ -734,6 +1010,9 @@ async fn run_side(
     }
     for (key, value) in &side_spec.env {
         env.push((key.clone(), value.clone()));
+    }
+    if let Some(server) = &stub_server {
+        env.extend(stub_env(&behaviour.upstream_stubs, &server.url));
     }
     if let Some(handle) = &pg_handle {
         let url = handle.url();
@@ -792,31 +1071,44 @@ async fn run_side(
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
         let program = migrate.first().map_or("", String::as_str);
+        let migrate_program = resolve_start_program(&root, &resolved_dir, program)
+            .map_err(|error| SideRunError::Setup(format!("migrate binary: {error}")))?;
         let migrate_args: Vec<&str> = migrate.iter().skip(1).map(String::as_str).collect();
         let target_dir = PathBuf::from(format!("{}.target", resolved_dir.display()));
+        let migrate_deadline = wait_deadline(
+            deadline,
+            Duration::from_secs(behaviour.migrate_timeout),
+            TokioInstant::now(),
+        );
         let outcome = run_child(
             Mode::Bounded {
                 stdout_cap: MIGRATION_CAPTURE_BYTES,
                 stderr_cap: MIGRATION_CAPTURE_BYTES,
             },
-            program,
+            &migrate_program,
             &migrate_args,
             &ChildCtx {
                 dir: &resolved_dir,
                 target_dir: &target_dir,
                 env: &env_refs,
             },
-            deadline,
+            migrate_deadline,
             cancel,
         )
         .await
         .map_err(|error| SideRunError::Setup(format!("migration could not start: {error}")))?;
         match outcome.stop {
             Stop::TimedOut => {
-                return Err(SideRunError::Stopped(
-                    Status::Timeout,
-                    "the job deadline was reached during the behaviour migration".to_owned(),
-                ));
+                if TokioInstant::now() >= deadline {
+                    return Err(SideRunError::Stopped(
+                        Status::Timeout,
+                        "the job deadline was reached during the behaviour migration".to_owned(),
+                    ));
+                }
+                return Err(SideRunError::Setup(format!(
+                    "migration exceeded migrate_timeout ({}s)",
+                    behaviour.migrate_timeout
+                )));
             }
             Stop::Cancelled => {
                 return Err(SideRunError::Stopped(
@@ -834,6 +1126,15 @@ async fn run_side(
         }
     }
 
+    let record_side = behaviour.record && !is_target;
+    let empty_route_map = BTreeMap::new();
+    let route_map = if !side_spec.route_map.is_empty() {
+        &side_spec.route_map
+    } else if is_target {
+        &behaviour.route_map
+    } else {
+        &empty_route_map
+    };
     let outcomes = match side_spec.kind {
         ParitySideKind::Cli => {
             run_cli_cases(
@@ -843,6 +1144,8 @@ async fn run_side(
                 &root,
                 &resolved_dir,
                 &env,
+                work_dir,
+                record_side,
                 deadline,
                 cancel,
             )
@@ -868,6 +1171,9 @@ async fn run_side(
                 &root,
                 &resolved_dir,
                 &env,
+                route_map,
+                work_dir,
+                record_side,
                 deadline,
                 cancel,
             )
@@ -931,11 +1237,39 @@ fn resolve_workdir(root: &Path, relative: Option<&str>) -> Result<(PathBuf, Path
 
 fn load_expected(
     case: &ParityBehaviourCase,
+    recording_path: Option<&str>,
+    shared_recording: Option<&Path>,
     workdir: &Path,
     root: &Path,
 ) -> Result<Expected, String> {
     let mut expected = Expected::default();
-    if let Some(recording) = &case.recording {
+    let mut parsed: Option<Recording> = None;
+    if let Some(shared) = shared_recording
+        && shared.is_file()
+    {
+        let metadata = std::fs::metadata(shared)
+            .map_err(|error| format!("recording {:?} is unreadable: {error}", shared.display()))?;
+        if metadata.len() > u64::try_from(MAX_CAPTURE_BYTES).unwrap_or(u64::MAX) {
+            return Err(format!(
+                "recording {:?} is {} bytes, over the {MAX_CAPTURE_BYTES}-byte cap",
+                shared.display(),
+                metadata.len()
+            ));
+        }
+        let bytes = std::fs::read(shared).map_err(|error| {
+            format!(
+                "recording {:?} could not be read: {error}",
+                shared.display()
+            )
+        })?;
+        parsed =
+            Some(serde_json::from_slice(&bytes).map_err(|error| {
+                format!("recording {:?} is not JSON: {error}", shared.display())
+            })?);
+    }
+    if let Some(recording) = recording_path
+        && parsed.is_none()
+    {
         crate::workspace::validate_path(recording)
             .map_err(|error| format!("recording path: {error}"))?;
         let candidate = std::fs::canonicalize(workdir.join(recording))
@@ -955,8 +1289,12 @@ fn load_expected(
         }
         let bytes = std::fs::read(&candidate)
             .map_err(|error| format!("recording {recording:?} could not be read: {error}"))?;
-        let parsed: Recording = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("recording {recording:?} is not JSON: {error}"))?;
+        parsed = Some(
+            serde_json::from_slice(&bytes)
+                .map_err(|error| format!("recording {recording:?} is not JSON: {error}"))?,
+        );
+    }
+    if let Some(parsed) = parsed {
         expected.exit = parsed.exit;
         expected.status = parsed.status;
         expected.headers = parsed
@@ -1009,6 +1347,8 @@ async fn run_cli_cases(
     root: &Path,
     workdir: &Path,
     env: &[(String, String)],
+    record_dir: &Path,
+    record_side: bool,
     deadline: TokioInstant,
     cancel: &mut Cancellation,
 ) -> Result<Vec<CaseSideOutcome>, SideRunError> {
@@ -1037,21 +1377,43 @@ async fn run_cli_cases(
             outcomes.push(error_outcome(format!("argv refused: {error}")));
             continue;
         }
-        let expected = match load_expected(case, workdir, root) {
-            Ok(expected) => expected,
-            Err(error) => {
-                outcomes.push(error_outcome(error));
-                continue;
+        let expected = if record_side {
+            None
+        } else {
+            let shared = if behaviour.record {
+                Some(shared_recording_path(record_dir, case))
+            } else {
+                None
+            };
+            match load_expected(
+                case,
+                effective_recording_path(case, behaviour.record).as_deref(),
+                shared.as_deref(),
+                workdir,
+                root,
+            ) {
+                Ok(expected) => Some(expected),
+                Err(error) => {
+                    outcomes.push(error_outcome(error));
+                    continue;
+                }
             }
         };
-        let program = argv.first().map_or("", String::as_str);
+        let program =
+            match resolve_start_program(root, workdir, argv.first().map_or("", String::as_str)) {
+                Ok(program) => program,
+                Err(error) => {
+                    outcomes.push(error_outcome(format!("target binary: {error}")));
+                    continue;
+                }
+            };
         let rest: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
         let outcome = match run_child(
             Mode::Bounded {
                 stdout_cap: MAX_CAPTURE_BYTES,
                 stderr_cap: MAX_CAPTURE_BYTES,
             },
-            program,
+            &program,
             &rest,
             &ChildCtx {
                 dir: workdir,
@@ -1083,6 +1445,48 @@ async fn run_cli_cases(
                 ));
             }
             Stop::Exited(code) => {
+                if record_side {
+                    let Some(recording_path) = effective_recording_path(case, true) else {
+                        outcomes.push(error_outcome("no recording path for record mode"));
+                        continue;
+                    };
+                    if outcome.stdout_truncated || outcome.stderr_truncated {
+                        outcomes.push(error_outcome(format!(
+                            "output exceeded the {MAX_CAPTURE_BYTES}-byte cap and cannot be \
+                             recorded"
+                        )));
+                        continue;
+                    }
+                    let recorded = Recording {
+                        exit: code,
+                        status: None,
+                        headers: BTreeMap::new(),
+                        stdout: Some(outcome.stdout.clone()),
+                        stderr: Some(outcome.stderr.clone()),
+                        body: None,
+                    };
+                    if let Err(error) = write_recording(workdir, root, &recording_path, &recorded) {
+                        outcomes.push(error_outcome(format!("recording: {error}")));
+                        continue;
+                    }
+                    if let Err(error) = write_shared_recording(record_dir, case, &recorded) {
+                        outcomes.push(error_outcome(format!("recording: {error}")));
+                        continue;
+                    }
+                    outcomes.push(CaseSideOutcome {
+                        exit_code: code,
+                        status_code: None,
+                        error: None,
+                        stdout_truncated: outcome.stdout_truncated,
+                        stderr_truncated: outcome.stderr_truncated,
+                        differences: Vec::new(),
+                    });
+                    continue;
+                }
+                let Some(expected) = expected else {
+                    outcomes.push(error_outcome("case has no expectation"));
+                    continue;
+                };
                 let stdout_truncated = outcome.stdout_truncated;
                 let stderr_truncated = outcome.stderr_truncated;
                 let mut differences = Vec::new();
@@ -1306,15 +1710,23 @@ async fn run_http_cases(
     root: &Path,
     workdir: &Path,
     env: &[(String, String)],
+    route_map: &BTreeMap<String, String>,
+    record_dir: &Path,
+    record_side: bool,
     deadline: TokioInstant,
     cancel: &mut Cancellation,
 ) -> Result<Vec<CaseSideOutcome>, SideRunError> {
     if let Err(error) = crate::runner::command::validate_side_argv(&side_spec.start) {
         return Err(SideRunError::Setup(format!("start argv refused: {error}")));
     }
-    let program = side_spec.start.first().map_or("", String::as_str);
+    let program = resolve_start_program(
+        root,
+        workdir,
+        side_spec.start.first().map_or("", String::as_str),
+    )
+    .map_err(|error| SideRunError::Setup(format!("start binary: {error}")))?;
     let args: Vec<&str> = side_spec.start.iter().skip(1).map(String::as_str).collect();
-    let mut command = Command::new(program);
+    let mut command = Command::new(&program);
     command
         .args(&args)
         .current_dir(workdir)
@@ -1344,7 +1756,11 @@ async fn run_http_cases(
         .collect();
     let health_headers = header_map(&side_lower).map_err(SideRunError::Setup)?;
 
-    let health_deadline = std::cmp::min(deadline, TokioInstant::now() + HEALTH_WAIT);
+    let health_deadline = wait_deadline(
+        deadline,
+        Duration::from_secs(behaviour.startup_timeout),
+        TokioInstant::now(),
+    );
     let mut healthy = false;
     let mut health_error = String::new();
     loop {
@@ -1398,11 +1814,26 @@ async fn run_http_cases(
                 "the job deadline was reached during parity_behaviour".to_owned(),
             ));
         }
-        let expected = match load_expected(case, workdir, root) {
-            Ok(expected) => expected,
-            Err(error) => {
-                outcomes.push(error_outcome(error));
-                continue;
+        let expected = if record_side {
+            None
+        } else {
+            let shared = if behaviour.record {
+                Some(shared_recording_path(record_dir, case))
+            } else {
+                None
+            };
+            match load_expected(
+                case,
+                effective_recording_path(case, behaviour.record).as_deref(),
+                shared.as_deref(),
+                workdir,
+                root,
+            ) {
+                Ok(expected) => Some(expected),
+                Err(error) => {
+                    outcomes.push(error_outcome(error));
+                    continue;
+                }
             }
         };
         let Some(request_spec) = &case.request else {
@@ -1425,7 +1856,10 @@ async fn run_http_cases(
             }
         };
         let mut builder = client
-            .request(http_method, format!("{base}{}", request_spec.path))
+            .request(
+                http_method,
+                format!("{base}{}", map_route(&request_spec.path, route_map)),
+            )
             .headers(request_headers);
         if let Some(body) = &request_spec.body {
             builder = builder.json(body);
@@ -1473,6 +1907,69 @@ async fn run_http_cases(
             });
             continue;
         }
+        if record_side {
+            if body_truncated {
+                outcomes.push(CaseSideOutcome {
+                    status_code: Some(status_code),
+                    error: Some(format!(
+                        "response body exceeded the {MAX_CAPTURE_BYTES}-byte cap and cannot be \
+                         recorded"
+                    )),
+                    ..CaseSideOutcome::default()
+                });
+                continue;
+            }
+            let Some(recording_path) = effective_recording_path(case, true) else {
+                outcomes.push(error_outcome("no recording path for record mode"));
+                continue;
+            };
+            let text = String::from_utf8_lossy(&body_bytes);
+            let body = if text.trim().is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::from_str::<Value>(&text)
+                        .unwrap_or_else(|_| Value::String(text.into_owned())),
+                )
+            };
+            let recorded = Recording {
+                exit: None,
+                status: Some(status_code),
+                headers: recordable_headers(&actual_headers),
+                stdout: None,
+                stderr: None,
+                body,
+            };
+            if let Err(error) = write_recording(workdir, root, &recording_path, &recorded) {
+                outcomes.push(CaseSideOutcome {
+                    status_code: Some(status_code),
+                    error: Some(format!("recording: {error}")),
+                    ..CaseSideOutcome::default()
+                });
+                continue;
+            }
+            if let Err(error) = write_shared_recording(record_dir, case, &recorded) {
+                outcomes.push(CaseSideOutcome {
+                    status_code: Some(status_code),
+                    error: Some(format!("recording: {error}")),
+                    ..CaseSideOutcome::default()
+                });
+                continue;
+            }
+            outcomes.push(CaseSideOutcome {
+                exit_code: None,
+                status_code: Some(status_code),
+                error: None,
+                stdout_truncated: false,
+                stderr_truncated: false,
+                differences: Vec::new(),
+            });
+            continue;
+        }
+        let Some(expected) = expected else {
+            outcomes.push(error_outcome("case has no expectation"));
+            continue;
+        };
         let mut differences = Vec::new();
         if let Some(expected_status) = expected.status
             && expected_status != status_code
@@ -1649,6 +2146,230 @@ mod tests {
         assert!(parsed.body.is_some());
         let bad: Result<Recording, _> = serde_json::from_value(json!({"bogus": 1}));
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn behaviour_config_defaults_and_new_fields_parse() {
+        let minimal: ParityBehaviourSpec = serde_json::from_value(json!({
+            "cases": [{"name": "ok", "expected_exit": 0}],
+            "sides": {"target": {"kind": "cli", "start": ["python3", "cli.py"]}}
+        }))
+        .expect("minimal spec parses");
+        assert!(!minimal.record);
+        assert_eq!(minimal.startup_timeout, 60);
+        assert_eq!(minimal.migrate_timeout, 300);
+        assert!(minimal.route_map.is_empty());
+        assert!(minimal.upstream_stubs.is_empty());
+        assert!(minimal.sides["target"].route_map.is_empty());
+
+        let full: ParityBehaviourSpec = serde_json::from_value(json!({
+            "cases": [{"name": "list", "request": {"path": "/api/jobs"}}],
+            "sides": {
+                "target": {
+                    "kind": "http",
+                    "start": ["target/debug/api"],
+                    "route_map": {"/api": "/v2/api"}
+                },
+                "origin": {"kind": "http", "start": ["python3", "-m", "uvicorn", "app:app"]}
+            },
+            "route_map": {"/api": "/v2/api"},
+            "upstream_stubs": [{
+                "method": "GET",
+                "path": "/upstream",
+                "status": 201,
+                "headers": {"x-stub": "1"},
+                "body": {"ok": true},
+                "env": "UPSTREAM_URL"
+            }],
+            "record": true,
+            "startup_timeout": 15,
+            "migrate_timeout": 90
+        }))
+        .expect("full spec parses");
+        assert!(full.record);
+        assert_eq!(full.startup_timeout, 15);
+        assert_eq!(full.migrate_timeout, 90);
+        assert_eq!(full.route_map["/api"], "/v2/api");
+        assert_eq!(full.sides["target"].route_map["/api"], "/v2/api");
+        assert_eq!(full.upstream_stubs[0].status, 201);
+        assert_eq!(full.upstream_stubs[0].env.as_deref(), Some("UPSTREAM_URL"));
+        let defaults: ParityUpstreamStub =
+            serde_json::from_value(json!({"path": "/x"})).expect("stub defaults");
+        assert_eq!(defaults.method, "GET");
+        assert_eq!(defaults.status, 200);
+    }
+
+    #[test]
+    fn route_map_rewrites_exact_and_longest_prefix() {
+        let mut map = BTreeMap::new();
+        map.insert("/api".to_owned(), "/v2/api".to_owned());
+        map.insert("/api/internal".to_owned(), "/internal".to_owned());
+        assert_eq!(map_route("/api/jobs", &map), "/v2/api/jobs");
+        assert_eq!(map_route("/api", &map), "/v2/api");
+        assert_eq!(map_route("/api/internal/health", &map), "/internal/health");
+        assert_eq!(map_route("/apix/jobs", &map), "/apix/jobs");
+        assert_eq!(map_route("/other", &map), "/other");
+        let mut root = BTreeMap::new();
+        root.insert("/".to_owned(), "/v2".to_owned());
+        assert_eq!(map_route("/jobs", &root), "/v2/jobs");
+    }
+
+    #[test]
+    fn target_binary_paths_are_allowlisted_and_traversal_refused() {
+        use crate::runner::command::{is_allowed_target_binary, validate_side_argv};
+        let argv = |program: &str| vec![program.to_owned(), "--port".to_owned(), "9000".to_owned()];
+        for program in [
+            "target/debug/api",
+            "target/release/api",
+            "target/debug/worker-2",
+        ] {
+            assert!(is_allowed_target_binary(program), "{program}");
+            assert!(validate_side_argv(&argv(program)).is_ok(), "{program}");
+        }
+        for program in [
+            "/tmp/target/debug/api",
+            "../target/debug/api",
+            "target/debug/../api",
+            "target/debug/a/b",
+            "target/other/api",
+            "./target/debug/api",
+            "target/debug/",
+            "target/debug/.",
+            "target/debug/..",
+            "target\\debug\\api",
+            "/abs/api",
+        ] {
+            assert!(!is_allowed_target_binary(program), "{program}");
+            assert!(validate_side_argv(&argv(program)).is_err(), "{program}");
+        }
+        assert!(validate_side_argv(&["python3".to_owned(), "cli.py".to_owned()]).is_ok());
+    }
+
+    #[test]
+    fn target_binary_resolves_inside_source_tree() {
+        let root = std::env::temp_dir().join(format!("coding-parity-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let debug = root.join("target/debug");
+        std::fs::create_dir_all(&debug).expect("create target dir");
+        std::fs::write(debug.join("api"), b"#!/bin/sh\n").expect("write binary");
+        let root = std::fs::canonicalize(&root).expect("canonical temp root");
+        let nested = root.join("sub");
+        std::fs::create_dir_all(&nested).expect("create nested workdir");
+        let resolved =
+            resolve_start_program(&root, &root, "target/debug/api").expect("resolves inside root");
+        assert_eq!(
+            std::path::PathBuf::from(resolved),
+            root.join("target/debug/api")
+        );
+        assert!(
+            resolve_start_program(&root, &nested, "target/debug/api").is_err(),
+            "a target binary outside the side workdir is refused"
+        );
+        assert_eq!(
+            resolve_start_program(&root, &root, "python3").expect("ordinary program"),
+            "python3"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn upstream_stubs_serve_responses_and_inject_env() {
+        let stubs = vec![ParityUpstreamStub {
+            method: "POST".to_owned(),
+            path: "/upstream/verify".to_owned(),
+            status: 201,
+            headers: BTreeMap::from([("x-stub".to_owned(), "yes".to_owned())]),
+            body: Some(json!({"ok": true})),
+            env: Some("UPSTREAM_URL".to_owned()),
+        }];
+        let server = StubServer::start(stubs.clone())
+            .await
+            .expect("stub server starts");
+        assert_eq!(
+            stub_env(&stubs, &server.url),
+            vec![("UPSTREAM_URL".to_owned(), server.url.clone())]
+        );
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("{}/upstream/verify", server.url))
+            .send()
+            .await
+            .expect("stub responds");
+        assert_eq!(response.status().as_u16(), 201);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-stub")
+                .and_then(|value| value.to_str().ok()),
+            Some("yes")
+        );
+        assert_eq!(
+            response.json::<Value>().await.expect("json body"),
+            json!({"ok": true})
+        );
+        let missing = client
+            .get(format!("{}/nope", server.url))
+            .send()
+            .await
+            .expect("unmatched responds");
+        assert_eq!(missing.status().as_u16(), 404);
+        drop(server);
+    }
+
+    #[test]
+    fn timeouts_are_configurable_and_bounded_by_job_deadline() {
+        let now = TokioInstant::now();
+        let job_deadline = now + Duration::from_secs(10);
+        assert_eq!(
+            wait_deadline(job_deadline, Duration::from_secs(60), now),
+            job_deadline,
+            "the job deadline caps a longer startup timeout"
+        );
+        let later = now + Duration::from_secs(1);
+        let far_job = later + Duration::from_secs(600);
+        assert_eq!(
+            wait_deadline(far_job, Duration::from_secs(15), later),
+            later + Duration::from_secs(15),
+            "a short migrate timeout fires before the job deadline"
+        );
+    }
+
+    #[test]
+    fn record_mode_names_and_writes_recordings() {
+        let case: ParityBehaviourCase =
+            serde_json::from_value(json!({"name": "list jobs/1"})).expect("case");
+        assert_eq!(effective_recording_path(&case, false), None);
+        assert_eq!(
+            effective_recording_path(&case, true).as_deref(),
+            Some(".parity-recordings/list_jobs_1.json")
+        );
+        let explicit: ParityBehaviourCase =
+            serde_json::from_value(json!({"name": "ok", "recording": "rec/ok.json"}))
+                .expect("case");
+        assert_eq!(
+            effective_recording_path(&explicit, false).as_deref(),
+            Some("rec/ok.json")
+        );
+
+        let root = std::env::temp_dir().join(format!("coding-parity-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let root = std::fs::canonicalize(&root).expect("canonical temp root");
+        let recorded = Recording {
+            exit: None,
+            status: Some(200),
+            headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+            stdout: None,
+            stderr: None,
+            body: Some(json!({"ok": true})),
+        };
+        write_recording(&root, &root, "rec/ok.json", &recorded).expect("write recording");
+        let bytes = std::fs::read(root.join("rec/ok.json")).expect("read recording");
+        let parsed: Recording = serde_json::from_slice(&bytes).expect("recording parses");
+        assert_eq!(parsed.status, Some(200));
+        assert_eq!(parsed.body, Some(json!({"ok": true})));
+        assert!(write_recording(&root, &root, "../escape.json", &recorded).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
