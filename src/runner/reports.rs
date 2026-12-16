@@ -376,7 +376,7 @@ async fn sbom_vulns_outcome(
                 );
             }
         }
-    };
+    }
     let parsed = match parse_syft(&syft.stdout) {
         Ok(parsed) => parsed,
         Err(reason) => {
@@ -889,10 +889,11 @@ fn dockerfiles_under(dir: &Path) -> Vec<String> {
                     continue;
                 }
                 walk(root, &entry.path(), depth + 1, out);
-            } else if kind.is_file() && is_dockerfile(&name) {
-                if let Ok(relative) = entry.path().strip_prefix(root) {
-                    out.push(relative.to_string_lossy().replace('\\', "/"));
-                }
+            } else if kind.is_file()
+                && is_dockerfile(&name)
+                && let Ok(relative) = entry.path().strip_prefix(root)
+            {
+                out.push(relative.to_string_lossy().replace('\\', "/"));
             }
         }
     }
@@ -977,14 +978,11 @@ fn dockerfile_base_images(text: &str) -> Result<DockerfileImages, String> {
         } else {
             None
         };
-        let expanded = match expand_docker_args(raw_ref, &args) {
-            Some(image) => image,
-            None => {
-                if let Some(alias) = alias {
-                    stages.insert(alias);
-                }
-                continue;
+        let Some(expanded) = expand_docker_args(raw_ref, &args) else {
+            if let Some(alias) = alias {
+                stages.insert(alias);
             }
+            continue;
         };
         if stages.contains(&expanded.to_ascii_lowercase()) {
             if let Some(alias) = alias {
@@ -1385,8 +1383,11 @@ mod tests {
         assert!(findings[1].fixed_version.is_none());
 
         // A missing/null matches list is a clean scan.
-        assert!(parse_grype(r#"{"matches":null}"#).unwrap().is_empty());
-        assert!(parse_grype("{}").unwrap().is_empty());
+        assert_eq!(
+            parse_grype(r#"{"matches":null}"#).unwrap(),
+            Vec::<Finding>::new()
+        );
+        assert_eq!(parse_grype("{}").unwrap(), Vec::<Finding>::new());
         // Malformed reports are a parse error, never a clean scan.
         assert!(parse_grype("not json").is_err());
         assert!(parse_grype(r#"{"matches":{}}"#).is_err());
@@ -1435,9 +1436,10 @@ FROM ghcr.io/nonagenticai/coding:1.2.3
         assert_eq!(unresolved.images, vec!["alpine:3.20".to_owned()]);
         assert!(dockerfile_base_images("FROM -bad\n").is_err());
 
+        use std::fmt::Write as _;
         let mut lines = String::new();
         for index in 0..(MAX_DOCKERFILE_IMAGES + 3) {
-            lines.push_str(&format!("FROM image-{index}:1\n"));
+            writeln!(lines, "FROM image-{index}:1").expect("write");
         }
         let bounded = dockerfile_base_images(&lines).unwrap();
         assert_eq!(bounded.images.len(), MAX_DOCKERFILE_IMAGES);

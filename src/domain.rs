@@ -5320,6 +5320,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // reason: one table of evaluate option/kind/profile cases.
     fn evaluate_options_follow_the_underlying_plan_kind_and_profile() {
         let workspace_source = Source::Workspace {
             id: "00000000-0000-0000-0000-000000000001".to_owned(),
