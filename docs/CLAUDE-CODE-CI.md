@@ -26,7 +26,7 @@ jobs:
     with:
       # Pin the same nonagenticai/coding commit the service is deployed from.
       client_ref: <40-hex coding commit sha>
-      coding_url: https://api.nonagentic.ai/coding   # or http://coding.coding.svc.cluster.local:8687 on an ARC runner
+      coding_url: https://api.nonagentic.ai/coding   # GitHub-hosted runners; an in-cluster runner passes its Service URL
       tenant: nonagentic
     secrets:
       CODING_TOKEN: ${{ secrets.CODING_GATE_TOKEN }}
@@ -63,7 +63,8 @@ bearer token and only an unauthenticated/in-cluster URL will work.
 - **GitHub-hosted runners**: `https://api.nonagentic.ai/coding` with a licence token in the
   `CODING_TOKEN` secret (the same `CODING_GATE_TOKEN` secret `gate.yml` uses). The token is
   never printed; the generated files are `chmod 0600` and live under `$RUNNER_TEMP`.
-- **ARC in-cluster runners**: `http://coding.coding.svc.cluster.local:8687` with the tenant
+- **ARC in-cluster runners**: pass the cluster-internal coding Service URL as `coding_url`
+  (from the deployment manifest; it is not written into this public repository) with the tenant
   `nonagentic`; the worker's `CODING_DEFAULT_TENANT` supplies the tenant when no header is sent,
   and `CODING_TENANT` is still sent as `X-Tenant-Id`.
 
