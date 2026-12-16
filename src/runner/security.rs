@@ -363,7 +363,7 @@ pub(crate) fn dependency_targets_for_files(
         by_dir.entry(file.dir.as_str()).or_default().push(file);
     }
     let mut targets = Vec::new();
-    for (dir, entries) in by_dir {
+    for entries in by_dir.into_values() {
         let owned: Vec<DependencyFile> = entries.into_iter().cloned().collect();
         let push = |targets: &mut Vec<DependencyTarget>,
                     file: &DependencyFile,
@@ -392,9 +392,8 @@ pub(crate) fn dependency_targets_for_files(
             // A Poetry project must not be sent to `uv export --locked`: it would fail for the
             // wrong reason. Without `poetry.lock` there is no resolved graph to audit.
             let poetry = root.join(&file.path);
-            let is_poetry = std::fs::read_to_string(&poetry)
-                .map(|text| text.contains("[tool.poetry]"))
-                .unwrap_or(false);
+            let is_poetry =
+                std::fs::read_to_string(&poetry).is_ok_and(|text| text.contains("[tool.poetry]"));
             if is_poetry {
                 push(
                     &mut targets,
@@ -461,6 +460,7 @@ pub(crate) fn dependency_targets_for_files(
 }
 
 /// Resolve the auditable dependency targets of a tree.
+#[cfg(test)]
 pub(crate) fn dependency_targets(dir: &Path) -> Vec<DependencyTarget> {
     let files = dependency_files(dir);
     dependency_targets_for_files(dir, &files)

@@ -579,6 +579,7 @@ fn run_complexity(dir: &Path) -> FamilyRun {
 
 // ── dependency inventory ───────────────────────────────────────────────────────────────────
 
+#[derive(Debug)]
 enum FamilyError {
     Unsupported(String),
     Failed(String),
@@ -981,9 +982,7 @@ fn parse_conda_spec(spec: &str) -> Option<(String, Option<String>)> {
         return None;
     }
     let spec = spec.rsplit("::").next().unwrap_or(spec).trim();
-    let end = spec
-        .find(|character: char| matches!(character, '=' | '<' | '>' | '~' | ' '))
-        .unwrap_or(spec.len());
+    let end = spec.find(['=', '<', '>', '~', ' ']).unwrap_or(spec.len());
     let name = spec[..end].trim();
     if name.is_empty() {
         return None;
@@ -1036,15 +1035,15 @@ fn parse_conda_environment(text: &str, relative: &str) -> Vec<DependencyItem> {
                 continue;
             }
         }
-        if let Some(spec) = trimmed.strip_prefix("- ") {
-            if let Some((name, version)) = parse_conda_spec(spec) {
-                items.push(DependencyItem {
-                    name,
-                    version,
-                    kind: "direct".to_owned(),
-                    path: relative.to_owned(),
-                });
-            }
+        if let Some(spec) = trimmed.strip_prefix("- ")
+            && let Some((name, version)) = parse_conda_spec(spec)
+        {
+            items.push(DependencyItem {
+                name,
+                version,
+                kind: "direct".to_owned(),
+                path: relative.to_owned(),
+            });
         }
     }
     items
@@ -1289,8 +1288,8 @@ fn yarn_header_name(line: &str) -> Option<String> {
     if first.is_empty() {
         return None;
     }
-    let at = if first.starts_with('@') {
-        first[1..].find('@').map(|index| index + 1)
+    let at = if let Some(rest) = first.strip_prefix('@') {
+        rest.find('@').map(|index| index + 1)
     } else {
         first.find('@')
     }?;
@@ -1319,17 +1318,16 @@ fn parse_yarn_lock(text: &str, relative: &str) -> Vec<DependencyItem> {
                     .strip_prefix("version:")
                     .map(|rest| rest.trim().trim_matches('"'))
             });
-        if let Some(version) = version {
-            if let Some(name) = current.take() {
-                if seen.insert((name.clone(), version.to_owned())) {
-                    items.push(DependencyItem {
-                        name,
-                        version: Some(version.to_owned()),
-                        kind: "locked".to_owned(),
-                        path: relative.to_owned(),
-                    });
-                }
-            }
+        if let Some(version) = version
+            && let Some(name) = current.take()
+            && seen.insert((name.clone(), version.to_owned()))
+        {
+            items.push(DependencyItem {
+                name,
+                version: Some(version.to_owned()),
+                kind: "locked".to_owned(),
+                path: relative.to_owned(),
+            });
         }
     }
     items

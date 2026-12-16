@@ -52,7 +52,11 @@ pub enum Ecosystem {
 impl Ecosystem {
     /// Detect the ecosystem from the tree's own resolved lockfile. `Err` carries an honest reason
     /// for a recognized manager this lookup does not support (Poetry, Pipenv, Conda, npm/bun/yarn/
-    /// pnpm, Maven/Gradle, NuGet) or for a tree with no resolved lockfile at all.
+    /// pnpm, Maven/Gradle, `NuGet`) or for a tree with no resolved lockfile at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason when the tree has no lookup this runner implements.
     pub fn detect(dir: &Path) -> Result<Self, String> {
         if dir.join("uv.lock").is_file() {
             return Ok(Self::Python);
