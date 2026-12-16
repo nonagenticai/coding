@@ -87,6 +87,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::health::health))
         .routes(routes!(routes::health::api_health))
         .routes(routes!(routes::health::ready))
+        .routes(routes!(routes::capabilities::capabilities))
         .routes(routes!(routes::jobs::create_job))
         .routes(routes!(routes::jobs::job_status))
         .routes(routes!(routes::jobs::get_job))

@@ -101,6 +101,32 @@ async fn openapi_documents_the_job_contract() {
 }
 
 #[tokio::test]
+async fn capabilities_route_is_static_and_in_openapi() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let resp = app(state())
+        .oneshot(
+            Request::get("/api/capabilities")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(doc["service"], "coding");
+    assert!(doc["profiles"].as_array().is_some_and(|p| !p.is_empty()));
+    assert!(
+        serde_json::to_value(openapi()).unwrap()["paths"]["/api/capabilities"]["get"].is_object(),
+        "GET /api/capabilities must be in the OpenAPI document"
+    );
+}
+
+#[tokio::test]
 async fn docs_openapi_json_serves_the_same_document() {
     let expected = serde_json::to_value(openapi()).unwrap();
     let mut bodies = Vec::new();
