@@ -2108,7 +2108,7 @@ pub fn validate_build_args(profiles: &[Profile], args: &[String]) -> Result<(), 
                 "input.options.build_args entry {arg:?} must be 1..={MAX_BUILD_ARG_BYTES} bytes"
             ));
         }
-        if arg.chars().any(|ch| ch.is_control()) {
+        if arg.chars().any(char::is_control) {
             return Err(format!(
                 "input.options.build_args entry {arg:?} contains a control character"
             ));
