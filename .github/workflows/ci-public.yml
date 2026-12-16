@@ -118,7 +118,7 @@ jobs:
       #     allocate dynamic shared memory there (53100 dsm_impl.c).
       #   NO --tmpfs for the data directory: a tmpfs is RAM-backed and capped at half the
       #     RAM, while every test that needs a fresh database creates one (53100 md.c).
-      - name: start Postgres 18 and Redis
+      - name: start PostgreSQL 19 and Redis
         run: |
           set -euo pipefail
           docker run -d --rm --name ci-pg \
@@ -169,6 +169,100 @@ jobs:
           echo "7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428  $RUNNER_TEMP/audit.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/audit.tgz" -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/cargo-audit-x86_64-unknown-linux-musl-v0.22.2/cargo-audit" audit
+
+  # Parity integration tests against a real PostgreSQL 19 and Redis.
+  # ⛔ Why this is a separate job: the `checks` job exports TEST_DATABASE_URL and REDIS_URL,
+  #   which makes `tests/runner.rs`'s parity integration tests SKIP by design (the job's
+  #   services already own the throwaway clusters' resources). This job deliberately exports
+  #   neither, installs the PostgreSQL 19 binaries at the path the harness expects
+  #   (`/usr/lib/postgresql/19/bin`) plus redis-server, and stops any default clusters so
+  #   ports 5432/6379 stay free. The tests then start their own throwaway clusters, and the
+  #   step fails if either test is missing from the output or prints its SKIP marker.
+  parity-integration:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CODING_PG_BIN_DIR: /usr/lib/postgresql/19/bin
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: toolchain follows rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          rustup show
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          shared-key: checks
+          cache-all-crates: "false"
+          cache-on-failure: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          env-vars: CARGO_PROFILE_DEV_DEBUG
+
+      - name: install PostgreSQL 19 (PGDG) and redis-server
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+            https://apt.postgresql.org/pub/repos/apt $(. /etc/os-release && echo "$VERSION_CODENAME")-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y postgresql-19 postgresql-client-19 redis-server
+          # The parity tests start throwaway clusters themselves; any default cluster listening
+          # on 5432/6379 makes them skip with "port already accepts connections".
+          sudo service postgresql stop || true
+          sudo service redis-server stop || true
+          test -x "$CODING_PG_BIN_DIR/initdb"
+          test -x "$CODING_PG_BIN_DIR/psql"
+          "$CODING_PG_BIN_DIR/postgres" --version
+          redis-server --version
+          busy=""
+          for _ in $(seq 1 15); do
+            busy=""
+            for port in 5432 6379; do
+              if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+                busy="$busy $port"
+              fi
+            done
+            [[ -z "$busy" ]] && break
+            sleep 1
+          done
+          if [[ -n "$busy" ]]; then
+            echo "ports still accepting connections:$busy; parity integration tests would skip" >&2
+            exit 1
+          fi
+
+      - name: parity integration tests
+        run: |
+          set -euo pipefail
+          # These variables cause the tests to skip by design; the job must never export them.
+          for variable in TEST_DATABASE_URL TEST_REDIS_URL REDIS_URL; do
+            if [[ -n "${!variable:-}" ]]; then
+              echo "$variable must not be set for the parity integration job" >&2
+              exit 1
+            fi
+          done
+          log="$RUNNER_TEMP/parity-integration.log"
+          cargo test --locked --test runner -- --nocapture --test-threads=1 parity 2>&1 | tee "$log"
+          if grep -q 'SKIP parity' "$log"; then
+            echo "parity integration tests skipped instead of running:" >&2
+            grep 'SKIP parity' "$log" >&2
+            exit 1
+          fi
+          for test_name in \
+            a_parity_behaviour_http_job_replays_requests_against_fresh_tossables \
+            a_parity_schema_job_introspects_and_diffs_two_fresh_databases; do
+            if ! grep -Eq "^test ${test_name} \.\.\. ok$" "$log"; then
+              echo "parity integration test did not run and pass: $test_name" >&2
+              exit 1
+            fi
+          done
 
   # Build the image on every run; PUSH it only when the repository is deployed.
   # ⛔ The build is not optional. Gating the whole job on `PUBLISH_IMAGE` meant a repo that is
