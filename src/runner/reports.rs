@@ -973,7 +973,7 @@ fn dockerfile_base_images(text: &str) -> Result<DockerfileImages, String> {
             .get(index + 1)
             .is_some_and(|token| token.eq_ignore_ascii_case("as"))
         {
-            tokens.get(index + 2).map(str::to_ascii_lowercase)
+            tokens.get(index + 2).copied().map(str::to_ascii_lowercase)
         } else {
             None
         };
@@ -1394,7 +1394,7 @@ mod tests {
 
     #[test]
     fn dockerfile_base_images_cover_stages_args_flags_scratch_and_dedup() {
-        let dockerfile = r#"
+        let dockerfile = r"
 # syntax=docker/dockerfile:1
 ARG BASE=alpine:3.20
 ARG PY=python:3.12-slim
@@ -1411,7 +1411,7 @@ FROM scratch AS export
 COPY --from=runtime /app /out
 
 FROM ghcr.io/nonagenticai/coding:1.2.3
-"#;
+";
         let parsed = dockerfile_base_images(dockerfile).expect("parse");
         assert_eq!(
             parsed.images,

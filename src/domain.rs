@@ -2412,7 +2412,7 @@ impl JobInput {
                 }
                 (Some(image), false, false) => validate_image_ref(image)?,
                 (None, true, false) => {}
-                (None, false, true) => {
+                (None, _, true) => {
                     return Err(InputError::new(
                         "kind image_scan with a source tree takes one input.source (with a \
                          Dockerfile), not input.sources",
