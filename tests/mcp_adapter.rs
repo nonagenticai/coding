@@ -450,7 +450,7 @@ async fn stdio_jsonrpc_and_tools_list() {
     .map(str::to_owned)
     .collect();
     assert_eq!(names, expected);
-    assert_eq!(tools.len(), 48);
+    assert_eq!(tools.len(), expected.len());
     let github_call = tools
         .iter()
         .find(|tool| tool["name"] == "github_call")
