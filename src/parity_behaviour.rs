@@ -786,7 +786,7 @@ async fn run_side(
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
         let program = migrate.first().map_or("", String::as_str);
-        let args: Vec<&str> = migrate.iter().skip(1).map(String::as_str).collect();
+        let migrate_args: Vec<&str> = migrate.iter().skip(1).map(String::as_str).collect();
         let target_dir = PathBuf::from(format!("{}.target", resolved_dir.display()));
         let outcome = run_child(
             Mode::Bounded {
@@ -794,7 +794,7 @@ async fn run_side(
                 stderr_cap: MIGRATION_CAPTURE_BYTES,
             },
             program,
-            &rest,
+            &migrate_args,
             &ChildCtx {
                 dir: &resolved_dir,
                 target_dir: &target_dir,
