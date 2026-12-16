@@ -65,6 +65,11 @@ impl Context {
 /// The MCP `tools/list` tool definitions.
 #[allow(clippy::too_many_lines)] // reason: one explicit schema per tool is the client-facing contract.
 pub(crate) fn definitions() -> Vec<Value> {
+    let github_ops: Vec<&'static str> = crate::github_gateway::ALL_OPS
+        .iter()
+        .copied()
+        .map(crate::github_gateway::GithubOp::as_str)
+        .collect();
     let workspace = json!({
         "type": "string",
         "description": "Workspace id or alias recorded in the journal; defaults to the current workspace"
@@ -565,11 +570,15 @@ pub(crate) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "github_call",
-            "description": "Run one typed POST /api/github gateway operation (issues, branches, commits, pulls, actions, workflows).",
+            "description": "Run one typed POST /api/github gateway operation (issues, branches, commits, pulls, actions, workflows), including bounded changed-file/patch reads: commits_files, pulls_files, pulls_commits_list and the bounded commits_compare.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string"},
+                    "op": {
+                        "type": "string",
+                        "enum": github_ops,
+                        "description": "Closed gateway operation (GithubOp enum)."
+                    },
                     "repo": {"type": "string"}
                 },
                 "required": ["op", "repo"],

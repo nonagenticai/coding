@@ -449,6 +449,26 @@ async fn stdio_jsonrpc_and_tools_list() {
     .collect();
     assert_eq!(names, expected);
     assert_eq!(tools.len(), 48);
+    let github_call = tools
+        .iter()
+        .find(|tool| tool["name"] == "github_call")
+        .expect("github_call tool");
+    let ops = github_call["inputSchema"]["properties"]["op"]["enum"]
+        .as_array()
+        .expect("github_call op enum");
+    for op in [
+        "commits_get",
+        "commits_files",
+        "commits_compare",
+        "pulls_get",
+        "pulls_files",
+        "pulls_commits_list",
+    ] {
+        assert!(
+            ops.iter().any(|value| value.as_str() == Some(op)),
+            "github_call op enum is missing {op}"
+        );
+    }
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
     }

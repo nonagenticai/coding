@@ -62,7 +62,7 @@ All tool names are exposed under the MCP server name `coding`, so Claude Code se
 | `workspace_revisions` | `POST /api/workspaces/revisions` |
 | `workspace_checkpoint` | `POST /api/workspaces/checkpoint` |
 | `workspace_blob` | `POST /api/workspaces/blob` (base64 byte range) |
-| `github_call` | `POST /api/github` (typed gateway op + fields) |
+| `github_call` | `POST /api/github` (typed gateway op + fields; bounded diff ops `commits_files`, `pulls_files`, `pulls_commits_list`, `commits_compare`) |
 | `workspace_graph` | `POST /api/workspaces/graph` (code graph + optional analyses) |
 | `workspace_architecture` | `POST /api/workspaces/architecture` (architecture bundle) |
 | `workspace_diagrams` | `POST /api/workspaces/diagrams` (class/package/component/sequence/er/use_case → conveyor-uml/mermaid/plantuml/dot) |
@@ -75,6 +75,30 @@ a protected root fails with class `path_protected` (see error classes below).
 
 A `workspace` argument accepts an alias from the journal or a workspace id; omitted, it uses
 the current workspace.
+
+### GitHub gateway (`github_call`)
+
+`github_call` forwards `{op, repo, ...}` to `POST /api/github`. Its `op` schema is the closed
+`GithubOp` enum. Reads (repository on `CODING_SOURCE_REPOS`): issues, branches, commits, pulls,
+Actions runs, workflows, `repos_get` and `repos_list`. Writes need `CODING_OUTPUT_REPOS`;
+`pulls_merge` and workflow control need `CODING_GITHUB_ADMIN_REPOS`.
+
+For PR/commit analysis without bash the gateway exposes bounded reads:
+
+| op | what it returns |
+|---|---|
+| `commits_get` | raw GitHub commit (metadata plus GitHub's raw `files`) |
+| `commits_files` | `{repo, sha, files[], total_files, truncated}` for one commit; each file has `filename/status/additions/deletions/changes/previous_filename/patch/patch_truncated` |
+| `pulls_get` | raw GitHub pull request |
+| `pulls_files` | `{repo, pull_number, files[], truncated}` for one PR (bounded projection of the files endpoint) |
+| `pulls_list_files` | raw paged GitHub files array (existing pass-through) |
+| `pulls_commits_list` | `{repo, pull_number, commits[], page, per_page, next, truncated}`; commits carry `sha/message/author/author_login/date/parents/html_url` |
+| `commits_compare` | `{repo, base, head, status, ahead_by, behind_by, total_commits, commits[], files[], truncated}` with bounded commits, files and patches |
+
+Patch text is capped at 4 KiB per file and 128 KiB per response, file and commit lists at 100
+entries, and commit messages at 4 KiB; anything clipped sets `patch_truncated` and/or
+`truncated`. `pulls_files` fetches at most one 100-file page plus one probe request to set
+`truncated` accurately.
 
 ### Files
 

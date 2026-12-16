@@ -1246,10 +1246,18 @@ fn openapi_documents_the_github_gateway() {
     );
     let github_op_schema = serde_json::to_string(&spec["components"]["schemas"]["GithubOp"])
         .expect("serialize GithubOp schema");
-    assert!(
-        github_op_schema.contains("pulls_list_files"),
-        "GithubOp schema is missing pulls_list_files"
-    );
+    for op in [
+        "pulls_list_files",
+        "commits_files",
+        "pulls_files",
+        "pulls_commits_list",
+        "commits_compare",
+    ] {
+        assert!(
+            github_op_schema.contains(op),
+            "GithubOp schema is missing {op}"
+        );
+    }
 }
 
 #[tokio::test]
