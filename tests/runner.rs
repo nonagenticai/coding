@@ -4013,8 +4013,10 @@ async fn analyze_quality_reports_each_tool() {
         "eslint",
         &format!("cat <<'EOF2'\n{local_eslint}\nEOF2\nexit 1"),
     );
-    let mut tools = coding::runner::security::Tools::default();
-    tools.eslint = "missing-eslint-binary-for-test";
+    let tools = coding::runner::security::Tools {
+        eslint: "missing-eslint-binary-for-test",
+        ..coding::runner::security::Tools::default()
+    };
     let mut cancel = Cancellation::new().expect("signal handler");
     let verdict = coding::runner::analysis::run(
         &tools,
