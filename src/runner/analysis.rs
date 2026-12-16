@@ -1247,16 +1247,24 @@ async fn run_eslint(
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> Result<FamilyRun, security::Verdict> {
-    if !security::tool_available(tools.eslint) {
+    // Prefer the image's global eslint; fall back to a repository's installed binary when the
+    // image binary is absent (the tree's node_modules/.bin is also on the child's PATH).
+    let local = dir.join("node_modules").join(".bin").join("eslint");
+    let local_program = local.to_string_lossy().into_owned();
+    let program = if security::tool_available(tools.eslint) {
+        tools.eslint
+    } else if local.is_file() {
+        local_program.as_str()
+    } else {
         return Ok(FamilyRun::unsupported(tool_missing_reason(
             "eslint",
             AnalyzeEcosystem::JavaScript,
             "quality",
         )));
-    }
+    };
     let started = Instant::now();
     let outcome = security::run_tool(
-        tools.eslint,
+        program,
         &["--format", "json", "."],
         dir,
         target_dir,

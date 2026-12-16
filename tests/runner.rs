@@ -1373,6 +1373,8 @@ fn tools_with(
         syft: fake_tool(&dir, "syft", "exit 0"),
         trivy: fake_tool(&dir, "trivy", "exit 0"),
         eslint: fake_report(&dir, "eslint", "[]"),
+        prettier: "prettier",
+        tsc: "tsc",
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("images/runner/betterleaks-fleet.toml")
@@ -2010,6 +2012,8 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
         syft: fake_tool(&dir, "syft", "exit 0"),
         trivy: fake_tool(&dir, "trivy", "exit 0"),
         eslint: fake_report(&dir, "eslint", "[]"),
+        prettier: "prettier",
+        tsc: "tsc",
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("images/runner/betterleaks-fleet.toml")
@@ -2734,6 +2738,9 @@ fn language_tools(work: &Path) -> coding::runner::security::Tools {
         bun: fake_tool(&dir, "bun", &body),
         npm: fake_tool(&dir, "npm", &body),
         pnpm: fake_tool(&dir, "pnpm", &body),
+        eslint: fake_tool(&dir, "eslint", &body),
+        prettier: fake_tool(&dir, "prettier", &body),
+        tsc: fake_tool(&dir, "tsc", &body),
         go: fake_tool(&dir, "go", &body),
         gofmt: fake_tool(&dir, "gofmt", &body),
         cmake: fake_tool(&dir, "cmake", &body),
@@ -2765,7 +2772,13 @@ async fn l7_js_profile_uses_lockfile_toolchain() {
     ] {
         let work = WorkDir::new(&format!("js-{lockfile}"));
         let tools = language_tools(work.source());
-        let source = inline_source(&[("package.json", "{\"name\":\"x\"}\n"), (lockfile, "lock\n")]);
+        let source = inline_source(&[
+            (
+                "package.json",
+                "{\"name\":\"x\",\"scripts\":{\"lint\":\"eslint .\"}}\n",
+            ),
+            (lockfile, "lock\n"),
+        ]);
         let mut request = spec(JobKind::Lint, Some(source));
         request.input.profile = Profile::Js;
         let mut cancel = Cancellation::new().expect("signal handler");
@@ -2933,8 +2946,40 @@ async fn l7_mutating_kinds_cover_new_profiles() {
         ..coding::runner::security::Tools::default()
     };
     let source = inline_source(&[
-        ("package.json", "{\"name\":\"x\"}\n"),
+        (
+            "package.json",
+            "{\"name\":\"x\",\"scripts\":{\"format\":\"prettier --write .\"}}\n",
+        ),
         ("bun.lock", "lock\n"),
+        ("app.js", "const x=1\n"),
+    ]);
+    let mut request = spec(JobKind::Format, Some(source));
+    request.input.profile = Profile::Js;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "format");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "app.js");
+    assert_eq!(
+        result.files[0].sha256,
+        coding::workspace::sha256_hex(b"formatted\n")
+    );
+
+    // JS format without a `format` script falls back to bundled prettier --write.
+    let work = WorkDir::new("mutate-js-format-fallback");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        prettier: fake_tool(
+            &dir,
+            "prettier",
+            "if [ \"$1\" = \"--write\" ] && [ \"$2\" = \".\" ]; then printf 'formatted\\n' > app.js; fi; exit 0",
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("package-lock.json", "lock\n"),
         ("app.js", "const x=1\n"),
     ]);
     let mut request = spec(JobKind::Format, Some(source));
@@ -3092,7 +3137,38 @@ async fn l7_missing_markers_and_unsupported_kinds() {
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Succeeded, "{result:?}");
     let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, ["npm ci", "npm run lint"]);
+    assert_eq!(names, ["npm ci", "eslint", "prettier --check"]);
+}
+
+#[tokio::test]
+async fn l7_js_quality_falls_back_to_bundled_tools_without_scripts() {
+    // Lint: no `lint` script -> bundled eslint + prettier --check.
+    let work = WorkDir::new("js-lint-fallback");
+    let tools = language_tools(work.source());
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("package-lock.json", "lock\n"),
+    ]);
+    let mut request = spec(JobKind::Lint, Some(source.clone()));
+    request.input.profile = Profile::Js;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["npm ci", "eslint", "prettier --check"]);
+    assert_eq!(log_lines(work.source()), ["ci", ".", "--check ."]);
+
+    // Build: no `build` script -> bundled tsc --noEmit.
+    let work = WorkDir::new("js-build-fallback");
+    let tools = language_tools(work.source());
+    let mut request = spec(JobKind::Build, Some(source));
+    request.input.profile = Profile::Js;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["npm ci", "tsc"]);
+    assert_eq!(log_lines(work.source()), ["ci", "--noEmit"]);
 }
 
 #[allow(clippy::too_many_lines)] // reason: one fixture matrix over Go, bun and ctest reports.
@@ -3923,6 +3999,38 @@ async fn analyze_quality_reports_each_tool() {
     assert_eq!(item.title, "eval is unsafe");
     assert_eq!(item.path.as_deref(), Some("web/app.js"));
     assert_eq!(item.line, Some(2));
+
+    // JavaScript/TypeScript: when the image's global eslint is absent, analysis finds the
+    // repository's node_modules/.bin/eslint.
+    let work = WorkDir::new("analyze-quality-local-eslint");
+    let src = work.source();
+    std::fs::create_dir_all(src.join("web")).expect("web");
+    std::fs::write(src.join("package.json"), "{\"name\":\"x\"}\n").expect("package.json");
+    std::fs::write(src.join("web/app.js"), "export function f() {}\n").expect("app.js");
+    let local_eslint = r#"[{"filePath":"web/app.js","messages":[{"ruleId":"no-eval","message":"eval is unsafe","line":2,"severity":2}]}]"#;
+    let _ = fake_tool(
+        &src.join("node_modules").join(".bin"),
+        "eslint",
+        &format!("cat <<'EOF2'\n{local_eslint}\nEOF2\nexit 1"),
+    );
+    let mut tools = coding::runner::security::Tools::default();
+    tools.eslint = "missing-eslint-binary-for-test";
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let verdict = coding::runner::analysis::run(
+        &tools,
+        src,
+        None,
+        &work.source().join(".coding-target"),
+        &[AnalyzeFamily::Quality],
+        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        &mut cancel,
+    )
+    .await;
+    let coding::runner::security::Verdict::Analysis { families, .. } = verdict else {
+        panic!("expected analysis verdict");
+    };
+    let item = &families[0].findings.as_ref().expect("findings").items[0];
+    assert_eq!(item.id, "no-eval");
 
     // Go: go vet diagnostics.
     let work = WorkDir::new("analyze-quality-go");

@@ -547,6 +547,24 @@ fn package_manager_field(dir: &Path) -> Option<JsManager> {
     }
 }
 
+/// Whether `package.json` declares a non-empty script named `name`. A missing or unparseable
+/// `package.json` has no scripts, so the JS plans fall back to the bundled tools.
+#[must_use]
+pub fn js_has_script(dir: &Path, name: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    value
+        .get("scripts")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|scripts| scripts.get(name))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|command| !command.trim().is_empty())
+}
+
 /// Detect the C/C++ build tool from its marker: `CMakeLists.txt` wins over a bare `Makefile`.
 #[must_use]
 pub fn detect_c_build(dir: &Path) -> Option<CBuild> {
@@ -791,6 +809,95 @@ const JS_PNPM_LINT: &[Planned] = &[JS_PNPM_INSTALL, JS_PNPM_LINT_STEP];
 const JS_PNPM_TEST: &[Planned] = &[JS_PNPM_INSTALL, JS_PNPM_TEST_STEP];
 const JS_PNPM_BUILD: &[Planned] = &[JS_PNPM_INSTALL, JS_PNPM_BUILD_STEP];
 const JS_PNPM_CHECK: &[Planned] = &[JS_PNPM_INSTALL, JS_PNPM_LINT_STEP, JS_PNPM_TEST_STEP];
+
+/// Bundled lint/format/typecheck steps for a JS/TS tree whose `package.json` lacks the
+/// corresponding script. The runner image installs `eslint`, `prettier` and `typescript` (`tsc`)
+/// globally on `PATH`.
+const JS_ESLINT_STEP: Planned = Planned {
+    name: "eslint",
+    program: "eslint",
+    args: &["."],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_PRETTIER_CHECK_STEP: Planned = Planned {
+    name: "prettier --check",
+    program: "prettier",
+    args: &["--check", "."],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_TSC_STEP: Planned = Planned {
+    name: "tsc",
+    program: "tsc",
+    args: &["--noEmit"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_BUN_LINT_FALLBACK: &[Planned] = &[JS_BUN_INSTALL, JS_ESLINT_STEP, JS_PRETTIER_CHECK_STEP];
+const JS_NPM_LINT_FALLBACK: &[Planned] = &[JS_NPM_INSTALL, JS_ESLINT_STEP, JS_PRETTIER_CHECK_STEP];
+const JS_PNPM_LINT_FALLBACK: &[Planned] =
+    &[JS_PNPM_INSTALL, JS_ESLINT_STEP, JS_PRETTIER_CHECK_STEP];
+const JS_BUN_BUILD_FALLBACK: &[Planned] = &[JS_BUN_INSTALL, JS_TSC_STEP];
+const JS_NPM_BUILD_FALLBACK: &[Planned] = &[JS_NPM_INSTALL, JS_TSC_STEP];
+const JS_PNPM_BUILD_FALLBACK: &[Planned] = &[JS_PNPM_INSTALL, JS_TSC_STEP];
+const JS_BUN_CHECK_FALLBACK: &[Planned] = &[
+    JS_BUN_INSTALL,
+    JS_ESLINT_STEP,
+    JS_PRETTIER_CHECK_STEP,
+    JS_BUN_TEST_STEP,
+];
+const JS_NPM_CHECK_FALLBACK: &[Planned] = &[
+    JS_NPM_INSTALL,
+    JS_ESLINT_STEP,
+    JS_PRETTIER_CHECK_STEP,
+    JS_NPM_TEST_STEP,
+];
+const JS_PNPM_CHECK_FALLBACK: &[Planned] = &[
+    JS_PNPM_INSTALL,
+    JS_ESLINT_STEP,
+    JS_PRETTIER_CHECK_STEP,
+    JS_PNPM_TEST_STEP,
+];
+
+fn js_lint_plan(js: JsManager, has_script: bool) -> &'static [Planned] {
+    match (js, has_script) {
+        (JsManager::Bun, true) => JS_BUN_LINT,
+        (JsManager::Bun, false) => JS_BUN_LINT_FALLBACK,
+        (JsManager::Npm, true) => JS_NPM_LINT,
+        (JsManager::Npm, false) => JS_NPM_LINT_FALLBACK,
+        (JsManager::Pnpm, true) => JS_PNPM_LINT,
+        (JsManager::Pnpm, false) => JS_PNPM_LINT_FALLBACK,
+    }
+}
+
+fn js_build_plan(js: JsManager, has_script: bool) -> &'static [Planned] {
+    match (js, has_script) {
+        (JsManager::Bun, true) => JS_BUN_BUILD,
+        (JsManager::Bun, false) => JS_BUN_BUILD_FALLBACK,
+        (JsManager::Npm, true) => JS_NPM_BUILD,
+        (JsManager::Npm, false) => JS_NPM_BUILD_FALLBACK,
+        (JsManager::Pnpm, true) => JS_PNPM_BUILD,
+        (JsManager::Pnpm, false) => JS_PNPM_BUILD_FALLBACK,
+    }
+}
+
+fn js_check_plan(js: JsManager, has_lint_script: bool) -> &'static [Planned] {
+    match (js, has_lint_script) {
+        (JsManager::Bun, true) => JS_BUN_CHECK,
+        (JsManager::Bun, false) => JS_BUN_CHECK_FALLBACK,
+        (JsManager::Npm, true) => JS_NPM_CHECK,
+        (JsManager::Npm, false) => JS_NPM_CHECK_FALLBACK,
+        (JsManager::Pnpm, true) => JS_PNPM_CHECK,
+        (JsManager::Pnpm, false) => JS_PNPM_CHECK_FALLBACK,
+    }
+}
 
 // ── Go plans ──
 const GO_FMT: Planned = Planned {
@@ -1257,6 +1364,33 @@ pub fn plan_with(
         CBuild::Cmake,
         JavaBuild::Maven,
     )
+}
+
+/// The command plan for a `(profile, kind)` pair in a materialised tree: identical to
+/// [`plan_with_toolchains`] except that JS lint, build and check plans read `package.json` and
+/// fall back to the image's bundled `eslint`/`prettier`/`tsc` when the corresponding package
+/// script is absent. Format/lock are mutating kinds and handled by [`mutate`].
+#[must_use]
+pub fn plan_with_tree(
+    profile: Profile,
+    kind: JobKind,
+    options: &JobOptions,
+    js: JsManager,
+    c: CBuild,
+    java: JavaBuild,
+    dir: &Path,
+) -> Option<&'static [Planned]> {
+    if profile == Profile::Js && !(options.coverage && kind == JobKind::Test) {
+        let has_lint = js_has_script(dir, "lint");
+        let has_build = js_has_script(dir, "build");
+        match kind {
+            JobKind::Lint => return Some(js_lint_plan(js, has_lint)),
+            JobKind::Build => return Some(js_build_plan(js, has_build)),
+            JobKind::Check => return Some(js_check_plan(js, has_lint)),
+            _ => {}
+        }
+    }
+    plan_with_toolchains(profile, kind, options, js, c, java)
 }
 
 /// The command plan for a `(profile, kind)` pair with the lockfile-selected JavaScript package
@@ -1751,6 +1885,111 @@ mod tests {
                 ("pnpm run lint", "pnpm", &["run", "lint"][..]),
             ]
         );
+    }
+
+    #[allow(clippy::too_many_lines)] // reason: one fixture matrix over managers, kinds and scripts.
+    #[test]
+    fn js_plans_fall_back_to_bundled_tools_without_package_scripts() {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-js-scripts-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tree");
+        std::fs::write(
+            dir.join("package.json"),
+            "{\"name\":\"x\",\"scripts\":{\"lint\":\"  \"}}\n",
+        )
+        .expect("package.json");
+        assert!(!js_has_script(&dir, "lint"), "blank scripts are absent");
+        assert!(!js_has_script(&dir, "build"));
+
+        let steps = |kind: JobKind, manager: JsManager| {
+            plan_with_tree(
+                Profile::Js,
+                kind,
+                &JobOptions::default(),
+                manager,
+                CBuild::Cmake,
+                JavaBuild::Maven,
+                &dir,
+            )
+            .expect("js plan")
+            .to_vec()
+        };
+        for (manager, install) in [
+            (JsManager::Bun, "bun install"),
+            (JsManager::Npm, "npm ci"),
+            (JsManager::Pnpm, "pnpm install"),
+        ] {
+            let lint = steps(JobKind::Lint, manager);
+            let names: Vec<&str> = lint.iter().map(|step| step.name).collect();
+            assert_eq!(names, [install, "eslint", "prettier --check"]);
+            assert_eq!(lint[1].program, "eslint");
+            assert_eq!(lint[1].args, ["."]);
+            assert_eq!(lint[2].program, "prettier");
+            assert_eq!(lint[2].args, ["--check", "."]);
+
+            let build = steps(JobKind::Build, manager);
+            let names: Vec<&str> = build.iter().map(|step| step.name).collect();
+            assert_eq!(names, [install, "tsc"]);
+            assert_eq!(build[1].program, "tsc");
+            assert_eq!(build[1].args, ["--noEmit"]);
+
+            let check = steps(JobKind::Check, manager);
+            let names: Vec<&str> = check.iter().map(|step| step.name).collect();
+            assert_eq!(
+                names,
+                [
+                    install,
+                    "eslint",
+                    "prettier --check",
+                    match manager {
+                        JsManager::Bun => "bun test",
+                        JsManager::Npm => "npm test",
+                        JsManager::Pnpm => "pnpm test",
+                    },
+                ]
+            );
+        }
+
+        std::fs::write(
+            dir.join("package.json"),
+            "{\"name\":\"x\",\"scripts\":{\"lint\":\"eslint .\",\"build\":\"tsc -p .\"}}\n",
+        )
+        .expect("package.json");
+        assert!(js_has_script(&dir, "lint"));
+        assert!(js_has_script(&dir, "build"));
+        let lint = plan_with_tree(
+            Profile::Js,
+            JobKind::Lint,
+            &JobOptions::default(),
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+            &dir,
+        )
+        .expect("js lint");
+        assert_eq!(
+            lint.iter().map(|step| step.name).collect::<Vec<_>>(),
+            ["npm ci", "npm run lint"]
+        );
+        let build = plan_with_tree(
+            Profile::Js,
+            JobKind::Build,
+            &JobOptions::default(),
+            JsManager::Npm,
+            CBuild::Cmake,
+            JavaBuild::Maven,
+            &dir,
+        )
+        .expect("js build");
+        assert_eq!(
+            build.iter().map(|step| step.name).collect::<Vec<_>>(),
+            ["npm ci", "npm run build"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

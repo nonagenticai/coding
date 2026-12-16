@@ -16,7 +16,7 @@ use tokio::time::Instant as TokioInstant;
 
 use crate::domain::{JobKind, Profile, Source};
 use crate::runner::plan;
-use crate::runner::plan_with_toolchains;
+use crate::runner::plan_with_tree;
 use crate::runner::postgres;
 use crate::runner::redis;
 use crate::runner::result::{
@@ -1148,13 +1148,14 @@ pub async fn run_in_with(
         if java_gradle_without_jacoco {
             plan_options.coverage = false;
         }
-        let Some(planned) = plan_with_toolchains(
+        let Some(planned) = plan_with_tree(
             unit.profile,
             spec.kind,
             &plan_options,
             js_manager,
             c_build,
             java_build,
+            &plan_dir,
         ) else {
             continue;
         };
@@ -2996,6 +2997,17 @@ pub(crate) async fn run_child(
     // every rustc invocation would fail on the missing wrapper, so the runner drops it here.
     if !sccache_available() {
         command.env_remove("RUSTC_WRAPPER");
+    }
+    // A JS/TS tree's installed dependencies put their CLIs in `node_modules/.bin`, as npm scripts
+    // expect; prepend it to the inherited PATH (which carries the image's global binaries) for
+    // every child whose tree has one.
+    let node_bin = ctx.dir.join("node_modules").join(".bin");
+    if node_bin.is_dir() {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(node_bin).chain(std::env::split_paths(&inherited));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            command.env("PATH", joined);
+        }
     }
     for (key, value) in ctx.env {
         command.env(key, value);
