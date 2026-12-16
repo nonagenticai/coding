@@ -16,7 +16,9 @@
 
 pub mod analysis;
 pub mod command;
+pub mod coverage;
 pub mod crate_map;
+pub mod discovery;
 pub mod exec;
 pub mod junit;
 pub mod mutate;
@@ -169,6 +171,42 @@ const RUST_NEXTEST: Planned = Planned {
 
 const RUST_TEST: &[Planned] = &[RUST_DOCTEST, RUST_NEXTEST];
 
+/// Rust coverage: `cargo llvm-cov nextest` writes an lcov report under the source tree. One step
+/// (no doctests), because doctests are not instrumented by llvm-cov.
+const RUST_COVERAGE_STEP: Planned = Planned {
+    name: "cargo llvm-cov",
+    program: "cargo",
+    args: &[
+        "llvm-cov",
+        "nextest",
+        "--lcov",
+        "--output-path",
+        ".coding-coverage.lcov",
+        "--no-tests",
+        "fail",
+        "--color",
+        "never",
+        "--locked",
+    ],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const RUST_COVERAGE: &[Planned] = &[RUST_COVERAGE_STEP];
+
+/// Rust test-name discovery through nextest's short listing.
+const RUST_TEST_LIST_STEP: Planned = Planned {
+    name: "cargo nextest list",
+    program: "cargo-nextest",
+    args: &["nextest", "list", "--message-format", "short", "--locked"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const RUST_TEST_LIST: &[Planned] = &[RUST_TEST_LIST_STEP];
+
 /// The same plans without the doctest step, for the lightweight check: the doctest run is what
 /// pushes a cold large workspace past a 900 s deadline (measured 2026-12-03 on care-bus-agents:
 /// expired at 885 s during the doc run).
@@ -269,6 +307,59 @@ const PYTHON_TEST: &[Planned] = &[
         needs_database: true,
         needs_redis: true,
         capture_stdout: false,
+        fail_on_stdout: false,
+    },
+];
+
+/// Python coverage: the archetype pytest run plus coverage.py's JSON report. `--cov-fail-under=0`
+/// keeps a project's own `fail_under` from turning a measured run red.
+const PYTHON_COVERAGE: &[Planned] = &[
+    Planned {
+        name: "uv sync",
+        program: "uv",
+        args: &["sync", "--all-extras", "--locked"],
+        needs_database: false,
+        needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
+    },
+    Planned {
+        name: "pytest",
+        program: "uv",
+        args: &[
+            "run",
+            "pytest",
+            "-v",
+            "--tb=short",
+            "--cov",
+            "--cov-fail-under=0",
+            "--cov-report=json:.coding-coverage-pytest.json",
+        ],
+        needs_database: true,
+        needs_redis: true,
+        capture_stdout: false,
+        fail_on_stdout: false,
+    },
+];
+
+/// Python test-name discovery through pytest collection.
+const PYTHON_TEST_LIST: &[Planned] = &[
+    Planned {
+        name: "uv sync",
+        program: "uv",
+        args: &["sync", "--all-extras", "--locked"],
+        needs_database: false,
+        needs_redis: false,
+        capture_stdout: false,
+        fail_on_stdout: false,
+    },
+    Planned {
+        name: "pytest --collect-only",
+        program: "uv",
+        args: &["run", "pytest", "--collect-only", "-q"],
+        needs_database: false,
+        needs_redis: false,
+        capture_stdout: true,
         fail_on_stdout: false,
     },
 ];
@@ -532,6 +623,22 @@ const JS_BUN_LINT: &[Planned] = &[JS_BUN_INSTALL, JS_BUN_LINT_STEP];
 const JS_BUN_TEST: &[Planned] = &[JS_BUN_INSTALL, JS_BUN_TEST_STEP];
 const JS_BUN_BUILD: &[Planned] = &[JS_BUN_INSTALL, JS_BUN_BUILD_STEP];
 const JS_BUN_CHECK: &[Planned] = &[JS_BUN_INSTALL, JS_BUN_LINT_STEP, JS_BUN_TEST_STEP];
+const JS_BUN_COVERAGE_TEST_STEP: Planned = Planned {
+    name: "bun test",
+    program: "bun",
+    args: &[
+        "test",
+        "--reporter=junit",
+        "--coverage",
+        "--coverage-reporter=lcov",
+        "--coverage-dir=.coding-coverage-bun",
+    ],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const JS_BUN_COVERAGE: &[Planned] = &[JS_BUN_INSTALL, JS_BUN_COVERAGE_TEST_STEP];
 
 const JS_NPM_INSTALL: Planned = Planned {
     name: "npm ci",
@@ -652,8 +759,33 @@ const GO_BUILD_STEP: Planned = Planned {
     capture_stdout: false,
     fail_on_stdout: false,
 };
+const GO_COVERAGE_STEP: Planned = Planned {
+    name: "go test",
+    program: "go",
+    args: &[
+        "test",
+        "-json",
+        "-coverprofile=.coding-coverage-go.out",
+        "./...",
+    ],
+    needs_database: true,
+    needs_redis: true,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const GO_TEST_LIST_STEP: Planned = Planned {
+    name: "go test -list",
+    program: "go",
+    args: &["test", "-list", ".", "./..."],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
 const GO_LINT: &[Planned] = &[GO_FMT, GO_VET];
 const GO_TEST_PLAN: &[Planned] = &[GO_TEST_STEP];
+const GO_COVERAGE: &[Planned] = &[GO_COVERAGE_STEP];
+const GO_TEST_LIST: &[Planned] = &[GO_TEST_LIST_STEP];
 const GO_CHECK: &[Planned] = &[GO_FMT, GO_VET, GO_TEST_STEP];
 const GO_BUILD: &[Planned] = &[GO_BUILD_STEP];
 
@@ -731,6 +863,54 @@ const C_MAKE_BUILD: &[Planned] = &[MAKE_BUILD_STEP];
 const C_MAKE_TEST: &[Planned] = &[MAKE_BUILD_STEP, MAKE_TEST_STEP];
 const C_MAKE_CHECK: &[Planned] = &[CLANG_FORMAT_CHECK, MAKE_BUILD_STEP, MAKE_TEST_STEP];
 
+/// C coverage: build with gcov instrumentation and let `gcovr` write Cobertura XML.
+const CMAKE_COVERAGE_CONFIGURE: Planned = Planned {
+    name: "cmake configure",
+    program: "cmake",
+    args: &[
+        "-S",
+        ".",
+        "-B",
+        ".coding-build",
+        "-DCMAKE_BUILD_TYPE=Debug",
+        "-DCMAKE_C_FLAGS=--coverage",
+        "-DCMAKE_CXX_FLAGS=--coverage",
+        "-DCMAKE_EXE_LINKER_FLAGS=--coverage",
+    ],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const GCOVR_STEP: Planned = Planned {
+    name: "gcovr",
+    program: "gcovr",
+    args: &["--xml", "-o", ".coding-coverage-c.xml", "--root", "."],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: false,
+    fail_on_stdout: false,
+};
+const C_CMAKE_COVERAGE: &[Planned] = &[
+    CMAKE_COVERAGE_CONFIGURE,
+    CMAKE_BUILD_STEP,
+    CTEST_STEP,
+    GCOVR_STEP,
+];
+const C_MAKE_COVERAGE: &[Planned] = &[MAKE_BUILD_STEP, MAKE_TEST_STEP, GCOVR_STEP];
+
+/// C test discovery through CTest's registered test list (CMake trees only).
+const CTEST_LIST_STEP: Planned = Planned {
+    name: "ctest -N",
+    program: "ctest",
+    args: &["--test-dir", ".coding-build", "-N"],
+    needs_database: false,
+    needs_redis: false,
+    capture_stdout: true,
+    fail_on_stdout: false,
+};
+const C_CMAKE_TEST_LIST: &[Planned] = &[CMAKE_CONFIGURE, CTEST_LIST_STEP];
+
 /// The command plan for a `(profile, kind)` pair. `None` means this runner cannot execute it —
 /// an unimplemented kind, or a kind the profile has no gate for — and the runner reports
 /// `unsupported` rather than guessing.
@@ -744,9 +924,29 @@ pub fn plan(profile: Profile, kind: JobKind) -> Option<&'static [Planned]> {
 /// `-k <filter>`). The filter is one argv element — no shell is involved.
 #[must_use]
 pub fn step_argv<'a>(step: &'a Planned, test_filter: Option<&'a str>) -> Vec<&'a str> {
-    let mut argv: Vec<&'a str> = step.args.to_vec();
+    step_argv_with_race(step, test_filter, false)
+}
+
+/// [`step_argv`] plus the Go race detector flag (`input.options.race`): `go test` gets `-race`
+/// right after the subcommand, before package patterns.
+#[must_use]
+pub fn step_argv_with_race<'a>(
+    step: &'a Planned,
+    test_filter: Option<&'a str>,
+    race: bool,
+) -> Vec<&'a str> {
+    let mut argv: Vec<&'a str> = Vec::with_capacity(step.args.len() + 4);
+    if step.name == "go test" && race {
+        if let Some((first, rest)) = step.args.split_first() {
+            argv.push(*first);
+            argv.push("-race");
+            argv.extend_from_slice(rest);
+        }
+    } else {
+        argv.extend_from_slice(step.args);
+    }
     if let Some(filter) = test_filter {
-        if step.program == "cargo-nextest" {
+        if step.program == "cargo-nextest" || step.name == "cargo llvm-cov" {
             argv.push("-E");
             argv.push(filter);
         } else if step.name == "pytest" {
@@ -761,6 +961,23 @@ pub fn step_argv<'a>(step: &'a Planned, test_filter: Option<&'a str>) -> Vec<&'a
         }
     }
     argv
+}
+
+/// The bounded test-name discovery plan for a `(profile, toolchain)` pair, when one exists.
+/// `None` means the profile has no bounded lister (for example JavaScript, or a Makefile-only C
+/// tree) and the runner answers `unsupported` with that reason rather than guessing.
+#[must_use]
+pub fn test_list_plan(profile: Profile, _js: JsManager, c: CBuild) -> Option<&'static [Planned]> {
+    Some(match profile {
+        Profile::Rust => RUST_TEST_LIST,
+        Profile::Python => PYTHON_TEST_LIST,
+        Profile::Go => GO_TEST_LIST,
+        Profile::C => match c {
+            CBuild::Cmake => C_CMAKE_TEST_LIST,
+            CBuild::Make => return None,
+        },
+        Profile::Js => return None,
+    })
 }
 
 /// The command plan for a `(profile, kind)` pair under this job's options.
@@ -785,6 +1002,24 @@ pub fn plan_with_toolchains(
     js: JsManager,
     c: CBuild,
 ) -> Option<&'static [Planned]> {
+    // A coverage run uses the profile's coverage-aware test plan. JavaScript coverage only has a
+    // plan for bun; npm/pnpm keep their normal test plan and `coverage.rs` reports the explicit
+    // `computed: false` reason.
+    if options.coverage && kind == JobKind::Test {
+        match profile {
+            Profile::Rust => return Some(RUST_COVERAGE),
+            Profile::Python => return Some(PYTHON_COVERAGE),
+            Profile::Go => return Some(GO_COVERAGE),
+            Profile::Js if js == JsManager::Bun => return Some(JS_BUN_COVERAGE),
+            Profile::C => {
+                return Some(match c {
+                    CBuild::Cmake => C_CMAKE_COVERAGE,
+                    CBuild::Make => C_MAKE_COVERAGE,
+                });
+            }
+            _ => {}
+        }
+    }
     // A filtered run skips doctests as well: `cargo test --doc` has no nextest filter, and a
     // full doctest compile is the cost a targeted run exists to avoid.
     let skip_doctests = options.skip_doc_tests || options.test_filter.is_some();
@@ -1161,5 +1396,109 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn coverage_plans_switch_the_test_step_per_profile() {
+        let options = JobOptions {
+            coverage: true,
+            ..JobOptions::default()
+        };
+        let rust = plan_with_toolchains(
+            Profile::Rust,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+        )
+        .expect("rust coverage");
+        assert_eq!(rust.len(), 1);
+        assert_eq!(rust[0].name, "cargo llvm-cov");
+        assert!(rust[0].needs_database && rust[0].needs_redis);
+        let python = plan_with_toolchains(
+            Profile::Python,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+        )
+        .expect("python coverage");
+        assert_eq!(python.last().expect("pytest").name, "pytest");
+        assert!(
+            python
+                .last()
+                .expect("pytest")
+                .args
+                .iter()
+                .any(|arg| arg.starts_with("--cov-report=json:"))
+        );
+        let go = plan_with_toolchains(
+            Profile::Go,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+        )
+        .expect("go coverage");
+        assert!(
+            go[0]
+                .args
+                .iter()
+                .any(|arg| arg.starts_with("-coverprofile="))
+        );
+        let bun = plan_with_toolchains(
+            Profile::Js,
+            JobKind::Test,
+            &options,
+            JsManager::Bun,
+            CBuild::Cmake,
+        )
+        .expect("bun coverage");
+        assert!(bun.last().expect("bun test").args.contains(&"--coverage"));
+        let npm = plan_with_toolchains(
+            Profile::Js,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+        )
+        .expect("npm test");
+        assert_eq!(npm.last().expect("npm test").name, "npm test");
+        let c = plan_with_toolchains(
+            Profile::C,
+            JobKind::Test,
+            &options,
+            JsManager::Npm,
+            CBuild::Cmake,
+        )
+        .expect("c coverage");
+        assert_eq!(c.last().expect("gcovr").name, "gcovr");
+    }
+
+    #[test]
+    fn race_adds_the_go_race_flag_before_packages() {
+        let go = plan(Profile::Go, JobKind::Test).expect("go test");
+        let argv = step_argv_with_race(&go[0], None, true);
+        assert_eq!(argv, vec!["test", "-race", "-json", "./..."]);
+        let filtered = step_argv_with_race(&go[0], Some("TestAdd"), true);
+        assert_eq!(
+            filtered,
+            vec!["test", "-race", "-json", "./...", "-run", "TestAdd"]
+        );
+        let no_race = step_argv_with_race(&go[0], None, false);
+        assert!(!no_race.contains(&"-race"));
+        let nextest = &plan(Profile::Rust, JobKind::Test).expect("rust test")[1];
+        let argv = step_argv_with_race(nextest, Some("test(a)"), true);
+        assert_eq!(&argv[argv.len() - 2..], &["-E", "test(a)"]);
+    }
+
+    #[test]
+    fn test_list_plans_exist_only_for_profiles_with_listers() {
+        assert!(test_list_plan(Profile::Rust, JsManager::Npm, CBuild::Cmake).is_some());
+        assert!(test_list_plan(Profile::Python, JsManager::Npm, CBuild::Cmake).is_some());
+        assert!(test_list_plan(Profile::Go, JsManager::Npm, CBuild::Cmake).is_some());
+        assert!(test_list_plan(Profile::C, JsManager::Npm, CBuild::Cmake).is_some());
+        assert!(test_list_plan(Profile::C, JsManager::Npm, CBuild::Make).is_none());
+        assert!(test_list_plan(Profile::Js, JsManager::Bun, CBuild::Cmake).is_none());
     }
 }

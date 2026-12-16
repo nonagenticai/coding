@@ -13,8 +13,41 @@ pub struct ProfileCapability {
     pub job_kinds: &'static [&'static str],
     pub tools: &'static [&'static str],
     pub test_types: &'static [&'static str],
+    /// Whether `input.options.coverage` is executed for this profile's `test` jobs.
     pub coverage: bool,
+    /// Normalized report formats the profile's coverage parser understands.
+    pub coverage_formats: &'static [&'static str],
+    /// Whether `input.options.list_tests` has a bounded lister for this profile.
     pub test_discovery: bool,
+    /// Explicit spelling of `test_discovery` for the `options.list_tests` contract.
+    pub list_tests: bool,
+}
+
+/// Static runner capability flags mirrored from the worker's `CODING_RUNNER_*` gates and this
+/// build's compiled-in runner plans. `coverage`, `list_tests` and `race` describe the job options
+/// accepted by the runner in this release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunnerCapabilities {
+    pub profiles: &'static [&'static str],
+    pub multi_source: bool,
+    pub nextest: bool,
+    pub scan: bool,
+    pub analyze: bool,
+    pub crate_map: bool,
+    pub dependency_upgrade: bool,
+    pub sbom: bool,
+    pub image_scan: bool,
+    pub mutate: bool,
+    pub command: bool,
+    pub test_filter: bool,
+    pub options: bool,
+    pub roots: bool,
+    pub js: bool,
+    pub go: bool,
+    pub c: bool,
+    pub coverage: bool,
+    pub list_tests: bool,
+    pub race: bool,
 }
 
 /// One accepted job kind and where it executes.
@@ -31,6 +64,7 @@ pub struct Capabilities {
     pub profiles: Vec<ProfileCapability>,
     pub job_kinds: Vec<JobKindCapability>,
     pub unsupported_kinds: &'static [&'static str],
+    pub runner_capabilities: RunnerCapabilities,
     pub schemas: &'static [&'static str],
 }
 
@@ -47,8 +81,10 @@ const PROFILES: &[ProfileCapability] = &[
             "cargo test --doc",
         ],
         test_types: &["unit", "doc"],
-        coverage: false,
-        test_discovery: false,
+        coverage: true,
+        coverage_formats: &["lcov", "llvm-cov-json"],
+        test_discovery: true,
+        list_tests: true,
     },
     ProfileCapability {
         name: "python",
@@ -63,8 +99,10 @@ const PROFILES: &[ProfileCapability] = &[
             "pytest",
         ],
         test_types: &["unit"],
-        coverage: false,
-        test_discovery: false,
+        coverage: true,
+        coverage_formats: &["pytest-json"],
+        test_discovery: true,
+        list_tests: true,
     },
     ProfileCapability {
         name: "js",
@@ -77,8 +115,10 @@ const PROFILES: &[ProfileCapability] = &[
             "<pm> run build",
         ],
         test_types: &["unit"],
-        coverage: false,
+        coverage: true,
+        coverage_formats: &["lcov", "istanbul-json"],
         test_discovery: false,
+        list_tests: false,
     },
     ProfileCapability {
         name: "go",
@@ -86,8 +126,10 @@ const PROFILES: &[ProfileCapability] = &[
         job_kinds: &["test", "lint", "build", "check"],
         tools: &["gofmt", "go vet", "go build", "go test -json"],
         test_types: &["unit"],
-        coverage: false,
-        test_discovery: false,
+        coverage: true,
+        coverage_formats: &["go-coverprofile"],
+        test_discovery: true,
+        list_tests: true,
     },
     ProfileCapability {
         name: "c",
@@ -95,8 +137,10 @@ const PROFILES: &[ProfileCapability] = &[
         job_kinds: &["test", "lint", "build", "check"],
         tools: &["clang-format", "cmake", "ctest", "make"],
         test_types: &["unit"],
-        coverage: false,
-        test_discovery: false,
+        coverage: true,
+        coverage_formats: &["cobertura-xml", "gcov"],
+        test_discovery: true,
+        list_tests: true,
     },
 ];
 
@@ -204,6 +248,28 @@ const JOB_KINDS: &[JobKindCapability] = &[
 ];
 
 const UNSUPPORTED_KINDS: &[&str] = &["parity_schema", "parity_behaviour", "parity_perf"];
+const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
+    profiles: &["rust", "python", "js", "go", "c"],
+    multi_source: true,
+    nextest: true,
+    scan: true,
+    analyze: true,
+    crate_map: true,
+    dependency_upgrade: true,
+    sbom: true,
+    image_scan: true,
+    mutate: true,
+    command: true,
+    test_filter: true,
+    options: true,
+    roots: true,
+    js: true,
+    go: true,
+    c: true,
+    coverage: true,
+    list_tests: true,
+    race: true,
+};
 const SCHEMAS: &[&str] = &[
     "coding.graph/1",
     "coding.analyses/1",
@@ -219,6 +285,7 @@ fn capabilities_doc() -> Capabilities {
         profiles: PROFILES.to_vec(),
         job_kinds: JOB_KINDS.to_vec(),
         unsupported_kinds: UNSUPPORTED_KINDS,
+        runner_capabilities: RUNNER_CAPABILITIES,
         schemas: SCHEMAS,
     }
 }
@@ -273,5 +340,17 @@ mod tests {
         );
         assert!(doc.unsupported_kinds.contains(&"parity_schema"));
         assert!(doc.schemas.contains(&"coding.graph/1"));
+        assert!(rust.coverage && rust.test_discovery);
+        assert!(rust.coverage_formats.contains(&"lcov"));
+        let js = doc
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "js")
+            .expect("js profile");
+        assert!(js.coverage);
+        assert!(!js.test_discovery, "js has no bounded lister");
+        assert!(doc.runner_capabilities.coverage);
+        assert!(doc.runner_capabilities.list_tests);
+        assert!(doc.runner_capabilities.race);
     }
 }

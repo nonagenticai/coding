@@ -119,7 +119,42 @@ async fn capabilities_route_is_static_and_in_openapi() {
     let bytes = resp.into_body().collect().await.expect("body").to_bytes();
     let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
     assert_eq!(doc["service"], "coding");
-    assert!(doc["profiles"].as_array().is_some_and(|p| !p.is_empty()));
+    let profiles = doc["profiles"].as_array().expect("profiles array");
+    assert!(!profiles.is_empty());
+    let rust = profiles
+        .iter()
+        .find(|profile| profile["name"] == "rust")
+        .expect("rust profile");
+    assert_eq!(rust["coverage"], true);
+    assert_eq!(rust["test_discovery"], true);
+    assert!(rust["coverage_formats"].is_array());
+    assert!(rust["markers"].is_array());
+    assert!(rust["job_kinds"].is_array());
+    assert!(rust["test_types"].is_array());
+    let js = profiles
+        .iter()
+        .find(|profile| profile["name"] == "js")
+        .expect("js profile");
+    assert_eq!(js["coverage"], true);
+    assert_eq!(js["test_discovery"], false);
+    let unsupported = doc["unsupported_kinds"]
+        .as_array()
+        .expect("unsupported kinds");
+    assert!(
+        unsupported
+            .iter()
+            .any(|kind| kind.as_str() == Some("parity_schema"))
+    );
+    assert!(
+        doc["job_kinds"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind["name"] == "test"))
+    );
+    let runner = &doc["runner_capabilities"];
+    assert_eq!(runner["coverage"], true);
+    assert_eq!(runner["list_tests"], true);
+    assert_eq!(runner["race"], true);
+    assert!(runner["profiles"].is_array());
     assert!(
         serde_json::to_value(openapi()).unwrap()["paths"]["/api/capabilities"]["get"].is_object(),
         "GET /api/capabilities must be in the OpenAPI document"
