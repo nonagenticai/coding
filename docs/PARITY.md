@@ -299,8 +299,10 @@ The `parity_schema` and HTTP `parity_behaviour` integration tests require throwa
 binaries (`/usr/lib/postgresql/19/bin`, override `CODING_PG_BIN_DIR`) and `redis-server`. The
 GitHub-hosted CI `checks` job provides Postgres/Redis as Docker services but not host PG19
 binaries, so those integration tests print an explicit `SKIP ...` line (never a silent return)
-and the pure tests remain the CI evidence; the kata runner image carries both binaries and runs
-the integration path.
+and the pure tests remain the CI evidence; the separate `parity-integration` CI job installs
+PGDG PostgreSQL 19 and redis-server, leaves `TEST_DATABASE_URL`/`REDIS_URL` unset and fails on
+any `SKIP` marker or missing test, and the kata runner image carries both binaries and runs the
+integration path.
 
 ### Why `parity_perf` stays refused
 
