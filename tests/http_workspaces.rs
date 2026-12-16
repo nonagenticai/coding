@@ -652,6 +652,11 @@ fn openapi_documents_the_workspace_surface() {
         "/api/workspaces/restore",
         "/api/workspaces/revisions",
         "/api/workspaces/checkpoint",
+        "/api/workspaces/graph",
+        "/api/workspaces/architecture",
+        "/api/workspaces/diagrams",
+        "/api/workspaces/traceability",
+        "/api/workspaces/impact",
     ] {
         assert!(
             spec["paths"][path]["post"].is_object(),

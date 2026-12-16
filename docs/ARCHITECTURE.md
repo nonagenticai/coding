@@ -301,12 +301,43 @@ in the body): `/api/workspaces`, `/api/workspaces/status`, `/api/workspaces/tree
 `/api/workspaces/read`, `/api/workspaces/blob`, `/api/workspaces/search`,
 `/api/workspaces/apply`, `/api/workspaces/import`, `/api/workspaces/diff`,
 `/api/workspaces/symbols`, `/api/workspaces/list`, `/api/workspaces/delete`,
-`/api/workspaces/restore`, `/api/workspaces/revisions`, `/api/workspaces/checkpoint`;
+`/api/workspaces/restore`, `/api/workspaces/revisions`, `/api/workspaces/checkpoint`,
+`/api/workspaces/graph`, `/api/workspaces/architecture`, `/api/workspaces/diagrams`,
+`/api/workspaces/traceability`, `/api/workspaces/impact`;
 job control is also
 reachable as static `POST /api/jobs/cancel` and `POST /api/jobs/events`. Every handler is
 registered once, through `routes!` in `src/lib.rs`, so the served router and the OpenAPI document
 cannot drift; the two spec paths are mounted directly beside the router so the document does not
 document itself.
+
+## Code intelligence
+
+Five read-only POST routes over a pinned workspace snapshot (`src/intelligence/`) expose
+deterministic code facts to agents without bash:
+
+- `POST /api/workspaces/graph` — `coding.graph/1`: nodes (file, module, symbol, test, route,
+  scenario, data_entity, dependency) and edges (contains, imports, calls, extends, implements,
+  verifies, route_handler, uses) with source anchors, confidence and a digest; optional
+  `analyses` (`cycles`, `coupling`, `routes`, `dead_code`, `boundaries`, the last reading
+  `.coding/architecture.json` glob rules).
+- `POST /api/workspaces/architecture` — `coding.architecture/1`: components, HTTP interfaces,
+  SQL data entities/columns, external package dependencies, env integrations and entrypoints.
+- `POST /api/workspaces/diagrams` — `coding.diagram/1`: class, package, component, sequence, er
+  and use-case diagrams rendered as conveyor-uml JSON (`conveyor-uml-2.5.1-v1` profile elements,
+  relationships and a `uml_diagram` view; deterministic UUIDs; code anchors in `meta`), Mermaid,
+  PlantUML and Graphviz DOT.
+- `POST /api/workspaces/traceability` — `coding.traceability/1`: parses `.feature` files with
+  `@verify=<id>` tags, maps scenarios to tests via graph `verifies` edges, resolves caller
+  anchor selectors (paths, symbols, routes, tests, verify ids) to code anchors with
+  `matched|missing|ambiguous` status, lists unmapped components/routes and computes conformance
+  gaps (scenario/test mismatches, code routes vs `openapi.json`).
+- `POST /api/workspaces/impact` — `coding.impact/1`: affected files, symbols (reverse call
+  closure), components, routes, tests and scenarios for changed paths and/or the workspace diff.
+
+All five are pure over the workspace `Tree`: deterministic ordering, bounded caps with
+`truncated`, no network and no execution. `coding-mcp` exposes them as `workspace_graph`,
+`workspace_architecture`, `workspace_diagrams`, `workspace_traceability` and
+`workspace_impact`.
 
 ## Workspaces
 
@@ -501,6 +532,7 @@ than silently downgrading to the primary identity.
 | `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions, history manifests, checkpoint/restore) |
 | `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped) |
 | `symbols.rs` | tree-sitter outline (Rust/Python/JS/TS/Go/C/C++ definitions and imports) for `/symbols` |
+| `intelligence/` | pure code intelligence: graph, analyses, architecture bundle, diagrams, traceability/anchors, impact |
 | `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |
 | `routes/workspaces.rs` | the workspace HTTP handlers |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |

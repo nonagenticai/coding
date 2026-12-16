@@ -1972,3 +1972,398 @@ pub async fn workspace_symbols(
     }
     Ok(Json(outline))
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Code intelligence: graph, analyses, architecture, diagrams, traceability, impact
+// ─────────────────────────────────────────────────────────────────────────────
+
+use crate::intelligence::analyses::{AnalysesReport, AnalysisKind};
+use crate::intelligence::architecture::ArchitectureBundle;
+use crate::intelligence::diagrams::{self, DiagramDocument, DiagramFormat, DiagramKind};
+use crate::intelligence::graph::build as build_graph_over;
+use crate::intelligence::impact::ImpactReport;
+use crate::intelligence::traceability::{AnchorInput, TraceabilityReport};
+use crate::intelligence::{Graph, Scope};
+
+#[derive(Debug, Serialize)]
+pub struct GraphResponse {
+    pub graph: Graph,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analyses: Option<AnalysesReport>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GraphRequest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub analyses: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitectureRequest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DiagramRequestItem {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub formats: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DiagramsRequest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+    pub diagrams: Vec<DiagramRequestItem>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TraceabilityRequest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<AnchorInput>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImpactRequest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default = "default_true")]
+    pub include_workspace_diff: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn intelligence_scope(
+    path_prefix: Option<&str>,
+    include: &[String],
+    exclude: &[String],
+    languages: &[String],
+) -> Scope {
+    Scope {
+        path_prefix: path_prefix.map(str::to_owned),
+        include: include.to_vec(),
+        exclude: exclude.to_vec(),
+        languages: languages.to_vec(),
+    }
+}
+
+/// Build the code graph and optional analyses for a pinned workspace snapshot.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404); `invalid_request` (400) for an invalid scope or analysis name.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/graph",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = GraphRequest,
+    responses(
+        (status = 200, description = "Deterministic code graph and requested analyses"),
+        (status = 400, description = "Invalid scope or analysis name"),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn workspace_graph(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<GraphRequest>, JsonRejection>,
+) -> Result<Json<GraphResponse>, AppError> {
+    let req = parse_body(payload)?;
+    let scope = intelligence_scope(
+        req.path_prefix.as_deref(),
+        &req.include,
+        &req.exclude,
+        &req.languages,
+    );
+    let (_meta, tree) =
+        workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
+    let selected = scope.select(&tree).map_err(AppError::BadRequest)?;
+    let graph = build_graph_over(&tree, &selected);
+    let analyses = if req.analyses.is_empty() {
+        None
+    } else {
+        let mut kinds = Vec::new();
+        for name in &req.analyses {
+            let kind = match name.as_str() {
+                "cycles" => AnalysisKind::Cycles,
+                "coupling" => AnalysisKind::Coupling,
+                "routes" => AnalysisKind::Routes,
+                "dead_code" => AnalysisKind::DeadCode,
+                "boundaries" => AnalysisKind::Boundaries,
+                other => {
+                    return Err(AppError::BadRequest(format!(
+                        "unknown analysis {other:?}; expected cycles, coupling, routes, dead_code or boundaries"
+                    )));
+                }
+            };
+            kinds.push(kind);
+        }
+        let selected_refs: BTreeMap<&str, &str> =
+            selected.iter().map(|(path, text)| (*path, *text)).collect();
+        Some(crate::intelligence::analyses::analyse(
+            &graph,
+            &kinds,
+            &selected_refs,
+        ))
+    };
+    Ok(Json(GraphResponse { graph, analyses }))
+}
+
+/// Build the low-level architecture artifact bundle for a pinned workspace snapshot.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404); `invalid_request` (400) for an invalid scope.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/architecture",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = ArchitectureRequest,
+    responses(
+        (status = 200, description = "Architecture bundle (coding.architecture/1)"),
+        (status = 400, description = "Invalid scope"),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn workspace_architecture(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<ArchitectureRequest>, JsonRejection>,
+) -> Result<Json<ArchitectureBundle>, AppError> {
+    let req = parse_body(payload)?;
+    let scope = intelligence_scope(
+        req.path_prefix.as_deref(),
+        &req.include,
+        &req.exclude,
+        &req.languages,
+    );
+    let (_meta, tree) =
+        workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
+    let selected = scope.select(&tree).map_err(AppError::BadRequest)?;
+    let graph = build_graph_over(&tree, &selected);
+    let selected_refs: BTreeMap<&str, &str> =
+        selected.iter().map(|(path, text)| (*path, *text)).collect();
+    Ok(Json(crate::intelligence::architecture::build(
+        &graph,
+        &selected_refs,
+    )))
+}
+
+/// Generate UML / architecture diagrams from the workspace code graph.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404); `invalid_request` (400) for an unknown diagram kind/format or scope.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/diagrams",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = DiagramsRequest,
+    responses(
+        (status = 200, description = "Generated diagrams (coding.diagram/1)"),
+        (status = 400, description = "Unknown diagram kind/format or invalid scope"),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn workspace_diagrams(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<DiagramsRequest>, JsonRejection>,
+) -> Result<Json<DiagramDocument>, AppError> {
+    let req = parse_body(payload)?;
+    if req.diagrams.is_empty() {
+        return Err(AppError::BadRequest(
+            "diagrams must name at least one diagram".to_owned(),
+        ));
+    }
+    let mut requests: Vec<(DiagramKind, Vec<DiagramFormat>)> = Vec::new();
+    for item in &req.diagrams {
+        let Some(kind) = diagrams::parse_kind(&item.kind) else {
+            return Err(AppError::BadRequest(format!(
+                "unknown diagram kind {:?}; expected class, package, component, sequence, er or use_case",
+                item.kind
+            )));
+        };
+        let formats: Vec<DiagramFormat> = if item.formats.is_empty() {
+            vec![DiagramFormat::ConveyorUml, DiagramFormat::Mermaid]
+        } else {
+            let mut parses = Vec::new();
+            for name in &item.formats {
+                let Some(format) = diagrams::parse_format(name) else {
+                    return Err(AppError::BadRequest(format!(
+                        "unknown diagram format {name:?}; expected conveyor_uml, mermaid, plantuml or dot"
+                    )));
+                };
+                parses.push(format);
+            }
+            parses
+        };
+        requests.push((kind, formats));
+    }
+    let scope = intelligence_scope(
+        req.path_prefix.as_deref(),
+        &req.include,
+        &req.exclude,
+        &req.languages,
+    );
+    let (_meta, tree) =
+        workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
+    let selected = scope.select(&tree).map_err(AppError::BadRequest)?;
+    let graph = build_graph_over(&tree, &selected);
+    let selected_refs: BTreeMap<&str, &str> =
+        selected.iter().map(|(path, text)| (*path, *text)).collect();
+    Ok(Json(diagrams::generate(&graph, &selected_refs, &requests)))
+}
+
+/// Resolve BDD scenarios and caller-supplied artifact anchors to code anchors.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404); `invalid_request` (400) for an invalid scope.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/traceability",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = TraceabilityRequest,
+    responses(
+        (status = 200, description = "Traceability report (coding.traceability/1)"),
+        (status = 400, description = "Invalid scope"),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn workspace_traceability(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<TraceabilityRequest>, JsonRejection>,
+) -> Result<Json<TraceabilityReport>, AppError> {
+    let req = parse_body(payload)?;
+    let scope = intelligence_scope(
+        req.path_prefix.as_deref(),
+        &req.include,
+        &req.exclude,
+        &req.languages,
+    );
+    let (_meta, tree) =
+        workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
+    let selected = scope.select(&tree).map_err(AppError::BadRequest)?;
+    let graph = build_graph_over(&tree, &selected);
+    let selected_refs: BTreeMap<&str, &str> =
+        selected.iter().map(|(path, text)| (*path, *text)).collect();
+    Ok(Json(crate::intelligence::traceability::trace(
+        &graph,
+        &req.anchors,
+        &selected_refs,
+    )))
+}
+
+/// Report affected code elements for changed workspace paths (and optionally the workspace diff).
+///
+/// # Errors
+///
+/// `workspace_not_found` (404); `invalid_request` (400) for an invalid path or scope.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/impact",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = ImpactRequest,
+    responses(
+        (status = 200, description = "Change impact report (coding.impact/1)"),
+        (status = 400, description = "Invalid path or scope"),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn workspace_impact(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<ImpactRequest>, JsonRejection>,
+) -> Result<Json<ImpactReport>, AppError> {
+    let req = parse_body(payload)?;
+    for path in &req.paths {
+        validate_path(path).map_err(|error| ws_error(&error))?;
+    }
+    let scope = intelligence_scope(
+        req.path_prefix.as_deref(),
+        &req.include,
+        &req.exclude,
+        &req.languages,
+    );
+    let (_meta, tree) =
+        workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
+    let mut changed: BTreeSet<String> = req.paths.iter().cloned().collect();
+    if req.include_workspace_diff {
+        let current = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
+        let base = workspace_store::list_base_files(&state.pool, tenant.as_str(), &req.id).await?;
+        let current_map: BTreeMap<&str, &str> = current
+            .iter()
+            .map(|meta| (meta.path.as_str(), meta.sha256.as_str()))
+            .collect();
+        let base_map: BTreeMap<&str, &str> = base
+            .iter()
+            .map(|meta| (meta.path.as_str(), meta.sha256.as_str()))
+            .collect();
+        for path in base_map.keys().chain(current_map.keys()) {
+            if base_map.get(path) != current_map.get(path) {
+                changed.insert((*path).to_owned());
+            }
+        }
+    }
+    let selected = scope.select(&tree).map_err(AppError::BadRequest)?;
+    let graph = build_graph_over(&tree, &selected);
+    let changed: Vec<String> = changed.into_iter().collect();
+    Ok(Json(crate::intelligence::impact::compute(&graph, &changed)))
+}

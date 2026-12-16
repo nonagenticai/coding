@@ -426,7 +426,12 @@ async fn stdio_jsonrpc_and_tools_list() {
         "run_test",
         "run_upgrade",
         "symbols",
+        "workspace_architecture",
         "workspace_delete",
+        "workspace_diagrams",
+        "workspace_graph",
+        "workspace_impact",
+        "workspace_traceability",
         "workspace_diff",
         "workspace_blob",
         "workspace_checkpoint",
@@ -443,7 +448,7 @@ async fn stdio_jsonrpc_and_tools_list() {
     .map(str::to_owned)
     .collect();
     assert_eq!(names, expected);
-    assert_eq!(tools.len(), 43);
+    assert_eq!(tools.len(), 48);
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
     }
