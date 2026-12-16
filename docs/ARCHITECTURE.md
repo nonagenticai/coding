@@ -295,7 +295,7 @@ used by the client when none is configured. Every store query is tenant-scoped.
 `/api/jobs/list` (POST),
 `/api/jobs/{id}` (GET), `/api/jobs/{id}/cancel` (POST), `/api/jobs/{id}/events` (GET),
 `/api/jobs/files` (POST), `/api/jobs/files/upload` (POST), `/api/sources` (POST),
-`/api/sources/{id}/blob` (GET), `/api/openapi.json`,
+`/api/sources/{id}/blob` (GET), `/api/capabilities` (GET, static profile/tool/kind/schema document), `/api/openapi.json`,
 `/docs/openapi.json` (the same document, unauthenticated), and the workspace routes (all POST, id
 in the body): `/api/workspaces`, `/api/workspaces/status`, `/api/workspaces/tree`,
 `/api/workspaces/read`, `/api/workspaces/blob`, `/api/workspaces/search`,

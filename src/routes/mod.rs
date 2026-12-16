@@ -1,3 +1,4 @@
+pub mod capabilities;
 pub mod github;
 pub mod health;
 pub mod jobs;
