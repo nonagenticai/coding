@@ -2944,7 +2944,7 @@ async fn image_scan_over_a_dockerfile_refuses_a_private_base_registry() {
     let tools = image_tools(work.source(), "exit 0");
     let source = inline_source(&[(
         "Dockerfile",
-        "FROM registry.internal:5000/nonagenticai/coding:1.2.3\n",
+        "FROM registry.example.test:5000/nonagenticai/coding:1.2.3\n",
     )]);
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(
