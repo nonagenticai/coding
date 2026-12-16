@@ -61,7 +61,8 @@ pub enum JobKind {
     ParityPerf,
     /// Return a branch's pinned tree: sorted `{path, blob_sha}` entries, capped.
     RepoTree,
-    /// Return one file's exact UTF-8 text at a full commit, with its blob sha and sha256.
+    /// Return one file's exact UTF-8 text at a commit, branch or tag ref (resolved to its
+    /// commit), with its blob sha and sha256.
     RepoFile,
     /// Deterministic multi-language code graph (`coding.graph/1`) over a source tree
     /// (worker-side; no Pod).
@@ -244,13 +245,14 @@ impl Profile {
         )
     }
 
-    /// Whether this profile has a bounded test-name lister for `options.list_tests`. JavaScript
-    /// and Java have none; C# uses `dotnet test --list-tests`.
+    /// Whether this profile has a bounded test-name lister for `options.list_tests`. C# uses
+    /// `dotnet test --list-tests`; JavaScript/TypeScript and Java are listed statically from
+    /// their test-file conventions without running a toolchain.
     #[must_use]
     pub fn supports_list_tests(self) -> bool {
         matches!(
             self,
-            Self::Rust | Self::Python | Self::Go | Self::C | Self::CSharp
+            Self::Rust | Self::Python | Self::Js | Self::Go | Self::C | Self::Java | Self::CSharp
         )
     }
 
@@ -736,7 +738,7 @@ pub const MAX_READ_FILE_BYTES: usize = 512 * 1024;
 pub struct ReadSpec {
     /// The repository to read, `owner/name` on github.com.
     pub repo: String,
-    /// The ref to read: a branch or tag for `repo_tree`, a full 40-hex commit for `repo_file`.
+    /// The ref to read: a branch, tag or full commit for either `repo_tree` or `repo_file`.
     #[serde(rename = "ref")]
     pub git_ref: String,
     /// The file path for `repo_file`; relative to the repository root.
@@ -1963,34 +1965,21 @@ fn is_read_kind(kind: JobKind) -> bool {
     matches!(kind, JobKind::RepoTree | JobKind::RepoFile)
 }
 
-/// Why a [`ReadSpec`] was refused. A branch is a moving ref, so `repo_file` demands a full commit;
-/// a `repo_tree` accepts a branch and reports the commit it pinned.
+/// Why a [`ReadSpec`] was refused. Both kinds accept a branch, tag or commit ref under the same
+/// git-ref grammar a delivery's base uses; the worker resolves the ref to its commit and reports
+/// what it pinned. `repo_file` also requires a relative path.
 fn validate_read(read: &ReadSpec, kind: JobKind) -> Result<(), InputError> {
     validate_repo_shape("input.read.repo", &read.repo)?;
-    if read.git_ref.is_empty() || read.git_ref.len() > 255 {
-        return Err(InputError::new("input.read.ref must be 1..=255 characters"));
-    }
+    validate_output_ref("input.read.ref", &read.git_ref)?;
     if kind == JobKind::RepoFile {
-        let is_commit =
-            read.git_ref.len() == 40 && read.git_ref.bytes().all(|b| b.is_ascii_hexdigit());
-        if !is_commit {
-            return Err(InputError::new(
-                "kind repo_file requires input.read.ref to be a full 40-hex commit: a branch is \
-                 a moving ref, so it is refused",
-            ));
-        }
         let Some(path) = &read.path else {
             return Err(InputError::new(
                 "kind repo_file requires input.read.path: the file to return",
             ));
         };
         validate_path(path)?;
-    } else {
-        // repo_tree: a branch or tag. The same git-ref grammar a delivery's base uses.
-        validate_output_ref("input.read.ref", &read.git_ref)?;
-        if let Some(path) = &read.path {
-            validate_path(path)?;
-        }
+    } else if let Some(path) = &read.path {
+        validate_path(path)?;
     }
     if let Some(prefix) = &read.prefix {
         validate_path(prefix)?;
@@ -3505,12 +3494,9 @@ mod tests {
                 .is_ok()
         );
         for profile in [Profile::Js, Profile::Java] {
-            let error = input(profile, list.clone())
-                .validate(JobKind::Test)
-                .expect_err("profile has no bounded lister");
             assert!(
-                error.message.contains("list_tests") && error.message.contains("no bounded test"),
-                "{profile:?}: {error:?}"
+                input(profile, list.clone()).validate(JobKind::Test).is_ok(),
+                "{profile:?} has a bounded lister"
             );
         }
         assert!(

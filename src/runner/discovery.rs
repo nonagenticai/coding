@@ -2,9 +2,14 @@
 //!
 //! `list_tests` asks a `test` job to return the repository's test names without running them,
 //! usable with the existing `input.options.test_filter` (`cargo nextest -E`, pytest `-k`,
-//! `go test -run`, `ctest -R`). Each lister is a compiled-in argv in [`crate::runner`]; its
-//! stdout is parsed here. Parsers are pure functions over command output so unit tests feed
-//! fixtures. Profiles with no bounded lister answer an explicit `unsupported` with the reason.
+//! `go test -run`, `ctest -R`). Each command lister is a compiled-in argv in
+//! [`crate::runner`]; its stdout is parsed here. JavaScript/TypeScript and Java have no
+//! compiled-in lister: their test files are listed statically from Jest/Vitest and `JUnit`
+//! conventions with the bounded source walk, without starting a test binary. Parsers are pure
+//! functions over command output or fixture trees so unit tests feed fixtures directly. Profiles
+//! with no lister answer an explicit `unsupported` with the reason.
+
+use std::path::Path;
 
 use serde::Serialize;
 
@@ -215,6 +220,198 @@ pub fn parse_dotnet_list_tests(stdout: &str) -> Vec<String> {
         .collect()
 }
 
+/// The largest Java test source read while extracting statically visible method names.
+const MAX_DISCOVERY_FILE_BYTES: u64 = 256 * 1024;
+
+/// Whether `path` is a Jest/Vitest test file by convention: `*.test.*`, `*.spec.*`, or any
+/// JavaScript/TypeScript file under a `__tests__/` directory. Declaration files are excluded.
+fn is_js_test_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    let Some((file, dirs)) = parts.split_last() else {
+        return false;
+    };
+    if file.ends_with(".d.ts") || file.ends_with(".d.mts") || file.ends_with(".d.cts") {
+        return false;
+    }
+    if dirs.contains(&"__tests__") {
+        return true;
+    }
+    let stem = file.rsplit_once('.').map_or(*file, |(stem, _)| stem);
+    Path::new(stem).extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("test") || extension.eq_ignore_ascii_case("spec")
+    })
+}
+
+/// Statically list JavaScript/TypeScript test files under `root` following Jest/Vitest
+/// conventions. No tool is started and no file is read; the bounded source walk caps the scan.
+#[must_use]
+pub fn discover_js_tests(root: &Path) -> Vec<String> {
+    crate::runner::js_source_files(root)
+        .into_iter()
+        .filter(|path| is_js_test_path(path))
+        .collect()
+}
+
+/// Whether `path` is a `JUnit` test source: a `.java` file below a `src/test/java` directory
+/// whose class name ends in `Test`, `Tests` or `IT` (Surefire and Failsafe conventions).
+fn is_java_test_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    let has_test_root = parts.iter().enumerate().any(|(index, part)| {
+        *part == "src"
+            && parts.get(index + 1) == Some(&"test")
+            && parts.get(index + 2) == Some(&"java")
+    });
+    if !has_test_root {
+        return false;
+    }
+    parts.last().is_some_and(|file| {
+        file.strip_suffix(".java").is_some_and(|stem| {
+            stem.ends_with("Test") || stem.ends_with("Tests") || stem.ends_with("IT")
+        })
+    })
+}
+
+/// Read a small source file; a file over the bound is treated as unreadable so discovery falls
+/// back to the class name rather than loading unbounded input.
+fn read_bounded(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if metadata.len() > MAX_DISCOVERY_FILE_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// The `package` declaration of a Java source, when statically visible.
+fn java_package(source: &str) -> Option<String> {
+    for raw in source.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("package ") {
+            let name = rest.split(';').next().unwrap_or_default().trim();
+            let valid = !name.is_empty()
+                && name.split('.').all(|segment| {
+                    !segment.is_empty()
+                        && segment
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                });
+            return if valid { Some(name.to_owned()) } else { None };
+        }
+    }
+    None
+}
+
+/// Whether a line opens a `JUnit` test annotation (`@Test`, `@ParameterizedTest`, `@RepeatedTest`
+/// or `@TestFactory`), qualified or not.
+fn is_java_test_annotation(line: &str) -> bool {
+    let Some(rest) = line.trim().strip_prefix('@') else {
+        return false;
+    };
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+        .collect();
+    let short = name.rsplit('.').next().unwrap_or(name.as_str());
+    matches!(
+        short,
+        "Test" | "ParameterizedTest" | "RepeatedTest" | "TestFactory"
+    )
+}
+
+/// The method name declared on a Java source line, when the line declares a `void` method.
+fn java_method_name(line: &str) -> Option<String> {
+    let open = line.find('(')?;
+    let before = &line[..open];
+    let candidate = before
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .next()?;
+    if candidate.is_empty()
+        || !before.split_whitespace().any(|token| token == "void")
+        || matches!(
+            candidate,
+            "if" | "for" | "while" | "switch" | "catch" | "return" | "new"
+        )
+    {
+        return None;
+    }
+    Some(candidate.to_owned())
+}
+
+/// Method names of `@Test`-annotated methods in a Java test source, when statically visible.
+fn java_test_methods(source: &str) -> Vec<String> {
+    let mut methods = Vec::new();
+    let mut pending = false;
+    for raw in source.lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with("//")
+            || line.starts_with('*')
+            || line.starts_with("/*")
+        {
+            continue;
+        }
+        if line.starts_with('@') {
+            if is_java_test_annotation(line) {
+                pending = true;
+                let after = line.trim_start_matches('@');
+                let name_len = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+                    .count();
+                if let Some(rest) = after.get(name_len..)
+                    && !rest.trim_start().starts_with('(')
+                    && let Some(method) = java_method_name(rest.trim_start())
+                {
+                    methods.push(method);
+                    pending = false;
+                }
+            }
+            continue;
+        }
+        if pending && let Some(method) = java_method_name(line) {
+            methods.push(method);
+            pending = false;
+        }
+    }
+    methods
+}
+
+/// Statically list Java tests under `root` following `JUnit` conventions: `*Test.java`,
+/// `*Tests.java` and `*IT.java` below `src/test/java`, as `package.Class.method` when the
+/// package and `@Test` methods are statically visible, otherwise `package.Class`. No tool runs.
+#[must_use]
+pub fn discover_java_tests(root: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for path in crate::runner::java_source_files(root) {
+        if !is_java_test_path(&path) {
+            continue;
+        }
+        let Some(class) = path
+            .rsplit('/')
+            .next()
+            .and_then(|file| file.strip_suffix(".java"))
+        else {
+            continue;
+        };
+        let source = read_bounded(&root.join(&path));
+        let qualified_class = match source.as_deref().and_then(java_package) {
+            Some(package) => format!("{package}.{class}"),
+            None => class.to_owned(),
+        };
+        let methods = match source.as_deref() {
+            Some(text) => java_test_methods(text),
+            None => Vec::new(),
+        };
+        if methods.is_empty() {
+            names.push(qualified_class);
+        } else {
+            for method in methods {
+                names.push(format!("{qualified_class}.{method}"));
+            }
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +498,107 @@ mod tests {
             Some("js test discovery is unavailable")
         );
         assert!(!report.truncated);
+    }
+
+    fn fixture(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("coding-discovery-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        for (path, text) in files {
+            let full = dir.join(path);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).expect("parent dir");
+            }
+            std::fs::write(full, text).expect("fixture file");
+        }
+        dir
+    }
+
+    #[test]
+    fn js_static_discovery_lists_jest_and_vitest_test_files() {
+        let dir = fixture(
+            "js-tree",
+            &[
+                ("package.json", "{}"),
+                ("src/app.test.ts", "test('adds', () => {});"),
+                ("src/util.spec.js", "it('works', () => {});"),
+                ("src/__tests__/api.tsx", "export const x = 1;"),
+                ("src/app.ts", "export const add = () => 1;"),
+                ("src/types.d.ts", "declare const x: number;"),
+                ("node_modules/pkg/bad.test.js", "test('ignored', () => {});"),
+            ],
+        );
+        let names = discover_js_tests(&dir);
+        assert_eq!(
+            names,
+            vec![
+                "src/__tests__/api.tsx",
+                "src/app.test.ts",
+                "src/util.spec.js",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn java_static_discovery_lists_package_class_and_method_names() {
+        let dir = fixture(
+            "java-tree",
+            &[
+                ("pom.xml", "<project/>"),
+                (
+                    "src/main/java/com/example/App.java",
+                    "package com.example;\nclass App {}",
+                ),
+                (
+                    "src/test/java/com/example/CalcTest.java",
+                    "package com.example;\nimport org.junit.jupiter.api.Test;\n\
+                     class CalcTest {\n    @Test\n    void adds() {\n    }\n\n    \
+                     @Test\n    void subtracts() {}\n}\n",
+                ),
+                (
+                    "src/test/java/com/example/OtherTests.java",
+                    "package com.example;\n@org.junit.jupiter.api.Test\nvoid one() {}\n",
+                ),
+                (
+                    "src/test/java/com/example/CalcIT.java",
+                    "package com.example;\nclass CalcIT {}\n",
+                ),
+                (
+                    "src/test/java/com/example/Helper.java",
+                    "package com.example;\nclass Helper {}\n",
+                ),
+            ],
+        );
+        let names = discover_java_tests(&dir);
+        assert_eq!(
+            names,
+            vec![
+                "com.example.CalcIT",
+                "com.example.CalcTest.adds",
+                "com.example.CalcTest.subtracts",
+                "com.example.OtherTests.one",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn java_parser_reads_package_and_annotated_methods() {
+        assert_eq!(
+            java_package("/* license */\npackage com.acme.app;\nclass X {}\n"),
+            Some("com.acme.app".to_owned())
+        );
+        assert_eq!(java_package("class X {}\n"), None);
+        assert_eq!(
+            java_test_methods(
+                "@Test\n@DisplayName(\"adds\")\nvoid adds() {}\n\
+                 @Test void sameLine() {}\n\
+                 @Test(expected = RuntimeException.class)\n\
+                 public void withArgs() {}\n"
+            ),
+            vec!["adds", "sameLine", "withArgs"]
+        );
     }
 }
