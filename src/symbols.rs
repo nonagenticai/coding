@@ -991,6 +991,7 @@ fn function_name(lang: Lang, node: Node<'_>, source: &[u8]) -> String {
     "<anonymous>".to_owned()
 }
 
+#[allow(clippy::match_same_arms)]
 fn function_kind(lang: Lang, node: Node<'_>) -> &'static str {
     let parent = node.parent().map(|parent| parent.kind());
     match (lang, node.kind()) {

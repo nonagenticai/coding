@@ -348,8 +348,7 @@ pub async fn execute(
         let ignore = schema_spec
             .ignore
             .get(&side.name)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+            .map_or(&[][..], Vec::as_slice);
         match snapshot_side(side, work_dir, index, deadline, cancel).await {
             SideSnapshot::Ok(raw) => {
                 snapshots.insert(side.name.clone(), normalize_snapshot(raw, mapping, ignore));
@@ -561,9 +560,7 @@ fn cargo_mentions_sqlx(path: &Path) -> bool {
     if metadata.len() > MAX_MANIFEST_BYTES {
         return false;
     }
-    std::fs::read_to_string(path)
-        .map(|text| text.contains("sqlx"))
-        .unwrap_or(false)
+    std::fs::read_to_string(path).is_ok_and(|text| text.contains("sqlx"))
 }
 
 fn sqlalchemy_dsn(url: &str) -> String {
@@ -711,6 +708,7 @@ const SYSTEM_SCHEMA_FILTER: &str =
     "n.nspname NOT IN ('pg_catalog','information_schema','pg_toast') AND n.nspname NOT LIKE 'pg_%'";
 
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::type_complexity)]
 async fn introspect_pool(pool: &sqlx::PgPool) -> Result<SchemaSnapshot, String> {
     let mut snapshot = SchemaSnapshot::default();
 
@@ -1394,24 +1392,21 @@ fn compare_kind<T>(
             );
             continue;
         };
-        let target_json = match serde_json::to_value(target_value) {
-            Ok(value) => value,
-            Err(_) => {
-                counts.differ += 1;
-                *failed = true;
-                push_object(
-                    objects,
-                    truncated,
-                    ObjectReport {
-                        kind: kind.to_owned(),
-                        name: key.clone(),
-                        status: ObjectStatus::Differ,
-                        against: against.iter().map(|(name, _)| (*name).to_owned()).collect(),
-                        differences: Vec::new(),
-                    },
-                );
-                continue;
-            }
+        let Ok(target_json) = serde_json::to_value(target_value) else {
+            counts.differ += 1;
+            *failed = true;
+            push_object(
+                objects,
+                truncated,
+                ObjectReport {
+                    kind: kind.to_owned(),
+                    name: key.clone(),
+                    status: ObjectStatus::Differ,
+                    against: against.iter().map(|(name, _)| (*name).to_owned()).collect(),
+                    differences: Vec::new(),
+                },
+            );
+            continue;
         };
         let mut differences = Vec::new();
         for &(origin_name, origin_value) in &against {
@@ -1711,8 +1706,9 @@ mod tests {
         };
         let normalized = normalize_snapshot(raw, Some(&mapping), &[]);
         assert!(normalized.tables.contains_key("public.users"));
-        assert!(
-            normalized.tables["public.users"].foreign_keys[0].references_table == "public.accounts"
+        assert_eq!(
+            normalized.tables["public.users"].foreign_keys[0].references_table,
+            "public.accounts"
         );
         assert!(normalized.sequences.contains_key("public.users_id_seq"));
     }

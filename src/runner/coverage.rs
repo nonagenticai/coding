@@ -885,7 +885,7 @@ pub fn parse_gcov_text(text: &str) -> CoverageReport {
         let covered = if count.starts_with('#') || count.starts_with('=') {
             false
         } else {
-            let digits: String = count.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let digits: String = count.chars().take_while(char::is_ascii_digit).collect();
             digits.parse::<u64>().is_ok_and(|hits| hits > 0)
         };
         if covered {
@@ -1064,10 +1064,10 @@ pub fn merge_coverage(mut reports: Vec<(Option<String>, CoverageReport)>) -> Cov
             "coverage was requested but no source produced a report",
         );
     }
-    if reports.len() == 1 {
-        if let Some((_, report)) = reports.pop() {
-            return report;
-        }
+    if reports.len() == 1
+        && let Some((_, report)) = reports.pop()
+    {
+        return report;
     }
     let multi = reports.len() > 1;
     let mut files = Vec::new();
@@ -1145,7 +1145,7 @@ mod tests {
         let report = parse_pytest_json("{not json");
         assert!(!report.computed);
         assert!(report.error.is_some());
-        assert!(report.files.is_empty());
+        assert_eq!(report.files.len(), 0);
     }
 
     #[test]

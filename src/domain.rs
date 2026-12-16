@@ -3096,6 +3096,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn intelligence_batch_kinds_and_spec_are_closed() {
         for (kind, name) in [
             (JobKind::Graph, "graph"),
@@ -3322,6 +3323,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn coverage_list_tests_and_race_validate_by_kind_and_profile() {
         let source = Source::Inline {
             files: vec![InlineFile {

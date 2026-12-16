@@ -1461,7 +1461,7 @@ fn finish_go_vet(outcome: ToolRun, dir: &Path) -> Result<FamilyRun, security::Ve
             if !matches!(code, Some(0 | 1)) {
                 return Ok(FamilyRun::failed(format!(
                     "go vet exited {}: {}",
-                    code.map_or_else(|| "by signal".to_owned(), |code| code.to_string()),
+                    code.map_or_else(|| "by signal".to_owned(), ToString::to_string),
                     security::first_line(&outcome.tail)
                 )));
             }
@@ -1550,7 +1550,7 @@ async fn run_google_java_format(
             if !matches!(code, Some(0 | 1)) {
                 return Ok(FamilyRun::failed(format!(
                     "google-java-format exited {}: {}",
-                    code.map_or_else(|| "by signal".to_owned(), |code| code.to_string()),
+                    code.map_or_else(|| "by signal".to_owned(), ToString::to_string),
                     security::first_line(&outcome.tail)
                 )));
             }
@@ -1624,10 +1624,10 @@ async fn run_dotnet_format(
                     unreachable!("run_tool maps those stops to separate variants")
                 }
             };
-            if !matches!(code, Some(0 | 1 | 2)) {
+            if !matches!(code, Some(0..=2)) {
                 return Ok(FamilyRun::failed(format!(
                     "dotnet format exited {}: {}",
-                    code.map_or_else(|| "by signal".to_owned(), |code| code.to_string()),
+                    code.map_or_else(|| "by signal".to_owned(), ToString::to_string),
                     security::first_line(&outcome.tail)
                 )));
             }

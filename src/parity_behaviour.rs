@@ -217,6 +217,7 @@ fn bounded(value: &Value) -> Value {
     }
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn difference(source: &str, pointer: &str, expected: Value, actual: Value) -> Difference {
     Difference {
         source: source.to_owned(),
@@ -677,7 +678,7 @@ async fn run_side(
                     "the job deadline was reached while the throwaway Postgres started".to_owned(),
                 ));
             }
-            _ = cancel.cancelled() => {
+            () = cancel.cancelled() => {
                 return Err(SideRunError::Stopped(
                     Status::Cancelled,
                     "the job was cancelled while the throwaway Postgres started".to_owned(),
@@ -707,7 +708,7 @@ async fn run_side(
                     "the job deadline was reached while the throwaway Redis started".to_owned(),
                 ));
             }
-            _ = cancel.cancelled() => {
+            () = cancel.cancelled() => {
                 return Err(SideRunError::Stopped(
                     Status::Cancelled,
                     "the job was cancelled while the throwaway Redis started".to_owned(),

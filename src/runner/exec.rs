@@ -409,7 +409,7 @@ async fn run_test_discovery(
     result.checks = checks;
     if let Some(reason) = any_unavailable {
         result.status = Status::Unsupported;
-        result.summary = reason.clone();
+        result.summary.clone_from(&reason);
         result.list_tests = Some(crate::runner::discovery::TestListReport::unavailable(
             None, check_name, reason,
         ));
@@ -417,7 +417,7 @@ async fn run_test_discovery(
     }
     if !saw_source {
         result.status = Status::Unsupported;
-        result.summary = "kind test needs a source tree and this job carried none".to_owned();
+        "kind test needs a source tree and this job carried none".clone_into(&mut result.summary);
         result.list_tests = Some(crate::runner::discovery::TestListReport::unavailable(
             None,
             check_name,

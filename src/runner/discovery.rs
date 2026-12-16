@@ -265,7 +265,7 @@ mod tests {
             "test discovery",
             "js test discovery is unavailable",
         );
-        assert!(report.names.is_empty());
+        assert_eq!(report.names.len(), 0);
         assert_eq!(
             report.reason.as_deref(),
             Some("js test discovery is unavailable")
