@@ -333,7 +333,7 @@ pub struct Side {
 }
 
 enum SideSnapshot {
-    Ok(SchemaSnapshot),
+    Ok(Box<SchemaSnapshot>),
     Unavailable(String),
     Stopped(Status, String),
 }
@@ -427,7 +427,7 @@ pub async fn execute(
             .map_or(&[][..], Vec::as_slice);
         match snapshot_side(side, work_dir, index, deadline, cancel).await {
             SideSnapshot::Ok(raw) => {
-                snapshots.insert(side.name.clone(), normalize_snapshot(raw, mapping, ignore));
+                snapshots.insert(side.name.clone(), normalize_snapshot(*raw, mapping, ignore));
             }
             SideSnapshot::Unavailable(reason) => {
                 errors.push(format!("source {:?}: {reason}", side.name));
@@ -605,7 +605,7 @@ async fn snapshot_side(
         );
     }
     match introspect(&dsn).await {
-        Ok(snapshot) => SideSnapshot::Ok(snapshot),
+        Ok(snapshot) => SideSnapshot::Ok(Box::new(snapshot)),
         Err(error) => SideSnapshot::Unavailable(format!("catalog introspection failed: {error}")),
     }
 }
@@ -2688,7 +2688,6 @@ mod tests {
             ]),
             table_prefix: Some("old_".to_owned()),
             table_prefixes: vec!["legacy_".to_owned()],
-            ..ParitySchemaMapping::default()
         };
         let text = "SELECT old_id FROM legacy.legacy_users JOIN billing.old_invoices";
         assert_eq!(

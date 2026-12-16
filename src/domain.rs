@@ -4757,8 +4757,8 @@ mod tests {
             serde_json::from_str(r#"{"schema":"app","table_prefix":"legacy_"}"#)
                 .expect("legacy mapping shape deserializes");
         assert_eq!(legacy.schema.as_deref(), Some("app"));
-        assert!(legacy.schemas.is_empty());
-        assert!(legacy.table_prefixes.is_empty());
+        assert_eq!(legacy.schemas, std::collections::BTreeMap::new());
+        assert_eq!(legacy.table_prefixes, Vec::<String>::new());
 
         let mut bad = std::collections::BTreeMap::new();
         bad.insert("unknown".to_owned(), ParitySchemaMapping::default());
