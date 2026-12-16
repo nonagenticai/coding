@@ -121,7 +121,7 @@ async fn list_tests_for_js_is_an_honest_unsupported_result() {
     let result = exec::run_in(&spec, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Unsupported, "{result:?}");
     let report = result.list_tests.as_ref().expect("list_tests report");
-    assert!(report.names.is_empty());
+    assert_eq!(report.names.len(), 0);
     assert!(
         report
             .reason
@@ -3942,6 +3942,7 @@ async fn analyze_output_is_bounded() {
 // ── language profiles: java, csharp (C1) ─────────────────────────────────────────────────────
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn java_profile_runs_maven_and_gradle() {
     // Maven check: google-java-format then mvn test, with surefire JUnit XML parsed.
     let work = WorkDir::new("java-maven-check");
@@ -3993,7 +3994,7 @@ exit 0"#,
     // Maven build.
     let work = WorkDir::new("java-maven-build");
     let dir = work.source().join(".tools");
-    let log = work.source().join("invocations");
+    let _log = work.source().join("invocations");
     let tools = coding::runner::security::Tools {
         mvn: fake_tool(&dir, "mvn", &log_script(work.source(), "exit 0")),
         ..coding::runner::security::Tools::default()
@@ -4051,7 +4052,7 @@ exit 0"#,
     // Gradle build.
     let work = WorkDir::new("java-gradle-build");
     let dir = work.source().join(".tools");
-    let log = work.source().join("invocations");
+    let _log = work.source().join("invocations");
     let tools = coding::runner::security::Tools {
         gradle: fake_tool(&dir, "gradle", &log_script(work.source(), "exit 0")),
         ..coding::runner::security::Tools::default()
@@ -4189,7 +4190,7 @@ exit 0"#,
     // Build.
     let work = WorkDir::new("csharp-build");
     let dir = work.source().join(".tools");
-    let log = work.source().join("invocations");
+    let _log = work.source().join("invocations");
     let tools = coding::runner::security::Tools {
         dotnet: fake_tool(&dir, "dotnet", &log_script(work.source(), "exit 0")),
         ..coding::runner::security::Tools::default()

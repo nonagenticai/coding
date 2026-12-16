@@ -120,7 +120,7 @@ async fn capabilities_route_is_static_and_in_openapi() {
     let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
     assert_eq!(doc["service"], "coding");
     let profiles = doc["profiles"].as_array().expect("profiles array");
-    assert!(!profiles.is_empty());
+    assert_ne!(profiles.len(), 0);
     let rust = profiles
         .iter()
         .find(|profile| profile["name"] == "rust")

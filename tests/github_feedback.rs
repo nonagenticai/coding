@@ -359,6 +359,7 @@ async fn serve_gateway(stub: GatewayStub) -> String {
     format!("http://{address}")
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn gateway_file(index: usize, patch: String) -> Value {
     json!({
         "filename": format!("src/file{index}.rs"),
@@ -370,6 +371,7 @@ fn gateway_file(index: usize, patch: String) -> Value {
     })
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn gateway_commit(sha: &str, message: String, author: &str, login: Option<&str>) -> Value {
     json!({
         "sha": sha,
@@ -389,8 +391,7 @@ async fn gateway_api(State(stub): State<GatewayStub>, request: Request) -> Respo
     let target = request
         .uri()
         .path_and_query()
-        .map(|value| value.as_str().to_owned())
-        .unwrap_or_else(|| path.clone());
+        .map_or_else(|| path.clone(), |value| value.as_str().to_owned());
     stub.inner
         .lock()
         .expect("gateway stub")
