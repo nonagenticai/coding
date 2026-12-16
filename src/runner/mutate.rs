@@ -249,12 +249,23 @@ pub async fn run_unit(
                 .collect(),
             python_env(),
         ),
-        (crate::domain::JobKind::Format, MutateEcosystem::Js(manager)) => (
-            FORMAT_CHECK,
-            tools.program(manager.as_str()),
-            vec!["run".to_owned(), "format".to_owned()],
-            js_env(),
-        ),
+        (crate::domain::JobKind::Format, MutateEcosystem::Js(manager)) => {
+            if crate::runner::js_has_script(dir, "format") {
+                (
+                    FORMAT_CHECK,
+                    tools.program(manager.as_str()),
+                    vec!["run".to_owned(), "format".to_owned()],
+                    js_env(),
+                )
+            } else {
+                (
+                    FORMAT_CHECK,
+                    tools.prettier,
+                    vec!["--write".to_owned(), ".".to_owned()],
+                    js_env(),
+                )
+            }
+        }
         (crate::domain::JobKind::Format, MutateEcosystem::Go) => (
             FORMAT_CHECK,
             tools.gofmt,
