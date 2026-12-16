@@ -1366,6 +1366,11 @@ fn tools_with(
         cargo: fake_tool(&dir, "cargo-fixture", "echo '{}'; exit 0"),
         uv: fake_tool(&dir, "uv", "exit 0"),
         cargo_audit: fake_tool(&dir, "cargo-audit", cargo_audit),
+        cargo_deny: fake_tool(
+            &dir,
+            "cargo-deny",
+            "echo '{\"type\":\"summary\",\"fields\":{}}' >&2; exit 0",
+        ),
         pip_audit: fake_tool(&dir, "pip-audit", pip_audit),
         ruff: fake_tool(&dir, "ruff", ruff),
         semgrep: fake_report(&dir, "semgrep", r#"{"results":[],"errors":[]}"#),
@@ -1728,6 +1733,316 @@ async fn scan_falls_back_to_trivy_for_a_package_json_tree() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one monorepo fixture over four ecosystems.
+async fn scan_audits_monorepo_manifests_recursively_and_reports_paths() {
+    let work = WorkDir::new("scan-monorepo");
+    let report = r#"{"SchemaVersion":2,"Results":[
+        {"Target":"services/api/poetry.lock","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-1001","Title":"poetry vuln","Severity":"HIGH","PkgName":"requests","InstalledVersion":"2.0.0","FixedVersion":"2.1.0"}]},
+        {"Target":"web/bun.lock","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-1002","Title":"bun vuln","Severity":"MEDIUM","PkgName":"lodash","InstalledVersion":"4.17.20","FixedVersion":"4.17.21"}]},
+        {"Target":"admin/pom.xml","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-1003","Title":"maven vuln","Severity":"HIGH","PkgName":"org.slf4j:slf4j-api","InstalledVersion":"1.7.0","FixedVersion":"2.0.9"}]},
+        {"Target":"desktop/packages.config","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-1004","Title":"nuget vuln","Severity":"HIGH","PkgName":"Newtonsoft.Json","InstalledVersion":"12.0.0","FixedVersion":"13.0.3"}]}
+    ]}"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    std::fs::write(
+        Path::new(tools.trivy),
+        format!("#!/bin/sh\ncat <<'EOF'\n{report}\nEOF\nexit 0\n"),
+    )
+    .expect("rewrite trivy");
+    // Poetry must never be sent to `uv export --locked`.
+    rewrite_tool(tools.uv, "echo uv-must-not-run >&2; exit 9");
+    let source = inline_source(&[
+        (
+            "services/api/pyproject.toml",
+            "[tool.poetry]\nname = \"api\"\ndependencies = { requests = \"^2\" }\n",
+        ),
+        (
+            "services/api/poetry.lock",
+            "[[package]]\nname = \"requests\"\nversion = \"2.0.0\"\n",
+        ),
+        ("web/bun.lock", "{\"lockfileVersion\":1}\n"),
+        ("admin/pom.xml", "<project/>\n"),
+        ("desktop/packages.config", "<packages/>\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let deps: Vec<_> = result
+        .checks
+        .iter()
+        .filter(|check| check.name == "dependencies")
+        .collect();
+    assert!(!deps.is_empty(), "{result:?}");
+    let trivy_check = deps
+        .iter()
+        .find(|check| {
+            check
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("services/api/poetry.lock"))
+        })
+        .expect("the trivy check names the poetry manifest");
+    assert_eq!(
+        trivy_check.status,
+        coding::runner::result::CheckStatus::Passed
+    );
+    let findings = trivy_check.findings.as_ref().expect("findings");
+    let paths: Vec<&str> = findings
+        .items
+        .iter()
+        .filter_map(|item| item.path.as_deref())
+        .collect();
+    for expected in [
+        "services/api/poetry.lock",
+        "web/bun.lock",
+        "admin/pom.xml",
+        "desktop/packages.config",
+    ] {
+        assert!(paths.contains(&expected), "missing {expected}: {paths:?}");
+    }
+    let reason = trivy_check.reason.as_deref().unwrap_or("");
+    for ecosystem in ["poetry", "bun", "maven", "nuget"] {
+        assert!(reason.contains(ecosystem), "{reason}");
+    }
+    assert!(
+        !result
+            .checks
+            .iter()
+            .any(|check| check.status == coding::runner::result::CheckStatus::Failed),
+        "a poetry tree must not produce a uv failure: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn scan_marks_a_missing_lock_scanner_unavailable_not_crashed() {
+    let work = WorkDir::new("scan-trivy-missing");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    // A path that cannot exist is not on PATH and is not a file: `tool_available` is false.
+    let tools = coding::runner::security::Tools {
+        trivy: "/nonexistent/coding-trivy",
+        ..tools
+    };
+    let source = inline_source(&[("web/bun.lock", "{\"lockfileVersion\":1}\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let deps = result
+        .checks
+        .iter()
+        .find(|check| check.name == "dependencies")
+        .expect("a dependencies check");
+    assert_eq!(
+        deps.status,
+        coding::runner::result::CheckStatus::Unavailable,
+        "{deps:?}"
+    );
+    let reason = deps.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("no vulnerability scanner"), "{reason}");
+    assert!(reason.contains("web/bun.lock"), "{reason}");
+}
+
+#[tokio::test]
+async fn scan_runs_cargo_deny_with_repo_config_and_reports_findings() {
+    let work = WorkDir::new("scan-cargo-deny");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("deny-args");
+    let body = format!(
+        r#"printf '%s\n' "$*" >> '{}'
+echo '{{"type":"diagnostic","fields":{{"code":"unlicensed","severity":"error","message":"license not allowed","labels":[{{"span":"Cargo.toml:1:1"}}],"graphs":[{{"Krate":{{"name":"badcrate","version":"1.2.3"}}}}]}}}}' >&2
+echo '{{"type":"summary","fields":{{"licenses":{{"errors":1}}}}}}' >&2
+exit 1"#,
+        log.display()
+    );
+    let mut tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        r#"echo '{"vulnerabilities":{"found":false,"count":0,"list":[]}}'; exit 0"#,
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    tools.cargo_deny = fake_tool(&dir, "cargo-deny", &body);
+    let source = inline_source(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+        ("Cargo.lock", "version = 4\n"),
+        ("deny.toml", "[licenses]\nallow = [\"MIT\"]\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let deny = result
+        .checks
+        .iter()
+        .find(|check| check.name == "cargo-deny")
+        .expect("a cargo-deny check");
+    assert_eq!(deny.status, coding::runner::result::CheckStatus::Passed);
+    let findings = deny.findings.as_ref().expect("cargo-deny findings");
+    assert_eq!(findings.items[0].id, "unlicensed");
+    assert_eq!(findings.items[0].package.as_deref(), Some("badcrate"));
+    assert_eq!(findings.items[0].path.as_deref(), Some("Cargo.toml"));
+    // argv: global --format json, the repository config, then `check`.
+    let args = std::fs::read_to_string(&log).expect("deny argv log");
+    assert_eq!(
+        args.trim(),
+        "--format json --config deny.toml check",
+        "cargo-deny argv"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one monorepo fixture over four ecosystems.
+async fn analyze_dependency_inventory_recurses_monorepo_and_new_managers() {
+    let work = WorkDir::new("analyze-deps-monorepo");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        (
+            "services/api/poetry.lock",
+            "[[package]]\nname = \"requests\"\nversion = \"2.32.0\"\n",
+        ),
+        (
+            "web/bun.lock",
+            "{\"packages\":{\"react\":[\"react@19.0.0\",\"\",{},\"sha512-x\"]}}",
+        ),
+        (
+            "admin/pom.xml",
+            "<project><dependencies><dependency><groupId>org.slf4j</groupId>\
+             <artifactId>slf4j-api</artifactId><version>2.0.9</version></dependency>\
+             </dependencies></project>",
+        ),
+        (
+            "desktop/packages.config",
+            "<packages><package id=\"Newtonsoft.Json\" version=\"13.0.3\" /></packages>",
+        ),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Dependency]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.status, coding::runner::result::FamilyStatus::Ran);
+    let inventory = family.dependencies.as_ref().expect("inventory");
+    for expected in [
+        "services/api/poetry.lock",
+        "web/bun.lock",
+        "admin/pom.xml",
+        "desktop/packages.config",
+    ] {
+        assert!(
+            inventory.sources.iter().any(|source| source == expected),
+            "missing source {expected}: {:?}",
+            inventory.sources
+        );
+    }
+    assert!(inventory.items.iter().any(|item| {
+        item.name == "requests"
+            && item.version.as_deref() == Some("2.32.0")
+            && item.path == "services/api/poetry.lock"
+    }));
+    assert!(inventory.items.iter().any(|item| {
+        item.name == "react"
+            && item.version.as_deref() == Some("19.0.0")
+            && item.path == "web/bun.lock"
+    }));
+    assert!(inventory.items.iter().any(|item| {
+        item.name == "org.slf4j:slf4j-api"
+            && item.version.as_deref() == Some("2.0.9")
+            && item.path == "admin/pom.xml"
+    }));
+    assert!(inventory.items.iter().any(|item| {
+        item.name == "Newtonsoft.Json"
+            && item.version.as_deref() == Some("13.0.3")
+            && item.path == "desktop/packages.config"
+    }));
+}
+
+#[tokio::test]
+async fn poetry_lock_and_upgrade_return_an_honest_unsupported_reason() {
+    let work = WorkDir::new("poetry-honest");
+    let tools = report_tools(
+        work.source(),
+        "echo uv-must-not-run >&2; exit 9",
+        "echo cargo-must-not-run >&2; exit 9",
+    );
+    let source = inline_source(&[
+        (
+            "pyproject.toml",
+            "[tool.poetry]\nname = \"api\"\ndependencies = { requests = \"^2\" }\n",
+        ),
+        (
+            "poetry.lock",
+            "[[package]]\nname = \"requests\"\nversion = \"2.32.0\"\n",
+        ),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let lock = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Lock, Some(source.clone())),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(lock.status, Status::Unsupported, "{lock:?}");
+    assert!(
+        lock.summary.contains("poetry") && lock.summary.contains("only uv.lock"),
+        "{}",
+        lock.summary
+    );
+
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let upgrade = exec::run_in_with(
+        &tools,
+        &spec(JobKind::DependencyUpgrade, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(upgrade.status, Status::Unsupported, "{upgrade:?}");
+    assert!(upgrade.summary.contains("Poetry"), "{}", upgrade.summary);
+}
+
+#[tokio::test]
 async fn analyze_rust_reports_clippy() {
     let work = WorkDir::new("analyze-rust");
     let report = r#"{"reason":"compiler-message","message":{"level":"warning","code":{"code":"clippy::unwrap_used"},"message":"used unwrap","spans":[{"file_name":"src/lib.rs","line_start":3,"is_primary":true}]}}"#;
@@ -2003,6 +2318,11 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
         cargo: fake_tool(&dir, "cargo-fixture", cargo),
         uv: fake_tool(&dir, "uv", uv),
         cargo_audit: fake_tool(&dir, "cargo-audit", "exit 0"),
+        cargo_deny: fake_tool(
+            &dir,
+            "cargo-deny",
+            "echo '{\"type\":\"summary\",\"fields\":{}}' >&2; exit 0",
+        ),
         pip_audit: fake_tool(&dir, "pip-audit", "exit 0"),
         ruff: fake_tool(&dir, "ruff", "exit 0"),
         semgrep: fake_tool(&dir, "semgrep", "exit 0"),

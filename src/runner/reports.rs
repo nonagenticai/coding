@@ -109,11 +109,14 @@ async fn upgrade_outcome(
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> Outcome {
-    let Some(ecosystem) = Ecosystem::detect(dir) else {
-        return Outcome::Unsupported(format!(
-            "dependency_upgrade has no lookup for this tree: detected {}",
-            describe_tree(dir)
-        ));
+    let ecosystem = match Ecosystem::detect(dir) {
+        Ok(ecosystem) => ecosystem,
+        Err(reason) => {
+            return Outcome::Unsupported(format!(
+                "dependency_upgrade has no lookup for this tree: {reason} ({})",
+                describe_tree(dir)
+            ));
+        }
     };
     match upgrade::outdated(tools, ecosystem, dir, source, target_dir, deadline, cancel).await {
         upgrade::Verdict::Checks(checks) => {

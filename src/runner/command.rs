@@ -88,7 +88,12 @@ const CARGO_SAFE: &[&str] = &[
     "info",
     "locate-project",
     "verify-project",
+    "deny",
 ];
+/// Safe `cargo deny` subcommands; the `check` subcommand additionally accepts only named checks.
+const CARGO_DENY_SUBCOMMANDS: &[&str] = &["check", "init", "fetch", "list", "tree", "fmt"];
+/// The named checks `cargo deny check` may run.
+const CARGO_DENY_CHECKS: &[&str] = &["advisories", "licenses", "bans", "sources", "all"];
 const UV_SAFE: &[&str] = &[
     "lock", "sync", "run", "venv", "add", "remove", "tree", "init", "pip", "build",
 ];
@@ -1186,6 +1191,46 @@ fn validate_cargo(args: &[String]) -> Result<(), String> {
         ));
     }
     reject_option_prefixes("cargo", &args[1..], &["--git", "--config"])?;
+    if sub == "deny" {
+        let rest = &args[1..];
+        let Some(deny_sub) = rest.first() else {
+            return Err(
+                "cargo deny: expected a subcommand such as check, licenses or bans".to_owned(),
+            );
+        };
+        if deny_sub.starts_with('-') {
+            return Err(format!(
+                "cargo deny: expected a subcommand as the first argument, found option \
+                 {deny_sub:?}"
+            ));
+        }
+        if !CARGO_DENY_SUBCOMMANDS.contains(&deny_sub.as_str()) {
+            return Err(format!(
+                "cargo deny: subcommand {deny_sub:?} is not on the allowlist"
+            ));
+        }
+        if deny_sub == "check" {
+            let tail = &rest[1..];
+            let mut index = 0;
+            while index < tail.len() {
+                let arg = &tail[index];
+                if arg.starts_with('-') {
+                    if matches!(arg.as_str(), "--format" | "--log-level") {
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                    continue;
+                }
+                if !CARGO_DENY_CHECKS.contains(&arg.as_str()) {
+                    return Err(format!(
+                        "cargo deny check: argument {arg:?} is not a check name"
+                    ));
+                }
+                index += 1;
+            }
+        }
+    }
     Ok(())
 }
 
