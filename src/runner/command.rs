@@ -229,8 +229,8 @@ pub fn validate_spec(spec: &CommandSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// Shared argv bounds for the command kind and the parity-side allowlist.
-fn validate_argv_bounds(argv: &[String]) -> Result<(), String> {
+/// Shared length bounds for the command kind and the parity-side allowlist.
+fn validate_argv_lengths(argv: &[String]) -> Result<(), String> {
     if argv.is_empty() {
         return Err("command.argv must carry at least the program".to_owned());
     }
@@ -258,6 +258,12 @@ fn validate_argv_bounds(argv: &[String]) -> Result<(), String> {
             "command.argv is {total} bytes, over the {MAX_ARGV_TOTAL_BYTES}-byte total cap"
         ));
     }
+    Ok(())
+}
+
+/// Shared argv bounds for the command kind and the parity-side allowlist.
+fn validate_argv_bounds(argv: &[String]) -> Result<(), String> {
+    validate_argv_lengths(argv)?;
     let program = argv[0].as_str();
     if program.is_empty() || program.contains('/') || program.contains('\\') {
         return Err(format!(
@@ -265,6 +271,30 @@ fn validate_argv_bounds(argv: &[String]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether `program` is an allowlisted relative target binary path:
+/// `target/debug/<bin>` or `target/release/<bin>` with a single normal filename component.
+/// Absolute paths, traversal, nested paths and other directories are refused.
+#[must_use]
+pub fn is_allowed_target_binary(program: &str) -> bool {
+    let mut parts = program.split('/');
+    let (Some("target"), Some(profile), Some(bin), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    matches!(profile, "debug" | "release") && valid_target_bin_name(bin)
+}
+
+fn valid_target_bin_name(bin: &str) -> bool {
+    !bin.is_empty()
+        && bin.len() <= 128
+        && bin != "."
+        && bin != ".."
+        && bin
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
 }
 
 /// Validate a command's argv: bounds, bare allowlisted program and its explicit subcommand/flags.
@@ -315,9 +345,19 @@ pub fn validate_argv(argv: &[String]) -> Result<(), String> {
 ///
 /// A human-readable reason naming the offending element or rule.
 pub fn validate_side_argv(argv: &[String]) -> Result<(), String> {
-    validate_argv_bounds(argv)?;
+    validate_argv_lengths(argv)?;
     let program = argv[0].as_str();
     let tokens = &argv[1..];
+    if is_allowed_target_binary(program) {
+        reject_remote_specs(program, tokens)?;
+        return Ok(());
+    }
+    if program.is_empty() || program.contains('/') || program.contains('\\') {
+        return Err(format!(
+            "argv[0] {program:?} must be a bare program name from the compiled-in allowlist or \
+             a relative target/debug|release binary"
+        ));
+    }
     if matches!(program, "python" | "python3") && python_uvicorn_start(tokens).is_some() {
         return validate_python_uvicorn(program, tokens);
     }

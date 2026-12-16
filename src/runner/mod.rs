@@ -563,6 +563,8 @@ pub fn detect_c_build(dir: &Path) -> Option<CBuild> {
 const C_SOURCE_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx"];
 /// Extensions `google-java-format` covers.
 const JAVA_SOURCE_EXTENSIONS: &[&str] = &["java"];
+/// Extensions static JavaScript/TypeScript test discovery scans.
+const JS_SOURCE_EXTENSIONS: &[&str] = &["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"];
 /// A bound on source files discovered in one tree.
 const SOURCE_MAX_FILES: usize = 2_000;
 
@@ -641,6 +643,13 @@ pub fn c_source_files(dir: &Path) -> Vec<String> {
 #[must_use]
 pub fn java_source_files(dir: &Path) -> Vec<String> {
     source_files(dir, JAVA_SOURCE_EXTENSIONS)
+}
+
+/// JavaScript/TypeScript source files below `dir`, relative and sorted, bounded by the same
+/// file cap as the formatter scans. Static test discovery filters this list; nothing executes.
+#[must_use]
+pub fn js_source_files(dir: &Path) -> Vec<String> {
+    source_files(dir, JS_SOURCE_EXTENSIONS)
 }
 
 // ── JavaScript/TypeScript plans ──
@@ -1214,9 +1223,10 @@ pub fn step_argv_with_race<'a>(
     argv
 }
 
-/// The bounded test-name discovery plan for a `(profile, toolchain)` pair, when one exists.
-/// `None` means the profile has no bounded lister (JavaScript, Java, or a Makefile-only C tree)
-/// and the runner answers `unsupported` with that reason rather than guessing.
+/// The bounded command test-name discovery plan for a `(profile, toolchain)` pair, when one
+/// exists. `None` means the profile has no command lister here: JavaScript and Java are listed
+/// statically from their conventions in [`discovery`], and a Makefile-only C tree has no lister,
+/// so that case answers `unsupported` with the reason rather than guessing.
 #[must_use]
 pub fn test_list_plan(profile: Profile, _js: JsManager, c: CBuild) -> Option<&'static [Planned]> {
     Some(match profile {
@@ -1961,7 +1971,7 @@ mod tests {
     }
 
     #[test]
-    fn test_list_plans_exist_only_for_profiles_with_listers() {
+    fn test_list_plans_exist_only_for_profiles_with_command_listers() {
         assert!(test_list_plan(Profile::Rust, JsManager::Npm, CBuild::Cmake).is_some());
         assert!(test_list_plan(Profile::Python, JsManager::Npm, CBuild::Cmake).is_some());
         assert!(test_list_plan(Profile::Go, JsManager::Npm, CBuild::Cmake).is_some());

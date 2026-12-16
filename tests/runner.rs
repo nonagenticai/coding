@@ -106,29 +106,87 @@ async fn a_kind_without_a_plan_is_unsupported() {
 }
 
 #[tokio::test]
-async fn list_tests_for_js_is_an_honest_unsupported_result() {
+async fn list_tests_for_js_lists_test_files_statically() {
     let work = WorkDir::new("list-tests-js");
-    let source = Source::Inline {
-        files: vec![InlineFile {
-            path: "package.json".to_owned(),
-            text: "{\"name\": \"demo\", \"scripts\": {\"test\": \"bun test\"}}\n".to_owned(),
-        }],
-    };
+    let source = inline_source(&[
+        ("package.json", "{\"name\": \"demo\"}\n"),
+        ("src/app.test.ts", "test('adds', () => {});\n"),
+        ("src/util.spec.js", "it('works', () => {});\n"),
+        ("src/__tests__/api.ts", "export const x = 1;\n"),
+        (
+            "src/app.ts",
+            "export const add = (a: number, b: number) => a + b;\n",
+        ),
+        ("src/types.d.ts", "declare const x: number;\n"),
+        (
+            "node_modules/pkg/bad.test.js",
+            "test('ignored', () => {});\n",
+        ),
+    ]);
     let mut spec = spec(JobKind::Test, Some(source));
     spec.input.profile = Profile::Js;
     spec.input.options.list_tests = true;
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in(&spec, &mut cancel, work.source()).await;
-    assert_eq!(result.status, Status::Unsupported, "{result:?}");
-    let report = result.list_tests.as_ref().expect("list_tests report");
-    assert_eq!(report.names.len(), 0);
-    assert!(
-        report
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("no bounded lister")),
-        "{report:?}"
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.list_tests.expect("js list report");
+    assert_eq!(report.check, "js static test discovery");
+    assert_eq!(
+        report.names,
+        [
+            "src/__tests__/api.ts",
+            "src/app.test.ts",
+            "src/util.spec.js",
+        ]
     );
+    assert_eq!(report.count, 3);
+    assert!(report.reason.is_none());
+}
+
+#[tokio::test]
+async fn list_tests_for_java_lists_junit_classes_and_methods_statically() {
+    let work = WorkDir::new("list-tests-java");
+    let test_file = "package com.example;\n\nimport org.junit.jupiter.api.Test;\n\n\
+                     class CalcTest {\n    @Test\n    void adds() {\n    }\n\n    \
+                     @Test\n    void subtracts() {}\n}\n";
+    let source = inline_source(&[
+        ("pom.xml", "<project/>\n"),
+        (
+            "src/main/java/com/example/App.java",
+            "package com.example;\nclass App {}\n",
+        ),
+        ("src/test/java/com/example/CalcTest.java", test_file),
+        (
+            "src/test/java/com/example/CalcIT.java",
+            "package com.example;\nclass CalcIT {}\n",
+        ),
+        (
+            "src/test/java/com/example/Helper.java",
+            "package com.example;\nclass Helper {}\n",
+        ),
+        (
+            "module/src/test/java/com/example/ModuleTests.java",
+            "class ModuleTests {}\n",
+        ),
+    ]);
+    let mut spec = spec(JobKind::Test, Some(source));
+    spec.input.profile = Profile::Java;
+    spec.input.options.list_tests = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.list_tests.expect("java list report");
+    assert_eq!(report.check, "java static test discovery");
+    assert_eq!(
+        report.names,
+        [
+            "ModuleTests",
+            "com.example.CalcIT",
+            "com.example.CalcTest.adds",
+            "com.example.CalcTest.subtracts",
+        ]
+    );
+    assert_eq!(report.count, 4);
 }
 
 #[tokio::test]
@@ -731,6 +789,10 @@ fn parity_spec(target: &str, routes: &[(&str, &str)]) -> coding::domain::ParityS
             .collect(),
         schema: None,
         behaviour: None,
+        path_prefix_map: BTreeMap::new(),
+        ignore_routes: Vec::new(),
+        auth: coding::domain::ParityAuthMode::Ignore,
+        document_paths: BTreeMap::new(),
     }
 }
 
@@ -826,6 +888,7 @@ fn cli_side(start: &[&str]) -> coding::domain::ParityBehaviourSide {
         health: None,
         env: BTreeMap::new(),
         headers: BTreeMap::new(),
+        route_map: BTreeMap::new(),
     }
 }
 
@@ -838,6 +901,7 @@ fn http_side(start: &[&str]) -> coding::domain::ParityBehaviourSide {
         health: None,
         env: BTreeMap::new(),
         headers: BTreeMap::new(),
+        route_map: BTreeMap::new(),
     }
 }
 
@@ -877,7 +941,16 @@ fn behaviour_parity(
             ignore_paths: Vec::new(),
             compare_stderr: false,
             sides,
+            route_map: BTreeMap::new(),
+            upstream_stubs: Vec::new(),
+            record: false,
+            startup_timeout: coding::domain::DEFAULT_PARITY_STARTUP_TIMEOUT,
+            migrate_timeout: coding::domain::DEFAULT_PARITY_MIGRATE_TIMEOUT,
         }),
+        path_prefix_map: BTreeMap::new(),
+        ignore_routes: Vec::new(),
+        auth: coding::domain::ParityAuthMode::Ignore,
+        document_paths: BTreeMap::new(),
     }
 }
 
@@ -1126,7 +1199,16 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever(
             ignore_paths: vec!["/port".to_owned()],
             compare_stderr: false,
             sides,
+            route_map: BTreeMap::new(),
+            upstream_stubs: Vec::new(),
+            record: false,
+            startup_timeout: coding::domain::DEFAULT_PARITY_STARTUP_TIMEOUT,
+            migrate_timeout: coding::domain::DEFAULT_PARITY_MIGRATE_TIMEOUT,
         }),
+        path_prefix_map: BTreeMap::new(),
+        ignore_routes: Vec::new(),
+        auth: coding::domain::ParityAuthMode::Ignore,
+        document_paths: BTreeMap::new(),
     });
 
     let result = exec::run_in(&runner_spec, &mut cancel, work.source()).await;
@@ -1149,6 +1231,10 @@ fn schema_parity() -> coding::domain::ParitySpec {
         routes: Vec::new(),
         schema: None,
         behaviour: None,
+        path_prefix_map: BTreeMap::new(),
+        ignore_routes: Vec::new(),
+        auth: coding::domain::ParityAuthMode::Ignore,
+        document_paths: BTreeMap::new(),
     }
 }
 

@@ -12,6 +12,7 @@ pub struct ProfileCapability {
     pub markers: &'static [&'static str],
     pub job_kinds: &'static [&'static str],
     pub tools: &'static [&'static str],
+    /// Test types the profile's configured commands and discovery conventions cover.
     pub test_types: &'static [&'static str],
     /// Whether `input.options.coverage` is executed for this profile's `test` jobs.
     pub coverage: bool,
@@ -52,6 +53,9 @@ pub struct RunnerCapabilities {
     pub coverage: bool,
     pub list_tests: bool,
     pub race: bool,
+    /// Whether `repo_file` accepts a branch or tag ref as well as a full commit, resolving it to
+    /// its commit before reading the file.
+    pub repo_file_refs: bool,
 }
 
 /// One accepted job kind and where it executes.
@@ -84,7 +88,7 @@ const PROFILES: &[ProfileCapability] = &[
             "cargo nextest",
             "cargo test --doc",
         ],
-        test_types: &["unit", "doc"],
+        test_types: &["unit", "integration", "doc"],
         coverage: true,
         coverage_formats: &["lcov", "llvm-cov-json"],
         test_discovery: true,
@@ -102,7 +106,7 @@ const PROFILES: &[ProfileCapability] = &[
             "ty check",
             "pytest",
         ],
-        test_types: &["unit"],
+        test_types: &["unit", "integration", "e2e"],
         coverage: true,
         coverage_formats: &["pytest-json"],
         test_discovery: true,
@@ -118,18 +122,18 @@ const PROFILES: &[ProfileCapability] = &[
             "<pm> test",
             "<pm> run build",
         ],
-        test_types: &["unit"],
+        test_types: &["unit", "integration", "e2e"],
         coverage: true,
         coverage_formats: &["lcov", "istanbul-json"],
-        test_discovery: false,
-        list_tests: false,
+        test_discovery: true,
+        list_tests: true,
     },
     ProfileCapability {
         name: "go",
         markers: &["go.mod"],
         job_kinds: &["test", "lint", "build", "check", "format", "lock"],
         tools: &["gofmt", "go vet", "go build", "go test -json"],
-        test_types: &["unit"],
+        test_types: &["unit", "integration"],
         coverage: true,
         coverage_formats: &["go-coverprofile"],
         test_discovery: true,
@@ -140,7 +144,7 @@ const PROFILES: &[ProfileCapability] = &[
         markers: &["CMakeLists.txt", "Makefile"],
         job_kinds: &["test", "lint", "build", "check", "format"],
         tools: &["clang-format", "cmake", "ctest", "make"],
-        test_types: &["unit"],
+        test_types: &["unit", "integration"],
         coverage: true,
         coverage_formats: &["cobertura-xml"],
         test_discovery: true,
@@ -151,18 +155,18 @@ const PROFILES: &[ProfileCapability] = &[
         markers: &["pom.xml", "build.gradle", "build.gradle.kts"],
         job_kinds: &["test", "lint", "build", "check", "format"],
         tools: &["google-java-format", "mvn", "gradle"],
-        test_types: &["unit"],
+        test_types: &["unit", "integration"],
         coverage: true,
         coverage_formats: &["jacoco-xml"],
-        test_discovery: false,
-        list_tests: false,
+        test_discovery: true,
+        list_tests: true,
     },
     ProfileCapability {
         name: "csharp",
         markers: &[".sln", ".csproj"],
         job_kinds: &["test", "lint", "build", "check", "format"],
         tools: &["dotnet format", "dotnet build", "dotnet test"],
-        test_types: &["unit"],
+        test_types: &["unit", "integration"],
         coverage: true,
         coverage_formats: &["cobertura-xml"],
         test_discovery: true,
@@ -305,6 +309,7 @@ const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
     coverage: true,
     list_tests: true,
     race: true,
+    repo_file_refs: true,
 };
 const SCHEMAS: &[&str] = &[
     "coding.graph/1",
@@ -398,7 +403,8 @@ mod tests {
             .find(|profile| profile.name == "js")
             .expect("js profile");
         assert!(js.coverage);
-        assert!(!js.test_discovery, "js has no bounded lister");
+        assert!(js.test_discovery && js.list_tests, "js static lister");
+        assert_eq!(js.test_types, &["unit", "integration", "e2e"]);
         let java = doc
             .profiles
             .iter()
@@ -406,7 +412,8 @@ mod tests {
             .expect("java profile");
         assert!(java.coverage);
         assert_eq!(java.coverage_formats, &["jacoco-xml"]);
-        assert!(!java.test_discovery, "java has no bounded lister");
+        assert!(java.test_discovery && java.list_tests, "java static lister");
+        assert_eq!(java.test_types, &["unit", "integration"]);
         assert!(java.job_kinds.contains(&"format"));
         assert!(!java.job_kinds.contains(&"lock"));
         let csharp = doc
@@ -431,7 +438,11 @@ mod tests {
         assert!(doc.runner_capabilities.coverage);
         assert!(doc.runner_capabilities.list_tests);
         assert!(doc.runner_capabilities.race);
+        assert!(doc.runner_capabilities.repo_file_refs);
         assert!(doc.runner_capabilities.java);
         assert!(doc.runner_capabilities.csharp);
+        assert!(rust.test_types.contains(&"unit"));
+        assert!(rust.test_types.contains(&"integration"));
+        assert!(rust.test_types.contains(&"doc"));
     }
 }

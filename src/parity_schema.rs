@@ -36,7 +36,23 @@ const MAX_VALUE_TEXT: usize = 512;
 /// The whole structured report stays well inside the result-line budget.
 const MAX_REPORT_BYTES: usize = 96 * 1024;
 
-/// A normalized database snapshot: tables, enums and sequences keyed by `schema.name`.
+/// Migration bookkeeping tables ignored on every side unless the caller needs them.
+const DEFAULT_IGNORED_TABLES: &[&str] = &["alembic_version", "_sqlx_migrations"];
+
+/// Object kinds an ignore entry may name with a `kind:` prefix.
+const IGNORABLE_KINDS: &[&str] = &[
+    "table",
+    "enum",
+    "sequence",
+    "view",
+    "function",
+    "trigger",
+    "policy",
+    "extension",
+];
+
+/// A normalized database snapshot: tables, enums, sequences, views, functions, triggers,
+/// policies and extensions keyed by their normalized identity.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaSnapshot {
     /// Tables and their columns, constraints and indexes.
@@ -45,6 +61,16 @@ pub struct SchemaSnapshot {
     pub enums: BTreeMap<String, EnumSnapshot>,
     /// Sequences and their type/start/increment.
     pub sequences: BTreeMap<String, SequenceSnapshot>,
+    /// Views and materialized views keyed by `schema.name`.
+    pub views: BTreeMap<String, ViewSnapshot>,
+    /// Functions and procedures keyed by `schema.name(identity-arguments)`.
+    pub functions: BTreeMap<String, FunctionSnapshot>,
+    /// Triggers keyed by `schema.table.trigger`.
+    pub triggers: BTreeMap<String, TriggerSnapshot>,
+    /// Row-level security policies keyed by `schema.table.policy`.
+    pub policies: BTreeMap<String, PolicySnapshot>,
+    /// Installed extensions keyed by extension name.
+    pub extensions: BTreeMap<String, ExtensionSnapshot>,
 }
 
 /// One table's comparable shape.
@@ -60,6 +86,9 @@ pub struct TableSnapshot {
     pub unique_constraints: Vec<UniqueConstraintSnapshot>,
     /// Check constraints sorted by definition (names are not compared).
     pub check_constraints: Vec<CheckConstraintSnapshot>,
+    /// Exclusion constraints sorted by definition (names are not compared).
+    #[serde(default)]
+    pub exclusion_constraints: Vec<ExclusionConstraintSnapshot>,
     /// Non-constraint indexes sorted by definition (names are not compared).
     pub indexes: Vec<IndexSnapshot>,
 }
@@ -112,12 +141,54 @@ pub struct EnumSnapshot {
     pub labels: Vec<String>,
 }
 
+/// One exclusion constraint, by normalized definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExclusionConstraintSnapshot {
+    pub definition: String,
+}
+
 /// One sequence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SequenceSnapshot {
     pub data_type: String,
     pub start: i64,
     pub increment: i64,
+}
+
+/// One view or materialized view, by normalized definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewSnapshot {
+    pub materialized: bool,
+    pub definition: String,
+}
+
+/// One function or procedure, by normalized definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionSnapshot {
+    pub definition: String,
+}
+
+/// One trigger, by normalized definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerSnapshot {
+    pub definition: String,
+}
+
+/// One row-level security policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicySnapshot {
+    pub command: String,
+    pub permissive: bool,
+    pub roles: Vec<String>,
+    pub using: Option<String>,
+    pub with_check: Option<String>,
+}
+
+/// One installed extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionSnapshot {
+    pub schema: String,
+    pub version: String,
 }
 
 /// One value quoted in a difference, capped.
@@ -152,7 +223,7 @@ pub enum ObjectStatus {
 /// One object in the bounded report.
 #[derive(Debug, Clone, Serialize)]
 pub struct ObjectReport {
-    /// `table`, `enum` or `sequence`.
+    /// `table`, `enum`, `sequence`, `view`, `function`, `trigger`, `policy` or `extension`.
     pub kind: String,
     /// Normalized `schema.name`.
     pub name: String,
@@ -181,6 +252,7 @@ pub struct Counts {
 
 /// The structured result of one `parity_schema` job.
 #[derive(Debug, Clone, Serialize)]
+#[allow(clippy::struct_excessive_bools)] // reason: computed/equal/vacuous/truncated are independent verdict flags.
 pub struct Report {
     /// Whether the comparison actually computed a diff.
     pub computed: bool,
@@ -191,8 +263,12 @@ pub struct Report {
     pub target: String,
     /// Every source name in the job, in order.
     pub sources: Vec<String>,
-    /// True only when computed and every kind of difference is zero.
+    /// True only when computed, non-vacuous and every kind of difference is zero.
     pub equal: bool,
+    /// True when no object at all was compared because every side was empty after ignores.
+    pub vacuous: bool,
+    /// The sources whose normalized snapshot carried no comparable objects, in source order.
+    pub vacuous_sources: Vec<String>,
     /// Counts over the whole comparison.
     pub counts: Counts,
     /// One entry per object, bounded while keeping the counts exact.
@@ -257,7 +333,7 @@ pub struct Side {
 }
 
 enum SideSnapshot {
-    Ok(SchemaSnapshot),
+    Ok(Box<SchemaSnapshot>),
     Unavailable(String),
     Stopped(Status, String),
 }
@@ -351,7 +427,7 @@ pub async fn execute(
             .map_or(&[][..], Vec::as_slice);
         match snapshot_side(side, work_dir, index, deadline, cancel).await {
             SideSnapshot::Ok(raw) => {
-                snapshots.insert(side.name.clone(), normalize_snapshot(raw, mapping, ignore));
+                snapshots.insert(side.name.clone(), normalize_snapshot(*raw, mapping, ignore));
             }
             SideSnapshot::Unavailable(reason) => {
                 errors.push(format!("source {:?}: {reason}", side.name));
@@ -471,6 +547,8 @@ fn finish_uncomputed(
             target: target.to_owned(),
             sources: sources.to_vec(),
             equal: false,
+            vacuous: false,
+            vacuous_sources: Vec::new(),
             counts: Counts::default(),
             objects: Vec::new(),
             errors,
@@ -527,7 +605,7 @@ async fn snapshot_side(
         );
     }
     match introspect(&dsn).await {
-        Ok(snapshot) => SideSnapshot::Ok(snapshot),
+        Ok(snapshot) => SideSnapshot::Ok(Box::new(snapshot)),
         Err(error) => SideSnapshot::Unavailable(format!("catalog introspection failed: {error}")),
     }
 }
@@ -895,6 +973,27 @@ async fn introspect_pool(pool: &sqlx::PgPool) -> Result<SchemaSnapshot, String> 
         }
     }
 
+    let exclusions_sql = format!(
+        "SELECT n.nspname::text, c.relname::text, pg_get_constraintdef(con.oid, true)::text \
+         FROM pg_constraint con \
+         JOIN pg_class c ON c.oid = con.conrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE con.contype = 'x' AND {SYSTEM_SCHEMA_FILTER} \
+         ORDER BY n.nspname, c.relname, con.conname"
+    );
+    let exclusions: Vec<(String, String, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(exclusions_sql.as_str()))
+            .fetch_all(pool)
+            .await
+            .map_err(|error| format!("exclusion constraints: {error}"))?;
+    for (schema, table, definition) in exclusions {
+        if let Some(table_snapshot) = snapshot.tables.get_mut(&format!("{schema}.{table}")) {
+            table_snapshot
+                .exclusion_constraints
+                .push(ExclusionConstraintSnapshot { definition });
+        }
+    }
+
     let index_meta_sql = format!(
         "SELECT i.indexrelid::bigint, n.nspname::text, c.relname::text, i.indisunique, \
                 i.indnullsnotdistinct, am.amname::text, \
@@ -1002,12 +1101,144 @@ async fn introspect_pool(pool: &sqlx::PgPool) -> Result<SchemaSnapshot, String> 
         );
     }
 
+    let views_sql = format!(
+        "SELECT n.nspname::text, c.relname::text, c.relkind::text, \
+                pg_get_viewdef(c.oid, true)::text \
+         FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind IN ('v','m') AND {SYSTEM_SCHEMA_FILTER} \
+           AND NOT EXISTS (SELECT 1 FROM pg_depend d \
+                           WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid \
+                             AND d.deptype = 'e') \
+         ORDER BY n.nspname, c.relname"
+    );
+    let views: Vec<(String, String, String, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(views_sql.as_str()))
+            .fetch_all(pool)
+            .await
+            .map_err(|error| format!("views: {error}"))?;
+    for (schema, name, relkind, definition) in views {
+        snapshot.views.insert(
+            format!("{schema}.{name}"),
+            ViewSnapshot {
+                materialized: relkind == "m",
+                definition,
+            },
+        );
+    }
+
+    let functions_sql = format!(
+        "SELECT n.nspname::text, p.proname::text, \
+                pg_get_function_identity_arguments(p.oid)::text, \
+                pg_get_functiondef(p.oid)::text \
+         FROM pg_proc p \
+         JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE p.prokind IN ('f','p') AND {SYSTEM_SCHEMA_FILTER} \
+           AND NOT EXISTS (SELECT 1 FROM pg_depend d \
+                           WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid \
+                             AND d.deptype = 'e') \
+         ORDER BY n.nspname, p.proname, pg_get_function_identity_arguments(p.oid)"
+    );
+    let functions: Vec<(String, String, String, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(functions_sql.as_str()))
+            .fetch_all(pool)
+            .await
+            .map_err(|error| format!("functions: {error}"))?;
+    for (schema, name, arguments, definition) in functions {
+        snapshot.functions.insert(
+            format!("{schema}.{name}({arguments})"),
+            FunctionSnapshot { definition },
+        );
+    }
+
+    let triggers_sql = format!(
+        "SELECT n.nspname::text, c.relname::text, t.tgname::text, \
+                pg_get_triggerdef(t.oid, true)::text \
+         FROM pg_trigger t \
+         JOIN pg_class c ON c.oid = t.tgrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE NOT t.tgisinternal AND {SYSTEM_SCHEMA_FILTER} \
+         ORDER BY n.nspname, c.relname, t.tgname"
+    );
+    let triggers: Vec<(String, String, String, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(triggers_sql.as_str()))
+            .fetch_all(pool)
+            .await
+            .map_err(|error| format!("triggers: {error}"))?;
+    for (schema, table, name, definition) in triggers {
+        snapshot.triggers.insert(
+            format!("{schema}.{table}.{name}"),
+            TriggerSnapshot { definition },
+        );
+    }
+
+    let policies_sql = format!(
+        "SELECT n.nspname::text, c.relname::text, p.polname::text, p.polcmd::text, \
+                p.polpermissive, pg_get_expr(p.polqual, p.polrelid)::text, \
+                pg_get_expr(p.polwithcheck, p.polrelid)::text, \
+                ARRAY(SELECT CASE WHEN r.role_oid = 0::oid THEN 'public' \
+                                  ELSE pg_get_userbyid(r.role_oid)::text END \
+                      FROM unnest(p.polroles) AS r(role_oid))::text[] \
+         FROM pg_policy p \
+         JOIN pg_class c ON c.oid = p.polrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE {SYSTEM_SCHEMA_FILTER} \
+         ORDER BY n.nspname, c.relname, p.polname"
+    );
+    let policies: Vec<(
+        String,
+        String,
+        String,
+        String,
+        bool,
+        Option<String>,
+        Option<String>,
+        Vec<String>,
+    )> = sqlx::query_as(sqlx::AssertSqlSafe(policies_sql.as_str()))
+        .fetch_all(pool)
+        .await
+        .map_err(|error| format!("policies: {error}"))?;
+    for (schema, table, name, command, permissive, using, with_check, mut roles) in policies {
+        roles.sort();
+        snapshot.policies.insert(
+            format!("{schema}.{table}.{name}"),
+            PolicySnapshot {
+                command: policy_command(&command),
+                permissive,
+                roles,
+                using,
+                with_check,
+            },
+        );
+    }
+
+    let extensions_sql = format!(
+        "SELECT e.extname::text, e.extversion::text, n.nspname::text \
+         FROM pg_extension e \
+         JOIN pg_namespace n ON n.oid = e.extnamespace \
+         WHERE {SYSTEM_SCHEMA_FILTER} \
+         ORDER BY e.extname"
+    );
+    let extensions: Vec<(String, String, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(extensions_sql.as_str()))
+            .fetch_all(pool)
+            .await
+            .map_err(|error| format!("extensions: {error}"))?;
+    for (name, version, schema) in extensions {
+        snapshot
+            .extensions
+            .insert(name, ExtensionSnapshot { schema, version });
+    }
+
     for table in snapshot.tables.values_mut() {
         table
             .unique_constraints
             .sort_by(|left, right| left.columns.cmp(&right.columns));
         table
             .check_constraints
+            .sort_by(|left, right| left.definition.cmp(&right.definition));
+        table
+            .exclusion_constraints
             .sort_by(|left, right| left.definition.cmp(&right.definition));
         table.foreign_keys.sort_by(|left, right| {
             (
@@ -1042,6 +1273,9 @@ async fn introspect_pool(pool: &sqlx::PgPool) -> Result<SchemaSnapshot, String> 
                 ))
         });
     }
+    for policy in snapshot.policies.values_mut() {
+        policy.roles.sort();
+    }
 
     Ok(snapshot)
 }
@@ -1057,11 +1291,51 @@ fn action_name(code: &str) -> String {
     }
 }
 
+fn policy_command(code: &str) -> String {
+    match code {
+        "r" => "SELECT",
+        "a" => "INSERT",
+        "w" => "UPDATE",
+        "d" => "DELETE",
+        "*" => "ALL",
+        other => other,
+    }
+    .to_owned()
+}
+
 fn normalize_schema(schema: &str, mapping: Option<&ParitySchemaMapping>) -> String {
-    match mapping.and_then(|mapping| mapping.schema.as_deref()) {
+    let Some(mapping) = mapping else {
+        return schema.to_owned();
+    };
+    if let Some(mapped) = mapping.schemas.get(schema) {
+        return mapped.clone();
+    }
+    match mapping.schema.as_deref() {
         Some(from) if from == schema => "public".to_owned(),
         _ => schema.to_owned(),
     }
+}
+
+/// The source's table-name prefixes, longest first: the legacy single `table_prefix` plus any
+/// additive `table_prefixes`.
+fn effective_prefixes(mapping: Option<&ParitySchemaMapping>) -> Vec<&str> {
+    let Some(mapping) = mapping else {
+        return Vec::new();
+    };
+    let mut prefixes: Vec<&str> = Vec::new();
+    if let Some(prefix) = mapping.table_prefix.as_deref()
+        && !prefix.is_empty()
+    {
+        prefixes.push(prefix);
+    }
+    for prefix in &mapping.table_prefixes {
+        if !prefix.is_empty() {
+            prefixes.push(prefix.as_str());
+        }
+    }
+    prefixes.sort_by_key(|prefix| (std::cmp::Reverse(prefix.len()), *prefix));
+    prefixes.dedup();
+    prefixes
 }
 
 fn normalize_table_name(
@@ -1070,27 +1344,38 @@ fn normalize_table_name(
     mapping: Option<&ParitySchemaMapping>,
 ) -> (String, String) {
     let out_schema = normalize_schema(schema, mapping);
-    let out_name = match mapping.and_then(|mapping| mapping.table_prefix.as_deref()) {
-        Some(prefix) if !prefix.is_empty() => name.strip_prefix(prefix).unwrap_or(name).to_owned(),
-        _ => name.to_owned(),
-    };
+    let out_name = effective_prefixes(mapping)
+        .into_iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name)
+        .to_owned();
     (out_schema, out_name)
 }
 
 fn normalize_text(text: &str, mapping: Option<&ParitySchemaMapping>) -> String {
+    let Some(mapping) = mapping else {
+        return text.to_owned();
+    };
+    let mut renames: Vec<(&str, &str)> = mapping
+        .schemas
+        .iter()
+        .filter(|(from, to)| from.as_str() != to.as_str())
+        .map(|(from, to)| (from.as_str(), to.as_str()))
+        .collect();
+    if let Some(from) = mapping.schema.as_deref()
+        && !from.is_empty()
+        && from != "public"
+        && !mapping.schemas.contains_key(from)
+    {
+        renames.push((from, "public"));
+    }
+    renames.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
     let mut out = text.to_owned();
-    if let Some(mapping) = mapping {
-        if let Some(from) = mapping.schema.as_deref()
-            && !from.is_empty()
-            && from != "public"
-        {
-            out = out.replace(&format!("{from}."), "public.");
-        }
-        if let Some(prefix) = mapping.table_prefix.as_deref()
-            && !prefix.is_empty()
-        {
-            out = out.replace(prefix, "");
-        }
+    for (from, to) in renames {
+        out = out.replace(&format!("{from}."), &format!("{to}."));
+    }
+    for prefix in effective_prefixes(Some(mapping)) {
+        out = out.replace(prefix, "");
     }
     out
 }
@@ -1103,16 +1388,21 @@ fn matches_ignore(
     name: &str,
     ignore: &[String],
 ) -> bool {
+    if kind == "table"
+        && (DEFAULT_IGNORED_TABLES.contains(&raw_name) || DEFAULT_IGNORED_TABLES.contains(&name))
+    {
+        return true;
+    }
     if ignore.is_empty() {
         return false;
     }
     let raw_qualified = format!("{raw_schema}.{raw_name}");
     let qualified = format!("{schema}.{name}");
+    let raw_tail = raw_name.rsplit('.').next().unwrap_or(raw_name);
+    let tail = name.rsplit('.').next().unwrap_or(name);
     ignore.iter().any(|entry| {
         let (entry_kind, pattern) = match entry.split_once(':') {
-            Some((prefix, rest)) if matches!(prefix, "table" | "enum" | "sequence") => {
-                (Some(prefix), rest)
-            }
+            Some((prefix, rest)) if IGNORABLE_KINDS.contains(&prefix) => (Some(prefix), rest),
             _ => (None, entry.as_str()),
         };
         if let Some(entry_kind) = entry_kind
@@ -1120,10 +1410,16 @@ fn matches_ignore(
         {
             return false;
         }
-        pattern == qualified || pattern == raw_qualified || pattern == name || pattern == raw_name
+        pattern == qualified
+            || pattern == raw_qualified
+            || pattern == name
+            || pattern == raw_name
+            || pattern == tail
+            || pattern == raw_tail
     })
 }
 
+#[allow(clippy::too_many_lines)] // reason: one linear pass over each object kind.
 fn normalize_snapshot(
     raw: SchemaSnapshot,
     mapping: Option<&ParitySchemaMapping>,
@@ -1170,6 +1466,13 @@ fn normalize_snapshot(
                     definition: normalize_text(&check.definition, mapping),
                 })
                 .collect(),
+            exclusion_constraints: table
+                .exclusion_constraints
+                .into_iter()
+                .map(|constraint| ExclusionConstraintSnapshot {
+                    definition: normalize_text(&constraint.definition, mapping),
+                })
+                .collect(),
             indexes: table
                 .indexes
                 .into_iter()
@@ -1189,6 +1492,9 @@ fn normalize_snapshot(
             .sort_by(|left, right| left.columns.cmp(&right.columns));
         normalized_table
             .check_constraints
+            .sort_by(|left, right| left.definition.cmp(&right.definition));
+        normalized_table
+            .exclusion_constraints
             .sort_by(|left, right| left.definition.cmp(&right.definition));
         snapshot
             .tables
@@ -1218,6 +1524,115 @@ fn normalize_snapshot(
             .sequences
             .insert(format!("{schema}.{name}"), sequence);
     }
+    for (key, view) in raw.views {
+        let Some((raw_schema, raw_name)) = key.split_once('.') else {
+            continue;
+        };
+        let (schema, name) = normalize_table_name(raw_schema, raw_name, mapping);
+        if matches_ignore("view", raw_schema, raw_name, &schema, &name, ignore) {
+            continue;
+        }
+        snapshot.views.insert(
+            format!("{schema}.{name}"),
+            ViewSnapshot {
+                materialized: view.materialized,
+                definition: normalize_text(&view.definition, mapping),
+            },
+        );
+    }
+    for (key, function) in raw.functions {
+        let Some((raw_schema, rest)) = key.split_once('.') else {
+            continue;
+        };
+        let Some((raw_name, arguments)) = rest.split_once('(') else {
+            continue;
+        };
+        let Some(arguments) = arguments.strip_suffix(')') else {
+            continue;
+        };
+        let (schema, name) = normalize_table_name(raw_schema, raw_name, mapping);
+        if matches_ignore("function", raw_schema, raw_name, &schema, &name, ignore) {
+            continue;
+        }
+        snapshot.functions.insert(
+            format!("{schema}.{name}({})", normalize_text(arguments, mapping)),
+            FunctionSnapshot {
+                definition: normalize_text(&function.definition, mapping),
+            },
+        );
+    }
+    for (key, trigger) in raw.triggers {
+        let Some((raw_schema, rest)) = key.split_once('.') else {
+            continue;
+        };
+        let Some((raw_table, raw_trigger)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        let (schema, table) = normalize_table_name(raw_schema, raw_table, mapping);
+        let raw_name = format!("{raw_table}.{raw_trigger}");
+        let name = format!("{table}.{raw_trigger}");
+        if matches_ignore("trigger", raw_schema, &raw_name, &schema, &name, ignore) {
+            continue;
+        }
+        snapshot.triggers.insert(
+            format!("{schema}.{name}"),
+            TriggerSnapshot {
+                definition: normalize_text(&trigger.definition, mapping),
+            },
+        );
+    }
+    for (key, policy) in raw.policies {
+        let Some((raw_schema, rest)) = key.split_once('.') else {
+            continue;
+        };
+        let Some((raw_table, raw_policy)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        let (schema, table) = normalize_table_name(raw_schema, raw_table, mapping);
+        let raw_name = format!("{raw_table}.{raw_policy}");
+        let name = format!("{table}.{raw_policy}");
+        if matches_ignore("policy", raw_schema, &raw_name, &schema, &name, ignore) {
+            continue;
+        }
+        let mut roles: Vec<String> = policy
+            .roles
+            .into_iter()
+            .map(|role| normalize_text(&role, mapping))
+            .collect();
+        roles.sort();
+        snapshot.policies.insert(
+            format!("{schema}.{name}"),
+            PolicySnapshot {
+                command: policy.command,
+                permissive: policy.permissive,
+                roles,
+                using: policy.using.map(|value| normalize_text(&value, mapping)),
+                with_check: policy
+                    .with_check
+                    .map(|value| normalize_text(&value, mapping)),
+            },
+        );
+    }
+    for (name, extension) in raw.extensions {
+        let schema = normalize_schema(&extension.schema, mapping);
+        if matches_ignore(
+            "extension",
+            &extension.schema,
+            &name,
+            &schema,
+            &name,
+            ignore,
+        ) {
+            continue;
+        }
+        snapshot.extensions.insert(
+            name,
+            ExtensionSnapshot {
+                schema,
+                version: extension.version,
+            },
+        );
+    }
     snapshot
 }
 
@@ -1226,6 +1641,12 @@ impl Report {
         let counts = self.counts;
         if self.equal {
             format!("schema equal: {} objects compared", counts.objects)
+        } else if self.vacuous {
+            format!(
+                "schema comparison vacuous: no objects compared; sources with no comparable \
+                 objects: {}",
+                self.vacuous_sources.join(", ")
+            )
         } else {
             format!(
                 "schema differs: {} of {} objects differ, {} missing, {} target-only",
@@ -1235,6 +1656,12 @@ impl Report {
     }
 
     fn summary_lines(&self) -> String {
+        if self.vacuous {
+            return format!(
+                "vacuous comparison: no objects compared; sources with no comparable objects: {}",
+                self.vacuous_sources.join(", ")
+            );
+        }
         let mut lines = Vec::new();
         for object in &self.objects {
             match object.status {
@@ -1300,6 +1727,7 @@ fn quote(value: Option<&Value>) -> String {
 
 /// Compare the target snapshot against the union of origin snapshots. Pure.
 #[must_use]
+#[allow(clippy::too_many_lines)] // reason: one comparison per snapshot kind plus vacuity.
 pub fn compare_snapshots(
     target_name: &str,
     target: &SchemaSnapshot,
@@ -1321,6 +1749,26 @@ pub fn compare_snapshots(
     let sequence_origins: Vec<(&str, &BTreeMap<String, SequenceSnapshot>)> = origins
         .iter()
         .map(|(name, snapshot)| (name.as_str(), &snapshot.sequences))
+        .collect();
+    let view_origins: Vec<(&str, &BTreeMap<String, ViewSnapshot>)> = origins
+        .iter()
+        .map(|(name, snapshot)| (name.as_str(), &snapshot.views))
+        .collect();
+    let function_origins: Vec<(&str, &BTreeMap<String, FunctionSnapshot>)> = origins
+        .iter()
+        .map(|(name, snapshot)| (name.as_str(), &snapshot.functions))
+        .collect();
+    let trigger_origins: Vec<(&str, &BTreeMap<String, TriggerSnapshot>)> = origins
+        .iter()
+        .map(|(name, snapshot)| (name.as_str(), &snapshot.triggers))
+        .collect();
+    let policy_origins: Vec<(&str, &BTreeMap<String, PolicySnapshot>)> = origins
+        .iter()
+        .map(|(name, snapshot)| (name.as_str(), &snapshot.policies))
+        .collect();
+    let extension_origins: Vec<(&str, &BTreeMap<String, ExtensionSnapshot>)> = origins
+        .iter()
+        .map(|(name, snapshot)| (name.as_str(), &snapshot.extensions))
         .collect();
     compare_kind(
         "table",
@@ -1349,8 +1797,64 @@ pub fn compare_snapshots(
         &mut failed,
         &mut truncated,
     );
+    compare_kind(
+        "view",
+        &target.views,
+        &view_origins,
+        &mut counts,
+        &mut objects,
+        &mut failed,
+        &mut truncated,
+    );
+    compare_kind(
+        "function",
+        &target.functions,
+        &function_origins,
+        &mut counts,
+        &mut objects,
+        &mut failed,
+        &mut truncated,
+    );
+    compare_kind(
+        "trigger",
+        &target.triggers,
+        &trigger_origins,
+        &mut counts,
+        &mut objects,
+        &mut failed,
+        &mut truncated,
+    );
+    compare_kind(
+        "policy",
+        &target.policies,
+        &policy_origins,
+        &mut counts,
+        &mut objects,
+        &mut failed,
+        &mut truncated,
+    );
+    compare_kind(
+        "extension",
+        &target.extensions,
+        &extension_origins,
+        &mut counts,
+        &mut objects,
+        &mut failed,
+        &mut truncated,
+    );
 
-    let equal = !failed && counts.differ == 0 && counts.missing == 0 && counts.extra == 0;
+    let vacuous = counts.objects == 0;
+    let vacuous_sources: Vec<String> = std::iter::once((target_name, target))
+        .chain(
+            origins
+                .iter()
+                .map(|(name, snapshot)| (name.as_str(), snapshot)),
+        )
+        .filter(|(_, snapshot)| snapshot_object_count(snapshot) == 0)
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    let equal =
+        !failed && !vacuous && counts.differ == 0 && counts.missing == 0 && counts.extra == 0;
     Report {
         computed: true,
         reason: None,
@@ -1359,11 +1863,24 @@ pub fn compare_snapshots(
             .chain(origins.iter().map(|(name, _)| name.clone()))
             .collect(),
         equal,
+        vacuous,
+        vacuous_sources,
         counts,
         objects,
         errors: Vec::new(),
         truncated,
     }
+}
+
+fn snapshot_object_count(snapshot: &SchemaSnapshot) -> usize {
+    snapshot.tables.len()
+        + snapshot.enums.len()
+        + snapshot.sequences.len()
+        + snapshot.views.len()
+        + snapshot.functions.len()
+        + snapshot.triggers.len()
+        + snapshot.policies.len()
+        + snapshot.extensions.len()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1623,6 +2140,7 @@ mod tests {
             tables,
             enums,
             sequences,
+            ..SchemaSnapshot::default()
         }
     }
 
@@ -1715,6 +2233,7 @@ mod tests {
         let mapping = ParitySchemaMapping {
             schema: Some("app".to_owned()),
             table_prefix: Some("legacy_".to_owned()),
+            ..ParitySchemaMapping::default()
         };
         let normalized = normalize_snapshot(raw, Some(&mapping), &[]);
         assert!(normalized.tables.contains_key("public.users"));
@@ -1752,6 +2271,8 @@ mod tests {
             target: "target".to_owned(),
             sources: vec!["target".to_owned(), "origin".to_owned()],
             equal: false,
+            vacuous: false,
+            vacuous_sources: Vec::new(),
             counts: Counts {
                 objects: 200,
                 equal: 0,
@@ -1872,5 +2393,306 @@ mod tests {
         assert_eq!(action_name("c"), "CASCADE");
         assert_eq!(action_name("n"), "SET NULL");
         assert_eq!(action_name("a"), "NO ACTION");
+    }
+
+    #[test]
+    fn a_vacuous_comparison_is_not_equal_and_names_every_empty_source() {
+        let empty = SchemaSnapshot::default();
+        let report = compare_snapshots("target", &empty, &[("origin".to_owned(), empty.clone())]);
+        assert!(report.computed);
+        assert!(!report.equal, "{report:?}");
+        assert!(report.vacuous);
+        assert_eq!(
+            report.vacuous_sources,
+            vec!["target".to_owned(), "origin".to_owned()]
+        );
+        assert_eq!(report.counts.objects, 0);
+        let summary = report.summary();
+        assert!(summary.contains("vacuous"), "{summary}");
+        let lines = report.summary_lines();
+        assert!(lines.contains("vacuous"), "{lines}");
+    }
+
+    #[test]
+    fn ignored_only_schemas_are_vacuous_not_equal() {
+        let mut raw = SchemaSnapshot::default();
+        raw.tables.insert(
+            "public.alembic_version".to_owned(),
+            table(vec![column("version_num", "text", false)]),
+        );
+        raw.tables.insert(
+            "public._sqlx_migrations".to_owned(),
+            table(vec![column("version", "bigint", false)]),
+        );
+        let target = normalize_snapshot(raw.clone(), None, &[]);
+        let origin = normalize_snapshot(raw, None, &[]);
+        assert!(target.tables.is_empty(), "{target:?}");
+        let report = compare_snapshots("target", &target, &[("origin".to_owned(), origin)]);
+        assert!(!report.equal, "{report:?}");
+        assert!(report.vacuous);
+        assert_eq!(
+            report.vacuous_sources,
+            vec!["target".to_owned(), "origin".to_owned()]
+        );
+    }
+
+    #[test]
+    fn default_ignores_drop_both_migration_bookkeeping_tables() {
+        let mut raw = schema_snapshot_with_migration_table();
+        raw.tables.insert(
+            "public._sqlx_migrations".to_owned(),
+            table(vec![column("version", "bigint", false)]),
+        );
+        let normalized = normalize_snapshot(raw, None, &[]);
+        assert!(!normalized.tables.contains_key("public.alembic_version"));
+        assert!(!normalized.tables.contains_key("public._sqlx_migrations"));
+        assert!(normalized.tables.contains_key("public.users"));
+    }
+
+    #[test]
+    fn non_vacuous_comparisons_still_name_sources_that_yielded_no_objects() {
+        let empty = SchemaSnapshot::default();
+        let report = compare_snapshots("target", &snapshot(), &[("origin".to_owned(), empty)]);
+        assert!(!report.equal);
+        assert!(!report.vacuous);
+        assert_eq!(report.vacuous_sources, vec!["origin".to_owned()]);
+        assert_eq!(report.counts.extra, 3);
+    }
+
+    fn assert_kind_difference(kind: &str, origin: &SchemaSnapshot, target: &SchemaSnapshot) {
+        let report = compare_snapshots("target", target, &[("origin".to_owned(), origin.clone())]);
+        assert!(!report.equal, "{kind}: {report:?}");
+        assert!(!report.vacuous, "{kind}");
+        assert_eq!(report.counts.differ, 1, "{kind}: {report:?}");
+        assert!(
+            report
+                .objects
+                .iter()
+                .any(|object| object.kind == kind && object.status == ObjectStatus::Differ),
+            "{kind}: {report:?}"
+        );
+    }
+
+    fn with_view(definition: &str) -> SchemaSnapshot {
+        let mut snap = SchemaSnapshot::default();
+        snap.views.insert(
+            "public.active_users".to_owned(),
+            ViewSnapshot {
+                materialized: false,
+                definition: definition.to_owned(),
+            },
+        );
+        snap
+    }
+
+    fn with_function(definition: &str) -> SchemaSnapshot {
+        let mut snap = SchemaSnapshot::default();
+        snap.functions.insert(
+            "public.add(integer, integer)".to_owned(),
+            FunctionSnapshot {
+                definition: definition.to_owned(),
+            },
+        );
+        snap
+    }
+
+    fn with_trigger(definition: &str) -> SchemaSnapshot {
+        let mut snap = SchemaSnapshot::default();
+        snap.triggers.insert(
+            "public.users.touch".to_owned(),
+            TriggerSnapshot {
+                definition: definition.to_owned(),
+            },
+        );
+        snap
+    }
+
+    fn with_policy(using: &str) -> SchemaSnapshot {
+        let mut snap = SchemaSnapshot::default();
+        snap.policies.insert(
+            "public.users.own_rows".to_owned(),
+            PolicySnapshot {
+                command: "SELECT".to_owned(),
+                permissive: true,
+                roles: vec!["public".to_owned()],
+                using: Some(using.to_owned()),
+                with_check: None,
+            },
+        );
+        snap
+    }
+
+    fn with_extension(version: &str) -> SchemaSnapshot {
+        let mut snap = SchemaSnapshot::default();
+        snap.extensions.insert(
+            "pgcrypto".to_owned(),
+            ExtensionSnapshot {
+                schema: "public".to_owned(),
+                version: version.to_owned(),
+            },
+        );
+        snap
+    }
+
+    fn with_exclusion(definition: &str) -> SchemaSnapshot {
+        let mut snap = SchemaSnapshot::default();
+        snap.tables.insert(
+            "public.bookings".to_owned(),
+            TableSnapshot {
+                exclusion_constraints: vec![ExclusionConstraintSnapshot {
+                    definition: definition.to_owned(),
+                }],
+                ..TableSnapshot::default()
+            },
+        );
+        snap
+    }
+
+    #[test]
+    fn extended_object_kind_differences_are_detected() {
+        assert_kind_difference(
+            "view",
+            &with_view("SELECT id FROM users"),
+            &with_view("SELECT id, email FROM users"),
+        );
+        assert_kind_difference(
+            "function",
+            &with_function("CREATE FUNCTION add(a integer) RETURNS integer AS $$ SELECT a $$"),
+            &with_function("CREATE FUNCTION add(a integer) RETURNS integer AS $$ SELECT a + 1 $$"),
+        );
+        assert_kind_difference(
+            "trigger",
+            &with_trigger(
+                "CREATE TRIGGER touch BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION f()",
+            ),
+            &with_trigger(
+                "CREATE TRIGGER touch AFTER INSERT ON users FOR EACH ROW EXECUTE FUNCTION f()",
+            ),
+        );
+        assert_kind_difference(
+            "policy",
+            &with_policy("id = current_user"),
+            &with_policy("id = 1"),
+        );
+        assert_kind_difference("extension", &with_extension("1.3"), &with_extension("1.4"));
+    }
+
+    #[test]
+    fn an_exclusion_constraint_difference_is_reported_on_the_table() {
+        let report = compare_snapshots(
+            "target",
+            &with_exclusion("EXCLUDE USING gist (room WITH =)"),
+            &[(
+                "origin".to_owned(),
+                with_exclusion("EXCLUDE USING gist (room WITH &&)"),
+            )],
+        );
+        assert!(!report.equal);
+        assert!(!report.vacuous);
+        let object = report
+            .objects
+            .iter()
+            .find(|object| object.name == "public.bookings")
+            .expect("bookings table object");
+        assert_eq!(object.status, ObjectStatus::Differ);
+        assert_eq!(
+            object.differences[0].pointer,
+            "/exclusion_constraints/0/definition"
+        );
+    }
+
+    #[test]
+    fn multi_schema_mapping_normalizes_each_schema_pair() {
+        let mut raw = SchemaSnapshot::default();
+        for key in ["app.users", "billing.invoices", "audit.events"] {
+            raw.tables
+                .insert(key.to_owned(), table(vec![column("id", "integer", false)]));
+        }
+        raw.views.insert(
+            "app.legacy_active_users".to_owned(),
+            ViewSnapshot {
+                materialized: false,
+                definition: "SELECT id FROM app.legacy_users".to_owned(),
+            },
+        );
+        raw.functions.insert(
+            "app.add(integer)".to_owned(),
+            FunctionSnapshot {
+                definition: "CREATE FUNCTION app.add(a integer) ...".to_owned(),
+            },
+        );
+        let mapping = ParitySchemaMapping {
+            schemas: BTreeMap::from([
+                ("app".to_owned(), "public".to_owned()),
+                ("billing".to_owned(), "public".to_owned()),
+            ]),
+            table_prefixes: vec!["legacy_".to_owned(), "old_".to_owned()],
+            ..ParitySchemaMapping::default()
+        };
+        let normalized = normalize_snapshot(raw, Some(&mapping), &[]);
+        assert!(normalized.tables.contains_key("public.users"));
+        assert!(normalized.tables.contains_key("public.invoices"));
+        assert!(normalized.tables.contains_key("audit.events"));
+        assert!(normalized.views.contains_key("public.active_users"));
+        assert_eq!(
+            normalized.views["public.active_users"].definition,
+            "SELECT id FROM public.users"
+        );
+        assert!(normalized.functions.contains_key("public.add(integer)"));
+        assert_eq!(
+            normalized.functions["public.add(integer)"].definition,
+            "CREATE FUNCTION public.add(a integer) ..."
+        );
+    }
+
+    #[test]
+    fn additive_prefixes_strip_the_longest_matching_prefix() {
+        let mapping = ParitySchemaMapping {
+            table_prefix: Some("old_".to_owned()),
+            table_prefixes: vec![
+                "v2_".to_owned(),
+                "legacy_".to_owned(),
+                "legacy_v2_".to_owned(),
+            ],
+            ..ParitySchemaMapping::default()
+        };
+        assert_eq!(
+            normalize_table_name("public", "old_items", Some(&mapping)).1,
+            "items"
+        );
+        assert_eq!(
+            normalize_table_name("public", "v2_orders", Some(&mapping)).1,
+            "orders"
+        );
+        assert_eq!(
+            normalize_table_name("public", "legacy_users", Some(&mapping)).1,
+            "users"
+        );
+        assert_eq!(
+            normalize_table_name("public", "legacy_v2_events", Some(&mapping)).1,
+            "events"
+        );
+        assert_eq!(
+            normalize_table_name("public", "plain", Some(&mapping)).1,
+            "plain"
+        );
+    }
+
+    #[test]
+    fn normalize_text_applies_all_schema_renames_and_prefixes() {
+        let mapping = ParitySchemaMapping {
+            schema: Some("legacy".to_owned()),
+            schemas: BTreeMap::from([
+                ("legacy".to_owned(), "public".to_owned()),
+                ("billing".to_owned(), "accounts".to_owned()),
+            ]),
+            table_prefix: Some("old_".to_owned()),
+            table_prefixes: vec!["legacy_".to_owned()],
+        };
+        let text = "SELECT old_id FROM legacy.legacy_users JOIN billing.old_invoices";
+        assert_eq!(
+            normalize_text(text, Some(&mapping)),
+            "SELECT id FROM public.users JOIN accounts.invoices"
+        );
     }
 }

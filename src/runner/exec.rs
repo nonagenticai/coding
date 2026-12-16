@@ -236,9 +236,26 @@ fn elapsed_millis(started: TokioInstant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).expect("elapsed ms fit in u64")
 }
 
+/// Prefix each discovered name with its source on a multi-source job, so a caller can attribute
+/// a node or filter back to a tree. A single-source job keeps the bare names.
+fn prefix_test_names(names: Vec<String>, multi_source: bool, source: Option<&str>) -> Vec<String> {
+    if multi_source {
+        match source {
+            Some(name) => names
+                .into_iter()
+                .map(|test_name| format!("{name}/{test_name}"))
+                .collect(),
+            None => names,
+        }
+    } else {
+        names
+    }
+}
+
 /// Bounded test-name discovery for a `test` job with `input.options.list_tests`: run each
-/// profile's compiled-in lister (no database, no Redis), parse its stdout, and return the names
-/// in `result.list_tests`. A profile without a bounded lister answers `unsupported` with a reason.
+/// profile's compiled-in lister (no database, no Redis), parse its stdout, or scan the tree
+/// statically for JavaScript/TypeScript and Java, and return the names in `result.list_tests`.
+/// A profile without a bounded lister answers `unsupported` with a reason.
 #[allow(clippy::too_many_lines)] // reason: per-unit lister loop mirrors the main plan loop.
 async fn run_test_discovery(
     tools: &crate::runner::security::Tools,
@@ -273,6 +290,35 @@ async fn run_test_discovery(
         let js_manager = crate::runner::detect_js_manager(&plan_dir);
         let c_build =
             crate::runner::detect_c_build(&plan_dir).unwrap_or(crate::runner::CBuild::Cmake);
+        // JavaScript/TypeScript and Java are listed statically from their conventions: no test
+        // binary, package manager or build tool runs, so the scan needs no toolchain env.
+        let static_discovery = match unit.profile {
+            Profile::Js => Some((
+                "js static test discovery",
+                crate::runner::discovery::discover_js_tests(&plan_dir),
+            )),
+            Profile::Java => Some((
+                "java static test discovery",
+                crate::runner::discovery::discover_java_tests(&plan_dir),
+            )),
+            _ => None,
+        };
+        if let Some((check, discovered)) = static_discovery {
+            check_name.clear();
+            check_name.push_str(check);
+            checks.push(Check {
+                source: unit.name.map(str::to_owned),
+                name: check.to_owned(),
+                status: CheckStatus::Passed,
+                exit_code: Some(0),
+                duration_ms: 0,
+                output_tail: None,
+                findings: None,
+                reason: None,
+            });
+            all_names.extend(prefix_test_names(discovered, multi_source, unit.name));
+            continue;
+        }
         let Some(steps) = crate::runner::test_list_plan(unit.profile, js_manager, c_build) else {
             let reason = match unit.name {
                 Some(name) => format!(
@@ -425,6 +471,7 @@ async fn run_test_discovery(
             Profile::Go => crate::runner::discovery::parse_go_test_list(&stdout_capture),
             Profile::C => crate::runner::discovery::parse_ctest_list(&stdout_capture),
             Profile::CSharp => crate::runner::discovery::parse_dotnet_list_tests(&stdout_capture),
+            // Handled by the static branch above; these profiles never reach a command lister.
             Profile::Js | Profile::Java => Vec::new(),
         };
         if let Some(last) = steps.last() {
@@ -433,18 +480,7 @@ async fn run_test_discovery(
         }
         // One report carries every source's names; when the job has several sources, prefix
         // each name with its source so a caller can attribute a node/filter back to a tree.
-        let names = if multi_source {
-            match unit.name {
-                Some(name) => names
-                    .into_iter()
-                    .map(|test_name| format!("{name}/{test_name}"))
-                    .collect(),
-                None => names,
-            }
-        } else {
-            names
-        };
-        all_names.extend(names);
+        all_names.extend(prefix_test_names(names, multi_source, unit.name));
     }
     result.checks = checks;
     if let Some((source, reason)) = any_unavailable {

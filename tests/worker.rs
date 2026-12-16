@@ -1321,6 +1321,29 @@ mod read_executor {
     }
 
     #[tokio::test]
+    async fn file_read_resolves_a_branch_ref_to_its_commit() {
+        let stub = Stub::default();
+        let api = serve(stub.clone()).await;
+        let result = run(
+            &api,
+            coding::domain::JobKind::RepoFile,
+            &json!({"repo": REPO, "ref": "main", "path": "Cargo.toml"}),
+        )
+        .await
+        .expect("the branch file read succeeds");
+        // The response pins the resolved commit and reads the file at that immutable commit.
+        assert_eq!(result["commit"], "tree-commit", "{result}");
+        assert_eq!(result["content"], FILE_TEXT, "{result}");
+        assert_eq!(
+            repo_requests(&stub),
+            vec![
+                format!("GET /repos/{REPO}/commits/main?"),
+                format!("GET /repos/{REPO}/contents/Cargo.toml?ref=tree-commit"),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn file_read_is_exact_and_bounded() {
         let stub = Stub::default();
         let api = serve(stub.clone()).await;

@@ -36,6 +36,7 @@ struct Recorded {
     path: String,
     headers: BTreeMap<String, String>,
     body: Value,
+    raw: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -99,12 +100,14 @@ async fn mock_handler(State(mock): State<Mock>, request: Request) -> Response {
         .await
         .unwrap_or_default();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let raw = bytes.to_vec();
     let reply = {
         let mut inner = mock.inner.lock().expect("mock lock");
         inner.requests.push(Recorded {
             path: path.clone(),
             headers,
             body,
+            raw,
         });
         let reply = inner
             .replies
@@ -149,6 +152,47 @@ fn temp_journal(label: &str) -> PathBuf {
     path
 }
 
+fn git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .status()
+        .expect("run git");
+    assert!(status.success(), "git {args:?}");
+}
+
+fn local_git_repo(label: &str) -> PathBuf {
+    let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "coding-mcp-local-{}-{seq}-{label}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("create local source");
+    std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").expect("write main");
+    std::fs::write(dir.join("README.md"), "# local\n").expect("write readme");
+    std::fs::write(dir.join(".gitignore"), ".env\n").expect("write gitignore");
+    std::fs::write(dir.join(".env"), "SECRET=1\n").expect("write env");
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "README.md", "src/main.rs", ".gitignore"]);
+    git(
+        &dir,
+        &[
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=test",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
+    std::fs::write(dir.join("src/untracked.rs"), "pub fn untracked() {}\n")
+        .expect("write untracked");
+    dir
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // MCP stdio client harness
 // ─────────────────────────────────────────────────────────────────────────────
@@ -162,6 +206,10 @@ struct Harness {
 
 impl Harness {
     fn spawn(url: &str, journal: &Path, token: Option<&str>) -> Self {
+        Self::spawn_in(url, journal, token, None)
+    }
+
+    fn spawn_in(url: &str, journal: &Path, token: Option<&str>, cwd: Option<&Path>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_coding-mcp"));
         command
             .env("CODING_URL", url)
@@ -173,6 +221,9 @@ impl Harness {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
         if let Some(token) = token {
             command.env("CODING_TOKEN", token);
         }
@@ -427,6 +478,7 @@ async fn stdio_jsonrpc_and_tools_list() {
         "run_scan",
         "run_test",
         "run_upgrade",
+        "source_upload",
         "symbols",
         "workspace_architecture",
         "workspace_delete",
@@ -487,6 +539,132 @@ async fn stdio_jsonrpc_and_tools_list() {
     assert_eq!(bad_params["error"]["code"], -32_602);
     assert_eq!(bad_params["error"]["data"]["class"], "invalid_argument");
     let _ = std::fs::remove_file(&journal);
+}
+
+/// COD.MCP.LOCAL: `source_upload` packs a local working tree confined under the MCP server cwd
+/// into a gzip tar <= 32 MiB and posts it to `/api/sources`; `workspace_open` with a local source
+/// uploads then opens the returned upload id; paths escaping the cwd are refused before upload.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one local-upload journey over pack, open and refusals.
+async fn local_source_upload_and_workspace_open() {
+    let repo = local_git_repo("repo");
+    let (mock, url) = spawn_mock().await;
+    mock.push(
+        "/api/sources",
+        201,
+        json!({"id": "src-local", "sha256": "server-sha256", "bytes": 321, "files": 3}),
+    );
+    let journal = temp_journal("local");
+    let mut client = Harness::spawn_in(&url, &journal, None, Some(&repo));
+
+    let uploaded = client.ok("source_upload", json!({"dir": "."})).await;
+    assert_eq!(uploaded["id"], "src-local");
+    assert_eq!(uploaded["sha256"], "server-sha256");
+    let source_requests = mock.requests("/api/sources");
+    assert_eq!(source_requests.len(), 1);
+    let first_request = &source_requests[0];
+    assert_eq!(
+        first_request
+            .headers
+            .get("content-type")
+            .map(String::as_str),
+        Some("application/gzip")
+    );
+    assert_eq!(
+        first_request.headers.get("x-tenant-id").map(String::as_str),
+        Some("test-tenant")
+    );
+    assert!(
+        first_request.raw.len() <= coding::limits::MAX_COMPRESSED_BYTES,
+        "archive is {} bytes",
+        first_request.raw.len()
+    );
+    let tree = coding::source_archive::read_tree(&first_request.raw).expect("gzip tar archive");
+    let paths: BTreeSet<&str> = tree.files.iter().map(|file| file.path.as_str()).collect();
+    assert!(paths.contains("README.md"), "{paths:?}");
+    assert!(paths.contains("src/main.rs"), "{paths:?}");
+    assert!(paths.contains("src/untracked.rs"), "{paths:?}");
+    assert!(!paths.contains(".env"), "{paths:?}");
+    assert!(
+        !paths.iter().any(|path| path.starts_with(".git/")),
+        "{paths:?}"
+    );
+    let readme = tree
+        .files
+        .iter()
+        .find(|file| file.path == "README.md")
+        .expect("README.md in archive");
+    assert_eq!(readme.data, b"# local\n");
+
+    // A subdirectory is packed relative to itself, never with files outside it.
+    let subdir = client.ok("source_upload", json!({"dir": "src"})).await;
+    assert_eq!(subdir["id"], "src-local");
+    let source_requests = mock.requests("/api/sources");
+    assert_eq!(source_requests.len(), 2);
+    let subdir_tree = coding::source_archive::read_tree(&source_requests[1].raw)
+        .expect("subdir archive is valid");
+    let subdir_paths: BTreeSet<&str> = subdir_tree
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    assert_eq!(
+        subdir_paths,
+        BTreeSet::from(["main.rs", "untracked.rs"]),
+        "{subdir_paths:?}"
+    );
+
+    // workspace_open with a local source uploads, then opens from the upload id.
+    mock.push("/api/workspaces", 201, meta(WS, None, 1));
+    let opened = client
+        .ok(
+            "workspace_open",
+            json!({"from": {"kind": "local", "dir": "."}, "alias": "localws"}),
+        )
+        .await;
+    assert_eq!(opened["id"], WS);
+    assert_eq!(mock.requests("/api/sources").len(), 3);
+    let open_request = mock.requests("/api/workspaces").remove(0);
+    assert_eq!(
+        open_request.body["from"],
+        json!({"kind": "upload", "id": "src-local"})
+    );
+    let journal_text = std::fs::read_to_string(&journal).expect("journal");
+    assert!(journal_text.contains("localws"), "{journal_text}");
+
+    // Escaping the MCP server cwd is refused before any upload request.
+    let before = mock.requests("/api/sources").len();
+    let escaped = client
+        .err("source_upload", json!({"dir": "../outside"}))
+        .await;
+    assert_eq!(escaped["class"], "invalid_argument", "{escaped}");
+    let outside = std::env::temp_dir();
+    let absolute = client
+        .err("source_upload", json!({"dir": outside.to_string_lossy()}))
+        .await;
+    assert_eq!(absolute["class"], "invalid_argument", "{absolute}");
+    let bad_open = client
+        .err(
+            "workspace_open",
+            json!({"from": {"kind": "local", "dir": ".."}}),
+        )
+        .await;
+    assert_eq!(bad_open["class"], "invalid_argument", "{bad_open}");
+    #[cfg(unix)]
+    {
+        let link = repo.join("escape-link");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink outside");
+        let via_link = client
+            .err("source_upload", json!({"dir": "escape-link"}))
+            .await;
+        assert_eq!(via_link["class"], "invalid_argument", "{via_link}");
+        let _ = std::fs::remove_file(&link);
+    }
+    assert_eq!(mock.requests("/api/sources").len(), before);
+
+    drop(client);
+    let _ = std::fs::remove_file(&journal);
+    let _ = std::fs::remove_dir_all(&repo);
 }
 
 #[tokio::test]
@@ -1313,6 +1491,8 @@ async fn deliver_create_repo_and_error_classes() {
                 "base": "main",
                 "draft": true,
                 "include": ["src/**"],
+                "root": "src",
+                "prune": true,
                 "mark_ready": true
             }),
         )
@@ -1336,6 +1516,19 @@ async fn deliver_create_repo_and_error_classes() {
         submits[0].body["input"]["output"]["include"],
         json!(["src/**"])
     );
+    assert_eq!(submits[0].body["input"]["output"]["root"], "src");
+    assert_eq!(submits[0].body["input"]["output"]["prune"], true);
+
+    // A root that escapes the workspace is refused before any job is submitted.
+    let job_count = mock.requests("/api/jobs").len();
+    let bad_root = client
+        .err(
+            "deliver",
+            json!({"workspace": "w", "repo": "acme/app", "title": "Fix", "root": "../escape"}),
+        )
+        .await;
+    assert_eq!(bad_root["class"], "invalid_argument", "{bad_root}");
+    assert_eq!(mock.requests("/api/jobs").len(), job_count);
 
     let created = client
         .ok(

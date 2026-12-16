@@ -184,6 +184,18 @@ fn read_tree_and_file_bodies_validate() {
     }));
     assert_eq!(file.validate(JobKind::RepoFile), Ok(()));
 
+    // A file read also accepts a branch or tag ref; the worker resolves it to a commit.
+    for git_ref in ["main", "release/1.2", "v1.2.3"] {
+        let file = input(serde_json::json!({
+            "read": {"repo": "fixture/read", "ref": git_ref, "path": "Cargo.toml"}
+        }));
+        assert_eq!(
+            file.validate(JobKind::RepoFile),
+            Ok(()),
+            "ref {git_ref:?} must be accepted"
+        );
+    }
+
     // A tree may also carry a prefix and an explicit limit.
     let scoped = input(serde_json::json!({
         "read": {"repo": "fixture/read", "ref": "feature/x", "prefix": "src/lib", "limit": 20_000}
@@ -192,15 +204,29 @@ fn read_tree_and_file_bodies_validate() {
 }
 
 #[test]
-fn read_file_refuses_a_branch_ref() {
-    let file = input(serde_json::json!({
-        "read": {"repo": "fixture/read", "ref": "main", "path": "Cargo.toml"}
+fn read_file_validates_refs_safely_and_requires_a_path() {
+    // A branch ref is accepted; the ref grammar still refuses escapes and separators.
+    let branch = input(serde_json::json!({
+        "read": {"repo": "fixture/read", "ref": "feature/x", "path": "Cargo.toml"}
     }));
-    let error = file
-        .validate(JobKind::RepoFile)
-        .expect_err("a branch is refused");
-    assert_eq!(error.code, "invalid_job_input");
-    assert!(error.message.contains("40-hex"), "{}", error.message);
+    assert_eq!(branch.validate(JobKind::RepoFile), Ok(()));
+
+    for bad_ref in [
+        "", "..", "../main", "-main", "/main", "main/", "a b", "main;rm",
+    ] {
+        let file = input(serde_json::json!({
+            "read": {"repo": "fixture/read", "ref": bad_ref, "path": "Cargo.toml"}
+        }));
+        let error = file
+            .validate(JobKind::RepoFile)
+            .expect_err("an unsafe ref is refused");
+        assert_eq!(error.code, "invalid_job_input", "ref {bad_ref:?}");
+        assert!(
+            error.message.contains("input.read.ref"),
+            "{}",
+            error.message
+        );
+    }
 
     // And `path` is required for a file read.
     let no_path = input(serde_json::json!({

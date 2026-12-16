@@ -146,7 +146,8 @@ async fn read_tree(
     }))
 }
 
-/// Return one file's exact text at a full commit.
+/// Return one file's exact text at a branch, tag or commit ref, resolved to its commit first so
+/// the reported commit and the returned content cannot disagree on a moving ref.
 async fn read_file(
     client: &reqwest::Client,
     api: &str,
@@ -158,12 +159,7 @@ async fn read_file(
         .path
         .as_deref()
         .ok_or_else(|| invalid("kind repo_file requires input.read.path".to_owned()))?;
-    let path = format!(
-        "/repos/{}/contents/{}?ref={}",
-        read.repo,
-        encode_path(file_path),
-        read.git_ref
-    );
+    let path = contents_path(&read.repo, file_path, &commit);
     let response = github(client, api, token, Method::GET, &path, None).await?;
     let body = expect_ok(&response, &path, &read.repo)?;
     if body["type"].as_str() != Some("file") {
@@ -212,15 +208,15 @@ async fn read_file(
     }))
 }
 
-/// Resolve `read.git_ref` to the commit sha it names. For a `repo_file` the ref is already a full
-/// commit, so this is the canonical sha; for a `repo_tree` it pins a branch to its tip.
+/// Resolve `read.git_ref` (branch, tag or full commit) to the commit sha it names, pinning a
+/// moving ref to one immutable commit for both read kinds.
 async fn resolve_commit(
     client: &reqwest::Client,
     api: &str,
     token: &str,
     read: &ReadSpec,
 ) -> Result<String, JobError> {
-    let path = format!("/repos/{}/commits/{}", read.repo, read.git_ref);
+    let path = commit_lookup_path(&read.repo, &read.git_ref);
     let response = github(client, api, token, Method::GET, &path, None).await?;
     let body = expect_ok(&response, &path, &read.repo)?;
     body["sha"].as_str().map(str::to_owned).ok_or_else(|| {
@@ -294,6 +290,20 @@ fn invalid(message: String) -> JobError {
     }
 }
 
+/// The commits API path that resolves a branch, tag or commit ref.
+fn commit_lookup_path(repo: &str, git_ref: &str) -> String {
+    format!("/repos/{repo}/commits/{}", encode_path(git_ref))
+}
+
+/// The contents API path for one file pinned to a resolved commit.
+fn contents_path(repo: &str, file_path: &str, commit: &str) -> String {
+    format!(
+        "/repos/{repo}/contents/{}?ref={}",
+        encode_path(file_path),
+        encode_path(commit)
+    )
+}
+
 /// Percent-encode a `/`-separated path for a URL, leaving each segment's unreserved bytes.
 fn encode_path(path: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -345,4 +355,34 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
         buffer &= (1u32 << bits) - 1;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ref_lookup_and_contents_paths_encode_segments() {
+        assert_eq!(
+            commit_lookup_path("fixture/read", "release/1.2"),
+            "/repos/fixture/read/commits/release/1.2"
+        );
+        assert_eq!(
+            commit_lookup_path("fixture/read", "v1.2.3"),
+            "/repos/fixture/read/commits/v1.2.3"
+        );
+        // Defensive: even a value that bypassed domain validation cannot break the path.
+        assert_eq!(
+            commit_lookup_path("fixture/read", "a b#c"),
+            "/repos/fixture/read/commits/a%20b%23c"
+        );
+        assert_eq!(
+            contents_path("fixture/read", "src/lib.rs", "deadbeef"),
+            "/repos/fixture/read/contents/src/lib.rs?ref=deadbeef"
+        );
+        assert_eq!(
+            contents_path("fixture/read", "a b/c.txt", "deadbeef"),
+            "/repos/fixture/read/contents/a%20b/c.txt?ref=deadbeef"
+        );
+    }
 }
