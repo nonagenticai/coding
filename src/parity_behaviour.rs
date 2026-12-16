@@ -652,7 +652,7 @@ async fn run_side(
     deadline: TokioInstant,
     cancel: &mut Cancellation,
 ) -> Result<Vec<CaseSideOutcome>, SideRunError> {
-    let (root, workdir) = resolve_workdir(&side.dir, side_spec.workdir.as_deref())
+    let (root, resolved_dir) = resolve_workdir(&side.dir, side_spec.workdir.as_deref())
         .map_err(|error| SideRunError::Setup(format!("workdir: {error}")))?;
     let scratch = work_dir.join(format!("parity-behaviour-{index}"));
     std::fs::create_dir_all(&scratch)
@@ -787,16 +787,16 @@ async fn run_side(
             .collect();
         let program = migrate.first().map_or("", String::as_str);
         let args: Vec<&str> = migrate.iter().skip(1).map(String::as_str).collect();
-        let target_dir = PathBuf::from(format!("{}.target", workdir.display()));
+        let target_dir = PathBuf::from(format!("{}.target", resolved_dir.display()));
         let outcome = run_child(
             Mode::Bounded {
                 stdout_cap: MIGRATION_CAPTURE_BYTES,
                 stderr_cap: MIGRATION_CAPTURE_BYTES,
             },
             program,
-            &args,
+            &rest,
             &ChildCtx {
-                dir: &workdir,
+                dir: &resolved_dir,
                 target_dir: &target_dir,
                 env: &env_refs,
             },
@@ -831,7 +831,14 @@ async fn run_side(
     let outcomes = match side_spec.kind {
         ParitySideKind::Cli => {
             run_cli_cases(
-                side, side_spec, behaviour, &root, &workdir, &env, deadline, cancel,
+                side,
+                side_spec,
+                behaviour,
+                &root,
+                &resolved_dir,
+                &env,
+                deadline,
+                cancel,
             )
             .await
         }
@@ -848,7 +855,15 @@ async fn run_side(
                 ));
             };
             run_http_cases(
-                side, side_spec, behaviour, port, &root, &workdir, &env, deadline, cancel,
+                side,
+                side_spec,
+                behaviour,
+                port,
+                &root,
+                &resolved_dir,
+                &env,
+                deadline,
+                cancel,
             )
             .await
         }
@@ -1024,14 +1039,14 @@ async fn run_cli_cases(
             }
         };
         let program = argv.first().map_or("", String::as_str);
-        let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+        let rest: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
         let outcome = match run_child(
             Mode::Bounded {
                 stdout_cap: MAX_CAPTURE_BYTES,
                 stderr_cap: MAX_CAPTURE_BYTES,
             },
             program,
-            &args,
+            &rest,
             &ChildCtx {
                 dir: workdir,
                 target_dir: &target_dir,
@@ -1429,9 +1444,9 @@ async fn run_http_cases(
         loop {
             match response.chunk().await {
                 Ok(Some(chunk)) => {
-                    let room = MAX_CAPTURE_BYTES.saturating_sub(body_bytes.len());
-                    if chunk.len() > room {
-                        body_bytes.extend_from_slice(&chunk[..room]);
+                    let remaining = MAX_CAPTURE_BYTES.saturating_sub(body_bytes.len());
+                    if chunk.len() > remaining {
+                        body_bytes.extend_from_slice(&chunk[..remaining]);
                         body_truncated = true;
                         break;
                     }

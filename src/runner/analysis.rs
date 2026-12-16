@@ -1523,7 +1523,6 @@ async fn run_google_java_format(
     let mut args: Vec<String> = vec!["--dry-run".to_owned(), "--set-exit-if-changed".to_owned()];
     args.extend(crate::runner::java_source_files(dir));
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let started = Instant::now();
     let outcome = security::run_tool(
         tools.google_java_format,
         &arg_refs,
@@ -1601,7 +1600,6 @@ async fn run_dotnet_format(
         )));
     }
     let env = csharp_quality_env();
-    let started = Instant::now();
     let outcome = security::run_tool(
         tools.dotnet,
         &["format", "--verify-no-changes"],

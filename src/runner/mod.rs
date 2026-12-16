@@ -1602,6 +1602,7 @@ mod tests {
             &options,
             JsManager::Npm,
             CBuild::Cmake,
+            JavaBuild::Maven,
         )
         .expect("rust coverage");
         assert_eq!(rust.len(), 1);
@@ -1613,6 +1614,7 @@ mod tests {
             &options,
             JsManager::Npm,
             CBuild::Cmake,
+            JavaBuild::Maven,
         )
         .expect("python coverage");
         assert_eq!(python.last().expect("pytest").name, "pytest");
@@ -1630,6 +1632,7 @@ mod tests {
             &options,
             JsManager::Npm,
             CBuild::Cmake,
+            JavaBuild::Maven,
         )
         .expect("go coverage");
         assert!(
@@ -1644,6 +1647,7 @@ mod tests {
             &options,
             JsManager::Bun,
             CBuild::Cmake,
+            JavaBuild::Maven,
         )
         .expect("bun coverage");
         assert!(bun.last().expect("bun test").args.contains(&"--coverage"));
@@ -1653,6 +1657,7 @@ mod tests {
             &options,
             JsManager::Npm,
             CBuild::Cmake,
+            JavaBuild::Maven,
         )
         .expect("npm test");
         assert_eq!(npm.last().expect("npm test").name, "npm test");
@@ -1662,6 +1667,7 @@ mod tests {
             &options,
             JsManager::Npm,
             CBuild::Cmake,
+            JavaBuild::Maven,
         )
         .expect("c coverage");
         assert_eq!(c.last().expect("gcovr").name, "gcovr");

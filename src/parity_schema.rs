@@ -107,7 +107,7 @@ pub struct IndexSnapshot {
 }
 
 /// One enum type and its labels in sort order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumSnapshot {
     pub labels: Vec<String>,
 }
@@ -408,25 +408,25 @@ pub async fn execute(
     result.checks.push(Check {
         source: None,
         name: "schema diff".to_owned(),
-        status: if comparison.report.equal {
+        status: if comparison.equal {
             CheckStatus::Passed
         } else {
             CheckStatus::Failed
         },
-        exit_code: Some(i32::from(!comparison.report.equal)),
+        exit_code: Some(i32::from(!comparison.equal)),
         duration_ms: elapsed,
-        output_tail: (!comparison.report.equal).then(|| comparison.summary_lines()),
+        output_tail: (!comparison.equal).then(|| comparison.summary_lines()),
         findings: None,
         reason: None,
     });
     let summary = comparison.summary();
-    result.status = if comparison.report.equal {
+    result.status = if comparison.equal {
         Status::Succeeded
     } else {
         Status::Failed
     };
     result.summary = summary;
-    result.parity_schema = Some(comparison.report.capped());
+    result.parity_schema = Some(comparison.capped());
     result
 }
 
@@ -626,10 +626,10 @@ async fn run_migration(
         ),
     };
     if migration != Migration::SchemaSql {
-        let argv: Vec<String> = std::iter::once(program.clone())
+        let invocation: Vec<String> = std::iter::once(program.clone())
             .chain(args.clone())
             .collect();
-        if let Err(error) = crate::runner::command::validate_argv(&argv) {
+        if let Err(error) = crate::runner::command::validate_argv(&invocation) {
             return Err(SideSnapshot::Unavailable(format!(
                 "source {:?}: the compiled-in migration argv is not allowlisted: {error}",
                 side.name
@@ -1211,14 +1211,10 @@ fn normalize_snapshot(
     snapshot
 }
 
-struct Comparison {
-    report: Report,
-}
-
-impl Comparison {
+impl Report {
     fn summary(&self) -> String {
-        let counts = self.report.counts;
-        if self.report.equal {
+        let counts = self.counts;
+        if self.equal {
             format!("schema equal: {} objects compared", counts.objects)
         } else {
             format!(
@@ -1230,7 +1226,7 @@ impl Comparison {
 
     fn summary_lines(&self) -> String {
         let mut lines = Vec::new();
-        for object in &self.report.objects {
+        for object in &self.objects {
             match object.status {
                 ObjectStatus::Equal => continue,
                 ObjectStatus::Missing => {
