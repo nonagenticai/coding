@@ -247,7 +247,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
         -o /tmp/google-java-format.jar \
-        "https://repo1.maven.org/maven2/com/google/googlejavaformat/google-java-format/${GOOGLE_JAVA_FORMAT_VERSION}/google-java-format-${GOOGLE_JAVA_FORMAT_VERSION}-all-deps.jar" \
+        "https://github.com/google/google-java-format/releases/download/v${GOOGLE_JAVA_FORMAT_VERSION}/google-java-format-${GOOGLE_JAVA_FORMAT_VERSION}-all-deps.jar" \
     && echo "${GOOGLE_JAVA_FORMAT_SHA256}  /tmp/google-java-format.jar" | sha256sum -c - \
     && install -D -m 0644 /tmp/google-java-format.jar /out/google-java-format.jar
 

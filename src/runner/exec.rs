@@ -1132,7 +1132,7 @@ pub async fn run_in_with(
             let path = plan_dir.join(crate::runner::GRADLE_JACOCO_INIT_SCRIPT);
             if let Err(error) = std::fs::write(&path, crate::runner::GRADLE_JACOCO_INIT_CONTENT) {
                 result.status = Status::Failed;
-                result.summary = "could not write the Gradle JaCoCo init script".to_owned();
+                "could not write the Gradle JaCoCo init script".clone_into(&mut result.summary);
                 result.error = Some(format!("{}: {error}", path.display()));
                 return result;
             }
