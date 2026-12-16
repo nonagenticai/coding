@@ -32,7 +32,7 @@ content or the tenant token. It does not add routes and is not a service depende
 2. The worker claims the row, prepares every source (an uploaded archive gets a capability URL,
    token and sha256; a github.com git source gets one minted App installation token, reused from a
    per-process cache), and creates **one Pod per job** in `coding-runs`.
-3. `coding-runner` materialises the source(s), starts a throwaway PostgreSQL 18 and Redis lazily
+3. `coding-runner` materialises the source(s), starts a throwaway PostgreSQL 19 and Redis lazily
    (only immediately before a step that needs one), runs the compiled-in plan, and writes one
    NDJSON line: `{"coding_result": …}`. It carries no cluster credential and no docker.
 4. The worker reads the result line (bounded at 192 KiB), records the verdict, deletes the Pod.
