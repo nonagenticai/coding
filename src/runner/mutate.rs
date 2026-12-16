@@ -302,6 +302,13 @@ pub async fn run_unit(
             Vec::new(),
         ),
         (crate::domain::JobKind::Lock, MutateEcosystem::Python) => {
+            let manager = crate::runner::security::python_manager(dir);
+            if manager != "uv" {
+                return Outcome::Unsupported(format!(
+                    "kind lock is not applicable to {manager} projects: only uv.lock is resolved \
+                     by this runner (run `{manager} lock` in the workspace)"
+                ));
+            }
             (LOCK_CHECK, tools.uv, vec!["lock".to_owned()], python_env())
         }
         (crate::domain::JobKind::Lock, MutateEcosystem::Js(manager)) => (
@@ -570,7 +577,16 @@ pub async fn run_upgrade(
     };
     let upgrade_ecosystem = match ecosystem {
         MutateEcosystem::Rust => UpgradeEcosystem::Rust,
-        MutateEcosystem::Python => UpgradeEcosystem::Python,
+        MutateEcosystem::Python => {
+            let manager = crate::runner::security::python_manager(dir);
+            if manager != "uv" {
+                return Outcome::Unsupported(format!(
+                    "dependency_upgrade apply has no command for {manager} projects: only uv.lock \
+                     and Cargo.lock upgrades are implemented"
+                ));
+            }
+            UpgradeEcosystem::Python
+        }
         MutateEcosystem::Js(_)
         | MutateEcosystem::Go
         | MutateEcosystem::C(_)
@@ -855,7 +871,13 @@ fn csharp_env() -> Vec<(&'static str, &'static str)> {
 fn detect_ecosystem(dir: &Path) -> Option<MutateEcosystem> {
     if dir.join("Cargo.toml").is_file() {
         Some(MutateEcosystem::Rust)
-    } else if dir.join("pyproject.toml").is_file() {
+    } else if dir.join("pyproject.toml").is_file()
+        || dir.join("uv.lock").is_file()
+        || dir.join("poetry.lock").is_file()
+        || dir.join("Pipfile.lock").is_file()
+        || dir.join("environment.yml").is_file()
+        || dir.join("environment.yaml").is_file()
+    {
         Some(MutateEcosystem::Python)
     } else if dir.join("package.json").is_file() || dir.join("tsconfig.json").is_file() {
         Some(MutateEcosystem::Js(detect_js_manager(dir)))
@@ -881,6 +903,10 @@ fn describe_tree(dir: &Path) -> String {
     for marker in [
         "Cargo.toml",
         "pyproject.toml",
+        "uv.lock",
+        "poetry.lock",
+        "Pipfile.lock",
+        "environment.yml",
         "package.json",
         "tsconfig.json",
         "go.mod",

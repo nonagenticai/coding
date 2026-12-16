@@ -50,17 +50,79 @@ pub enum Ecosystem {
 }
 
 impl Ecosystem {
-    /// Detect the ecosystem from the tree's own resolved lockfile. `None` means no lookup is
-    /// possible here: a manifest without a lock has no resolved versions to compare.
-    #[must_use]
-    pub fn detect(dir: &Path) -> Option<Self> {
+    /// Detect the ecosystem from the tree's own resolved lockfile. `Err` carries an honest reason
+    /// for a recognized manager this lookup does not support (Poetry, Pipenv, Conda, npm/bun/yarn/
+    /// pnpm, Maven/Gradle, `NuGet`) or for a tree with no resolved lockfile at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason when the tree has no lookup this runner implements.
+    pub fn detect(dir: &Path) -> Result<Self, String> {
         if dir.join("uv.lock").is_file() {
-            return Some(Self::Python);
+            return Ok(Self::Python);
         }
         if dir.join("Cargo.lock").is_file() {
-            return Some(Self::Rust);
+            return Ok(Self::Rust);
         }
-        None
+        if dir.join("poetry.lock").is_file()
+            || std::fs::read_to_string(dir.join("pyproject.toml"))
+                .is_ok_and(|text| text.contains("[tool.poetry]"))
+        {
+            return Err(
+                "Poetry projects have no outdated lookup in the runner image (only uv.lock and \
+                 Cargo.lock are supported)"
+                    .to_owned(),
+            );
+        }
+        if dir.join("Pipfile.lock").is_file() || dir.join("Pipfile").is_file() {
+            return Err(
+                "Pipenv projects have no outdated lookup in the runner image (only uv.lock and \
+                 Cargo.lock are supported)"
+                    .to_owned(),
+            );
+        }
+        if dir.join("environment.yml").is_file() || dir.join("environment.yaml").is_file() {
+            return Err(
+                "Conda environments have no outdated lookup in the runner image (only uv.lock and \
+                 Cargo.lock are supported)"
+                    .to_owned(),
+            );
+        }
+        if [
+            "package-lock.json",
+            "bun.lock",
+            "bun.lockb",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+        ]
+        .iter()
+        .any(|name| dir.join(name).is_file())
+            || dir.join("package.json").is_file()
+        {
+            return Err(
+                "JavaScript projects have no outdated lookup in the runner image (only uv.lock and \
+                 Cargo.lock are supported)"
+                    .to_owned(),
+            );
+        }
+        if ["pom.xml", "build.gradle", "build.gradle.kts"]
+            .iter()
+            .any(|name| dir.join(name).is_file())
+        {
+            return Err(
+                "Maven/Gradle projects have no outdated lookup in the runner image (only uv.lock \
+                 and Cargo.lock are supported)"
+                    .to_owned(),
+            );
+        }
+        if dir.join("packages.lock.json").is_file() || dir.join("packages.config").is_file() {
+            return Err(
+                "NuGet projects have no outdated lookup in the runner image (only uv.lock and \
+                 Cargo.lock are supported)"
+                    .to_owned(),
+            );
+        }
+        Err("no resolved uv.lock or Cargo.lock in this tree".to_owned())
     }
 }
 
@@ -840,12 +902,30 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         std::fs::write(dir.join("pyproject.toml"), "").expect("manifest");
         std::fs::write(dir.join("Cargo.toml"), "").expect("manifest");
-        assert_eq!(Ecosystem::detect(&dir), None, "a manifest is not a lock");
+        assert!(Ecosystem::detect(&dir).is_err(), "a manifest is not a lock");
         std::fs::write(dir.join("uv.lock"), "").expect("python lock");
-        assert_eq!(Ecosystem::detect(&dir), Some(Ecosystem::Python));
+        assert_eq!(Ecosystem::detect(&dir), Ok(Ecosystem::Python));
         let _ = std::fs::remove_file(dir.join("uv.lock"));
         std::fs::write(dir.join("Cargo.lock"), "").expect("rust lock");
-        assert_eq!(Ecosystem::detect(&dir), Some(Ecosystem::Rust));
+        assert_eq!(Ecosystem::detect(&dir), Ok(Ecosystem::Rust));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // An unsupported manager gets an explicit reason naming it, never a uv attempt.
+        let dir = std::env::temp_dir().join(format!(
+            "coding-upgrade-detect-unsupported-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("poetry.lock"), "").expect("poetry lock");
+        let reason = Ecosystem::detect(&dir).expect_err("poetry is unsupported");
+        assert!(reason.contains("Poetry"), "{reason}");
+        let _ = std::fs::remove_file(dir.join("poetry.lock"));
+        std::fs::write(dir.join("pyproject.toml"), "[tool.poetry]\nname = \"x\"\n")
+            .expect("poetry manifest");
+        let reason = Ecosystem::detect(&dir).expect_err("poetry manifest is unsupported");
+        assert!(reason.contains("Poetry"), "{reason}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
