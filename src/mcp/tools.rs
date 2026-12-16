@@ -2223,6 +2223,8 @@ async fn run_parity(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ad
     }
     if let Some(target) = opt_str(map, "target")? {
         parity.insert("target".to_owned(), json!(target));
+    } else if !parity.contains_key("target") {
+        parity.insert("target".to_owned(), json!("target"));
     }
     if let Some(schema) = map.get("schema")
         && !schema.is_null()
