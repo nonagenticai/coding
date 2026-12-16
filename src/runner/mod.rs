@@ -1235,6 +1235,7 @@ pub fn plan_with_toolchains(
             Profile::Python => return Some(PYTHON_COVERAGE),
             Profile::Go => return Some(GO_COVERAGE),
             Profile::Js if js == JsManager::Bun => return Some(JS_BUN_COVERAGE),
+            Profile::Js => {}
             Profile::C => {
                 return Some(match c {
                     CBuild::Cmake => C_CMAKE_COVERAGE,
