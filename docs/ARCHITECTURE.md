@@ -70,6 +70,27 @@ cancel poll.
   runner image's `CODING_RUNNER_TEST_FILTER` flag. `input.options.paths` filters a mutating job's
   returned changed files by `prefix`/`include`/`exclude`; `input.options.result_files`
   (`inline|artifact`) keeps small results inline or forces the artifact transport.
+- `input.options.coverage` (`test` only, supported profiles): run the profile's coverage-aware
+  test step and return `result.coverage` — `{computed, error?, files: [{path, lines?,
+  functions?, branches?}], totals: {lines?, functions?, branches?}, files_clipped}`, each metric
+  `{covered, total, percent}` (percent null when total is 0). Python uses pytest-cov JSON
+  (`--cov --cov-fail-under=0 --cov-report=json:…`), Rust `cargo llvm-cov nextest --lcov` (lcov or
+  llvm-cov JSON parse), Go `go test -coverprofile`, JS `bun test --coverage` (lcov or Istanbul
+  JSON; npm/pnpm answer explicit `computed:false`), C `gcovr --xml` (Cobertura XML; parsers also
+  cover gcov text, Java JaCoCo XML and C# coverlet/Cobertura XML for their profile slices).
+  Requested but uncomputed is always an explicit `computed:false` with `error`, never a silent
+  omission. Files are capped at 500 (`files_clipped:true`) and totals still describe every file.
+- `input.options.list_tests` (`test` only, exclusive with `coverage`/`race`/`test_filter`): run the
+  profile's compiled-in lister without tests, database or Redis (`cargo nextest list`,
+  `pytest --collect-only -q`, `go test -list . ./...`, `ctest -N`) and return bounded sorted names
+  in `result.list_tests` (`{check, names, count, truncated, source?, reason?}`, cap 500) usable
+  with `test_filter`. Profiles without a bounded lister (JS; Makefile-only C) return
+  `status: unsupported` with the reason.
+- `input.options.race` (`test` only, `go` profile only): add `-race` to the `go test` step.
+- `GET /api/capabilities`: each profile reports its markers, job kinds, tools, test types,
+  coverage support and formats, and `list_tests` discovery support; the document also lists
+  accepted/refused job kinds and static `runner_capabilities` flags (including `coverage`,
+  `list_tests`, `race`).
 - `input.analyze.families`: which static-analysis families an `analyze` job runs — a bounded list
   of `structure`, `complexity`, `dependency`, `quality` and `hunts`; omitted/empty means every
   family applicable to the tree's detected ecosystem. Only `analyze` may set it; unknown, repeated
@@ -106,6 +127,13 @@ Plans are compiled-in tables (`src/runner/mod.rs`), never a shell string:
   --output-junit <path>`; a Makefile-only tree runs `make` and `make test`. Lint and format run
   `clang-format` over the tree's discovered C/C++ sources (`--dry-run --Werror` for lint, `-i`
   for format). `lock` is `unsupported` for C/C++ (there is no lockfile).
+
+With `input.options.coverage`, the test step writes the profile's report and
+`src/runner/coverage.rs` parses it: Rust `cargo llvm-cov nextest --lcov` (one step, no doctests),
+Python pytest-cov JSON, Go `go test -coverprofile`, JS `bun test --coverage-reporter=lcov`, C
+gcov-instrumented build plus `gcovr --xml`. With `input.options.list_tests`,
+`src/runner/discovery.rs` parses the lister output (`cargo nextest list --message-format short`,
+`pytest --collect-only -q`, `go test -list . ./...`, `ctest -N`).
 
 Single-source jobs materialise at `/tmp/src`; multi-source jobs at `/tmp/sources/<name>` with a
 per-source `.target`. One Pod serves every source, so a Rust target and its pinned Python sources
@@ -526,6 +554,8 @@ than silently downgrading to the primary identity.
 | `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom` and `image_scan` reports |
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
 | `runner/command.rs` | the `command` kind: compiled-in allowlist, direct-argv execution, output caps, changed files |
+| `runner/coverage.rs` | normalized coverage: profile report paths and pure parsers (pytest JSON, lcov, llvm-cov JSON, Go coverprofile, Istanbul, JaCoCo, Cobertura/gcovr, gcov) |
+| `runner/discovery.rs` | bounded `list_tests` parsers (pytest collect, nextest/cargo list, go test -list, ctest -N, dotnet) |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
 | `limits.rs` | shared caps for upload, import, pack/unpack and delivery |
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |

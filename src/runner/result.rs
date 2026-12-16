@@ -13,6 +13,9 @@ use std::io::Write;
 
 use serde::Serialize;
 
+use crate::runner::coverage::CoverageReport;
+use crate::runner::discovery::TestListReport;
+
 /// The job's overall verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -550,6 +553,13 @@ pub struct RunnerResult {
     /// Structured test results parsed from the `JUnit` reports of `pytest`/`nextest` steps.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<TestReport>,
+    /// Normalized coverage for a `test` job that set `input.options.coverage`. Present whenever
+    /// coverage was requested, `computed: false` with an `error` when it could not be produced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageReport>,
+    /// Bounded test names for a `test` job that set `input.options.list_tests`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_tests: Option<TestListReport>,
     /// Files a mutating job (`format`, `lock`) changed in the tree, each gzip-compressed and
     /// base64-encoded so the whole result stays inside [`RESULT_LINE_BUDGET`]. Empty for every
     /// other kind, and empty when the changes were stored through the artifact transport.
@@ -597,6 +607,8 @@ impl RunnerResult {
             sboms: Vec::new(),
             analysis: Vec::new(),
             tests: Vec::new(),
+            coverage: None,
+            list_tests: None,
             files: Vec::new(),
             files_artifact: None,
             stdout: None,
@@ -760,6 +772,29 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
                 report.truncated = true;
                 trimmed = true;
             }
+        }
+        if !trimmed {
+            break;
+        }
+        line = serialise(&result)?;
+    }
+    // Coverage and test-discovery lists cap themselves at construction; halve them if a job
+    // still overflows, keeping the totals/count and marking the list clipped.
+    while line.len() > RESULT_LINE_BUDGET {
+        let mut trimmed = false;
+        if let Some(coverage) = result.coverage.as_mut()
+            && coverage.files.len() > 1
+        {
+            coverage.files.truncate(coverage.files.len() / 2);
+            coverage.files_clipped = true;
+            trimmed = true;
+        }
+        if let Some(list) = result.list_tests.as_mut()
+            && list.names.len() > 1
+        {
+            list.names.truncate(list.names.len() / 2);
+            list.truncated = true;
+            trimmed = true;
         }
         if !trimmed {
             break;

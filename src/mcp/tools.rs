@@ -732,6 +732,9 @@ fn run_tool_definition(name: &str, description: &str) -> Value {
                 "options": {"type": "object"},
                 "skip_doc_tests": {"type": "boolean"},
                 "test_filter": {"type": "string"},
+                "coverage": {"type": "boolean", "description": "Test only: compute coverage into result.coverage"},
+                "list_tests": {"type": "boolean", "description": "Test only: list test names into result.list_tests without running them"},
+                "race": {"type": "boolean", "description": "Go test only: run go test with -race"},
                 "profile": {"type": "string"},
                 "changes": {"type": "array", "items": {"type": "object"}},
                 "expected_revision": {"type": "integer"},
@@ -2120,6 +2123,9 @@ const RUN_KEYS: &[&str] = &[
     "options",
     "skip_doc_tests",
     "test_filter",
+    "coverage",
+    "list_tests",
+    "race",
     "profile",
     "changes",
     "expected_revision",
@@ -2202,6 +2208,11 @@ fn apply_options(
     }
     if let Some(filter) = opt_str(map, "test_filter")? {
         options.insert("test_filter".to_owned(), json!(filter));
+    }
+    for key in ["coverage", "list_tests", "race"] {
+        if let Some(value) = opt_bool(map, key)? {
+            options.insert(key.to_owned(), json!(value));
+        }
     }
     if !options.is_empty() {
         input.insert("options".to_owned(), Value::Object(options));

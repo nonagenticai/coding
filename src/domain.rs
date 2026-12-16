@@ -193,6 +193,23 @@ impl Profile {
             Self::C => &["CMakeLists.txt", "Makefile"],
         }
     }
+
+    /// Whether this profile has a coverage tool plan (`coverage.rs`). Every profile this branch
+    /// carries is supported; a later profile without one can return `false` and coverage is
+    /// refused at validation rather than silently omitted.
+    #[must_use]
+    pub fn supports_coverage(self) -> bool {
+        matches!(
+            self,
+            Self::Rust | Self::Python | Self::Js | Self::Go | Self::C
+        )
+    }
+
+    /// Whether this profile has a bounded test-name lister for `options.list_tests`.
+    #[must_use]
+    pub fn supports_list_tests(self) -> bool {
+        matches!(self, Self::Rust | Self::Python | Self::Go | Self::C)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -336,6 +353,19 @@ pub struct JobOptions {
     /// Where a mutating job should return its changed files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_files: Option<ResultFiles>,
+    /// Measure test coverage and return the normalized report in `result.coverage`. Only `test`
+    /// jobs on profiles with a supported coverage tool (all current profiles) may set it; a
+    /// requested report that could not be produced is reported `computed: false` with a reason.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub coverage: bool,
+    /// List the repository's test names instead of running them, into `result.list_tests`.
+    /// Only `test` jobs may set it; a profile without a bounded lister answers `unsupported`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub list_tests: bool,
+    /// Run Go tests with the race detector (`go test -race`). Only a `test` job whose sources all
+    /// use the `go` profile may set it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub race: bool,
 }
 
 impl JobOptions {
@@ -1314,7 +1344,7 @@ impl JobInput {
                 kind.as_str()
             )));
         }
-        self.validate_options()?;
+        self.validate_options(kind)?;
         if kind == JobKind::ImageScan {
             match &self.image {
                 Some(image) => validate_image_ref(image)?,
@@ -1548,7 +1578,63 @@ impl JobInput {
     }
 
     /// The option fields a job may set, checked before a row exists.
-    fn validate_options(&self) -> Result<(), InputError> {
+    fn validate_options(&self, kind: JobKind) -> Result<(), InputError> {
+        let profiles: Vec<Profile> = if self.sources.is_empty() {
+            vec![self.profile]
+        } else {
+            self.sources.iter().map(|named| named.profile).collect()
+        };
+        if self.options.coverage {
+            if kind != JobKind::Test {
+                return Err(InputError::new(
+                    "input.options.coverage is only valid for kind test",
+                ));
+            }
+            if let Some(profile) = profiles.iter().find(|profile| !profile.supports_coverage()) {
+                return Err(InputError::new(format!(
+                    "input.options.coverage is not supported for profile {}",
+                    profile.as_str()
+                )));
+            }
+        }
+        if self.options.list_tests {
+            if kind != JobKind::Test {
+                return Err(InputError::new(
+                    "input.options.list_tests is only valid for kind test",
+                ));
+            }
+            if self.options.coverage {
+                return Err(InputError::new(
+                    "input.options.list_tests and input.options.coverage are mutually exclusive: \
+                     listing tests does not run them",
+                ));
+            }
+            if self.options.race {
+                return Err(InputError::new(
+                    "input.options.list_tests and input.options.race are mutually exclusive: \
+                     listing tests does not run them",
+                ));
+            }
+            if self.options.test_filter.is_some() {
+                return Err(InputError::new(
+                    "input.options.test_filter is not valid with input.options.list_tests; list \
+                     the tests first, then send a filtered test job",
+                ));
+            }
+        }
+        if self.options.race {
+            if kind != JobKind::Test {
+                return Err(InputError::new(
+                    "input.options.race is only valid for a go test job",
+                ));
+            }
+            if let Some(profile) = profiles.iter().find(|profile| **profile != Profile::Go) {
+                return Err(InputError::new(format!(
+                    "input.options.race is only valid for profile go, not {}",
+                    profile.as_str()
+                )));
+            }
+        }
         if let Some(filter) = &self.options.test_filter
             && (filter.trim().is_empty()
                 || filter.len() > MAX_TEST_FILTER_BYTES
@@ -2124,6 +2210,140 @@ mod tests {
                 "bad filter {bad:?} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn coverage_list_tests_and_race_validate_by_kind_and_profile() {
+        let source = Source::Inline {
+            files: vec![InlineFile {
+                path: "go.mod".to_owned(),
+                text: "module example.com/x\n\ngo 1.23\n".to_owned(),
+            }],
+        };
+        let input = |profile: Profile, options: JobOptions| JobInput {
+            profile,
+            source: Some(source.clone()),
+            options,
+            ..JobInput::default()
+        };
+        // Absent options stay off the wire.
+        let wire = serde_json::to_string(&input(Profile::Go, JobOptions::default())).unwrap();
+        assert!(
+            !wire.contains("coverage") && !wire.contains("list_tests") && !wire.contains("race"),
+            "{wire}"
+        );
+        // coverage: test kind only, supported profiles only.
+        let coverage = JobOptions {
+            coverage: true,
+            ..JobOptions::default()
+        };
+        assert!(
+            input(Profile::Rust, coverage.clone())
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        assert!(
+            input(Profile::Go, coverage.clone())
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        assert!(
+            input(Profile::Go, coverage.clone())
+                .validate(JobKind::Check)
+                .is_err()
+        );
+        assert!(
+            input(Profile::Go, coverage.clone())
+                .validate(JobKind::Lint)
+                .is_err()
+        );
+        // race: only a go test job.
+        let race = JobOptions {
+            race: true,
+            ..JobOptions::default()
+        };
+        assert!(
+            input(Profile::Go, race.clone())
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        assert!(
+            input(Profile::Go, race.clone())
+                .validate(JobKind::Check)
+                .is_err()
+        );
+        assert!(
+            input(Profile::Rust, race.clone())
+                .validate(JobKind::Test)
+                .is_err()
+        );
+        // coverage + race on a go test job is valid.
+        let both = JobOptions {
+            coverage: true,
+            race: true,
+            ..JobOptions::default()
+        };
+        assert!(input(Profile::Go, both).validate(JobKind::Test).is_ok());
+        // list_tests: test kind only, exclusive with running options.
+        let list = JobOptions {
+            list_tests: true,
+            ..JobOptions::default()
+        };
+        assert!(
+            input(Profile::Rust, list.clone())
+                .validate(JobKind::Test)
+                .is_ok()
+        );
+        assert!(
+            input(Profile::Rust, list.clone())
+                .validate(JobKind::Check)
+                .is_err()
+        );
+        assert!(
+            input(
+                Profile::Rust,
+                JobOptions {
+                    list_tests: true,
+                    coverage: true,
+                    ..JobOptions::default()
+                }
+            )
+            .validate(JobKind::Test)
+            .is_err()
+        );
+        assert!(
+            input(
+                Profile::Rust,
+                JobOptions {
+                    list_tests: true,
+                    test_filter: Some("test(a)".to_owned()),
+                    ..JobOptions::default()
+                }
+            )
+            .validate(JobKind::Test)
+            .is_err()
+        );
+        // Multi-source: race requires every source to be Go.
+        let mixed = JobInput {
+            profile: Profile::Rust,
+            sources: vec![
+                NamedSource {
+                    name: "a".to_owned(),
+                    profile: Profile::Go,
+                    source: source.clone(),
+                    root: None,
+                },
+                NamedSource {
+                    name: "b".to_owned(),
+                    profile: Profile::Python,
+                    source: source.clone(),
+                    root: None,
+                },
+            ],
+            options: race,
+            ..JobInput::default()
+        };
+        assert!(mixed.validate(JobKind::Test).is_err());
     }
 
     #[test]

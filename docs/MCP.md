@@ -104,6 +104,9 @@ a deterministic `Idempotency-Key` (unless the caller supplies one) recorded in t
 | `job_files_list` | `POST /api/jobs/files` (paged stored changed-file artifacts) |
 | `job_apply_files` | `POST /api/jobs/status` → decode + verify `result.files[]` → one pinned `POST /api/workspaces/apply` |
 
+Run helpers pass `skip_doc_tests`, `test_filter`, `coverage`, `list_tests` and `race` through to
+`input.options` (the coding service validates kind/profile rules: `coverage`/`list_tests` are
+`test` only, `race` is Go `test` only; `options` remains an arbitrary object pass-through too).
 `job_wait` returns a terminal job; a job still queued/running at the deadline is returned with
 `wait_timed_out: true`. `job_submit` accepts every job kind the coding service accepts,
 including `command` (bounded allowlisted argv) and `github` (PR feedback loop). The adapter's

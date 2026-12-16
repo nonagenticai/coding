@@ -105,6 +105,46 @@ async fn a_kind_without_a_plan_is_unsupported() {
 }
 
 #[tokio::test]
+async fn list_tests_for_js_is_an_honest_unsupported_result() {
+    let work = WorkDir::new("list-tests-js");
+    let source = Source::Inline {
+        files: vec![InlineFile {
+            path: "package.json".to_owned(),
+            text: "{\"name\": \"demo\", \"scripts\": {\"test\": \"bun test\"}}\n".to_owned(),
+        }],
+    };
+    let mut spec = spec(JobKind::Test, Some(source));
+    spec.input.profile = Profile::Js;
+    spec.input.options.list_tests = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    let report = result.list_tests.as_ref().expect("list_tests report");
+    assert!(report.names.is_empty());
+    assert!(
+        report
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("no bounded lister")),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn requested_coverage_is_explicitly_uncomputed_when_the_job_stops_early() {
+    let work = WorkDir::new("coverage-early");
+    let mut spec = spec(JobKind::Test, Some(crate_source(false)));
+    spec.input.profile = Profile::Python;
+    spec.input.options.coverage = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    let coverage = result.coverage.as_ref().expect("explicit coverage object");
+    assert!(!coverage.computed);
+    assert!(coverage.error.is_some(), "{coverage:?}");
+}
+
+#[tokio::test]
 async fn a_passing_crate_reports_succeeded_with_an_exit_code() {
     let work = WorkDir::new("passing");
     let mut cancel = Cancellation::new().expect("signal handler");

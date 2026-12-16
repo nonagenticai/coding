@@ -960,7 +960,16 @@ async fn run_helpers_cover_gates_and_reports() {
         )
         .await;
     client
-        .ok("run_test", json!({"workspace": "w", "test_filter": "name"}))
+        .ok(
+            "run_test",
+            json!({
+                "workspace": "w",
+                "test_filter": "name",
+                "coverage": true,
+                "list_tests": true,
+                "race": true
+            }),
+        )
         .await;
     client.ok("run_lint", json!({"workspace": "w"})).await;
     client
@@ -1024,6 +1033,12 @@ async fn run_helpers_cover_gates_and_reports() {
         json!(true)
     );
     assert_eq!(submits[1].body["input"]["options"]["test_filter"], "name");
+    assert_eq!(submits[1].body["input"]["options"]["coverage"], json!(true));
+    assert_eq!(
+        submits[1].body["input"]["options"]["list_tests"],
+        json!(true)
+    );
+    assert_eq!(submits[1].body["input"]["options"]["race"], json!(true));
     assert_eq!(submits[3].body["input"]["profile"], "python");
     let evaluate = &submits[6].body["input"]["evaluate"];
     assert_eq!(evaluate["kind"], "test");
