@@ -97,6 +97,32 @@ pub fn check_writable(roots: &[WorkspaceRoot], path: &str) -> Result<(), Workspa
     Ok(())
 }
 
+/// Refuse an edit operation path that overlaps a read-only root: either the path lies inside
+/// the root, or the path is the root itself or an ancestor of it (a directory delete/move over
+/// that path would remove the protected files beneath it).
+///
+/// # Errors
+///
+/// `WorkspaceError::PathProtected` naming the path and the protecting root.
+pub fn check_op_writable(roots: &[WorkspaceRoot], path: &str) -> Result<(), WorkspaceError> {
+    if let Some(root) = protected_root(roots, path) {
+        return Err(WorkspaceError::PathProtected(format!(
+            "path {path:?} is inside the read-only workspace root {:?}",
+            root.root
+        )));
+    }
+    if let Some(root) = roots
+        .iter()
+        .find(|root| root.read_only && !root.root.is_empty() && path_under_root(&root.root, path))
+    {
+        return Err(WorkspaceError::PathProtected(format!(
+            "path {path:?} contains the read-only workspace root {:?}",
+            root.root
+        )));
+    }
+    Ok(())
+}
+
 /// Load a workspace's roots.
 ///
 /// # Errors
@@ -1367,7 +1393,7 @@ pub async fn apply(
     let workspace_roots = roots_in_tx(&mut tx, tenant, id).await?;
     for op in ops {
         for path in op_paths(op) {
-            check_writable(&workspace_roots, path).map_err(|error| ws_err(&error))?;
+            check_op_writable(&workspace_roots, path).map_err(|error| ws_err(&error))?;
         }
     }
 
@@ -1375,10 +1401,15 @@ pub async fn apply(
     let metas: Vec<FileMeta> = if paths.is_empty() {
         Vec::new()
     } else {
+        // A directory delete or move names only the directory path in the op; the engine needs
+        // every existing file beneath each referenced path to apply it over the real tree.
         sqlx::query_as(
             r#"
             SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_files
-            WHERE tenant_id = $1 AND workspace_id = $2::uuid AND path = ANY($3)
+            WHERE tenant_id = $1 AND workspace_id = $2::uuid
+              AND (path = ANY($3)
+                   OR EXISTS (SELECT 1 FROM unnest($3::text[]) AS p
+                              WHERE starts_with(path, p || '/')))
             "#,
         )
         .bind(tenant)

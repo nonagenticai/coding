@@ -16,7 +16,7 @@ use tokio::time::Instant as TokioInstant;
 
 use crate::domain::{JobKind, Profile, Source};
 use crate::runner::plan;
-use crate::runner::plan_with_toolchains;
+use crate::runner::plan_with_tree;
 use crate::runner::postgres;
 use crate::runner::redis;
 use crate::runner::result::{
@@ -558,6 +558,7 @@ pub async fn run_in_with(
                 | JobKind::CrateMap
                 | JobKind::DependencyUpgrade
                 | JobKind::Sbom
+                | JobKind::SbomVulns
                 | JobKind::ImageScan
                 | JobKind::Format
                 | JobKind::Lock
@@ -694,13 +695,25 @@ pub async fn run_in_with(
     // `image_scan` names a registry reference and carries no source tree at all, so the report
     // loop below (which skips units without one) can never reach it: its check is the scan.
     if spec.kind == JobKind::ImageScan {
-        let outcome = crate::runner::reports::image_scan(
-            tools,
-            spec.input.image.as_deref().unwrap_or_default(),
-            deadline,
-            cancel,
-        )
-        .await;
+        let outcome = if let Some(image) = spec.input.image.as_deref() {
+            crate::runner::reports::image_scan(tools, image, deadline, cancel).await
+        } else {
+            match units.iter().find(|unit| unit.source.is_some()) {
+                Some(unit) => {
+                    crate::runner::reports::image_scan_tree(
+                        tools,
+                        &unit_plan_dir(unit),
+                        deadline,
+                        cancel,
+                    )
+                    .await
+                }
+                None => crate::runner::reports::Outcome::Unsupported(
+                    "kind image_scan needs input.image or a source tree carrying a Dockerfile"
+                        .to_owned(),
+                ),
+            }
+        };
         let (status, summary) = match outcome {
             crate::runner::reports::Outcome::Reports {
                 checks,
@@ -722,8 +735,8 @@ pub async fn run_in_with(
         return result;
     }
 
-    // The report kinds (`crate_map`, `dependency_upgrade`, `sbom`) have no command plan and read
-    // the materialised trees directly. They run BEFORE the profile-marker gate for the same reason
+    // The report kinds (`crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns`) have no command
+    // plan and read the materialised trees directly. They run BEFORE the profile-marker gate for the same reason
     // the security kinds do: they detect their ecosystem from the tree, not from
     // `input.profile`, so a Python repository sent as `rust` is still answered.
     let upgrade_apply = spec.kind == JobKind::DependencyUpgrade
@@ -734,7 +747,7 @@ pub async fn run_in_with(
             .is_some_and(|upgrade| upgrade.apply);
     if matches!(
         spec.kind,
-        JobKind::CrateMap | JobKind::DependencyUpgrade | JobKind::Sbom
+        JobKind::CrateMap | JobKind::DependencyUpgrade | JobKind::Sbom | JobKind::SbomVulns
     ) && !upgrade_apply
     {
         let mut summaries: Vec<String> = Vec::new();
@@ -1148,13 +1161,14 @@ pub async fn run_in_with(
         if java_gradle_without_jacoco {
             plan_options.coverage = false;
         }
-        let Some(planned) = plan_with_toolchains(
+        let Some(planned) = plan_with_tree(
             unit.profile,
             spec.kind,
             &plan_options,
             js_manager,
             c_build,
             java_build,
+            &plan_dir,
         ) else {
             continue;
         };
@@ -1449,6 +1463,7 @@ pub async fn run_in_with(
                     spec.input.options.test_filter.as_deref(),
                     spec.input.options.race,
                 );
+                crate::runner::apply_build_args(step, &spec.input.options.build_args, &mut argv);
                 let mut nextest_config: Option<PathBuf> = None;
                 if step.program == "clang-format" {
                     for file in crate::runner::c_source_files(&plan_dir) {
@@ -1657,20 +1672,40 @@ pub async fn run_in_with(
                                     println!("== tests: {error}");
                                 }
                             }
-                        } else if step.name == "mvn test" || step.name == "gradle test" {
-                            // Surefire and Gradle write one JUnit XML per test class. Without them
-                            // (an early build failure, or a tool that never reached the test phase)
-                            // fall back to the console summary line when the output carries one.
-                            let report_dir = match java_build {
-                                crate::runner::JavaBuild::Maven => {
-                                    plan_dir.join("target").join("surefire-reports")
+                        } else if matches!(
+                            step.name,
+                            "mvn test" | "mvn verify" | "gradle test" | "gradle integrationTest"
+                        ) {
+                            // Surefire, Failsafe and Gradle write one JUnit XML per test class.
+                            // Without them (an early build failure, or a tool that never reached
+                            // the test phase) fall back to the console summary line when the
+                            // output carries one.
+                            let report_dirs: Vec<std::path::PathBuf> = match (java_build, step.name)
+                            {
+                                (crate::runner::JavaBuild::Maven, "mvn verify") => vec![
+                                    plan_dir.join("target").join("surefire-reports"),
+                                    plan_dir.join("target").join("failsafe-reports"),
+                                ],
+                                (crate::runner::JavaBuild::Maven, _) => {
+                                    vec![plan_dir.join("target").join("surefire-reports")]
                                 }
-                                crate::runner::JavaBuild::Gradle => {
-                                    plan_dir.join("build").join("test-results").join("test")
+                                (crate::runner::JavaBuild::Gradle, "gradle integrationTest") => {
+                                    vec![
+                                        plan_dir
+                                            .join("build")
+                                            .join("test-results")
+                                            .join("integrationTest"),
+                                    ]
+                                }
+                                (crate::runner::JavaBuild::Gradle, _) => {
+                                    vec![plan_dir.join("build").join("test-results").join("test")]
                                 }
                             };
-                            let report_files =
-                                crate::runner::junit::find_junit_reports(&report_dir);
+                            let mut report_files = Vec::new();
+                            for report_dir in &report_dirs {
+                                report_files
+                                    .extend(crate::runner::junit::find_junit_reports(report_dir));
+                            }
                             if !report_files.is_empty() {
                                 match crate::runner::junit::parse_file_list(
                                     &report_files,
@@ -2996,6 +3031,17 @@ pub(crate) async fn run_child(
     // every rustc invocation would fail on the missing wrapper, so the runner drops it here.
     if !sccache_available() {
         command.env_remove("RUSTC_WRAPPER");
+    }
+    // A JS/TS tree's installed dependencies put their CLIs in `node_modules/.bin`, as npm scripts
+    // expect; prepend it to the inherited PATH (which carries the image's global binaries) for
+    // every child whose tree has one.
+    let node_bin = ctx.dir.join("node_modules").join(".bin");
+    if node_bin.is_dir() {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(node_bin).chain(std::env::split_paths(&inherited));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            command.env("PATH", joined);
+        }
     }
     for (key, value) in ctx.env {
         command.env(key, value);

@@ -60,7 +60,7 @@ From `conveyor@origin/main`:
   (`coding_jobs.create`, idempotency required, verified by `jobs_get`) and `jobs_get`.
 - Input schema: `CodingJobCreateIn` in `external.rs` mirrors `coding/src/domain.rs`
   (`JobInput`, `Source`, `NamedSource`, `OutputSpec`, `ParitySpec`, `ReadSpec`) field for field.
-  `CodingJobKind` lists **15 of the 17** kinds: it has no `sbom` or `image_scan` variant. Its
+  `CodingJobKind` lists 15 of the 18 kinds: it has no `sbom`, `sbom_vulns` or `image_scan` variant. Its
   `parity` input carries the `OpenAPI` shape; this service now also types `parity.schema` and
   `parity.behaviour`, while `parity_perf` remains refused at create with no input shape.
 - Rewrite process definitions name coding capabilities in acceptance prose only:
@@ -94,7 +94,7 @@ Status legend: **ported** = a job kind does the work; **partial** = job kind exi
 
 | Family (routes) | Rust status | Verdict |
 |---|---|---|
-| Workspace lifecycle: list/create/get/status/delete, mkdir/touch/write-file/files/search/move/delete (`/api/workspaces/*`) | **ported** — `/api/workspaces/*` routes (`src/routes/workspaces.rs`) create, read, search, apply, import, diff and delete workspaces; a job consumes `source: {kind: "workspace", id}` and runs in one ephemeral Pod | **ported** |
+| Workspace lifecycle: list/create/get/status/delete, mkdir/touch/write-file/files/search/move/delete (`/api/workspaces/*`) | **ported** — `/api/workspaces/*` routes (`src/routes/workspaces.rs`) create, read, search, apply, import, diff and delete workspaces; `apply` includes `mkdir` and directory-prefix `move`/`delete`; a job consumes `source: {kind: "workspace", id}` and runs in one ephemeral Pod | **ported** |
 | Workspace git: status/diff/commit/restore/branch/fetch/push | **absent** | **drop** — delivery is `github_op`; there is no persistent checkout to diff |
 | `install-dependencies`, `dependency-status`, `package-upgrade`, `package-modify` | **partial** — `dependency_upgrade` supports the outdated lookup and `input.upgrade {apply: true, packages?}` (lockfile rewrite within manifest constraints, returning changed files); `check` plans install deps; arbitrary manifest add/remove/replace is absent | **fold** — see backlog status row 3 |
 | `exec`, `exec/async`, `exec/jobs/{id}` (arbitrary allowlisted command) | **absent, by design** — the runner runs compiled-in plans only (`src/runner/mod.rs`) | **drop** |
@@ -118,8 +118,8 @@ Status legend: **ported** = a job kind does the work; **partial** = job kind exi
 
 | Family | Rust status | Verdict |
 |---|---|---|
-| `scan/{container}` (sync/async/quick/report), `analyze-vulnerabilities`, `sbom/*`, `scan/{container}/image` | **ported** as job kinds `scan`, `analyze`, `sbom`, `image_scan` (async model = the job lifecycle) | **ported** |
-| `dependencies/*` read (inventory, outdated, vulnerable, report) | **ported** — `scan` dependency check, `dependency_upgrade` lookup | **ported** |
+| `scan/{container}` (sync/async/quick/report), `analyze-vulnerabilities`, `sbom/*`, `scan/{container}/image` | **ported** as job kinds `scan`, `analyze`, `sbom`, `sbom_vulns` (syft+grype) and `image_scan` (image or Dockerfile base-image tree) | **ported** |
+| `dependencies/*` read (inventory, outdated, vulnerable, report) | **ported** — `scan` dependency check and recursive multi-ecosystem inventory (uv/poetry/Pipenv/conda, npm/yarn/pnpm/bun, Cargo, Go, Maven/Gradle, NuGet, composer, Bundler), `analyze` dependency inventory, cargo-deny, `dependency_upgrade` lookup | **ported** |
 | `dependencies/*` write (`upgrade`, `upgrade-major`, `upgrade-cves`, `add`, `remove`, `replace`) | **partial** — `dependency_upgrade` with `input.upgrade.apply: true` rewrites the lockfile within manifest constraints and returns changed files; manifest add/remove/replace and major/CVE-targeted edits are absent | **fold** remaining into `dependency_upgrade` |
 | `validate` snippet, `sandbox-config/*`, `patterns`, `system/*` (detect/generate-script/dockerfile/ci-config/list-known) | **absent, documented as not ported** (`docs/ARCHITECTURE.md`) | **drop** — snippet execution and generated OS manifests were deliberately excluded; the runner toolchain is fixed at image build |
 
@@ -133,7 +133,7 @@ Status legend: **ported** = a job kind does the work; **partial** = job kind exi
 
 | Family | Rust status | Verdict |
 |---|---|---|
-| Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build`, `format` and `lock` kinds with `rust`/`python`/`js`/`go`/`c`/`java`/`csharp` profiles, coverage for every profile (Gradle Java coverage writes the runner-owned `.coding-jacoco.init.gradle` init script to enable the JaCoCo XML report; Python coverage injects `pytest-cov` with `uv run --with pytest-cov`) and bounded `list_tests` for rust/python/go/c/csharp (Makefile-only C answers `unsupported` at run); plans and parsers are covered by unit and fake-tool tests, while real toolchains run in the kata runner image, not on the CI host | **ported** (guarded integration) |
+| Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build`, `format` and `lock` kinds with `rust`/`python`/`js`/`go`/`c`/`java`/`csharp` profiles, coverage for every profile (Gradle Java coverage writes the runner-owned `.coding-jacoco.init.gradle` init script to enable the JaCoCo XML report; Python coverage injects `pytest-cov` with `uv run --with pytest-cov`), bounded `list_tests` for rust/python/go/c/csharp/js/java (Makefile-only C answers `unsupported` at run), JS `test_filter`, Java/C#/Go `integration` + `build_args` plans, bundled JS eslint/prettier/tsc fallbacks, and `evaluate` options `coverage`/`list_tests`/`race` under `evaluate.kind: test`; plans and parsers are covered by unit and fake-tool tests, while real toolchains run in the kata runner image, not on the CI host | **ported** (guarded integration) |
 | Results store/history/archive, orchestration suites and plans | **absent** | **drop** — conveyor's flow records job ids; `GET /api/jobs/{id}` + events is the durable record |
 | AI test insights (`/api/tests/ai/*`, 26 routes) | **absent** | **drop** |
 | Parity harness (`/api/parity/*`: openapi, schema, behaviour, perf) | **implemented (perf refused)** — `parity_openapi` (`src/parity.rs`), `parity_schema` (`src/parity_schema.rs`) and `parity_behaviour` (`src/parity_behaviour.rs`); `parity_perf` refused at create (`parity_perf` has no consumer). Pure diff/migration-detection and CLI behaviour tests always run in CI; the Postgres 19/Redis integration tests print an explicit `SKIP` when those binaries are absent | **done** — backlog item 1 |
@@ -219,7 +219,13 @@ The report above is the point-in-time audit; this section records what has since
 | 5 | Conveyor side | **in progress** | conveyor #2588 (workspace actions, updated create schema, toolkit tools); #2591 (agent grants + `run.external_ref`, blocked on #2588) |
 | 6 | Do not port | unchanged | the drop verdicts stand |
 
-Additional agent-facing gaps closed after the report: the mutating `format` and `lock` kinds returning
+Additional agent-facing gaps closed after the report: JS/TS bundled lint/format/typecheck (eslint/
+prettier/tsc in the runner image), bounded Java/C#/Go integration builds and `build_args` (Maven
+verify/Failsafe, Gradle tasks, Maven profiles), recursive multi-ecosystem dependency scanning and
+cargo-deny, `sbom_vulns` (syft+grype) and Dockerfile base-image scanning, workspace `mkdir` and
+directory move/delete, `evaluate` test options and JS `test_filter`.
+
+The mutating `format` and `lock` kinds returning
 changed files gzip+base64 (#66), `input.options.test_filter` for targeted runs (#67), and the split
 `CODING_SOURCE_REPOS` / `CODING_OUTPUT_REPOS` allowlists with `owner/*` patterns (#65).
 The bounded `command` kind (lane `lane/command-kind`) closes the codegen/migration gap without a

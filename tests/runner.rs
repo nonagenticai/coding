@@ -1366,6 +1366,11 @@ fn tools_with(
         cargo: fake_tool(&dir, "cargo-fixture", "echo '{}'; exit 0"),
         uv: fake_tool(&dir, "uv", "exit 0"),
         cargo_audit: fake_tool(&dir, "cargo-audit", cargo_audit),
+        cargo_deny: fake_tool(
+            &dir,
+            "cargo-deny",
+            "echo '{\"type\":\"summary\",\"fields\":{}}' >&2; exit 0",
+        ),
         pip_audit: fake_tool(&dir, "pip-audit", pip_audit),
         ruff: fake_tool(&dir, "ruff", ruff),
         semgrep: fake_report(&dir, "semgrep", r#"{"results":[],"errors":[]}"#),
@@ -1373,6 +1378,8 @@ fn tools_with(
         syft: fake_tool(&dir, "syft", "exit 0"),
         trivy: fake_tool(&dir, "trivy", "exit 0"),
         eslint: fake_report(&dir, "eslint", "[]"),
+        prettier: "prettier",
+        tsc: "tsc",
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("images/runner/betterleaks-fleet.toml")
@@ -1728,6 +1735,316 @@ async fn scan_falls_back_to_trivy_for_a_package_json_tree() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one monorepo fixture over four ecosystems.
+async fn scan_audits_monorepo_manifests_recursively_and_reports_paths() {
+    let work = WorkDir::new("scan-monorepo");
+    let report = r#"{"SchemaVersion":2,"Results":[
+        {"Target":"services/api/poetry.lock","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-1001","Title":"poetry vuln","Severity":"HIGH","PkgName":"requests","InstalledVersion":"2.0.0","FixedVersion":"2.1.0"}]},
+        {"Target":"web/bun.lock","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-1002","Title":"bun vuln","Severity":"MEDIUM","PkgName":"lodash","InstalledVersion":"4.17.20","FixedVersion":"4.17.21"}]},
+        {"Target":"admin/pom.xml","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-1003","Title":"maven vuln","Severity":"HIGH","PkgName":"org.slf4j:slf4j-api","InstalledVersion":"1.7.0","FixedVersion":"2.0.9"}]},
+        {"Target":"desktop/packages.config","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-1004","Title":"nuget vuln","Severity":"HIGH","PkgName":"Newtonsoft.Json","InstalledVersion":"12.0.0","FixedVersion":"13.0.3"}]}
+    ]}"#;
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    std::fs::write(
+        Path::new(tools.trivy),
+        format!("#!/bin/sh\ncat <<'EOF'\n{report}\nEOF\nexit 0\n"),
+    )
+    .expect("rewrite trivy");
+    // Poetry must never be sent to `uv export --locked`.
+    rewrite_tool(tools.uv, "echo uv-must-not-run >&2; exit 9");
+    let source = inline_source(&[
+        (
+            "services/api/pyproject.toml",
+            "[tool.poetry]\nname = \"api\"\ndependencies = { requests = \"^2\" }\n",
+        ),
+        (
+            "services/api/poetry.lock",
+            "[[package]]\nname = \"requests\"\nversion = \"2.0.0\"\n",
+        ),
+        ("web/bun.lock", "{\"lockfileVersion\":1}\n"),
+        ("admin/pom.xml", "<project/>\n"),
+        ("desktop/packages.config", "<packages/>\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let deps: Vec<_> = result
+        .checks
+        .iter()
+        .filter(|check| check.name == "dependencies")
+        .collect();
+    assert!(!deps.is_empty(), "{result:?}");
+    let trivy_check = deps
+        .iter()
+        .find(|check| {
+            check
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("services/api/poetry.lock"))
+        })
+        .expect("the trivy check names the poetry manifest");
+    assert_eq!(
+        trivy_check.status,
+        coding::runner::result::CheckStatus::Passed
+    );
+    let findings = trivy_check.findings.as_ref().expect("findings");
+    let paths: Vec<&str> = findings
+        .items
+        .iter()
+        .filter_map(|item| item.path.as_deref())
+        .collect();
+    for expected in [
+        "services/api/poetry.lock",
+        "web/bun.lock",
+        "admin/pom.xml",
+        "desktop/packages.config",
+    ] {
+        assert!(paths.contains(&expected), "missing {expected}: {paths:?}");
+    }
+    let reason = trivy_check.reason.as_deref().unwrap_or("");
+    for ecosystem in ["poetry", "bun", "maven", "nuget"] {
+        assert!(reason.contains(ecosystem), "{reason}");
+    }
+    assert!(
+        !result
+            .checks
+            .iter()
+            .any(|check| check.status == coding::runner::result::CheckStatus::Failed),
+        "a poetry tree must not produce a uv failure: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn scan_marks_a_missing_lock_scanner_unavailable_not_crashed() {
+    let work = WorkDir::new("scan-trivy-missing");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    // A path that cannot exist is not on PATH and is not a file: `tool_available` is false.
+    let tools = coding::runner::security::Tools {
+        trivy: "/nonexistent/coding-trivy",
+        ..tools
+    };
+    let source = inline_source(&[("web/bun.lock", "{\"lockfileVersion\":1}\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let deps = result
+        .checks
+        .iter()
+        .find(|check| check.name == "dependencies")
+        .expect("a dependencies check");
+    assert_eq!(
+        deps.status,
+        coding::runner::result::CheckStatus::Unavailable,
+        "{deps:?}"
+    );
+    let reason = deps.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("no vulnerability scanner"), "{reason}");
+    assert!(reason.contains("web/bun.lock"), "{reason}");
+}
+
+#[tokio::test]
+async fn scan_runs_cargo_deny_with_repo_config_and_reports_findings() {
+    let work = WorkDir::new("scan-cargo-deny");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("deny-args");
+    let body = format!(
+        r#"printf '%s\n' "$*" >> '{}'
+echo '{{"type":"diagnostic","fields":{{"code":"unlicensed","severity":"error","message":"license not allowed","labels":[{{"span":"Cargo.toml:1:1"}}],"graphs":[{{"Krate":{{"name":"badcrate","version":"1.2.3"}}}}]}}}}' >&2
+echo '{{"type":"summary","fields":{{"licenses":{{"errors":1}}}}}}' >&2
+exit 1"#,
+        log.display()
+    );
+    let mut tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        r#"echo '{"vulnerabilities":{"found":false,"count":0,"list":[]}}'; exit 0"#,
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    tools.cargo_deny = fake_tool(&dir, "cargo-deny", &body);
+    let source = inline_source(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        ),
+        ("Cargo.lock", "version = 4\n"),
+        ("deny.toml", "[licenses]\nallow = [\"MIT\"]\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Scan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let deny = result
+        .checks
+        .iter()
+        .find(|check| check.name == "cargo-deny")
+        .expect("a cargo-deny check");
+    assert_eq!(deny.status, coding::runner::result::CheckStatus::Passed);
+    let findings = deny.findings.as_ref().expect("cargo-deny findings");
+    assert_eq!(findings.items[0].id, "unlicensed");
+    assert_eq!(findings.items[0].package.as_deref(), Some("badcrate"));
+    assert_eq!(findings.items[0].path.as_deref(), Some("Cargo.toml"));
+    // argv: global --format json, the repository config, then `check`.
+    let args = std::fs::read_to_string(&log).expect("deny argv log");
+    assert_eq!(
+        args.trim(),
+        "--format json --config deny.toml check",
+        "cargo-deny argv"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one monorepo fixture over four ecosystems.
+async fn analyze_dependency_inventory_recurses_monorepo_and_new_managers() {
+    let work = WorkDir::new("analyze-deps-monorepo");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        (
+            "services/api/poetry.lock",
+            "[[package]]\nname = \"requests\"\nversion = \"2.32.0\"\n",
+        ),
+        (
+            "web/bun.lock",
+            "{\"packages\":{\"react\":[\"react@19.0.0\",\"\",{},\"sha512-x\"]}}",
+        ),
+        (
+            "admin/pom.xml",
+            "<project><dependencies><dependency><groupId>org.slf4j</groupId>\
+             <artifactId>slf4j-api</artifactId><version>2.0.9</version></dependency>\
+             </dependencies></project>",
+        ),
+        (
+            "desktop/packages.config",
+            "<packages><package id=\"Newtonsoft.Json\" version=\"13.0.3\" /></packages>",
+        ),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Dependency]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.status, coding::runner::result::FamilyStatus::Ran);
+    let inventory = family.dependencies.as_ref().expect("inventory");
+    for expected in [
+        "services/api/poetry.lock",
+        "web/bun.lock",
+        "admin/pom.xml",
+        "desktop/packages.config",
+    ] {
+        assert!(
+            inventory.sources.iter().any(|source| source == expected),
+            "missing source {expected}: {:?}",
+            inventory.sources
+        );
+    }
+    assert!(inventory.items.iter().any(|item| {
+        item.name == "requests"
+            && item.version.as_deref() == Some("2.32.0")
+            && item.path == "services/api/poetry.lock"
+    }));
+    assert!(inventory.items.iter().any(|item| {
+        item.name == "react"
+            && item.version.as_deref() == Some("19.0.0")
+            && item.path == "web/bun.lock"
+    }));
+    assert!(inventory.items.iter().any(|item| {
+        item.name == "org.slf4j:slf4j-api"
+            && item.version.as_deref() == Some("2.0.9")
+            && item.path == "admin/pom.xml"
+    }));
+    assert!(inventory.items.iter().any(|item| {
+        item.name == "Newtonsoft.Json"
+            && item.version.as_deref() == Some("13.0.3")
+            && item.path == "desktop/packages.config"
+    }));
+}
+
+#[tokio::test]
+async fn poetry_lock_and_upgrade_return_an_honest_unsupported_reason() {
+    let work = WorkDir::new("poetry-honest");
+    let tools = report_tools(
+        work.source(),
+        "echo uv-must-not-run >&2; exit 9",
+        "echo cargo-must-not-run >&2; exit 9",
+    );
+    let source = inline_source(&[
+        (
+            "pyproject.toml",
+            "[tool.poetry]\nname = \"api\"\ndependencies = { requests = \"^2\" }\n",
+        ),
+        (
+            "poetry.lock",
+            "[[package]]\nname = \"requests\"\nversion = \"2.32.0\"\n",
+        ),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let lock = exec::run_in_with(
+        &tools,
+        &spec(JobKind::Lock, Some(source.clone())),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(lock.status, Status::Unsupported, "{lock:?}");
+    assert!(
+        lock.summary.contains("poetry") && lock.summary.contains("only uv.lock"),
+        "{}",
+        lock.summary
+    );
+
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let upgrade = exec::run_in_with(
+        &tools,
+        &spec(JobKind::DependencyUpgrade, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(upgrade.status, Status::Unsupported, "{upgrade:?}");
+    assert!(upgrade.summary.contains("Poetry"), "{}", upgrade.summary);
+}
+
+#[tokio::test]
 async fn analyze_rust_reports_clippy() {
     let work = WorkDir::new("analyze-rust");
     let report = r#"{"reason":"compiler-message","message":{"level":"warning","code":{"code":"clippy::unwrap_used"},"message":"used unwrap","spans":[{"file_name":"src/lib.rs","line_start":3,"is_primary":true}]}}"#;
@@ -2003,6 +2320,11 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
         cargo: fake_tool(&dir, "cargo-fixture", cargo),
         uv: fake_tool(&dir, "uv", uv),
         cargo_audit: fake_tool(&dir, "cargo-audit", "exit 0"),
+        cargo_deny: fake_tool(
+            &dir,
+            "cargo-deny",
+            "echo '{\"type\":\"summary\",\"fields\":{}}' >&2; exit 0",
+        ),
         pip_audit: fake_tool(&dir, "pip-audit", "exit 0"),
         ruff: fake_tool(&dir, "ruff", "exit 0"),
         semgrep: fake_tool(&dir, "semgrep", "exit 0"),
@@ -2010,6 +2332,8 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
         syft: fake_tool(&dir, "syft", "exit 0"),
         trivy: fake_tool(&dir, "trivy", "exit 0"),
         eslint: fake_report(&dir, "eslint", "[]"),
+        prettier: "prettier",
+        tsc: "tsc",
         fleet_config: Box::leak(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("images/runner/betterleaks-fleet.toml")
@@ -2044,6 +2368,13 @@ fn sbom_tools(work: &Path, syft: &str) -> coding::runner::security::Tools {
 fn image_tools(work: &Path, trivy: &str) -> coding::runner::security::Tools {
     let mut tools = report_tools(work, "exit 0", "exit 1");
     tools.trivy = fake_tool(&work.join(".tools"), "trivy", trivy);
+    tools
+}
+
+/// The `Tools` an `sbom_vulns` job needs: `syft` and `grype` (resolved beside trivy's fixture).
+fn vuln_tools(work: &Path, syft: &str, grype: &str) -> coding::runner::security::Tools {
+    let tools = sbom_tools(work, syft);
+    let _ = fake_tool(&work.join(".tools"), "grype", grype);
     tools
 }
 
@@ -2455,6 +2786,209 @@ async fn image_scan_refuses_an_unauthenticated_registry() {
     );
 }
 
+#[tokio::test]
+async fn sbom_vulns_runs_syft_then_grype_and_returns_bounded_findings() {
+    let work = WorkDir::new("sbom-vulns");
+    let sbom = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "metadata": {"tools": {"components": [{"name": "syft", "version": "1.57.0"}]}},
+        "components": [{
+            "type": "library",
+            "name": "pkg",
+            "version": "1.0",
+            "purl": "pkg:pypi/pkg@1.0",
+            "licenses": [{"license": {"id": "MIT"}}]
+        }]
+    });
+    let syft = format!("cat <<'EOF'\n{sbom}\nEOF\nexit 0");
+    let grype = r#"if [ "$1" = "sbom" ] && [ -f "${2#sbom:}" ]; then
+cat <<'EOF'
+{"matches":[{"vulnerability":{"id":"CVE-2026-1111","description":"bad package","severity":"High","fix":{"versions":["1.0.1"]}},"artifact":{"name":"pkg","version":"1.0"}},{"vulnerability":{"id":"CVE-2026-1112","title":"other bug","severity":"LOW"},"artifact":{"name":"util","version":"2.0"}}]}
+EOF
+else
+echo "grype received no sbom file: $2" >&2
+exit 3
+fi"#;
+    let tools = vuln_tools(work.source(), &syft, grype);
+    let source = inline_source(&[("pyproject.toml", "[project]\nname = \"x\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::SbomVulns, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let check = result.checks.first().expect("a vulnerability check");
+    assert_eq!(check.name, "sbom_vulnerabilities");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Passed);
+    let findings = check.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 2);
+    let first = &findings.items[0];
+    assert_eq!(first.id, "CVE-2026-1111");
+    assert_eq!(first.title, "bad package");
+    assert_eq!(first.severity.as_deref(), Some("high"));
+    assert_eq!(first.package.as_deref(), Some("pkg"));
+    assert_eq!(first.fixed_version.as_deref(), Some("1.0.1"));
+    let second = &findings.items[1];
+    assert_eq!(second.id, "CVE-2026-1112");
+    assert_eq!(second.title, "other bug");
+    let report = result.sboms.first().expect("the sbom report");
+    assert_eq!(report.count, 1);
+    assert_eq!(report.tool, "1.57.0");
+    assert!(
+        result.summary.contains("2 vulnerabilities"),
+        "{}",
+        result.summary
+    );
+}
+
+#[tokio::test]
+async fn sbom_vulns_without_grype_is_unsupported_not_clean() {
+    let work = WorkDir::new("sbom-vulns-no-grype");
+    // Only syft is faked: grype does not exist beside the fixture trivy.
+    let tools = sbom_tools(work.source(), "exit 0");
+    let source = inline_source(&[("pyproject.toml", "[project]\nname = \"x\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::SbomVulns, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(result.summary.contains("grype"), "{}", result.summary);
+    assert!(result.checks.is_empty());
+}
+
+#[tokio::test]
+async fn sbom_vulns_with_an_unparseable_grype_report_is_failed() {
+    let work = WorkDir::new("sbom-vulns-bad-grype");
+    let sbom = r#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[]}"#;
+    let syft = format!("echo '{sbom}'; exit 0");
+    let tools = vuln_tools(work.source(), &syft, "echo 'not json'; exit 0");
+    let source = inline_source(&[("pyproject.toml", "[project]\nname = \"x\"\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::SbomVulns, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let check = result.checks.first().expect("check");
+    assert_eq!(check.name, "sbom_vulnerabilities");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Failed);
+    assert!(
+        check.reason.as_deref().unwrap_or("").contains("not JSON"),
+        "{check:?}"
+    );
+    assert!(
+        result.sboms.is_empty(),
+        "a failed scan carries no sbom report"
+    );
+}
+
+#[tokio::test]
+async fn image_scan_over_a_dockerfile_scans_each_from_base_image() {
+    let work = WorkDir::new("image-scan-dockerfile");
+    let trivy = r#"case "$2" in
+  alpine:3.20)
+    cat <<'EOF'
+{"SchemaVersion":2,"Results":[{"Target":"alpine:3.20","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-2001","Title":"alpine bug","Severity":"HIGH","PkgName":"openssl","InstalledVersion":"3.3.1-r1"}]}]}
+EOF
+    ;;
+  node:22-slim)
+    cat <<'EOF'
+{"SchemaVersion":2,"Results":[{"Target":"node:22-slim","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-2002","Title":"node bug","Severity":"LOW","PkgName":"zlib","InstalledVersion":"1.3"}]}]}
+EOF
+    ;;
+  *)
+    echo "unexpected image $2" >&2
+    exit 2
+    ;;
+esac"#;
+    let tools = image_tools(work.source(), trivy);
+    let source = inline_source(&[(
+        "Dockerfile",
+        "ARG BASE=alpine:3.20\nFROM ${BASE} AS build\nRUN true\nFROM node:22-slim\nFROM build AS test\nFROM scratch AS out\n",
+    )]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::ImageScan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let check = result.checks.first().expect("an image check");
+    assert_eq!(check.name, "image");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Passed);
+    let findings = check.findings.as_ref().expect("findings");
+    assert_eq!(findings.count, 2);
+    let ids: Vec<&str> = findings.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, vec!["CVE-2026-2001", "CVE-2026-2002"]);
+    let reason = check.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("alpine:3.20"), "{reason}");
+    assert!(reason.contains("node:22-slim"), "{reason}");
+}
+
+#[tokio::test]
+async fn image_scan_over_a_dockerfile_refuses_a_private_base_registry() {
+    let work = WorkDir::new("image-scan-dockerfile-private");
+    let tools = image_tools(work.source(), "exit 0");
+    let source = inline_source(&[(
+        "Dockerfile",
+        "FROM registry.example.test:5000/nonagenticai/coding:1.2.3\n",
+    )]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::ImageScan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains("cannot authenticate"),
+        "{}",
+        result.summary
+    );
+    assert!(
+        result.summary.contains("public registry"),
+        "{}",
+        result.summary
+    );
+    assert!(result.checks.is_empty());
+}
+
+#[tokio::test]
+async fn image_scan_over_a_tree_without_a_dockerfile_is_unsupported() {
+    let work = WorkDir::new("image-scan-no-dockerfile");
+    let tools = image_tools(work.source(), "exit 0");
+    let source = inline_source(&[("README.md", "no Dockerfile here\n")]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &spec(JobKind::ImageScan, Some(source)),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert!(
+        result.summary.contains("no Dockerfile"),
+        "{}",
+        result.summary
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Mutating kinds: format and lock return changed files as gzip+base64
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2734,6 +3268,9 @@ fn language_tools(work: &Path) -> coding::runner::security::Tools {
         bun: fake_tool(&dir, "bun", &body),
         npm: fake_tool(&dir, "npm", &body),
         pnpm: fake_tool(&dir, "pnpm", &body),
+        eslint: fake_tool(&dir, "eslint", &body),
+        prettier: fake_tool(&dir, "prettier", &body),
+        tsc: fake_tool(&dir, "tsc", &body),
         go: fake_tool(&dir, "go", &body),
         gofmt: fake_tool(&dir, "gofmt", &body),
         cmake: fake_tool(&dir, "cmake", &body),
@@ -2765,7 +3302,13 @@ async fn l7_js_profile_uses_lockfile_toolchain() {
     ] {
         let work = WorkDir::new(&format!("js-{lockfile}"));
         let tools = language_tools(work.source());
-        let source = inline_source(&[("package.json", "{\"name\":\"x\"}\n"), (lockfile, "lock\n")]);
+        let source = inline_source(&[
+            (
+                "package.json",
+                "{\"name\":\"x\",\"scripts\":{\"lint\":\"eslint .\"}}\n",
+            ),
+            (lockfile, "lock\n"),
+        ]);
         let mut request = spec(JobKind::Lint, Some(source));
         request.input.profile = Profile::Js;
         let mut cancel = Cancellation::new().expect("signal handler");
@@ -2933,8 +3476,40 @@ async fn l7_mutating_kinds_cover_new_profiles() {
         ..coding::runner::security::Tools::default()
     };
     let source = inline_source(&[
-        ("package.json", "{\"name\":\"x\"}\n"),
+        (
+            "package.json",
+            "{\"name\":\"x\",\"scripts\":{\"format\":\"prettier --write .\"}}\n",
+        ),
         ("bun.lock", "lock\n"),
+        ("app.js", "const x=1\n"),
+    ]);
+    let mut request = spec(JobKind::Format, Some(source));
+    request.input.profile = Profile::Js;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "format");
+    assert_eq!(result.files.len(), 1, "{result:?}");
+    assert_eq!(result.files[0].path, "app.js");
+    assert_eq!(
+        result.files[0].sha256,
+        coding::workspace::sha256_hex(b"formatted\n")
+    );
+
+    // JS format without a `format` script falls back to bundled prettier --write.
+    let work = WorkDir::new("mutate-js-format-fallback");
+    let dir = work.source().join(".tools");
+    let tools = coding::runner::security::Tools {
+        prettier: fake_tool(
+            &dir,
+            "prettier",
+            "if [ \"$1\" = \"--write\" ] && [ \"$2\" = \".\" ]; then printf 'formatted\\n' > app.js; fi; exit 0",
+        ),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("package-lock.json", "lock\n"),
         ("app.js", "const x=1\n"),
     ]);
     let mut request = spec(JobKind::Format, Some(source));
@@ -3092,7 +3667,38 @@ async fn l7_missing_markers_and_unsupported_kinds() {
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Succeeded, "{result:?}");
     let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, ["npm ci", "npm run lint"]);
+    assert_eq!(names, ["npm ci", "eslint", "prettier --check"]);
+}
+
+#[tokio::test]
+async fn l7_js_quality_falls_back_to_bundled_tools_without_scripts() {
+    // Lint: no `lint` script -> bundled eslint + prettier --check.
+    let work = WorkDir::new("js-lint-fallback");
+    let tools = language_tools(work.source());
+    let source = inline_source(&[
+        ("package.json", "{\"name\":\"x\"}\n"),
+        ("package-lock.json", "lock\n"),
+    ]);
+    let mut request = spec(JobKind::Lint, Some(source.clone()));
+    request.input.profile = Profile::Js;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["npm ci", "eslint", "prettier --check"]);
+    assert_eq!(log_lines(work.source()), ["ci", ".", "--check ."]);
+
+    // Build: no `build` script -> bundled tsc --noEmit.
+    let work = WorkDir::new("js-build-fallback");
+    let tools = language_tools(work.source());
+    let mut request = spec(JobKind::Build, Some(source));
+    request.input.profile = Profile::Js;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["npm ci", "tsc"]);
+    assert_eq!(log_lines(work.source()), ["ci", "--noEmit"]);
 }
 
 #[allow(clippy::too_many_lines)] // reason: one fixture matrix over Go, bun and ctest reports.
@@ -3924,6 +4530,40 @@ async fn analyze_quality_reports_each_tool() {
     assert_eq!(item.path.as_deref(), Some("web/app.js"));
     assert_eq!(item.line, Some(2));
 
+    // JavaScript/TypeScript: when the image's global eslint is absent, analysis finds the
+    // repository's node_modules/.bin/eslint.
+    let work = WorkDir::new("analyze-quality-local-eslint");
+    let src = work.source();
+    std::fs::create_dir_all(src.join("web")).expect("web");
+    std::fs::write(src.join("package.json"), "{\"name\":\"x\"}\n").expect("package.json");
+    std::fs::write(src.join("web/app.js"), "export function f() {}\n").expect("app.js");
+    let local_eslint = r#"[{"filePath":"web/app.js","messages":[{"ruleId":"no-eval","message":"eval is unsafe","line":2,"severity":2}]}]"#;
+    let _ = fake_tool(
+        &src.join("node_modules").join(".bin"),
+        "eslint",
+        &format!("cat <<'EOF2'\n{local_eslint}\nEOF2\nexit 1"),
+    );
+    let tools = coding::runner::security::Tools {
+        eslint: "missing-eslint-binary-for-test",
+        ..coding::runner::security::Tools::default()
+    };
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let verdict = coding::runner::analysis::run(
+        &tools,
+        src,
+        None,
+        &work.source().join(".coding-target"),
+        &[AnalyzeFamily::Quality],
+        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        &mut cancel,
+    )
+    .await;
+    let coding::runner::security::Verdict::Analysis { families, .. } = verdict else {
+        panic!("expected analysis verdict");
+    };
+    let item = &families[0].findings.as_ref().expect("findings").items[0];
+    assert_eq!(item.id, "no-eval");
+
     // Go: go vet diagnostics.
     let work = WorkDir::new("analyze-quality-go");
     let tools = tools_with(
@@ -4288,6 +4928,154 @@ exit 0"#,
     assert_eq!(result.status, Status::Succeeded, "{result:?}");
     assert_eq!(result.checks[0].name, "gradle assemble");
     assert_eq!(log_lines(work.source()), ["--no-daemon assemble"]);
+}
+
+#[tokio::test]
+async fn java_maven_integration_runs_verify_with_failsafe_reports_and_build_args() {
+    let work = WorkDir::new("java-maven-integration");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let mvn_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$3" = "verify" ]; then
+  mkdir -p target/failsafe-reports
+  printf '%s' '<testsuite name="CalcIT" tests="2"><testcase classname="com.example.CalcIT" name="one"/><testcase classname="com.example.CalcIT" name="two"/></testsuite>' > target/failsafe-reports/TEST-com.example.CalcIT.xml
+fi
+exit 0"#,
+        log = log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        mvn: fake_tool(&dir, "mvn", &mvn_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("pom.xml", "<project/>\n"),
+        ("src/test/java/com/example/CalcIT.java", "class CalcIT {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Java;
+    request.input.options.integration = true;
+    request.input.options.build_args = vec!["-Pintegration".to_owned()];
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["mvn verify"]);
+    assert_eq!(
+        log_lines(work.source()),
+        ["-B -Dstyle.color=never verify -Pintegration"]
+    );
+    let report = result.tests.first().expect("failsafe report");
+    assert_eq!(report.check, "mvn verify");
+    assert_eq!(report.total, 2);
+    assert_eq!(report.passed, 2);
+}
+
+#[tokio::test]
+async fn java_gradle_integration_runs_integration_test_task_and_reads_its_reports() {
+    let work = WorkDir::new("java-gradle-integration");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let gradle_body = format!(
+        r#"printf '%s\n' "$*" >> '{log}'
+if [ "$2" = "integrationTest" ]; then
+  mkdir -p build/test-results/integrationTest
+  printf '%s' '<testsuite name="FlowIT" tests="1"><testcase classname="com.example.FlowIT" name="one"/></testsuite>' > build/test-results/integrationTest/TEST-com.example.FlowIT.xml
+fi
+exit 0"#,
+        log = log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        gradle: fake_tool(&dir, "gradle", &gradle_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("build.gradle.kts", "plugins {}\n"),
+        (
+            "src/integrationTest/java/com/example/FlowIT.java",
+            "class FlowIT {}\n",
+        ),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Java;
+    request.input.options.integration = true;
+    request.input.options.build_args = vec!["--info".to_owned()];
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["gradle integrationTest"]);
+    assert_eq!(
+        log_lines(work.source()),
+        ["--no-daemon integrationTest --info"]
+    );
+    let report = result.tests.first().expect("gradle integration report");
+    assert_eq!(report.check, "gradle integrationTest");
+    assert_eq!(report.total, 1);
+    assert_eq!(report.passed, 1);
+}
+
+#[tokio::test]
+async fn go_and_csharp_integration_and_build_args_use_the_allowlisted_tool() {
+    let work = WorkDir::new("go-integration");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let go_body = format!(
+        "printf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"test\" ]; then echo '{{\"Action\":\"pass\",\"Package\":\"example/p\",\"Test\":\"TestFlows\"}}'; fi\nexit 0",
+        log.display()
+    );
+    let tools = coding::runner::security::Tools {
+        go: fake_tool(&dir, "go", &go_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("go.mod", "module example/p\n\ngo 1.23\n"),
+        ("main.go", "package main\n\nfunc main() {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Go;
+    request.input.options.integration = true;
+    request.input.options.build_args = vec!["-tags=integration".to_owned()];
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(
+        log_lines(work.source()),
+        ["test -tags=integration -json -count=1 ./..."]
+    );
+    let report = result.tests.first().expect("go integration report");
+    assert_eq!(report.total, 1);
+    assert_eq!(report.passed, 1);
+
+    let work = WorkDir::new("csharp-integration");
+    let dir = work.source().join(".tools");
+    let log = work.source().join("invocations");
+    let dotnet_body = format!("printf '%s\\n' \"$*\" >> '{}'\nexit 0", log.display());
+    let tools = coding::runner::security::Tools {
+        dotnet: fake_tool(&dir, "dotnet", &dotnet_body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        ("App.csproj", "<Project/>\n"),
+        ("Program.cs", "class Program {}\n"),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::CSharp;
+    request.input.options.integration = true;
+    request.input.options.build_args = vec!["--configuration=Release".to_owned()];
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.checks[0].name, "dotnet test");
+    let lines = log_lines(work.source());
+    assert!(
+        lines[0].starts_with(
+            "test --filter Category=Integration --configuration=Release --logger \
+             trx;LogFileName="
+        ),
+        "dotnet integration argv: {}",
+        lines[0]
+    );
 }
 
 #[tokio::test]

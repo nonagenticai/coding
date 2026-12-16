@@ -17,7 +17,7 @@
 //! Findings carry the rule (`id`), message (`title`), file/target path (`path`) and line, and
 //! are bounded at [`MAX_FINDING_ITEMS`] with the true count and `truncated` flag.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -114,6 +114,7 @@ impl AnalyzeEcosystem {
         const JAVA_CSHARP_FAMILIES: &[AnalyzeFamily] = &[
             AnalyzeFamily::Structure,
             AnalyzeFamily::Complexity,
+            AnalyzeFamily::Dependency,
             AnalyzeFamily::Quality,
             AnalyzeFamily::Hunts,
         ];
@@ -164,10 +165,6 @@ impl AnalyzeEcosystem {
                     self.display()
                 )
             }
-            (Self::Java | Self::CSharp, AnalyzeFamily::Dependency) => format!(
-                "no dependency lockfile or manifest inventory for {} trees",
-                self.display()
-            ),
             _ => format!(
                 "family {} is not implemented for {} trees",
                 family.as_str(),
@@ -183,6 +180,10 @@ fn detect_ecosystem(dir: &Path) -> AnalyzeEcosystem {
     }
     if dir.join("pyproject.toml").is_file()
         || dir.join("uv.lock").is_file()
+        || dir.join("poetry.lock").is_file()
+        || dir.join("Pipfile.lock").is_file()
+        || dir.join("environment.yml").is_file()
+        || dir.join("environment.yaml").is_file()
         || security::requirements_file(dir).is_some()
     {
         return AnalyzeEcosystem::Python;
@@ -206,6 +207,34 @@ fn detect_ecosystem(dir: &Path) -> AnalyzeEcosystem {
     }
     if markers.shell {
         return AnalyzeEcosystem::Shell;
+    }
+    // Manifests in subdirectories (monorepos) still name an ecosystem.
+    let files = security::dependency_files(dir);
+    let has = |names: &[&str]| files.iter().any(|file| names.contains(&file.name.as_str()));
+    if has(&["cargo.toml", "cargo.lock"]) {
+        return AnalyzeEcosystem::Rust;
+    }
+    if has(&[
+        "uv.lock",
+        "poetry.lock",
+        "pipfile.lock",
+        "pyproject.toml",
+        "environment.yml",
+        "environment.yaml",
+    ]) || files
+        .iter()
+        .any(|file| file.name.starts_with("requirements") || file.name.starts_with("constraints"))
+    {
+        return AnalyzeEcosystem::Python;
+    }
+    if has(&["go.mod"]) {
+        return AnalyzeEcosystem::Go;
+    }
+    if has(&["pom.xml", "build.gradle", "build.gradle.kts"]) {
+        return AnalyzeEcosystem::Java;
+    }
+    if has(&["packages.lock.json", "packages.config"]) {
+        return AnalyzeEcosystem::CSharp;
     }
     AnalyzeEcosystem::Unknown
 }
@@ -550,6 +579,7 @@ fn run_complexity(dir: &Path) -> FamilyRun {
 
 // ── dependency inventory ───────────────────────────────────────────────────────────────────
 
+#[derive(Debug)]
 enum FamilyError {
     Unsupported(String),
     Failed(String),
@@ -596,22 +626,181 @@ fn run_dependency(dir: &Path, ecosystem: AnalyzeEcosystem) -> FamilyRun {
     }
 }
 
+/// Read every dependency manifest/lockfile in the tree recursively (bounded by the shared
+/// security walk) and build one inventory covering all detected ecosystems. Inside a directory a
+/// resolved lockfile wins over its manifest for the same ecosystem; each item keeps the path of
+/// the file that declared it.
+#[allow(clippy::too_many_lines)] // reason: one per-ecosystem parser dispatch for the inventory.
 fn dependency_inventory(
     dir: &Path,
     ecosystem: AnalyzeEcosystem,
 ) -> Result<DependencyInventory, FamilyError> {
-    match ecosystem {
-        AnalyzeEcosystem::Rust => rust_dependencies(dir, ecosystem),
-        AnalyzeEcosystem::Python => python_dependencies(dir, ecosystem),
-        AnalyzeEcosystem::JavaScript | AnalyzeEcosystem::TypeScript => {
-            npm_dependencies(dir, ecosystem)
-        }
-        AnalyzeEcosystem::Go => go_dependencies(dir, ecosystem),
-        other => Err(FamilyError::Unsupported(format!(
-            "no dependency lockfile or manifest inventory for {} trees",
-            other.display()
-        ))),
+    let files = security::dependency_files(dir);
+    if files.is_empty() {
+        let reason = match ecosystem {
+            AnalyzeEcosystem::Rust => {
+                "no Cargo.lock or Cargo.toml manifest for this Rust tree".to_owned()
+            }
+            AnalyzeEcosystem::Python => {
+                "no uv.lock, pyproject.toml or requirements file for this Python tree".to_owned()
+            }
+            AnalyzeEcosystem::JavaScript | AnalyzeEcosystem::TypeScript => {
+                "no package-lock.json or package.json manifest for this JavaScript tree".to_owned()
+            }
+            AnalyzeEcosystem::Go => "no go.mod manifest for this Go tree".to_owned(),
+            other => format!(
+                "no dependency lockfile or manifest inventory for {} trees",
+                other.display()
+            ),
+        };
+        return Err(FamilyError::Unsupported(reason));
     }
+    let mut by_dir: BTreeMap<&str, Vec<&security::DependencyFile>> = BTreeMap::new();
+    for file in &files {
+        by_dir.entry(file.dir.as_str()).or_default().push(file);
+    }
+    let mut sources: Vec<String> = Vec::new();
+    let mut items: Vec<DependencyItem> = Vec::new();
+    for entries in by_dir.values() {
+        if let Some(file) = first_dependency(entries, &["cargo.lock"]) {
+            let text = read_manifest(dir, &file.path)?;
+            items.extend(parse_cargo_lock(&text, &file.path)?);
+            sources.push(file.path.clone());
+        } else if let Some(file) = first_dependency(entries, &["cargo.toml"]) {
+            let text = read_manifest(dir, &file.path)?;
+            items.extend(parse_cargo_manifest(&text, &file.path)?);
+            sources.push(file.path.clone());
+        }
+        let python = first_dependency(entries, &["uv.lock"])
+            .map(|file| ("uv", file))
+            .or_else(|| first_dependency(entries, &["poetry.lock"]).map(|file| ("poetry", file)))
+            .or_else(|| first_dependency(entries, &["pipfile.lock"]).map(|file| ("pipfile", file)))
+            .or_else(|| {
+                first_dependency(entries, &["environment.yml", "environment.yaml"])
+                    .map(|file| ("conda", file))
+            })
+            .or_else(|| {
+                first_dependency(entries, &["pyproject.toml"]).map(|file| ("pyproject", file))
+            })
+            .or_else(|| {
+                entries
+                    .iter()
+                    .copied()
+                    .filter(|file| {
+                        file.name.starts_with("requirements")
+                            || file.name.starts_with("constraints")
+                    })
+                    .min_by(|left, right| left.path.cmp(&right.path))
+                    .map(|file| ("requirements", file))
+            });
+        if let Some((kind, file)) = python {
+            let text = read_manifest(dir, &file.path)?;
+            let parsed = match kind {
+                "uv" => parse_uv_lock(&text, &file.path)?,
+                "poetry" => parse_poetry_lock(&text, &file.path)?,
+                "pipfile" => parse_pipfile_lock(&text, &file.path)?,
+                "conda" => parse_conda_environment(&text, &file.path),
+                "pyproject" => parse_pyproject(&text, &file.path)?,
+                _ => parse_requirements(&text, &file.path),
+            };
+            items.extend(parsed);
+            sources.push(file.path.clone());
+        }
+        let javascript = first_dependency(entries, &["package-lock.json"])
+            .map(|file| ("npm", file))
+            .or_else(|| first_dependency(entries, &["bun.lock"]).map(|file| ("bun", file)))
+            .or_else(|| first_dependency(entries, &["bun.lockb"]).map(|file| ("bun-lockb", file)))
+            .or_else(|| first_dependency(entries, &["yarn.lock"]).map(|file| ("yarn", file)))
+            .or_else(|| first_dependency(entries, &["pnpm-lock.yaml"]).map(|file| ("pnpm", file)))
+            .or_else(|| {
+                first_dependency(entries, &["package.json"]).map(|file| ("manifest", file))
+            });
+        if let Some((kind, file)) = javascript {
+            sources.push(file.path.clone());
+            match kind {
+                "npm" => {
+                    let text = read_manifest(dir, &file.path)?;
+                    items.extend(parse_package_lock(&text, &file.path)?);
+                }
+                "bun" => {
+                    let text = read_manifest(dir, &file.path)?;
+                    items.extend(parse_bun_lock(&text, &file.path));
+                }
+                "bun-lockb" => {
+                    // Binary Bun lockfile: record the source; its bytes are not parsed here.
+                }
+                "yarn" => {
+                    let text = read_manifest(dir, &file.path)?;
+                    items.extend(parse_yarn_lock(&text, &file.path));
+                }
+                "pnpm" => {
+                    let text = read_manifest(dir, &file.path)?;
+                    items.extend(parse_pnpm_lock(&text, &file.path));
+                }
+                _ => {
+                    let text = read_manifest(dir, &file.path)?;
+                    items.extend(parse_package_json(&text, &file.path)?);
+                }
+            }
+        }
+        if let Some(file) = first_dependency(entries, &["go.mod"]) {
+            let text = read_manifest(dir, &file.path)?;
+            items.extend(parse_go_mod(&text, &file.path));
+            sources.push(file.path.clone());
+        }
+        if let Some(file) = first_dependency(entries, &["pom.xml"]) {
+            let text = read_manifest(dir, &file.path)?;
+            items.extend(parse_pom_xml(&text, &file.path));
+            sources.push(file.path.clone());
+        } else if let Some(file) = first_dependency(entries, &["build.gradle", "build.gradle.kts"])
+        {
+            let text = read_manifest(dir, &file.path)?;
+            items.extend(parse_gradle(&text, &file.path));
+            sources.push(file.path.clone());
+        }
+        if let Some(file) = first_dependency(entries, &["packages.lock.json"]) {
+            let text = read_manifest(dir, &file.path)?;
+            items.extend(parse_dotnet_lock(&text, &file.path)?);
+            sources.push(file.path.clone());
+        } else if let Some(file) = first_dependency(entries, &["packages.config"]) {
+            let text = read_manifest(dir, &file.path)?;
+            items.extend(parse_packages_config(&text, &file.path));
+            sources.push(file.path.clone());
+        }
+        if let Some(file) = first_dependency(entries, &["composer.lock"]) {
+            let text = read_manifest(dir, &file.path)?;
+            items.extend(parse_composer_lock(&text, &file.path)?);
+            sources.push(file.path.clone());
+        }
+        if let Some(file) = first_dependency(entries, &["gemfile.lock"]) {
+            let text = read_manifest(dir, &file.path)?;
+            items.extend(parse_gemfile_lock(&text, &file.path));
+            sources.push(file.path.clone());
+        }
+    }
+    if sources.is_empty() {
+        return Err(FamilyError::Unsupported(format!(
+            "no dependency lockfile or manifest inventory for {} trees",
+            ecosystem.display()
+        )));
+    }
+    sources.sort();
+    sources.dedup();
+    Ok(bounded_inventory(ecosystem, sources, items))
+}
+
+fn first_dependency<'a>(
+    files: &[&'a security::DependencyFile],
+    names: &[&str],
+) -> Option<&'a security::DependencyFile> {
+    names
+        .iter()
+        .find_map(|name| files.iter().copied().find(|file| file.name == *name))
+}
+
+fn read_manifest(root: &Path, relative: &str) -> Result<String, FamilyError> {
+    std::fs::read_to_string(root.join(relative))
+        .map_err(|error| FamilyError::Failed(format!("{relative} could not be read: {error}")))
 }
 
 fn bounded_inventory(
@@ -650,43 +839,24 @@ struct CargoLockPackage {
     version: Option<String>,
 }
 
-fn rust_dependencies(
-    dir: &Path,
-    ecosystem: AnalyzeEcosystem,
-) -> Result<DependencyInventory, FamilyError> {
-    let lock_path = dir.join("Cargo.lock");
-    if lock_path.is_file() {
-        let text = std::fs::read_to_string(&lock_path).map_err(|error| {
-            FamilyError::Failed(format!("Cargo.lock could not be read: {error}"))
-        })?;
-        let lock: CargoLock = toml::from_str(&text)
-            .map_err(|error| FamilyError::Failed(format!("Cargo.lock is not TOML: {error}")))?;
-        let items = lock
-            .package
-            .into_iter()
-            .map(|package| DependencyItem {
-                name: package.name,
-                version: package.version,
-                kind: "locked".to_owned(),
-                path: "Cargo.lock".to_owned(),
-            })
-            .collect();
-        return Ok(bounded_inventory(
-            ecosystem,
-            vec!["Cargo.lock".to_owned()],
-            items,
-        ));
-    }
-    let manifest = dir.join("Cargo.toml");
-    if !manifest.is_file() {
-        return Err(FamilyError::Unsupported(
-            "no Cargo.lock or Cargo.toml manifest for this Rust tree".to_owned(),
-        ));
-    }
-    let text = std::fs::read_to_string(&manifest)
-        .map_err(|error| FamilyError::Failed(format!("Cargo.toml could not be read: {error}")))?;
-    let value: toml::Value = toml::from_str(&text)
-        .map_err(|error| FamilyError::Failed(format!("Cargo.toml is not TOML: {error}")))?;
+fn parse_cargo_lock(text: &str, relative: &str) -> Result<Vec<DependencyItem>, FamilyError> {
+    let lock: CargoLock = toml::from_str(text)
+        .map_err(|error| FamilyError::Failed(format!("{relative} is not TOML: {error}")))?;
+    Ok(lock
+        .package
+        .into_iter()
+        .map(|package| DependencyItem {
+            name: package.name,
+            version: package.version,
+            kind: "locked".to_owned(),
+            path: relative.to_owned(),
+        })
+        .collect())
+}
+
+fn parse_cargo_manifest(text: &str, relative: &str) -> Result<Vec<DependencyItem>, FamilyError> {
+    let value: toml::Value = toml::from_str(text)
+        .map_err(|error| FamilyError::Failed(format!("{relative} is not TOML: {error}")))?;
     let mut items = Vec::new();
     for (table, kind) in [
         ("dependencies", "direct"),
@@ -695,27 +865,27 @@ fn rust_dependencies(
     ] {
         if let Some(dependencies) = value.get(table).and_then(toml::Value::as_table) {
             for (name, spec) in dependencies {
-                let version = match spec {
-                    toml::Value::String(version) => Some(version.clone()),
-                    other => other
-                        .get("version")
-                        .and_then(toml::Value::as_str)
-                        .map(str::to_owned),
-                };
                 items.push(DependencyItem {
                     name: name.clone(),
-                    version,
+                    version: toml_dependency_version(spec),
                     kind: kind.to_owned(),
-                    path: "Cargo.toml".to_owned(),
+                    path: relative.to_owned(),
                 });
             }
         }
     }
-    Ok(bounded_inventory(
-        ecosystem,
-        vec!["Cargo.toml".to_owned()],
-        items,
-    ))
+    Ok(items)
+}
+
+/// A Cargo/pyproject dependency spec: either a version string or a table with `version`.
+fn toml_dependency_version(spec: &toml::Value) -> Option<String> {
+    match spec {
+        toml::Value::String(version) => Some(version.clone()),
+        other => other
+            .get("version")
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned),
+    }
 }
 
 #[derive(Deserialize)]
@@ -733,113 +903,247 @@ struct UvPackage {
     source: Option<BTreeMap<String, toml::Value>>,
 }
 
-#[allow(clippy::too_many_lines)] // reason: one manifest/lockfile parser family per ecosystem.
-fn python_dependencies(
-    dir: &Path,
-    ecosystem: AnalyzeEcosystem,
-) -> Result<DependencyInventory, FamilyError> {
-    let lock_path = dir.join("uv.lock");
-    if lock_path.is_file() {
-        let text = std::fs::read_to_string(&lock_path)
-            .map_err(|error| FamilyError::Failed(format!("uv.lock could not be read: {error}")))?;
-        let lock: UvLock = toml::from_str(&text)
-            .map_err(|error| FamilyError::Failed(format!("uv.lock is not TOML: {error}")))?;
-        let items = lock
-            .package
-            .into_iter()
-            .filter(|package| {
-                !package.source.as_ref().is_some_and(|source| {
-                    source.contains_key("editable") || source.contains_key("virtual")
-                })
+fn parse_uv_lock(text: &str, relative: &str) -> Result<Vec<DependencyItem>, FamilyError> {
+    let lock: UvLock = toml::from_str(text)
+        .map_err(|error| FamilyError::Failed(format!("{relative} is not TOML: {error}")))?;
+    Ok(lock
+        .package
+        .into_iter()
+        .filter(|package| {
+            !package.source.as_ref().is_some_and(|source| {
+                source.contains_key("editable") || source.contains_key("virtual")
             })
-            .map(|package| DependencyItem {
-                name: package.name,
-                version: package.version,
-                kind: "locked".to_owned(),
-                path: "uv.lock".to_owned(),
-            })
-            .collect();
-        return Ok(bounded_inventory(
-            ecosystem,
-            vec!["uv.lock".to_owned()],
-            items,
-        ));
+        })
+        .map(|package| DependencyItem {
+            name: package.name,
+            version: package.version,
+            kind: "locked".to_owned(),
+            path: relative.to_owned(),
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct PoetryLock {
+    #[serde(default)]
+    package: Vec<PoetryPackage>,
+}
+
+#[derive(Deserialize)]
+struct PoetryPackage {
+    name: String,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+fn parse_poetry_lock(text: &str, relative: &str) -> Result<Vec<DependencyItem>, FamilyError> {
+    let lock: PoetryLock = toml::from_str(text)
+        .map_err(|error| FamilyError::Failed(format!("{relative} is not TOML: {error}")))?;
+    Ok(lock
+        .package
+        .into_iter()
+        .map(|package| DependencyItem {
+            name: package.name,
+            version: package.version,
+            kind: "locked".to_owned(),
+            path: relative.to_owned(),
+        })
+        .collect())
+}
+
+fn parse_pipfile_lock(text: &str, relative: &str) -> Result<Vec<DependencyItem>, FamilyError> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| FamilyError::Failed(format!("{relative} is not JSON: {error}")))?;
+    let mut items = Vec::new();
+    for (section, kind) in [("default", "locked"), ("develop", "dev")] {
+        let Some(packages) = value.get(section).and_then(Value::as_object) else {
+            continue;
+        };
+        for (name, spec) in packages {
+            let version = spec
+                .get("version")
+                .and_then(Value::as_str)
+                .map(|version| version.trim_start_matches('=').trim().to_owned())
+                .filter(|version| !version.is_empty() && version != "*");
+            items.push(DependencyItem {
+                name: name.clone(),
+                version,
+                kind: kind.to_owned(),
+                path: relative.to_owned(),
+            });
+        }
     }
-    let manifest = dir.join("pyproject.toml");
-    if manifest.is_file() {
-        let text = std::fs::read_to_string(&manifest).map_err(|error| {
-            FamilyError::Failed(format!("pyproject.toml could not be read: {error}"))
-        })?;
-        let value: toml::Value = toml::from_str(&text)
-            .map_err(|error| FamilyError::Failed(format!("pyproject.toml is not TOML: {error}")))?;
-        let mut items = Vec::new();
-        if let Some(dependencies) = value
-            .get("project")
-            .and_then(|project| project.get("dependencies"))
-            .and_then(toml::Value::as_array)
-        {
-            for dependency in dependencies {
-                if let Some((name, version)) = dependency.as_str().and_then(parse_requirement) {
+    Ok(items)
+}
+
+fn parse_conda_spec(spec: &str) -> Option<(String, Option<String>)> {
+    let spec = spec.trim().trim_matches(['\'', '"']);
+    if spec.is_empty() || spec.starts_with('#') {
+        return None;
+    }
+    let spec = spec.rsplit("::").next().unwrap_or(spec).trim();
+    let end = spec.find(['=', '<', '>', '~', ' ']).unwrap_or(spec.len());
+    let name = spec[..end].trim();
+    if name.is_empty() {
+        return None;
+    }
+    let rest = spec[end..].trim();
+    let version = if rest.is_empty() {
+        None
+    } else {
+        let cleaned = rest.trim_start_matches(['=', '>', '<', '~']).trim();
+        let first = cleaned.split([',', ' ']).next().unwrap_or("").trim();
+        (!first.is_empty() && first != "*").then(|| first.to_owned())
+    };
+    Some((name.to_owned(), version))
+}
+
+fn parse_conda_environment(text: &str, relative: &str) -> Vec<DependencyItem> {
+    let mut items = Vec::new();
+    let mut in_dependencies = false;
+    let mut pip_indent: Option<usize> = None;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        if indent == 0 {
+            in_dependencies = trimmed == "dependencies:";
+            pip_indent = None;
+            continue;
+        }
+        if !in_dependencies {
+            continue;
+        }
+        if matches!(trimmed, "- pip:" | "- pip") {
+            pip_indent = Some(indent);
+            continue;
+        }
+        if let Some(pip) = pip_indent {
+            if indent <= pip {
+                pip_indent = None;
+            } else if let Some(spec) = trimmed.strip_prefix("- ") {
+                if let Some((name, version)) = parse_requirement(spec) {
                     items.push(DependencyItem {
                         name,
                         version,
-                        kind: "direct".to_owned(),
-                        path: "pyproject.toml".to_owned(),
+                        kind: "pip".to_owned(),
+                        path: relative.to_owned(),
                     });
                 }
+                continue;
             }
         }
-        for (table_key, kind) in [
-            ("optional-dependencies", "optional"),
-            ("dependency-groups", "group"),
-        ] {
-            let groups = value
-                .get("project")
-                .and_then(|project| project.get(table_key))
-                .or_else(|| value.get(table_key));
-            if let Some(groups) = groups.and_then(toml::Value::as_table) {
-                for group in groups.values().filter_map(toml::Value::as_array) {
-                    for dependency in group {
-                        if let Some((name, version)) =
-                            dependency.as_str().and_then(parse_requirement)
-                        {
-                            items.push(DependencyItem {
-                                name,
-                                version,
-                                kind: kind.to_owned(),
-                                path: "pyproject.toml".to_owned(),
-                            });
-                        }
+        if let Some(spec) = trimmed.strip_prefix("- ")
+            && let Some((name, version)) = parse_conda_spec(spec)
+        {
+            items.push(DependencyItem {
+                name,
+                version,
+                kind: "direct".to_owned(),
+                path: relative.to_owned(),
+            });
+        }
+    }
+    items
+}
+
+#[allow(clippy::too_many_lines)] // reason: PEP 621 and Poetry dependency tables in one parser.
+fn parse_pyproject(text: &str, relative: &str) -> Result<Vec<DependencyItem>, FamilyError> {
+    let value: toml::Value = toml::from_str(text)
+        .map_err(|error| FamilyError::Failed(format!("{relative} is not TOML: {error}")))?;
+    let mut items = Vec::new();
+    if let Some(dependencies) = value
+        .get("project")
+        .and_then(|project| project.get("dependencies"))
+        .and_then(toml::Value::as_array)
+    {
+        for dependency in dependencies {
+            if let Some((name, version)) = dependency.as_str().and_then(parse_requirement) {
+                items.push(DependencyItem {
+                    name,
+                    version,
+                    kind: "direct".to_owned(),
+                    path: relative.to_owned(),
+                });
+            }
+        }
+    }
+    for (table_key, kind) in [
+        ("optional-dependencies", "optional"),
+        ("dependency-groups", "group"),
+    ] {
+        let groups = value
+            .get("project")
+            .and_then(|project| project.get(table_key))
+            .or_else(|| value.get(table_key));
+        if let Some(groups) = groups.and_then(toml::Value::as_table) {
+            for group in groups.values().filter_map(toml::Value::as_array) {
+                for dependency in group {
+                    if let Some((name, version)) = dependency.as_str().and_then(parse_requirement) {
+                        items.push(DependencyItem {
+                            name,
+                            version,
+                            kind: kind.to_owned(),
+                            path: relative.to_owned(),
+                        });
                     }
                 }
             }
         }
-        return Ok(bounded_inventory(
-            ecosystem,
-            vec!["pyproject.toml".to_owned()],
-            items,
-        ));
     }
-    if let Some(requirements) = security::requirements_file(dir) {
-        let path = dir.join(&requirements);
-        let text = std::fs::read_to_string(&path).map_err(|error| {
-            FamilyError::Failed(format!("{requirements} could not be read: {error}"))
-        })?;
-        let items = text
-            .lines()
-            .filter_map(parse_requirement)
-            .map(|(name, version)| DependencyItem {
-                name,
-                version,
-                kind: "requirement".to_owned(),
-                path: requirements.clone(),
-            })
-            .collect();
-        return Ok(bounded_inventory(ecosystem, vec![requirements], items));
+    // Poetry tables: `[tool.poetry.dependencies]`, `dev-dependencies` and named groups.
+    if let Some(poetry) = value
+        .get("tool")
+        .and_then(|tool| tool.get("poetry"))
+        .and_then(toml::Value::as_table)
+    {
+        for (table_key, kind) in [("dependencies", "direct"), ("dev-dependencies", "dev")] {
+            if let Some(dependencies) = poetry.get(table_key).and_then(toml::Value::as_table) {
+                for (name, spec) in dependencies {
+                    if name == "python" {
+                        continue;
+                    }
+                    items.push(DependencyItem {
+                        name: name.clone(),
+                        version: toml_dependency_version(spec),
+                        kind: kind.to_owned(),
+                        path: relative.to_owned(),
+                    });
+                }
+            }
+        }
+        if let Some(groups) = poetry.get("group").and_then(toml::Value::as_table) {
+            for group in groups.values() {
+                if let Some(dependencies) =
+                    group.get("dependencies").and_then(toml::Value::as_table)
+                {
+                    for (name, spec) in dependencies {
+                        items.push(DependencyItem {
+                            name: name.clone(),
+                            version: toml_dependency_version(spec),
+                            kind: "group".to_owned(),
+                            path: relative.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
     }
-    Err(FamilyError::Unsupported(
-        "no uv.lock, pyproject.toml or requirements file for this Python tree".to_owned(),
-    ))
+    Ok(items)
+}
+
+fn parse_requirements(text: &str, relative: &str) -> Vec<DependencyItem> {
+    text.lines()
+        .filter_map(parse_requirement)
+        .map(|(name, version)| DependencyItem {
+            name,
+            version,
+            kind: "requirement".to_owned(),
+            path: relative.to_owned(),
+        })
+        .collect()
 }
 
 /// Parse a `PEP 508` requirement string into `(name, version/constraint)`.
@@ -884,70 +1188,51 @@ fn parse_requirement(text: &str) -> Option<(String, Option<String>)> {
     Some((name.to_owned(), version))
 }
 
-fn npm_dependencies(
-    dir: &Path,
-    ecosystem: AnalyzeEcosystem,
-) -> Result<DependencyInventory, FamilyError> {
-    let lock_path = dir.join("package-lock.json");
-    if lock_path.is_file() {
-        let text = std::fs::read_to_string(&lock_path).map_err(|error| {
-            FamilyError::Failed(format!("package-lock.json could not be read: {error}"))
-        })?;
-        let value: Value = serde_json::from_str(&text).map_err(|error| {
-            FamilyError::Failed(format!("package-lock.json is not JSON: {error}"))
-        })?;
-        let mut items = Vec::new();
-        if let Some(packages) = value.get("packages").and_then(Value::as_object) {
-            for (path, package) in packages {
-                if path.is_empty() {
-                    continue;
-                }
-                let name = package
-                    .get("name")
+fn parse_package_lock(text: &str, relative: &str) -> Result<Vec<DependencyItem>, FamilyError> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| FamilyError::Failed(format!("{relative} is not JSON: {error}")))?;
+    let mut items = Vec::new();
+    if let Some(packages) = value.get("packages").and_then(Value::as_object) {
+        for (path, package) in packages {
+            if path.is_empty() {
+                continue;
+            }
+            let name = package
+                .get("name")
+                .and_then(Value::as_str)
+                .map_or_else(|| package_name_from_lock_path(path), str::to_owned);
+            if name.is_empty() {
+                continue;
+            }
+            items.push(DependencyItem {
+                name,
+                version: package
+                    .get("version")
                     .and_then(Value::as_str)
-                    .map_or_else(|| package_name_from_lock_path(path), str::to_owned);
-                if name.is_empty() {
-                    continue;
-                }
-                items.push(DependencyItem {
-                    name,
-                    version: package
-                        .get("version")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    kind: "locked".to_owned(),
-                    path: "package-lock.json".to_owned(),
-                });
-            }
-        } else if let Some(dependencies) = value.get("dependencies").and_then(Value::as_object) {
-            for (name, package) in dependencies {
-                items.push(DependencyItem {
-                    name: name.clone(),
-                    version: package
-                        .get("version")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    kind: "locked".to_owned(),
-                    path: "package-lock.json".to_owned(),
-                });
-            }
+                    .map(str::to_owned),
+                kind: "locked".to_owned(),
+                path: relative.to_owned(),
+            });
         }
-        return Ok(bounded_inventory(
-            ecosystem,
-            vec!["package-lock.json".to_owned()],
-            items,
-        ));
+    } else if let Some(dependencies) = value.get("dependencies").and_then(Value::as_object) {
+        for (name, package) in dependencies {
+            items.push(DependencyItem {
+                name: name.clone(),
+                version: package
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                kind: "locked".to_owned(),
+                path: relative.to_owned(),
+            });
+        }
     }
-    let manifest = dir.join("package.json");
-    if !manifest.is_file() {
-        return Err(FamilyError::Unsupported(
-            "no package-lock.json or package.json manifest for this JavaScript tree".to_owned(),
-        ));
-    }
-    let text = std::fs::read_to_string(&manifest)
-        .map_err(|error| FamilyError::Failed(format!("package.json could not be read: {error}")))?;
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|error| FamilyError::Failed(format!("package.json is not JSON: {error}")))?;
+    Ok(items)
+}
+
+fn parse_package_json(text: &str, relative: &str) -> Result<Vec<DependencyItem>, FamilyError> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| FamilyError::Failed(format!("{relative} is not JSON: {error}")))?;
     let mut items = Vec::new();
     for (field, kind) in [
         ("dependencies", "direct"),
@@ -961,16 +1246,137 @@ fn npm_dependencies(
                     name: name.clone(),
                     version: version.as_str().map(str::to_owned),
                     kind: kind.to_owned(),
-                    path: "package.json".to_owned(),
+                    path: relative.to_owned(),
                 });
             }
         }
     }
-    Ok(bounded_inventory(
-        ecosystem,
-        vec!["package.json".to_owned()],
-        items,
-    ))
+    Ok(items)
+}
+
+/// Bun's text lockfile embeds `["pkg@1.2.3", ...]` package entries; extract those identities.
+fn parse_bun_lock(text: &str, relative: &str) -> Vec<DependencyItem> {
+    let Ok(regex) = regex::Regex::new(r#""(@?[^"\s]+?)@(\d[^"\s]*?)""#) else {
+        return Vec::new();
+    };
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut items = Vec::new();
+    for captures in regex.captures_iter(text) {
+        let name = captures[1].to_owned();
+        let version = captures[2].to_owned();
+        if seen.insert((name.clone(), version.clone())) {
+            items.push(DependencyItem {
+                name,
+                version: Some(version),
+                kind: "locked".to_owned(),
+                path: relative.to_owned(),
+            });
+        }
+    }
+    items
+}
+
+fn yarn_header_name(line: &str) -> Option<String> {
+    let first = line
+        .trim()
+        .trim_end_matches(':')
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"');
+    if first.is_empty() {
+        return None;
+    }
+    let at = if let Some(rest) = first.strip_prefix('@') {
+        rest.find('@').map(|index| index + 1)
+    } else {
+        first.find('@')
+    }?;
+    let name = first[..at].trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn parse_yarn_lock(text: &str, relative: &str) -> Vec<DependencyItem> {
+    let mut items = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            current = yarn_header_name(line);
+            continue;
+        }
+        let trimmed = line.trim();
+        let version = trimmed
+            .strip_prefix("version ")
+            .map(|rest| rest.trim().trim_matches('"'))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("version:")
+                    .map(|rest| rest.trim().trim_matches('"'))
+            });
+        if let Some(version) = version
+            && let Some(name) = current.take()
+            && seen.insert((name.clone(), version.to_owned()))
+        {
+            items.push(DependencyItem {
+                name,
+                version: Some(version.to_owned()),
+                kind: "locked".to_owned(),
+                path: relative.to_owned(),
+            });
+        }
+    }
+    items
+}
+
+fn parse_pnpm_lock(text: &str, relative: &str) -> Vec<DependencyItem> {
+    let mut items = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut in_packages = false;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        if indent == 0 {
+            in_packages = trimmed == "packages:";
+            continue;
+        }
+        if !in_packages || indent != 2 {
+            continue;
+        }
+        let Some(key) = trimmed.strip_suffix(':') else {
+            continue;
+        };
+        let key = key.trim().trim_matches(['\'', '"']);
+        let key = key.trim_start_matches('/');
+        let key = key.split('(').next().unwrap_or(key);
+        let Some((name, version)) = key.rsplit_once('@') else {
+            continue;
+        };
+        if name.is_empty()
+            || !version
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_digit())
+        {
+            continue;
+        }
+        if seen.insert((name.to_owned(), version.to_owned())) {
+            items.push(DependencyItem {
+                name: name.to_owned(),
+                version: Some(version.to_owned()),
+                kind: "locked".to_owned(),
+                path: relative.to_owned(),
+            });
+        }
+    }
+    items
 }
 
 fn package_name_from_lock_path(path: &str) -> String {
@@ -981,18 +1387,7 @@ fn package_name_from_lock_path(path: &str) -> String {
         .to_owned()
 }
 
-fn go_dependencies(
-    dir: &Path,
-    ecosystem: AnalyzeEcosystem,
-) -> Result<DependencyInventory, FamilyError> {
-    let manifest = dir.join("go.mod");
-    if !manifest.is_file() {
-        return Err(FamilyError::Unsupported(
-            "no go.mod manifest for this Go tree".to_owned(),
-        ));
-    }
-    let text = std::fs::read_to_string(&manifest)
-        .map_err(|error| FamilyError::Failed(format!("go.mod could not be read: {error}")))?;
+fn parse_go_mod(text: &str, relative: &str) -> Vec<DependencyItem> {
     let mut items = Vec::new();
     let mut in_require = false;
     for raw in text.lines() {
@@ -1008,7 +1403,7 @@ fn go_dependencies(
                 continue;
             }
             if !rest.is_empty() {
-                push_go_require(rest, indirect, &mut items);
+                push_go_require(rest, indirect, relative, &mut items);
             }
             continue;
         }
@@ -1017,17 +1412,13 @@ fn go_dependencies(
                 in_require = false;
                 continue;
             }
-            push_go_require(line, indirect, &mut items);
+            push_go_require(line, indirect, relative, &mut items);
         }
     }
-    Ok(bounded_inventory(
-        ecosystem,
-        vec!["go.mod".to_owned()],
-        items,
-    ))
+    items
 }
 
-fn push_go_require(line: &str, indirect: bool, items: &mut Vec<DependencyItem>) {
+fn push_go_require(line: &str, indirect: bool, relative: &str, items: &mut Vec<DependencyItem>) {
     let mut tokens = line.split_whitespace();
     let Some(name) = tokens.next() else {
         return;
@@ -1037,8 +1428,174 @@ fn push_go_require(line: &str, indirect: bool, items: &mut Vec<DependencyItem>) 
         name: name.to_owned(),
         version,
         kind: if indirect { "indirect" } else { "direct" }.to_owned(),
-        path: "go.mod".to_owned(),
+        path: relative.to_owned(),
     });
+}
+
+fn xml_tag(block: &str, tag: &str) -> Option<String> {
+    let start_tag = format!("<{tag}>");
+    let end_tag = format!("</{tag}>");
+    let start = block.find(&start_tag)? + start_tag.len();
+    let end = block[start..].find(&end_tag)? + start;
+    let value = block[start..end].trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn xml_attr(tag: &str, attr: &str) -> Option<String> {
+    let regex = regex::Regex::new(&format!(r#"(?i)\b{attr}\s*=\s*["']([^"']+)["']"#)).ok()?;
+    regex.captures(tag).map(|captures| captures[1].to_owned())
+}
+
+fn parse_pom_xml(text: &str, relative: &str) -> Vec<DependencyItem> {
+    let Ok(regex) = regex::Regex::new(r"(?s)<dependency>(.*?)</dependency>") else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for captures in regex.captures_iter(text) {
+        let block = &captures[1];
+        let Some(artifact) = xml_tag(block, "artifactId") else {
+            continue;
+        };
+        let name = match xml_tag(block, "groupId") {
+            Some(group) => format!("{group}:{artifact}"),
+            None => artifact,
+        };
+        let kind = xml_tag(block, "scope")
+            .map_or_else(|| "direct".to_owned(), |scope| scope.to_ascii_lowercase());
+        items.push(DependencyItem {
+            name,
+            version: xml_tag(block, "version"),
+            kind,
+            path: relative.to_owned(),
+        });
+    }
+    items
+}
+
+fn parse_gradle(text: &str, relative: &str) -> Vec<DependencyItem> {
+    let Ok(regex) = regex::Regex::new(
+        r#"(?m)^\s*(implementation|api|compileOnly|runtimeOnly|testImplementation|testRuntimeOnly|compile|annotationProcessor|kapt)\s*\(?\s*["']([^"':\s]+):([^"':\s]+):([^"'\s)]+)["']"#,
+    ) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for captures in regex.captures_iter(text) {
+        let configuration = &captures[1];
+        items.push(DependencyItem {
+            name: format!("{}:{}", &captures[2], &captures[3]),
+            version: Some(captures[4].to_owned()),
+            kind: if configuration.to_ascii_lowercase().contains("test") {
+                "test".to_owned()
+            } else {
+                "direct".to_owned()
+            },
+            path: relative.to_owned(),
+        });
+    }
+    items
+}
+
+fn parse_dotnet_lock(text: &str, relative: &str) -> Result<Vec<DependencyItem>, FamilyError> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| FamilyError::Failed(format!("{relative} is not JSON: {error}")))?;
+    let dependencies = value
+        .get("dependencies")
+        .and_then(Value::as_object)
+        .ok_or_else(|| FamilyError::Failed(format!("{relative} has no dependencies object")))?;
+    let mut items = Vec::new();
+    for packages in dependencies.values().filter_map(Value::as_object) {
+        for (name, package) in packages {
+            let kind = package
+                .get("type")
+                .and_then(Value::as_str)
+                .map_or_else(|| "locked".to_owned(), str::to_ascii_lowercase);
+            items.push(DependencyItem {
+                name: name.clone(),
+                version: package
+                    .get("resolved")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                kind,
+                path: relative.to_owned(),
+            });
+        }
+    }
+    Ok(items)
+}
+
+fn parse_packages_config(text: &str, relative: &str) -> Vec<DependencyItem> {
+    let Ok(regex) = regex::Regex::new(r"(?i)<package\b([^>]*)>") else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for captures in regex.captures_iter(text) {
+        let attributes = &captures[1];
+        let Some(name) = xml_attr(attributes, "id") else {
+            continue;
+        };
+        items.push(DependencyItem {
+            name,
+            version: xml_attr(attributes, "version"),
+            kind: "direct".to_owned(),
+            path: relative.to_owned(),
+        });
+    }
+    items
+}
+
+fn parse_composer_lock(text: &str, relative: &str) -> Result<Vec<DependencyItem>, FamilyError> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| FamilyError::Failed(format!("{relative} is not JSON: {error}")))?;
+    let mut items = Vec::new();
+    for (section, kind) in [("packages", "locked"), ("packages-dev", "dev")] {
+        let Some(packages) = value.get(section).and_then(Value::as_array) else {
+            continue;
+        };
+        for package in packages {
+            let Some(name) = package.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            items.push(DependencyItem {
+                name: name.to_owned(),
+                version: package
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                kind: kind.to_owned(),
+                path: relative.to_owned(),
+            });
+        }
+    }
+    Ok(items)
+}
+
+fn parse_gemfile_lock(text: &str, relative: &str) -> Vec<DependencyItem> {
+    let Ok(regex) = regex::Regex::new(r"^    ([A-Za-z0-9_.\-]+) \(([^)]+)\)$") else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    let mut in_specs = false;
+    for line in text.lines() {
+        if line.starts_with("  specs:") {
+            in_specs = true;
+            continue;
+        }
+        if in_specs && !line.starts_with(' ') {
+            in_specs = false;
+        }
+        if !in_specs {
+            continue;
+        }
+        if let Some(captures) = regex.captures(line) {
+            items.push(DependencyItem {
+                name: captures[1].to_owned(),
+                version: Some(captures[2].to_owned()),
+                kind: "locked".to_owned(),
+                path: relative.to_owned(),
+            });
+        }
+    }
+    items
 }
 
 // ── quality and hunts ──────────────────────────────────────────────────────────────────────
@@ -1247,16 +1804,24 @@ async fn run_eslint(
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> Result<FamilyRun, security::Verdict> {
-    if !security::tool_available(tools.eslint) {
+    // Prefer the image's global eslint; fall back to a repository's installed binary when the
+    // image binary is absent (the tree's node_modules/.bin is also on the child's PATH).
+    let local = dir.join("node_modules").join(".bin").join("eslint");
+    let local_program = local.to_string_lossy().into_owned();
+    let program = if security::tool_available(tools.eslint) {
+        tools.eslint
+    } else if local.is_file() {
+        local_program.as_str()
+    } else {
         return Ok(FamilyRun::unsupported(tool_missing_reason(
             "eslint",
             AnalyzeEcosystem::JavaScript,
             "quality",
         )));
-    }
+    };
     let started = Instant::now();
     let outcome = security::run_tool(
-        tools.eslint,
+        program,
         &["--format", "json", "."],
         dir,
         target_dir,
@@ -1948,6 +2513,7 @@ mod tests {
         let java_families = &[
             AnalyzeFamily::Structure,
             AnalyzeFamily::Complexity,
+            AnalyzeFamily::Dependency,
             AnalyzeFamily::Quality,
             AnalyzeFamily::Hunts,
         ];
@@ -2057,6 +2623,104 @@ mod tests {
         assert_eq!(report.top.len(), MAX_COMPLEXITY_TOP);
         assert!(report.truncated, "top-N truncation is flagged");
         assert!(report.functions >= MAX_COMPLEXITY_TOP);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // reason: one fixture matrix over every new ecosystem.
+    fn recursive_inventory_covers_new_ecosystems_and_monorepo_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-inventory-new-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (path, text) in [
+            (
+                "services/api/poetry.lock",
+                "[[package]]\nname = \"requests\"\nversion = \"2.32.0\"\n",
+            ),
+            (
+                "services/api/pyproject.toml",
+                "[tool.poetry]\nname = \"api\"\n",
+            ),
+            (
+                "web/bun.lock",
+                "{\"packages\":{\"react\":[\"react@19.0.0\",\"\",{},\"sha512-x\"]}}",
+            ),
+            (
+                "admin/pom.xml",
+                "<project><dependencies><dependency><groupId>org.slf4j</groupId>\
+                 <artifactId>slf4j-api</artifactId><version>2.0.9</version></dependency>\
+                 </dependencies></project>",
+            ),
+            (
+                "desktop/packages.config",
+                "<packages><package id=\"Newtonsoft.Json\" version=\"13.0.3\" /></packages>",
+            ),
+            (
+                "infra/environment.yml",
+                "name: demo\ndependencies:\n  - numpy=1.26.0\n  - pip:\n    - flask==3.0.0\n",
+            ),
+            (
+                "js/yarn.lock",
+                "\"lodash@^4.17.20\":\n  version \"4.17.21\"\n",
+            ),
+            (
+                "pnpm/pnpm-lock.yaml",
+                "lockfileVersion: '9.0'\npackages:\n  lodash@4.17.21:\n    resolution: {}\n",
+            ),
+            (
+                "pipenv/Pipfile.lock",
+                "{\"default\":{\"requests\":{\"version\":\"==2.31.0\"}},\"develop\":{}}",
+            ),
+        ] {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("tree");
+            std::fs::write(path, text).expect("file");
+        }
+        let inventory = dependency_inventory(&dir, AnalyzeEcosystem::Python).expect("inventory");
+        let has = |name: &str, version: &str, path: &str| {
+            inventory.items.iter().any(|item| {
+                item.name == name && item.version.as_deref() == Some(version) && item.path == path
+            })
+        };
+        assert!(has("requests", "2.32.0", "services/api/poetry.lock"));
+        assert!(has("react", "19.0.0", "web/bun.lock"));
+        assert!(has("org.slf4j:slf4j-api", "2.0.9", "admin/pom.xml"));
+        assert!(has("Newtonsoft.Json", "13.0.3", "desktop/packages.config"));
+        assert!(has("numpy", "1.26.0", "infra/environment.yml"));
+        assert!(has("flask", "3.0.0", "infra/environment.yml"));
+        assert!(has("lodash", "4.17.21", "js/yarn.lock"));
+        assert!(has("lodash", "4.17.21", "pnpm/pnpm-lock.yaml"));
+        assert!(has("requests", "2.31.0", "pipenv/Pipfile.lock"));
+        assert!(
+            inventory
+                .sources
+                .contains(&"services/api/poetry.lock".to_owned()),
+            "{:?}",
+            inventory.sources
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_ecosystem_manifests_are_detected_recursively() {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-detect-new-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).expect("tree");
+        std::fs::write(dir.join("sub/poetry.lock"), "").expect("poetry");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Python);
+        std::fs::remove_file(dir.join("sub/poetry.lock")).expect("rm");
+        std::fs::write(dir.join("sub/pom.xml"), "<project/>").expect("maven");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Java);
+        std::fs::remove_file(dir.join("sub/pom.xml")).expect("rm");
+        std::fs::write(dir.join("sub/packages.config"), "<packages/>").expect("nuget");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::CSharp);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -64,7 +64,8 @@ cancel poll.
   `Cargo.lock` tree; a manifest without a resolved lock is `unsupported`, and the check fails
   rather than reporting an empty "current" when
   the lookup could not run), `sbom` (a `CycloneDX` catalog of the materialised tree by syft),
-  `image_scan` (trivy over the container image reference in `input.image`; it carries no tree),
+  `sbom_vulns` (syft then grype over the materialised tree, bounded findings), `image_scan`
+  (trivy over `input.image` or the `FROM` base images of a Dockerfile tree in `input.source`),
   and the code-intelligence batch kinds `graph`, `diagram`, `architecture`, `traceability` and
   `impact` (worker-side, no Pod; each returns the same document as its workspace route, plus
   `status: "succeeded"` and, for a workspace source, `workspaces`).
@@ -72,8 +73,8 @@ cancel poll.
 - `input.options.test_filter`: restrict a `test`/`check` run to matching tests where the
   compiled-in argv can honour it — Rust nextest/llvm-cov `-E`, Python pytest `-k`, Go `go test
   -run`, C `ctest -R`, C# `dotnet test --filter`, Java Maven `-Dtest=<filter>` and Gradle
-  `--tests <filter>`; Rust doctests are skipped. JavaScript (`js`) refuses `test_filter` at
-  validation because its package-script test command cannot accept a bounded filter argv. Gated
+  `--tests <filter>`; Rust doctests are skipped. JavaScript (`js`) honours `test_filter` (`bun test -t <filter>`; npm/pnpm test scripts get the
+  filter after `--`). Gated
   on the runner image's `CODING_RUNNER_TEST_FILTER` flag. `input.options.paths` filters a mutating job's
   returned changed files by `prefix`/`include`/`exclude`; `input.options.result_files`
   (`inline|artifact`) keeps small results inline or forces the artifact transport.
@@ -103,12 +104,25 @@ cancel poll.
   return bounded sorted names in `result.list_tests` (`{check, names, count, truncated, source?,
   reason?}`, cap 500) usable with `test_filter`. Multi-source jobs prefix each name with its
   source (`<source>/<test>`) and report `source` absent; a single named source reports `source`.
-  Profiles without a bounded lister (JS and Java) are refused at validation
-  (`Profile::supports_list_tests`) and also return `status: unsupported` with the reason when
-  called directly. Makefile-only C passes validation (the C profile supports listing through
+  JS/TS and Java are discovered statically without invoking a tool (jest/vitest test-file
+  conventions; JUnit `src/test/java` classes and `@Test` methods). Makefile-only C passes validation (the C profile supports listing through
   `ctest -N`) but `test_list_plan` returns `None` for it, so the runner answers
   `status: unsupported` at run rather than at validation.
 - `input.options.race` (`test` only, `go` profile only): add `-race` to the `go test` step.
+- `input.options.integration` (`test` and `check` only, `java`/`go`/`csharp` profiles; exclusive
+  with `coverage` and `list_tests`): run the integration plan — Java Maven `mvn -B
+  -Dstyle.color=never verify` (Failsafe, reports read from `target/failsafe-reports` beside
+  surefire), Gradle `gradle --no-daemon integrationTest` (`build/test-results/integrationTest`),
+  Go `go test -json -count=1 ./...` (uncached), C# `dotnet test --filter Category=Integration`.
+  A `test_filter` attaches as `-Dit.test=<filter>` (Maven verify), `--tests <filter>` after the
+  `integrationTest` task (Gradle), `--filter` (C#) or `-run` (Go).
+- `input.options.build_args` (up to 16 self-contained entries, 256 bytes each; `test`/`check`/
+  `build`/`lint` on `java`/`csharp`/`go`): extra allowlisted arguments appended to the matching
+  build-tool steps only (`mvn` `-P<profile>`, allowlisted `-D<property>` and goals; `gradle`
+  tasks/flags/`-P<key>=<value>`; `dotnet` options such as `--configuration=Release`,
+  `--framework=net8.0`; `go` test flags such as `-count=1`, `-tags=integration`, `-run=…`,
+  `-bench=…`, inserted before package patterns). Shell metacharacters, URLs, arbitrary flags and
+  unknown properties (e.g. `-Dexec.mainClass`) are refused at create and in the runner spec.
 - `GET /api/capabilities`: each profile reports its markers, job kinds, tools, test types,
   coverage support and formats, and `list_tests` discovery support; the document also lists
   accepted/refused job kinds and static compiled-in `runner_capabilities` flags (including
@@ -155,8 +169,8 @@ Plans are compiled-in tables (`src/runner/mod.rs`), never a shell string:
   `<pm> run lint`, `<pm> test` or `<pm> run build`; `bun test` also writes a JUnit report. Format
   is `<pm> run format`; lock is `<pm> install`.
 - go: `gofmt -l .` (any stdout fails the step), `go vet ./...`, `go build ./...`, and
-  `go test -json ./...`; the JSON event stream is parsed into `result.tests`. Format is
-  `gofmt -w .`; lock is `go mod tidy`.
+  `go test -json ./...` (`go test -json -count=1 ./...` with `options.integration`); the JSON
+  event stream is parsed into `result.tests`. Format is `gofmt -w .`; lock is `go mod tidy`.
 - c: a `CMakeLists.txt` tree runs `cmake -S . -B .coding-build -DCMAKE_BUILD_TYPE=Debug`,
   `cmake --build .coding-build` and `ctest --test-dir .coding-build --output-on-failure
   --output-junit <path>`; a Makefile-only tree runs `make` and `make test`. Lint and format run
@@ -164,17 +178,24 @@ Plans are compiled-in tables (`src/runner/mod.rs`), never a shell string:
   for format). `lock` is `unsupported` for C/C++ (there is no lockfile).
 - java: the build tool is selected from the materialised tree — `pom.xml` → Maven,
   `build.gradle`/`build.gradle.kts` → Gradle. Maven runs `mvn -B -Dstyle.color=never test` for
-  test and `mvn -B -DskipTests package` for build; Gradle runs `gradle --no-daemon test` and
-  `gradle --no-daemon assemble`. Lint and the check plan run
+  test, `mvn -B -Dstyle.color=never verify` with `options.integration` (Failsafe) and `mvn -B
+  -DskipTests package` for build; Gradle runs `gradle --no-daemon test`,
+  `gradle --no-daemon integrationTest` with `options.integration` and `gradle --no-daemon
+  assemble`. Lint and the check plan run
   `google-java-format --dry-run --set-exit-if-changed` over the discovered `.java` sources; when
   the formatter is absent from the runner image the step is reported `unavailable` (and a lint
   job with no other check is `unsupported`) rather than failing the tree. Test reports are read
-  from `target/surefire-reports/TEST-*.xml` (Maven) or `build/test-results/test/TEST-*.xml`
-  (Gradle); when no XML report exists and the console carries a `Tests run:` / `tests completed`
-  summary, that honest count is parsed instead. Format is `google-java-format --replace` over the
-  discovered `.java` sources; `lock` is `unsupported` (Maven/Gradle resolve during build).
+  from `target/surefire-reports/TEST-*.xml` (Maven), `target/failsafe-reports/TEST-*.xml` (Maven
+  `verify`), `build/test-results/test/TEST-*.xml` (Gradle) or
+  `build/test-results/integrationTest/TEST-*.xml` (Gradle `integrationTest`); when no XML report
+  exists and the console carries a `Tests run:` / `tests completed` summary, that honest count is
+  parsed instead. Static test discovery also walks `src/integrationTest/java`,
+  `src/integration-test/java` and `src/it/java` beside `src/test/java`. Format is
+  `google-java-format --replace` over the discovered `.java` sources; `lock` is `unsupported`
+  (Maven/Gradle resolve during build).
 - csharp: `dotnet format --verify-no-changes` (lint), `dotnet build` (build) and `dotnet test`
-  (test), with the test step writing a TRX report (`--logger trx;LogFileName=…`) that is parsed
+  (test; `dotnet test --filter Category=Integration` with `options.integration`), with the test
+  step writing a TRX report (`--logger trx;LogFileName=…`) that is parsed
   into `result.tests`; when no TRX file exists, the console summary (`Passed! - Failed: …,
   Passed: …, Skipped: …, Total: …`) is parsed instead. Format is `dotnet format`; `lock` is
   `unsupported`.
@@ -205,12 +226,12 @@ source's root `openapi.json` and compares them in-process, bounded by document s
 and a capped report. It runs inside the Pod on purpose — the documents are untrusted input, and
 the Pod is where untrusted input is parsed. Its marker is the document itself, not a build file.
 
-## Report kinds (`crate_map`, `dependency_upgrade`, `sbom`, `image_scan`)
+## Report kinds (`crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns`, `image_scan`)
 
-Like the security kinds, none of these executes a command plan. The three tree kinds run after
+Like the security kinds, none of these executes a command plan. The four tree kinds run after
 the sources materialise and **before** the profile-marker gate: the ecosystem is detected from
 the tree, not from `input.profile`, so a Python repository sent as `rust` is still answered.
-`image_scan` carries no tree at all.
+`image_scan` accepts `input.image` or a Dockerfile tree in `input.source`.
 
 - `crate_map` maps a `uv.lock` tree's direct `PyPI` dependencies through the compiled-in table
   (`data/pypi_to_crates.toml`), reporting unknown names `unmapped`; a tree without a resolved
@@ -224,12 +245,15 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
   (gated on `CODING_RUNNER_MUTATE`); crossing a manifest constraint is done by editing the
   manifest and running a `lock` job.
 - `sbom` runs syft `dir:.` for a `CycloneDX` report; a report that does not parse is `failed`.
-- `image_scan` runs trivy's vulnerability scanner over `input.image` (OS packages only; language
-  packages are the dependency scanners' business). Public images only: the estate registry needs
-  credentials the runner does not carry, and that reference is refused as `unsupported`.
-- All four are gated on the worker's runner image and refused **before a Pod exists** when the
+- `sbom_vulns` runs syft then grype `sbom:<tmp>` and returns bounded findings; missing tools are
+  `unsupported`, an unparseable report or nonzero exit is `failed`, never green.
+- `image_scan` runs trivy's vulnerability scanner over `input.image`, or over the `FROM` base
+  images parsed from Dockerfiles in `input.source` (bounded: 16 files / 256 KiB each / 8 distinct
+  images; stages, `scratch` and resolved `ARG` defaults are handled). Public images only: private
+  registries get an explicit `unsupported` (no registry credential is configured).
+- All five are gated on the worker's runner image and refused **before a Pod exists** when the
   flag is off: `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`,
-  `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN`. `format` and `lock` are gated the same way on
+  `CODING_RUNNER_SBOM` (shared by `sbom` and `sbom_vulns`), `CODING_RUNNER_IMAGE_SCAN`. `format` and `lock` are gated the same way on
   `CODING_RUNNER_MUTATE`: small results carry `files: [{path, sha256, size,
   encoding:"gzip+base64", data}]` inline; results over 64 files or 96 KiB compressed+encoded are
   uploaded to the job artifact transport and returned as `files_artifact: {count, total_bytes}`.
@@ -250,15 +274,20 @@ the tree, not from `input.profile`, so a Python repository sent as `rust` is sti
 ```
 
 - `argv` is exec'd directly — never through `sh -c` — so `;`, `|`, `$()`, backticks and newlines
-  in an argument are literal bytes of that argument. `argv[0]` must be a bare program name from
-  the compiled-in allowlist (`cargo`, `rustc`, `rustfmt`, `uv`, `ruff`, `python`/`python3`,
+  in an argument are literal bytes of that argument (the Java/C#/Go build-tool rules additionally
+  refuse shell metacharacters outright). `argv[0]` must be a bare program name from the
+  compiled-in allowlist (`cargo`, `rustc`, `rustfmt`, `uv`, `ruff`, `python`/`python3`,
   `pytest`, `node`, `bun`, `npm`, `pnpm`, `go`, `cmake`, `make`, `ctest`, `clang-format`,
-  `sqlx`); its subcommand and flags are checked by an explicit per-program rule. Shells, path
-  binaries, `publish`/`login`, interpreter `-c`/`-e` eval flags, `--git` dependency flags and any
-  argument carrying a URL or remote scheme are refused at create (`400 invalid_job_input`) and
-  again inside the Pod. Caps: 64 argv elements, 4 KiB per argument, 16 KiB total; captured
-  stdout ≤ 32 KiB and stderr ≤ 16 KiB (`stdout`/`stderr`/`stdout_truncated`/`stderr_truncated`
-  on the result).
+  `sqlx`, `java`, `mvn`, `gradle`, `dotnet`); its subcommand and flags are checked by an explicit
+  per-program rule (`mvn` allowlisted flags, `-P<profile>`, allowlisted `-D<property>` and goals
+  `test`/`verify`/`package`/`compile`/`test-compile`/`integration-test`/`clean`; `gradle`
+  allowlisted flags, `-P<key>=<value>` and tasks `test`/`check`/`build`/`assemble`/`integrationTest`;
+  `dotnet` `test`/`build`/`format`/`restore` with bounded options; `java` `-jar <relative.jar>`,
+  `-cp <relative path> <MainClass>` or `--version`). Shells, path binaries, `publish`/`login`,
+  interpreter `-c`/`-e` eval flags, `--git` dependency flags and any argument carrying a URL or
+  remote scheme are refused at create (`400 invalid_job_input`) and again inside the Pod. Caps: 64
+  argv elements, 4 KiB per argument, 16 KiB total; captured stdout ≤ 32 KiB and stderr ≤ 16 KiB
+  (`stdout`/`stderr`/`stdout_truncated`/`stderr_truncated` on the result).
 - The command runs on one `input.source`; `cwd` is a relative path inside that source (symlinks
   that leave the tree are refused). `timeout` bounds the command (`1..=86400` seconds), capped by
   the job deadline; a timeout reports `status: timeout`, SIGTERM reports `cancelled`.
@@ -295,8 +324,9 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     Tree-sitter parses Rust, Python, JS/TS/TSX, Go, C/C++, Java and C#.
   - `complexity` — per-function cyclomatic complexity and line span from the same tree-sitter
     parse, bounded top-N (`complexity`).
-  - `dependency` — bounded lockfile/manifest inventory (`dependencies`, `items[]` with
-    `{name, version?, kind, path}`) reusing the scan/crate-map manifest detection.
+  - `dependency` — bounded recursive lockfile/manifest inventory (`dependencies`, `items[]` with
+    `{name, version?, kind, path}`) covering uv/poetry/Pipenv/conda, npm/yarn/pnpm/bun, Cargo,
+    Go, Maven/Gradle, NuGet, composer and Bundler, with per-manifest paths.
   - `quality` — clippy (Rust), ruff `--isolated` diagnostics (Python), eslint (JavaScript/
     TypeScript), `go vet ./...` (Go), `google-java-format --dry-run --set-exit-if-changed`
     (Java) and `dotnet format --verify-no-changes` (C#). A binary the runner image does not carry
@@ -349,7 +379,7 @@ forgotten:
 | async scan/poll/report model | not ported | a job already is the async unit — POST, `POST /api/jobs/status`, events; a nested scan lifecycle would duplicate it. |
 | system-dependency file generation | not ported | the runner toolchain is fixed at image build time; generating OS package manifests belongs to the image build, not to a job. |
 | HTML/shell SAST | not ported | the pinned ruleset has no dependable rules for them; `analyze` answers `unsupported` naming the tree instead of a misleading pass. |
-| grype dependency scanning | replaced | one scanner (trivy) covers image OS CVEs, IaC and fallback lockfiles, so the estate pins one vulnerability DB instead of two. |
+| grype dependency scanning | adopted | `sbom_vulns` runs syft + grype; trivy remains for OS image CVEs, IaC and fallback lockfiles. |
 
 ## Sandbox
 
@@ -362,7 +392,7 @@ codegen and builds fit; everything else 500m / 1 CPU / 2 GiB. Profile and multi-
 capability are refused
 **before a Pod exists** when the pinned runner image predates them (`CODING_RUNNER_PROFILES`,
 `CODING_RUNNER_MULTI_SOURCE`), and so is every kind an image may or may not implement:
-`scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `image_scan`, the bounded
+`scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns`, `image_scan`, the bounded
 `command` kind and the mutating `format`/`lock` kinds each need their own `CODING_RUNNER_*`
 flag, off by default. The new language profiles are also gated by their own capability flags —
 `CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C`, `CODING_RUNNER_JAVA` and
@@ -459,7 +489,8 @@ No-op restores write no manifest and do not move the revision. Blob garbage coll
 blobs referenced by revision manifests as well as by the current tree and base snapshot.
 
 - `POST /api/workspaces/apply` takes 1–200 operations (`write`, `edit`, `patch`, `delete`,
-  `move`) in one transaction under the workspace row lock. `expected_revision` turns a lost
+  `move`, `mkdir`; `move`/`delete` operate on a directory prefix when the path is not a file) in
+  one transaction under the workspace row lock. `expected_revision` turns a lost
   update into `409 revision_conflict`. `edit` requires a unique anchor unless `replace_all`;
   `patch` is a strict unified diff with no fuzz. Caps: 100 000 entries, 128 MiB total, 8 MiB per
   file.
@@ -546,7 +577,8 @@ tests, evaluation and delivery validate the exact revision the caller inspected.
 
 `kind: evaluate` trials proposed edits against a workspace without mutating it. Its input is
 `source: {kind: workspace, id}`, plus `evaluate: {changes: [edit ops], expected_revision?,
-profile?}`. The worker applies `changes` to an in-memory copy (the same op engine as
+profile?, kind?}`; `evaluate.kind` selects `check` (default), `test`, `lint` or `build`, and
+`options.coverage`/`list_tests`/`race` follow that underlying kind (`test` accepts them). The worker applies `changes` to an in-memory copy (the same op engine as
 `/api/workspaces/apply`), packs the overlay, and sends the Pod an ordinary **check** spec for the
 profile detected from the edited tree in precedence order: `Cargo.toml` → rust, `pyproject.toml` →
 python, `package.json`/`tsconfig.json` → js, `go.mod` → go, `CMakeLists.txt`/`Makefile` → c,
@@ -634,11 +666,11 @@ than silently downgrading to the primary identity.
 | `runner/` | the in-Pod executor: materialise, plans, throwaway PG/Redis, result |
 | `runner/security.rs` | `scan`/`analyze`: tree detection, scanner argv, JSON parsers, bounded findings |
 | `runner/analysis.rs` | `analyze` families: structure, complexity, dependency, quality, hunts |
-| `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom` and `image_scan` reports |
+| `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns` and `image_scan` reports |
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
 | `runner/command.rs` | the `command` kind: compiled-in allowlist, direct-argv execution, output caps, changed files |
 | `runner/coverage.rs` | normalized coverage: profile report paths and pure parsers (pytest JSON, lcov, llvm-cov JSON, Go coverprofile, Istanbul, JaCoCo, Cobertura/gcovr) |
-| `runner/discovery.rs` | bounded `list_tests` parsers (pytest collect, nextest/cargo list, go test -list, ctest -N, dotnet test --list-tests) |
+| `runner/discovery.rs` | bounded `list_tests` parsers (pytest collect, nextest/cargo list, go test -list, ctest -N, dotnet test --list-tests) plus static JS/TS and Java discovery |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
 | `parity_schema.rs` | the in-Pod database schema snapshot/diff for `parity_schema` |
 | `parity_behaviour.rs` | the in-Pod bounded CLI/HTTP replay for `parity_behaviour` |

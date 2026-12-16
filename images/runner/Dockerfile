@@ -10,15 +10,16 @@
 # Seven profiles share this image, chosen per job by `coding-runner`:
 #   rust    cargo fmt / clippy / build / test (the Rust toolchain below)
 #   python  uv lock / sync, ruff, ty, pytest  (uv + one CPython, installed read-only below)
-#   js      bun, npm or pnpm (lockfile-selected) + the pinned Node.js runtime
+#   js      bun, npm or pnpm (lockfile-selected) + Node.js, eslint, prettier, tsc
 #   go      gofmt / go vet / go build / go test (the pinned Go toolchain)
 #   c       cmake / ctest or make + clang-format (C/C++)
 #   java    Maven or Gradle + google-java-format (the pinned JDK toolchain)
 #   csharp  dotnet build / test / format (the pinned .NET SDK)
 #
 # No docker, no container runtime, no cluster client: this image only runs cargo, rustfmt,
-# clippy, uv, ruff, ty, pytest, node/npm/pnpm/bun, go/gofmt, cmake/ctest/make/clang-format,
-# java/mvn/gradle/google-java-format, dotnet and git on behalf of one job. Its own dependencies
+# clippy, uv, ruff, ty, pytest, node/npm/pnpm/bun/eslint/prettier/tsc, go/gofmt,
+# cmake/ctest/make/clang-format, java/mvn/gradle/google-java-format, dotnet, betterleaks,
+# cargo-audit, cargo-deny, trivy, syft, grype and git on behalf of one job. Its own dependencies
 # are installed from Debian, rustup, pinned official images and pinned release packages; the
 # job's dependencies come from their public registries over the sandbox's HTTPS egress.
 #
@@ -27,6 +28,9 @@ ARG RUST_TOOLCHAIN=1.100.0
 # Pinned language toolchains for the js, go, c, java and csharp profiles.
 ARG NODE_VERSION=22.12.0
 ARG PNPM_VERSION=9.15.3
+ARG ESLINT_VERSION=9.39.5
+ARG PRETTIER_VERSION=3.10.3
+ARG TYPESCRIPT_VERSION=6.0.3
 ARG BUN_VERSION=1.1.38
 ARG GO_VERSION=1.23.4
 ARG JAVA_VERSION=21.0.5_11
@@ -163,6 +167,42 @@ RUN apt-get update \
     && tar -xzf /tmp/cargo-audit.tar.gz -C /tmp \
     && install -D -m 0755 "/tmp/cargo-audit-x86_64-unknown-linux-musl-${CARGO_AUDIT_VERSION}/cargo-audit" /out/cargo-audit
 
+# cargo-deny: Rust licence, ban, source and advisory checks (`Cargo.lock`/`deny.toml`). Pinned
+# release asset + sha256; the advisory database is fetched per job into /tmp, never baked.
+FROM debian:12-slim AS cargo-deny
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG CARGO_DENY_VERSION=0.22.3
+# sha256 of cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+ARG CARGO_DENY_SHA256=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+        -o /tmp/cargo-deny.tar.gz \
+        "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+    && echo "${CARGO_DENY_SHA256}  /tmp/cargo-deny.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/cargo-deny.tar.gz -C /tmp \
+    && install -D -m 0755 "/tmp/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny" /out/cargo-deny
+
+# grype: image/SBOM vulnerability scanning alongside syft. Pinned release asset + sha256; the
+# vulnerability DB is fetched per job into /tmp, never baked.
+FROM debian:12-slim AS grype
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG GRYPE_VERSION=0.122.1
+# sha256 of grype_0.122.1_linux_amd64.tar.gz
+ARG GRYPE_SHA256=f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+        -o /tmp/grype.tar.gz \
+        "https://github.com/anchore/grype/releases/download/v${GRYPE_VERSION}/grype_${GRYPE_VERSION}_linux_amd64.tar.gz" \
+    && echo "${GRYPE_SHA256}  /tmp/grype.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/grype.tar.gz -C /tmp grype \
+    && install -D -m 0755 /tmp/grype /out/grype
+
 # trivy: image OS-package CVEs (`image`), IaC misconfiguration (`config`) and the fallback
 # dependency scan for ecosystems with no native auditor (`fs`). Pinned to the release asset's
 # own sha256; the vulnerability DB is downloaded per job into /tmp, never baked, so a stale image
@@ -219,10 +259,17 @@ RUN apt-get update \
     && tar -xzf /tmp/semgrep-rules.tar.gz --strip-components=1 -C /out/semgrep-rules
 
 
-# node + npm from the official image; pnpm installed at this build's pinned version.
+# node + npm from the official image; pnpm and the bundled JS/TS quality tools (eslint,
+# prettier, typescript/tsc) installed at this build's pinned versions.
 FROM node:${NODE_VERSION}-bookworm-slim AS node-tools
 ARG PNPM_VERSION
+ARG ESLINT_VERSION
+ARG PRETTIER_VERSION
+ARG TYPESCRIPT_VERSION
 RUN npm install -g pnpm@${PNPM_VERSION} \
+        eslint@${ESLINT_VERSION} \
+        prettier@${PRETTIER_VERSION} \
+        typescript@${TYPESCRIPT_VERSION} \
     && npm cache clean --force
 
 # bun release, pinned by version tag.
@@ -300,8 +347,10 @@ COPY --from=sccache /out/sccache /usr/local/bin/sccache
 COPY --from=nextest /out/cargo-nextest /usr/local/bin/cargo-nextest
 COPY --from=betterleaks /out/betterleaks /usr/local/bin/betterleaks
 COPY --from=cargo-audit /out/cargo-audit /usr/local/bin/cargo-audit
+COPY --from=cargo-deny /out/cargo-deny /usr/local/bin/cargo-deny
 COPY --from=trivy /out/trivy /usr/local/bin/trivy
 COPY --from=syft /out/syft /usr/local/bin/syft
+COPY --from=grype /out/grype /usr/local/bin/grype
 COPY --from=semgrep-rules /out/semgrep-rules /opt/semgrep-rules
 
 # JavaScript/TypeScript toolchain for the js profile: node + npm + pinned pnpm + bun.
@@ -309,7 +358,10 @@ COPY --from=node-tools /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-tools /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
-    && ln -sf ../lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm
+    && ln -sf ../lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm \
+    && ln -sf ../lib/node_modules/eslint/bin/eslint.js /usr/local/bin/eslint \
+    && ln -sf ../lib/node_modules/prettier/bin/prettier.cjs /usr/local/bin/prettier \
+    && ln -sf ../lib/node_modules/typescript/bin/tsc /usr/local/bin/tsc
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 # Go toolchain for the go profile (go + gofmt).
 COPY --from=go /usr/local/go /usr/local/go
@@ -377,6 +429,9 @@ RUN /opt/cargo/bin/rustc --version \
     && node --version \
     && npm --version \
     && pnpm --version \
+    && eslint --version \
+    && prettier --version \
+    && tsc --version \
     && bun --version \
     && go version \
     && test -x /usr/local/go/bin/gofmt \
@@ -412,11 +467,13 @@ RUN /opt/cargo/bin/rustc --version \
     && cargo-nextest --version \
     && betterleaks --version \
     && cargo-audit --version \
+    && cargo-deny --version \
     && /opt/uv/tools/ruff/bin/ruff --version \
     && /opt/uv/tools/pip-audit/bin/pip-audit --version \
     && /opt/uv/tools/semgrep/bin/semgrep --version \
     && trivy --version \
     && syft --version \
+    && grype --version \
     && test -f /opt/betterleaks/fleet.toml \
     && test -d /opt/semgrep-rules/typescript \
     && test -d /opt/semgrep-rules/html \

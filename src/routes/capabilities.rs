@@ -39,6 +39,7 @@ pub struct RunnerCapabilities {
     pub crate_map: bool,
     pub dependency_upgrade: bool,
     pub sbom: bool,
+    pub sbom_vulns: bool,
     pub image_scan: bool,
     pub mutate: bool,
     pub command: bool,
@@ -154,7 +155,13 @@ const PROFILES: &[ProfileCapability] = &[
         name: "java",
         markers: &["pom.xml", "build.gradle", "build.gradle.kts"],
         job_kinds: &["test", "lint", "build", "check", "format"],
-        tools: &["google-java-format", "mvn", "gradle"],
+        tools: &[
+            "google-java-format",
+            "mvn",
+            "gradle",
+            "mvn verify",
+            "gradle integrationTest",
+        ],
         test_types: &["unit", "integration"],
         coverage: true,
         coverage_formats: &["jacoco-xml"],
@@ -165,7 +172,12 @@ const PROFILES: &[ProfileCapability] = &[
         name: "csharp",
         markers: &[".sln", ".csproj"],
         job_kinds: &["test", "lint", "build", "check", "format"],
-        tools: &["dotnet format", "dotnet build", "dotnet test"],
+        tools: &[
+            "dotnet format",
+            "dotnet build",
+            "dotnet test",
+            "dotnet test --filter",
+        ],
         test_types: &["unit", "integration"],
         coverage: true,
         coverage_formats: &["cobertura-xml"],
@@ -217,6 +229,10 @@ const JOB_KINDS: &[JobKindCapability] = &[
     },
     JobKindCapability {
         name: "sbom",
+        execution: "pod",
+    },
+    JobKindCapability {
+        name: "sbom_vulns",
         execution: "pod",
     },
     JobKindCapability {
@@ -295,6 +311,7 @@ const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
     crate_map: true,
     dependency_upgrade: true,
     sbom: true,
+    sbom_vulns: true,
     image_scan: true,
     mutate: true,
     command: true,
@@ -414,6 +431,10 @@ mod tests {
         assert_eq!(java.coverage_formats, &["jacoco-xml"]);
         assert!(java.test_discovery && java.list_tests, "java static lister");
         assert_eq!(java.test_types, &["unit", "integration"]);
+        assert!(
+            java.tools.contains(&"mvn verify") && java.tools.contains(&"gradle integrationTest"),
+            "java capabilities name the integration plans"
+        );
         assert!(java.job_kinds.contains(&"format"));
         assert!(!java.job_kinds.contains(&"lock"));
         let csharp = doc

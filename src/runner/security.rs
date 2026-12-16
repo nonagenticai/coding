@@ -50,6 +50,7 @@ const AUDIT_CACHE: &str = "/tmp/coding-audit-cache";
 /// Where the runner image installs the scanner binaries and the fleet betterleaks config.
 pub const IMAGE_BETTERLEAKS: &str = "betterleaks";
 pub const IMAGE_CARGO_AUDIT: &str = "cargo-audit";
+pub const IMAGE_CARGO_DENY: &str = "cargo-deny";
 pub const IMAGE_PIP_AUDIT: &str = "/opt/uv/tools/pip-audit/bin/pip-audit";
 pub const IMAGE_RUFF: &str = "/opt/uv/tools/ruff/bin/ruff";
 pub const IMAGE_FLEET_CONFIG: &str = "/opt/betterleaks/fleet.toml";
@@ -71,6 +72,7 @@ pub struct Tools {
     pub cargo: &'static str,
     pub uv: &'static str,
     pub cargo_audit: &'static str,
+    pub cargo_deny: &'static str,
     pub pip_audit: &'static str,
     pub ruff: &'static str,
     pub semgrep: &'static str,
@@ -79,6 +81,8 @@ pub struct Tools {
     pub trivy: &'static str,
     pub fleet_config: &'static str,
     pub eslint: &'static str,
+    pub prettier: &'static str,
+    pub tsc: &'static str,
     pub bun: &'static str,
     pub npm: &'static str,
     pub pnpm: &'static str,
@@ -104,6 +108,8 @@ impl Tools {
             "npm" => self.npm,
             "pnpm" => self.pnpm,
             "eslint" => self.eslint,
+            "prettier" => self.prettier,
+            "tsc" => self.tsc,
             "go" => self.go,
             "gofmt" => self.gofmt,
             "cmake" => self.cmake,
@@ -126,6 +132,7 @@ impl Default for Tools {
             cargo: "cargo",
             uv: "uv",
             cargo_audit: IMAGE_CARGO_AUDIT,
+            cargo_deny: IMAGE_CARGO_DENY,
             pip_audit: IMAGE_PIP_AUDIT,
             ruff: IMAGE_RUFF,
             semgrep: IMAGE_SEMGREP,
@@ -134,6 +141,8 @@ impl Default for Tools {
             trivy: IMAGE_TRIVY,
             fleet_config: IMAGE_FLEET_CONFIG,
             eslint: "eslint",
+            prettier: "prettier",
+            tsc: "tsc",
             bun: "bun",
             npm: "npm",
             pnpm: "pnpm",
@@ -174,16 +183,328 @@ pub enum Verdict {
     Cancelled(String),
 }
 
-/// The dependency ecosystem a tree declares.
-pub(crate) enum Ecosystem {
-    Rust,
-    /// Python. `Some(file)` is a requirements/constraints file audited directly; `None` means the
-    /// tree's lockfile is exported with `uv export` first.
-    Python(Option<String>),
-    /// A lockfile with no native auditor; `trivy fs` reads it instead.
+/// One dependency-related manifest or lockfile found below the job root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DependencyFile {
+    /// Path relative to the job root, `/`-separated (e.g. `services/api/poetry.lock`).
+    pub(crate) path: String,
+    /// Relative directory holding the file (empty string for the root).
+    pub(crate) dir: String,
+    /// Lowercased basename used for matching.
+    pub(crate) name: String,
+}
+
+/// How one detected dependency manifest is audited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DependencyAudit {
+    /// `cargo-audit audit --json` in the manifest directory.
+    CargoAudit,
+    /// `uv export` followed by `pip-audit` through a throwaway `uv` venv.
+    Uv,
+    /// `pip-audit` over a requirements/constraints file through a throwaway `uv` venv.
+    Requirements,
+    /// `trivy fs` at the tree root (trivy reports per-target paths itself).
     Trivy,
-    /// No scanner; the value is the reason a result records.
-    Unsupported(String),
+    /// A recognisable project whose lockfile is missing, or whose tool is absent.
+    Unavailable(String),
+}
+
+/// One auditable dependency manifest/lockfile in the tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DependencyTarget {
+    /// Ecosystem identity recorded on the check/finding (e.g. `cargo`, `poetry`, `bun`).
+    pub(crate) ecosystem: &'static str,
+    /// Path relative to the job root.
+    pub(crate) path: String,
+    /// Relative directory holding the manifest (empty string for the root).
+    pub(crate) dir: String,
+    /// Basename as it appears on disk.
+    pub(crate) name: String,
+    pub(crate) audit: DependencyAudit,
+}
+
+/// Depth bound for the bounded dependency walk.
+const MAX_DEPENDENCY_DEPTH: usize = 8;
+/// Cap on dependency manifests/lockfiles collected from one tree.
+const MAX_DEPENDENCY_FILES: usize = 512;
+/// Cap on directory entries visited by the dependency walk.
+const MAX_DEPENDENCY_ENTRIES: usize = 20_000;
+
+/// Whether `name` (lowercased) is a dependency manifest or lockfile this module understands.
+fn is_dependency_file(name: &str) -> bool {
+    if name.starts_with("requirements") || name.starts_with("constraints") {
+        return Path::new(name)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"));
+    }
+    matches!(
+        name,
+        "cargo.lock"
+            | "cargo.toml"
+            | "uv.lock"
+            | "pyproject.toml"
+            | "poetry.lock"
+            | "pipfile.lock"
+            | "environment.yml"
+            | "environment.yaml"
+            | "package-lock.json"
+            | "package.json"
+            | "bun.lock"
+            | "bun.lockb"
+            | "yarn.lock"
+            | "pnpm-lock.yaml"
+            | "go.mod"
+            | "go.sum"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "packages.lock.json"
+            | "packages.config"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "mix.lock"
+            | "pubspec.lock"
+    )
+}
+
+/// Collect every recognized dependency manifest/lockfile below `dir`, bounded by depth, visited
+/// entries and collected files. Directories that hold build output or vendored trees are skipped.
+pub(crate) fn dependency_files(dir: &Path) -> Vec<DependencyFile> {
+    fn walk(
+        dir: &Path,
+        dir_rel: &str,
+        depth: usize,
+        entries: &mut usize,
+        files: &mut Vec<DependencyFile>,
+    ) {
+        if depth > MAX_DEPENDENCY_DEPTH
+            || *entries >= MAX_DEPENDENCY_ENTRIES
+            || files.len() >= MAX_DEPENDENCY_FILES
+        {
+            return;
+        }
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in read.flatten() {
+            if *entries >= MAX_DEPENDENCY_ENTRIES || files.len() >= MAX_DEPENDENCY_FILES {
+                return;
+            }
+            *entries += 1;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let actual = entry.file_name().to_string_lossy().into_owned();
+            let lower = actual.to_ascii_lowercase();
+            if kind.is_dir() {
+                if matches!(
+                    lower.as_str(),
+                    ".git"
+                        | ".worktrees"
+                        | "target"
+                        | "node_modules"
+                        | ".venv"
+                        | "venv"
+                        | "dist"
+                        | "build"
+                        | "vendor"
+                        | ".next"
+                        | ".cache"
+                        | "coverage"
+                        | "__pycache__"
+                        | ".gradle"
+                        | "obj"
+                ) {
+                    continue;
+                }
+                let child_rel = if dir_rel.is_empty() {
+                    actual.clone()
+                } else {
+                    format!("{dir_rel}/{actual}")
+                };
+                walk(&entry.path(), &child_rel, depth + 1, entries, files);
+                continue;
+            }
+            if !kind.is_file() || !is_dependency_file(&lower) {
+                continue;
+            }
+            let path = if dir_rel.is_empty() {
+                actual.clone()
+            } else {
+                format!("{dir_rel}/{actual}")
+            };
+            files.push(DependencyFile {
+                path,
+                dir: dir_rel.to_owned(),
+                name: lower,
+            });
+        }
+    }
+    let mut entries = 0usize;
+    let mut files = Vec::new();
+    walk(dir, "", 0, &mut entries, &mut files);
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    files
+}
+
+/// The first file in `files` with one of `names`, in the given preference order.
+fn first_named<'a>(files: &'a [DependencyFile], names: &[&str]) -> Option<&'a DependencyFile> {
+    names
+        .iter()
+        .find_map(|wanted| files.iter().find(|file| file.name == *wanted))
+}
+
+/// Resolve the recognized files of one tree into auditable targets (per manifest/ecosystem).
+///
+/// One primary manifest is chosen per ecosystem family in each directory so a project that keeps
+/// both a lockfile and its manifest is audited once, from the resolved lockfile.
+#[allow(clippy::too_many_lines)] // reason: one precedence table for every supported ecosystem.
+pub(crate) fn dependency_targets_for_files(
+    root: &Path,
+    files: &[DependencyFile],
+) -> Vec<DependencyTarget> {
+    let mut by_dir: std::collections::BTreeMap<&str, Vec<&DependencyFile>> =
+        std::collections::BTreeMap::new();
+    for file in files {
+        by_dir.entry(file.dir.as_str()).or_default().push(file);
+    }
+    let mut targets = Vec::new();
+    for entries in by_dir.into_values() {
+        let owned: Vec<DependencyFile> = entries.into_iter().cloned().collect();
+        let push = |targets: &mut Vec<DependencyTarget>,
+                    file: &DependencyFile,
+                    ecosystem: &'static str,
+                    audit: DependencyAudit| {
+            targets.push(DependencyTarget {
+                ecosystem,
+                path: file.path.clone(),
+                dir: file.dir.clone(),
+                name: file.name.clone(),
+                audit,
+            });
+        };
+        if let Some(file) = first_named(&owned, &["cargo.lock"]) {
+            push(&mut targets, file, "cargo", DependencyAudit::CargoAudit);
+        }
+        if let Some(file) = first_named(&owned, &["uv.lock"]) {
+            push(&mut targets, file, "uv", DependencyAudit::Uv);
+        } else if let Some(file) = first_named(&owned, &["poetry.lock"]) {
+            push(&mut targets, file, "poetry", DependencyAudit::Trivy);
+        } else if let Some(file) = first_named(&owned, &["pipfile.lock"]) {
+            push(&mut targets, file, "pipenv", DependencyAudit::Trivy);
+        } else if let Some(file) = first_named(&owned, &["environment.yml", "environment.yaml"]) {
+            push(&mut targets, file, "conda", DependencyAudit::Trivy);
+        } else if let Some(file) = first_named(&owned, &["pyproject.toml"]) {
+            // A Poetry project must not be sent to `uv export --locked`: it would fail for the
+            // wrong reason. Without `poetry.lock` there is no resolved graph to audit.
+            let poetry = root.join(&file.path);
+            let is_poetry =
+                std::fs::read_to_string(&poetry).is_ok_and(|text| text.contains("[tool.poetry]"));
+            if is_poetry {
+                push(
+                    &mut targets,
+                    file,
+                    "poetry",
+                    DependencyAudit::Unavailable(
+                        "Poetry project has no poetry.lock; only a resolved poetry.lock can be \
+                         audited (run `poetry lock` first)"
+                            .to_owned(),
+                    ),
+                );
+            } else {
+                push(&mut targets, file, "python", DependencyAudit::Uv);
+            }
+        } else if let Some(file) = owned.iter().find(|file| {
+            file.name.starts_with("requirements") || file.name.starts_with("constraints")
+        }) {
+            push(
+                &mut targets,
+                file,
+                "requirements",
+                DependencyAudit::Requirements,
+            );
+        }
+        for (ecosystem, names) in [
+            ("npm", &["package-lock.json"][..]),
+            ("bun", &["bun.lock", "bun.lockb"][..]),
+            ("yarn", &["yarn.lock"][..]),
+            ("pnpm", &["pnpm-lock.yaml"][..]),
+        ] {
+            if let Some(file) = first_named(&owned, names) {
+                push(&mut targets, file, ecosystem, DependencyAudit::Trivy);
+                break;
+            }
+        }
+        if let Some(file) = first_named(&owned, &["go.mod", "go.sum"]) {
+            push(&mut targets, file, "go", DependencyAudit::Trivy);
+        }
+        if let Some(file) = first_named(&owned, &["pom.xml"]) {
+            push(&mut targets, file, "maven", DependencyAudit::Trivy);
+        } else if let Some(file) = first_named(&owned, &["build.gradle", "build.gradle.kts"]) {
+            push(&mut targets, file, "gradle", DependencyAudit::Trivy);
+        }
+        if let Some(file) = first_named(&owned, &["packages.lock.json", "packages.config"]) {
+            push(&mut targets, file, "nuget", DependencyAudit::Trivy);
+        }
+        for (ecosystem, name) in [
+            ("composer", "composer.lock"),
+            ("bundler", "gemfile.lock"),
+            ("hex", "mix.lock"),
+            ("pub", "pubspec.lock"),
+        ] {
+            if let Some(file) = first_named(&owned, &[name]) {
+                push(&mut targets, file, ecosystem, DependencyAudit::Trivy);
+            }
+        }
+    }
+    targets.sort_by(|left, right| {
+        left.path
+            .cmp(&right.path)
+            .then_with(|| left.ecosystem.cmp(right.ecosystem))
+    });
+    targets
+}
+
+/// Resolve the auditable dependency targets of a tree.
+#[cfg(test)]
+pub(crate) fn dependency_targets(dir: &Path) -> Vec<DependencyTarget> {
+    let files = dependency_files(dir);
+    dependency_targets_for_files(dir, &files)
+}
+
+/// Directories below `dir` that carry a `Cargo.toml`, for the cargo-deny check.
+pub(crate) fn cargo_manifest_dirs(files: &[DependencyFile]) -> Vec<String> {
+    let mut dirs: Vec<String> = files
+        .iter()
+        .filter(|file| file.name == "cargo.toml")
+        .map(|file| file.dir.clone())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// The path of a repository `deny.toml` relative to `manifest_dir`, if the tree carries one.
+fn deny_config_for(root: &Path, manifest_dir: &str) -> Option<String> {
+    let in_manifest = ["deny.toml", ".cargo/deny.toml"]
+        .iter()
+        .find(|relative| root.join(manifest_dir).join(relative).is_file());
+    if let Some(relative) = in_manifest {
+        return Some((*relative).to_owned());
+    }
+    let in_root = ["deny.toml", ".cargo/deny.toml"]
+        .iter()
+        .find(|relative| root.join(relative).is_file())?;
+    let depth = manifest_dir
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .count();
+    if depth == 0 {
+        return Some((*in_root).to_owned());
+    }
+    let mut relative = "../".repeat(depth);
+    relative.push_str(in_root);
+    Some(relative)
 }
 
 /// Run `kind` for one materialised tree.
@@ -235,20 +556,17 @@ async fn scan(
     };
     let dependencies =
         match scan_dependencies(tools, dir, source, target_dir, deadline, cancel).await {
-            Ok(check) => check,
-            // The dependency step's early exit carries its failed check; keep the secret result
-            // beside it rather than discarding work that already ran.
-            Err(Verdict::Checks(mut checks)) => {
-                checks.insert(0, secret);
-                return Verdict::Checks(checks);
-            }
+            Ok(checks) => checks,
             Err(stop) => return stop,
         };
     let iac = match scan_iac(tools, dir, source, target_dir, deadline, cancel).await {
         Ok(check) => check,
         Err(stop) => return stop,
     };
-    Verdict::Checks(vec![secret, dependencies, iac])
+    let mut checks = vec![secret];
+    checks.extend(dependencies);
+    checks.push(iac);
+    Verdict::Checks(checks)
 }
 
 /// Secrets first: they are ecosystem-agnostic, and they are the fastest failure.
@@ -337,7 +655,12 @@ async fn scan_secrets(
     }
 }
 
-/// Dependencies by detected manifest; no manifest, no scanner (and a recorded reason).
+/// Dependencies by every detected manifest; no manifest, no scanner (and a recorded reason).
+///
+/// The tree is walked recursively (bounded depth/entries/manifests) so a monorepo's manifests in
+/// subdirectories are scanned too. Each manifest is its own check (all named `dependencies`) with
+/// findings carrying the manifest path as `path`; a tool the image lacks is recorded as
+/// `unavailable`, never a crash and never a silent pass.
 async fn scan_dependencies(
     tools: &Tools,
     dir: &Path,
@@ -345,117 +668,319 @@ async fn scan_dependencies(
     target_dir: &Path,
     deadline: Instant,
     cancel: &mut Cancellation,
-) -> Result<Check, Verdict> {
+) -> Result<Vec<Check>, Verdict> {
     let started = Instant::now();
-    match detect_ecosystem(dir) {
-        Ecosystem::Unsupported(reason) => Ok(report_check(
+    let files = dependency_files(dir);
+    let targets = dependency_targets_for_files(dir, &files);
+    if targets.is_empty() {
+        let reason = format!(
+            "no dependency scanner for this tree (detected {}); the secret scan above still ran",
+            describe_ecosystem(dir)
+        );
+        return Ok(vec![report_check(
             source,
             "dependencies",
             CheckStatus::Unavailable,
             None,
             Some(reason),
             started,
-        )),
-        Ecosystem::Rust => {
-            let outcome = run_tool(
-                tools.cargo_audit,
-                &["audit", "--json"],
-                dir,
-                target_dir,
-                &[],
-                deadline,
-                cancel,
-            )
-            .await;
-            Ok(classify_report(
-                source,
-                "dependencies",
-                outcome,
-                parse_cargo_audit,
-                &[Some(0), Some(1)],
-                started,
-            ))
-        }
-        Ecosystem::Trivy => {
-            scan_dependencies_with_trivy(tools, dir, source, target_dir, deadline, cancel).await
-        }
-        Ecosystem::Python(requirements) => {
-            let requirements_path = match requirements {
-                Some(name) => dir.join(name).to_string_lossy().into_owned(),
-                None => {
-                    export_requirements(tools, dir, target_dir, source, deadline, cancel).await?
-                }
-            };
-            // Build the environment with uv — the machinery every check plan already uses inside
-            // the kata VM — and audit the installed set. pip-audit's own `-r` mode creates a venv
-            // with ensurepip, which aborts inside the uv-managed CPython (measured on portal-bff);
-            // `--path` audits a directory of installed distributions and needs no venv.
-            for args in [
-                vec!["venv", "--python", "3.14", AUDIT_VENV, "--quiet"],
-                vec![
-                    "pip",
-                    "install",
-                    "--python",
-                    AUDIT_PYTHON,
-                    "--requirement",
-                    requirements_path.as_str(),
-                    "--quiet",
-                ],
-            ] {
-                if let Some(check) =
-                    uv_step(tools, &args, dir, target_dir, source, deadline, cancel).await?
-                {
-                    return Ok(check);
-                }
+        )]);
+    }
+    let mut checks = Vec::new();
+    let mut trivy_targets: Vec<&DependencyTarget> = Vec::new();
+    for target in &targets {
+        match &target.audit {
+            DependencyAudit::Trivy => trivy_targets.push(target),
+            DependencyAudit::CargoAudit => {
+                checks.push(
+                    scan_cargo_audit_target(
+                        tools, dir, target, source, target_dir, deadline, cancel,
+                    )
+                    .await?,
+                );
             }
-            let outcome = run_tool(
-                tools.pip_audit,
-                &[
-                    "--path",
-                    AUDIT_SITE,
-                    "--cache-dir",
-                    AUDIT_CACHE,
-                    "--format",
-                    "json",
-                    "--progress-spinner",
-                    "off",
-                ],
+            DependencyAudit::Uv | DependencyAudit::Requirements => {
+                checks.push(
+                    scan_python_target(tools, dir, target, source, target_dir, deadline, cancel)
+                        .await?,
+                );
+            }
+            DependencyAudit::Unavailable(reason) => {
+                checks.push(with_manifest(
+                    report_check(
+                        source,
+                        "dependencies",
+                        CheckStatus::Unavailable,
+                        None,
+                        Some(reason.clone()),
+                        started,
+                    ),
+                    target,
+                ));
+            }
+        }
+    }
+    if !trivy_targets.is_empty() {
+        checks.push(
+            scan_dependencies_with_trivy(
+                tools,
                 dir,
+                &trivy_targets,
+                source,
                 target_dir,
-                &python_env(),
                 deadline,
                 cancel,
             )
-            .await;
-            Ok(classify_report(
+            .await?,
+        );
+    }
+    for manifest_dir in cargo_manifest_dirs(&files) {
+        checks.push(
+            scan_cargo_deny(
+                tools,
+                dir,
+                &manifest_dir,
                 source,
-                "dependencies",
-                outcome,
-                parse_pip_audit,
-                &[Some(0), Some(1)],
-                started,
-            ))
+                target_dir,
+                deadline,
+                cancel,
+            )
+            .await?,
+        );
+    }
+    Ok(checks)
+}
+
+/// Record the manifest identity on a check: findings carry the manifest path, and the check's
+/// reason names the manifest/ecosystem.
+fn with_manifest(mut check: Check, target: &DependencyTarget) -> Check {
+    let identity = format!("manifest {} ({})", target.path, target.ecosystem);
+    if let Some(findings) = check.findings.as_mut() {
+        for finding in &mut findings.items {
+            if finding.path.is_none() {
+                finding.path = Some(target.path.clone());
+            }
         }
+    }
+    check.reason = match check.reason.take() {
+        Some(reason) => Some(format!("{reason}; {identity}")),
+        None => Some(identity),
+    };
+    check
+}
+
+fn manifest_cwd(dir: &Path, target_dir_rel: &str) -> std::path::PathBuf {
+    if target_dir_rel.is_empty() {
+        dir.to_path_buf()
+    } else {
+        dir.join(target_dir_rel)
     }
 }
 
-/// The fallback dependency scan for a lockfile with no native auditor: `trivy fs`.
-async fn scan_dependencies_with_trivy(
+/// A Rust lockfile audited by `cargo-audit audit --json`.
+async fn scan_cargo_audit_target(
     tools: &Tools,
     dir: &Path,
+    target: &DependencyTarget,
     source: Option<&str>,
     target_dir: &Path,
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> Result<Check, Verdict> {
     let started = Instant::now();
+    if !tool_available(tools.cargo_audit) {
+        return Ok(with_manifest(
+            report_check(
+                source,
+                "dependencies",
+                CheckStatus::Unavailable,
+                None,
+                Some(format!(
+                    "not run (tool unavailable): cargo-audit is not installed in the runner image ({})",
+                    tools.cargo_audit
+                )),
+                started,
+            ),
+            target,
+        ));
+    }
+    let cwd = manifest_cwd(dir, &target.dir);
+    let outcome = run_tool(
+        tools.cargo_audit,
+        &["audit", "--json"],
+        &cwd,
+        target_dir,
+        &[],
+        deadline,
+        cancel,
+    )
+    .await;
+    match outcome {
+        ToolRun::TimedOut(text) => Err(Verdict::TimedOut(text)),
+        ToolRun::Cancelled(text) => Err(Verdict::Cancelled(text)),
+        outcome => Ok(with_manifest(
+            classify_report(
+                source,
+                "dependencies",
+                outcome,
+                parse_cargo_audit,
+                &[Some(0), Some(1)],
+                started,
+            ),
+            target,
+        )),
+    }
+}
+
+/// A Python lockfile/requirements file audited through a throwaway `uv` venv and `pip-audit`.
+#[allow(clippy::too_many_lines)] // reason: export, throwaway venv and pip-audit form one flow.
+async fn scan_python_target(
+    tools: &Tools,
+    dir: &Path,
+    target: &DependencyTarget,
+    source: Option<&str>,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Result<Check, Verdict> {
+    let started = Instant::now();
+    let cwd = manifest_cwd(dir, &target.dir);
+    let requirements_path = match target.audit {
+        DependencyAudit::Uv => {
+            match export_requirements(tools, &cwd, target_dir, source, deadline, cancel).await {
+                Ok(path) => path,
+                Err(Verdict::Checks(mut checks)) => {
+                    if let Some(check) = checks.pop() {
+                        return Ok(with_manifest(check, target));
+                    }
+                    return Ok(with_manifest(
+                        report_check(
+                            source,
+                            "dependencies",
+                            CheckStatus::Failed,
+                            None,
+                            Some("the Python dependency export failed".to_owned()),
+                            started,
+                        ),
+                        target,
+                    ));
+                }
+                Err(stop) => return Err(stop),
+            }
+        }
+        DependencyAudit::Requirements => {
+            let basename = target
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(target.name.as_str());
+            cwd.join(basename).to_string_lossy().into_owned()
+        }
+        _ => unreachable!("only Uv and Requirements reach scan_python_target"),
+    };
+    // Build the environment with uv — the machinery every check plan already uses inside the
+    // kata VM — and audit the installed set. pip-audit's own `-r` mode creates a venv with
+    // ensurepip, which aborts inside the uv-managed CPython (measured on portal-bff); `--path`
+    // audits a directory of installed distributions and needs no venv. A fresh venv per manifest
+    // keeps one project's packages out of the next manifest's audit.
+    let _ = std::fs::remove_dir_all(AUDIT_VENV);
+    for args in [
+        vec!["venv", "--python", "3.14", AUDIT_VENV, "--quiet"],
+        vec![
+            "pip",
+            "install",
+            "--python",
+            AUDIT_PYTHON,
+            "--requirement",
+            requirements_path.as_str(),
+            "--quiet",
+        ],
+    ] {
+        if let Some(check) =
+            uv_step(tools, &args, &cwd, target_dir, source, deadline, cancel).await?
+        {
+            return Ok(with_manifest(check, target));
+        }
+    }
+    if !tool_available(tools.pip_audit) {
+        return Ok(with_manifest(
+            report_check(
+                source,
+                "dependencies",
+                CheckStatus::Unavailable,
+                None,
+                Some(format!(
+                    "not run (tool unavailable): pip-audit is not installed in the runner image ({})",
+                    tools.pip_audit
+                )),
+                started,
+            ),
+            target,
+        ));
+    }
+    let outcome = run_tool(
+        tools.pip_audit,
+        &[
+            "--path",
+            AUDIT_SITE,
+            "--cache-dir",
+            AUDIT_CACHE,
+            "--format",
+            "json",
+            "--progress-spinner",
+            "off",
+        ],
+        &cwd,
+        target_dir,
+        &python_env(),
+        deadline,
+        cancel,
+    )
+    .await;
+    match outcome {
+        ToolRun::TimedOut(text) => Err(Verdict::TimedOut(text)),
+        ToolRun::Cancelled(text) => Err(Verdict::Cancelled(text)),
+        outcome => Ok(with_manifest(
+            classify_report(
+                source,
+                "dependencies",
+                outcome,
+                parse_pip_audit,
+                &[Some(0), Some(1)],
+                started,
+            ),
+            target,
+        )),
+    }
+}
+
+/// The dependency scan for lockfiles with no native auditor: one `trivy fs` over the tree.
+#[allow(clippy::too_many_lines)] // reason: availability, invocation, parsing and manifest note.
+async fn scan_dependencies_with_trivy(
+    tools: &Tools,
+    dir: &Path,
+    targets: &[&DependencyTarget],
+    source: Option<&str>,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Result<Check, Verdict> {
+    let started = Instant::now();
+    let manifest_list = targets
+        .iter()
+        .map(|target| format!("{} ({})", target.path, target.ecosystem))
+        .collect::<Vec<_>>()
+        .join(", ");
     if !tool_available(tools.trivy) {
         return Ok(report_check(
             source,
             "dependencies",
             CheckStatus::Unavailable,
             None,
-            Some("the runner image carries no vulnerability scanner for this lockfile".to_owned()),
+            Some(format!(
+                "the runner image carries no vulnerability scanner for this lockfile \
+                 (manifests: {manifest_list})"
+            )),
             started,
         ));
     }
@@ -484,14 +1009,80 @@ async fn scan_dependencies_with_trivy(
     match outcome {
         ToolRun::TimedOut(text) => Err(Verdict::TimedOut(text)),
         ToolRun::Cancelled(text) => Err(Verdict::Cancelled(text)),
-        outcome => Ok(classify_report(
+        outcome => {
+            let mut check = classify_report(
+                source,
+                "dependencies",
+                outcome,
+                parse_trivy,
+                &[Some(0)],
+                started,
+            );
+            if let Some(findings) = check.findings.as_mut() {
+                for finding in &mut findings.items {
+                    if finding.path.is_none() {
+                        finding.path = targets.first().map(|target| target.path.clone());
+                    }
+                }
+            }
+            if check.status == CheckStatus::Passed {
+                check.reason = Some(format!("lockfiles: {manifest_list}"));
+            }
+            Ok(check)
+        }
+    }
+}
+
+/// Cargo-deny: licence, ban, source and advisory checks for a Rust manifest directory.
+///
+/// The binary is `cargo-deny` from the runner image; a repository `deny.toml` (in the manifest
+/// directory or the tree root) is passed with `--config`. JSON diagnostics arrive on stderr,
+/// matching cargo-deny's `--format json` contract; a run without a `summary` line did not complete.
+async fn scan_cargo_deny(
+    tools: &Tools,
+    dir: &Path,
+    manifest_dir_rel: &str,
+    source: Option<&str>,
+    target_dir: &Path,
+    deadline: Instant,
+    cancel: &mut Cancellation,
+) -> Result<Check, Verdict> {
+    let started = Instant::now();
+    if !tool_available(tools.cargo_deny) {
+        return Ok(report_check(
             source,
-            "dependencies",
-            outcome,
-            parse_trivy,
-            &[Some(0)],
+            "cargo-deny",
+            CheckStatus::Unavailable,
+            None,
+            Some(format!(
+                "not run (tool unavailable): cargo-deny is not installed in the runner image ({})",
+                tools.cargo_deny
+            )),
             started,
-        )),
+        ));
+    }
+    let cwd = manifest_cwd(dir, manifest_dir_rel);
+    let mut args = vec!["--format".to_owned(), "json".to_owned()];
+    if let Some(config) = deny_config_for(dir, manifest_dir_rel) {
+        args.push("--config".to_owned());
+        args.push(config);
+    }
+    args.push("check".to_owned());
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_tool(
+        tools.cargo_deny,
+        &arg_refs,
+        &cwd,
+        target_dir,
+        &[("HOME", "/tmp")],
+        deadline,
+        cancel,
+    )
+    .await;
+    match outcome {
+        ToolRun::TimedOut(text) => Err(Verdict::TimedOut(text)),
+        ToolRun::Cancelled(text) => Err(Verdict::Cancelled(text)),
+        outcome => Ok(classify_cargo_deny(source, outcome, started)),
     }
 }
 
@@ -876,40 +1467,33 @@ pub(crate) fn describe_ecosystem(dir: &Path) -> &'static str {
     }
 }
 
-pub(crate) fn detect_ecosystem(dir: &Path) -> Ecosystem {
-    if dir.join("Cargo.lock").is_file() {
-        return Ecosystem::Rust;
+/// The Python dependency manager a directory is written for, from its real markers.
+///
+/// `uv` owns a tree with `uv.lock`; a `[tool.poetry]` `pyproject.toml` or `poetry.lock` is Poetry,
+/// and Pipenv/Conda markers are reported separately so a mutation/upgrade step can refuse
+/// honestly instead of running `uv lock` or `uv export --locked` against another manager's tree.
+pub(crate) fn python_manager(dir: &Path) -> &'static str {
+    if dir.join("uv.lock").is_file() {
+        return "uv";
     }
-    if dir.join("uv.lock").is_file() || dir.join("pyproject.toml").is_file() {
-        return Ecosystem::Python(None);
+    if dir.join("poetry.lock").is_file() {
+        return "poetry";
     }
-    if let Some(requirements) = requirements_file(dir) {
-        return Ecosystem::Python(Some(requirements));
+    if let Ok(text) = std::fs::read_to_string(dir.join("pyproject.toml"))
+        && text.contains("[tool.poetry]")
+    {
+        return "poetry";
     }
-    if has_vulnerability_lockfile(dir) {
-        return Ecosystem::Trivy;
+    if dir.join("Pipfile.lock").is_file() || dir.join("Pipfile").is_file() {
+        return "pipenv";
     }
-    Ecosystem::Unsupported(format!(
-        "no dependency scanner for this tree (detected {}); the secret scan above still ran",
-        describe_ecosystem(dir)
-    ))
-}
-
-/// Lockfiles with no native auditor; `trivy fs` reads each of them.
-pub(crate) fn has_vulnerability_lockfile(dir: &Path) -> bool {
-    [
-        "package-lock.json",
-        "yarn.lock",
-        "pnpm-lock.yaml",
-        "go.mod",
-        "composer.lock",
-        "Gemfile.lock",
-        "packages.lock.json",
-        "mix.lock",
-        "pubspec.lock",
-    ]
-    .iter()
-    .any(|name| dir.join(name).is_file())
+    if dir.join("environment.yml").is_file() || dir.join("environment.yaml").is_file() {
+        return "conda";
+    }
+    if dir.join("pdm.lock").is_file() {
+        return "pdm";
+    }
+    "uv"
 }
 
 /// The first requirements/constraints file at the tree root, if any.
@@ -1391,6 +1975,182 @@ fn parse_cargo_audit(stdout: &str) -> Result<Vec<Finding>, String> {
             fixed_version: None,
         })
         .collect())
+}
+
+/// cargo-deny JSON lines on stderr: `{"type":"diagnostic","fields":{code, severity, message,
+/// labels, graphs, advisory}}` plus the required `{"type":"summary","fields":{...}}` line that
+/// proves the run completed. A run with no summary is an unreadable report, not a clean one.
+#[allow(clippy::too_many_lines)] // reason: one JSON diagnostic-to-finding mapping.
+fn parse_cargo_deny(stderr: &str) -> Result<Vec<Finding>, String> {
+    let mut findings = Vec::new();
+    let mut summary = false;
+    let mut parsed_any = false;
+    for line in stderr.lines() {
+        let line = line.trim();
+        if line.is_empty() || !line.starts_with('{') {
+            continue;
+        }
+        let value: Value = serde_json::from_str(line)
+            .map_err(|error| format!("the cargo-deny report is not JSON: {error}"))?;
+        parsed_any = true;
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "summary" {
+            summary = true;
+            continue;
+        }
+        if kind != "diagnostic" {
+            continue;
+        }
+        let Some(fields) = value.get("fields") else {
+            continue;
+        };
+        let id = fields
+            .get("code")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                fields
+                    .pointer("/advisory/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "cargo-deny".to_owned());
+        let title = fields
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                fields
+                    .pointer("/advisory/title")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| id.clone());
+        let (path, line_no) = fields
+            .get("labels")
+            .and_then(Value::as_array)
+            .and_then(|labels| labels.first())
+            .and_then(|label| label.get("span"))
+            .and_then(Value::as_str)
+            .map_or((None, None), parse_span);
+        findings.push(Finding {
+            id,
+            title,
+            severity: fields
+                .get("severity")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            path,
+            line: line_no,
+            package: fields
+                .pointer("/graphs/0/Krate/name")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            version: fields
+                .pointer("/graphs/0/Krate/version")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            latest_version: None,
+            fixed_version: None,
+        });
+    }
+    if !parsed_any || !summary {
+        return Err("cargo-deny did not emit its summary line".to_owned());
+    }
+    Ok(findings)
+}
+
+/// Split a `path:line:column` (or `path:line`, or `path`) label span.
+fn parse_span(span: &str) -> (Option<String>, Option<u32>) {
+    let mut parts: Vec<&str> = span.trim().split(':').collect();
+    let mut line = None;
+    if parts.len() >= 2
+        && parts
+            .last()
+            .is_some_and(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    {
+        let last = parts.pop().unwrap_or("");
+        if parts.len() >= 2
+            && parts
+                .last()
+                .is_some_and(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        {
+            let maybe_line = parts.pop().unwrap_or("");
+            line = maybe_line.parse().ok();
+        } else {
+            line = last.parse().ok();
+        }
+    }
+    let path = parts.join(":");
+    ((!path.is_empty()).then_some(path), line)
+}
+
+/// Classify a cargo-deny run: green only when its JSON summary parsed. Findings are data.
+fn classify_cargo_deny(source: Option<&str>, outcome: ToolRun, started: Instant) -> Check {
+    match outcome {
+        ToolRun::TimedOut(text) | ToolRun::Cancelled(text) => report_check(
+            source,
+            "cargo-deny",
+            CheckStatus::Failed,
+            None,
+            Some(text),
+            started,
+        ),
+        ToolRun::CouldNotStart(error) => report_check(
+            source,
+            "cargo-deny",
+            CheckStatus::Unavailable,
+            None,
+            Some(format!(
+                "not run (tool unavailable): cargo-deny could not start: {error}"
+            )),
+            started,
+        ),
+        ToolRun::Exited(outcome) => {
+            let code = match outcome.stop {
+                Stop::Exited(code) => code,
+                Stop::TimedOut | Stop::Cancelled => {
+                    unreachable!("run_tool maps those stops to ToolRun::TimedOut/Cancelled")
+                }
+            };
+            // `mode: report` keeps stderr in `tail` (the bounded capture), not `stderr`.
+            let stderr = outcome.tail.as_str();
+            if code != Some(0) && code != Some(1) {
+                return failed_check(
+                    source,
+                    "cargo-deny",
+                    format!(
+                        "cargo-deny exited {}: {}",
+                        code.map_or_else(|| "by signal".to_owned(), |code| code.to_string()),
+                        first_line(stderr)
+                    ),
+                    stderr,
+                    started,
+                );
+            }
+            match parse_cargo_deny(stderr) {
+                Ok(items) => {
+                    let mut findings = Findings::bounded(items);
+                    findings.truncated |= outcome.truncated;
+                    report_check(
+                        source,
+                        "cargo-deny",
+                        CheckStatus::Passed,
+                        Some(findings),
+                        None,
+                        started,
+                    )
+                }
+                Err(reason) => failed_check(
+                    source,
+                    "cargo-deny",
+                    with_tail(reason, stderr),
+                    stderr,
+                    started,
+                ),
+            }
+        }
+    }
 }
 
 /// pip-audit JSON: `dependencies[].{name, version, vulns[].{id, description}}`.
@@ -1927,6 +2687,156 @@ mod tests {
         std::fs::write(dir.join("scripts/run.sh"), "echo ok").expect("shell");
         assert!(describe_ecosystem(&dir).contains("shell"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fixture_tree(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tree");
+        dir
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // reason: one fixture matrix over the monorepo layout.
+    fn dependency_detection_finds_monorepo_manifests_recursively() {
+        let dir = fixture_tree("dep-detect");
+        for (path, text) in [
+            (
+                "services/api/poetry.lock",
+                "[[package]]\nname=\"requests\"\n",
+            ),
+            (
+                "services/api/pyproject.toml",
+                "[tool.poetry]\nname = \"api\"\n",
+            ),
+            ("web/bun.lock", "{\"lockfileVersion\":1}"),
+            ("admin/pom.xml", "<project/>"),
+            ("worker/build.gradle", "plugins {}"),
+            ("desktop/packages.config", "<packages/>"),
+            ("tools/go.mod", "module example.com/t\n"),
+            (
+                "infra/environment.yml",
+                "name: x\ndependencies:\n  - numpy=1.2\n",
+            ),
+            ("node_modules/skip/poetry.lock", ""),
+            ("web/vendor/skip/pom.xml", "<project/>"),
+        ] {
+            let path = dir.join(path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("parent");
+            }
+            std::fs::write(path, text).expect("file");
+        }
+        let targets = dependency_targets(&dir);
+        let summary: Vec<(&str, &str)> = targets
+            .iter()
+            .map(|target| (target.ecosystem, target.path.as_str()))
+            .collect();
+        assert!(
+            summary.contains(&("poetry", "services/api/poetry.lock")),
+            "{summary:?}"
+        );
+        assert!(summary.contains(&("bun", "web/bun.lock")), "{summary:?}");
+        assert!(summary.contains(&("maven", "admin/pom.xml")), "{summary:?}");
+        assert!(
+            summary.contains(&("gradle", "worker/build.gradle")),
+            "{summary:?}"
+        );
+        assert!(
+            summary.contains(&("nuget", "desktop/packages.config")),
+            "{summary:?}"
+        );
+        assert!(summary.contains(&("go", "tools/go.mod")), "{summary:?}");
+        assert!(
+            summary.contains(&("conda", "infra/environment.yml")),
+            "{summary:?}"
+        );
+        assert!(
+            !summary
+                .iter()
+                .any(|(_, path)| path.contains("node_modules") || path.contains("vendor")),
+            "vendored trees are never scanned: {summary:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poetry_pyproject_without_a_lock_is_not_sent_to_uv() {
+        let dir = fixture_tree("dep-poetry-unlocked");
+        std::fs::write(
+            dir.join("pyproject.toml"),
+            "[tool.poetry]\nname = \"api\"\ndependencies = { requests = \"^2\" }\n",
+        )
+        .expect("manifest");
+        let targets = dependency_targets(&dir);
+        assert_eq!(targets.len(), 1, "{targets:?}");
+        assert_eq!(targets[0].ecosystem, "poetry");
+        assert!(
+            matches!(&targets[0].audit, DependencyAudit::Unavailable(reason) if reason.contains("poetry.lock")),
+            "{:?}",
+            targets[0].audit
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_lock_and_manifest_pick_one_auditor_per_directory() {
+        let dir = fixture_tree("dep-precedence");
+        std::fs::write(dir.join("package.json"), "{}").expect("manifest");
+        std::fs::write(dir.join("package-lock.json"), "{}").expect("lock");
+        std::fs::write(dir.join("uv.lock"), "version = 1\n").expect("uv");
+        std::fs::write(dir.join("requirements.txt"), "requests==2\n").expect("req");
+        let targets = dependency_targets(&dir);
+        let names: Vec<&str> = targets.iter().map(|target| target.ecosystem).collect();
+        assert!(names.contains(&"uv"), "{names:?}");
+        assert!(names.contains(&"npm"), "{names:?}");
+        assert!(
+            !names.contains(&"python") && !names.contains(&"requirements"),
+            "the uv lock and npm lock files resolve their families: {names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deny_config_is_resolved_relative_to_the_manifest_dir() {
+        let dir = fixture_tree("dep-deny-config");
+        std::fs::create_dir_all(dir.join("services/api")).expect("tree");
+        std::fs::write(dir.join("deny.toml"), "[licenses]\n").expect("config");
+        assert_eq!(
+            deny_config_for(&dir, "services/api").as_deref(),
+            Some("../../deny.toml")
+        );
+        std::fs::write(dir.join("services/api/deny.toml"), "[licenses]\n").expect("local");
+        assert_eq!(
+            deny_config_for(&dir, "services/api").as_deref(),
+            Some("deny.toml")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cargo_deny_json_diagnostics_are_parsed_and_need_a_summary() {
+        let stderr = concat!(
+            r#"{"type":"diagnostic","fields":{"code":"unlicensed","severity":"error","message":"license not allowed","labels":[{"span":"Cargo.toml:10:5"}],"graphs":[{"Krate":{"name":"badcrate","version":"1.2.3"}}]}}"#,
+            "\n",
+            r#"{"type":"summary","fields":{"licenses":{"errors":1}}}"#,
+            "\n"
+        );
+        let findings = parse_cargo_deny(stderr).expect("parses");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "unlicensed");
+        assert_eq!(findings[0].severity.as_deref(), Some("error"));
+        assert_eq!(findings[0].path.as_deref(), Some("Cargo.toml"));
+        assert_eq!(findings[0].line, Some(10));
+        assert_eq!(findings[0].package.as_deref(), Some("badcrate"));
+        assert_eq!(findings[0].version.as_deref(), Some("1.2.3"));
+        // No summary line: the run did not complete, never a clean pass.
+        assert!(parse_cargo_deny(r#"{"type":"diagnostic","fields":{"message":"x"}}"#).is_err());
+        assert!(parse_cargo_deny("").is_err());
     }
 
     #[test]
