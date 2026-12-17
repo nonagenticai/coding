@@ -26,7 +26,7 @@ cargo build --release --bin coding
 | `CODING_TOKEN` | Optional licence bearer sent as `Authorization: Bearer …`. Never written to the journal or logs. |
 | `CODING_MCP_JOURNAL` | Optional journal path. Default `$XDG_STATE_HOME/coding-mcp/journal.ndjson`, then `$HOME/.local/state/coding-mcp/journal.ndjson`. |
 | `CODING_MCP_POLL_MS` | Optional status poll interval for `job_wait`/run helpers, clamped 10..=5000 ms; default 500 ms. Also advertised as `pollIntervalMs` for MCP tasks. |
-| `CODING_MCP_TASKS` | Optional. Truthy (`1`/`true`) enables the SEP-2663 MCP tasks extension; default off. |
+| `CODING_MCP_TASKS` | Optional. Truthy (case-insensitive `1`, `true`, `yes` or `on`) enables the SEP-2663 MCP tasks extension; default off. |
 | `CODING_MCP_TASK_TTL_MS` | Optional task TTL in milliseconds, clamped 60 000..=31 536 000 000; default `604800000` (7 days). Advertised as `ttlMs`; expiry is keyed on terminal `finished_at + ttlMs`. |
 
 ## Journal
@@ -241,14 +241,17 @@ Every other tool stays synchronous and carries no `execution` key.
 ### `tools/call` in task mode
 
 A call returns a task when the session is task-capable, the tool is task-augmentable, and the job
-is still non-terminal after the submit/first status check:
+is still non-terminal after the submit/first status check — unless a task record already exists
+for that job (an idempotent retry), in which case the same task handle is returned even when the
+job is terminal:
 
 - `job_submit` returns the handle immediately after the `POST /api/jobs` 202 (no status poll).
-- `run_*`, `deliver` and `create_repo` submit the job and perform **one** status check; if the
-  job is already terminal inside that sync window, the normal synchronous `CallToolResult` is
-  returned.
-- `job_apply_files` does not submit: it checks the existing job once; non-terminal returns a task
-  handle, terminal performs today's apply.
+- `run_*`, `deliver` and `create_repo` submit the job and perform **one** status check; if no
+  task record exists and the job is already terminal inside that sync window, the normal
+  synchronous `CallToolResult` is returned.
+- `job_apply_files` does not submit: it checks the existing job once; a recorded task returns the
+  same task handle (terminal or not), otherwise non-terminal returns a task handle and terminal
+  performs today's apply.
 - Optional `params.task: {"ttl"?: number}` is accepted and clamped to `60000..=31536000000` ms
   (default `CODING_MCP_TASK_TTL_MS`).
 
@@ -292,7 +295,8 @@ task:
 - `createdAt` is the job's `timings.queued_at`; `lastUpdatedAt` is the max of `queued_at`,
   `started_at`, `finished_at` and the adapter record's `created_at`; timestamps are ISO-8601 UTC
   `YYYY-MM-DDTHH:MM:SSZ`.
-- `ttlMs` is `CODING_MCP_TASK_TTL_MS`; `pollIntervalMs` is `CODING_MCP_POLL_MS`.
+- `ttlMs` is the task's recorded TTL: `CODING_MCP_TASK_TTL_MS` unless the creating call supplied
+  a (clamped) `params.task.ttl`; `pollIntervalMs` is `CODING_MCP_POLL_MS`.
 - `statusMessage` carries the job error message when present, or `"cancel requested"` when the
   job view reports `cancel_requested` and the job is non-terminal; otherwise omitted.
 
@@ -311,7 +315,7 @@ idempotent, and cancelling a terminal task still acknowledges.
 | case | response |
 |---|---|
 | task flag off (`tasks/get`, `tasks/cancel`), or `tasks/list` / `tasks/result` / `tasks/update` | `-32601`, message = method name |
-| tasks on, but the session did not declare the extension | `-32021` `"Missing required client capability"`, `data.requiredCapabilities.extensions["io.modelcontextprotocol/tasks"] = {}` |
+| tasks on, but the session did not declare the extension, or declared it while negotiating an older protocol version (no extension advertised) | `-32021` `"Missing required client capability"`, `data.requiredCapabilities.extensions["io.modelcontextprotocol/tasks"] = {}` |
 | unknown, malformed, other-tenant or expired task, or missing journal task record | `-32602` `"task not found"` |
 
 ### TTL and journal records
