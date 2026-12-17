@@ -9,6 +9,7 @@ mod error;
 pub mod hook;
 mod journal;
 mod protocol;
+mod tasks;
 mod tools;
 
 /// Run the stdio MCP server until stdin closes.
