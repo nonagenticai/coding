@@ -698,12 +698,12 @@ fn tokenize(text: &str, language: CodeLanguage) -> TokenizedUnit {
             index += 1;
             while index < chars.len() {
                 let next = chars[index];
-                if next.is_ascii_alphanumeric() || next == '_' {
-                    index += 1;
-                } else if next == '.'
-                    && index + 1 < chars.len()
-                    && chars[index + 1].is_ascii_digit()
-                {
+                let part_of_number = next.is_ascii_alphanumeric()
+                    || next == '_'
+                    || (next == '.'
+                        && index + 1 < chars.len()
+                        && chars[index + 1].is_ascii_digit());
+                if part_of_number {
                     index += 1;
                 } else {
                     break;
@@ -1633,7 +1633,7 @@ mod tests {
         let report = detect(&[input("a.py", left), input("b.py", right)], false);
         assert_eq!(report.files, 2);
         assert_eq!(report.clusters, 0);
-        assert!(report.items.is_empty());
+        assert_eq!(report.items, Vec::<DuplicationCluster>::new());
         assert_eq!(report.duplicated_lines, 0);
     }
 
@@ -1652,7 +1652,7 @@ mod tests {
         let report = detect(&files, false);
         assert_eq!(report.files, 8);
         assert_eq!(report.clusters, 0);
-        assert!(report.items.is_empty());
+        assert_eq!(report.items, Vec::<DuplicationCluster>::new());
         assert_eq!(report.duplicated_lines, 0);
     }
 
