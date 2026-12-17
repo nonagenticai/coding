@@ -4,12 +4,57 @@ A single Rust service that queues code checks over HTTP, runs each one in an iso
 Pod (one Pod per job), and returns structured results. It carries no Docker and no container
 runtime of its own.
 
-Two consumers:
+Consumers:
 
-- **Automation** — a code toolset over HTTP (`POST /api/jobs`, `POST /api/jobs/status`).
+- **Automation** — a code toolset over HTTP (`POST /api/jobs`, `POST /api/jobs/status`), and
+  **MCP** — the remote Streamable HTTP endpoint at
+  `https://api.nonagentic.ai/coding/mcp` (gated by `CODING_MCP_HTTP`, documented in
+  [docs/MCP.md](docs/MCP.md)), or the `coding-mcp` stdio adapter for local clients.
 - **Developers** — `coding check`, a pre-push/pre-commit gate that runs the repository's own
   checks in the same job image CI uses, from a machine with no toolchain and no Docker: cargo
   fmt/clippy/test for Rust, uv/ruff/ty/pytest for Python.
+- **Browser** — the web console at `https://coding.nonagentic.ai` (`web/`, SvelteKit), which
+  signs in with a licence token and proxies the coding API server-side.
+
+The service's API base behind the licence gateway is `https://api.nonagentic.ai/coding`
+(paths are unversioned: `/api/<resource>`; the edge rewrites `/coding/` to `/` and injects the
+caller's `X-Tenant-Id`).
+
+## Web console and remote MCP
+
+### Remote HTTP MCP
+
+With `CODING_MCP_HTTP` enabled (truthy `1`, `true`, `yes` or `on`; default off), the `coding`
+server serves a stateless **Streamable HTTP** MCP endpoint at `POST /mcp` — exposed through the
+gateway as `https://api.nonagentic.ai/coding/mcp`. Requests are JSON-RPC 2.0 over
+`application/json` with `Authorization: Bearer <licence-token>`; the edge licence gate (app
+`coding`) injects the trusted `X-Tenant-Id` and the service never reads the bearer itself.
+The endpoint speaks protocol `2026-07-28` and the SEP-2663 tasks extension
+(`io.modelcontextprotocol/tasks`), advertising the same tool surface as `coding-mcp`. It is
+stateless: no `Mcp-Session-Id`, no GET SSE stream, and task/alias/job state lives in Postgres
+(`migrations/0013_mcp_http_state.sql`, tenant-scoped) so replicas share it without session
+affinity. `CODING_MCP_HTTP_URL` overrides the loopback base URL the server calls its own API on
+(default derived from `BIND_ADDR`). With the flag off the route answers 404 on every method.
+The `coding-mcp` stdio binary remains the local adapter (journal file, unchanged) — see
+[docs/MCP.md](docs/MCP.md).
+
+### Web console (`web/`)
+
+The console at `https://coding.nonagentic.ai` is a Kit 3 / Svelte 5 app in `web/` (Node 26).
+A licence holder signs in at `/login` with a licence token; the server validates it against
+`POST ${CODING_UPSTREAM}/api/jobs/list {"limit":1}`, then keeps it in an AES-256-GCM encrypted
+`httpOnly` cookie (`coding_session`, `SameSite=Lax`, 12 h). The token is never placed in browser
+storage, URLs, logs or page data. Pages: `/` (overview), `/jobs` (list, filters, submit, upload),
+`/jobs/[id]` (status, events, cancel, result) and `/access` (API base, MCP endpoint, Bearer
+header, curl and MCP client snippets).
+
+The browser never calls the coding API directly: same-origin `/api/[...rest]` is a server-side
+proxy that rejects requests without a valid session (401, no upstream fetch), refuses
+cross-origin writes (403), whitelists headers and injects `Authorization: Bearer <session
+token>` and adds no CORS. Configuration: `ORIGIN` (e.g. `https://coding.nonagentic.ai`),
+`CODING_UPSTREAM` (default `https://api.nonagentic.ai/coding`), `SESSION_SECRET` (required,
+≥ 32 chars), plus `PORT` (default 3000), `HOST` (`0.0.0.0` in the container),
+`PUBLIC_APP_NAME`, `PUBLIC_CODING_API_URL` and `PUBLIC_CODING_MCP_URL`.
 
 ## Quality gate: `coding check`
 
@@ -229,12 +274,15 @@ Rust 1.100.0 (pinned in `rust-toolchain.toml` and both Dockerfiles' `ARG RUST_TO
 | `src/client/` | `coding check` (pack → upload → poll → verdict) and `coding hook install` |
 | `src/tenant.rs` | `TenantId` extractor for the trusted `X-Tenant-Id` header |
 | `src/config.rs` | env config: `DATABASE_URL`, `BIND_ADDR` (required, no default port), optional `DATABASE_MIGRATE_URL` |
-| `migrations/` | `0001_init`, `0002_core` (jobs, events, workspaces), `0003_sources` |
+| `src/routes/mcp.rs` | `POST /mcp` Streamable HTTP MCP endpoint (gated by `CODING_MCP_HTTP`) |
+| `src/mcp/` | shared MCP protocol/tools plus the stdio adapter (`coding-mcp`) and HTTP transport (`http.rs`) |
+| `migrations/` | `0001_init`, `0002_core` (jobs, events, workspaces), `0003_sources`, … `0013_mcp_http_state` (tenant-scoped HTTP MCP state) |
 | `src/db.rs` | pool + `MIGRATOR` (`migrations/*.sql`, run at startup) |
 | `src/error.rs` | `AppError` renders `{"detail": ...}` like FastAPI |
 | `parity.toml`, `parity/` | parity contract with the Python source(s) |
 | `images/runner/` | the job image: the pinned language toolchains (Rust, Python, JS, Go, C/C++, Java, C#) + `coding-runner` |
 | `Dockerfile` | the control-plane image |
+| `web/` | SvelteKit 3 web console (`coding.nonagentic.ai`): login, jobs UI, BFF proxy, tests, Dockerfile |
 
 ## Run and test
 
@@ -247,7 +295,18 @@ DATABASE_URL=postgres://... BIND_ADDR=0.0.0.0:<port> <coding>
 cargo fmt --check && cargo clippy --all-targets -- -D warnings
 cargo test --locked             # DB test: TEST_DATABASE_URL / DATABASE_URL, else an
                                 # ephemeral Docker postgres:18, else it fails (never skips)
+
+# web console (web/, Node 26)
+cd web && npm ci --registry=https://registry.npmjs.org/
+npm run build && npm run test && npm run ci:verify   # plus lint/prettier check, prod audit
+npx playwright install --with-deps chromium && npm run test:e2e
+npx vite dev --host 127.0.0.1 --port 3410 --strictPort   # local dev; needs CODING_UPSTREAM,
+                                # SESSION_SECRET (>=32 chars), ORIGIN=http://127.0.0.1:3410
 ```
+
+The web tests are PR-safe and fully mocked: the Playwright `webServer` runs a Node stub upstream
+on `127.0.0.1:3411` (`CODING_UPSTREAM=http://127.0.0.1:3411`). The production container listens
+on `PORT=3000` (never port 8000) and requires `ORIGIN`, `CODING_UPSTREAM` and `SESSION_SECRET`.
 
 Migrations run at startup. Through a transaction-pooling PgBouncer, set `DATABASE_MIGRATE_URL`
 to a direct PostgreSQL URL: sqlx's migrator holds a session-level advisory lock.

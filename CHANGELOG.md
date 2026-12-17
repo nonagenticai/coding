@@ -19,6 +19,22 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Remote Streamable HTTP MCP endpoint: `coding serve` mounts `POST /mcp`, exposed as
+  `https://api.nonagentic.ai/coding/mcp`, behind `CODING_MCP_HTTP` (default off; off answers 404
+  on every method). It speaks JSON-RPC 2.0 over `application/json` with protocol `2026-07-28` and
+  the SEP-2663 tasks extension (`io.modelcontextprotocol/tasks`), is stateless (no session id, no
+  GET SSE stream), shares the stdio adapter's tool surface, and keeps tenant-scoped state in
+  Postgres (`migrations/0013_mcp_http_state.sql`) so replicas need no session affinity. The edge
+  requires a `coding` licence bearer and injects `X-Tenant-Id`; `CODING_MCP_HTTP_URL` overrides
+  the loopback base URL (`CODING_MCP_POLL_MS`, `CODING_MCP_TASKS` and `CODING_MCP_TASK_TTL_MS`
+  apply as for stdio). The `coding-mcp` stdio adapter is unchanged. See `docs/MCP.md`.
+- Web console at `https://coding.nonagentic.ai` (`web/`): a SvelteKit 3 app that signs in with a
+  licence token stored in an AES-256-GCM encrypted `httpOnly` session cookie, proxies the coding
+  API server-side through a same-origin BFF (`/api/[...rest]`) with no CORS, and provides
+  `/login`, `/`, `/jobs`, `/jobs/[id]` and `/access` pages (overview, job submit/upload, status,
+  events, cancel, result, and API/MCP access details). Configured by `ORIGIN`, `CODING_UPSTREAM`
+  (default `https://api.nonagentic.ai/coding`) and `SESSION_SECRET` (≥ 32 chars); see
+  `docs/ARCHITECTURE.md`.
 - `analyze` gains the `duplication` family (`analysis:duplication`): deterministic, bounded
   exact/normalized/near clone detection over tree-sitter function/container units and
   normalized-token shingles (Rust, Python, JavaScript, TypeScript, Go, C/C++, Java, C#), with
