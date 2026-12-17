@@ -4263,7 +4263,14 @@ async fn analyze_families_select_and_default() {
         .collect();
     assert_eq!(
         families,
-        vec!["structure", "complexity", "dependency", "quality", "hunts"],
+        vec![
+            "structure",
+            "complexity",
+            "duplication",
+            "dependency",
+            "quality",
+            "hunts"
+        ],
         "default is every applicable family for the detected ecosystem"
     );
     for family in &report.families {
@@ -4604,6 +4611,89 @@ async fn analyze_quality_reports_each_tool() {
 }
 
 #[tokio::test]
+async fn analyze_duplication_reports_clusters() {
+    let work = WorkDir::new("analyze-duplication");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        ("pyproject.toml", "[project]\nname=\"x\"\n"),
+        (
+            "a.py",
+            "def add(left, right):\n    total = left + right\n    return total\n",
+        ),
+        (
+            "b.py",
+            "def add(left, right):\n    total = left + right\n    return total\n",
+        ),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Duplication]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.analysis.len(), 1, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.family, "duplication");
+    let report = family.duplication.as_ref().expect("duplication report");
+    assert_eq!(report.files, 2, "{report:?}");
+    assert_eq!(report.clusters, 1, "{report:?}");
+    let cluster = report.items.first().expect("duplication cluster");
+    assert_eq!(cluster.kind, "exact");
+    assert_eq!(cluster.language, "Python");
+    assert_eq!(cluster.locations.len(), 2);
+    let check = result
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis:duplication")
+        .expect("duplication check");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Passed);
+    let line = serde_json::to_string(&result).expect("serialize result");
+    assert!(line.contains("\"duplication\""), "{line}");
+    assert!(line.len() <= coding::runner::result::RESULT_LINE_BUDGET + 64);
+}
+
+#[tokio::test]
+async fn analyze_duplication_is_unsupported_for_ruby() {
+    use coding::runner::result::FamilyStatus;
+    let work = WorkDir::new("analyze-duplication-ruby");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        ("Gemfile", "source 'https://rubygems.org'\n"),
+        ("main.rb", "def add(a, b)\n  a + b\nend\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Duplication]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.family, "duplication");
+    assert_eq!(family.status, FamilyStatus::Unsupported);
+    let reason = family.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("duplication"), "{reason}");
+    assert!(reason.contains("Ruby"), "{reason}");
+}
+
+#[tokio::test]
 async fn analyze_hunts_reports_security_findings() {
     let work = WorkDir::new("analyze-hunts-python");
     let ruff = r#"[{"code":"S105","message":"hardcoded password","filename":"app.py","location":{"row":7,"column":1}}]"#;
@@ -4676,7 +4766,11 @@ async fn analyze_family_statuses_ran_failed_unsupported() {
         .iter()
         .map(|family| family.family.as_str())
         .collect();
-    assert_eq!(names, vec!["structure", "complexity", "hunts"], "{names:?}");
+    assert_eq!(
+        names,
+        vec!["structure", "complexity", "duplication", "hunts"],
+        "{names:?}"
+    );
     let mut cancel = Cancellation::new().expect("signal handler");
     let requested = exec::run_in_with(
         &tools,

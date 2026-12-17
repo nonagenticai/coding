@@ -287,6 +287,59 @@ pub struct ComplexityReport {
     pub truncated: bool,
 }
 
+/// How many duplication clusters one analyze family report carries.
+pub const MAX_DUPLICATION_CLUSTERS: usize = 30;
+/// How many locations one duplication cluster carries.
+pub const MAX_DUPLICATION_LOCATIONS: usize = 10;
+
+/// One source location participating in a duplication cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationLocation {
+    /// Target path relative to the tree root.
+    pub path: String,
+    /// 1-based first line of the unit.
+    pub start_line: u32,
+    /// 1-based last line of the unit.
+    pub end_line: u32,
+    /// Enclosing symbol name when the unit came from the tree-sitter outline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+}
+
+/// One cluster of duplicated code units.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationCluster {
+    /// `exact`, `normalized` or `near`.
+    pub kind: String,
+    /// Source language of the cloned units (`Rust`, `Python`, `JavaScript`, …).
+    pub language: String,
+    /// Normalised token count of the largest location in the cluster.
+    pub tokens: u32,
+    /// Line count of the largest location in the cluster.
+    pub lines: u32,
+    /// Similarity in basis points (`0..=10_000`; `10_000` is identical).
+    pub similarity: u16,
+    /// Participating locations, bounded at [`MAX_DUPLICATION_LOCATIONS`].
+    pub locations: Vec<DuplicationLocation>,
+}
+
+/// The `duplication` family's bounded report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationReport {
+    /// Source files analysed (bounded by the analysis file cap).
+    pub files: u64,
+    /// Lines of code across the analysed files.
+    pub loc: u64,
+    /// True number of duplication clusters before the output bound.
+    pub clusters: usize,
+    /// Deduplicated line-based estimate of lines participating in duplication.
+    pub duplicated_lines: u64,
+    /// Whether a cap cut the walk, unit set, cluster list or locations short.
+    pub truncated: bool,
+    /// Clusters ordered by kind (`exact`, `normalized`, `near`), then size.
+    pub items: Vec<DuplicationCluster>,
+}
+
 /// One dependency found in a lockfile or manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DependencyItem {
@@ -314,7 +367,7 @@ pub struct DependencyInventory {
 /// One static-analysis family's report inside an `analyze` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FamilyReport {
-    /// `structure`, `complexity`, `dependency`, `quality` or `hunts`.
+    /// `structure`, `complexity`, `duplication`, `dependency`, `quality` or `hunts`.
     pub family: String,
     pub status: FamilyStatus,
     /// Why the family failed or is unsupported; never a silent status.
@@ -327,6 +380,8 @@ pub struct FamilyReport {
     pub structure: Option<StructureSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub complexity: Option<ComplexityReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplication: Option<DuplicationReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dependencies: Option<DependencyInventory>,
     pub duration_ms: u64,
