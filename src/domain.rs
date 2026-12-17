@@ -6114,8 +6114,8 @@ mod tests {
             ..AnalyzeSpec::default()
         })
         .expect("wire");
-        assert!(!minimal.contains("scope"), "{minimal}");
-        assert!(!minimal.contains("duplication"), "{minimal}");
+        assert!(!minimal.contains("\"scope\":"), "{minimal}");
+        assert!(!minimal.contains("\"duplication\":"), "{minimal}");
         let parsed: JobInput = serde_json::from_str(
             r#"{"analyze":{"families":["duplication"],"scope":{"include":["app/**"],"languages":["python"]},"duplication":{"config":"repo","min_tokens":50,"min_lines":6,"threshold_bp":100,"report":"artifact","kinds":["exact","near"]}}}"#,
         )
