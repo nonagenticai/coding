@@ -1142,7 +1142,10 @@ mod tests {
         ] {
             let preset = preset(id);
             assert_eq!(preset.kind, kind);
-            assert!(!preset.profiles.is_empty());
+            assert!(
+                preset.profiles.contains(&"rust"),
+                "{id} must name at least the rust profile"
+            );
         }
         assert!(
             !preset("build").profiles.contains(&"python"),
