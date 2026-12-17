@@ -16,6 +16,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use super::error::AdapterError;
+use super::tasks::{TaskRecord, TaskSnapshot};
 
 static PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
@@ -35,6 +36,8 @@ pub(crate) struct Snapshot {
     pub(crate) revisions: BTreeMap<String, i64>,
     pub(crate) jobs: BTreeMap<String, JobRecord>,
     pub(crate) idempotency: BTreeMap<String, IdempotencyRecord>,
+    /// Adapter task metadata keyed by `(tenant, task_id)`; never shared across tenants.
+    pub(crate) tasks: BTreeMap<(String, String), TaskRecord>,
 }
 
 /// One recorded idempotency key and the action that produced it.
@@ -82,6 +85,15 @@ enum Record {
         workspace_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         job_id: Option<String>,
+    },
+    Task {
+        task_id: String,
+        tenant: String,
+        tool: String,
+        created_at: String,
+        ttl_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<TaskSnapshot>,
     },
 }
 
@@ -137,6 +149,26 @@ impl Record {
                         action,
                         workspace_id,
                         job_id,
+                    },
+                );
+            }
+            Self::Task {
+                task_id,
+                tenant,
+                tool,
+                created_at,
+                ttl_ms,
+                snapshot: task_snapshot,
+            } => {
+                snapshot.tasks.insert(
+                    (tenant.clone(), task_id.clone()),
+                    TaskRecord {
+                        task_id,
+                        tenant,
+                        tool,
+                        created_at,
+                        ttl_ms,
+                        snapshot: task_snapshot,
                     },
                 );
             }
@@ -209,9 +241,14 @@ impl Journal {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = self.open(false)?;
-        let mut text = String::new();
+        self.read_snapshot(&mut file)
+    }
+
+    /// Replay the whole journal from `file`, which the caller holds locked.
+    fn read_snapshot(&self, file: &mut File) -> Result<Snapshot, AdapterError> {
         file.seek(SeekFrom::Start(0))
             .map_err(|error| self.io_error(&error))?;
+        let mut text = String::new();
         file.read_to_string(&mut text)
             .map_err(|error| self.io_error(&error))?;
         let mut snapshot = Snapshot::default();
@@ -315,6 +352,58 @@ impl Journal {
             job_id: job_id.map(str::to_owned),
         }])
     }
+
+    /// Append one task record unless `(tenant, task_id)` is already recorded.
+    ///
+    /// The check and append hold one exclusive file lock so two processes sharing the journal
+    /// cannot write the same task twice.
+    ///
+    /// # Errors
+    /// Returns an adapter error when the journal cannot be locked, read, serialised or written.
+    pub(crate) fn record_task(&self, record: &TaskRecord) -> Result<(), AdapterError> {
+        let _guard = PROCESS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut file = self.open(true)?;
+        let snapshot = self.read_snapshot(&mut file)?;
+        let key = (record.tenant.clone(), record.task_id.clone());
+        if snapshot.tasks.contains_key(&key) {
+            return Ok(());
+        }
+        let line = serde_json::to_string(&Record::Task {
+            task_id: record.task_id.clone(),
+            tenant: record.tenant.clone(),
+            tool: record.tool.clone(),
+            created_at: record.created_at.clone(),
+            ttl_ms: record.ttl_ms,
+            snapshot: record.snapshot.clone(),
+        })
+        .map_err(|error| {
+            AdapterError::invalid_argument(format!("journal record cannot serialise: {error}"))
+        })?;
+        let mut payload = line;
+        payload.push('\n');
+        file.write_all(payload.as_bytes())
+            .map_err(|error| self.io_error(&error))?;
+        file.sync_all().map_err(|error| self.io_error(&error))?;
+        Ok(())
+    }
+
+    /// Look up one task record by tenant and task id.
+    ///
+    /// # Errors
+    /// Returns an adapter error when the journal cannot be read or is malformed.
+    pub(crate) fn lookup_task(
+        &self,
+        tenant: &str,
+        task_id: &str,
+    ) -> Result<Option<TaskRecord>, AdapterError> {
+        let snapshot = self.load()?;
+        Ok(snapshot
+            .tasks
+            .get(&(tenant.to_owned(), task_id.to_owned()))
+            .cloned())
+    }
 }
 
 fn env_nonempty(key: &str) -> Option<String> {
@@ -364,6 +453,132 @@ mod tests {
         for line in text.lines() {
             let _: serde_json::Value = serde_json::from_str(line).unwrap();
         }
+        let _ = fs::remove_file(&path);
+    }
+
+    fn task_record(
+        tenant: &str,
+        task_id: &str,
+        tool: &str,
+        snapshot: Option<TaskSnapshot>,
+    ) -> TaskRecord {
+        TaskRecord {
+            task_id: task_id.to_owned(),
+            tenant: tenant.to_owned(),
+            tool: tool.to_owned(),
+            created_at: "2026-12-17T10:00:00Z".to_owned(),
+            ttl_ms: 600_000,
+            snapshot,
+        }
+    }
+
+    #[test]
+    fn record_task_is_idempotent_and_writes_only_metadata() {
+        let path = temp_path("task-idempotent");
+        let _ = fs::remove_file(&path);
+        let journal = Journal::new(path.clone());
+        let snapshot = TaskSnapshot {
+            workspace: Some("demo".to_owned()),
+            workspace_id: Some("ws-1".to_owned()),
+            revision: Some(3),
+            expected_revision: Some(3),
+            idempotency_key: Some("key-1".to_owned()),
+        };
+        let first = task_record("tenant-a", "task-1", "job_apply_files", Some(snapshot));
+        journal.record_task(&first).unwrap();
+        let mut second = task_record("tenant-a", "task-1", "run_check", None);
+        second.ttl_ms = 123;
+        journal.record_task(&second).unwrap();
+
+        let loaded = journal.lookup_task("tenant-a", "task-1").unwrap().unwrap();
+        assert_eq!(loaded.tenant, "tenant-a");
+        assert_eq!(loaded.tool, "job_apply_files");
+        assert_eq!(loaded.ttl_ms, 600_000);
+        let loaded_snapshot = loaded.snapshot.expect("snapshot");
+        assert_eq!(loaded_snapshot.workspace.as_deref(), Some("demo"));
+        assert_eq!(loaded_snapshot.workspace_id.as_deref(), Some("ws-1"));
+        assert_eq!(loaded_snapshot.revision, Some(3));
+        assert_eq!(loaded_snapshot.expected_revision, Some(3));
+        assert_eq!(loaded_snapshot.idempotency_key.as_deref(), Some("key-1"));
+
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "duplicate task write: {text}");
+        let line: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        let allowed: BTreeSet<&str> = [
+            "type",
+            "task_id",
+            "tenant",
+            "tool",
+            "created_at",
+            "ttl_ms",
+            "snapshot",
+        ]
+        .into_iter()
+        .collect();
+        let keys: BTreeSet<&str> = line
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, allowed, "task line carries unexpected fields: {line}");
+        assert_eq!(line["type"], "task");
+        let snapshot_keys: BTreeSet<&str> = line["snapshot"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected_snapshot_keys: BTreeSet<&str> = [
+            "workspace",
+            "workspace_id",
+            "revision",
+            "expected_revision",
+            "idempotency_key",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(snapshot_keys, expected_snapshot_keys);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_task_scopes_records_by_tenant() {
+        let path = temp_path("task-tenants");
+        let _ = fs::remove_file(&path);
+        let journal = Journal::new(path.clone());
+        journal
+            .record_task(&task_record("tenant-a", "task-1", "run_check", None))
+            .unwrap();
+        journal
+            .record_task(&task_record("tenant-b", "task-1", "deliver", None))
+            .unwrap();
+
+        let a = journal.lookup_task("tenant-a", "task-1").unwrap().unwrap();
+        let b = journal.lookup_task("tenant-b", "task-1").unwrap().unwrap();
+        assert_eq!(a.tool, "run_check");
+        assert_eq!(b.tool, "deliver");
+        assert!(journal.lookup_task("tenant-c", "task-1").unwrap().is_none());
+        assert!(journal.lookup_task("tenant-a", "task-2").unwrap().is_none());
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_task_omits_an_absent_snapshot() {
+        let path = temp_path("task-no-snapshot");
+        let _ = fs::remove_file(&path);
+        let journal = Journal::new(path.clone());
+        journal
+            .record_task(&task_record("tenant-a", "task-1", "job_submit", None))
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let line: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert!(line.get("snapshot").is_none(), "snapshot leaked: {line}");
+        let loaded = journal.lookup_task("tenant-a", "task-1").unwrap().unwrap();
+        assert!(loaded.snapshot.is_none());
         let _ = fs::remove_file(&path);
     }
 }

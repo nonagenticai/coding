@@ -9,9 +9,10 @@ use serde_json::{Map, Value, json};
 use crate::client::pack;
 use crate::workspace;
 
-use super::client::{CodingHttp, Config};
-use super::error::AdapterError;
+use super::client::{CodingHttp, Config, clamp_task_ttl_ms};
+use super::error::{AdapterError, ErrorClass};
 use super::journal::{Journal, Snapshot};
+use super::tasks::{TaskRecord, TaskSnapshot, now_timestamp};
 
 /// Maximum seconds `job_wait` and the run helpers may poll in one call.
 const MAX_WAIT_SECONDS: u64 = 45;
@@ -51,12 +52,59 @@ const JOB_KINDS: &[&str] = &[
 /// Kinds refused by the service at create time; the adapter names them unsupported early.
 const UNSUPPORTED_KINDS: &[&str] = &["parity_perf"];
 
+/// Tools whose work is a durable coding job and may be returned as an MCP task.
+const TASK_AUGMENTABLE_TOOLS: &[&str] = &[
+    "job_submit",
+    "run_check",
+    "run_test",
+    "run_lint",
+    "run_build",
+    "run_format",
+    "run_lock",
+    "run_evaluate",
+    "run_scan",
+    "run_analyze",
+    "run_upgrade",
+    "run_report",
+    "run_parity",
+    "deliver",
+    "create_repo",
+    "job_apply_files",
+];
+
+/// Stable message for every unknown, foreign or expired task.
+pub(crate) const TASK_NOT_FOUND_MESSAGE: &str = "task not found";
+
+/// Outcome of one `tools/call`, in either synchronous or task-augmented mode.
+#[derive(Debug)]
+pub(crate) enum CallOutcome {
+    /// The tool completed synchronously with this structured result.
+    Result(Value),
+    /// The tool failed synchronously with this adapter error.
+    Error(AdapterError),
+    /// The call is backed by a durable task; `job` is the service's job view at creation.
+    Task { record: TaskRecord, job: Value },
+}
+
+/// Reconstructed result of a completed task, mirroring the synchronous tool result.
+#[derive(Debug)]
+pub(crate) enum TaskResult {
+    /// The task succeeded; the value is the synchronous tool result.
+    Success(Value),
+    /// The task failed; the error is the synchronous tool failure.
+    Error(AdapterError),
+    /// The task was cancelled and has no result.
+    Cancelled,
+}
+
 /// Per-call tool context.
 pub(crate) struct Context {
     http: CodingHttp,
     journal: Journal,
     tenant: String,
-    poll_interval: Duration,
+    pub(crate) poll_interval: Duration,
+    pub(crate) tasks_enabled: bool,
+    pub(crate) task_ttl_ms: u64,
 }
 
 impl Context {
@@ -68,8 +116,28 @@ impl Context {
             journal: config.journal,
             tenant: config.tenant,
             poll_interval: config.poll_interval,
+            tasks_enabled: config.tasks_enabled,
+            task_ttl_ms: config.task_ttl_ms,
         })
     }
+}
+
+/// Whether `name` is a task-augmentable tool (`execution.taskSupport: "optional"`).
+#[must_use]
+pub(crate) fn is_task_augmentable(name: &str) -> bool {
+    TASK_AUGMENTABLE_TOOLS.contains(&name)
+}
+
+/// The single task-not-found error used by lookups, cancels and reconstruction.
+#[must_use]
+pub(crate) fn task_not_found() -> AdapterError {
+    AdapterError::not_found(TASK_NOT_FOUND_MESSAGE)
+}
+
+/// Whether `error` is the adapter's task-not-found error.
+#[must_use]
+pub(crate) fn is_task_not_found(error: &AdapterError) -> bool {
+    error.class == ErrorClass::NotFound && error.message == TASK_NOT_FOUND_MESSAGE
 }
 
 /// The MCP `tools/list` tool definitions.
@@ -92,7 +160,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         "type": "string",
         "description": "Idempotency-Key override; defaults to a deterministic key for the call"
     });
-    vec![
+    let mut tools = vec![
         json!({
             "name": "workspace_open",
             "description": "Open a workspace from empty, an uploaded source id, an allowlisted git repo or a local working tree; records the alias, current workspace and revision in the local journal.",
@@ -771,7 +839,17 @@ pub(crate) fn definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
-    ]
+    ];
+    for tool in &mut tools {
+        let augmentable = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(is_task_augmentable);
+        if augmentable && let Some(object) = tool.as_object_mut() {
+            object.insert("execution".to_owned(), json!({"taskSupport": "optional"}));
+        }
+    }
+    tools
 }
 
 fn run_tool_definition(name: &str, description: &str) -> Value {
@@ -880,6 +958,390 @@ pub(crate) async fn call(ctx: &Context, name: &str, args: &Value) -> Result<Valu
         "deliver" => deliver(ctx, map).await,
         "create_repo" => create_repo(ctx, map).await,
         other => Err(AdapterError::unsupported(format!("unknown tool {other:?}"))),
+    }
+}
+
+/// The job spec a job-backed tool prepares before submitting to `POST /api/jobs`.
+struct JobSpec {
+    kind: String,
+    input: Value,
+    timeout: Option<u32>,
+    idempotency_key: Option<String>,
+}
+
+/// Dispatch one `tools/call`, returning a task handle when task mode applies.
+///
+/// With `task_ttl_ms` absent, tasks disabled, or a tool that is not task-augmentable, this is
+/// exactly the synchronous [`call`] path.
+pub(crate) async fn call_with_task(
+    ctx: &Context,
+    name: &str,
+    args: &Value,
+    task_ttl_ms: Option<u64>,
+) -> CallOutcome {
+    let Some(ttl_ms) = task_ttl_ms.filter(|_| ctx.tasks_enabled && is_task_augmentable(name))
+    else {
+        return match call(ctx, name, args).await {
+            Ok(value) => CallOutcome::Result(value),
+            Err(error) => CallOutcome::Error(error),
+        };
+    };
+    let Some(map) = args.as_object() else {
+        return CallOutcome::Error(AdapterError::invalid_argument(
+            "arguments must be a JSON object",
+        ));
+    };
+    let ttl_ms = clamp_task_ttl_ms(ttl_ms);
+    match name {
+        "job_submit" => {
+            submit_task_job_submit(ctx, name, prepare_job_submit(ctx, map), ttl_ms).await
+        }
+        "run_check" => {
+            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "check", map), ttl_ms).await
+        }
+        "run_test" => {
+            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "test", map), ttl_ms).await
+        }
+        "run_lint" => {
+            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "lint", map), ttl_ms).await
+        }
+        "run_build" => {
+            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "build", map), ttl_ms).await
+        }
+        "run_format" => {
+            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "format", map), ttl_ms).await
+        }
+        "run_lock" => {
+            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "lock", map), ttl_ms).await
+        }
+        "run_evaluate" => {
+            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "evaluate", map), ttl_ms).await
+        }
+        "run_scan" => {
+            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "scan", map), ttl_ms).await
+        }
+        "run_analyze" => {
+            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "analyze", map), ttl_ms).await
+        }
+        "run_upgrade" => {
+            submit_task_with_check(ctx, name, prepare_run_upgrade(ctx, map), ttl_ms).await
+        }
+        "run_report" => {
+            submit_task_with_check(ctx, name, prepare_run_report(ctx, map), ttl_ms).await
+        }
+        "run_parity" => {
+            submit_task_with_check(ctx, name, prepare_run_parity(ctx, map), ttl_ms).await
+        }
+        "deliver" => submit_task_with_check(ctx, name, prepare_deliver(ctx, map), ttl_ms).await,
+        "create_repo" => submit_task_with_check(ctx, name, prepare_create_repo(map), ttl_ms).await,
+        "job_apply_files" => job_apply_files_task(ctx, map, ttl_ms).await,
+        other => match call(ctx, other, args).await {
+            Ok(value) => CallOutcome::Result(value),
+            Err(error) => CallOutcome::Error(error),
+        },
+    }
+}
+
+fn job_response_id(job: &Value) -> Option<&str> {
+    job.get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+fn job_created_at(job: &Value) -> String {
+    job.pointer("/timings/queued_at")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map_or_else(now_timestamp, str::to_owned)
+}
+
+fn ensure_task_record(
+    ctx: &Context,
+    task_id: &str,
+    tool: &str,
+    created_at: String,
+    ttl_ms: u64,
+    snapshot: Option<TaskSnapshot>,
+) -> Result<TaskRecord, AdapterError> {
+    if let Some(existing) = ctx.journal.lookup_task(&ctx.tenant, task_id)? {
+        return Ok(existing);
+    }
+    let record = TaskRecord {
+        task_id: task_id.to_owned(),
+        tenant: ctx.tenant.clone(),
+        tool: tool.to_owned(),
+        created_at,
+        ttl_ms,
+        snapshot,
+    };
+    ctx.journal.record_task(&record)?;
+    Ok(record)
+}
+
+async fn submit_task_job_submit(
+    ctx: &Context,
+    name: &str,
+    spec: Result<JobSpec, AdapterError>,
+    ttl_ms: u64,
+) -> CallOutcome {
+    let spec = match spec {
+        Ok(spec) => spec,
+        Err(error) => return CallOutcome::Error(error),
+    };
+    let response = match submit_job(
+        ctx,
+        &spec.kind,
+        spec.input,
+        spec.timeout,
+        spec.idempotency_key.as_deref(),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => return CallOutcome::Error(error),
+    };
+    let Some(job_id) = job_response_id(&response) else {
+        return CallOutcome::Error(
+            AdapterError::infra_transient("job create response has no id").with_retryable(false),
+        );
+    };
+    let created_at = job_created_at(&response);
+    match ensure_task_record(ctx, job_id, name, created_at, ttl_ms, None) {
+        Ok(record) => CallOutcome::Task {
+            record,
+            job: response,
+        },
+        Err(error) => CallOutcome::Error(error),
+    }
+}
+
+async fn submit_task_with_check(
+    ctx: &Context,
+    name: &str,
+    spec: Result<JobSpec, AdapterError>,
+    ttl_ms: u64,
+) -> CallOutcome {
+    let spec = match spec {
+        Ok(spec) => spec,
+        Err(error) => return CallOutcome::Error(error),
+    };
+    let response = match submit_job(
+        ctx,
+        &spec.kind,
+        spec.input,
+        spec.timeout,
+        spec.idempotency_key.as_deref(),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => return CallOutcome::Error(error),
+    };
+    let Some(job_id) = job_response_id(&response) else {
+        return CallOutcome::Error(
+            AdapterError::infra_transient("job create response has no id").with_retryable(false),
+        );
+    };
+    let (job, timed_out) = match wait_for_job(ctx, job_id, 0).await {
+        Ok(result) => result,
+        Err(error) => return CallOutcome::Error(error),
+    };
+    if !timed_out {
+        return match verdict(&job) {
+            Ok(()) => CallOutcome::Result(job),
+            Err(error) => CallOutcome::Error(error),
+        };
+    }
+    let created_at = job_created_at(&job);
+    match ensure_task_record(ctx, job_id, name, created_at, ttl_ms, None) {
+        Ok(record) => CallOutcome::Task { record, job },
+        Err(error) => CallOutcome::Error(error),
+    }
+}
+
+fn job_apply_task_snapshot(
+    ctx: &Context,
+    map: &Map<String, Value>,
+    job_id: &str,
+) -> Result<TaskSnapshot, AdapterError> {
+    let journal = ctx.journal.load()?;
+    let job_record = journal.jobs.get(job_id).cloned();
+    let workspace = opt_str(map, "workspace")?.map(str::to_owned);
+    let requested_id = workspace
+        .as_deref()
+        .map(|token| resolve_token_in(&journal, token))
+        .transpose()?;
+    let recorded_id = job_record
+        .as_ref()
+        .and_then(|record| record.workspace_id.clone());
+    let workspace_id = match (requested_id, recorded_id) {
+        (Some(requested), Some(recorded)) if requested != recorded => {
+            return Err(AdapterError::stale_snapshot(format!(
+                "job {job_id} was recorded for workspace {recorded}, not {requested}"
+            )));
+        }
+        (Some(requested), _) => Some(requested),
+        (None, recorded) => recorded,
+    };
+    Ok(TaskSnapshot {
+        workspace,
+        workspace_id,
+        revision: job_record.and_then(|record| record.revision),
+        expected_revision: opt_i64(map, "expected_revision")?,
+        idempotency_key: opt_str(map, "idempotency_key")?.map(str::to_owned),
+    })
+}
+
+async fn job_apply_files_task_inner(
+    ctx: &Context,
+    map: &Map<String, Value>,
+    ttl_ms: u64,
+) -> Result<CallOutcome, AdapterError> {
+    check_keys(
+        map,
+        &[
+            "job",
+            "workspace",
+            "expected_revision",
+            "wait_seconds",
+            "idempotency_key",
+        ],
+    )?;
+    let job_id = req_nonempty(map, "job")?;
+    let _ = opt_u64(map, "wait_seconds")?;
+    let job = ctx
+        .http
+        .post("/api/jobs/status", &json!({"id": job_id}), None)
+        .await?;
+    let status = job.get("status").and_then(Value::as_str).ok_or_else(|| {
+        AdapterError::infra_transient("job status response has no status").with_retryable(false)
+    })?;
+    if is_terminal_status(status) {
+        let value = apply_job_files_job(ctx, map, job_id, &job).await?;
+        return Ok(CallOutcome::Result(value));
+    }
+    let snapshot = job_apply_task_snapshot(ctx, map, job_id)?;
+    let created_at = job_created_at(&job);
+    let record = ensure_task_record(
+        ctx,
+        job_id,
+        "job_apply_files",
+        created_at,
+        ttl_ms,
+        Some(snapshot),
+    )?;
+    Ok(CallOutcome::Task { record, job })
+}
+
+async fn job_apply_files_task(ctx: &Context, map: &Map<String, Value>, ttl_ms: u64) -> CallOutcome {
+    match job_apply_files_task_inner(ctx, map, ttl_ms).await {
+        Ok(outcome) => outcome,
+        Err(error) => CallOutcome::Error(error),
+    }
+}
+
+/// Replay `job_apply_files` from the recorded task snapshot only, never from newer journal state.
+async fn task_apply_files(
+    ctx: &Context,
+    record: &TaskRecord,
+    job: &Value,
+) -> Result<Value, AdapterError> {
+    verdict(job)?;
+    let Some(snapshot) = record.snapshot.as_ref() else {
+        return Err(AdapterError::stale_snapshot(format!(
+            "job {} has no recorded workspace snapshot",
+            record.task_id
+        )));
+    };
+    let Some(workspace_id) = snapshot.workspace_id.as_deref() else {
+        return Err(AdapterError::stale_snapshot(format!(
+            "job {} has no recorded workspace snapshot",
+            record.task_id
+        )));
+    };
+    let recorded_revision = snapshot.revision.ok_or_else(|| {
+        AdapterError::stale_snapshot(format!(
+            "job {} has no recorded workspace revision",
+            record.task_id
+        ))
+    })?;
+    if let Some(explicit) = snapshot.expected_revision
+        && explicit != recorded_revision
+    {
+        return Err(AdapterError::stale_snapshot(format!(
+            "expected_revision {explicit} differs from the recorded revision {recorded_revision}"
+        )));
+    }
+    apply_job_result_files(
+        ctx,
+        &record.task_id,
+        job,
+        workspace_id,
+        recorded_revision,
+        snapshot.idempotency_key.as_deref(),
+    )
+    .await
+}
+
+/// Reconstruct the synchronous tool result for a terminal job of a recorded task.
+pub(crate) async fn task_result(ctx: &Context, record: &TaskRecord, job: &Value) -> TaskResult {
+    if job.get("status").and_then(Value::as_str) == Some("cancelled") {
+        return TaskResult::Cancelled;
+    }
+    match record.tool.as_str() {
+        "job_submit" => TaskResult::Success(job.clone()),
+        "job_apply_files" => match task_apply_files(ctx, record, job).await {
+            Ok(value) => TaskResult::Success(value),
+            Err(error) => TaskResult::Error(error),
+        },
+        _ => match verdict(job) {
+            Ok(()) => TaskResult::Success(job.clone()),
+            Err(error) => TaskResult::Error(error),
+        },
+    }
+}
+
+/// Look up the recorded task for `task_id` and fetch its job view.
+///
+/// # Errors
+/// Returns `task_not_found()` when the task record is absent for this tenant or the service
+/// answers that the job does not exist; propagates every other journal or HTTP error.
+pub(crate) async fn task_lookup(
+    ctx: &Context,
+    task_id: &str,
+) -> Result<(TaskRecord, Value), AdapterError> {
+    let record = ctx
+        .journal
+        .lookup_task(&ctx.tenant, task_id)?
+        .ok_or_else(task_not_found)?;
+    let job = match ctx
+        .http
+        .post("/api/jobs/status", &json!({"id": task_id}), None)
+        .await
+    {
+        Ok(job) => job,
+        Err(error) if error.class == ErrorClass::NotFound => return Err(task_not_found()),
+        Err(error) => return Err(error),
+    };
+    Ok((record, job))
+}
+
+/// Request cooperative cancellation of the job behind `task_id`.
+///
+/// # Errors
+/// Returns `task_not_found()` when the service reports the job unknown or invalid;
+/// propagates every other HTTP error. Terminal tasks are acknowledged idempotently.
+pub(crate) async fn task_cancel(ctx: &Context, task_id: &str) -> Result<(), AdapterError> {
+    match ctx
+        .http
+        .post("/api/jobs/cancel", &json!({"id": task_id}), None)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(error) if error.class == ErrorClass::NotFound || error.http_status == Some(400) => {
+            Err(task_not_found())
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -2019,7 +2481,7 @@ async fn submit_job(
     Ok(response)
 }
 
-async fn job_submit(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+fn prepare_job_submit(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec, AdapterError> {
     check_keys(
         map,
         &[
@@ -2052,7 +2514,24 @@ async fn job_submit(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ad
         }
     }
     let timeout = opt_timeout(map)?;
-    submit_job(ctx, kind, input, timeout, opt_str(map, "idempotency_key")?).await
+    Ok(JobSpec {
+        kind: kind.to_owned(),
+        input,
+        timeout,
+        idempotency_key: opt_str(map, "idempotency_key")?.map(str::to_owned),
+    })
+}
+
+async fn job_submit(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    let spec = prepare_job_submit(ctx, map)?;
+    submit_job(
+        ctx,
+        &spec.kind,
+        spec.input,
+        spec.timeout,
+        spec.idempotency_key.as_deref(),
+    )
+    .await
 }
 
 fn is_terminal_status(status: &str) -> bool {
@@ -2350,7 +2829,7 @@ fn parity_kind_hint(input: &Map<String, Value>) -> Option<String> {
     }
 }
 
-async fn run_parity(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+fn prepare_run_parity(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec, AdapterError> {
     check_keys(map, PARITY_KEYS)?;
     let mut input = base_input(map)?;
     if let Some(source) = map.get("source")
@@ -2421,8 +2900,24 @@ async fn run_parity(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ad
         )));
     }
     let timeout = opt_timeout(map)?;
-    let key = opt_str(map, "idempotency_key")?;
-    let response = submit_job(ctx, &kind, Value::Object(input), timeout, key).await?;
+    Ok(JobSpec {
+        kind,
+        input: Value::Object(input),
+        timeout,
+        idempotency_key: opt_str(map, "idempotency_key")?.map(str::to_owned),
+    })
+}
+
+async fn run_parity(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    let spec = prepare_run_parity(ctx, map)?;
+    let response = submit_job(
+        ctx,
+        &spec.kind,
+        spec.input,
+        spec.timeout,
+        spec.idempotency_key.as_deref(),
+    )
+    .await?;
     let wait_seconds = opt_u64(map, "wait_seconds")?.unwrap_or(MAX_WAIT_SECONDS);
     finish_wait(ctx, &response, wait_seconds).await
 }
@@ -2532,11 +3027,11 @@ fn apply_options(
     Ok(())
 }
 
-async fn run_gate(
+fn prepare_run_gate(
     ctx: &Context,
     kind: &str,
     map: &Map<String, Value>,
-) -> Result<Value, AdapterError> {
+) -> Result<JobSpec, AdapterError> {
     check_keys(map, RUN_KEYS)?;
     let mut input = base_input(map)?;
     let profile = opt_str(map, "profile")?;
@@ -2584,8 +3079,28 @@ async fn run_gate(
         apply_options(map, &mut input)?;
     }
     let timeout = opt_timeout(map)?;
-    let key = opt_str(map, "idempotency_key")?;
-    let response = submit_job(ctx, kind, Value::Object(input), timeout, key).await?;
+    Ok(JobSpec {
+        kind: kind.to_owned(),
+        input: Value::Object(input),
+        timeout,
+        idempotency_key: opt_str(map, "idempotency_key")?.map(str::to_owned),
+    })
+}
+
+async fn run_gate(
+    ctx: &Context,
+    kind: &str,
+    map: &Map<String, Value>,
+) -> Result<Value, AdapterError> {
+    let spec = prepare_run_gate(ctx, kind, map)?;
+    let response = submit_job(
+        ctx,
+        &spec.kind,
+        spec.input,
+        spec.timeout,
+        spec.idempotency_key.as_deref(),
+    )
+    .await?;
     let wait_seconds = opt_u64(map, "wait_seconds")?.unwrap_or(MAX_WAIT_SECONDS);
     finish_wait(ctx, &response, wait_seconds).await
 }
@@ -2613,7 +3128,7 @@ fn reject_gate_only_keys(tool: &str, map: &Map<String, Value>) -> Result<(), Ada
     Ok(())
 }
 
-async fn run_upgrade(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+fn prepare_run_upgrade(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec, AdapterError> {
     check_keys(map, RUN_KEYS)?;
     reject_gate_only_keys("run_upgrade", map)?;
     let mut input = base_input(map)?;
@@ -2636,13 +3151,22 @@ async fn run_upgrade(ctx: &Context, map: &Map<String, Value>) -> Result<Value, A
         input.insert("upgrade".to_owned(), Value::Object(upgrade));
     }
     let timeout = opt_timeout(map)?;
-    let key = opt_str(map, "idempotency_key")?;
+    Ok(JobSpec {
+        kind: "dependency_upgrade".to_owned(),
+        input: Value::Object(input),
+        timeout,
+        idempotency_key: opt_str(map, "idempotency_key")?.map(str::to_owned),
+    })
+}
+
+async fn run_upgrade(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    let spec = prepare_run_upgrade(ctx, map)?;
     let response = submit_job(
         ctx,
-        "dependency_upgrade",
-        Value::Object(input),
-        timeout,
-        key,
+        &spec.kind,
+        spec.input,
+        spec.timeout,
+        spec.idempotency_key.as_deref(),
     )
     .await?;
     let wait_seconds = opt_u64(map, "wait_seconds")?.unwrap_or(MAX_WAIT_SECONDS);
@@ -2666,7 +3190,7 @@ fn report_kind(report: &str) -> Result<&'static str, AdapterError> {
     }
 }
 
-async fn run_report(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+fn prepare_run_report(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec, AdapterError> {
     check_keys(map, RUN_KEYS)?;
     reject_gate_only_keys("run_report", map)?;
     let report = opt_str(map, "report")?
@@ -2706,14 +3230,30 @@ async fn run_report(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ad
         }
     }
     let timeout = opt_timeout(map)?;
-    let key = opt_str(map, "idempotency_key")?;
-    let response = submit_job(ctx, kind, Value::Object(input), timeout, key).await?;
+    Ok(JobSpec {
+        kind: kind.to_owned(),
+        input: Value::Object(input),
+        timeout,
+        idempotency_key: opt_str(map, "idempotency_key")?.map(str::to_owned),
+    })
+}
+
+async fn run_report(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    let spec = prepare_run_report(ctx, map)?;
+    let response = submit_job(
+        ctx,
+        &spec.kind,
+        spec.input,
+        spec.timeout,
+        spec.idempotency_key.as_deref(),
+    )
+    .await?;
     let wait_seconds = opt_u64(map, "wait_seconds")?.unwrap_or(MAX_WAIT_SECONDS);
     finish_wait(ctx, &response, wait_seconds).await
 }
 
 #[allow(clippy::too_many_lines)] // reason: one linear delivery flow; argument mapping stays together.
-async fn deliver(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+fn prepare_deliver(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec, AdapterError> {
     check_keys(
         map,
         &[
@@ -2780,13 +3320,29 @@ async fn deliver(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Adapt
         "output": Value::Object(output)
     });
     let timeout = opt_timeout(map)?;
-    let key = opt_str(map, "idempotency_key")?;
-    let response = submit_job(ctx, "github_op", input, timeout, key).await?;
+    Ok(JobSpec {
+        kind: "github_op".to_owned(),
+        input,
+        timeout,
+        idempotency_key: opt_str(map, "idempotency_key")?.map(str::to_owned),
+    })
+}
+
+async fn deliver(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    let spec = prepare_deliver(ctx, map)?;
+    let response = submit_job(
+        ctx,
+        &spec.kind,
+        spec.input,
+        spec.timeout,
+        spec.idempotency_key.as_deref(),
+    )
+    .await?;
     let wait_seconds = opt_u64(map, "wait_seconds")?.unwrap_or(MAX_WAIT_SECONDS);
     finish_wait(ctx, &response, wait_seconds).await
 }
 
-async fn create_repo(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+fn prepare_create_repo(map: &Map<String, Value>) -> Result<JobSpec, AdapterError> {
     check_keys(
         map,
         &[
@@ -2809,8 +3365,24 @@ async fn create_repo(ctx: &Context, map: &Map<String, Value>) -> Result<Value, A
     insert_str(&mut spec, "description", opt_str(map, "description")?);
     let input = json!({"repo_create": Value::Object(spec)});
     let timeout = opt_timeout(map)?;
-    let key = opt_str(map, "idempotency_key")?;
-    let response = submit_job(ctx, "repo_create", input, timeout, key).await?;
+    Ok(JobSpec {
+        kind: "repo_create".to_owned(),
+        input,
+        timeout,
+        idempotency_key: opt_str(map, "idempotency_key")?.map(str::to_owned),
+    })
+}
+
+async fn create_repo(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    let spec = prepare_create_repo(map)?;
+    let response = submit_job(
+        ctx,
+        &spec.kind,
+        spec.input,
+        spec.timeout,
+        spec.idempotency_key.as_deref(),
+    )
+    .await?;
     let wait_seconds = opt_u64(map, "wait_seconds")?.unwrap_or(MAX_WAIT_SECONDS);
     finish_wait(ctx, &response, wait_seconds).await
 }
@@ -2866,7 +3438,6 @@ fn decode_gzip_base64(path: &str, encoded: &str) -> Result<Vec<u8>, AdapterError
     Ok(out)
 }
 
-#[allow(clippy::too_many_lines)] // reason: one linear verified decode -> single atomic apply.
 async fn job_apply_files(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     check_keys(
         map,
@@ -2888,7 +3459,16 @@ async fn job_apply_files(ctx: &Context, map: &Map<String, Value>) -> Result<Valu
         .with_retryable(true)
         .with_details(json!({"job": job})));
     }
-    verdict(&job)?;
+    apply_job_files_job(ctx, map, job_id, &job).await
+}
+
+async fn apply_job_files_job(
+    ctx: &Context,
+    map: &Map<String, Value>,
+    job_id: &str,
+    job: &Value,
+) -> Result<Value, AdapterError> {
+    verdict(job)?;
     let snapshot = ctx.journal.load()?;
     let record = snapshot.jobs.get(job_id).cloned().ok_or_else(|| {
         AdapterError::stale_snapshot(format!(
@@ -2917,9 +3497,29 @@ async fn job_apply_files(ctx: &Context, map: &Map<String, Value>) -> Result<Valu
             "expected_revision {explicit} differs from the recorded revision {recorded_revision}"
         )));
     }
+    apply_job_result_files(
+        ctx,
+        job_id,
+        job,
+        &workspace_id,
+        recorded_revision,
+        opt_str(map, "idempotency_key")?,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)] // reason: one linear verified decode -> single atomic apply.
+async fn apply_job_result_files(
+    ctx: &Context,
+    job_id: &str,
+    job: &Value,
+    workspace_id: &str,
+    recorded_revision: i64,
+    provided_key: Option<&str>,
+) -> Result<Value, AdapterError> {
     if let Some(entries) = job.pointer("/result/workspaces").and_then(Value::as_array) {
         for entry in entries {
-            if entry.get("id").and_then(Value::as_str) == Some(workspace_id.as_str())
+            if entry.get("id").and_then(Value::as_str) == Some(workspace_id)
                 && let Some(revision) = entry.get("revision").and_then(Value::as_i64)
                 && revision != recorded_revision
             {
@@ -2991,24 +3591,20 @@ async fn job_apply_files(ctx: &Context, map: &Map<String, Value>) -> Result<Valu
         "expected_revision": recorded_revision,
         "ops": ops
     });
-    let key = idempotency_key(
-        opt_str(map, "idempotency_key")?,
-        &ctx.tenant,
-        "job.apply_files",
-        &payload,
-    )?;
+    let key = idempotency_key(provided_key, &ctx.tenant, "job.apply_files", &payload)?;
     ctx.journal
-        .record_idempotency(&key, "job.apply_files", Some(&workspace_id), Some(job_id))?;
+        .record_idempotency(&key, "job.apply_files", Some(workspace_id), Some(job_id))?;
     let response = ctx
         .http
         .post("/api/workspaces/apply", &payload, Some(&key))
         .await?;
-    record_revision(ctx, &workspace_id, &response)?;
+    record_revision(ctx, workspace_id, &response)?;
     Ok(response)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::client::{CodingHttp, Config, DEFAULT_TASK_TTL_MS};
     use super::*;
 
     #[test]
@@ -3030,5 +3626,164 @@ mod tests {
             "evaluate": {}
         });
         assert_eq!(workspace_binding(&input).as_deref(), Some("ws-target"));
+    }
+
+    #[test]
+    fn task_augmentable_tools_are_exactly_the_job_backed_helpers() {
+        for name in [
+            "job_submit",
+            "run_check",
+            "run_test",
+            "run_lint",
+            "run_build",
+            "run_format",
+            "run_lock",
+            "run_evaluate",
+            "run_scan",
+            "run_analyze",
+            "run_upgrade",
+            "run_report",
+            "run_parity",
+            "deliver",
+            "create_repo",
+            "job_apply_files",
+        ] {
+            assert!(is_task_augmentable(name), "{name}");
+        }
+        for name in [
+            "job_wait",
+            "job_status",
+            "job_cancel",
+            "jobs_list",
+            "job_events",
+            "job_files_list",
+            "github_call",
+            "workspace_open",
+            "read_file",
+            "write",
+            "workspace_graph",
+            "unknown_tool",
+        ] {
+            assert!(!is_task_augmentable(name), "{name}");
+        }
+        assert_eq!(TASK_AUGMENTABLE_TOOLS.len(), 16);
+    }
+
+    #[test]
+    fn definitions_mark_only_augmentable_tools_with_optional_task_support() {
+        let tools = definitions();
+        assert_eq!(tools.len(), 50);
+        let mut marked = 0usize;
+        for tool in &tools {
+            let name = tool["name"].as_str().expect("tool name");
+            let execution = tool.get("execution");
+            if is_task_augmentable(name) {
+                marked += 1;
+                assert_eq!(
+                    execution,
+                    Some(&json!({"taskSupport": "optional"})),
+                    "{name}"
+                );
+            } else {
+                assert!(
+                    execution.is_none(),
+                    "{name} must not advertise task support"
+                );
+            }
+            assert_eq!(tool["inputSchema"]["type"], "object", "{name}");
+        }
+        assert_eq!(marked, TASK_AUGMENTABLE_TOOLS.len());
+    }
+
+    #[test]
+    fn task_not_found_error_is_distinguishable_from_other_not_found_errors() {
+        let error = task_not_found();
+        assert_eq!(error.class, ErrorClass::NotFound);
+        assert_eq!(error.message, TASK_NOT_FOUND_MESSAGE);
+        assert!(is_task_not_found(&error));
+        assert!(!is_task_not_found(&AdapterError::not_found("job x")));
+        assert!(!is_task_not_found(&AdapterError::invalid_argument(
+            TASK_NOT_FOUND_MESSAGE
+        )));
+    }
+
+    #[test]
+    fn job_created_at_prefers_queued_at_and_falls_back_to_now() {
+        let timed = json!({"id": "job-1", "timings": {"queued_at": "2026-12-17T10:00:00Z"}});
+        assert_eq!(job_created_at(&timed), "2026-12-17T10:00:00Z");
+        let empty = json!({"id": "job-1", "timings": {"queued_at": ""}});
+        let fallback = job_created_at(&empty);
+        assert!(!fallback.is_empty());
+    }
+
+    fn test_context(tenant: &str, journal: Journal) -> Context {
+        let config = Config {
+            base_url: None,
+            tenant: tenant.to_owned(),
+            token: None,
+            journal: journal.clone(),
+            poll_interval: Duration::from_millis(10),
+            tasks_enabled: true,
+            task_ttl_ms: DEFAULT_TASK_TTL_MS,
+        };
+        Context {
+            http: CodingHttp::from_config(&config).expect("http client"),
+            journal,
+            tenant: tenant.to_owned(),
+            poll_interval: Duration::from_millis(10),
+            tasks_enabled: true,
+            task_ttl_ms: DEFAULT_TASK_TTL_MS,
+        }
+    }
+
+    #[test]
+    fn ensure_task_record_reuses_an_existing_record_and_scopes_tenants() {
+        let path = std::env::temp_dir().join(format!(
+            "coding-mcp-tools-task-unit-{}.ndjson",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let journal = Journal::new(path.clone());
+        let ctx_a = test_context("tenant-a", journal.clone());
+        let ctx_b = test_context("tenant-b", journal.clone());
+
+        let first = ensure_task_record(
+            &ctx_a,
+            "task-1",
+            "job_submit",
+            "2026-12-17T10:00:00Z".to_owned(),
+            600_000,
+            None,
+        )
+        .unwrap();
+        let second = ensure_task_record(
+            &ctx_a,
+            "task-1",
+            "run_test",
+            "2030-01-01T00:00:00Z".to_owned(),
+            120_000,
+            None,
+        )
+        .unwrap();
+        assert_eq!(second.tool, "job_submit");
+        assert_eq!(second.created_at, "2026-12-17T10:00:00Z");
+        assert_eq!(second.ttl_ms, 600_000);
+        assert_eq!(first.task_id, second.task_id);
+
+        let other = ensure_task_record(
+            &ctx_b,
+            "task-1",
+            "deliver",
+            "2026-12-17T10:00:00Z".to_owned(),
+            600_000,
+            None,
+        )
+        .unwrap();
+        assert_eq!(other.tenant, "tenant-b");
+        assert_eq!(other.tool, "deliver");
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2, "duplicate task write: {text}");
+        let _ = std::fs::remove_file(&path);
     }
 }
