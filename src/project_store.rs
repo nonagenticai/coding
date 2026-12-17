@@ -75,14 +75,7 @@ fn validate_name(name: &str) -> Result<String, AppError> {
     Ok(trimmed.to_owned())
 }
 
-const PROJECT_COLUMNS: &str = r#"
-    p.id::text AS id,
-    p.name,
-    to_char(p.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
-    to_char(p.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
-"#;
-
-const REPO_SQL: &str = r#"
+const REPO_SQL: &str = r"
     SELECT w.id::text AS id,
            pr.name,
            pr.position,
@@ -96,7 +89,7 @@ const REPO_SQL: &str = r#"
     JOIN workspaces w ON w.id = pr.workspace_id AND w.tenant_id = pr.tenant_id
     WHERE pr.project_id = $2::uuid
     ORDER BY pr.position ASC, pr.name ASC
-"#;
+";
 
 async fn repos(
     pool: &PgPool,
@@ -131,9 +124,14 @@ async fn repos(
 /// `AppError::BadRequest` for an empty or oversized name, `AppError::Database` on query failure.
 pub async fn create(pool: &PgPool, tenant: &str, name: &str) -> Result<ProjectMeta, AppError> {
     let name = validate_name(name)?;
-    let row: ProjectRow = sqlx::query_as(&format!(
-        "INSERT INTO projects (tenant_id, name) VALUES ($1, $2) RETURNING {PROJECT_COLUMNS}"
-    ))
+    let row: ProjectRow = sqlx::query_as(
+        r#"
+        INSERT INTO projects (tenant_id, name) VALUES ($1, $2)
+        RETURNING p.id::text AS id, p.name,
+                  to_char(p.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
+                  to_char(p.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
+        "#,
+    )
     .bind(tenant)
     .bind(&name)
     .fetch_one(pool)
@@ -153,9 +151,15 @@ pub async fn create(pool: &PgPool, tenant: &str, name: &str) -> Result<ProjectMe
 ///
 /// `project_not_found` (404) and `AppError::Database`.
 pub async fn get(pool: &PgPool, tenant: &str, id: &str) -> Result<ProjectMeta, AppError> {
-    let row: Option<ProjectRow> = sqlx::query_as(&format!(
-        "SELECT {PROJECT_COLUMNS} FROM projects p WHERE p.tenant_id = $1 AND p.id::text = $2"
-    ))
+    let row: Option<ProjectRow> = sqlx::query_as(
+        r#"
+        SELECT p.id::text AS id, p.name,
+               to_char(p.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
+               to_char(p.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
+        FROM projects p
+        WHERE p.tenant_id = $1 AND p.id::text = $2
+        "#,
+    )
     .bind(tenant)
     .bind(id)
     .fetch_optional(pool)
@@ -179,10 +183,16 @@ pub async fn get(pool: &PgPool, tenant: &str, id: &str) -> Result<ProjectMeta, A
 ///
 /// `AppError::Database` only.
 pub async fn list(pool: &PgPool, tenant: &str, limit: i64) -> Result<Vec<ProjectMeta>, AppError> {
-    let rows: Vec<ProjectRow> = sqlx::query_as(&format!(
-        "SELECT {PROJECT_COLUMNS} FROM projects p WHERE p.tenant_id = $1
-         ORDER BY p.created_at DESC, p.id DESC LIMIT $2"
-    ))
+    let rows: Vec<ProjectRow> = sqlx::query_as(
+        r#"
+        SELECT p.id::text AS id, p.name,
+               to_char(p.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
+               to_char(p.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
+        FROM projects p
+        WHERE p.tenant_id = $1
+        ORDER BY p.created_at DESC, p.id DESC LIMIT $2
+        "#,
+    )
     .bind(tenant)
     .bind(limit.clamp(1, 200))
     .fetch_all(pool)
