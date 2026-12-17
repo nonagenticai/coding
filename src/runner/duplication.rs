@@ -720,6 +720,7 @@ fn slice_lines(lines: &[&str], start_line: u32, end_line: u32) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)] // reason: one unit-construction call carries thresholds, reasons and counters.
 fn build_unit(
     path: &str,
     lines: &[&str],
@@ -1731,6 +1732,7 @@ fn near_clusters(
     clusters
 }
 
+#[allow(clippy::too_many_arguments)] // reason: one candidate scan carries the index, options and counters.
 fn near_candidates(
     seed_index: usize,
     seed: &Unit,

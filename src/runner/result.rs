@@ -552,6 +552,7 @@ impl Default for DuplicationOptionsReport {
 /// all clusters, not the sum of cluster `lines`. The gate is a reported verdict even when the
 /// analyze job succeeds; `passed: false` does not make the job fail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[allow(clippy::struct_excessive_bools)] // reason: independent verdict flags (passed, exact_normalized_passed, comparable, enforced).
 pub struct DuplicationGate {
     /// Metric id: `duplicated-lines-union/v1`.
     pub metric: String,

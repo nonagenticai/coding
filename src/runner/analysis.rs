@@ -4367,7 +4367,6 @@ mod tests {
                 config: DuplicationConfigMode::Repo,
                 ..crate::domain::DuplicationOptions::default()
             },
-            ..AnalyzeSpec::default()
         };
         let report = run_duplication(&dir, &base_spec())
             .duplication
@@ -4383,7 +4382,7 @@ mod tests {
         );
         assert_eq!(report.files, 2, "app/i18n/* is analysed under repo config");
         assert_eq!(report.files_with_duplicates, 2);
-        assert!(report.config.unimplemented.is_empty());
+        assert_eq!(report.config.unimplemented.len(), 0);
         let mut spec = base_spec();
         spec.duplication.use_default_excludes = Some(true);
         let report = run_duplication(&dir, &spec).duplication.expect("report");
