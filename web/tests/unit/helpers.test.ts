@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import {
+	authFailureMessage,
 	errorEnvelope,
 	errorResponse,
 	formatDurationMs,
@@ -13,6 +14,7 @@ import {
 	safeNext,
 	shortId,
 } from '../../src/lib/helpers';
+import { apiErrorFrom } from '../../src/lib/api/errors';
 
 describe('safeNext', () => {
 	it('accepts same-origin relative paths with query strings', () => {
@@ -98,6 +100,57 @@ describe('resolveUpstreamUrl', () => {
 		expect(resolveUpstreamUrl('', 'health')).toBeNull();
 		expect(resolveUpstreamUrl('ftp://api.example/coding', 'health')).toBeNull();
 		expect(resolveUpstreamUrl('not a url', 'health')).toBeNull();
+	});
+});
+
+describe('licence denial message mapping', () => {
+	it('maps 402 license_required, the 403 codes and 503 licenses_unavailable', () => {
+		expect(authFailureMessage(402, 'license_required')).toBe(
+			'Your Keycloak account has no active coding licence (tenant/app not entitled).',
+		);
+		expect(authFailureMessage(402, null)).toBe(
+			'Your Keycloak account has no active coding licence (tenant/app not entitled).',
+		);
+		for (const code of ['realm_owner_mismatch', 'app_route_mismatch', 'app_host_mismatch']) {
+			expect(authFailureMessage(403, code)).toBe('Your account is not authorized for the coding app.');
+		}
+		expect(authFailureMessage(503, 'licenses_unavailable')).toBe('Licence service temporarily unavailable.');
+	});
+
+	it('returns null for unrelated statuses and codes', () => {
+		expect(authFailureMessage(401, 'unauthorized')).toBeNull();
+		expect(authFailureMessage(403, 'forbidden')).toBeNull();
+		expect(authFailureMessage(402, 'other_code')).toBeNull();
+		expect(authFailureMessage(503, 'other_code')).toBeNull();
+		expect(authFailureMessage(400, 'invalid_json')).toBeNull();
+	});
+
+	it('substitutes the actionable message in apiErrorFrom while keeping code/status', () => {
+		const denied = apiErrorFrom(402, {
+			error: { code: 'license_required', message: 'upstream wording', retryable: false },
+		});
+		expect(denied.status).toBe(402);
+		expect(denied.code).toBe('license_required');
+		expect(denied.message).toBe(
+			'Your Keycloak account has no active coding licence (tenant/app not entitled).',
+		);
+		const unauthz = apiErrorFrom(403, {
+			error: { code: 'realm_owner_mismatch', message: 'raw', retryable: false },
+		});
+		expect(unauthz.message).toBe('Your account is not authorized for the coding app.');
+		const unavailable = apiErrorFrom(503, {
+			error: { code: 'licenses_unavailable', message: 'raw', retryable: true },
+		});
+		expect(unavailable.message).toBe('Licence service temporarily unavailable.');
+		const bare402 = apiErrorFrom(402, 'not-json');
+		expect(bare402.message).toBe(
+			'Your Keycloak account has no active coding licence (tenant/app not entitled).',
+		);
+		// Unrelated envelopes keep their upstream message.
+		const other = apiErrorFrom(409, {
+			error: { code: 'conflict', message: 'Resource exists', retryable: false },
+		});
+		expect(other.message).toBe('Resource exists');
 	});
 });
 

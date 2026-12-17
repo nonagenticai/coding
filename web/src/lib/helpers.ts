@@ -93,6 +93,27 @@ export function resolveUpstreamUrl(base: string, rest: string | undefined, searc
 	return resolved;
 }
 
+/**
+ * Actionable message for a licence/authz denial returned by the coding edge. These are
+ * entitlement problems (402/403) or a temporarily unavailable licence service (503), never
+ * an authentication failure, so the session is kept and the user sees what to do next.
+ */
+export function authFailureMessage(status: number, code?: string | null): string | null {
+	if (status === 402 && (code === 'license_required' || code == null)) {
+		return 'Your Keycloak account has no active coding licence (tenant/app not entitled).';
+	}
+	if (
+		status === 403 &&
+		(code === 'realm_owner_mismatch' || code === 'app_route_mismatch' || code === 'app_host_mismatch')
+	) {
+		return 'Your account is not authorized for the coding app.';
+	}
+	if (status === 503 && code === 'licenses_unavailable') {
+		return 'Licence service temporarily unavailable.';
+	}
+	return null;
+}
+
 export const TERMINAL_JOB_STATUSES = new Set([
 	'succeeded',
 	'failed',

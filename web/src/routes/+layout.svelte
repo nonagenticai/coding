@@ -8,7 +8,10 @@
 		data,
 	}: {
 		children: Snippet;
-		data: { signedIn: boolean };
+		data: {
+			signedIn: boolean;
+			user?: { name: string | null; email: string | null } | null;
+		};
 	} = $props();
 
 	// Explicit signal that client-side hydration has finished. E2E tests wait for this
@@ -46,10 +49,16 @@
 				</div>
 			</nav>
 			<div class="side-foot">
+				{#if data.user}
+					<div class="who" data-testid="signed-in-user">
+						{#if data.user.name}<b>{data.user.name}</b>{/if}
+						{#if data.user.email}<span>{data.user.email}</span>{/if}
+					</div>
+				{/if}
 				<form method="POST" action="/logout">
 					<button class="btn sm signout" type="submit">Sign out</button>
 				</form>
-				<span>Licence token in an encrypted httpOnly cookie</span>
+				<span>Signed in with Keycloak · httponly session</span>
 			</div>
 		</aside>
 		<div class="main">
@@ -72,6 +81,17 @@
 		background: transparent;
 		color: var(--side-fg);
 		border-color: var(--side-hi);
+	}
+	.who {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		font-size: 12px;
+		line-height: 1.3;
+		overflow-wrap: anywhere;
+	}
+	.who span {
+		opacity: 0.75;
 	}
 	.auth-wrap {
 		min-height: 100%;

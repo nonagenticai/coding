@@ -1,39 +1,32 @@
-import { fail, redirect } from '@sveltejs/kit';
-import { SESSION_COOKIE } from '$lib/session';
-import { openSession, setSessionCookie } from '$lib/server/session';
-import { callUpstream } from '$lib/server/proxy';
+import { redirect } from '@sveltejs/kit';
+import { authorizeUrl } from '$lib/server/oidc';
+import { clearLogoutMarkerCookie, getSession, openLogoutMarker, setOidcCookie } from '$lib/server/session';
 import { safeNext } from '$lib/helpers';
-import type { Actions, PageServerLoad } from './$types';
-
-const MAX_TOKEN_LENGTH = 4096;
+import { LOGOUT_COOKIE } from '$lib/session';
+import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = ({ cookies, url }) => {
 	const next = safeNext(url.searchParams.get('next'));
-	if (openSession(cookies.get(SESSION_COOKIE))) throw redirect(303, next);
-	return { next };
-};
+	const rawError = url.searchParams.get('error');
+	const error = rawError && rawError.length > 0 ? rawError : null;
+	const loggedOut = url.searchParams.get('logged_out') === '1';
 
-export const actions: Actions = {
-	default: async ({ request, cookies, url }) => {
-		const data = await request.formData();
-		const rawToken = data.get('token');
-		const next = safeNext(data.get('next') ?? url.searchParams.get('next'));
-		const token = typeof rawToken === 'string' ? rawToken.trim() : '';
+	// Already signed in: go straight to the requested same-origin page.
+	if (getSession(cookies)) throw redirect(303, next);
 
-		if (!token || token.length > MAX_TOKEN_LENGTH) {
-			return fail(401, { message: 'Invalid or expired licence token', next });
-		}
+	// The deployed Keycloak post-logout URI is `${ORIGIN}/login`; the short-lived marker cookie
+	// set by /auth/logout turns that landing into the one-shot signed-out page.
+	if (!loggedOut && !error && openLogoutMarker(cookies.get(LOGOUT_COOKIE))) {
+		clearLogoutMarkerCookie(cookies);
+		throw redirect(303, '/login?logged_out=1');
+	}
+	if (loggedOut) clearLogoutMarkerCookie(cookies);
 
-		// /api/jobs/list is tenant-gated by the edge, so a 2xx proves the licence token.
-		// /api/health and /api/capabilities are static/unauthenticated and prove nothing.
-		const result = await callUpstream(token, '/api/jobs/list', { json: { limit: 1 } });
-		if (result.ok) {
-			setSessionCookie(cookies, token);
-			throw redirect(303, next);
-		}
-		if (result.status === 401 || result.status === 403) {
-			return fail(401, { message: 'Invalid or expired licence token', next });
-		}
-		return fail(502, { message: 'Coding service unavailable', next });
-	},
+	// Show the login page (with an error or signed-out callout); do not loop back to Keycloak.
+	if (error || loggedOut) return { next, error, loggedOut };
+
+	// Login-required: seal the state/nonce/PKCE transaction into `coding_oidc` and redirect.
+	const { url: authUrl, transaction } = authorizeUrl(next);
+	setOidcCookie(cookies, transaction);
+	throw redirect(303, authUrl, { external: true });
 };

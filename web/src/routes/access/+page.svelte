@@ -66,9 +66,11 @@
 		<dt>Auth header</dt>
 		<dd class="mono" data-testid="auth-header">{authHeader}</dd>
 	</dl>
-	<Callout kind="info" title="Token privacy">
-		Your licence token is never shown by this console. Use the token you signed in with as the Bearer
-		credential.
+	<Callout kind="info" title="Console sign-in vs API credential">
+		This browser console signs in with your Keycloak account (portal realm). Keycloak login is not the
+		MCP/API/CLI credential: those still use a coding licence token as <code>
+			Authorization: Bearer &lt;licence-token&gt;
+		</code>. The licence token is never shown by this console.
 	</Callout>
 </Card>
 

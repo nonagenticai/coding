@@ -23,7 +23,9 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
 	const body = await parseBody(res);
 	if (!res.ok) {
 		if (res.status === 401 && typeof location !== 'undefined') {
-			location.assign('/login');
+			// The BFF cleared the session; send the user back through Keycloak, returning here.
+			const next = location.pathname + location.search;
+			location.assign('/login?next=' + encodeURIComponent(next));
 		}
 		throw apiErrorFrom(res.status, body);
 	}

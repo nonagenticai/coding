@@ -1,3 +1,5 @@
+import { authFailureMessage } from '../helpers';
+
 /**
  * Error type for the coding API envelopes:
  * `{"error":{"code","message","details"?,"retryable"}}`.
@@ -31,12 +33,13 @@ export function apiErrorFrom(status: number, body: unknown): ApiError {
 		return new ApiError(
 			status,
 			code,
-			message,
+			authFailureMessage(status, code) ?? message,
 			typeof retryable === 'boolean' ? retryable : status >= 500 || status === 429,
 			details && typeof details === 'object' ? details : {},
 		);
 	}
-	const message = status === 401 ? 'Sign in to continue' : `Request failed (${status})`;
+	const mapped = authFailureMessage(status, null);
+	const message = mapped ?? (status === 401 ? 'Sign in to continue' : `Request failed (${status})`);
 	return new ApiError(
 		status,
 		status === 401 ? 'unauthorized' : 'http_error',
