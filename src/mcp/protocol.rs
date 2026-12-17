@@ -435,13 +435,14 @@ async fn read_requests(
                 if tx.is_closed() {
                     break Ok(());
                 }
+                let key = id_key(&id);
                 let task_server = Arc::clone(server);
                 let task_tx = tx.clone();
                 let handle = tokio::spawn(async move {
                     let response = task_server.handle_request(&method, &id, &params).await;
                     send_value(&task_tx, &response);
                 });
-                in_flight.insert(id_key(&id), handle.abort_handle());
+                in_flight.insert(key, handle.abort_handle());
             }
         }
     };
