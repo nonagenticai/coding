@@ -6,6 +6,7 @@
 //! only ever touched through [`Sandbox`], so the loop's tests never need a cluster.
 
 use std::future::Future;
+use std::ops::AsyncFnMut;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1337,6 +1338,64 @@ async fn claim_or_backoff(pool: &PgPool, worker_id: &str, lease_seconds: i64) ->
     }
 }
 
+/// Whether a job kind runs in the worker process itself (no Pod). Those executors get the
+/// worker-side cancel poll so a cancel request converges while they run.
+const fn is_worker_side(kind: JobKind) -> bool {
+    matches!(
+        kind,
+        JobKind::GithubOp
+            | JobKind::Github
+            | JobKind::RepoTree
+            | JobKind::RepoFile
+            | JobKind::RepoCreate
+            | JobKind::Graph
+            | JobKind::Diagram
+            | JobKind::Architecture
+            | JobKind::Traceability
+            | JobKind::Impact
+    )
+}
+
+/// What racing a worker-side executor against lease loss and cancel polling produced.
+#[derive(Debug)]
+enum WorkerSideOutcome {
+    /// The executor finished; its result is the job outcome.
+    Finished(Result<Value, JobError>),
+    /// The claim lost its lease; the executor was dropped.
+    LeaseLost,
+    /// A cancel was observed; the executor was dropped.
+    Cancelled,
+}
+
+/// Run a worker-side executor while watching for lease loss and cancellation. On lease loss or
+/// cancel the executor future is dropped, so the work stops at its next await point.
+async fn run_worker_side<F, C>(
+    exec: F,
+    lease_lost: &mut tokio::sync::oneshot::Receiver<()>,
+    poll_interval: Duration,
+    mut cancel_requested: C,
+) -> Result<WorkerSideOutcome, AppError>
+where
+    F: Future<Output = Result<Value, JobError>>,
+    C: AsyncFnMut() -> Result<bool, AppError>,
+{
+    let mut exec = std::pin::pin!(exec);
+    let mut tick = tokio::time::interval(poll_interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut *lease_lost => return Ok(WorkerSideOutcome::LeaseLost),
+            _ = tick.tick() => {
+                if cancel_requested().await? {
+                    return Ok(WorkerSideOutcome::Cancelled);
+                }
+            }
+            outcome = &mut exec => return Ok(WorkerSideOutcome::Finished(outcome)),
+        }
+    }
+}
+
 /// Run one claimed job to an outcome. Every write is owner-scoped in the store, so a slot that
 /// lost its lease cannot overwrite whoever owns the job now.
 async fn execute_claim(
@@ -1386,37 +1445,31 @@ async fn execute_claim(
     let mut lease_lost = lease_lost_rx;
 
     // Worker-side kinds (no Pod) are dropped the moment a cancel is observed: their executor
-    // has no Pod poll of its own, so without this a GitHub delivery would run to completion.
-    // Sandbox kinds keep their own poll, which deletes the Pod before returning `cancelled`.
-    let worker_side = matches!(
-        claim.kind,
-        crate::domain::JobKind::GithubOp
-            | crate::domain::JobKind::RepoTree
-            | crate::domain::JobKind::RepoFile
-            | crate::domain::JobKind::RepoCreate
-    );
+    // has no Pod poll of its own, so without this a GitHub delivery or an intelligence batch
+    // would run to completion. Sandbox kinds keep their own poll, which deletes the Pod before
+    // returning `cancelled`.
     let mut exec_future = executor(claim.clone());
-    let outcome = if worker_side {
-        let mut tick = tokio::time::interval(Duration::from_millis(200));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut lease_lost => {
-                    tracing::warn!(
-                        job_id = %claim.id,
-                        "lease lost while the job ran; abandoning it rather than duplicating work"
-                    );
-                    return Ok(());
-                }
-                _ = tick.tick() => {
-                    if store::cancel_requested(pool, &owner, &claim.id).await? {
-                        store::cancel_claimed(pool, &owner, &claim.id).await?;
-                        tracing::info!(job_id = %claim.id, "worker-side job cancelled while it ran");
-                        return Ok(());
-                    }
-                }
-                outcome = &mut exec_future => break outcome,
+    let outcome = if is_worker_side(claim.kind) {
+        match run_worker_side(
+            exec_future,
+            &mut lease_lost,
+            Duration::from_millis(200),
+            async || store::cancel_requested(pool, &owner, &claim.id).await,
+        )
+        .await?
+        {
+            WorkerSideOutcome::Finished(outcome) => outcome,
+            WorkerSideOutcome::LeaseLost => {
+                tracing::warn!(
+                    job_id = %claim.id,
+                    "lease lost while the job ran; abandoning it rather than duplicating work"
+                );
+                return Ok(());
+            }
+            WorkerSideOutcome::Cancelled => {
+                store::cancel_claimed(pool, &owner, &claim.id).await?;
+                tracing::info!(job_id = %claim.id, "worker-side job cancelled while it ran");
+                return Ok(());
             }
         }
     } else {
@@ -1814,5 +1867,107 @@ mod tests {
             STARTUP_GRACE,
             "a Pod stuck in scheduling cannot extend the job forever"
         );
+    }
+
+    #[test]
+    fn worker_side_cancel_poll_covers_every_non_sandbox_kind() {
+        for kind in [
+            JobKind::GithubOp,
+            JobKind::Github,
+            JobKind::RepoTree,
+            JobKind::RepoFile,
+            JobKind::RepoCreate,
+            JobKind::Graph,
+            JobKind::Diagram,
+            JobKind::Architecture,
+            JobKind::Traceability,
+            JobKind::Impact,
+        ] {
+            assert!(
+                is_worker_side(kind),
+                "{kind:?} runs worker-side and must poll cancel"
+            );
+        }
+        for kind in [
+            JobKind::Test,
+            JobKind::Lint,
+            JobKind::Build,
+            JobKind::Check,
+            JobKind::Command,
+            JobKind::Evaluate,
+            JobKind::Format,
+            JobKind::Lock,
+            JobKind::Analyze,
+            JobKind::Scan,
+            JobKind::Sbom,
+            JobKind::SbomVulns,
+            JobKind::ImageScan,
+            JobKind::DependencyUpgrade,
+            JobKind::CrateMap,
+            JobKind::ParityOpenapi,
+            JobKind::ParitySchema,
+            JobKind::ParityBehaviour,
+            JobKind::ParityPerf,
+        ] {
+            assert!(
+                !is_worker_side(kind),
+                "{kind:?} runs in a Pod and polls its own cancel"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_side_cancel_drops_a_running_executor() {
+        let (_lease_tx, mut lease_lost) = tokio::sync::oneshot::channel();
+        let polls = std::cell::Cell::new(0_u32);
+        let outcome = run_worker_side(
+            std::future::pending::<Result<Value, JobError>>(),
+            &mut lease_lost,
+            Duration::from_millis(5),
+            async || {
+                let next = polls.get() + 1;
+                polls.set(next);
+                Ok(next >= 3)
+            },
+        )
+        .await
+        .expect("no database error");
+        assert!(matches!(outcome, WorkerSideOutcome::Cancelled));
+        assert!(
+            polls.get() >= 3,
+            "the cancel poll kept ticking until it saw the flag"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_side_executor_result_finishes_over_pending_cancel() {
+        let (_lease_tx, mut lease_lost) = tokio::sync::oneshot::channel();
+        let outcome = run_worker_side(
+            std::future::ready(Ok(json!({"status": "succeeded"}))),
+            &mut lease_lost,
+            Duration::from_secs(60),
+            async || Ok(false),
+        )
+        .await
+        .expect("no database error");
+        match outcome {
+            WorkerSideOutcome::Finished(Ok(value)) => assert_eq!(value["status"], "succeeded"),
+            other => panic!("expected the executor result, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_side_lease_loss_abandons_the_executor() {
+        let (lease_tx, mut lease_lost) = tokio::sync::oneshot::channel();
+        lease_tx.send(()).expect("signal lease loss");
+        let outcome = run_worker_side(
+            std::future::pending::<Result<Value, JobError>>(),
+            &mut lease_lost,
+            Duration::from_millis(5),
+            async || Ok(false),
+        )
+        .await
+        .expect("no database error");
+        assert!(matches!(outcome, WorkerSideOutcome::LeaseLost));
     }
 }

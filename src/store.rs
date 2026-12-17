@@ -4,7 +4,7 @@
 //! Every read is tenant-scoped: a job created by tenant A is `404` to tenant B, never `403`
 //! (existence is not leaked across tenants).
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::domain::{Job, JobError, JobKind, JobStatus, Timings};
@@ -16,6 +16,7 @@ pub struct JobRow {
     pub id: String,
     pub kind: String,
     pub status: String,
+    pub cancel_requested: bool,
     pub workspace_id: Option<String>,
     pub result: Option<Value>,
     pub error: Option<Value>,
@@ -42,6 +43,7 @@ impl TryFrom<JobRow> for Job {
             id: row.id,
             kind,
             status,
+            cancel_requested: row.cancel_requested,
             workspace_id: row.workspace_id,
             result: row.result,
             error,
@@ -60,6 +62,7 @@ const JOB_COLUMNS: &str = r#"
     id::text AS id,
     kind,
     status,
+    cancel_requested,
     workspace_id::text AS workspace_id,
     result,
     error,
@@ -163,6 +166,7 @@ pub async fn create_job(
         .bind(i64::from(timeout_seconds))
         .fetch_one(&mut *tx)
         .await?;
+    append_event_on(&mut tx, &row.id, "queued", &json!({})).await?;
     tx.commit().await?;
     Job::try_from(row)
 }
@@ -283,15 +287,34 @@ pub async fn cancel_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, Ap
         RETURNING {JOB_COLUMNS}
         "
     );
+    let mut tx = pool.begin().await?;
     let updated: Option<JobRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(tenant)
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
     match updated {
-        Some(row) => Job::try_from(row),
-        // Already terminal or unknown: return the current state, still tenant-scoped.
-        None => get_job(pool, tenant, id).await,
+        Some(row) => {
+            let job = Job::try_from(row)?;
+            // A queued job becomes terminal here; a running job stays `running` until the
+            // worker confirms. Only the terminal transition writes a lifecycle event.
+            if job.status == JobStatus::Cancelled {
+                append_event_on(
+                    &mut tx,
+                    &job.id,
+                    "cancelled",
+                    &terminal_payload(JobStatus::Cancelled.as_str()),
+                )
+                .await?;
+            }
+            tx.commit().await?;
+            Ok(job)
+        }
+        None => {
+            // Already terminal or unknown: return the current state, still tenant-scoped.
+            tx.rollback().await?;
+            get_job(pool, tenant, id).await
+        }
     }
 }
 
@@ -473,6 +496,7 @@ pub async fn complete_job(
     result: &Value,
 ) -> Result<bool, AppError> {
     let status = completed_status(result);
+    let mut tx = pool.begin().await?;
     let outcome = sqlx::query(
         r"
         UPDATE jobs
@@ -485,9 +509,20 @@ pub async fn complete_job(
     .bind(owner.as_str())
     .bind(result)
     .bind(status)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(outcome.rows_affected() == 1)
+    let completed = outcome.rows_affected() == 1;
+    if completed {
+        append_event_on(
+            &mut tx,
+            id,
+            terminal_event_kind(status),
+            &terminal_payload(status),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(completed)
 }
 
 /// Mark a claimed job failed.
@@ -512,6 +547,7 @@ pub async fn fail_job(
     } else {
         "failed"
     };
+    let mut tx = pool.begin().await?;
     let outcome = sqlx::query(
         r"
         UPDATE jobs
@@ -522,11 +558,22 @@ pub async fn fail_job(
     )
     .bind(id)
     .bind(owner.as_str())
-    .bind(payload)
+    .bind(&payload)
     .bind(status)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(outcome.rows_affected() == 1)
+    let failed = outcome.rows_affected() == 1;
+    if failed {
+        append_event_on(
+            &mut tx,
+            id,
+            terminal_event_kind(status),
+            &terminal_payload(status),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(failed)
 }
 
 /// Has this claim been asked to cancel? Losing the lease reads as `false`: the completion call
@@ -559,6 +606,7 @@ pub async fn cancel_requested(
 ///
 /// `AppError::Database` when the update fails.
 pub async fn cancel_claimed(pool: &PgPool, owner: &LeaseOwner, id: &str) -> Result<bool, AppError> {
+    let mut tx = pool.begin().await?;
     let outcome = sqlx::query(
         r"
         UPDATE jobs
@@ -569,9 +617,20 @@ pub async fn cancel_claimed(pool: &PgPool, owner: &LeaseOwner, id: &str) -> Resu
     )
     .bind(id)
     .bind(owner.as_str())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(outcome.rows_affected() == 1)
+    let cancelled = outcome.rows_affected() == 1;
+    if cancelled {
+        append_event_on(
+            &mut tx,
+            id,
+            terminal_event_kind("cancelled"),
+            &terminal_payload("cancelled"),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(cancelled)
 }
 
 /// Requeue jobs whose lease expired with attempts left; fail the rest. Returns (requeued, failed).
@@ -580,6 +639,7 @@ pub async fn cancel_claimed(pool: &PgPool, owner: &LeaseOwner, id: &str) -> Resu
 ///
 /// `AppError::Database` when either update fails.
 pub async fn reap_expired(pool: &PgPool) -> Result<(u64, u64), AppError> {
+    let mut tx = pool.begin().await?;
     let requeued = sqlx::query(
         r"
         UPDATE jobs
@@ -588,11 +648,11 @@ pub async fn reap_expired(pool: &PgPool) -> Result<(u64, u64), AppError> {
           AND cancel_requested = false
         ",
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
 
-    let failed = sqlx::query(
+    let failed_ids: Vec<String> = sqlx::query_scalar(
         r"
         UPDATE jobs
         SET status = 'failed', finished_at = now(), lease_owner = NULL, lease_expires_at = NULL,
@@ -602,13 +662,26 @@ pub async fn reap_expired(pool: &PgPool) -> Result<(u64, u64), AppError> {
                 'retryable', false)
         WHERE status = 'running' AND lease_expires_at < now() AND attempts >= max_attempts
           AND cancel_requested = false
+        RETURNING id::text
         ",
     )
-    .execute(pool)
-    .await?
-    .rows_affected();
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in &failed_ids {
+        append_event_on(
+            &mut tx,
+            id,
+            terminal_event_kind("failed"),
+            &terminal_payload("failed"),
+        )
+        .await?;
+    }
+    tx.commit().await?;
 
-    Ok((requeued, failed))
+    Ok((
+        requeued,
+        u64::try_from(failed_ids.len()).unwrap_or(u64::MAX),
+    ))
 }
 
 /// Turn cancel-requested jobs that can no longer run into terminal `cancelled` rows.
@@ -623,27 +696,53 @@ pub async fn reap_expired(pool: &PgPool) -> Result<(u64, u64), AppError> {
 ///
 /// `AppError::Database` when the update fails.
 pub async fn reap_cancelled(pool: &PgPool) -> Result<u64, AppError> {
-    let outcome = sqlx::query(
+    let mut tx = pool.begin().await?;
+    let cancelled_ids: Vec<String> = sqlx::query_scalar(
         r"
         UPDATE jobs
         SET status = 'cancelled', finished_at = now(),
             lease_owner = NULL, lease_expires_at = NULL
         WHERE cancel_requested = true
           AND (status = 'queued' OR (status = 'running' AND lease_expires_at < now()))
+        RETURNING id::text
         ",
     )
-    .execute(pool)
+    .fetch_all(&mut *tx)
     .await?;
-    Ok(outcome.rows_affected())
+    for id in &cancelled_ids {
+        append_event_on(
+            &mut tx,
+            id,
+            terminal_event_kind("cancelled"),
+            &terminal_payload("cancelled"),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(u64::try_from(cancelled_ids.len()).unwrap_or(u64::MAX))
 }
 
-/// Append an event. `seq` is allocated per job; the SSE reader tails by `seq`.
+/// The lifecycle event kind written when a job reaches a terminal status.
 ///
-/// # Errors
-///
-/// `AppError::Database` when the insert fails.
-pub async fn append_event(
-    pool: &PgPool,
+/// `succeeded` ends as `finished`; `failed`, `unsupported` and `timed_out` are all non-passes
+/// and share `failed`; `cancelled` keeps its own kind.
+#[must_use]
+pub fn terminal_event_kind(status: &str) -> &'static str {
+    match status {
+        "succeeded" => "finished",
+        "cancelled" => "cancelled",
+        _ => "failed",
+    }
+}
+
+/// The payload every terminal event carries: the status the job ended in.
+fn terminal_payload(status: &str) -> Value {
+    json!({ "status": status })
+}
+
+/// Append one event using an open connection or transaction.
+async fn append_event_on(
+    conn: &mut sqlx::PgConnection,
     job_id: &str,
     kind: &str,
     payload: &Value,
@@ -660,12 +759,29 @@ pub async fn append_event(
     .bind(job_id)
     .bind(kind)
     .bind(payload)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }
 
+/// Append an event. `seq` is allocated per job; the SSE reader tails by `seq`.
+///
+/// # Errors
+///
+/// `AppError::Database` when the insert fails.
+pub async fn append_event(
+    pool: &PgPool,
+    job_id: &str,
+    kind: &str,
+    payload: &Value,
+) -> Result<(), AppError> {
+    let mut conn = pool.acquire().await?;
+    append_event_on(&mut conn, job_id, kind, payload).await
+}
+
 /// Events after `after_seq`, oldest first, tenant-scoped through the job.
+///
+/// Each row is `(seq, kind, at, payload)` where `at` is the UTC timestamp the event was recorded.
 ///
 /// # Errors
 ///
@@ -676,16 +792,19 @@ pub async fn events_since(
     job_id: &str,
     after_seq: i64,
     limit: i64,
-) -> Result<Vec<(i64, String, Value)>, AppError> {
-    let rows: Vec<(i64, String, Value)> = sqlx::query_as(
-        r"
-        SELECT e.seq, e.kind, e.payload
+) -> Result<Vec<(i64, String, String, Value)>, AppError> {
+    let rows: Vec<(i64, String, String, Value)> = sqlx::query_as(
+        r#"
+        SELECT e.seq,
+               e.kind,
+               to_char(e.at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS at,
+               e.payload
         FROM job_events e
         JOIN jobs j ON j.id = e.job_id
         WHERE e.job_id = $2::uuid AND j.tenant_id = $1 AND e.seq > $3
         ORDER BY e.seq
         LIMIT $4
-        ",
+        "#,
     )
     .bind(tenant)
     .bind(job_id)
@@ -1081,7 +1200,8 @@ pub async fn job_files_page(
 mod tests {
     use serde_json::json;
 
-    use super::completed_status;
+    use super::{JobRow, completed_status, terminal_event_kind};
+    use crate::domain::{Job, JobStatus};
 
     #[test]
     fn a_result_status_maps_to_an_honest_job_status() {
@@ -1099,6 +1219,37 @@ mod tests {
             "unsupported"
         );
         assert_eq!(completed_status(&json!({"status": "timeout"})), "timed_out");
+    }
+
+    #[test]
+    fn terminal_statuses_map_to_lifecycle_event_kinds() {
+        assert_eq!(terminal_event_kind("succeeded"), "finished");
+        assert_eq!(terminal_event_kind("failed"), "failed");
+        assert_eq!(terminal_event_kind("unsupported"), "failed");
+        assert_eq!(terminal_event_kind("timed_out"), "failed");
+        assert_eq!(terminal_event_kind("cancelled"), "cancelled");
+    }
+
+    #[test]
+    fn a_job_row_carries_the_cancel_requested_flag() {
+        let row = |cancel_requested| JobRow {
+            id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            kind: "test".to_owned(),
+            status: "running".to_owned(),
+            cancel_requested,
+            workspace_id: None,
+            result: None,
+            error: None,
+            queued_at: "2026-12-17T10:00:00Z".to_owned(),
+            started_at: None,
+            finished_at: None,
+            duration_ms: None,
+        };
+        let job = Job::try_from(row(true)).expect("decodes");
+        assert!(job.cancel_requested);
+        assert_eq!(job.status, JobStatus::Running);
+        let job = Job::try_from(row(false)).expect("decodes");
+        assert!(!job.cancel_requested);
     }
 
     #[test]
