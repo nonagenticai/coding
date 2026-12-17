@@ -2118,7 +2118,7 @@ mod tests {
         assert!(outcome.writes["copy-link"].symlink);
         assert_eq!(outcome.writes["copy-link"].data, b"a.txt");
         assert_eq!(initial["a.txt"].data, b"hello\n");
-        assert!(outcome.deletes.is_empty());
+        assert_eq!(outcome.deletes.len(), 0);
         assert_eq!(outcome.file_count, 6);
     }
 

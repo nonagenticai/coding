@@ -119,7 +119,7 @@ pub struct ProjectStatsDocument {
 #[must_use]
 pub fn package_names(tree: &Tree) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    for (path, file) in tree.iter() {
+    for (path, file) in tree {
         if file.symlink {
             continue;
         }
@@ -135,8 +135,7 @@ pub fn package_names(tree: &Tree) -> BTreeSet<String> {
             "pom.xml" => xml_artifact(text).into_iter().collect(),
             other if other.ends_with(".csproj") => other
                 .strip_suffix(".csproj")
-                .map(|stem| vec![stem.to_owned()])
-                .unwrap_or_default(),
+                .map_or_else(Vec::new, |stem| vec![stem.to_owned()]),
             _ => Vec::new(),
         };
         for name in candidates {
@@ -162,7 +161,8 @@ fn toml_names(text: &str, sections: &[&str]) -> Vec<String> {
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            current = trimmed.trim_matches(['[', ']']).trim().to_owned();
+            current.clear();
+            current.push_str(trimmed.trim_matches(['[', ']']).trim());
             continue;
         }
         if sections.iter().any(|section| current == *section)
@@ -218,6 +218,7 @@ pub fn node_key(repo: &str, id: &str) -> String {
 
 /// Merge per-repository graphs and add evidence-backed cross-repository dependency edges.
 #[must_use]
+#[allow(clippy::too_many_lines)] // reason: one pass builds nodes, edges and the cross-repo join.
 pub fn merge_graphs(
     inputs: &[RepoGraphInput],
     packages: &BTreeMap<String, BTreeSet<String>>,
@@ -362,7 +363,7 @@ pub fn merge_graphs(
 #[must_use]
 pub fn stats_for(repo: &str, tree: &Tree, graph: &Graph) -> RepoStats {
     let mut stats = graph_stats(graph, Some(repo));
-    for (path, file) in tree.iter() {
+    for (path, file) in tree {
         if file.symlink {
             continue;
         }
@@ -383,12 +384,16 @@ pub fn stats_for(repo: &str, tree: &Tree, graph: &Graph) -> RepoStats {
 /// Derive statistics from a graph alone (combined projects sum repo stats separately).
 #[must_use]
 pub fn graph_stats(graph: &Graph, repo: Option<&str>) -> GraphStats {
-    let mut stats = GraphStats::default();
-    stats.nodes = u64::try_from(graph.nodes.len()).unwrap_or(u64::MAX);
-    stats.edges = u64::try_from(graph.edges.len()).unwrap_or(u64::MAX);
-    if graph.nodes.len() > 1 {
-        let pairs = (graph.nodes.len() as f64) * ((graph.nodes.len() - 1) as f64);
-        stats.density = (graph.edges.len() as f64) / pairs;
+    let node_count = u32::try_from(graph.nodes.len()).unwrap_or(u32::MAX);
+    let edge_count = u32::try_from(graph.edges.len()).unwrap_or(u32::MAX);
+    let mut stats = GraphStats {
+        nodes: u64::from(node_count),
+        edges: u64::from(edge_count),
+        ..GraphStats::default()
+    };
+    if node_count > 1 {
+        let pairs = f64::from(node_count) * f64::from(node_count - 1);
+        stats.density = f64::from(edge_count) / pairs;
     }
     for node in &graph.nodes {
         *stats
