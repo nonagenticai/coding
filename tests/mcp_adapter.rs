@@ -1,156 +1,18 @@
-//! End-to-end tests for the `coding-mcp` stdio adapter and `coding mcp-hook`, against a mock
-//! coding HTTP server. No Postgres and no real coding service are needed.
-
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use axum::Router;
-use axum::extract::{Request, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-const WS: &str = "11111111-1111-4111-8111-111111111111";
+#[path = "support/mcp.rs"]
+mod mcp;
+use mcp::{Harness, WS, error_reply, job, meta, spawn_mock, temp_journal};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Mock coding HTTP server
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Debug)]
-struct Reply {
-    status: u16,
-    body: Value,
-}
-
-#[derive(Clone, Debug)]
-struct Recorded {
-    path: String,
-    headers: BTreeMap<String, String>,
-    body: Value,
-    raw: Vec<u8>,
-}
-
-#[derive(Default)]
-struct MockInner {
-    replies: HashMap<String, VecDeque<Reply>>,
-    last: HashMap<String, Reply>,
-    requests: Vec<Recorded>,
-}
-
-#[derive(Clone)]
-struct Mock {
-    inner: Arc<Mutex<MockInner>>,
-}
-
-impl Mock {
-    fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(MockInner::default())),
-        }
-    }
-
-    fn push(&self, path: &str, status: u16, body: Value) {
-        self.inner
-            .lock()
-            .expect("mock lock")
-            .replies
-            .entry(path.to_owned())
-            .or_default()
-            .push_back(Reply { status, body });
-    }
-
-    fn requests(&self, path: &str) -> Vec<Recorded> {
-        self.inner
-            .lock()
-            .expect("mock lock")
-            .requests
-            .iter()
-            .filter(|request| request.path == path)
-            .cloned()
-            .collect()
-    }
-
-    fn all_requests(&self) -> Vec<Recorded> {
-        self.inner.lock().expect("mock lock").requests.clone()
-    }
-}
-
-async fn mock_handler(State(mock): State<Mock>, request: Request) -> Response {
-    let path = request.uri().path().to_owned();
-    let headers = request
-        .headers()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.as_str().to_owned(), value.to_owned()))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let bytes = axum::body::to_bytes(request.into_body(), 16 * 1024 * 1024)
-        .await
-        .unwrap_or_default();
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let raw = bytes.to_vec();
-    let reply = {
-        let mut inner = mock.inner.lock().expect("mock lock");
-        inner.requests.push(Recorded {
-            path: path.clone(),
-            headers,
-            body,
-            raw,
-        });
-        let reply = inner
-            .replies
-            .get_mut(&path)
-            .and_then(VecDeque::pop_front)
-            .or_else(|| inner.last.get(&path).cloned())
-            .unwrap_or_else(|| Reply {
-                status: 404,
-                body: json!({"error": {"code": "not_found", "message": "no mock reply", "retryable": false}}),
-            });
-        inner.last.insert(path, reply.clone());
-        reply
-    };
-    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, axum::Json(reply.body)).into_response()
-}
-
-async fn spawn_mock() -> (Mock, String) {
-    let mock = Mock::new();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock");
-    let address = listener.local_addr().expect("mock address");
-    let app = Router::new()
-        .fallback(mock_handler)
-        .with_state(mock.clone());
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (mock, format!("http://{address}"))
-}
-
-static JOURNAL_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn temp_journal(label: &str) -> PathBuf {
-    let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "coding-mcp-test-{}-{seq}-{label}.ndjson",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
-    path
-}
+static LOCAL_REPO_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn git(dir: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
@@ -163,7 +25,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn local_git_repo(label: &str) -> PathBuf {
-    let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq = LOCAL_REPO_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "coding-mcp-local-{}-{seq}-{label}",
         std::process::id()
@@ -194,153 +56,8 @@ fn local_git_repo(label: &str) -> PathBuf {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// MCP stdio client harness
-// ─────────────────────────────────────────────────────────────────────────────
-
-struct Harness {
-    _child: Child,
-    stdin: Option<ChildStdin>,
-    reader: Lines<BufReader<ChildStdout>>,
-    next_id: u64,
-}
-
-impl Harness {
-    fn spawn(url: &str, journal: &Path, token: Option<&str>) -> Self {
-        Self::spawn_in(url, journal, token, None)
-    }
-
-    fn spawn_in(url: &str, journal: &Path, token: Option<&str>, cwd: Option<&Path>) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_coding-mcp"));
-        command
-            .env("CODING_URL", url)
-            .env("CODING_TENANT", "test-tenant")
-            .env("CODING_MCP_JOURNAL", journal)
-            .env("CODING_MCP_POLL_MS", "10")
-            .env_remove("CODING_TOKEN")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
-        }
-        if let Some(token) = token {
-            command.env("CODING_TOKEN", token);
-        }
-        let mut child = command.spawn().expect("spawn coding-mcp");
-        let stdin = child.stdin.take().expect("stdin");
-        let stdout = child.stdout.take().expect("stdout");
-        Self {
-            _child: child,
-            stdin: Some(stdin),
-            reader: BufReader::new(stdout).lines(),
-            next_id: 1,
-        }
-    }
-
-    async fn write_line(&mut self, line: &str) {
-        let stdin = self.stdin.as_mut().expect("stdin still open");
-        stdin.write_all(line.as_bytes()).await.expect("write line");
-        stdin.write_all(b"\n").await.expect("write newline");
-        stdin.flush().await.expect("flush stdin");
-    }
-
-    async fn read_line(&mut self) -> Value {
-        let line = tokio::time::timeout(Duration::from_secs(10), self.reader.next_line())
-            .await
-            .expect("response timeout")
-            .expect("read line")
-            .expect("stdout closed");
-        serde_json::from_str(&line).expect("response JSON")
-    }
-
-    async fn raw(&mut self, line: &str) -> Value {
-        self.write_line(line).await;
-        self.read_line().await
-    }
-
-    async fn request(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        self.write_line(&message.to_string()).await;
-        let response = self.read_line().await;
-        assert_eq!(response["id"], json!(id), "response id: {response}");
-        response
-    }
-
-    async fn notify(&mut self, method: &str, params: Value) {
-        let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        self.write_line(&message.to_string()).await;
-    }
-
-    async fn call(&mut self, tool: &str, arguments: Value) -> Value {
-        let response = self
-            .request("tools/call", json!({"name": tool, "arguments": arguments}))
-            .await;
-        assert!(
-            response.get("result").is_some(),
-            "tools/call failed at protocol level: {response}"
-        );
-        response["result"].clone()
-    }
-
-    async fn ok(&mut self, tool: &str, arguments: Value) -> Value {
-        let result = self.call(tool, arguments).await;
-        assert_eq!(result["isError"], json!(false), "tool error: {result}");
-        result["structuredContent"].clone()
-    }
-
-    async fn err(&mut self, tool: &str, arguments: Value) -> Value {
-        let result = self.call(tool, arguments).await;
-        assert_eq!(
-            result["isError"],
-            json!(true),
-            "expected tool error: {result}"
-        );
-        result["structuredContent"]["error"].clone()
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Fixtures
 // ─────────────────────────────────────────────────────────────────────────────
-
-fn meta(id: &str, name: Option<&str>, revision: i64) -> Value {
-    let mut value = json!({
-        "id": id,
-        "base_kind": "empty",
-        "revision": revision,
-        "files": 0,
-        "bytes": 0,
-        "created_at": "2026-12-15T00:00:00Z",
-        "updated_at": "2026-12-15T00:00:00Z"
-    });
-    if let Some(name) = name {
-        value["name"] = json!(name);
-    }
-    value
-}
-
-fn job(id: &str, kind: &str, status: &str, result: Option<Value>) -> Value {
-    let mut value = json!({
-        "id": id,
-        "kind": kind,
-        "status": status,
-        "timings": {"queued_at": "2026-12-15T00:00:00Z"}
-    });
-    if let Some(result) = result {
-        value["result"] = result;
-    }
-    value
-}
-
-fn error_reply(status: u16, code: &str) -> (u16, Value) {
-    (
-        status,
-        json!({"error": {"code": code, "message": format!("mock {code}"), "retryable": false}}),
-    )
-}
 
 fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
