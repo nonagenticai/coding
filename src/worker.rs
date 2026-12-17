@@ -6,7 +6,6 @@
 //! only ever touched through [`Sandbox`], so the loop's tests never need a cluster.
 
 use std::future::Future;
-use std::ops::AsyncFnMut;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1369,7 +1368,7 @@ enum WorkerSideOutcome {
 
 /// Run a worker-side executor while watching for lease loss and cancellation. On lease loss or
 /// cancel the executor future is dropped, so the work stops at its next await point.
-async fn run_worker_side<F, C>(
+async fn run_worker_side<F, C, Fut>(
     exec: F,
     lease_lost: &mut tokio::sync::oneshot::Receiver<()>,
     poll_interval: Duration,
@@ -1377,7 +1376,8 @@ async fn run_worker_side<F, C>(
 ) -> Result<WorkerSideOutcome, AppError>
 where
     F: Future<Output = Result<Value, JobError>>,
-    C: AsyncFnMut() -> Result<bool, AppError>,
+    C: FnMut() -> Fut,
+    Fut: Future<Output = Result<bool, AppError>>,
 {
     let mut exec = std::pin::pin!(exec);
     let mut tick = tokio::time::interval(poll_interval);
@@ -1450,11 +1450,19 @@ async fn execute_claim(
     // returning `cancelled`.
     let mut exec_future = executor(claim.clone());
     let outcome = if is_worker_side(claim.kind) {
+        let cancel_pool = pool.clone();
+        let cancel_owner = owner.clone();
+        let cancel_id = claim.id.clone();
         match run_worker_side(
             exec_future,
             &mut lease_lost,
             Duration::from_millis(200),
-            async || store::cancel_requested(pool, &owner, &claim.id).await,
+            move || {
+                let pool = cancel_pool.clone();
+                let owner = cancel_owner.clone();
+                let id = cancel_id.clone();
+                async move { store::cancel_requested(&pool, &owner, &id).await }
+            },
         )
         .await?
         {
@@ -1918,23 +1926,28 @@ mod tests {
 
     #[tokio::test]
     async fn a_worker_side_cancel_drops_a_running_executor() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
         let (_lease_tx, mut lease_lost) = tokio::sync::oneshot::channel();
-        let polls = std::cell::Cell::new(0_u32);
+        let polls = Arc::new(AtomicU32::new(0));
+        let polls_for_check = Arc::clone(&polls);
         let outcome = run_worker_side(
             std::future::pending::<Result<Value, JobError>>(),
             &mut lease_lost,
             Duration::from_millis(5),
-            async || {
-                let next = polls.get() + 1;
-                polls.set(next);
-                Ok(next >= 3)
+            move || {
+                let polls = Arc::clone(&polls_for_check);
+                async move {
+                    let next = polls.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(next >= 3)
+                }
             },
         )
         .await
         .expect("no database error");
         assert!(matches!(outcome, WorkerSideOutcome::Cancelled));
         assert!(
-            polls.get() >= 3,
+            polls.load(Ordering::SeqCst) >= 3,
             "the cancel poll kept ticking until it saw the flag"
         );
     }
@@ -1946,7 +1959,7 @@ mod tests {
             std::future::ready(Ok(json!({"status": "succeeded"}))),
             &mut lease_lost,
             Duration::from_secs(60),
-            async || Ok(false),
+            || async { Ok(false) },
         )
         .await
         .expect("no database error");
@@ -1964,7 +1977,7 @@ mod tests {
             std::future::pending::<Result<Value, JobError>>(),
             &mut lease_lost,
             Duration::from_millis(5),
-            async || Ok(false),
+            || async { Ok(false) },
         )
         .await
         .expect("no database error");
