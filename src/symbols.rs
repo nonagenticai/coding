@@ -1067,7 +1067,6 @@ pub fn statement_blocks(path: &str, text: &str, limit: usize) -> (Vec<StatementB
         tree.root_node(),
         lang,
         source,
-        None,
         limit,
         &mut blocks,
         &mut truncated,
@@ -1082,7 +1081,6 @@ fn collect_statement_blocks(
     node: Node<'_>,
     lang: Lang,
     source: &[u8],
-    enclosing: Option<&str>,
     limit: usize,
     blocks: &mut Vec<StatementBlock>,
     truncated: &mut bool,
@@ -1109,7 +1107,7 @@ fn collect_statement_blocks(
                 }
                 if let Some(child) = body.named_child(index) {
                     collect_statement_blocks(
-                        child, lang, source, enclosing, limit, blocks, truncated, seen, false,
+                        child, lang, source, limit, blocks, truncated, seen, false,
                     );
                 }
             }
@@ -1142,31 +1140,13 @@ fn collect_statement_blocks(
                     }
                     if let Some(grandchild) = body.named_child(inner) {
                         collect_statement_blocks(
-                            grandchild,
-                            lang,
-                            source,
-                            name.as_deref(),
-                            limit,
-                            blocks,
-                            truncated,
-                            seen,
-                            false,
+                            grandchild, lang, source, limit, blocks, truncated, seen, false,
                         );
                     }
                 }
                 continue;
             }
-            collect_statement_blocks(
-                child,
-                lang,
-                source,
-                name.as_deref(),
-                limit,
-                blocks,
-                truncated,
-                seen,
-                false,
-            );
+            collect_statement_blocks(child, lang, source, limit, blocks, truncated, seen, false);
         }
         return;
     }
@@ -1179,9 +1159,7 @@ fn collect_statement_blocks(
             break;
         }
         if let Some(child) = node.named_child(index) {
-            collect_statement_blocks(
-                child, lang, source, enclosing, limit, blocks, truncated, seen, false,
-            );
+            collect_statement_blocks(child, lang, source, limit, blocks, truncated, seen, false);
         }
     }
 }
@@ -1190,9 +1168,8 @@ fn is_module_root(lang: Lang, kind: &str) -> bool {
     match lang {
         Lang::Rust | Lang::Go => kind == "source_file",
         Lang::Python => kind == "module",
-        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => kind == "program",
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx | Lang::Java => kind == "program",
         Lang::C | Lang::Cpp => kind == "translation_unit",
-        Lang::Java => kind == "program",
         Lang::CSharp => kind == "compilation_unit",
     }
 }
@@ -1239,7 +1216,7 @@ fn is_container_node(lang: Lang, kind: &str) -> bool {
     }
 }
 
-fn container_body<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
+fn container_body(node: Node<'_>) -> Option<Node<'_>> {
     if let Some(body) = node.child_by_field_name("body") {
         return Some(body);
     }

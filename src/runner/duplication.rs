@@ -444,11 +444,9 @@ pub(crate) fn detect_with_options(
     let symbol_seeds_total: usize = plans.iter().map(|plan| plan.symbol_seeds.len()).sum();
     let fallback_seeds_total = plans.iter().filter(|plan| plan.fallback.is_some()).count();
     let block_seeds_total: usize = plans.iter().map(|plan| plan.block_seeds.len()).sum();
-    let mut seeds_attempted: usize = 0;
     let mut symbol_attempted = vec![0usize; plans.len()];
     let mut symbol_built = vec![0usize; plans.len()];
     let mut fallback_attempts = 0usize;
-    let mut symbol_cap_hit = false;
     if options.granularity.symbol {
         let max_rounds = plans
             .iter()
@@ -462,11 +460,9 @@ pub(crate) fn detect_with_options(
                 };
                 if units.len() >= MAX_DUPLICATION_UNITS {
                     reasons.insert(DuplicationTruncationReason::UnitCap);
-                    symbol_cap_hit = true;
                     break 'rounds;
                 }
                 symbol_attempted[plan_index] += 1;
-                seeds_attempted += 1;
                 if let Some(unit) = build_unit(
                     plan.path,
                     &plan.lines,
@@ -483,18 +479,14 @@ pub(crate) fn detect_with_options(
             }
         }
         for (plan_index, plan) in plans.iter().enumerate() {
-            if symbol_cap_hit {
-                break;
-            }
             if symbol_built[plan_index] == 0
                 && let Some(seed) = &plan.fallback
             {
                 if units.len() >= MAX_DUPLICATION_UNITS {
                     reasons.insert(DuplicationTruncationReason::UnitCap);
-                    symbol_cap_hit = true;
                     break;
                 }
-                seeds_attempted += 1;
+                fallback_attempts += 1;
                 if let Some(unit) = build_unit(
                     plan.path,
                     &plan.lines,
@@ -522,7 +514,6 @@ pub(crate) fn detect_with_options(
     let symbol_collected = units.len();
     let mut block_attempted = vec![0usize; plans.len()];
     let mut block_built = 0usize;
-    let mut block_cap_hit = false;
     if options.granularity.block {
         let max_rounds = plans
             .iter()
@@ -536,11 +527,9 @@ pub(crate) fn detect_with_options(
                 };
                 if block_built >= MAX_DUPLICATION_BLOCK_UNITS {
                     reasons.insert(DuplicationTruncationReason::BlockCap);
-                    block_cap_hit = true;
                     break 'brounds;
                 }
                 block_attempted[plan_index] += 1;
-                seeds_attempted += 1;
                 if let Some(unit) = build_unit(
                     plan.path,
                     &plan.lines,
@@ -557,7 +546,6 @@ pub(crate) fn detect_with_options(
             }
         }
     }
-    let _ = block_cap_hit;
     let block_unattempted = block_seeds_total.saturating_sub(block_attempted.iter().sum::<usize>());
     let block_affected = plans
         .iter()
