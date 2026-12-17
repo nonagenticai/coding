@@ -1,16 +1,22 @@
 <script lang="ts">
+	import { invalidateAll } from '$app/navigation';
 	import Card from '$lib/ui/Card.svelte';
 	import Kpi from '$lib/ui/Kpi.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
 	import Unavailable from '$lib/ui/Unavailable.svelte';
 	import { formatBytes } from '$lib/helpers';
 	import { fmt } from '$lib/format';
-	import { getProjectStats } from '$lib/api/client';
 	import { ApiError } from '$lib/api/errors';
 	import type { ProjectMeta, ProjectStatsResponse, RepoStats } from '$lib/api/types';
 	import type { NormalizedArchitecture } from '$lib/projects/architecture';
-	import { fetchProjectArchitecture } from '$lib/projects/graph-api';
+	import type { ProjectInsightsData } from '$lib/insights/model';
 	import ArchitecturePanel from '$lib/projects/architecture-panel.svelte';
+	import AnalysesSection from '$lib/insights/analyses-section.svelte';
+	import ValidationSection from '$lib/insights/validation-section.svelte';
+	import SecuritySection from '$lib/insights/security-section.svelte';
+	import ContractsSection from '$lib/insights/contracts-section.svelte';
+	import TestingSection from '$lib/insights/testing-section.svelte';
+	import AnnotationsSection from '$lib/insights/annotations-section.svelte';
 	import { errorMessage, projectPath, projectRepos } from '$lib/projects/model';
 	import {
 		formatDensity,
@@ -29,24 +35,21 @@
 		statsError: string | null;
 		architecture: NormalizedArchitecture | null;
 		architectureError: string | null;
+		insights?: ProjectInsightsData | null;
 	}
 	let { data }: { data: Data } = $props();
 
-	let local = $state<{
-		stats: ProjectStatsResponse | null;
-		statsError: string | null;
-		architecture: NormalizedArchitecture | null;
-		architectureError: string | null;
-	} | null>(null);
 	let refreshing = $state(false);
 	let refreshError = $state<string | null>(null);
 
-	const stats = $derived(local ? local.stats : data.stats);
-	const statsError = $derived(local ? local.statsError : data.statsError);
-	const architecture = $derived(local ? local.architecture : data.architecture);
-	const architectureError = $derived(local ? local.architectureError : data.architectureError);
+	const stats = $derived(data.stats);
+	const statsError = $derived(data.statsError);
+	const architecture = $derived(data.architecture);
+	const architectureError = $derived(data.architectureError);
 	const repos = $derived(projectRepos(data.project));
 	const graphHref = $derived(projectPath(data.project.id, 'graph'));
+	const actionsHref = $derived(projectPath(data.project.id, 'actions'));
+	const insightRows = $derived(data.insights?.rows ?? []);
 	const combined = $derived(stats?.combined ?? null);
 	const errors = $derived(projectErrors(stats));
 	const languages = $derived(languageRows(combined));
@@ -91,19 +94,10 @@
 		refreshing = true;
 		refreshError = null;
 		try {
-			const [nextStats, nextArchitecture] = await Promise.all([
-				getProjectStats(data.project.id),
-				fetchProjectArchitecture(data.project.id),
-			]);
-			local = {
-				stats: nextStats,
-				statsError: null,
-				architecture: nextArchitecture,
-				architectureError: null,
-			};
+			await invalidateAll();
 		} catch (err) {
 			if (err instanceof ApiError && err.status === 401) return;
-			refreshError = errorMessage(err, 'Could not refresh statistics or architecture.');
+			refreshError = errorMessage(err, 'Could not refresh statistics, architecture or insights.');
 		} finally {
 			refreshing = false;
 		}
@@ -377,41 +371,14 @@
 		{repos}
 		onRefresh={() => void refresh()}
 	/>
-
-	<section class="stack" aria-label="Planned insight sections">
-		<h2 class="section-title">Later backend waves</h2>
-		<div class="grid g2">
-			<Card title="Analyses" sub="Module cycles, coupling, routes, dead code and boundary rules.">
-				<Callout kind="info" title="Coming in the next wave">
-					Project-level analyses are not returned by POST /api/projects/graph yet: the request accepts
-					analysis names (cycles, coupling, routes, dead_code, boundaries) but the project response carries no
-					analyses field. No analysis results are shown here.
-					<span class="block"><a href={graphHref}>Open the graph &amp; architecture tabs</a></span>
-				</Callout>
-			</Card>
-			<Card title="Validation" sub="Rule and policy validation summaries.">
-				<Callout kind="info" title="Coming in the next wave">
-					Project-level validation endpoints are not available on this service yet.
-				</Callout>
-			</Card>
-			<Card title="Security" sub="Findings, secrets and dependency-risk summaries.">
-				<Callout kind="info" title="Coming in the next wave">
-					Project-level security summaries are not available on this service yet.
-				</Callout>
-			</Card>
-			<Card title="Contracts" sub="API contract checks and compatibility results.">
-				<Callout kind="info" title="Coming in the next wave">
-					Project-level contract results are not available on this service yet.
-				</Callout>
-			</Card>
-			<Card title="Testing &amp; quality" sub="Test discovery, coverage and quality summaries.">
-				<Callout kind="info" title="Coming in the next wave">
-					Project-level testing and quality summaries are not available on this service yet.
-				</Callout>
-			</Card>
-		</div>
-	</section>
 {/if}
+
+<AnalysesSection rows={insightRows} {actionsHref} />
+<ValidationSection rows={insightRows} {actionsHref} />
+<SecuritySection rows={insightRows} {actionsHref} />
+<ContractsSection rows={insightRows} {actionsHref} />
+<TestingSection rows={insightRows} {actionsHref} />
+<AnnotationsSection rows={insightRows} {actionsHref} />
 
 <style>
 	.tools-row {
@@ -436,14 +403,5 @@
 	}
 	.kind-row {
 		grid-template-columns: minmax(100px, 160px) minmax(0, 1fr) auto;
-	}
-	.section-title {
-		margin: 0;
-		font: 600 17px/1.25 var(--cond);
-		letter-spacing: 0.01em;
-	}
-	.block {
-		display: block;
-		margin-top: 4px;
 	}
 </style>
