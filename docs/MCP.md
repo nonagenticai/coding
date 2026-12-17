@@ -25,7 +25,9 @@ cargo build --release --bin coding
 | `CODING_TENANT` | Sent as `X-Tenant-Id`; default `local`. |
 | `CODING_TOKEN` | Optional licence bearer sent as `Authorization: Bearer …`. Never written to the journal or logs. |
 | `CODING_MCP_JOURNAL` | Optional journal path. Default `$XDG_STATE_HOME/coding-mcp/journal.ndjson`, then `$HOME/.local/state/coding-mcp/journal.ndjson`. |
-| `CODING_MCP_POLL_MS` | Optional status poll interval for `job_wait`/run helpers, clamped 10..=5000 ms; default 500 ms. |
+| `CODING_MCP_POLL_MS` | Optional status poll interval for `job_wait`/run helpers, clamped 10..=5000 ms; default 500 ms. Also advertised as `pollIntervalMs` for MCP tasks. |
+| `CODING_MCP_TASKS` | Optional. Truthy (case-insensitive `1`, `true`, `yes` or `on`) enables the SEP-2663 MCP tasks extension; default off. |
+| `CODING_MCP_TASK_TTL_MS` | Optional task TTL in milliseconds, clamped 60 000..=31 536 000 000; default `604800000` (7 days). Advertised as `ttlMs`; expiry is keyed on terminal `finished_at + ttlMs`. |
 
 ## Journal
 
@@ -38,7 +40,9 @@ It records only:
 - workspace aliases (`alias` → workspace id) and the current workspace;
 - known workspace revisions;
 - submitted job ids with kind, workspace id and recorded revision;
-- idempotency keys and the action they came from.
+- idempotency keys and the action they came from;
+- tenant-scoped task records `{task_id, tenant, tool, created_at, ttl_ms, snapshot?}` for
+  task-augmented calls (no tokens or file/repo content).
 
 It never writes repository file content, tool arguments with file text, or `CODING_TOKEN`.
 
@@ -154,6 +158,9 @@ are `test` only, `race` is Go `test` only, `list_tests` and `test_filter` refuse
 a supporting runner plan; `options` remains an arbitrary object pass-through too). `run_report`
 and `run_upgrade` do not run a gate or test plan, so those option keys are refused with
 `invalid_argument` rather than silently ignored.
+`job_wait`, `job_status`, `job_events` and `job_cancel` are the compatibility polling path for
+clients that do not negotiate MCP tasks (see [MCP tasks](#mcp-tasks-sep-2663) below); they stay
+supported.
 `job_wait` returns a terminal job; a job still queued/running at the deadline is returned with
 `wait_timed_out: true`. `job_submit` accepts every job kind the coding service accepts,
 including `command` (bounded allowlisted argv), `github` (PR feedback loop) and the
@@ -200,6 +207,144 @@ returned as `conflict_revision` with no retry.
   overlay-only (add/modify, no deletions).
 - `create_repo` submits `kind: repo_create` with `input.repo_create {repo, private?,
   description?}`, then waits bounded to 45 s.
+
+## MCP tasks (SEP-2663)
+
+With `CODING_MCP_TASKS` enabled, `coding-mcp` exposes job-backed tools through the MCP **tasks**
+extension SEP-2663 (`io.modelcontextprotocol/tasks`, protocol version `2026-07-28`), so a client
+gets a task handle immediately instead of holding a 45 s `tools/call` open and polling job tools.
+
+### Negotiation
+
+- `2026-07-28` is added to the served protocol versions (latest); `initialize` echoes a supported
+  requested version, else the latest.
+- The extension is advertised as
+  `capabilities.extensions["io.modelcontextprotocol/tasks"] = {}` only when `CODING_MCP_TASKS` is
+  on **and** the client declared the extension in `initialize.params.capabilities.extensions`.
+  Otherwise the `extensions` key is absent and capabilities are identical to earlier releases.
+- A session is task-capable only when the flag is on, the client declared the extension, and the
+  negotiated version is `2026-07-28`. Clients negotiating older versions see no change.
+
+### Which tools return tasks
+
+Only these tools are task-augmentable; `tools/list` marks them
+`execution: {"taskSupport": "optional"}`:
+
+- `job_submit`;
+- all `run_*` helpers: `run_check`, `run_test`, `run_lint`, `run_build`, `run_format`,
+  `run_lock`, `run_evaluate`, `run_scan`, `run_analyze`, `run_upgrade`, `run_report`,
+  `run_parity`;
+- `deliver`, `create_repo` and `job_apply_files`.
+
+Every other tool stays synchronous and carries no `execution` key.
+
+### `tools/call` in task mode
+
+A call returns a task when the session is task-capable, the tool is task-augmentable, and the job
+is still non-terminal after the submit/first status check — unless a task record already exists
+for that job (an idempotent retry), in which case the same task handle is returned even when the
+job is terminal:
+
+- `job_submit` returns the handle immediately after the `POST /api/jobs` 202 (no status poll).
+- `run_*`, `deliver` and `create_repo` submit the job and perform **one** status check; if no
+  task record exists and the job is already terminal inside that sync window, the normal
+  synchronous `CallToolResult` is returned.
+- `job_apply_files` does not submit: it checks the existing job once; a recorded `job_apply_files`
+  task returns the same task handle (terminal or not). A record owned by another tool (such as a
+  `run_*` task for the same job) is never reused and no second record is written: the call follows
+  the synchronous `job_apply_files` flow instead. With no record, non-terminal returns a task
+  handle and terminal performs today's apply.
+- Task-mode argument validation applies the same key checks and errors as the synchronous path
+  before anything is submitted or a task is returned (including malformed `wait_seconds`).
+- Optional `params.task: {"ttl"?: number}` is accepted and clamped to `60000..=31536000000` ms
+  (default `CODING_MCP_TASK_TTL_MS`).
+
+The result is a flattened `CreateTaskResult`:
+
+```json
+{ "resultType": "task", "taskId": "<job uuid>", "status": "working",
+  "createdAt": "2026-12-17T10:00:00Z", "lastUpdatedAt": "2026-12-17T10:00:00Z",
+  "ttlMs": 604800000, "pollIntervalMs": 2000 }
+```
+
+`taskId` is the coding job id; `statusMessage` is included only when non-empty. Calls without task
+negotiation, calls to non-augmentable tools, and synchronous calls return the ordinary
+`CallToolResult` byte-for-byte as before (no `resultType` is added). A repeated identical task
+call that resolves to the same live or succeeded job returns the same `taskId` and writes no
+second record; after a failed job the service creates a new job, so the retry is a new task.
+
+### `tasks/get`
+
+Params `{"taskId": "<uuid>"}`. The response is always `resultType: "complete"` with a flattened
+task:
+
+```json
+{ "resultType": "complete", "taskId": "...", "status": "working" | "completed" | "cancelled",
+  "statusMessage": "...", "createdAt": "...", "lastUpdatedAt": "...",
+  "ttlMs": 604800000, "pollIntervalMs": 2000,
+  "result": { "content": [], "structuredContent": {}, "isError": false } }
+```
+
+- `result` is embedded **only** when `status` is `completed`, and is the exact `CallToolResult` a
+  synchronous call would have produced (success or tool error, same error class/details).
+- Status mapping:
+
+| job status | task status | result |
+|---|---|---|
+| `queued`, `running` | `working` | none |
+| `succeeded` | `completed` | normal tool result |
+| `failed`, `unsupported`, `timed_out` | `completed` | tool error result (`isError: true`) |
+| `cancelled` | `cancelled` | none |
+
+- `createdAt` is the job's `timings.queued_at`; `lastUpdatedAt` is the max of `queued_at`,
+  `started_at`, `finished_at` and the adapter record's `created_at`; timestamps are ISO-8601 UTC
+  `YYYY-MM-DDTHH:MM:SSZ`.
+- `ttlMs` is the task's recorded TTL: `CODING_MCP_TASK_TTL_MS` unless the creating call supplied
+  a (clamped) `params.task.ttl`; `pollIntervalMs` is `CODING_MCP_POLL_MS`.
+- `statusMessage` carries the job error message when present, or `"cancel requested"` when the
+  job view reports `cancel_requested` and the job is non-terminal; otherwise omitted.
+
+### `tasks/cancel`
+
+Params `{"taskId": "<uuid>"}`. Calls `POST /api/jobs/cancel {"id": taskId}` with the adapter's
+tenant and token and acknowledges `{"resultType": "complete"}`. Cancellation is **cooperative**:
+the task keeps reading `working` until the worker converges the job to `cancelled`. The call is
+idempotent, and cancelling a terminal task still acknowledges.
+
+### Unsupported methods and errors
+
+`tasks/list`, `tasks/result` and `tasks/update` are not supported (coding jobs have no
+`input_required` state); they return `-32601` with the method name as the message.
+
+| case | response |
+|---|---|
+| task flag off (`tasks/get`, `tasks/cancel`), or `tasks/list` / `tasks/result` / `tasks/update` | `-32601`, message = method name |
+| tasks on, but the session did not declare the extension, or declared it while negotiating an older protocol version (no extension advertised) | `-32021` `"Missing required client capability"`, `data.requiredCapabilities.extensions["io.modelcontextprotocol/tasks"] = {}` |
+| unknown, malformed, other-tenant or expired task, or missing journal task record | `-32602` `"task not found"` |
+
+### TTL and journal records
+
+- `ttlMs` is advertised from task creation, but actual expiry is keyed on terminal
+  `finished_at + ttlMs`; **working tasks never expire**. After expiry, `tasks/get` and
+  `tasks/cancel` answer `-32602` task not found while the underlying HTTP job remains queryable.
+- Every task lookup requires the tenant-scoped journal task record
+  `{task_id, tenant, tool, created_at, ttl_ms, snapshot?}`. An absent record is `-32602`
+  `task not found`; the adapter never guesses a verdict from a bare job id. For composed tools
+  (`run_*`, `deliver`, `job_apply_files`) the record carries the tool name and the small snapshot
+  needed to rebuild the synchronous result (for `job_apply_files`, the recorded
+  workspace/revision snapshot; stale-snapshot behaviour is preserved).
+- Task state is a projection over the durable coding job row (`taskId` = job id); the adapter
+  keeps no second task store.
+
+### Compatibility and service-side additions
+
+- `job_wait`, `job_status`, `job_events` and `job_cancel` are kept for clients without tasks and
+  deprecated in documentation only; `job_submit`, `run_*`, `deliver` and `create_repo` are
+  unchanged for synchronous callers; the HTTP jobs API is backward-compatible for API users:
+  existing fields/routes unchanged; additive fields are `cancel_requested` and event `at`.
+- The coding service job view gains `cancel_requested`; job events record `queued`, `started`,
+  `finished`, `failed` and `cancelled` with an `at` timestamp; worker-side cancellation converges
+  for `github` and the five intelligence kinds as well as Pod kinds.
 
 ## Error classes
 
@@ -273,7 +418,9 @@ not edit them. The owner applies the two entries below.
 
 ## Verification
 
-`tests/mcp_adapter.rs` starts a mock coding HTTP server (no Postgres, no cluster) and drives
-`coding-mcp` over stdin/stdout plus `coding mcp-hook`, covering every `@verify=L11.*` scenario in
-issue #85, the local `source_upload`/`workspace_open` flow and cwd confinement escape refusals,
-and the `deliver` `root`/`prune` contract.
+`tests/mcp_adapter.rs` and `tests/mcp_tasks.rs` start a mock coding HTTP server (no Postgres, no
+cluster) and drive `coding-mcp` over stdin/stdout plus `coding mcp-hook`, covering every
+`@verify=L11.*` scenario in issue #85, the local `source_upload`/`workspace_open` flow and cwd
+confinement escape refusals, the `deliver` `root`/`prune` contract, and MCP task negotiation,
+task-augmented calls, `tasks/get`, `tasks/cancel`, concurrency, TTL/expiry and journal task
+records.

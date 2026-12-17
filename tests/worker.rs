@@ -587,6 +587,103 @@ async fn cancel_stops_worker_side_job() {
     db.finish().await;
 }
 
+/// MCPT.9: every worker-side kind (github + intelligence) converges a cancel request to
+/// cancelled, the job view reports `cancel_requested`, and lifecycle events carry timestamps.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one cancel journey for every worker-side kind.
+async fn cancel_stops_every_worker_side_kind() {
+    let db = TestDb::new().await;
+    let started = Arc::new(AtomicU64::new(0));
+    let started_flag = Arc::clone(&started);
+    let executor: Box<JobExecutor> = Box::new(move |_claim: JobClaim| -> ExecutorFuture {
+        let flag = Arc::clone(&started_flag);
+        Box::pin(async move {
+            flag.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<Result<Value, JobError>>().await
+        })
+    });
+    let (handle, stop) = spawn_worker(&db.pool, "w-side-cancel-kinds", fast_settings(), executor);
+    let kinds = [
+        JobKind::GithubOp,
+        JobKind::Github,
+        JobKind::RepoTree,
+        JobKind::RepoFile,
+        JobKind::RepoCreate,
+        JobKind::Graph,
+        JobKind::Diagram,
+        JobKind::Architecture,
+        JobKind::Traceability,
+        JobKind::Impact,
+    ];
+    for kind in kinds {
+        let baseline = started.load(Ordering::SeqCst);
+        let job = store::create_job(
+            &db.pool,
+            TENANT,
+            kind,
+            None,
+            &json!({}),
+            None,
+            60,
+            "test-hash",
+        )
+        .await
+        .expect("enqueue worker-side job");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let row = job_summary(&db.pool, std::slice::from_ref(&job.id)).await;
+            if row.contains("running") && started.load(Ordering::SeqCst) > baseline {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the worker never started {kind:?}: {row}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let requested = store::cancel_job(&db.pool, TENANT, &job.id)
+            .await
+            .expect("cancel the running job");
+        assert_eq!(requested.status, JobStatus::Running, "{kind:?}");
+        assert!(
+            requested.cancel_requested,
+            "cancel_requested not reported for {kind:?}"
+        );
+        wait_terminal(
+            &db.pool,
+            std::slice::from_ref(&job.id),
+            Duration::from_secs(15),
+        )
+        .await;
+        let row: (String, Option<Value>) =
+            sqlx::query_as("SELECT status, result FROM jobs WHERE id = $1::uuid")
+                .bind(&job.id)
+                .fetch_one(&db.pool)
+                .await
+                .expect("read cancelled job");
+        assert_eq!(row.0, "cancelled", "{kind:?}");
+        assert!(row.1.is_none(), "a cancelled job has no result: {kind:?}");
+        let events: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT kind, at IS NOT NULL FROM job_events WHERE job_id = $1::uuid ORDER BY seq",
+        )
+        .bind(&job.id)
+        .fetch_all(&db.pool)
+        .await
+        .expect("read job events");
+        for expected in ["queued", "started", "cancelled"] {
+            assert!(
+                events
+                    .iter()
+                    .any(|(event_kind, has_at)| event_kind.as_str() == expected && *has_at),
+                "{kind:?}: missing timestamped {expected} event in {events:?}"
+            );
+        }
+    }
+    let _ = stop.send(());
+    handle.await.expect("worker task").expect("worker loop");
+    db.finish().await;
+}
+
 /// The single end-to-end proof that a cancel deletes the Pod of the job it runs: the real sandbox
 /// executor talks to the fake Kubernetes API, the worker loop runs against a real Postgres row,
 /// and the DELETE the sandbox issues is what this test reads. Replaces the composition argument

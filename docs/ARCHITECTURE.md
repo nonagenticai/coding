@@ -14,8 +14,15 @@ One Rust crate, three faces:
 The stdio MCP adapter (`src/mcp/`, `src/bin/coding_mcp.rs`, documented in `docs/MCP.md`) is an
 HTTP client only: it maps workspace, file, job, run, `job_apply_files`, `deliver` and
 `create_repo` tools onto the existing static-POST routes, keeps an append-only fsynced/locked
-journal for aliases, revisions, job ids and idempotency keys, and never stores repository
-content or the tenant token. It does not add routes and is not a service dependency.
+journal for aliases, revisions, job ids, idempotency keys and tenant-scoped task records
+(`{task_id, tenant, tool, created_at, ttl_ms, snapshot?}`, no tokens or content), and never
+stores repository content or the tenant token. Stdio requests are handled concurrently (one tokio
+task per request) with a single serialized stdout writer, so `ping`, `tasks/get` and
+`tasks/cancel` are answered while a tool call is in flight. With `CODING_MCP_TASKS` enabled it
+implements the SEP-2663 `io.modelcontextprotocol/tasks` extension (protocol `2026-07-28`): task
+state is a projection over the durable job rows (`taskId` = job id), and the journal task record
+supplies the tool name and snapshot needed to rebuild the synchronous `CallToolResult`. It does
+not add routes and is not a service dependency.
 
 ## Job lifecycle
 
@@ -39,9 +46,11 @@ content or the tenant token. It does not add routes and is not a service depende
    A Pod that succeeded without a result line is `runner_failed` — never an invented pass.
 
 State is always readable at `GET /api/jobs/{id}`, `POST /api/jobs/status`, `POST /api/jobs/list`,
-and the event log at `GET /api/jobs/{id}/events`; `POST /api/jobs/{id}/cancel` deletes the Pod
-and marks the job, and a worker-side kind (no Pod) has its future dropped within one 200 ms
-cancel poll.
+and the event log at `GET /api/jobs/{id}/events`; job events record `queued`, `started`,
+`finished`, `failed` and `cancelled` with an `at` timestamp, and the job view reports
+`cancel_requested`. `POST /api/jobs/{id}/cancel` deletes the Pod and marks the job, and a
+worker-side kind (no Pod, including `github` and the five intelligence kinds) converges its
+cancellation within one 200 ms cancel poll.
 
 ## Contracts
 

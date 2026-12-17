@@ -345,6 +345,8 @@ pub struct EventsQuery {
 pub struct JobEvent {
     pub seq: i64,
     pub kind: String,
+    /// When the event was recorded, as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub at: String,
     pub payload: serde_json::Value,
 }
 
@@ -387,11 +389,16 @@ pub async fn job_events(
     // Tenant-scope first: an unknown job is 404, never an empty page.
     let _ = store::get_job(&state.pool, tenant.as_str(), &id).await?;
     let rows = store::events_since(&state.pool, tenant.as_str(), &id, query.after, 500).await?;
-    let next = rows.last().map_or(query.after, |(seq, _, _)| *seq);
+    let next = rows.last().map_or(query.after, |(seq, _, _, _)| *seq);
     Ok(Json(JobEventPage {
         events: rows
             .into_iter()
-            .map(|(seq, kind, payload)| JobEvent { seq, kind, payload })
+            .map(|(seq, kind, at, payload)| JobEvent {
+                seq,
+                kind,
+                at,
+                payload,
+            })
             .collect(),
         next,
     }))
@@ -572,11 +579,16 @@ pub async fn job_events_by_id(
         i64::from(limit),
     )
     .await?;
-    let next = rows.last().map_or(req.after, |(seq, _, _)| *seq);
+    let next = rows.last().map_or(req.after, |(seq, _, _, _)| *seq);
     Ok(Json(JobEventPage {
         events: rows
             .into_iter()
-            .map(|(seq, kind, payload)| JobEvent { seq, kind, payload })
+            .map(|(seq, kind, at, payload)| JobEvent {
+                seq,
+                kind,
+                at,
+                payload,
+            })
             .collect(),
         next,
     }))
@@ -785,4 +797,23 @@ pub async fn job_files(
         next,
         total: usize::try_from(total).unwrap_or(usize::MAX),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::JobEvent;
+
+    #[test]
+    fn job_event_wire_carries_its_timestamp() {
+        let wire = serde_json::to_value(JobEvent {
+            seq: 1,
+            kind: "started".to_owned(),
+            at: "2026-12-17T10:00:00Z".to_owned(),
+            payload: serde_json::json!({}),
+        })
+        .expect("serializes");
+        assert_eq!(wire["seq"], 1);
+        assert_eq!(wire["kind"], "started");
+        assert_eq!(wire["at"], "2026-12-17T10:00:00Z");
+    }
 }

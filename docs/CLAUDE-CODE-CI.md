@@ -183,6 +183,11 @@ secrets on the `claude` step only; `coding-mcp` only reads `CODING_TOKEN`.
 
 A job still running past the helper's 45 s wait is polled with `job_wait` / `job_status`.
 
+The `coding-mcp` binary supports MCP tasks (SEP-2663, protocol `2026-07-28`) when
+`CODING_MCP_TASKS=1` is set in its environment: job-backed tools return a task handle and a
+modern client that declares `io.modelcontextprotocol/tasks` can rely on `tasks/get` instead of
+polling `job_wait`/`job_status`. No workflow change is required here.
+
 ## 4. Installing the binaries outside the workflow
 
 `scripts/install-client.sh [DEST]` installs `coding` and `coding-mcp` from a pinned commit:

@@ -3460,6 +3460,10 @@ pub struct Job {
     pub id: String,
     pub kind: JobKind,
     pub status: JobStatus,
+    /// A cancellation was asked for while the job was running; the worker confirms it by moving
+    /// the job to `cancelled`.
+    #[serde(default)]
+    pub cancel_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5609,6 +5613,38 @@ mod tests {
             .validate(JobKind::Evaluate)
             .is_ok()
         );
+    }
+
+    #[test]
+    fn job_wire_view_always_reports_cancel_requested() {
+        let job = Job {
+            id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            kind: JobKind::Test,
+            status: JobStatus::Running,
+            cancel_requested: true,
+            workspace_id: None,
+            result: None,
+            error: None,
+            timings: Timings {
+                queued_at: "2026-12-17T10:00:00Z".to_owned(),
+                started_at: None,
+                finished_at: None,
+                duration_ms: None,
+            },
+        };
+        let wire = serde_json::to_value(&job).expect("serializes");
+        assert_eq!(wire["cancel_requested"], serde_json::json!(true));
+        // A body written before the field existed still decodes, as not requested.
+        let mut legacy = wire.clone();
+        assert!(
+            legacy
+                .as_object_mut()
+                .expect("object")
+                .remove("cancel_requested")
+                .is_some()
+        );
+        let decoded: Job = serde_json::from_value(legacy).expect("legacy body decodes");
+        assert!(!decoded.cancel_requested);
     }
 
     #[test]
