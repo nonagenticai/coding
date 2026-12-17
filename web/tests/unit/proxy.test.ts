@@ -7,8 +7,14 @@ import {
 	proxy,
 	type ProxyEvent,
 } from '../../src/lib/server/proxy';
-import { sealIdToken, sealSession, type CookieJar, type SessionInput } from '../../src/lib/server/session';
-import { ID_COOKIE, SESSION_COOKIE } from '../../src/lib/session';
+import {
+	sealIdToken,
+	sealSession,
+	splitSessionCookie,
+	type CookieJar,
+	type SessionInput,
+} from '../../src/lib/server/session';
+import { ID_COOKIE, sessionChunkCookieName } from '../../src/lib/session';
 import { errorEnvelope } from '../../src/lib/helpers';
 
 const UPSTREAM = (process.env.CODING_UPSTREAM || 'https://api.nonagentic.ai/coding').replace(/\/+$/, '');
@@ -39,12 +45,19 @@ function makeJar(initial: Record<string, string> = {}) {
 	const del = vi.fn((name: string) => {
 		store.delete(name);
 	});
+	const getAll = vi.fn(() => [...store.entries()].map(([name, value]) => ({ name, value })));
 	const jar: CookieJar = {
 		get: (name: string) => store.get(name),
 		set,
 		delete: del,
+		getAll,
 	} as unknown as CookieJar;
 	return { jar, store, set, delete: del };
+}
+
+/** Seed a cookie jar with the ordered chunk cookies for a sealed session envelope. */
+function seedSession(sealed: string): Record<string, string> {
+	return Object.fromEntries(splitSessionCookie(sealed).map((c) => [c.name, c.value]));
 }
 
 function makeEvent(
@@ -66,7 +79,7 @@ function makeEvent(
 	const request = new Request(url, init);
 	const initial: Record<string, string> = {};
 	const cookie = opts.cookie === undefined ? seal() : opts.cookie;
-	if (cookie !== null && cookie !== undefined) initial[SESSION_COOKIE] = cookie;
+	if (cookie !== null && cookie !== undefined) Object.assign(initial, seedSession(cookie));
 	if (opts.idCookie) initial[ID_COOKIE] = opts.idCookie;
 	const jar = makeJar(initial);
 	const event = {
@@ -231,8 +244,8 @@ describe('proxy auth and refresh handling', () => {
 			string,
 			Record<string, unknown>,
 		];
-		expect(name).toBe(SESSION_COOKIE);
-		expect(value.startsWith('v2.')).toBe(true);
+		expect(name).toBe(sessionChunkCookieName(0));
+		expect(value).toMatch(/^0\.1\.v2\./);
 		expect(options).toMatchObject({ httpOnly: true, sameSite: 'lax', path: '/' });
 	});
 
@@ -246,7 +259,10 @@ describe('proxy auth and refresh handling', () => {
 		expect(res.status).toBe(401);
 		expect(await res.json()).toEqual(errorEnvelope('unauthorized', 'Sign in to continue'));
 		expect(routing.upstreamCalls).toBe(0);
-		expect(jar.delete).toHaveBeenCalledWith(SESSION_COOKIE, expect.objectContaining({ path: '/' }));
+		expect(jar.delete).toHaveBeenCalledWith(
+			sessionChunkCookieName(0),
+			expect.objectContaining({ path: '/' }),
+		);
 		expect(jar.delete).toHaveBeenCalledWith(ID_COOKIE, expect.objectContaining({ path: '/' }));
 	});
 
@@ -325,7 +341,10 @@ describe('proxy auth and refresh handling', () => {
 		expect(await res.json()).toEqual(errorEnvelope('unauthorized', 'Sign in to continue'));
 		expect(routing.upstreamCalls).toBe(1);
 		expect(routing.tokenCalls).toBe(1);
-		expect(jar.delete).toHaveBeenCalledWith(SESSION_COOKIE, expect.objectContaining({ path: '/' }));
+		expect(jar.delete).toHaveBeenCalledWith(
+			sessionChunkCookieName(0),
+			expect.objectContaining({ path: '/' }),
+		);
 		expect(jar.delete).toHaveBeenCalledWith(ID_COOKIE, expect.objectContaining({ path: '/' }));
 	});
 
@@ -339,7 +358,10 @@ describe('proxy auth and refresh handling', () => {
 		expect(await res.json()).toEqual(errorEnvelope('unauthorized', 'Sign in to continue'));
 		expect(routing.upstreamCalls).toBe(2);
 		expect(routing.tokenCalls).toBe(1);
-		expect(jar.delete).toHaveBeenCalledWith(SESSION_COOKIE, expect.objectContaining({ path: '/' }));
+		expect(jar.delete).toHaveBeenCalledWith(
+			sessionChunkCookieName(0),
+			expect.objectContaining({ path: '/' }),
+		);
 	});
 
 	it('returns 503 without clearing the cookie when a forced refresh is unavailable', async () => {
@@ -663,7 +685,7 @@ describe('pageUpstream', () => {
 					? jsonResponse(401, errorEnvelope('unauthorized', 'token expired'))
 					: jsonResponse(200, { jobs: [] }),
 		});
-		const jar = makeJar({ [SESSION_COOKIE]: seal() });
+		const jar = makeJar(seedSession(seal()));
 		const result = await pageUpstream(
 			jar.jar,
 			new URL('https://web.test/jobs'),
@@ -685,7 +707,7 @@ describe('pageUpstream', () => {
 		] as const) {
 			const body = errorEnvelope(code, 'denied');
 			const routing = routingFetch({ upstream: () => jsonResponse(status, body) });
-			const jar = makeJar({ [SESSION_COOKIE]: seal() });
+			const jar = makeJar(seedSession(seal()));
 			const result = await pageUpstream(
 				jar.jar,
 				new URL('https://web.test/jobs'),
@@ -704,7 +726,7 @@ describe('pageUpstream', () => {
 			upstream: () => jsonResponse(401, errorEnvelope('unauthorized', 'still rejected')),
 		});
 		const jar = makeJar({
-			[SESSION_COOKIE]: seal(),
+			...seedSession(seal()),
 			[ID_COOKIE]: sealIdToken('id-1'),
 		});
 		let caught: unknown;
@@ -722,7 +744,10 @@ describe('pageUpstream', () => {
 		expect(caught).toMatchObject({ status: 303, location: '/login?next=%2Fjobs%3Fkind%3Dlint' });
 		expect(routing.upstreamCalls).toBe(2);
 		expect(routing.tokenCalls).toBe(1);
-		expect(jar.delete).toHaveBeenCalledWith(SESSION_COOKIE, expect.objectContaining({ path: '/' }));
+		expect(jar.delete).toHaveBeenCalledWith(
+			sessionChunkCookieName(0),
+			expect.objectContaining({ path: '/' }),
+		);
 		expect(jar.delete).toHaveBeenCalledWith(ID_COOKIE, expect.objectContaining({ path: '/' }));
 	});
 
