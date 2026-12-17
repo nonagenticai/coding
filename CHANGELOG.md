@@ -19,6 +19,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `analyze` gains the `duplication` family (`analysis:duplication`): deterministic, bounded
+  exact/normalized/near clone detection over tree-sitter function/container units and
+  normalized-token shingles (Rust, Python, JavaScript, TypeScript, Go, C/C++, Java, C#), with
+  excluded generated/snapshot/locale/minified paths, per-cluster locations/symbols/token/line size
+  and similarity, true cluster counts, and a deduplicated line-based duplicated-line estimate.
 - `input.options.test_filter` restricts a `test`/`check` run to matching tests (a nextest filter
   expression on the Rust test step, a pytest `-k` expression on the Python one) and skips Rust
   doctests when set; gated on the runner image's `CODING_RUNNER_TEST_FILTER` flag.

@@ -138,9 +138,9 @@ cancellation within one 200 ms cancel poll.
   `java`, `csharp`, `coverage`, `list_tests`, `race`). Those flags describe this build's runner
   plans, not the worker's `CODING_RUNNER_*` environment gates.
 - `input.analyze.families`: which static-analysis families an `analyze` job runs — a bounded list
-  of `structure`, `complexity`, `dependency`, `quality` and `hunts`; omitted/empty means every
-  family applicable to the tree's detected ecosystem. Only `analyze` may set it; unknown, repeated
-  or non-`analyze` use is `400 invalid_job_input`.
+  of `structure`, `complexity`, `duplication`, `dependency`, `quality` and `hunts`; omitted/empty
+  means every family applicable to the tree's detected ecosystem. Only `analyze` may set it;
+  unknown, repeated or non-`analyze` use is `400 invalid_job_input`.
 - `input.intelligence`: closed options for the five code-intelligence batch kinds, only those
   kinds may set it. Shared scope fields `path_prefix`, `include`, `exclude`, `languages` (same
   semantics as the workspace intelligence routes) and per-kind fields: `analyses` (only `graph`;
@@ -333,6 +333,12 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     Tree-sitter parses Rust, Python, JS/TS/TSX, Go, C/C++, Java and C#.
   - `complexity` — per-function cyclomatic complexity and line span from the same tree-sitter
     parse, bounded top-N (`complexity`).
+  - `duplication` — deterministic, bounded exact/normalized/near clone clusters over
+    function/container units from the tree-sitter outline plus normalized-token shingles for
+    symbol-less files (`duplication` with `files`, `loc`, `clusters`, `duplicated_lines`,
+    `truncated` and bounded `items[]` of `{kind, language, tokens, lines, similarity,
+    locations[{path, start_line, end_line, symbol?}]}`). Generated, snapshot, locale/i18n and
+    minified/declaration files are excluded; unsupported ecosystems report `unsupported`.
   - `dependency` — bounded recursive lockfile/manifest inventory (`dependencies`, `items[]` with
     `{name, version?, kind, path}`) covering uv/poetry/Pipenv/conda, npm/yarn/pnpm/bun, Cargo,
     Go, Maven/Gradle, NuGet, composer and Bundler, with per-manifest paths.
@@ -343,10 +349,10 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
   - `hunts` — clippy security lints (Rust), ruff `--select S` (Python), semgrep with the pinned
     community ruleset for the other semgrep languages (JavaScript/TypeScript, Go, Java, Ruby, PHP,
     C#, C/C++). A missing ruleset is `unsupported`, naming the ecosystem.
-  A family an ecosystem cannot run (C/C++ quality/dependency; Ruby/PHP structure/complexity;
-  Java/C# dependency inventory; HTML/shell) is never in the default set and answers `unsupported`
-  with a reason when requested. An HTML-only or shell-only tree with no default family is
-  `unsupported`, naming what was detected.
+  A family an ecosystem cannot run (C/C++ quality/dependency; Ruby/PHP structure/complexity/
+  duplication; HTML/shell) is never in the default set and answers `unsupported` with a reason
+  when requested. An HTML-only or shell-only tree with no default family is `unsupported`, naming
+  what was detected.
 - Findings live on the check and the family report (`findings {count, truncated, items}`); each
   item carries the rule (`id`), message (`title`), file/target path (`path`, relative to the tree
   root) and `line` when the tool reports one. Finding, report and inventory lists are bounded, and
@@ -674,7 +680,7 @@ than silently downgrading to the primary identity.
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |
 | `runner/` | the in-Pod executor: materialise, plans, throwaway PG/Redis, result |
 | `runner/security.rs` | `scan`/`analyze`: tree detection, scanner argv, JSON parsers, bounded findings |
-| `runner/analysis.rs` | `analyze` families: structure, complexity, dependency, quality, hunts |
+| `runner/analysis.rs` | `analyze` families: structure, complexity, duplication, dependency, quality, hunts |
 | `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns` and `image_scan` reports |
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
 | `runner/command.rs` | the `command` kind: compiled-in allowlist, direct-argv execution, output caps, changed files |

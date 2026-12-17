@@ -219,14 +219,16 @@ run.
 tree's manifest (cargo-audit for `Cargo.lock`, pip-audit for Python, `trivy fs` for any other
 known lockfile) and, when the tree carries IaC files, an `iac` check (`trivy config`).
 `kind: analyze` selects families with `input.analyze.families` (`structure`, `complexity`,
-`dependency`, `quality`, `hunts`; omitted/empty = all applicable to the detected ecosystem).
-`result.analysis[]` reports each family as `ran`, `failed` or `unsupported` with a reason:
-`structure` (files/symbols/LOC), `complexity` (bounded top-N per-function metrics), `dependency`
-(lockfile/manifest inventory), `quality` (clippy, ruff, eslint, `go vet`) and `hunts` (clippy
-security lints, ruff `S`, semgrep community rules). Findings are on both the check and family
-report (`file`/target `path`, `line`, rule `id`, message `title`); a green job means the analyzer
-ran, not that the tree is clean. A missing analyzer binary/ruleset or an unsupported ecosystem
-family reports `unsupported` with the reason — never a silent empty result.
+`duplication`, `dependency`, `quality`, `hunts`; omitted/empty = all applicable to the detected
+ecosystem). `result.analysis[]` reports each family as `ran`, `failed` or `unsupported` with a
+reason: `structure` (files/symbols/LOC), `complexity` (bounded top-N per-function metrics),
+`duplication` (bounded deterministic exact/normalized/near clusters with locations, token/line
+size, similarity and deduplicated duplicated-line estimate), `dependency` (lockfile/manifest
+inventory), `quality` (clippy, ruff, eslint, `go vet`) and `hunts` (clippy security lints, ruff
+`S`, semgrep community rules). Findings are on both the check and family report (`file`/target
+`path`, `line`, rule `id`, message `title`); a green job means the analyzer ran, not that the
+tree is clean. A missing analyzer binary/ruleset or an unsupported ecosystem family reports
+`unsupported` with the reason — never a silent empty result.
 
 `POST /api/workspaces/symbols` outlines Rust, Python, JS/TS, Go, C/C++, Java and C# definitions
 and imports with aggregate caps across files; an unsupported file language is named in
