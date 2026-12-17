@@ -2176,11 +2176,11 @@ async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
 
     // The fetched bytes are exact: a payload with non-alphabetical key order is returned
     // byte-for-byte (no Value round-trip) and its sha256 matches the manifest sha256.
-    let raw: &[u8] = br#"{"z":"last","format":"coding.duplication/3","a":[1,2,3]}"#;
+    let raw: &[u8] = br#"{"z":"last","format":"coding.duplication/4","a":[1,2,3]}"#;
     let raw_sha = coding::workspace::sha256_hex(raw);
     let raw_upload = serde_json::json!({
         "kind": "duplication_report",
-        "format": "coding.duplication/3",
+        "format": "coding.duplication/4",
         "encoding": "gzip+json",
         "sha256": raw_sha,
         "data": coding::runner::mutate::encode_gzip_base64(raw),

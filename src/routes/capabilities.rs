@@ -43,6 +43,9 @@ pub struct RunnerCapabilities {
     /// Whether the runner understands the additive `input.analyze.scope` and
     /// `input.analyze.duplication` request fields (worker env `CODING_RUNNER_ANALYZE_OPTIONS`).
     pub analyze_options: bool,
+    /// Whether the runner understands AST statement-block duplication
+    /// (`input.analyze.duplication.granularity` and block thresholds).
+    pub analyze_blocks: bool,
     pub crate_map: bool,
     pub dependency_upgrade: bool,
     pub sbom: bool,
@@ -365,6 +368,7 @@ const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
     scan: true,
     analyze: true,
     analyze_options: true,
+    analyze_blocks: true,
     crate_map: true,
     dependency_upgrade: true,
     sbom: true,
@@ -394,6 +398,7 @@ const SCHEMAS: &[&str] = &[
     "coding.impact/1",
     "coding.duplication/2",
     "coding.duplication/3",
+    "coding.duplication/4",
 ];
 
 /// Ecosystems with tree-sitter parsing for structure, complexity and duplication.
@@ -509,6 +514,18 @@ const DUPLICATION_THRESHOLDS: &[LimitCapability] = &[
         value: 6_500,
         unit: "basis_points",
         description: "Minimum full shingle-set Jaccard similarity for a near cluster (65%; at least half the smaller shingle set must be shared).",
+    },
+    LimitCapability {
+        name: "block_min_tokens",
+        value: 30,
+        unit: "tokens",
+        description: "Default minimum normalized token count for an AST statement-block unit (granularity block/both).",
+    },
+    LimitCapability {
+        name: "block_min_lines",
+        value: 3,
+        unit: "lines",
+        description: "Default minimum line span for an AST statement-block unit (granularity block/both).",
     },
 ];
 

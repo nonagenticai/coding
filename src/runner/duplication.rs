@@ -33,8 +33,11 @@ use crate::runner::result::{
 use crate::symbols;
 
 pub(crate) const MAX_DUPLICATION_UNITS: usize = 5_000;
+pub(crate) const MAX_DUPLICATION_BLOCK_UNITS: usize = 5_000;
+pub(crate) const MAX_BLOCK_SEEDS_PER_FILE: usize = 256;
 pub(crate) const MAX_DUPLICATION_SHINGLES: usize = 500_000;
 pub(crate) const MAX_NEAR_CANDIDATES: usize = 256;
+pub(crate) const MAX_NEAR_CANDIDATE_SCAN: usize = 4_096;
 pub(crate) const MAX_UNIT_TOKENS_FOR_SHINGLES: usize = 8_000;
 pub(crate) const SHINGLE_TOKENS: usize = 4;
 pub(crate) const WINNOW_WINDOW: usize = 4;
@@ -73,7 +76,23 @@ impl Default for KindSelection {
     }
 }
 
-/// Detection thresholds, kind selection and exclusions for one duplication run.
+/// Which unit granularities are collected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GranularitySelection {
+    pub(crate) symbol: bool,
+    pub(crate) block: bool,
+}
+
+impl Default for GranularitySelection {
+    fn default() -> Self {
+        Self {
+            symbol: true,
+            block: false,
+        }
+    }
+}
+
+/// Detection thresholds, kind selection, granularity and exclusions for one duplication run.
 #[derive(Debug, Clone)]
 pub(crate) struct DetectOptions {
     pub(crate) min_tokens: u32,
@@ -81,6 +100,9 @@ pub(crate) struct DetectOptions {
     pub(crate) min_similarity_bp: u16,
     pub(crate) kinds: KindSelection,
     pub(crate) exclusions: ExclusionRules,
+    pub(crate) granularity: GranularitySelection,
+    pub(crate) block_min_tokens: u32,
+    pub(crate) block_min_lines: u32,
 }
 
 impl Default for DetectOptions {
@@ -91,6 +113,9 @@ impl Default for DetectOptions {
             min_similarity_bp: NEAR_THRESHOLD_BP,
             kinds: KindSelection::default(),
             exclusions: ExclusionRules::build(true, &[]).unwrap_or_else(|_| ExclusionRules::none()),
+            granularity: GranularitySelection::default(),
+            block_min_tokens: 30,
+            block_min_lines: 3,
         }
     }
 }
@@ -101,6 +126,18 @@ pub(crate) struct EngineCounters {
     pub(crate) shingles_dropped: u64,
     pub(crate) symbols_truncated_files: u64,
     pub(crate) near_candidate_saturated_seeds: u64,
+    /// Files whose block candidate list hit the per-file block seed cap.
+    pub(crate) block_truncated_files: u64,
+    /// Files with block seeds not attempted because the block budget was exhausted.
+    pub(crate) block_budget_affected_files: u64,
+    /// Symbol/block seeds not attempted because a budget was exhausted.
+    pub(crate) seeds_unattempted: u64,
+    /// Files with symbol seeds not attempted because the symbol budget was exhausted.
+    pub(crate) symbol_budget_affected_files: u64,
+    /// Symbol seeds not attempted because the symbol budget was exhausted.
+    pub(crate) symbol_unattempted: u64,
+    /// Block seeds not attempted because the block budget was exhausted.
+    pub(crate) block_unattempted: u64,
 }
 
 /// Unit extraction accounting.
@@ -108,10 +145,14 @@ pub(crate) struct EngineCounters {
 pub(crate) struct UnitAccounting {
     pub(crate) cap: usize,
     pub(crate) collected: usize,
+    pub(crate) block_cap: usize,
+    pub(crate) block_collected: usize,
     pub(crate) files_parsed: u64,
     pub(crate) files_unit_skipped: u64,
     pub(crate) loc_parsed: u64,
     pub(crate) loc_unit_skipped: u64,
+    pub(crate) seeds_total: u64,
+    pub(crate) seeds_unattempted: u64,
 }
 
 /// Per-kind totals computed from retained clusters.
@@ -251,10 +292,14 @@ fn duplicate_unit_stats(units: &UnitAccounting) -> DuplicationUnitStats {
     DuplicationUnitStats {
         cap: units.cap,
         collected: units.collected,
+        block_cap: units.block_cap,
+        block_collected: units.block_collected,
         files_parsed: units.files_parsed,
         files_unit_skipped: units.files_unit_skipped,
         loc_parsed: units.loc_parsed,
         loc_unit_skipped: units.loc_unit_skipped,
+        seeds_total: units.seeds_total,
+        seeds_unattempted: units.seeds_unattempted,
     }
 }
 
@@ -306,8 +351,19 @@ pub(crate) fn project_inline_items(
 
 /// Detect duplicate units with explicit thresholds, kinds and exclusions; returns every
 /// retained cluster (full membership) and counts for the complete artifact and the report.
+struct FilePlan<'a> {
+    path: &'a str,
+    language: CodeLanguage,
+    lines: Vec<&'a str>,
+    symbol_seeds: Vec<Seed>,
+    block_seeds: Vec<Seed>,
+    fallback: Option<Seed>,
+}
+
+/// Detect duplicate units with explicit thresholds, kinds, granularity and exclusions; returns
+/// every retained cluster (full membership) and counts for the complete artifact and the report.
 #[must_use]
-#[allow(clippy::too_many_lines)] // reason: one bounded walk, unit collection, clustering and outcome pass.
+#[allow(clippy::too_many_lines)] // reason: one bounded walk, fair unit collection, clustering and outcome pass.
 pub(crate) fn detect_with_options(
     files: &[InputFile],
     options: &DetectOptions,
@@ -319,15 +375,10 @@ pub(crate) fn detect_with_options(
     }
     let mut sorted_files: Vec<&InputFile> = files.iter().collect();
     sorted_files.sort_by(|left, right| left.path.cmp(&right.path));
-    let mut units: Vec<Unit> = Vec::new();
+    let mut counters = EngineCounters::default();
     let mut files_analyzed: u64 = 0;
     let mut loc: u64 = 0;
-    let mut shingle_budget: usize = 0;
-    let mut counters = EngineCounters::default();
-    let mut unit_accounting = UnitAccounting {
-        cap: MAX_DUPLICATION_UNITS,
-        ..UnitAccounting::default()
-    };
+    let mut plans: Vec<FilePlan> = Vec::new();
     for file in sorted_files {
         let Some(language) = CodeLanguage::from_path(&file.path) else {
             continue;
@@ -339,68 +390,192 @@ pub(crate) fn detect_with_options(
         let file_lines = u64::try_from(lines.len()).unwrap_or(u64::MAX);
         files_analyzed = files_analyzed.saturating_add(1);
         loc = loc.saturating_add(file_lines);
-        if units.len() >= MAX_DUPLICATION_UNITS {
-            reasons.insert(DuplicationTruncationReason::UnitCap);
-            unit_accounting.files_unit_skipped =
-                unit_accounting.files_unit_skipped.saturating_add(1);
-            unit_accounting.loc_unit_skipped =
-                unit_accounting.loc_unit_skipped.saturating_add(file_lines);
-            continue;
-        }
-        unit_accounting.files_parsed = unit_accounting.files_parsed.saturating_add(1);
-        unit_accounting.loc_parsed = unit_accounting.loc_parsed.saturating_add(file_lines);
-        let mut outline = symbols::Outline::default();
-        symbols::parse_file(&file.path, &file.text, &mut outline);
-        if outline.truncated {
-            reasons.insert(DuplicationTruncationReason::SymbolsCap);
-            counters.symbols_truncated_files = counters.symbols_truncated_files.saturating_add(1);
-        }
-        let metrics =
-            symbols::function_metrics(&file.path, &file.text, symbols::MAX_SYMBOLS_PER_FILE);
-        if metrics.len() > symbols::MAX_SYMBOLS_PER_FILE {
-            reasons.insert(DuplicationTruncationReason::SymbolsCap);
-            counters.symbols_truncated_files = counters.symbols_truncated_files.saturating_add(1);
-        }
-        let seeds = file_seeds(&outline, &metrics);
-        let mut collected = 0usize;
-        for seed in &seeds {
-            if units.len() >= MAX_DUPLICATION_UNITS {
-                reasons.insert(DuplicationTruncationReason::UnitCap);
-                break;
+        let mut symbol_seeds = Vec::new();
+        let mut fallback = None;
+        if options.granularity.symbol {
+            let mut outline = symbols::Outline::default();
+            symbols::parse_file(&file.path, &file.text, &mut outline);
+            if outline.truncated {
+                reasons.insert(DuplicationTruncationReason::SymbolsCap);
+                counters.symbols_truncated_files =
+                    counters.symbols_truncated_files.saturating_add(1);
             }
-            if let Some(unit) = build_unit(
-                &file.path,
-                &lines,
-                language,
-                seed,
-                options,
-                &mut reasons,
-                &mut counters,
-                &mut shingle_budget,
-            ) {
-                units.push(unit);
-                collected += 1;
+            let metrics =
+                symbols::function_metrics(&file.path, &file.text, symbols::MAX_SYMBOLS_PER_FILE);
+            if metrics.len() > symbols::MAX_SYMBOLS_PER_FILE {
+                reasons.insert(DuplicationTruncationReason::SymbolsCap);
+                counters.symbols_truncated_files =
+                    counters.symbols_truncated_files.saturating_add(1);
+            }
+            symbol_seeds = file_seeds(&outline, &metrics);
+            fallback = fallback_seed(&lines, UnitScope::File);
+        }
+        let mut block_seeds = Vec::new();
+        if options.granularity.block {
+            let (blocks, truncated) =
+                symbols::statement_blocks(&file.path, &file.text, MAX_BLOCK_SEEDS_PER_FILE);
+            if truncated {
+                reasons.insert(DuplicationTruncationReason::BlockCap);
+                counters.block_truncated_files = counters.block_truncated_files.saturating_add(1);
+            }
+            for block in blocks {
+                if block.start_line == 0 || block.end_line < block.start_line {
+                    continue;
+                }
+                block_seeds.push(Seed {
+                    start_line: block.start_line,
+                    end_line: block.end_line,
+                    symbol: block.enclosing_symbol,
+                    scope: UnitScope::Block,
+                });
             }
         }
-        if collected == 0
-            && units.len() < MAX_DUPLICATION_UNITS
-            && let Some(seed) = fallback_seed(&lines)
-            && let Some(unit) = build_unit(
-                &file.path,
-                &lines,
-                language,
-                &seed,
-                options,
-                &mut reasons,
-                &mut counters,
-                &mut shingle_budget,
-            )
-        {
-            units.push(unit);
+        plans.push(FilePlan {
+            path: file.path.as_str(),
+            language,
+            lines,
+            symbol_seeds,
+            block_seeds,
+            fallback,
+        });
+    }
+    let mut units: Vec<Unit> = Vec::new();
+    let mut shingle_budget: usize = 0;
+    let symbol_seeds_total: usize = plans.iter().map(|plan| plan.symbol_seeds.len()).sum();
+    let fallback_seeds_total = plans.iter().filter(|plan| plan.fallback.is_some()).count();
+    let block_seeds_total: usize = plans.iter().map(|plan| plan.block_seeds.len()).sum();
+    let mut symbol_attempted = vec![0usize; plans.len()];
+    let mut symbol_built = vec![0usize; plans.len()];
+    let mut fallback_attempts = 0usize;
+    if options.granularity.symbol {
+        let max_rounds = plans
+            .iter()
+            .map(|plan| plan.symbol_seeds.len())
+            .max()
+            .unwrap_or(0);
+        'rounds: for round in 0..max_rounds {
+            for (plan_index, plan) in plans.iter().enumerate() {
+                let Some(seed) = plan.symbol_seeds.get(round) else {
+                    continue;
+                };
+                if units.len() >= MAX_DUPLICATION_UNITS {
+                    reasons.insert(DuplicationTruncationReason::UnitCap);
+                    break 'rounds;
+                }
+                symbol_attempted[plan_index] += 1;
+                if let Some(unit) = build_unit(
+                    plan.path,
+                    &plan.lines,
+                    plan.language,
+                    seed,
+                    options,
+                    &mut reasons,
+                    &mut counters,
+                    &mut shingle_budget,
+                ) {
+                    units.push(unit);
+                    symbol_built[plan_index] += 1;
+                }
+            }
+        }
+        for (plan_index, plan) in plans.iter().enumerate() {
+            if symbol_built[plan_index] == 0
+                && let Some(seed) = &plan.fallback
+            {
+                if units.len() >= MAX_DUPLICATION_UNITS {
+                    reasons.insert(DuplicationTruncationReason::UnitCap);
+                    break;
+                }
+                fallback_attempts += 1;
+                if let Some(unit) = build_unit(
+                    plan.path,
+                    &plan.lines,
+                    plan.language,
+                    seed,
+                    options,
+                    &mut reasons,
+                    &mut counters,
+                    &mut shingle_budget,
+                ) {
+                    units.push(unit);
+                    symbol_built[plan_index] += 1;
+                }
+            }
         }
     }
-    unit_accounting.collected = units.len();
+    let symbol_unattempted = (symbol_seeds_total + fallback_seeds_total)
+        .saturating_sub(symbol_attempted.iter().sum::<usize>() + fallback_attempts);
+    let symbol_affected = plans
+        .iter()
+        .enumerate()
+        .filter(|(index, plan)| symbol_attempted[*index] < plan.symbol_seeds.len())
+        .count();
+    counters.symbol_budget_affected_files = u64::try_from(symbol_affected).unwrap_or(u64::MAX);
+    let symbol_collected = units.len();
+    let mut block_attempted = vec![0usize; plans.len()];
+    let mut block_built = 0usize;
+    if options.granularity.block {
+        let max_rounds = plans
+            .iter()
+            .map(|plan| plan.block_seeds.len())
+            .max()
+            .unwrap_or(0);
+        'brounds: for round in 0..max_rounds {
+            for (plan_index, plan) in plans.iter().enumerate() {
+                let Some(seed) = plan.block_seeds.get(round) else {
+                    continue;
+                };
+                if block_built >= MAX_DUPLICATION_BLOCK_UNITS {
+                    reasons.insert(DuplicationTruncationReason::BlockCap);
+                    break 'brounds;
+                }
+                block_attempted[plan_index] += 1;
+                if let Some(unit) = build_unit(
+                    plan.path,
+                    &plan.lines,
+                    plan.language,
+                    seed,
+                    options,
+                    &mut reasons,
+                    &mut counters,
+                    &mut shingle_budget,
+                ) {
+                    units.push(unit);
+                    block_built += 1;
+                }
+            }
+        }
+    }
+    let block_unattempted = block_seeds_total.saturating_sub(block_attempted.iter().sum::<usize>());
+    let block_affected = plans
+        .iter()
+        .enumerate()
+        .filter(|(index, plan)| block_attempted[*index] < plan.block_seeds.len())
+        .count();
+    counters.block_budget_affected_files = u64::try_from(block_affected).unwrap_or(u64::MAX);
+    let seeds_total = symbol_seeds_total + fallback_seeds_total + block_seeds_total;
+    let seeds_unattempted = symbol_unattempted.saturating_add(block_unattempted);
+    counters.seeds_unattempted = u64::try_from(seeds_unattempted).unwrap_or(u64::MAX);
+    counters.symbol_unattempted = u64::try_from(symbol_unattempted).unwrap_or(u64::MAX);
+    counters.block_unattempted = u64::try_from(block_unattempted).unwrap_or(u64::MAX);
+    let unit_accounting = UnitAccounting {
+        cap: MAX_DUPLICATION_UNITS,
+        collected: symbol_collected,
+        block_cap: if options.granularity.block {
+            MAX_DUPLICATION_BLOCK_UNITS
+        } else {
+            0
+        },
+        block_collected: block_built,
+        files_parsed: u64::try_from(plans.len()).unwrap_or(u64::MAX),
+        files_unit_skipped: 0,
+        loc_parsed: loc,
+        loc_unit_skipped: 0,
+        seeds_total: u64::try_from(seeds_total).unwrap_or(u64::MAX),
+        seeds_unattempted: u64::try_from(seeds_unattempted).unwrap_or(u64::MAX),
+    };
     let mut clusters = cluster_units(&units, options, &mut reasons, &mut counters);
+    clusters = prune_contained_block_clusters(clusters, &units);
     let total_clusters = clusters.len();
     if clusters.len() > MAX_DUPLICATION_ENGINE_CLUSTERS {
         reasons.insert(DuplicationTruncationReason::ClusterCap);
@@ -443,6 +618,7 @@ pub(crate) fn detect_with_options(
             lines: cluster.lines,
             similarity: cluster.similarity,
             similarity_metric: cluster.kind.similarity_metric().to_owned(),
+            granularity: cluster.scope.name().to_owned(),
             locations_total: locations_len,
             locations_omitted: 0,
             locations,
@@ -465,6 +641,51 @@ pub(crate) fn detect_with_options(
         counters,
         reasons,
     }
+}
+
+/// Drop block clusters whose every member span is contained in a retained symbol/file cluster or
+/// in an earlier (higher-priority, larger) block cluster's spans. Removes sliding-window
+/// duplicates and blocks already covered by a whole-function clone.
+fn prune_contained_block_clusters(clusters: Vec<Cluster>, units: &[Unit]) -> Vec<Cluster> {
+    let member_spans = |cluster: &Cluster| -> Vec<(&str, u32, u32)> {
+        cluster
+            .members
+            .iter()
+            .map(|&index| {
+                let unit = &units[index];
+                (unit.path.as_str(), unit.start_line, unit.end_line)
+            })
+            .collect()
+    };
+    let covers = |inner: &[(&str, u32, u32)], outer: &[(&str, u32, u32)]| -> bool {
+        inner.iter().all(|(path, start, end)| {
+            outer.iter().any(|(outer_path, outer_start, outer_end)| {
+                *outer_path == *path && *outer_start <= *start && *outer_end >= *end
+            })
+        })
+    };
+    let mut kept: Vec<Cluster> = Vec::new();
+    let mut blocks: Vec<Cluster> = Vec::new();
+    let mut symbol_spans: Vec<(&str, u32, u32)> = Vec::new();
+    for cluster in clusters {
+        if cluster.scope == UnitScope::Block {
+            blocks.push(cluster);
+        } else {
+            symbol_spans.extend(member_spans(&cluster));
+            kept.push(cluster);
+        }
+    }
+    let mut kept_block_spans: Vec<(&str, u32, u32)> = Vec::new();
+    for block in blocks {
+        let spans = member_spans(&block);
+        if covers(&spans, &symbol_spans) || covers(&spans, &kept_block_spans) {
+            continue;
+        }
+        kept_block_spans.extend(spans);
+        kept.push(block);
+    }
+    sort_clusters(&mut kept, units);
+    kept
 }
 
 /// Source languages the duplication family parses and tokenizes.
@@ -556,7 +777,10 @@ fn cluster_fingerprint(
     units: &[Unit],
     members: &[usize],
 ) -> String {
-    let mut canonical = format!("{}|{}", kind.as_str(), language.name());
+    let scope = units
+        .get(members.first().copied().unwrap_or(0))
+        .map_or("symbol", |unit| unit.scope.name());
+    let mut canonical = format!("{}|{}|{}", kind.as_str(), language.name(), scope);
     for &index in members {
         let unit = &units[index];
         canonical.push('|');
@@ -572,14 +796,34 @@ fn cluster_fingerprint(
     hash.chars().take(16).collect()
 }
 
+/// Unit granularity; clusters only group units of the same scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum UnitScope {
+    Symbol,
+    File,
+    Block,
+}
+
+impl UnitScope {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Symbol => "symbol",
+            Self::File => "file",
+            Self::Block => "block",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Seed {
     start_line: u32,
     end_line: u32,
     symbol: Option<String>,
+    scope: UnitScope,
 }
 
 struct Unit {
+    scope: UnitScope,
     path: String,
     start_line: u32,
     end_line: u32,
@@ -595,6 +839,7 @@ struct Unit {
 
 struct Cluster {
     kind: DuplicationKind,
+    scope: UnitScope,
     language: CodeLanguage,
     tokens: u32,
     lines: u32,
@@ -620,6 +865,7 @@ fn file_seeds(outline: &symbols::Outline, metrics: &[symbols::FunctionMetric]) -
             start_line: metric.start_line,
             end_line: metric.end_line,
             symbol,
+            scope: UnitScope::Symbol,
         });
     }
     let mut containers: Vec<Seed> = Vec::new();
@@ -640,6 +886,7 @@ fn file_seeds(outline: &symbols::Outline, metrics: &[symbols::FunctionMetric]) -
             start_line: symbol.start_line,
             end_line: symbol.end_line,
             symbol: Some(symbol.name.clone()),
+            scope: UnitScope::Symbol,
         });
     }
     containers.sort_by(|left, right| {
@@ -681,7 +928,7 @@ fn is_container_kind(kind: &str) -> bool {
     )
 }
 
-fn fallback_seed(lines: &[&str]) -> Option<Seed> {
+fn fallback_seed(lines: &[&str], scope: UnitScope) -> Option<Seed> {
     let mut first: Option<u32> = None;
     let mut last: u32 = 0;
     for (index, line) in lines.iter().enumerate() {
@@ -699,6 +946,7 @@ fn fallback_seed(lines: &[&str]) -> Option<Seed> {
         start_line,
         end_line: last,
         symbol: None,
+        scope,
     })
 }
 
@@ -746,7 +994,12 @@ fn build_unit(
         shingles: raw_shingles,
     } = tokenize(&unit_text, language);
     // Both thresholds must hold: token count and line count are an explicit conjunction.
-    if !meaningful || tokens < options.min_tokens || lines_count < options.min_lines {
+    // Block units use their own thresholds so a repo's symbol minLines does not hide short blocks.
+    let (min_tokens, min_lines) = match seed.scope {
+        UnitScope::Block => (options.block_min_tokens, options.block_min_lines),
+        UnitScope::Symbol | UnitScope::File => (options.min_tokens, options.min_lines),
+    };
+    if !meaningful || tokens < min_tokens || lines_count < min_lines {
         return None;
     }
     let exact_hash = exact_content_hash(&unit_text);
@@ -766,6 +1019,7 @@ fn build_unit(
         *shingle_budget += shingles.len();
     }
     Some(Unit {
+        scope: seed.scope,
         path: path.to_owned(),
         start_line: seed.start_line,
         end_line: seed.end_line,
@@ -1613,15 +1867,15 @@ fn cluster_units(
 }
 
 fn exact_clusters(units: &[Unit], assigned: &mut [bool]) -> Vec<Cluster> {
-    let mut groups: BTreeMap<(CodeLanguage, u64), Vec<usize>> = BTreeMap::new();
+    let mut groups: BTreeMap<(UnitScope, CodeLanguage, u64), Vec<usize>> = BTreeMap::new();
     for (index, unit) in units.iter().enumerate() {
         groups
-            .entry((unit.language, unit.exact_hash))
+            .entry((unit.scope, unit.language, unit.exact_hash))
             .or_default()
             .push(index);
     }
     let mut clusters = Vec::new();
-    for ((language, _), members) in groups {
+    for ((scope, language, _), members) in groups {
         if members.len() < 2 {
             continue;
         }
@@ -1630,6 +1884,7 @@ fn exact_clusters(units: &[Unit], assigned: &mut [bool]) -> Vec<Cluster> {
         }
         clusters.push(make_cluster(
             DuplicationKind::Exact,
+            scope,
             language,
             members,
             units,
@@ -1640,18 +1895,18 @@ fn exact_clusters(units: &[Unit], assigned: &mut [bool]) -> Vec<Cluster> {
 }
 
 fn normalized_clusters(units: &[Unit], assigned: &mut [bool]) -> Vec<Cluster> {
-    let mut groups: BTreeMap<(CodeLanguage, u64, u32), Vec<usize>> = BTreeMap::new();
+    let mut groups: BTreeMap<(UnitScope, CodeLanguage, u64, u32), Vec<usize>> = BTreeMap::new();
     for (index, unit) in units.iter().enumerate() {
         if assigned[index] {
             continue;
         }
         groups
-            .entry((unit.language, unit.normalized_hash, unit.tokens))
+            .entry((unit.scope, unit.language, unit.normalized_hash, unit.tokens))
             .or_default()
             .push(index);
     }
     let mut clusters = Vec::new();
-    for ((language, _, _), members) in groups {
+    for ((scope, language, _, _), members) in groups {
         if members.len() < 2 {
             continue;
         }
@@ -1660,6 +1915,7 @@ fn normalized_clusters(units: &[Unit], assigned: &mut [bool]) -> Vec<Cluster> {
         }
         clusters.push(make_cluster(
             DuplicationKind::Normalized,
+            scope,
             language,
             members,
             units,
@@ -1676,14 +1932,14 @@ fn near_clusters(
     reasons: &mut BTreeSet<DuplicationTruncationReason>,
     counters: &mut EngineCounters,
 ) -> Vec<Cluster> {
-    let mut index_map: BTreeMap<(CodeLanguage, u64), Vec<usize>> = BTreeMap::new();
+    let mut index_map: BTreeMap<(UnitScope, CodeLanguage, u64), Vec<usize>> = BTreeMap::new();
     for (unit_index, unit) in units.iter().enumerate() {
         if assigned[unit_index] || unit.index_keys.is_empty() || unit.shingles.is_empty() {
             continue;
         }
         for &key in &unit.index_keys {
             index_map
-                .entry((unit.language, key))
+                .entry((unit.scope, unit.language, key))
                 .or_default()
                 .push(unit_index);
         }
@@ -1723,6 +1979,7 @@ fn near_clusters(
         }
         clusters.push(make_cluster(
             DuplicationKind::Near,
+            seed.scope,
             seed.language,
             members,
             units,
@@ -1736,31 +1993,36 @@ fn near_clusters(
 fn near_candidates(
     seed_index: usize,
     seed: &Unit,
-    index_map: &BTreeMap<(CodeLanguage, u64), Vec<usize>>,
+    index_map: &BTreeMap<(UnitScope, CodeLanguage, u64), Vec<usize>>,
     units: &[Unit],
     assigned: &[bool],
     min_similarity_bp: u16,
     reasons: &mut BTreeSet<DuplicationTruncationReason>,
     counters: &mut EngineCounters,
 ) -> Vec<(usize, u16)> {
-    let mut candidate_indices: BTreeSet<usize> = BTreeSet::new();
+    // Rank candidates by how many index keys they share with the seed across all keys, so a
+    // common boilerplate shingle cannot fill the 256 cap before the true partner is seen.
+    let mut candidate_hits: BTreeMap<usize, usize> = BTreeMap::new();
     let mut saturated = false;
     'collect: for &key in &seed.index_keys {
-        let Some(bucket) = index_map.get(&(seed.language, key)) else {
+        let Some(bucket) = index_map.get(&(seed.scope, seed.language, key)) else {
             continue;
         };
         for &candidate in bucket {
             if candidate == seed_index || assigned[candidate] {
                 continue;
             }
-            if !candidate_indices.contains(&candidate) {
-                if candidate_indices.len() >= MAX_NEAR_CANDIDATES {
-                    saturated = true;
-                    break 'collect;
-                }
-                candidate_indices.insert(candidate);
+            *candidate_hits.entry(candidate).or_insert(0) += 1;
+            if candidate_hits.len() >= MAX_NEAR_CANDIDATE_SCAN {
+                saturated = true;
+                break 'collect;
             }
         }
+    }
+    let mut ranked: Vec<(usize, usize)> = candidate_hits.into_iter().collect();
+    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    if ranked.len() > MAX_NEAR_CANDIDATES {
+        saturated = true;
     }
     if saturated {
         reasons.insert(DuplicationTruncationReason::NearCandidateCap);
@@ -1768,9 +2030,9 @@ fn near_candidates(
             counters.near_candidate_saturated_seeds.saturating_add(1);
     }
     let mut matches = Vec::new();
-    for candidate in candidate_indices {
+    for (candidate, _) in ranked.into_iter().take(MAX_NEAR_CANDIDATES) {
         let other = &units[candidate];
-        if other.language != seed.language {
+        if other.language != seed.language || other.scope != seed.scope {
             continue;
         }
         let shared = intersection_size(&seed.shingles, &other.shingles);
@@ -1830,6 +2092,7 @@ fn similarity_basis_points(shared: usize, union: usize) -> u16 {
 
 fn make_cluster(
     kind: DuplicationKind,
+    scope: UnitScope,
     language: CodeLanguage,
     mut members: Vec<usize>,
     units: &[Unit],
@@ -1846,6 +2109,7 @@ fn make_cluster(
     }
     Cluster {
         kind,
+        scope,
         language,
         tokens,
         lines,
@@ -2353,5 +2617,99 @@ mod tests {
     fn default_near_threshold_is_six_thousand_five_hundred_bp() {
         assert_eq!(DetectOptions::default().min_similarity_bp, 6_500);
         assert_eq!(NEAR_THRESHOLD_BP, 6_500);
+        assert!(DetectOptions::default().granularity.symbol);
+        assert!(!DetectOptions::default().granularity.block);
+    }
+
+    fn block_options() -> DetectOptions {
+        DetectOptions {
+            min_tokens: 10,
+            min_lines: 2,
+            min_similarity_bp: 10_000,
+            granularity: GranularitySelection {
+                symbol: true,
+                block: true,
+            },
+            block_min_tokens: 10,
+            block_min_lines: 2,
+            ..DetectOptions::default()
+        }
+    }
+
+    #[test]
+    fn block_granularity_finds_partial_function_clone_missed_by_symbol_units() {
+        let left = "def alpha(rows, enabled):\n    if enabled:\n        count = 1\n    else:\n        count = 2\n    total = 0\n    for row in rows:\n        total += row.value\n    if total > 0:\n        total = total - 1\n    return total\n";
+        let right = "def beta(rows):\n    count = 0\n    total = 0\n    for row in rows:\n        total += row.value\n    if total > 0:\n        total = total - 1\n    return total\n";
+        let files = vec![input("a.py", left), input("b.py", right)];
+        let symbol_only = DetectOptions {
+            min_tokens: 10,
+            min_lines: 2,
+            min_similarity_bp: 10_000,
+            ..DetectOptions::default()
+        };
+        let symbols = detect_with_options(&files, &symbol_only, false);
+        assert!(
+            symbols
+                .retained
+                .iter()
+                .all(|cluster| cluster.granularity == "symbol"),
+            "{symbols:?}"
+        );
+        let blocks = detect_with_options(&files, &block_options(), false);
+        assert!(!blocks.retained.is_empty(), "{blocks:?}");
+        assert!(
+            blocks
+                .retained
+                .iter()
+                .all(|cluster| cluster.granularity == "block"),
+            "{blocks:?}"
+        );
+        let cluster = &blocks.retained[0];
+        assert_eq!(cluster.locations_total, 2);
+        assert_eq!(cluster.locations.len(), 2);
+        let paths: Vec<&str> = cluster
+            .locations
+            .iter()
+            .map(|location| location.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"a.py") && paths.contains(&"b.py"),
+            "{paths:?}"
+        );
+        assert!(blocks.units.block_collected >= 1);
+        assert!(blocks.units.seeds_total >= 2);
+    }
+
+    #[test]
+    fn block_granularity_finds_top_level_mapping_clone() {
+        let mapping =
+            "LABELS = {\n    \"a\": \"one\",\n    \"b\": \"two\",\n    \"c\": \"three\",\n}\n";
+        let files = vec![input("x.py", mapping), input("y.py", mapping)];
+        let options = DetectOptions {
+            min_similarity_bp: 10_000,
+            granularity: GranularitySelection {
+                symbol: false,
+                block: true,
+            },
+            block_min_tokens: 10,
+            block_min_lines: 2,
+            ..DetectOptions::default()
+        };
+        let outcome = detect_with_options(&files, &options, false);
+        assert_eq!(outcome.retained.len(), 1, "{outcome:?}");
+        assert_eq!(outcome.retained[0].granularity, "block");
+        assert_eq!(outcome.retained[0].kind, "exact");
+        assert_eq!(outcome.retained[0].locations_total, 2);
+        assert_eq!(outcome.retained[0].lines, 5);
+    }
+
+    #[test]
+    fn block_cluster_contained_in_symbol_cluster_is_pruned() {
+        let function = "def f(rows):\n    total = 0\n    for row in rows:\n        total += row.value\n    return total\n";
+        let files = vec![input("a.py", function), input("b.py", function)];
+        let outcome = detect_with_options(&files, &block_options(), false);
+        assert_eq!(outcome.retained.len(), 1, "{outcome:?}");
+        assert_eq!(outcome.retained[0].granularity, "symbol");
+        assert_eq!(outcome.retained[0].kind, "exact");
     }
 }

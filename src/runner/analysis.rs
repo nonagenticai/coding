@@ -28,10 +28,10 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::domain::{
-    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, DuplicationConfigMode, DuplicationKind,
-    DuplicationReportMode, canonical_analyze_language,
+    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, DuplicationConfigMode, DuplicationGranularity,
+    DuplicationKind, DuplicationReportMode, canonical_analyze_language,
 };
-use crate::runner::duplication::{self, DetectOptions, KindSelection};
+use crate::runner::duplication::{self, DetectOptions, GranularitySelection, KindSelection};
 use crate::runner::duplication_config::{self, ConfigKeyKind, ConfigLoad, ExclusionRules};
 use crate::runner::exec::{Cancellation, Stop};
 use crate::runner::result::{
@@ -1041,6 +1041,24 @@ fn resolve_duplication(dir: &Path, spec: &AnalyzeSpec) -> Result<ResolvedDuplica
         } else {
             (6_500, "default")
         };
+    let granularity = requested_options.granularity;
+    let granularity_source = if granularity == DuplicationGranularity::Symbol {
+        "default"
+    } else {
+        "request"
+    };
+    let (block_min_tokens, block_min_tokens_source) =
+        if let Some(value) = requested_options.block_min_tokens {
+            (value, "request")
+        } else {
+            (30, "default")
+        };
+    let (block_min_lines, block_min_lines_source) =
+        if let Some(value) = requested_options.block_min_lines {
+            (value, "request")
+        } else {
+            (3, "default")
+        };
     let (threshold_bp, threshold_source) = if let Some(value) = requested_options.threshold_bp {
         (Some(value), "request")
     } else if let Some(value) = load.as_ref().and_then(|load| load.threshold_bp) {
@@ -1097,6 +1115,15 @@ fn resolve_duplication(dir: &Path, spec: &AnalyzeSpec) -> Result<ResolvedDuplica
         min_similarity_source.to_owned(),
     );
     sources.insert("kinds".to_owned(), kinds_source.to_owned());
+    sources.insert("granularity".to_owned(), granularity_source.to_owned());
+    sources.insert(
+        "block_min_tokens".to_owned(),
+        block_min_tokens_source.to_owned(),
+    );
+    sources.insert(
+        "block_min_lines".to_owned(),
+        block_min_lines_source.to_owned(),
+    );
     sources.insert("threshold_bp".to_owned(), threshold_source.to_owned());
     let threshold_origin = threshold_source.to_owned();
     sources.insert("report".to_owned(), report_source.to_owned());
@@ -1112,6 +1139,9 @@ fn resolve_duplication(dir: &Path, spec: &AnalyzeSpec) -> Result<ResolvedDuplica
         min_tokens,
         min_lines,
         min_similarity_bp,
+        granularity: granularity.as_str().to_owned(),
+        block_min_tokens,
+        block_min_lines,
         threshold_bp,
         kinds: kind_names,
         use_default_excludes,
@@ -1123,6 +1153,12 @@ fn resolve_duplication(dir: &Path, spec: &AnalyzeSpec) -> Result<ResolvedDuplica
         min_similarity_bp,
         kinds: selection,
         exclusions: exclusions.clone(),
+        granularity: GranularitySelection {
+            symbol: granularity.symbol(),
+            block: granularity.block(),
+        },
+        block_min_tokens,
+        block_min_lines,
     };
     Ok(ResolvedDuplication {
         effective_scope,
@@ -1226,10 +1262,14 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
     let units = DuplicationUnitStats {
         cap: outcome.units.cap,
         collected: outcome.units.collected,
+        block_cap: outcome.units.block_cap,
+        block_collected: outcome.units.block_collected,
         files_parsed: outcome.units.files_parsed,
         files_unit_skipped: outcome.units.files_unit_skipped,
         loc_parsed: outcome.units.loc_parsed,
         loc_unit_skipped: outcome.units.loc_unit_skipped,
+        seeds_total: outcome.units.seeds_total,
+        seeds_unattempted: outcome.units.seeds_unattempted,
     };
     let denominator = if units.loc_parsed > 0 {
         units.loc_parsed
@@ -1421,8 +1461,19 @@ fn truncation_details(
                 reason: *reason,
                 cap: Some(to_u64(duplication::MAX_DUPLICATION_UNITS)),
                 retained: Some(to_u64(units.collected)),
-                omitted: None,
-                affected: Some(units.files_unit_skipped),
+                omitted: Some(counters.symbol_unattempted),
+                affected: Some(counters.symbol_budget_affected_files),
+            },
+            DuplicationTruncationReason::BlockCap => DuplicationTruncationDetail {
+                reason: *reason,
+                cap: Some(to_u64(duplication::MAX_DUPLICATION_BLOCK_UNITS)),
+                retained: Some(to_u64(units.block_collected)),
+                omitted: Some(counters.block_unattempted),
+                affected: Some(
+                    counters
+                        .block_budget_affected_files
+                        .saturating_add(counters.block_truncated_files),
+                ),
             },
             DuplicationTruncationReason::NearCandidateCap => DuplicationTruncationDetail {
                 reason: *reason,
@@ -4198,7 +4249,7 @@ mod tests {
         let artifact = family.artifact.expect("artifact");
         let payload: serde_json::Value =
             serde_json::from_slice(&artifact.bytes).expect("artifact json");
-        assert_eq!(payload["format"], "coding.duplication/3");
+        assert_eq!(payload["format"], "coding.duplication/4");
         assert_eq!(payload["complete"], true);
         assert_eq!(payload["coverage"]["complete"], true);
         assert_eq!(payload["clusters"].as_array().expect("clusters").len(), 1);
@@ -4307,8 +4358,8 @@ mod tests {
         let report = family.duplication.as_ref().expect("report");
         let artifact = family.artifact.expect("artifact");
         let payload: Value = serde_json::from_slice(&artifact.bytes).expect("payload");
-        assert_eq!(payload["format"], "coding.duplication/3");
-        assert_eq!(payload["engine"]["version"], "3.0.0");
+        assert_eq!(payload["format"], "coding.duplication/4");
+        assert_eq!(payload["engine"]["version"], "4.0.0");
         assert_eq!(payload["complete"], true);
         assert_eq!(payload["truncated"], false);
         assert_eq!(payload["duplicated_lines"], report.duplicated_lines);

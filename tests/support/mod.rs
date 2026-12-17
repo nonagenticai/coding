@@ -166,6 +166,7 @@ pub fn config(api_url: &str) -> SandboxConfig {
         scan: true,
         analyze: true,
         analyze_options: true,
+        analyze_blocks: true,
         crate_map: true,
         dependency_upgrade: true,
         sbom: true,

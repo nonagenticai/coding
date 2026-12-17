@@ -1128,6 +1128,7 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::ScanNotEnabled
         | SandboxError::AnalyzeNotEnabled
         | SandboxError::AnalyzeOptionsNotEnabled
+        | SandboxError::AnalyzeBlocksNotEnabled
         | SandboxError::CrateMapNotEnabled
         | SandboxError::DependencyUpgradeNotEnabled
         | SandboxError::SbomNotEnabled

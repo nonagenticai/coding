@@ -33,6 +33,7 @@ built for.
 | `CODING_RUNNER_MULTI_SOURCE` | worker | `1` enables `input.sources` |
 | `CODING_RUNNER_SCAN`, `CODING_RUNNER_ANALYZE` | worker | `1` enables the `scan`/`analyze` kinds |
 | `CODING_RUNNER_ANALYZE_OPTIONS` | worker | `1` enables the additive analyze request fields (`input.analyze.scope` and `input.analyze.duplication`); off by default, refused pre-Pod as `sandbox_not_configured` (`AnalyzeOptionsNotEnabled`) |
+| `CODING_RUNNER_ANALYZE_BLOCKS` | worker | `1` enables AST statement-block duplication (`input.analyze.duplication.granularity` block/both and block thresholds); off by default, refused pre-Pod as `sandbox_not_configured` (`AnalyzeBlocksNotEnabled`) |
 | `CODING_RUNNER_OPTIONS` | worker | `1` enables `input.options` |
 | `CODING_RUNNER_TEST_FILTER` | worker | `1` enables `input.options.test_filter` (nextest `-E` / pytest `-k`) |
 | `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN` | worker | each `1` enables its report kind; all off by default |
@@ -228,13 +229,14 @@ per family as `scope_applied`; filtering happens before the 1,000-file analysis 
 `path`, `ignore`, `minTokens`, `minLines`, `threshold`; never executed; entries accept `./` and
 trailing `/`; recognized but unimplemented keys such as `gitignore` are listed in
 `config.unimplemented`), `min_tokens`, `min_lines`, `min_similarity_bp` (default 6500),
-`kinds`, `threshold_bp`, `report: "inline"|"artifact"` and optional `use_default_excludes`
+`kinds`, `threshold_bp`, `report: "inline"|"artifact"`, `granularity` symbol|block|both,
+`block_min_tokens` (default 30), `block_min_lines` (default 3) and optional `use_default_excludes`
 (when unset, built-in default excludes apply for config-off and are disabled when a
 `.jscpd.json` is read so the repo `ignore` list is authoritative); request values win over repo
 config over defaults and the report records provenance. `result.analysis[]` reports each family
 as `ran`, `failed` or `unsupported` with a reason: `structure` (files/symbols/LOC), `complexity`
 (bounded top-N per-function metrics), `duplication` (deterministic exact/normalized/near
-clusters with stable `cluster_id`, `similarity_metric`, `locations_total`/`locations_omitted`,
+clusters with stable `cluster_id`, `granularity`, `similarity_metric`, `locations_total`/`locations_omitted`,
 per-location spans, `duplicated_lines`, `ratio_bp`, `removable_lines`, exact+normalized subset
 metrics, `files_with_duplicates`, `units`, `by_kind[]`, report-level `complete`, `truncated`,
 closed `truncation_reasons` plus numeric `truncation_details[]`, optional `gate`, `coverage`
@@ -250,7 +252,7 @@ carries `basis`, `kinds`, `threshold_origin`, exact-compared `passed` and
 `exact_normalized_value_bp`/`exact_normalized_passed`, `comparable_to_jscpd: false`, and
 `enforced: false`; a failing gate marks the `analysis:duplication` check `failed` with a reason
 while the job stays `succeeded`. With `report: "artifact"` the self-contained payload
-(`coding.duplication/3`; full metadata, truncation details, gate, exclusions, config and every
+(`coding.duplication/4`; `/2`/`/3` still accepted on upload; full metadata, truncation details, gate, exclusions, config and every
 retained cluster with all member locations) is uploaded by the Pod to
 `POST /api/jobs/artifacts/upload` (gzip+json, sha256 over the uncompressed JSON) and the
 inline report carries its `artifact` manifest; the tenant fetches it with
@@ -272,7 +274,8 @@ job — never an empty pass.
 
 The capabilities are flags on the worker and are raised only with the image that carries them:
 `CODING_RUNNER_SCAN`, `CODING_RUNNER_ANALYZE`, `CODING_RUNNER_ANALYZE_OPTIONS` (analyze
-scope/duplication options), `CODING_RUNNER_OPTIONS` (the `skip_doc_tests` option),
+scope/duplication options), `CODING_RUNNER_ANALYZE_BLOCKS` (AST statement-block duplication),
+`CODING_RUNNER_OPTIONS` (the `skip_doc_tests` option),
 `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`,
 `CODING_RUNNER_IMAGE_SCAN`, `CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C`,
 `CODING_RUNNER_JAVA` and `CODING_RUNNER_CSHARP`. All are off unless set. A job of a kind the image does not

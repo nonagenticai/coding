@@ -56,6 +56,10 @@ pub const ANALYZE_ENV: &str = "CODING_RUNNER_ANALYZE";
 /// analyze request fields (`input.analyze.scope` and `input.analyze.duplication`). Off unless
 /// set, same pre-Pod refusal as [`ANALYZE_ENV`].
 pub const ANALYZE_OPTIONS_ENV: &str = "CODING_RUNNER_ANALYZE_OPTIONS";
+/// `CODING_RUNNER_ANALYZE_BLOCKS`: whether the pinned runner image understands AST statement-block
+/// duplication (`input.analyze.duplication.granularity` and block thresholds). Off unless set,
+/// same pre-Pod refusal as [`ANALYZE_OPTIONS_ENV`].
+pub const ANALYZE_BLOCKS_ENV: &str = "CODING_RUNNER_ANALYZE_BLOCKS";
 /// `CODING_RUNNER_CRATE_MAP`: whether the pinned runner image implements the `crate_map` report
 /// (the compiled-in `PyPI`→crate table). Off unless set, so a worker rolled ahead of its image
 /// refuses the kind before a Pod instead of reporting it unimplemented from inside one.
@@ -256,6 +260,12 @@ pub enum SandboxError {
          {ANALYZE_OPTIONS_ENV}=1 when it does)"
     )]
     AnalyzeOptionsNotEnabled,
+    /// The job asks for AST statement-block duplication and the pinned runner image predates it.
+    #[error(
+        "this worker's runner image does not understand analyze block duplication (set \
+         {ANALYZE_BLOCKS_ENV}=1 when it does)"
+    )]
+    AnalyzeBlocksNotEnabled,
     /// The job asks for `crate_map` and the pinned runner image does not implement it.
     #[error(
         "this worker's runner image does not implement crate_map (set {CRATE_MAP_ENV}=1 when it \
@@ -407,6 +417,10 @@ pub struct SandboxConfig {
     /// Whether that image understands the additive analyze scope/duplication request fields.
     /// `false` unless `CODING_RUNNER_ANALYZE_OPTIONS` says so.
     pub analyze_options: bool,
+    /// Whether that image understands AST statement-block duplication
+    /// (`input.analyze.duplication.granularity`). `false` unless `CODING_RUNNER_ANALYZE_BLOCKS`
+    /// says so.
+    pub analyze_blocks: bool,
     /// Whether that image implements the `crate_map` report. `false` unless
     /// `CODING_RUNNER_CRATE_MAP` says so.
     pub crate_map: bool,
@@ -517,6 +531,7 @@ impl SandboxConfig {
         let scan = flag_from(get(SCAN_ENV).as_deref());
         let analyze = flag_from(get(ANALYZE_ENV).as_deref());
         let analyze_options = flag_from(get(ANALYZE_OPTIONS_ENV).as_deref());
+        let analyze_blocks = flag_from(get(ANALYZE_BLOCKS_ENV).as_deref());
         let crate_map = flag_from(get(CRATE_MAP_ENV).as_deref());
         let dependency_upgrade = flag_from(get(DEPENDENCY_UPGRADE_ENV).as_deref());
         let sbom = flag_from(get(SBOM_ENV).as_deref());
@@ -648,6 +663,7 @@ impl SandboxConfig {
             scan,
             analyze,
             analyze_options,
+            analyze_blocks,
             crate_map,
             dependency_upgrade,
             sbom,
@@ -690,6 +706,29 @@ fn analyze_options_requested(spec_json: &Value) -> bool {
             .is_some_and(|object| !object.is_empty())
     });
     has_scope || has_duplication
+}
+
+/// Whether the job spec asks for AST statement-block duplication.
+fn analyze_blocks_requested(spec_json: &Value) -> bool {
+    let Some(duplication) = spec_json.pointer("/input/analyze/duplication") else {
+        return false;
+    };
+    if duplication.is_null() {
+        return false;
+    }
+    let granularity = duplication
+        .get("granularity")
+        .and_then(Value::as_str)
+        .unwrap_or("symbol");
+    if granularity != "symbol" {
+        return true;
+    }
+    duplication
+        .get("block_min_tokens")
+        .is_some_and(|value| !value.is_null())
+        || duplication
+            .get("block_min_lines")
+            .is_some_and(|value| !value.is_null())
 }
 
 /// Parse `CODING_RUNNER_PROFILES`. Unset or empty is `rust`, the image's historical content; an
@@ -1168,6 +1207,12 @@ impl Sandbox {
             && analyze_options_requested(spec_json)
         {
             return Err(SandboxError::AnalyzeOptionsNotEnabled);
+        }
+        if kind == JobKind::Analyze
+            && !self.config.analyze_blocks
+            && analyze_blocks_requested(spec_json)
+        {
+            return Err(SandboxError::AnalyzeBlocksNotEnabled);
         }
         // The report kinds are gated the same way: an image rolled before the kind existed would
         // answer it `unsupported` from inside the Pod, which reads like a verdict about the tree.
@@ -1946,6 +1991,35 @@ mod tests {
         assert!(analyze_options_requested(&spec));
         let scoped = serde_json::json!({"input": {"analyze": {"scope": {"include": ["app/**"]}}}});
         assert!(analyze_options_requested(&scoped));
+    }
+
+    #[tokio::test]
+    async fn analyze_blocks_are_refused_before_any_pod_when_the_image_predates_them() {
+        let mut pairs = base_pairs();
+        pairs.push((ANALYZE_ENV, "1"));
+        pairs.push((ANALYZE_OPTIONS_ENV, "1"));
+        let sandbox = Sandbox::new(config_with(&pairs)).expect("client");
+        let spec = serde_json::json!({"input": {
+            "source": {"kind": "git", "url": "https://x/y"},
+            "analyze": {"families": ["duplication"], "duplication": {"granularity": "both"}}
+        }});
+        match sandbox
+            .create_run("job-1", "tenant", JobKind::Analyze, &spec)
+            .await
+        {
+            Err(SandboxError::AnalyzeBlocksNotEnabled) => {}
+            other => panic!("expected AnalyzeBlocksNotEnabled, got {other:?}"),
+        }
+        let symbol_only = serde_json::json!({"input": {
+            "source": {"kind": "git", "url": "https://x/y"},
+            "analyze": {"families": ["duplication"], "duplication": {"granularity": "symbol"}}
+        }});
+        assert!(!analyze_blocks_requested(&symbol_only));
+        assert!(analyze_blocks_requested(&spec));
+        let threshold_only = serde_json::json!({"input": {
+            "analyze": {"duplication": {"block_min_tokens": 40}}
+        }});
+        assert!(analyze_blocks_requested(&threshold_only));
     }
 
     #[tokio::test]
