@@ -3712,7 +3712,7 @@ mod tests {
             },
         };
         let family = run_duplication(&dir, &spec);
-        assert_eq!(family.status, FamilyStatus::Ran, "{family:?}");
+        assert_eq!(family.status, FamilyStatus::Ran);
         assert_eq!(family.scope_applied, Some(true));
         let report = family.duplication.expect("report");
         assert_eq!(report.files, 2, "{report:?}");

@@ -592,7 +592,7 @@ mod tests {
             r#"{"ignore": ["a/../b"]}"#,
             r#"{"ignore": ["["]}"#,
             r#"{"threshold": 101}"#,
-            r#"[]"#,
+            "[]",
         ] {
             std::fs::write(dir.join(".jscpd.json"), config).expect("config");
             assert!(load_config(&dir).is_err(), "{config} must fail");
