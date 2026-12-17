@@ -1,5 +1,5 @@
-//! Static analysis families for the `analyze` job: structure, complexity, dependency, quality
-//! and hunts.
+//! Static analysis families for the `analyze` job: structure, complexity, duplication,
+//! dependency, quality and hunts.
 //!
 //! Each family is a real, bounded implementation and reports `ran`, `failed` or `unsupported`
 //! with a reason. The ecosystem is detected from the materialised tree (not from
@@ -9,6 +9,8 @@
 //! * `structure` — files, symbols and lines of code from the same tree-sitter outline as
 //!   `/api/workspaces/symbols`.
 //! * `complexity` — per-function cyclomatic complexity and line span, bounded top-N.
+//! * `duplication` — deterministic exact, normalized and near code-duplication clusters over
+//!   tree-sitter units and normalized-token shingles.
 //! * `dependency` — bounded lockfile/manifest inventory reusing the scan/crate-map detection.
 //! * `quality` — clippy (Rust), ruff (Python), eslint (JavaScript/TypeScript), `go vet` (Go).
 //! * `hunts` — clippy security lints (Rust), ruff `S` rules (Python), semgrep community rules
@@ -25,11 +27,12 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::domain::AnalyzeFamily;
+use crate::runner::duplication;
 use crate::runner::exec::{Cancellation, Stop};
 use crate::runner::result::{
-    Check, CheckStatus, ComplexityReport, DependencyInventory, DependencyItem, FamilyReport,
-    FamilyStatus, Finding, Findings, FunctionComplexity, MAX_COMPLEXITY_TOP, MAX_DEPENDENCY_ITEMS,
-    MAX_FINDING_ITEMS, MAX_STRUCTURE_LANGUAGES, StructureSummary,
+    Check, CheckStatus, ComplexityReport, DependencyInventory, DependencyItem, DuplicationReport,
+    FamilyReport, FamilyStatus, Finding, Findings, FunctionComplexity, MAX_COMPLEXITY_TOP,
+    MAX_DEPENDENCY_ITEMS, MAX_FINDING_ITEMS, MAX_STRUCTURE_LANGUAGES, StructureSummary,
 };
 use crate::runner::security::{self, ToolRun, Tools};
 use crate::symbols;
@@ -102,6 +105,7 @@ impl AnalyzeEcosystem {
         const FULL: &[AnalyzeFamily] = &[
             AnalyzeFamily::Structure,
             AnalyzeFamily::Complexity,
+            AnalyzeFamily::Duplication,
             AnalyzeFamily::Dependency,
             AnalyzeFamily::Quality,
             AnalyzeFamily::Hunts,
@@ -109,11 +113,13 @@ impl AnalyzeEcosystem {
         const C_FAMILIES: &[AnalyzeFamily] = &[
             AnalyzeFamily::Structure,
             AnalyzeFamily::Complexity,
+            AnalyzeFamily::Duplication,
             AnalyzeFamily::Hunts,
         ];
         const JAVA_CSHARP_FAMILIES: &[AnalyzeFamily] = &[
             AnalyzeFamily::Structure,
             AnalyzeFamily::Complexity,
+            AnalyzeFamily::Duplication,
             AnalyzeFamily::Dependency,
             AnalyzeFamily::Quality,
             AnalyzeFamily::Hunts,
@@ -155,9 +161,10 @@ impl AnalyzeEcosystem {
             (Self::C, AnalyzeFamily::Dependency) => {
                 "no dependency lockfile or manifest inventory for C/C++ trees".to_owned()
             }
-            (Self::Ruby | Self::Php, AnalyzeFamily::Structure | AnalyzeFamily::Complexity) => {
-                format!("no tree-sitter grammar for {} trees", self.display())
-            }
+            (
+                Self::Ruby | Self::Php,
+                AnalyzeFamily::Structure | AnalyzeFamily::Complexity | AnalyzeFamily::Duplication,
+            ) => format!("no tree-sitter grammar for {} trees", self.display()),
             (Self::Ruby | Self::Php, AnalyzeFamily::Quality | AnalyzeFamily::Dependency) => {
                 format!(
                     "no {} analyzer for {} trees",
@@ -165,6 +172,11 @@ impl AnalyzeEcosystem {
                     self.display()
                 )
             }
+            (Self::Html | Self::Shell | Self::Unknown, AnalyzeFamily::Duplication) => format!(
+                "no source parser for {} trees; duplication supports Rust, Python, JavaScript, \
+                 TypeScript, Go, C/C++, Java and C#",
+                self.display()
+            ),
             _ => format!(
                 "family {} is not implemented for {} trees",
                 family.as_str(),
@@ -246,6 +258,7 @@ struct FamilyRun {
     findings: Option<Findings>,
     structure: Option<StructureSummary>,
     complexity: Option<ComplexityReport>,
+    duplication: Option<DuplicationReport>,
     dependencies: Option<DependencyInventory>,
 }
 
@@ -257,6 +270,7 @@ impl FamilyRun {
             findings: None,
             structure: None,
             complexity: None,
+            duplication: None,
             dependencies: None,
         }
     }
@@ -268,6 +282,7 @@ impl FamilyRun {
             findings: None,
             structure: None,
             complexity: None,
+            duplication: None,
             dependencies: None,
         }
     }
@@ -347,6 +362,7 @@ pub async fn run(
             findings: run.findings,
             structure: run.structure,
             complexity: run.complexity,
+            duplication: run.duplication,
             dependencies: run.dependencies,
             duration_ms,
         });
@@ -364,6 +380,7 @@ fn check_name(family: AnalyzeFamily) -> &'static str {
         AnalyzeFamily::Hunts => "analysis",
         AnalyzeFamily::Structure => "analysis:structure",
         AnalyzeFamily::Complexity => "analysis:complexity",
+        AnalyzeFamily::Duplication => "analysis:duplication",
         AnalyzeFamily::Dependency => "analysis:dependency",
         AnalyzeFamily::Quality => "analysis:quality",
     }
@@ -387,6 +404,7 @@ async fn run_family(
     Ok(match family {
         AnalyzeFamily::Structure => run_structure(dir),
         AnalyzeFamily::Complexity => run_complexity(dir),
+        AnalyzeFamily::Duplication => run_duplication(dir),
         AnalyzeFamily::Dependency => run_dependency(dir, ecosystem),
         AnalyzeFamily::Quality => {
             run_quality(tools, ecosystem, dir, source, target_dir, deadline, cancel).await?
@@ -511,6 +529,7 @@ fn run_structure(dir: &Path) -> FamilyRun {
             truncated,
         }),
         complexity: None,
+        duplication: None,
         dependencies: None,
     }
 }
@@ -573,6 +592,44 @@ fn run_complexity(dir: &Path) -> FamilyRun {
             top,
             truncated,
         }),
+        duplication: None,
+        dependencies: None,
+    }
+}
+
+// ── duplication ────────────────────────────────────────────────────────────────────────────
+
+fn run_duplication(dir: &Path) -> FamilyRun {
+    let (files, mut truncated) = collect_source_files(dir, MAX_ANALYSIS_FILES);
+    let mut inputs = Vec::new();
+    for relative in files {
+        if !symbols::supports_path(&relative) || duplication::is_excluded_path(&relative) {
+            continue;
+        }
+        let path = dir.join(&relative);
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.len() > MAX_ANALYZE_FILE_BYTES as u64 {
+            truncated = true;
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        inputs.push(duplication::InputFile {
+            path: relative,
+            text,
+        });
+    }
+    let report = duplication::detect(&inputs, truncated);
+    FamilyRun {
+        status: FamilyStatus::Ran,
+        reason: None,
+        findings: None,
+        structure: None,
+        complexity: None,
+        duplication: Some(report),
         dependencies: None,
     }
 }
@@ -618,6 +675,7 @@ fn run_dependency(dir: &Path, ecosystem: AnalyzeEcosystem) -> FamilyRun {
                 findings: Some(findings),
                 structure: None,
                 complexity: None,
+                duplication: None,
                 dependencies: Some(inventory),
             }
         }
@@ -1951,6 +2009,7 @@ async fn run_semgrep(
                 findings,
                 structure: None,
                 complexity: None,
+                duplication: None,
                 dependencies: None,
             })
         }
@@ -2003,6 +2062,7 @@ fn finish_findings_run(
                 findings,
                 structure: None,
                 complexity: None,
+                duplication: None,
                 dependencies: None,
             })
         }
@@ -2054,6 +2114,7 @@ fn finish_go_vet(outcome: ToolRun, dir: &Path) -> Result<FamilyRun, security::Ve
                 findings: Some(findings),
                 structure: None,
                 complexity: None,
+                duplication: None,
                 dependencies: None,
             })
         }
@@ -2143,6 +2204,7 @@ async fn run_google_java_format(
                 findings: Some(findings),
                 structure: None,
                 complexity: None,
+                duplication: None,
                 dependencies: None,
             })
         }
@@ -2227,6 +2289,7 @@ async fn run_dotnet_format(
                 findings: Some(findings),
                 structure: None,
                 complexity: None,
+                duplication: None,
                 dependencies: None,
             })
         }
@@ -2493,11 +2556,27 @@ mod tests {
             &[
                 AnalyzeFamily::Structure,
                 AnalyzeFamily::Complexity,
+                AnalyzeFamily::Duplication,
                 AnalyzeFamily::Dependency,
                 AnalyzeFamily::Quality,
                 AnalyzeFamily::Hunts,
             ]
         );
+        for ecosystem in [
+            AnalyzeEcosystem::Python,
+            AnalyzeEcosystem::JavaScript,
+            AnalyzeEcosystem::TypeScript,
+            AnalyzeEcosystem::Go,
+            AnalyzeEcosystem::C,
+            AnalyzeEcosystem::Java,
+            AnalyzeEcosystem::CSharp,
+        ] {
+            assert!(
+                ecosystem.supports(AnalyzeFamily::Duplication),
+                "{} should support duplication",
+                ecosystem.display()
+            );
+        }
         assert!(
             !AnalyzeEcosystem::C
                 .applicable()
@@ -2513,12 +2592,66 @@ mod tests {
         let java_families = &[
             AnalyzeFamily::Structure,
             AnalyzeFamily::Complexity,
+            AnalyzeFamily::Duplication,
             AnalyzeFamily::Dependency,
             AnalyzeFamily::Quality,
             AnalyzeFamily::Hunts,
         ];
         assert_eq!(AnalyzeEcosystem::Java.applicable(), java_families);
         assert_eq!(AnalyzeEcosystem::CSharp.applicable(), java_families);
+    }
+
+    #[test]
+    fn duplication_is_unadvertised_for_unsupported_ecosystems() {
+        for ecosystem in [
+            AnalyzeEcosystem::Ruby,
+            AnalyzeEcosystem::Php,
+            AnalyzeEcosystem::Html,
+            AnalyzeEcosystem::Shell,
+            AnalyzeEcosystem::Unknown,
+        ] {
+            assert!(
+                !ecosystem.supports(AnalyzeFamily::Duplication),
+                "{} must not advertise duplication",
+                ecosystem.display()
+            );
+            let detail = ecosystem.unsupported_detail(AnalyzeFamily::Duplication);
+            assert!(
+                detail.contains(ecosystem.display()),
+                "{detail} should name {}",
+                ecosystem.display()
+            );
+        }
+    }
+
+    #[test]
+    fn duplication_walk_reports_exact_clusters_and_skips_bad_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-duplication-walk-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("generated")).expect("tree");
+        let source = "def add(a, b):\n    total = a + b\n    return total\n";
+        std::fs::write(dir.join("a.py"), source).expect("a");
+        std::fs::write(dir.join("b.py"), source).expect("b");
+        std::fs::write(dir.join("empty.py"), "").expect("empty");
+        std::fs::write(dir.join("generated/c.py"), source).expect("generated");
+        std::fs::write(dir.join("binary.py"), vec![0xffu8, 0xfe, 0x00]).expect("binary");
+        let family = run_duplication(&dir);
+        assert_eq!(family.status, FamilyStatus::Ran);
+        let report = family.duplication.expect("duplication report");
+        assert_eq!(report.files, 3);
+        assert_eq!(report.clusters, 1);
+        assert_eq!(report.items.len(), 1);
+        let cluster = &report.items[0];
+        assert_eq!(cluster.kind, "exact");
+        assert_eq!(cluster.language, "Python");
+        assert_eq!(cluster.locations.len(), 2);
+        assert_eq!(report.duplicated_lines, 6);
+        assert!(!report.truncated);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

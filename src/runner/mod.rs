@@ -19,6 +19,7 @@ pub mod command;
 pub mod coverage;
 pub mod crate_map;
 pub mod discovery;
+pub mod duplication;
 pub mod exec;
 pub mod junit;
 pub mod mutate;

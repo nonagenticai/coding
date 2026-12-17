@@ -667,6 +667,8 @@ pub enum AnalyzeFamily {
     Structure,
     /// Bounded per-function complexity metrics (top-N).
     Complexity,
+    /// Deterministic exact, normalized and near code-duplication clusters.
+    Duplication,
     /// Lockfile/manifest dependency inventory.
     Dependency,
     /// Existing linter diagnostics (clippy, ruff, eslint, go vet).
@@ -682,6 +684,7 @@ impl AnalyzeFamily {
         match self {
             Self::Structure => "structure",
             Self::Complexity => "complexity",
+            Self::Duplication => "duplication",
             Self::Dependency => "dependency",
             Self::Quality => "quality",
             Self::Hunts => "hunts",
