@@ -4,14 +4,24 @@ const VALID_TOKEN = 'good-token';
 const WEB = 'http://127.0.0.1:3410';
 const STUB = 'http://127.0.0.1:3411';
 
+// The root layout sets data-hydrated on <html> in onMount. Server-rendered controls are
+// visible before Svelte attaches its bindings, so every full-page navigation must wait
+// for this marker before interacting with selects/buttons.
+async function waitForHydration(page: Page) {
+	await expect(page.locator('html')).toHaveAttribute('data-hydrated', 'true');
+}
+
 async function signIn(page: Page, token = VALID_TOKEN, next = '/') {
 	await page.goto(`/login${next === '/' ? '' : `?next=${encodeURIComponent(next)}`}`);
+	await waitForHydration(page);
 	await page.fill('input[name="token"]', token);
 	await page.click('button[type="submit"]');
+	await waitForHydration(page);
 }
 
 test('an unauthenticated page redirects to login', async ({ page }) => {
 	await page.goto('/jobs');
+	await waitForHydration(page);
 	await expect(page).toHaveURL(/\/login\?next=%2Fjobs$/);
 	await expect(page.getByRole('heading', { name: 'Sign in to Coding' })).toBeVisible();
 });
@@ -24,12 +34,14 @@ test('an invalid or missing token is rejected without creating a session', async
 
 	// Bypass the HTML required attribute and submit an empty token: still rejected server-side.
 	await page.goto('/login');
+	await waitForHydration(page);
 	await page.evaluate(() => {
 		const input = document.querySelector('input[name="token"]');
 		input?.removeAttribute('required');
 	});
 	await page.fill('input[name="token"]', '   ');
 	await page.click('button[type="submit"]');
+	await waitForHydration(page);
 	await expect(page.getByText('Invalid or expired licence token')).toBeVisible();
 	expect((await context.cookies()).find((c) => c.name === 'coding_session')).toBeUndefined();
 });
@@ -92,6 +104,7 @@ test('list, upload, submit, poll events and cancel a job through the proxy', asy
 		buffer: Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02]),
 	});
 	await page.getByRole('button', { name: 'Upload source' }).click();
+	await waitForHydration(page);
 	await expect(page.getByText('Source uploaded')).toBeVisible();
 	// The mock upstream assigns deterministic zero-padded ids (src-0001 for the first upload).
 	await expect(page.locator('#source-id')).toHaveValue('src-0001');
@@ -101,6 +114,7 @@ test('list, upload, submit, poll events and cancel a job through the proxy', asy
 	await page.selectOption('#job-profile', 'rust');
 	await page.getByRole('button', { name: 'Submit job' }).click();
 	await page.waitForURL(/\/jobs\/job-\d+$/);
+	await waitForHydration(page);
 	await expect(page.getByRole('heading', { name: /Job job-\d+/ })).toBeVisible();
 	await expect(page.locator('.detail-status')).toContainText('running');
 
@@ -110,11 +124,13 @@ test('list, upload, submit, poll events and cancel a job through the proxy', asy
 
 	// Cancellation: status becomes cancelled, the cancelled event arrives and the button disables.
 	await page.getByRole('button', { name: 'Cancel job' }).click();
+	await waitForHydration(page);
 	await expect(page.locator('.detail-status')).toContainText('cancelled', { timeout: 10_000 });
 	await expect(page.getByRole('button', { name: 'Cancel job' })).toBeDisabled();
 
 	// The list page shows the job with its cancelled status.
 	await page.goto('/jobs');
+	await waitForHydration(page);
 	await expect(page.locator('table.tbl tbody tr').first()).toContainText('lint');
 	await expect(page.locator('table.tbl tbody tr').first()).toContainText('cancelled');
 });
@@ -143,9 +159,11 @@ test('sign out clears the session cookie and protects pages again', async ({ pag
 	await signIn(page, VALID_TOKEN, '/');
 	await expect(page).toHaveURL(`${WEB}/`);
 	await page.getByRole('button', { name: 'Sign out' }).click();
+	await waitForHydration(page);
 	await expect(page).toHaveURL(/\/login$/);
 	expect((await context.cookies()).find((c) => c.name === 'coding_session')).toBeUndefined();
 
 	await page.goto('/');
+	await waitForHydration(page);
 	await expect(page).toHaveURL(/\/login\?next=%2F$/);
 });

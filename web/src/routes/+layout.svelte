@@ -1,6 +1,6 @@
 <script lang="ts">
 	import '../app.css';
-	import type { Snippet } from 'svelte';
+	import { onMount, type Snippet } from 'svelte';
 	import { page } from '$app/state';
 
 	let {
@@ -10,6 +10,16 @@
 		children: Snippet;
 		data: { signedIn: boolean };
 	} = $props();
+
+	// Explicit signal that client-side hydration has finished. E2E tests wait for this
+	// before driving selects/buttons: server-rendered markup is visible before Svelte has
+	// attached bindings, and a user action taken in that window can be reverted.
+	onMount(() => {
+		document.documentElement.dataset.hydrated = 'true';
+		return () => {
+			delete document.documentElement.dataset.hydrated;
+		};
+	});
 
 	const pathname = $derived(page.url.pathname);
 	const onJobs = $derived(pathname === '/jobs' || pathname.startsWith('/jobs/'));

@@ -1,6 +1,7 @@
 import { cleanup, render, screen } from '@testing-library/svelte';
-import { createRawSnippet } from 'svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { createRawSnippet, tick } from 'svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import Layout from '../../src/routes/+layout.svelte';
 import LoginPage from '../../src/routes/login/+page.svelte';
 import AccessPage from '../../src/routes/access/+page.svelte';
 import OverviewPage from '../../src/routes/+page.svelte';
@@ -11,7 +12,27 @@ import Chip from '../../src/lib/ui/Chip.svelte';
 import JsonView from '../../src/lib/ui/JsonView.svelte';
 import Callout from '../../src/lib/ui/Callout.svelte';
 
+vi.mock('$app/state', () => ({
+	page: { url: new URL('http://localhost/jobs') },
+}));
+
 afterEach(cleanup);
+
+describe('root layout', () => {
+	it('marks the document hydrated on mount and clears the marker on unmount', async () => {
+		delete document.documentElement.dataset.hydrated;
+		const { unmount } = render(Layout, {
+			data: { signedIn: true },
+			children: createRawSnippet(() => ({ render: () => '<span>page content</span>' })),
+		});
+		await tick();
+		expect(document.documentElement.dataset.hydrated).toBe('true');
+		expect(screen.getByText('page content')).toBeTruthy();
+		unmount();
+		await tick();
+		expect(document.documentElement.dataset.hydrated).toBeUndefined();
+	});
+});
 
 describe('login page', () => {
 	it('renders the licence token field and the error callout from a failed action', () => {
