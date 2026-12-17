@@ -188,8 +188,10 @@ cancellation within one 200 ms cancel poll.
   globs per list, ≤256 bytes each, ≤32 languages) applies to `structure`, `complexity` and
   `duplication`; escaping or malformed globs are rejected. `duplication` (`config: off|repo`,
   `min_tokens` 1..=100000, `min_lines` 1..=10000, `min_similarity_bp`/`threshold_bp` 0..=10000,
-  `kinds` exact|normalized|near, `report` inline|artifact, `use_default_excludes`) is accepted
-  only when `families` is empty or includes `duplication`. Only `analyze` may set it; unknown,
+  `kinds` exact|normalized|near, `report` inline|artifact, `use_default_excludes` optional bool)
+  is accepted only when `families` is empty or includes `duplication`. When unset,
+  `use_default_excludes` applies for `config: "off"` and is disabled when a `.jscpd.json` is
+  read so the repo's own `ignore` list is authoritative. Only `analyze` may set it; unknown,
   repeated, out-of-range or non-`analyze` use is `400 invalid_job_input`.
 - `input.intelligence`: closed options for the five code-intelligence batch kinds, only those
   kinds may set it. Shared scope fields `path_prefix`, `include`, `exclude`, `languages` (same
@@ -385,39 +387,45 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     parse, bounded top-N (`complexity`).
   - `duplication` — deterministic, bounded exact/normalized/near clone clusters over
     function/container units from the tree-sitter outline plus normalized-token shingles for
-    symbol-less files. The report (`duplication`) carries `engine` (`coding-duplication` 2.0.0,
-    contract `coding.duplication/2`), `files`, `loc`, `clusters` (true count), `items_returned`,
-    `items_omitted`, `duplicated_lines`, `ratio_bp`, `truncated`, `complete` (report-level
-    completeness, always serialized: `true` only when there are no `truncation_reasons` and
-    `items_omitted == 0`, i.e. inline `items` holds every cluster and location the engine
-    produced with no cap; equivalent to `!truncated`), closed `truncation_reasons`, `coverage`
-    (`files_walked`, `files_in_scope`, `files_analyzed`, `files_skipped` with fixed keys
-    `outside_scope`/`excluded_path`/`unsupported_language`/`too_large`/`unreadable`/`cap`,
-    `complete` — **file-coverage completeness only**: every in-scope file was walked, read and
-    analyzed with no walk/file/size/read gap; it stays `true` when cluster, location or item
-    caps truncate the report and is NOT cluster-list completeness — consumers must use the
-    report-level `complete`/`truncated`/`truncation_reasons`), `scope` (`requested`/`effective`),
-    `exclusions` with matched file counts, `config` (`.jscpd.json` path/sha256 and per-key
-    `applied`/`superseded`/`ignored`), `options` with per-field `sources`, optional `gate` (only
-    when a threshold was configured), bounded `items[]` (top-30 ranked by size) and optional
-    `artifact` manifest. `duplicated_lines` uses the `duplicated-lines-union/v1` metric: the
-    deduplicated union of unit line spans across all clusters, merged per path so overlapping
-    clusters count once — NOT the sum of cluster `lines`; `ratio_bp` is half-up
-    `duplicated_lines / loc` in basis points. `gate` (`{metric: "duplicated-lines-union/v1",
-    threshold_bp, value_bp, passed}`) is a reported verdict even when the analyze job succeeds
-    (`passed: false` does not fail the job). jscpd is a different engine with a different scope
-    and metric; its numbers are not comparable. Default exclusions are the
-    generated/snapshot/locale/minified/declaration rules (disabled by `use_default_excludes:
-    false`); repo `.jscpd.json` `ignore` entries are additive. In `report: "artifact"` mode the
-    retained cluster list the engine produced (`coding.duplication/2`) is gzip+json uploaded to
-    `POST /api/jobs/artifacts/upload` with a per-job capability token and fetched by the tenant
-    through `POST /api/jobs/artifacts`; the payload's and manifest's `complete` are engine/
-    coverage completeness only (false on engine/coverage caps, ignoring inline `item_cap` and
-    `result_line_budget`), while the inline report's `complete` also observes inline trimming;
-    upload failure marks the family and its check failed. Duplication clusters join the analyze
-    summary findings count and set `list truncated` when any report is truncated; if the result
-    line exceeds its 192 KiB budget, inline items are halved, locations trimmed, then items
-    dropped (`result_line_budget`, which clears the report's `complete`) while counts, gate,
+    symbol-less files. Engine `coding-duplication` 3.0.0, contract `coding.duplication/3`. The
+    report (`duplication`) carries `engine`, `files`, `loc`, `clusters` (true count),
+    `clusters_retained`, `clusters_omitted`, `items_returned`, `items_omitted`,
+    `duplicated_lines`, `ratio_bp`, `removable_lines`, `removable_ratio_bp`,
+    `exact_normalized_duplicated_lines`, `exact_normalized_ratio_bp`, `files_with_duplicates`,
+    `units` (`cap`, `collected`, `files_parsed`, `files_unit_skipped`, `loc_parsed`,
+    `loc_unit_skipped`), `by_kind[]` (per-kind clusters/locations/files/duplicated_lines/ratio),
+    `truncated`, `complete`, closed `truncation_reasons` plus numeric `truncation_details[]`
+    (`reason`, `cap`, `retained`, `omitted`, `affected`), `coverage` (file-coverage completeness
+    only; `complete` is NOT cluster-list completeness), `scope`, `exclusions`, `config`
+    (`.jscpd.json` path/sha256, per-key `applied`/`superseded`/`ignored`, and `unimplemented`
+    recognized keys such as `gitignore`), `options` with per-field `sources`, optional `gate`
+    and optional `artifact` manifest. Each cluster carries `cluster_id` (stable fingerprint over
+    kind, language and full member locations), `similarity_metric` (`content_identity`,
+    `token_sequence_identity`, `token_set_jaccard`), `locations_total`, `locations_omitted` and
+    `locations[]`; `tokens` is the largest member token count and `lines` the largest member
+    line span. Inline `items` are ordered by kind priority exact -> normalized -> near, then
+    size, bounded at 30 clusters / 10 locations per cluster; the artifact carries every retained
+    cluster and location (the inline location cap is recorded per item as `locations_omitted`
+    and does not make the artifact incomplete). `duplicated_lines`
+    (`duplicated-lines-union/v1`) is the deduplicated union of inclusive member line spans
+    across retained clusters, merged per path; `ratio_bp` is half-up
+    `duplicated_lines / units.loc_parsed` (falling back to `loc` when `loc_parsed` is 0), and
+    `removable_lines` counts members after the first canonical member per cluster. Near clusters
+    require token-set Jaccard `>= min_similarity_bp` (default 6500) and at least half of the
+    smaller shingle set shared. `gate` carries `metric`, explicit `basis`, `kinds`,
+    `threshold_bp`, `threshold_origin` (`request`/`repo_config`), rounded `value_bp`, exact
+    unrounded `passed`, `exact_normalized_value_bp`, `exact_normalized_passed`,
+    `comparable_to_jscpd: false` and `enforced: false`; a failing gate marks the
+    `analysis:duplication` check `failed` with the reason (the family stays `ran` and the job
+    still succeeds), and the check carries the cluster count as findings. Default exclusions
+    (generated/snapshot/locale/minified/declaration) apply unless disabled or a repo config is
+    present; repo `.jscpd.json` `path`/`ignore` entries are normalized (`./app`, `app/`, `.`)
+    and `ignore` is additive. In `report: "artifact"` mode the self-contained payload
+    (`coding.duplication/3`) carries the full report metadata plus every retained cluster and
+    its full member locations; it is gzip+json uploaded and fetched as the exact uploaded bytes
+    (no JSON re-serialisation), so `sha256(response) == artifact.sha256`. Upload failure marks
+    the family and its check failed. If the result line exceeds its 192 KiB budget, inline items
+    are halved, locations trimmed, then items dropped (`result_line_budget`) while counts, gate,
     coverage and the artifact manifest survive.
   - `dependency` — bounded recursive lockfile/manifest inventory (`dependencies`, `items[]` with
     `{name, version?, kind, path}`) covering uv/poetry/Pipenv/conda, npm/yarn/pnpm/bun, Cargo,

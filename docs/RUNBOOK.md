@@ -225,33 +225,37 @@ ecosystem). Optional `input.analyze.scope` (`path_prefix`, `include`, `exclude`,
 applies to the file-walking families (`structure`, `complexity`, `duplication`) and is recorded
 per family as `scope_applied`; filtering happens before the 1,000-file analysis cap. Optional
 `input.analyze.duplication` carries `config: "repo"` (bounded `.jscpd.json` subset:
-`path`, `ignore`, `minTokens`, `minLines`, `threshold`; never executed), `min_tokens`,
-`min_lines`, `min_similarity_bp`, `kinds`, `threshold_bp`, `report: "inline"|"artifact"` and
-`use_default_excludes`; request values win over repo config over defaults and the report records
-provenance. `result.analysis[]` reports each family as `ran`, `failed` or `unsupported` with a
-reason: `structure` (files/symbols/LOC), `complexity` (bounded top-N per-function metrics),
-`duplication` (deterministic exact/normalized/near clusters with locations, token/line size,
-similarity, `duplicated_lines`, `ratio_bp`, report-level `complete`, `truncated`, closed
-`truncation_reasons`, optional `gate`
-`{metric: "duplicated-lines-union/v1", threshold_bp, value_bp, passed}`, `coverage` with
-per-reason skip counts, `scope`, `exclusions`, `config`, `options`), `dependency`
+`path`, `ignore`, `minTokens`, `minLines`, `threshold`; never executed; entries accept `./` and
+trailing `/`; recognized but unimplemented keys such as `gitignore` are listed in
+`config.unimplemented`), `min_tokens`, `min_lines`, `min_similarity_bp` (default 6500),
+`kinds`, `threshold_bp`, `report: "inline"|"artifact"` and optional `use_default_excludes`
+(when unset, built-in default excludes apply for config-off and are disabled when a
+`.jscpd.json` is read so the repo `ignore` list is authoritative); request values win over repo
+config over defaults and the report records provenance. `result.analysis[]` reports each family
+as `ran`, `failed` or `unsupported` with a reason: `structure` (files/symbols/LOC), `complexity`
+(bounded top-N per-function metrics), `duplication` (deterministic exact/normalized/near
+clusters with stable `cluster_id`, `similarity_metric`, `locations_total`/`locations_omitted`,
+per-location spans, `duplicated_lines`, `ratio_bp`, `removable_lines`, exact+normalized subset
+metrics, `files_with_duplicates`, `units`, `by_kind[]`, report-level `complete`, `truncated`,
+closed `truncation_reasons` plus numeric `truncation_details[]`, optional `gate`, `coverage`
+with per-reason skip counts, `scope`, `exclusions`, `config`, `options`), `dependency`
 (lockfile/manifest inventory), `quality` (clippy, ruff, eslint, `go vet`) and `hunts` (clippy
 security lints, ruff `S`, semgrep community rules). For duplication: `complete` is `true` only
 when there are no `truncation_reasons` and `items_omitted == 0` (inline `items` holds every
-cluster and location the engine produced, no cap; equivalent to `!truncated`); `coverage.complete`
-means only that every in-scope file was walked/read/analyzed without a file-coverage gap and is
-NOT cluster-list completeness, so `coverage.complete: true` with `truncated: true` is possible
-and consumers must use `complete`/`truncated`/`truncation_reasons`. `duplicated_lines` is the
-`duplicated-lines-union/v1` deduplicated union of unit line spans across all clusters (merged
-per path, overlapping clusters counted once), NOT the sum of cluster `lines`; `ratio_bp` is
-half-up `duplicated_lines / loc` in basis points; `gate` is a reported verdict even when the
-analyze job succeeds; jscpd is a different engine/scope/metric and is not comparable. With
-`report: "artifact"` the retained cluster list (`coding.duplication/2`) is uploaded by the Pod
-to `POST /api/jobs/artifacts/upload` (gzip+json, sha256 over the uncompressed JSON) and the
+cluster/location the engine produced; equivalent to `!truncated`); `coverage.complete` means
+only file walk/read coverage. Inline `items` rank exact, then normalized, then near, then by
+size. `duplicated_lines` is the `duplicated-lines-union/v1` union of inclusive member line spans
+across retained clusters, merged per path; `ratio_bp` divides by `units.loc_parsed`. `gate`
+carries `basis`, `kinds`, `threshold_origin`, exact-compared `passed` and
+`exact_normalized_value_bp`/`exact_normalized_passed`, `comparable_to_jscpd: false`, and
+`enforced: false`; a failing gate marks the `analysis:duplication` check `failed` with a reason
+while the job stays `succeeded`. With `report: "artifact"` the self-contained payload
+(`coding.duplication/3`; full metadata, truncation details, gate, exclusions, config and every
+retained cluster with all member locations) is uploaded by the Pod to
+`POST /api/jobs/artifacts/upload` (gzip+json, sha256 over the uncompressed JSON) and the
 inline report carries its `artifact` manifest; the tenant fetches it with
-`POST /api/jobs/artifacts {id, kind: "duplication_report", source?}`. The artifact payload and
-manifest `complete` cover engine/coverage caps only (ignoring inline `item_cap` and
-`result_line_budget`), unlike the inline report's `complete`. Findings are on both the
+`POST /api/jobs/artifacts {id, kind: "duplication_report", source?}`, which returns the exact
+uploaded uncompressed bytes so `sha256(body) == artifact.sha256`. Findings are on both the
 check and family report (`file`/target `path`, `line`, rule `id`, message `title`); a green job
 means the analyzer ran, not that the tree is clean. A missing analyzer binary/ruleset or an
 unsupported ecosystem family reports `unsupported` with the reason — never a silent empty result.
