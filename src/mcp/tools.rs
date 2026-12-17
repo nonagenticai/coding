@@ -3713,7 +3713,7 @@ mod tests {
         assert_eq!(job_created_at(&timed), "2026-12-17T10:00:00Z");
         let empty = json!({"id": "job-1", "timings": {"queued_at": ""}});
         let fallback = job_created_at(&empty);
-        assert!(!fallback.is_empty());
+        assert_ne!(fallback, "");
     }
 
     fn test_context(tenant: &str, journal: Journal) -> Context {

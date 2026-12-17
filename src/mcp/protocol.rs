@@ -47,7 +47,7 @@ impl Server {
     }
 
     fn task_capable(&self) -> bool {
-        self.session.lock().ok().is_some_and(|session| {
+        self.session.lock().is_ok_and(|session| {
             session.task_capable && session.protocol_version == tasks::TASK_PROTOCOL_VERSION
         })
     }
@@ -69,7 +69,7 @@ impl Server {
         let advertise = self.ctx.tasks_enabled && client_tasks;
         let task_capable = advertise && version == tasks::TASK_PROTOCOL_VERSION;
         if let Ok(mut session) = self.session.lock() {
-            session.protocol_version = version.to_owned();
+            version.clone_into(&mut session.protocol_version);
             session.task_capable = task_capable;
         }
         let capabilities = if advertise {
