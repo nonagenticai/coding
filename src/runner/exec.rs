@@ -5,10 +5,14 @@
 //! joined, so a file cannot be written outside the work tree.
 
 use std::collections::VecDeque;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -20,9 +24,17 @@ use crate::runner::plan_with_tree;
 use crate::runner::postgres;
 use crate::runner::redis;
 use crate::runner::result::{
-    CacheStats, Check, CheckStatus, MAX_CHECK_OUTPUT_BYTES, RunnerResult, SourceInfo, Status,
+    CacheStats, Check, CheckStatus, DuplicationArtifactManifest, FamilyStatus,
+    MAX_CHECK_OUTPUT_BYTES, RunnerResult, SourceInfo, Status, duplication_artifact_complete,
 };
-use crate::runner::spec::RunnerSpec;
+use crate::runner::spec::{ArtifactUpload, RunnerSpec};
+
+/// The largest compressed report artifact payload accepted by the artifact transport.
+const MAX_REPORT_ARTIFACT_COMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+/// The largest uncompressed report artifact payload.
+const MAX_REPORT_ARTIFACT_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+/// How long one report artifact upload may take.
+const REPORT_ARTIFACT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The work base. Inside the Pod this is the writable `emptyDir` mounted at `/tmp`; every source
 /// and every scratch file lives under it.
@@ -961,16 +973,12 @@ pub async fn run_in_with(
             let plan_dir = unit_plan_dir(unit);
             let target_dir = target_dir_for(&plan_dir);
             let verdict = if spec.kind == JobKind::Analyze {
-                let families: &[crate::domain::AnalyzeFamily] = match &spec.input.analyze {
-                    Some(analyze) => &analyze.families,
-                    None => &[],
-                };
                 crate::runner::security::run_analyze(
                     tools,
                     &plan_dir,
                     unit.name,
                     &target_dir,
-                    families,
+                    spec.input.analyze.as_ref(),
                     deadline,
                     cancel,
                 )
@@ -994,9 +1002,46 @@ pub async fn run_in_with(
                 crate::runner::security::Verdict::Analysis {
                     source,
                     ecosystem,
-                    checks,
-                    families,
+                    checks: mut checks,
+                    families: mut families,
+                    artifact,
                 } => {
+                    if let Some(artifact) = &artifact {
+                        let complete = families
+                            .iter()
+                            .filter_map(|family| family.duplication.as_ref())
+                            .all(|dup| duplication_artifact_complete(&dup.truncation_reasons));
+                        match upload_report_artifact(
+                            spec.artifact_upload.as_ref(),
+                            artifact,
+                            complete,
+                        )
+                        .await
+                        {
+                            Ok(manifest) => {
+                                for family in &mut families {
+                                    if let Some(duplication) = family.duplication.as_mut() {
+                                        duplication.artifact = Some(manifest.clone());
+                                    }
+                                }
+                            }
+                            Err(reason) => {
+                                let message = format!("report artifact upload failed: {reason}");
+                                for family in &mut families {
+                                    if family.family == "duplication" {
+                                        family.status = FamilyStatus::Failed;
+                                        family.reason = Some(message.clone());
+                                    }
+                                }
+                                for check in &mut checks {
+                                    if check.name == "analysis:duplication" {
+                                        check.status = CheckStatus::Failed;
+                                        check.reason = Some(message.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
                     result.checks.extend(checks);
                     result.analysis.push(crate::runner::result::AnalysisReport {
                         source,
@@ -2213,6 +2258,15 @@ fn finish_analysis(mut result: RunnerResult) -> RunnerResult {
                 findings += report_findings.count;
                 truncated |= report_findings.truncated;
             }
+            if let Some(structure) = &family.structure {
+                truncated |= structure.truncated;
+            }
+            if let Some(complexity) = &family.complexity {
+                truncated |= complexity.truncated;
+            }
+            if let Some(dependencies) = &family.dependencies {
+                truncated |= dependencies.truncated;
+            }
             if let Some(duplication) = &family.duplication {
                 findings += duplication.clusters;
                 truncated |= duplication.truncated;
@@ -2244,6 +2298,131 @@ fn finish_analysis(mut result: RunnerResult) -> RunnerResult {
             first_reason.unwrap_or_else(|| "no analyzer could run on this tree".to_owned());
     }
     result
+}
+
+/// gzip at level 6, then standard base64 (no line breaks), and the compressed byte length.
+fn encode_report_artifact(bytes: &[u8]) -> Result<(String, usize), String> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
+    encoder
+        .write_all(bytes)
+        .map_err(|error| format!("gzip: {error}"))?;
+    let compressed = encoder.finish().map_err(|error| format!("gzip: {error}"))?;
+    let compressed_bytes = compressed.len();
+    Ok((artifact_base64_encode(&compressed), compressed_bytes))
+}
+
+fn artifact_base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).map_or(0, |b| u32::from(*b));
+        let b2 = chunk.get(2).map_or(0, |b| u32::from(*b));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(TABLE[((n >> 18) & 63) as usize]));
+        out.push(char::from(TABLE[((n >> 12) & 63) as usize]));
+        out.push(if chunk.len() > 1 {
+            char::from(TABLE[((n >> 6) & 63) as usize])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(TABLE[(n & 63) as usize])
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn artifact_sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest
+        .iter()
+        .fold(String::with_capacity(64), |mut out, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+/// Upload a complete report artifact to `POST /api/jobs/artifacts/upload` and build its manifest.
+///
+/// # Errors
+///
+/// A reason string when no upload capability is configured, the payload exceeds the transport
+/// caps, compression fails, or the upload answers a non-success status.
+async fn upload_report_artifact(
+    upload: Option<&ArtifactUpload>,
+    artifact: &crate::runner::result::ReportArtifact,
+    complete: bool,
+) -> Result<DuplicationArtifactManifest, String> {
+    let Some(upload) = upload else {
+        return Err("this job has no report artifact upload configured".to_owned());
+    };
+    if artifact.bytes.len() > MAX_REPORT_ARTIFACT_UNCOMPRESSED_BYTES {
+        return Err(format!(
+            "uncompressed report artifact is {} bytes, over the {}-byte cap",
+            artifact.bytes.len(),
+            MAX_REPORT_ARTIFACT_UNCOMPRESSED_BYTES
+        ));
+    }
+    let (data, compressed_bytes) = encode_report_artifact(&artifact.bytes)?;
+    if compressed_bytes > MAX_REPORT_ARTIFACT_COMPRESSED_BYTES {
+        return Err(format!(
+            "compressed report artifact is {compressed_bytes} bytes, over the \
+             {MAX_REPORT_ARTIFACT_COMPRESSED_BYTES}-byte cap"
+        ));
+    }
+    let sha256 = artifact_sha256_hex(&artifact.bytes);
+    let client = reqwest::Client::builder()
+        .timeout(REPORT_ARTIFACT_UPLOAD_TIMEOUT)
+        .user_agent(concat!("coding-runner/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| format!("the artifact upload client could not be built: {error}"))?;
+    let body = if artifact.source_key.is_empty() {
+        serde_json::json!({
+            "kind": artifact.kind,
+            "format": artifact.format,
+            "encoding": "gzip+json",
+            "sha256": sha256,
+            "data": data,
+        })
+    } else {
+        serde_json::json!({
+            "kind": artifact.kind,
+            "source": artifact.source_key,
+            "format": artifact.format,
+            "encoding": "gzip+json",
+            "sha256": sha256,
+            "data": data,
+        })
+    };
+    let response = client
+        .post(&upload.url)
+        .header("x-artifact-token", &upload.token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| format!("the report artifact could not be uploaded: {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        let tail: String = body.chars().take(512).collect();
+        return Err(format!(
+            "the report artifact upload answered {status}: {tail}"
+        ));
+    }
+    Ok(DuplicationArtifactManifest {
+        format: artifact.format.to_owned(),
+        encoding: "gzip+json".to_owned(),
+        sha256,
+        compressed_bytes: u64::try_from(compressed_bytes).unwrap_or(u64::MAX),
+        uncompressed_bytes: u64::try_from(artifact.bytes.len()).unwrap_or(u64::MAX),
+        clusters: artifact.clusters,
+        locations: artifact.locations,
+        complete,
+    })
 }
 
 /// How many times a step is run when one of its services dies under it. Two, not a loop: the first
@@ -3675,6 +3854,8 @@ mod tests {
             complexity: None,
             duplication: None,
             dependencies: None,
+            scope_applied: None,
+            scope_note: None,
             duration_ms: 1,
         }
     }
@@ -3696,9 +3877,11 @@ mod tests {
                     clusters,
                     duplicated_lines: 12,
                     truncated,
-                    items: Vec::new(),
+                    ..DuplicationReport::default()
                 }),
                 dependencies: None,
+                scope_applied: None,
+                scope_note: None,
                 duration_ms: 1,
             }],
         }

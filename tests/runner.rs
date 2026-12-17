@@ -35,6 +35,7 @@ fn spec(kind: JobKind, source: Option<Source>) -> RunnerSpec {
             ..Default::default()
         },
         files_upload: None,
+        artifact_upload: None,
     }
 }
 
@@ -2129,6 +2130,7 @@ async fn analyze_without_semgrep_rules_is_unsupported() {
     let mut runner_spec = spec(JobKind::Analyze, Some(source));
     runner_spec.input.analyze = Some(AnalyzeSpec {
         families: vec![AnalyzeFamily::Hunts],
+        ..AnalyzeSpec::default()
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &runner_spec, &mut cancel, work.source()).await;
@@ -4216,7 +4218,10 @@ async fn trivy_findings_carry_the_target_path() {
 
 fn analyze_spec(source: Source, families: Vec<AnalyzeFamily>) -> RunnerSpec {
     let mut runner_spec = spec(JobKind::Analyze, Some(source));
-    runner_spec.input.analyze = Some(AnalyzeSpec { families });
+    runner_spec.input.analyze = Some(AnalyzeSpec {
+        families,
+        ..AnalyzeSpec::default()
+    });
     runner_spec
 }
 

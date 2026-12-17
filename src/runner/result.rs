@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::runner::coverage::CoverageReport;
 use crate::runner::discovery::TestListReport;
@@ -323,21 +324,325 @@ pub struct DuplicationCluster {
     pub locations: Vec<DuplicationLocation>,
 }
 
-/// The `duplication` family's bounded report.
+/// The duplication engine's stable identity.
+pub const DUPLICATION_ENGINE_NAME: &str = "coding-duplication";
+/// The engine implementation version.
+pub const DUPLICATION_ENGINE_VERSION: &str = "2.0.0";
+/// The report/artifact contract version.
+pub const DUPLICATION_CONTRACT: &str = "coding.duplication/2";
+
+/// Identity of the duplication engine that produced a report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationEngine {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub contract: &'static str,
+}
+
+impl Default for DuplicationEngine {
+    fn default() -> Self {
+        Self {
+            name: DUPLICATION_ENGINE_NAME,
+            version: DUPLICATION_ENGINE_VERSION,
+            contract: DUPLICATION_CONTRACT,
+        }
+    }
+}
+
+/// Why a duplication report is not complete. Closed set; every cap, analysis gap, item
+/// omission or bounded-line trim adds its reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicationTruncationReason {
+    /// The raw walk hit the file-walk cap before classifying every file.
+    WalkCap,
+    /// Eligible files beyond [`crate::runner::analysis::MAX_ANALYSIS_FILES`] were not analyzed.
+    FileCap,
+    /// A file was over [`crate::runner::analysis::MAX_ANALYZE_FILE_BYTES`].
+    FileTooLarge,
+    /// A file's metadata or UTF-8 text could not be read.
+    Unreadable,
+    /// The symbol/outline caps cut a file's outline or function metrics.
+    SymbolsCap,
+    /// The unit cap cut unit collection.
+    UnitCap,
+    /// The shingle cap cut shingle retention.
+    ShingleCap,
+    /// The near-candidate cap cut candidate collection.
+    NearCandidateCap,
+    /// The engine cluster retention cap cut the cluster list.
+    ClusterCap,
+    /// A cluster carried more locations than the location cap.
+    LocationCap,
+    /// The inline report omits clusters beyond the top-N item cap.
+    ItemCap,
+    /// The bounded result line trimmed duplication detail to stay inside the budget.
+    ResultLineBudget,
+    /// The complete report artifact hit its transport cap.
+    ArtifactCap,
+}
+
+/// Per-reason file skip counts for the duplication family's coverage block. All six keys are
+/// always serialized so consumers see a stable schema.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DuplicationSkipCounts {
+    pub outside_scope: u64,
+    pub excluded_path: u64,
+    pub unsupported_language: u64,
+    pub too_large: u64,
+    pub unreadable: u64,
+    pub cap: u64,
+}
+
+/// File coverage of one duplication analysis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationCoverage {
+    /// Files seen by the raw walk (bounded by the walk cap).
+    pub files_walked: u64,
+    /// Files inside the request scope and language filter.
+    pub files_in_scope: u64,
+    /// Files the detector actually analyzed.
+    pub files_analyzed: u64,
+    /// Mutually exclusive skip counts; their sum (`outside_scope` excluded) plus
+    /// `files_analyzed` equals `files_in_scope`.
+    pub files_skipped: DuplicationSkipCounts,
+    /// Whether the walk/read phase was complete (no walk, file, size or read gap).
+    pub complete: bool,
+}
+
+impl Default for DuplicationCoverage {
+    fn default() -> Self {
+        Self {
+            files_walked: 0,
+            files_in_scope: 0,
+            files_analyzed: 0,
+            files_skipped: DuplicationSkipCounts::default(),
+            complete: true,
+        }
+    }
+}
+
+/// Requested and effective scope of a duplication report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DuplicationScopeReport {
+    /// The scope as requested (`{}` when none).
+    pub requested: Value,
+    /// The scope actually applied (including repo config `path` when used).
+    pub effective: Value,
+}
+
+/// One exclusion rule and how many files it matched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationExclusion {
+    pub pattern: String,
+    /// `default` or `repo_config`.
+    pub source: String,
+    pub matched_files: u64,
+}
+
+/// One `.jscpd.json` key and its provenance status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationConfigKey {
+    pub key: String,
+    /// `applied`, `superseded`, `ignored`.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Provenance of the duplication family's `.jscpd.json` read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationConfigReport {
+    pub path: String,
+    pub present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub keys: Vec<DuplicationConfigKey>,
+}
+
+impl Default for DuplicationConfigReport {
+    fn default() -> Self {
+        Self {
+            path: ".jscpd.json".to_owned(),
+            present: false,
+            sha256: None,
+            keys: Vec::new(),
+        }
+    }
+}
+
+/// Effective duplication options and per-field provenance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationOptionsReport {
+    pub min_tokens: u32,
+    pub min_lines: u32,
+    pub min_similarity_bp: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold_bp: Option<u32>,
+    pub kinds: Vec<String>,
+    pub use_default_excludes: bool,
+    /// `field -> request | repo_config | default`.
+    pub sources: BTreeMap<String, String>,
+}
+
+impl Default for DuplicationOptionsReport {
+    fn default() -> Self {
+        let mut sources = BTreeMap::new();
+        for key in [
+            "config",
+            "min_tokens",
+            "min_lines",
+            "min_similarity_bp",
+            "kinds",
+            "threshold_bp",
+            "report",
+            "use_default_excludes",
+        ] {
+            sources.insert(key.to_owned(), "default".to_owned());
+        }
+        Self {
+            min_tokens: 10,
+            min_lines: 1,
+            min_similarity_bp: 5_000,
+            threshold_bp: None,
+            kinds: vec![
+                "exact".to_owned(),
+                "normalized".to_owned(),
+                "near".to_owned(),
+            ],
+            use_default_excludes: true,
+            sources,
+        }
+    }
+}
+
+/// The duplication-ratio gate verdict; present only when a threshold was configured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationGate {
+    pub metric: String,
+    pub threshold_bp: u32,
+    pub value_bp: u16,
+    pub passed: bool,
+}
+
+/// Manifest of a complete duplication report uploaded to the job artifact transport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationArtifactManifest {
+    pub format: String,
+    pub encoding: String,
+    pub sha256: String,
+    pub compressed_bytes: u64,
+    pub uncompressed_bytes: u64,
+    pub clusters: usize,
+    pub locations: usize,
+    pub complete: bool,
+}
+
+/// The `duplication` family's report: bounded inline items plus scope, coverage, provenance and
+/// the optional complete-report artifact manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DuplicationReport {
+    pub engine: DuplicationEngine,
     /// Source files analysed (bounded by the analysis file cap).
     pub files: u64,
     /// Lines of code across the analysed files.
     pub loc: u64,
-    /// True number of duplication clusters before the output bound.
+    /// True number of duplication clusters produced by the engine.
     pub clusters: usize,
+    /// Inline clusters returned in `items`.
+    pub items_returned: usize,
+    /// Clusters omitted from the inline `items` list (`clusters - items_returned`).
+    pub items_omitted: usize,
     /// Deduplicated line-based estimate of lines participating in duplication.
     pub duplicated_lines: u64,
-    /// Whether a cap cut the walk, unit set, cluster list or locations short.
+    /// `duplicated_lines / loc` in basis points, half-up rounded.
+    pub ratio_bp: u16,
+    /// Whether any truncation reason applies or inline items were omitted.
     pub truncated: bool,
-    /// Clusters ordered by kind (`exact`, `normalized`, `near`), then size.
+    pub truncation_reasons: Vec<DuplicationTruncationReason>,
+    pub coverage: DuplicationCoverage,
+    pub scope: DuplicationScopeReport,
+    pub exclusions: Vec<DuplicationExclusion>,
+    pub config: DuplicationConfigReport,
+    pub options: DuplicationOptionsReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<DuplicationGate>,
+    /// Inline top-N clusters ordered by size (lines desc, tokens desc, locations desc, path).
     pub items: Vec<DuplicationCluster>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<DuplicationArtifactManifest>,
+}
+
+impl Default for DuplicationReport {
+    fn default() -> Self {
+        Self {
+            engine: DuplicationEngine::default(),
+            files: 0,
+            loc: 0,
+            clusters: 0,
+            items_returned: 0,
+            items_omitted: 0,
+            duplicated_lines: 0,
+            ratio_bp: 0,
+            truncated: false,
+            truncation_reasons: Vec::new(),
+            coverage: DuplicationCoverage::default(),
+            scope: DuplicationScopeReport::default(),
+            exclusions: Vec::new(),
+            config: DuplicationConfigReport::default(),
+            options: DuplicationOptionsReport::default(),
+            gate: None,
+            items: Vec::new(),
+            artifact: None,
+        }
+    }
+}
+
+impl DuplicationReport {
+    /// Add a truncation reason once, keeping the closed enum's order.
+    pub fn add_truncation_reason(&mut self, reason: DuplicationTruncationReason) {
+        if !self.truncation_reasons.contains(&reason) {
+            self.truncation_reasons.push(reason);
+            self.truncation_reasons.sort();
+        }
+    }
+
+    /// Recompute `truncated` from the invariant
+    /// `truncated == (!truncation_reasons.is_empty() || items_omitted > 0)`, and keep the
+    /// inline counts in step with `items`.
+    pub fn refresh_counts(&mut self) {
+        self.items_returned = self.items.len();
+        self.items_omitted = self.clusters.saturating_sub(self.items_returned);
+        self.truncated = !self.truncation_reasons.is_empty() || self.items_omitted > 0;
+    }
+}
+
+/// Whether the engine/coverage truncation reasons allow a complete report artifact.
+#[must_use]
+pub fn duplication_artifact_complete(reasons: &[DuplicationTruncationReason]) -> bool {
+    !reasons.iter().any(|reason| {
+        !matches!(
+            reason,
+            DuplicationTruncationReason::ItemCap | DuplicationTruncationReason::ResultLineBudget
+        )
+    })
+}
+
+/// A complete report payload staged by an analyze run for the job artifact transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportArtifact {
+    /// Artifact kind (`duplication_report`).
+    pub kind: &'static str,
+    /// Payload format (`coding.duplication/2`).
+    pub format: &'static str,
+    /// Named source key; empty for a single-source job.
+    pub source_key: String,
+    /// Uncompressed UTF-8 JSON bytes.
+    pub bytes: Vec<u8>,
+    /// Clusters retained in the payload.
+    pub clusters: usize,
+    /// Locations retained in the payload.
+    pub locations: usize,
 }
 
 /// One dependency found in a lockfile or manifest.
@@ -384,6 +689,14 @@ pub struct FamilyReport {
     pub duplication: Option<DuplicationReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dependencies: Option<DependencyInventory>,
+    /// Whether the request's analyze scope was applied: `Some(true)` for file-walking families
+    /// with a scope, `Some(false)` for tool-driven families when a scope was requested, absent
+    /// for legacy requests with no scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_applied: Option<bool>,
+    /// Short note when scope was requested but not applied by this family.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_note: Option<String>,
     pub duration_ms: u64,
 }
 
@@ -921,6 +1234,41 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
                     complexity.truncated = true;
                     trimmed = true;
                 }
+            }
+        }
+        if !trimmed {
+            break;
+        }
+        line = serialise(&result)?;
+    }
+    // Duplication detail has its own ordered fallback so the metadata (true counts, ratio,
+    // gate, scope/coverage/options/config and the artifact manifest) always survives:
+    // 1. halve the inline item list; 2. trim locations per cluster; 3. drop inline items from
+    // the tail one at a time; 4. clear the inline items entirely.
+    while line.len() > RESULT_LINE_BUDGET {
+        let mut trimmed = false;
+        for report in &mut result.analysis {
+            for family in &mut report.families {
+                if let Some(duplication) = family.duplication.as_mut()
+                    && duplication.items.len() > 1
+                {
+                    duplication.items.truncate(duplication.items.len() / 2);
+                    duplication
+                        .add_truncation_reason(DuplicationTruncationReason::ResultLineBudget);
+                    duplication.refresh_counts();
+                    trimmed = true;
+                }
+            }
+        }
+        if !trimmed {
+            break;
+        }
+        line = serialise(&result)?;
+    }
+    while line.len() > RESULT_LINE_BUDGET {
+        let mut trimmed = false;
+        for report in &mut result.analysis {
+            for family in &mut report.families {
                 if let Some(duplication) = family.duplication.as_mut() {
                     let mut cut = false;
                     for cluster in &mut duplication.items {
@@ -931,14 +1279,52 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
                             cut = true;
                         }
                     }
-                    if !cut && !duplication.items.is_empty() {
-                        duplication.items.truncate(duplication.items.len() / 2);
-                        cut = true;
-                    }
                     if cut {
-                        duplication.truncated = true;
+                        duplication
+                            .add_truncation_reason(DuplicationTruncationReason::ResultLineBudget);
+                        duplication.refresh_counts();
                         trimmed = true;
                     }
+                }
+            }
+        }
+        if !trimmed {
+            break;
+        }
+        line = serialise(&result)?;
+    }
+    while line.len() > RESULT_LINE_BUDGET {
+        let mut trimmed = false;
+        for report in &mut result.analysis {
+            for family in &mut report.families {
+                if let Some(duplication) = family.duplication.as_mut()
+                    && !duplication.items.is_empty()
+                {
+                    duplication.items.pop();
+                    duplication
+                        .add_truncation_reason(DuplicationTruncationReason::ResultLineBudget);
+                    duplication.refresh_counts();
+                    trimmed = true;
+                }
+            }
+        }
+        if !trimmed {
+            break;
+        }
+        line = serialise(&result)?;
+    }
+    while line.len() > RESULT_LINE_BUDGET {
+        let mut trimmed = false;
+        for report in &mut result.analysis {
+            for family in &mut report.families {
+                if let Some(duplication) = family.duplication.as_mut()
+                    && !duplication.items.is_empty()
+                {
+                    duplication.items.clear();
+                    duplication
+                        .add_truncation_reason(DuplicationTruncationReason::ResultLineBudget);
+                    duplication.refresh_counts();
+                    trimmed = true;
                 }
             }
         }
@@ -1264,13 +1650,17 @@ mod tests {
                     .collect(),
             })
             .collect();
+        let items_returned = items.len();
         DuplicationReport {
             files: 100,
             loc: 10_000,
             clusters,
+            items_returned,
+            items_omitted: clusters.saturating_sub(items_returned),
             duplicated_lines: 1_200,
-            truncated: false,
+            ratio_bp: 1_200,
             items,
+            ..DuplicationReport::default()
         }
     }
 
@@ -1287,6 +1677,8 @@ mod tests {
                 complexity: None,
                 duplication: Some(report),
                 dependencies: None,
+                scope_applied: None,
+                scope_note: None,
                 duration_ms: 1,
             }],
         }

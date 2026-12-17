@@ -20,6 +20,7 @@ pub mod coverage;
 pub mod crate_map;
 pub mod discovery;
 pub mod duplication;
+pub(crate) mod duplication_config;
 pub mod exec;
 pub mod junit;
 pub mod mutate;

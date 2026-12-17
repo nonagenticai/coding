@@ -13,15 +13,20 @@
 //!   similarity is at least 50% (Type-3).
 //!
 //! Generated, snapshot and locale directories plus minified, generated and declaration
-//! bundles are excluded (see [`is_excluded_path`]). The report is bounded by
-//! [`MAX_DUPLICATION_CLUSTERS`], [`MAX_DUPLICATION_LOCATIONS`] and internal unit/shingle caps;
-//! true cluster counts and a deduplicated line-based duplicated-line estimate are kept.
+//! bundles are excluded by the default rules unless `use_default_excludes` is false, and
+//! `.jscpd.json` `ignore` entries add exclusions (see [`ExclusionRules`]). The inline report is
+//! bounded by [`MAX_DUPLICATION_CLUSTERS`], [`MAX_DUPLICATION_LOCATIONS`] and internal
+//! unit/shingle/cluster caps; true cluster counts, a deduplicated line-based duplicated-line
+//! estimate and closed truncation reasons are kept. [`detect_with_options`] returns every
+//! retained cluster so the caller can upload a complete report artifact.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::runner::duplication_config::{self, ExclusionRules};
 use crate::runner::result::{
-    DuplicationCluster, DuplicationLocation, DuplicationReport, MAX_DUPLICATION_CLUSTERS,
+    DuplicationCluster, DuplicationCoverage, DuplicationEngine, DuplicationLocation,
+    DuplicationReport, DuplicationTruncationReason, MAX_DUPLICATION_CLUSTERS,
     MAX_DUPLICATION_LOCATIONS,
 };
 use crate::symbols;
@@ -35,6 +40,9 @@ pub(crate) const WINNOW_WINDOW: usize = 4;
 pub(crate) const MIN_UNIT_TOKENS: u32 = 10;
 pub(crate) const MIN_NEAR_SHARED: usize = 2;
 pub(crate) const NEAR_THRESHOLD_BP: u16 = 5_000;
+/// The engine cluster retention cap for the complete outcome (the inline report caps at
+/// [`MAX_DUPLICATION_CLUSTERS`]).
+pub(crate) const MAX_DUPLICATION_ENGINE_CLUSTERS: usize = 5_000;
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -45,7 +53,64 @@ pub(crate) struct InputFile {
     pub(crate) text: String,
 }
 
-/// Whether a path is excluded from duplication analysis.
+/// Which clone kinds are clustered. An unselected pass does not consume units, so its units
+/// remain available to later selected passes; no post-output filtering is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KindSelection {
+    pub(crate) exact: bool,
+    pub(crate) normalized: bool,
+    pub(crate) near: bool,
+}
+
+impl Default for KindSelection {
+    fn default() -> Self {
+        Self {
+            exact: true,
+            normalized: true,
+            near: true,
+        }
+    }
+}
+
+/// Detection thresholds, kind selection and exclusions for one duplication run.
+#[derive(Debug, Clone)]
+pub(crate) struct DetectOptions {
+    pub(crate) min_tokens: u32,
+    pub(crate) min_lines: u32,
+    pub(crate) min_similarity_bp: u16,
+    pub(crate) kinds: KindSelection,
+    pub(crate) exclusions: ExclusionRules,
+}
+
+impl Default for DetectOptions {
+    fn default() -> Self {
+        Self {
+            min_tokens: MIN_UNIT_TOKENS,
+            min_lines: 1,
+            min_similarity_bp: NEAR_THRESHOLD_BP,
+            kinds: KindSelection::default(),
+            exclusions: ExclusionRules::build(true, &[]).unwrap_or_else(|_| ExclusionRules::none()),
+        }
+    }
+}
+
+/// The full detector outcome: every retained cluster (before the inline top-N cap), the true
+/// cluster count and the closed truncation reasons.
+#[derive(Debug, Clone)]
+pub(crate) struct DetectOutcome {
+    pub(crate) files_analyzed: u64,
+    pub(crate) loc: u64,
+    /// True cluster count produced by the engine (before the engine retention cap).
+    pub(crate) clusters: usize,
+    pub(crate) duplicated_lines: u64,
+    /// Retained clusters, sorted by size ranking, each with up to
+    /// [`MAX_DUPLICATION_LOCATIONS`] locations.
+    pub(crate) retained: Vec<DuplicationCluster>,
+    pub(crate) locations: usize,
+    pub(crate) reasons: BTreeSet<DuplicationTruncationReason>,
+}
+
+/// Whether a path is excluded by the default duplication rules.
 ///
 /// Excluded: generated, snapshot, locale and `i18n`/`l10n` directories, minified bundles, and
 /// common generated/declaration file suffixes (`.min.*`, `.generated.*`, `.pb.go`, `_pb2.py`,
@@ -53,37 +118,80 @@ pub(crate) struct InputFile {
 /// are pruned by the caller's shared `skip_dir` walk.
 #[must_use]
 pub(crate) fn is_excluded_path(path: &str) -> bool {
-    let normalised = path.replace('\\', "/").to_ascii_lowercase();
-    let mut name = "";
-    for segment in normalised.split('/') {
-        if matches!(
-            segment,
-            "generated"
-                | "__generated__"
-                | "snapshots"
-                | "__snapshots__"
-                | "locales"
-                | "locale"
-                | "i18n"
-                | "l10n"
-        ) {
-            return true;
-        }
-        name = segment;
-    }
-    name.contains(".min.")
-        || name.contains(".generated.")
-        || name.ends_with(".pb.go")
-        || name.ends_with("_pb2.py")
-        || name.ends_with(".d.ts")
-        || name.ends_with(".g.dart")
+    duplication_config::default_excluded(path)
 }
 
-/// Detect duplicate units across `files` and return a bounded report.
+/// Whether the duplication detector parses this path's language.
 #[must_use]
-#[allow(clippy::too_many_lines)] // reason: one bounded walk, unit collection, clustering and report pass.
+pub(crate) fn supports_path(path: &str) -> bool {
+    CodeLanguage::from_path(path).is_some()
+}
+
+/// Ratio of `duplicated_lines` to `loc` in basis points, half-up rounded, clamped `0..=10_000`.
+#[must_use]
+pub(crate) fn ratio_bp(duplicated_lines: u64, loc: u64) -> u16 {
+    if loc == 0 {
+        return 0;
+    }
+    let scaled =
+        (u128::from(duplicated_lines) * 10_000u128 + u128::from(loc) / 2) / u128::from(loc);
+    u16::try_from(scaled.min(10_000)).unwrap_or(10_000)
+}
+
+/// Detect duplicate units across `files` and return a bounded report using the legacy defaults
+/// (default thresholds, all kinds, default exclusions), preserving the pre-options result shape.
+#[must_use]
 pub(crate) fn detect(files: &[InputFile], walk_truncated: bool) -> DuplicationReport {
-    let mut truncated = walk_truncated;
+    let options = DetectOptions::default();
+    let outcome = detect_with_options(files, &options, walk_truncated);
+    let mut reasons = outcome.reasons.clone();
+    let mut items = outcome.retained.clone();
+    items.truncate(MAX_DUPLICATION_CLUSTERS);
+    let items_returned = items.len();
+    let items_omitted = outcome.clusters.saturating_sub(items_returned);
+    if items_omitted > 0 {
+        reasons.insert(DuplicationTruncationReason::ItemCap);
+    }
+    let duplicated_lines = outcome.duplicated_lines;
+    let ratio = ratio_bp(duplicated_lines, outcome.loc);
+    let files_analyzed = u64::try_from(files.len()).unwrap_or(u64::MAX);
+    let mut report = DuplicationReport {
+        engine: DuplicationEngine::default(),
+        files: outcome.files_analyzed,
+        loc: outcome.loc,
+        clusters: outcome.clusters,
+        items_returned,
+        items_omitted,
+        duplicated_lines,
+        ratio_bp: ratio,
+        truncated: false,
+        truncation_reasons: reasons.into_iter().collect(),
+        coverage: DuplicationCoverage {
+            files_walked: files_analyzed,
+            files_in_scope: files_analyzed,
+            files_analyzed: outcome.files_analyzed,
+            ..DuplicationCoverage::default()
+        },
+        items,
+        ..DuplicationReport::default()
+    };
+    report.refresh_counts();
+    report
+}
+
+/// Detect duplicate units with explicit thresholds, kinds and exclusions; returns every
+/// retained cluster for the complete artifact and the closed truncation reasons.
+#[must_use]
+#[allow(clippy::too_many_lines)] // reason: one bounded walk, unit collection, clustering and outcome pass.
+pub(crate) fn detect_with_options(
+    files: &[InputFile],
+    options: &DetectOptions,
+    walk_truncated: bool,
+) -> DetectOutcome {
+    let mut reasons: BTreeSet<DuplicationTruncationReason> = BTreeSet::new();
+    if walk_truncated {
+        reasons.insert(DuplicationTruncationReason::FileCap);
+    }
     let mut sorted_files: Vec<&InputFile> = files.iter().collect();
     sorted_files.sort_by(|left, right| left.path.cmp(&right.path));
     let mut units: Vec<Unit> = Vec::new();
@@ -94,29 +202,31 @@ pub(crate) fn detect(files: &[InputFile], walk_truncated: bool) -> DuplicationRe
         let Some(language) = CodeLanguage::from_path(&file.path) else {
             continue;
         };
-        if is_excluded_path(&file.path) {
+        if options.exclusions.is_excluded(&file.path) {
             continue;
         }
         let lines: Vec<&str> = file.text.lines().collect();
         files_analyzed = files_analyzed.saturating_add(1);
         loc = loc.saturating_add(u64::try_from(lines.len()).unwrap_or(u64::MAX));
         if units.len() >= MAX_DUPLICATION_UNITS {
-            truncated = true;
+            reasons.insert(DuplicationTruncationReason::UnitCap);
             continue;
         }
         let mut outline = symbols::Outline::default();
         symbols::parse_file(&file.path, &file.text, &mut outline);
-        truncated |= outline.truncated;
+        if outline.truncated {
+            reasons.insert(DuplicationTruncationReason::SymbolsCap);
+        }
         let metrics =
             symbols::function_metrics(&file.path, &file.text, symbols::MAX_SYMBOLS_PER_FILE);
         if metrics.len() >= symbols::MAX_SYMBOLS_PER_FILE {
-            truncated = true;
+            reasons.insert(DuplicationTruncationReason::SymbolsCap);
         }
         let seeds = file_seeds(&outline, &metrics);
         let mut collected = 0usize;
         for seed in &seeds {
             if units.len() >= MAX_DUPLICATION_UNITS {
-                truncated = true;
+                reasons.insert(DuplicationTruncationReason::UnitCap);
                 break;
             }
             if let Some(unit) = build_unit(
@@ -124,7 +234,8 @@ pub(crate) fn detect(files: &[InputFile], walk_truncated: bool) -> DuplicationRe
                 &lines,
                 language,
                 seed,
-                &mut truncated,
+                options,
+                &mut reasons,
                 &mut shingle_budget,
             ) {
                 units.push(unit);
@@ -139,18 +250,23 @@ pub(crate) fn detect(files: &[InputFile], walk_truncated: bool) -> DuplicationRe
                 &lines,
                 language,
                 &seed,
-                &mut truncated,
+                options,
+                &mut reasons,
                 &mut shingle_budget,
             )
         {
             units.push(unit);
         }
     }
-    let mut clusters = cluster_units(&units, &mut truncated);
+    let mut clusters = cluster_units(&units, options, &mut reasons);
     let total_clusters = clusters.len();
     let duplicated_lines = estimate_duplicated_lines(&clusters, &units);
-    clusters.truncate(MAX_DUPLICATION_CLUSTERS);
-    let mut items = Vec::with_capacity(clusters.len());
+    if clusters.len() > MAX_DUPLICATION_ENGINE_CLUSTERS {
+        reasons.insert(DuplicationTruncationReason::ClusterCap);
+        clusters.truncate(MAX_DUPLICATION_ENGINE_CLUSTERS);
+    }
+    let mut retained = Vec::with_capacity(clusters.len());
+    let mut locations_total = 0usize;
     for cluster in &clusters {
         let mut locations = Vec::new();
         for &unit_index in cluster.members.iter().take(MAX_DUPLICATION_LOCATIONS) {
@@ -163,9 +279,10 @@ pub(crate) fn detect(files: &[InputFile], walk_truncated: bool) -> DuplicationRe
             });
         }
         if cluster.members.len() > MAX_DUPLICATION_LOCATIONS {
-            truncated = true;
+            reasons.insert(DuplicationTruncationReason::LocationCap);
         }
-        items.push(DuplicationCluster {
+        locations_total = locations_total.saturating_add(locations.len());
+        retained.push(DuplicationCluster {
             kind: cluster.kind.as_str().to_owned(),
             language: cluster.language.name().to_owned(),
             tokens: cluster.tokens,
@@ -174,16 +291,14 @@ pub(crate) fn detect(files: &[InputFile], walk_truncated: bool) -> DuplicationRe
             locations,
         });
     }
-    if total_clusters > items.len() {
-        truncated = true;
-    }
-    DuplicationReport {
-        files: files_analyzed,
+    DetectOutcome {
+        files_analyzed,
         loc,
         clusters: total_clusters,
         duplicated_lines,
-        truncated,
-        items,
+        retained,
+        locations: locations_total,
+        reasons,
     }
 }
 
@@ -414,12 +529,17 @@ fn build_unit(
     lines: &[&str],
     language: CodeLanguage,
     seed: &Seed,
-    truncated: &mut bool,
+    options: &DetectOptions,
+    reasons: &mut BTreeSet<DuplicationTruncationReason>,
     shingle_budget: &mut usize,
 ) -> Option<Unit> {
     if seed.start_line == 0 || seed.end_line < seed.start_line {
         return None;
     }
+    let lines_count = seed
+        .end_line
+        .saturating_sub(seed.start_line)
+        .saturating_add(1);
     let unit_text = slice_lines(lines, seed.start_line, seed.end_line);
     let TokenizedUnit {
         normalized_hash,
@@ -427,7 +547,8 @@ fn build_unit(
         meaningful,
         shingles: raw_shingles,
     } = tokenize(&unit_text, language);
-    if !meaningful || tokens < MIN_UNIT_TOKENS {
+    // Both thresholds must hold: token count and line count are an explicit conjunction.
+    if !meaningful || tokens < options.min_tokens || lines_count < options.min_lines {
         return None;
     }
     let exact_hash = exact_content_hash(&unit_text);
@@ -437,16 +558,12 @@ fn build_unit(
     shingles.dedup();
     let remaining = MAX_DUPLICATION_SHINGLES.saturating_sub(*shingle_budget);
     if shingles.len() > remaining {
-        *truncated = true;
+        reasons.insert(DuplicationTruncationReason::ShingleCap);
         shingles.clear();
         index_keys.clear();
     } else {
         *shingle_budget += shingles.len();
     }
-    let lines_count = seed
-        .end_line
-        .saturating_sub(seed.start_line)
-        .saturating_add(1);
     Some(Unit {
         path: path.to_owned(),
         start_line: seed.start_line,
@@ -1267,12 +1384,27 @@ fn is_keyword(language: CodeLanguage, word: &str) -> bool {
     }
 }
 
-fn cluster_units(units: &[Unit], truncated: &mut bool) -> Vec<Cluster> {
+fn cluster_units(
+    units: &[Unit],
+    options: &DetectOptions,
+    reasons: &mut BTreeSet<DuplicationTruncationReason>,
+) -> Vec<Cluster> {
     let mut assigned = vec![false; units.len()];
     let mut clusters: Vec<Cluster> = Vec::new();
-    clusters.extend(exact_clusters(units, &mut assigned));
-    clusters.extend(normalized_clusters(units, &mut assigned));
-    clusters.extend(near_clusters(units, &mut assigned, truncated));
+    if options.kinds.exact {
+        clusters.extend(exact_clusters(units, &mut assigned));
+    }
+    if options.kinds.normalized {
+        clusters.extend(normalized_clusters(units, &mut assigned));
+    }
+    if options.kinds.near {
+        clusters.extend(near_clusters(
+            units,
+            &mut assigned,
+            options.min_similarity_bp,
+            reasons,
+        ));
+    }
     sort_clusters(&mut clusters, units);
     clusters
 }
@@ -1334,7 +1466,12 @@ fn normalized_clusters(units: &[Unit], assigned: &mut [bool]) -> Vec<Cluster> {
     clusters
 }
 
-fn near_clusters(units: &[Unit], assigned: &mut [bool], truncated: &mut bool) -> Vec<Cluster> {
+fn near_clusters(
+    units: &[Unit],
+    assigned: &mut [bool],
+    min_similarity_bp: u16,
+    reasons: &mut BTreeSet<DuplicationTruncationReason>,
+) -> Vec<Cluster> {
     let mut index_map: BTreeMap<(CodeLanguage, u64), Vec<usize>> = BTreeMap::new();
     for (unit_index, unit) in units.iter().enumerate() {
         if assigned[unit_index] || unit.index_keys.is_empty() || unit.shingles.is_empty() {
@@ -1356,7 +1493,15 @@ fn near_clusters(units: &[Unit], assigned: &mut [bool], truncated: &mut bool) ->
         if seed.index_keys.is_empty() || seed.shingles.is_empty() {
             continue;
         }
-        let matches = near_candidates(seed_index, seed, &index_map, units, assigned, truncated);
+        let matches = near_candidates(
+            seed_index,
+            seed,
+            &index_map,
+            units,
+            assigned,
+            min_similarity_bp,
+            reasons,
+        );
         if matches.is_empty() {
             continue;
         }
@@ -1388,7 +1533,8 @@ fn near_candidates(
     index_map: &BTreeMap<(CodeLanguage, u64), Vec<usize>>,
     units: &[Unit],
     assigned: &[bool],
-    truncated: &mut bool,
+    min_similarity_bp: u16,
+    reasons: &mut BTreeSet<DuplicationTruncationReason>,
 ) -> Vec<(usize, u16)> {
     let mut candidate_indices: BTreeSet<usize> = BTreeSet::new();
     let mut saturated = false;
@@ -1410,7 +1556,7 @@ fn near_candidates(
         }
     }
     if saturated {
-        *truncated = true;
+        reasons.insert(DuplicationTruncationReason::NearCandidateCap);
     }
     let mut matches = Vec::new();
     for candidate in candidate_indices {
@@ -1431,7 +1577,7 @@ fn near_candidates(
             continue;
         }
         let similarity = similarity_basis_points(shared, union);
-        if similarity >= NEAR_THRESHOLD_BP {
+        if similarity >= min_similarity_bp {
             matches.push((candidate, similarity));
         }
     }
@@ -1506,16 +1652,17 @@ fn location_order(unit: &Unit) -> (&str, u32, u32, &str) {
 
 fn sort_clusters(clusters: &mut [Cluster], units: &[Unit]) {
     clusters.sort_by(|left, right| {
-        left.kind
-            .rank()
-            .cmp(&right.kind.rank())
-            .then_with(|| right.lines.cmp(&left.lines))
+        right
+            .lines
+            .cmp(&left.lines)
             .then_with(|| right.tokens.cmp(&left.tokens))
+            .then_with(|| right.members.len().cmp(&left.members.len()))
             .then_with(|| {
                 let left_unit = &units[left.members[0]];
                 let right_unit = &units[right.members[0]];
                 location_order(left_unit).cmp(&location_order(right_unit))
             })
+            .then_with(|| left.kind.rank().cmp(&right.kind.rank()))
             .then_with(|| left.language.cmp(&right.language))
     });
 }

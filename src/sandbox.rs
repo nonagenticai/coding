@@ -52,6 +52,10 @@ pub const SCAN_ENV: &str = "CODING_RUNNER_SCAN";
 /// `CODING_RUNNER_ANALYZE`: whether the pinned runner image carries the analyze kind's analyzers
 /// (clippy is shared; ruff is baked in for this kind). Off unless set, same refusal as [`SCAN_ENV`].
 pub const ANALYZE_ENV: &str = "CODING_RUNNER_ANALYZE";
+/// `CODING_RUNNER_ANALYZE_OPTIONS`: whether the pinned runner image understands the additive
+/// analyze request fields (`input.analyze.scope` and `input.analyze.duplication`). Off unless
+/// set, same pre-Pod refusal as [`ANALYZE_ENV`].
+pub const ANALYZE_OPTIONS_ENV: &str = "CODING_RUNNER_ANALYZE_OPTIONS";
 /// `CODING_RUNNER_CRATE_MAP`: whether the pinned runner image implements the `crate_map` report
 /// (the compiled-in `PyPI`→crate table). Off unless set, so a worker rolled ahead of its image
 /// refuses the kind before a Pod instead of reporting it unimplemented from inside one.
@@ -245,6 +249,13 @@ pub enum SandboxError {
         "this worker's runner image does not carry the analyzers (set {ANALYZE_ENV}=1 when it does)"
     )]
     AnalyzeNotEnabled,
+    /// The job carries analyze scope or duplication options and the pinned runner image predates
+    /// the additive analyze request fields.
+    #[error(
+        "this worker's runner image does not understand analyze scope/duplication options (set \
+         {ANALYZE_OPTIONS_ENV}=1 when it does)"
+    )]
+    AnalyzeOptionsNotEnabled,
     /// The job asks for `crate_map` and the pinned runner image does not implement it.
     #[error(
         "this worker's runner image does not implement crate_map (set {CRATE_MAP_ENV}=1 when it \
@@ -393,6 +404,9 @@ pub struct SandboxConfig {
     /// Whether that image carries the static analyzers. `false` unless `CODING_RUNNER_ANALYZE`
     /// says so.
     pub analyze: bool,
+    /// Whether that image understands the additive analyze scope/duplication request fields.
+    /// `false` unless `CODING_RUNNER_ANALYZE_OPTIONS` says so.
+    pub analyze_options: bool,
     /// Whether that image implements the `crate_map` report. `false` unless
     /// `CODING_RUNNER_CRATE_MAP` says so.
     pub crate_map: bool,
@@ -502,6 +516,7 @@ impl SandboxConfig {
         let nextest = flag_from(get(NEXTEST_ENV).as_deref());
         let scan = flag_from(get(SCAN_ENV).as_deref());
         let analyze = flag_from(get(ANALYZE_ENV).as_deref());
+        let analyze_options = flag_from(get(ANALYZE_OPTIONS_ENV).as_deref());
         let crate_map = flag_from(get(CRATE_MAP_ENV).as_deref());
         let dependency_upgrade = flag_from(get(DEPENDENCY_UPGRADE_ENV).as_deref());
         let sbom = flag_from(get(SBOM_ENV).as_deref());
@@ -632,6 +647,7 @@ impl SandboxConfig {
             nextest,
             scan,
             analyze,
+            analyze_options,
             crate_map,
             dependency_upgrade,
             sbom,
@@ -655,6 +671,25 @@ impl SandboxConfig {
             cache,
         })
     }
+}
+
+/// Whether the job spec carries non-default `input.analyze.scope` or `input.analyze.duplication`.
+fn analyze_options_requested(spec_json: &Value) -> bool {
+    let Some(analyze) = spec_json.pointer("/input/analyze") else {
+        return false;
+    };
+    if analyze.is_null() {
+        return false;
+    }
+    let has_scope = analyze
+        .get("scope")
+        .is_some_and(|scope| scope.as_object().is_some_and(|object| !object.is_empty()));
+    let has_duplication = analyze.get("duplication").is_some_and(|duplication| {
+        duplication
+            .as_object()
+            .is_some_and(|object| !object.is_empty())
+    });
+    has_scope || has_duplication
 }
 
 /// Parse `CODING_RUNNER_PROFILES`. Unset or empty is `rust`, the image's historical content; an
@@ -1070,6 +1105,13 @@ impl Sandbox {
         })
     }
 
+    /// Whether this worker's runner image understands the additive analyze scope/duplication
+    /// request fields.
+    #[must_use]
+    pub fn analyze_options_enabled(&self) -> bool {
+        self.config.analyze_options
+    }
+
     /// Create the runner Pod for a job, returning its deterministic name.
     ///
     /// A `409 AlreadyExists` is this worker's own retry **only** when the existing Pod carries
@@ -1120,6 +1162,12 @@ impl Sandbox {
         }
         if kind == JobKind::Analyze && !self.config.analyze {
             return Err(SandboxError::AnalyzeNotEnabled);
+        }
+        if kind == JobKind::Analyze
+            && !self.config.analyze_options
+            && analyze_options_requested(spec_json)
+        {
+            return Err(SandboxError::AnalyzeOptionsNotEnabled);
         }
         // The report kinds are gated the same way: an image rolled before the kind existed would
         // answer it `unsupported` from inside the Pod, which reads like a verdict about the tree.
