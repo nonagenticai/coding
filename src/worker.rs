@@ -1450,17 +1450,17 @@ async fn execute_claim(
     // returning `cancelled`.
     let mut exec_future = executor(claim.clone());
     let outcome = if is_worker_side(claim.kind) {
-        let cancel_pool = pool.clone();
-        let cancel_owner = owner.clone();
-        let cancel_id = claim.id.clone();
+        let cancel_pool: PgPool = PgPool::clone(pool);
+        let cancel_owner: LeaseOwner = LeaseOwner::clone(&owner);
+        let cancel_id: String = String::clone(&claim.id);
         match run_worker_side(
             exec_future,
             &mut lease_lost,
             Duration::from_millis(200),
             move || {
-                let pool = cancel_pool.clone();
-                let owner = cancel_owner.clone();
-                let id = cancel_id.clone();
+                let pool = PgPool::clone(&cancel_pool);
+                let owner = LeaseOwner::clone(&cancel_owner);
+                let id = String::clone(&cancel_id);
                 async move { store::cancel_requested(&pool, &owner, &id).await }
             },
         )
@@ -1963,10 +1963,11 @@ mod tests {
         )
         .await
         .expect("no database error");
-        match outcome {
-            WorkerSideOutcome::Finished(Ok(value)) => assert_eq!(value["status"], "succeeded"),
-            other => panic!("expected the executor result, got {other:?}"),
-        }
+        let WorkerSideOutcome::Finished(result) = outcome else {
+            panic!("expected the executor result");
+        };
+        let value = result.expect("executor outcome");
+        assert_eq!(value["status"], "succeeded");
     }
 
     #[tokio::test]

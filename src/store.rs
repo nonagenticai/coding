@@ -293,29 +293,25 @@ pub async fn cancel_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, Ap
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
-    match updated {
-        Some(row) => {
-            let job = Job::try_from(row)?;
-            // A queued job becomes terminal here; a running job stays `running` until the
-            // worker confirms. Only the terminal transition writes a lifecycle event.
-            if job.status == JobStatus::Cancelled {
-                append_event_on(
-                    &mut tx,
-                    &job.id,
-                    "cancelled",
-                    &terminal_payload(JobStatus::Cancelled.as_str()),
-                )
-                .await?;
-            }
-            tx.commit().await?;
-            Ok(job)
-        }
-        None => {
-            // Already terminal or unknown: return the current state, still tenant-scoped.
-            tx.rollback().await?;
-            get_job(pool, tenant, id).await
-        }
+    let Some(row) = updated else {
+        // Already terminal or unknown: return the current state, still tenant-scoped.
+        tx.rollback().await?;
+        return get_job(pool, tenant, id).await;
+    };
+    let job = Job::try_from(row)?;
+    // A queued job becomes terminal here; a running job stays `running` until the worker
+    // confirms. Only the terminal transition writes a lifecycle event.
+    if job.status == JobStatus::Cancelled {
+        append_event_on(
+            &mut tx,
+            &job.id,
+            "cancelled",
+            &terminal_payload(JobStatus::Cancelled.as_str()),
+        )
+        .await?;
     }
+    tx.commit().await?;
+    Ok(job)
 }
 
 /// The fencing token for one claim: `<worker_id>/<uuid>`, minted by [`claim_job`].
