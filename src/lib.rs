@@ -20,6 +20,8 @@ pub mod mcp;
 pub mod parity;
 pub mod parity_behaviour;
 pub mod parity_schema;
+pub mod project_store;
+pub mod projects;
 pub mod read;
 pub mod repo_create;
 pub mod routes;
@@ -81,6 +83,7 @@ pub struct AppState {
         (name = "jobs", description = "Asynchronous work: create, poll, cancel, follow"),
         (name = "sources", description = "Upload a working tree a job can run against"),
         (name = "workspaces", description = "Editable working trees: read, search, apply, diff"),
+        (name = "projects", description = "Groups of repositories with combined graph, statistics and architecture"),
         (name = "github", description = "Typed server-side GitHub gateway for issues, branches, commits, PRs, Actions and workflows")
     )
 )]
@@ -108,6 +111,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .merge(job_files_router())
         .merge(job_artifacts_router())
         .merge(workspace_router())
+        .merge(project_router())
 }
 
 /// The complete report artifact routes, wrapped with a larger body limit for a runner's upload
@@ -159,6 +163,20 @@ fn workspace_router() -> OpenApiRouter<AppState> {
         .layer(axum::extract::DefaultBodyLimit::max(
             limits::MAX_WORKSPACE_REQUEST_BYTES,
         ))
+}
+
+/// The project routes: static-path POSTs with the project id in the body.
+fn project_router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(routes::projects::create_project))
+        .routes(routes!(routes::projects::list_projects))
+        .routes(routes!(routes::projects::get_project))
+        .routes(routes!(routes::projects::delete_project))
+        .routes(routes!(routes::projects::add_repo))
+        .routes(routes!(routes::projects::remove_repo))
+        .routes(routes!(routes::projects::project_graph))
+        .routes(routes!(routes::projects::project_stats))
+        .routes(routes!(routes::projects::project_architecture))
 }
 
 /// The `OpenAPI` document of this service (what `--print-openapi` writes). Needs no env and no DB.
