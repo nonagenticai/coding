@@ -4562,12 +4562,16 @@ async fn analyze_quality_reports_each_tool() {
         ..coding::runner::security::Tools::default()
     };
     let mut cancel = Cancellation::new().expect("signal handler");
+    let analyze = AnalyzeSpec {
+        families: vec![AnalyzeFamily::Quality],
+        ..AnalyzeSpec::default()
+    };
     let verdict = coding::runner::analysis::run(
         &tools,
         src,
         None,
         &work.source().join(".coding-target"),
-        &[AnalyzeFamily::Quality],
+        Some(&analyze),
         tokio::time::Instant::now() + std::time::Duration::from_secs(30),
         &mut cancel,
     )
