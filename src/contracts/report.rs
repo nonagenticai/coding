@@ -6,6 +6,7 @@
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use utoipa::ToSchema;
 
 /// Schema identifier carried on every contract report.
 pub const CONTRACT_SCHEMA: &str = "coding.contracts/1";
@@ -15,7 +16,8 @@ pub const CONTRACT_SCHEMA: &str = "coding.contracts/1";
 pub const MAX_CONTRACT_ITEMS: usize = 500;
 
 /// One source location attached to a finding.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = ContractLocation)]
 pub struct Location {
     /// Repository-relative file path.
     pub file: String,
@@ -84,7 +86,8 @@ impl Location {
 }
 
 /// One violation or warning finding.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = ContractViolation)]
 pub struct Violation {
     /// `FAIL` or `WARN`.
     pub severity: String,
@@ -182,7 +185,8 @@ impl Violation {
 }
 
 /// One file that could not be parsed. A parse error is never a pass.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = ContractParseError)]
 pub struct ParseError {
     /// Repository-relative file path.
     pub file: String,
@@ -196,7 +200,8 @@ pub struct ParseError {
 }
 
 /// Counts for one contract report.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = ContractSummary)]
 pub struct Summary {
     /// Source files read by the scan.
     pub files_scanned: usize,
@@ -245,7 +250,8 @@ pub struct Summary {
 }
 
 /// One declared route outcome in a `dead_surface` report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = ContractRouteOutcome)]
 pub struct RouteOutcome {
     /// Declaring service.
     pub service: String,
@@ -275,7 +281,8 @@ pub struct RouteOutcome {
 }
 
 /// One consumer call site attached to a route.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = ContractConsumerRef)]
 pub struct ConsumerRef {
     /// Axis: `python`, `frontend`, `graphql` or `supergraph`.
     pub axis: String,
@@ -288,7 +295,8 @@ pub struct ConsumerRef {
 }
 
 /// A consumer call that matched no declared route.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = ContractOrphanConsumer)]
 pub struct OrphanConsumer {
     /// Axis.
     pub axis: String,
@@ -310,7 +318,8 @@ pub struct OrphanConsumer {
 }
 
 /// Allowlist hygiene report for `dead_surface`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = ContractAllowlistReport)]
 pub struct AllowlistReport {
     /// Allowlist file read, when one was present.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -324,7 +333,8 @@ pub struct AllowlistReport {
 }
 
 /// Ratchet diff for `dead_surface`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = ContractRatchetReport)]
 pub struct RatchetReport {
     /// Baseline file read, when one was present.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -350,7 +360,8 @@ pub struct RatchetReport {
 }
 
 /// One service's ratchet difference.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = ContractServiceRatchetDiff)]
 pub struct ServiceRatchetDiff {
     /// Service name.
     pub service: String,
@@ -363,7 +374,8 @@ pub struct ServiceRatchetDiff {
 }
 
 /// One flow contract outcome.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = ContractFlowOutcome)]
 pub struct FlowOutcome {
     /// Declared flow name.
     pub name: String,
@@ -378,7 +390,8 @@ pub struct FlowOutcome {
 }
 
 /// The complete `coding.contracts/1` report.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = ContractReport)]
 pub struct Report {
     /// Schema identifier (`coding.contracts/1`).
     pub schema: String,
@@ -511,53 +524,66 @@ impl Report {
     /// Compact JSON form, trimmed to stay inside `max_bytes` for the runner result line.
     #[must_use]
     pub fn bounded_json(&self, max_bytes: usize) -> String {
-        let mut report = self.clone();
-        let mut line = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_owned());
+        let report = self.clone().bounded(max_bytes);
+        serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// Trim the detail lists until the compact JSON fits inside `max_bytes`, keeping the schema,
+    /// mode, status, summary counts and the `summary.truncated` flag. Used to bound the typed
+    /// report embedded in the runner result line.
+    #[must_use]
+    pub fn bounded(mut self, max_bytes: usize) -> Self {
+        let mut line = serde_json::to_string(&self).unwrap_or_else(|_| "{}".to_owned());
         while line.len() > max_bytes {
             let mut trimmed = false;
-            if !report.violations.is_empty() {
-                report.violations.truncate(report.violations.len() / 2);
+            if !self.violations.is_empty() {
+                self.violations.truncate(self.violations.len() / 2);
                 trimmed = true;
             }
-            if !report.warnings.is_empty() {
-                report.warnings.truncate(report.warnings.len() / 2);
+            if !self.warnings.is_empty() {
+                self.warnings.truncate(self.warnings.len() / 2);
                 trimmed = true;
             }
-            if !report.routes.is_empty() {
-                report.routes.truncate(report.routes.len() / 2);
+            if !self.routes.is_empty() {
+                self.routes.truncate(self.routes.len() / 2);
                 trimmed = true;
             }
-            if !report.orphans.is_empty() {
-                report.orphans.truncate(report.orphans.len() / 2);
+            if !self.orphans.is_empty() {
+                self.orphans.truncate(self.orphans.len() / 2);
                 trimmed = true;
             }
-            if report.notes.len() > 1 {
-                report.notes.truncate(1);
+            if self.notes.len() > 1 {
+                self.notes.truncate(1);
                 trimmed = true;
             }
-            if report.schema != CONTRACT_SCHEMA || report.mode.is_empty() {
+            if self.schema != CONTRACT_SCHEMA || self.mode.is_empty() {
                 trimmed = false;
             }
             if !trimmed {
                 // Drop everything but the schema, status and summary as a last resort.
-                report.violations.clear();
-                report.warnings.clear();
-                report.routes.clear();
-                report.orphans.clear();
-                report.notes.clear();
-                report.flows.clear();
-                report.summary.truncated = true;
-                report.complete = false;
-                line = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_owned());
+                self.drop_entries();
                 break;
             }
-            report.summary.truncated = true;
-            line = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_owned());
+            self.summary.truncated = true;
+            line = serde_json::to_string(&self).unwrap_or_else(|_| "{}".to_owned());
             if line.len() <= max_bytes {
                 break;
             }
         }
-        line
+        self
+    }
+
+    /// Drop every per-item detail list, keeping the schema, mode, status, summary counts and
+    /// truncation flags. Last-resort trim when a result line is over its byte budget.
+    pub fn drop_entries(&mut self) {
+        self.violations.clear();
+        self.warnings.clear();
+        self.routes.clear();
+        self.orphans.clear();
+        self.notes.clear();
+        self.flows.clear();
+        self.summary.truncated = true;
+        self.complete = false;
     }
 }
 

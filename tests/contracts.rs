@@ -1125,6 +1125,27 @@ async fn runner_executes_contract_in_process_and_returns_report_json() {
     assert_eq!(check.status, coding::runner::result::CheckStatus::Failed);
     let findings = check.findings.as_ref().expect("findings");
     assert!(findings.count >= 1);
+    // The typed report document is on the result's dedicated field.
+    let contracts = result.contracts.as_ref().expect("typed contract report");
+    assert_eq!(contracts.schema, "coding.contracts/1");
+    assert_eq!(contracts.mode, "check");
+    assert_eq!(contracts.status, "failed");
+    assert!(contracts.summary.client_calls >= 1);
+    assert_ne!(
+        contracts.violations,
+        [] as [coding::contracts::report::Violation; 0]
+    );
+    // Serialized with the rest of the runner result under `contracts`.
+    let result_json = serde_json::to_value(&result).expect("serialize result");
+    assert_eq!(result_json["contracts"]["schema"], "coding.contracts/1");
+    assert_eq!(result_json["contracts"]["mode"], "check");
+    assert_eq!(result_json["contracts"]["status"], "failed");
+    assert!(
+        result_json["contracts"]["violations"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
+    // The check keeps the bounded report JSON on output_tail for older consumers.
     let report_json: serde_json::Value =
         serde_json::from_str(check.output_tail.as_deref().expect("report json"))
             .expect("valid report json");
@@ -1164,6 +1185,54 @@ async fn runner_executes_contract_in_process_and_returns_report_json() {
     assert_eq!(
         result.checks[0].status,
         coding::runner::result::CheckStatus::Passed
+    );
+    let clean_contracts = result.contracts.as_ref().expect("typed contract report");
+    assert_eq!(clean_contracts.schema, "coding.contracts/1");
+    assert_eq!(clean_contracts.status, "passed");
+    assert_eq!(
+        clean_contracts.violations,
+        [] as [coding::contracts::report::Violation; 0]
+    );
+}
+
+#[test]
+fn a_non_contract_runner_result_omits_the_contracts_field() {
+    let result = RunnerResult::new(Status::Succeeded, "1 of 1 checks passed");
+    let value = serde_json::to_value(&result).expect("serialize result");
+    assert!(value.get("contracts").is_none());
+    assert_eq!(coding::contracts::CONTRACT_SCHEMA, "coding.contracts/1");
+}
+
+#[test]
+fn openapi_documents_the_contract_report_schema() {
+    let spec = serde_json::to_value(coding::openapi()).expect("openapi json");
+    let schemas = spec["components"]["schemas"]
+        .as_object()
+        .expect("component schemas");
+    for name in [
+        "ContractReport",
+        "ContractSummary",
+        "ContractViolation",
+        "ContractLocation",
+        "ContractRouteOutcome",
+        "ContractRatchetReport",
+    ] {
+        assert!(
+            schemas.get(name).is_some_and(serde_json::Value::is_object),
+            "missing contract schema {name} in OpenAPI: {}",
+            schemas.keys().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    let report = &schemas["ContractReport"];
+    assert_eq!(report["properties"]["schema"]["type"], "string");
+    assert!(report["properties"]["violations"].is_object());
+    assert!(report["properties"]["summary"].is_object());
+    assert!(
+        report["properties"]["summary"]
+            .get("$ref")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|reference| reference.contains("ContractSummary")),
+        "{report}"
     );
 }
 

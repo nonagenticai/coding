@@ -90,7 +90,8 @@ pub struct AppState {
         (name = "workspaces", description = "Editable working trees: read, search, apply, diff"),
         (name = "projects", description = "Groups of repositories with combined graph, statistics and architecture"),
         (name = "github", description = "Typed server-side GitHub gateway for issues, branches, commits, PRs, Actions and workflows")
-    )
+    ),
+    components(schemas(crate::contracts::report::Report))
 )]
 struct ApiDoc;
 

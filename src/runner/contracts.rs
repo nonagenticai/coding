@@ -1,12 +1,11 @@
 //! Runner-side execution of the `contract` job kind.
 //!
 //! The evaluator ([`crate::contracts::scan`]) is pure Rust and runs in-process over the
-//! materialised source tree. The full `coding.contracts/1` report is attached to the result
-//! check: violations and warnings become structured [`Finding`] items, and the versioned report
-//! JSON is carried in the check's `output_tail` because [`RunnerResult`] has no dedicated
-//! `contracts` field in this wave. The smallest integration for the result contract owner is to
-//! add `pub contracts: Option<crate::contracts::Report>` to [`RunnerResult`] (with a `with_contracts`
-//! helper and a `bounded_line` trim) and copy the report there instead of `output_tail`.
+//! materialised source tree. The full `coding.contracts/1` report is attached to the typed
+//! [`RunnerResult::contracts`] field for a single-source job, and violations and warnings also
+//! become structured [`Finding`] items on the result check. The check's `output_tail` keeps the
+//! bounded report JSON for older consumers and for multi-source jobs, where each source's report
+//! stays on its own check.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -33,6 +32,7 @@ pub fn execute(
     let started = tokio::time::Instant::now();
     let mut all_passed = true;
     let mut summaries: Vec<String> = Vec::new();
+    let mut reports: Vec<Report> = Vec::with_capacity(units.len());
     for (name, dir) in units {
         let report = scan::run(dir, spec);
         let duration_ms = elapsed_ms(started);
@@ -45,6 +45,7 @@ pub fn execute(
             duration_ms,
             passed,
         ));
+        reports.push(report);
     }
     result.status = if all_passed {
         Status::Succeeded
@@ -52,6 +53,11 @@ pub fn execute(
         Status::Failed
     };
     result.summary = summaries.join("; ");
+    if reports.len() == 1
+        && let Some(report) = reports.into_iter().next()
+    {
+        result = result.with_contracts(Some(report.bounded(MAX_CHECK_OUTPUT_BYTES)));
+    }
     result
 }
 
@@ -83,9 +89,9 @@ fn check_from_report(
         },
         exit_code: None,
         duration_ms,
-        // The versioned report travels in the check's output field until the result struct
-        // exposes a dedicated `contracts` field. It is bounded to the documented 32 KiB check
-        // output window so the final NDJSON line stays parseable.
+        // Keep the bounded report JSON in the check output for consumers written before the
+        // typed `contracts` field, and for multi-source jobs where each source has its own
+        // check. It is bounded to the documented 32 KiB check output window.
         output_tail: Some(report.bounded_json(MAX_CHECK_OUTPUT_BYTES)),
         findings: Some(findings),
         reason: None,

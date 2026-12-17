@@ -1094,6 +1094,11 @@ pub struct RunnerResult {
     /// while keeping every case entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parity_behaviour: Option<crate::parity_behaviour::Report>,
+    /// The `coding.contracts/1` report document, for `contract` only. Present for a single-source
+    /// contract job; absent for every other kind and for multi-source jobs (whose per-source
+    /// reports stay on each check's `output_tail`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contracts: Option<crate::contracts::Report>,
     /// The computed `PyPI`→crate map, for `crate_map` only. Each report is bounded at construction
     /// ([`CrateMapReport::bounded`]); [`bounded_line`] still halves the entry lists if a job
     /// carries several reports and overflows.
@@ -1162,6 +1167,7 @@ impl RunnerResult {
             parity: None,
             parity_schema: None,
             parity_behaviour: None,
+            contracts: None,
             crate_maps: Vec::new(),
             sboms: Vec::new(),
             analysis: Vec::new(),
@@ -1189,6 +1195,13 @@ impl RunnerResult {
     #[must_use]
     pub fn with_sources(mut self, sources: Vec<SourceInfo>) -> Self {
         self.sources = sources;
+        self
+    }
+
+    /// Attach the `coding.contracts/1` report of a `contract` job.
+    #[must_use]
+    pub fn with_contracts(mut self, contracts: Option<crate::contracts::Report>) -> Self {
+        self.contracts = contracts;
         self
     }
 
@@ -1258,8 +1271,8 @@ pub fn emit(result: &RunnerResult) -> bool {
 /// [`MAX_CHECK_OUTPUT_BYTES`]-sized tails. The worker reads at most 256 KiB of log and keeps the END; a line larger than
 /// that is cut at its head and can no longer be parsed, which the worker must never read as a
 /// pass. So the producer bounds its own line: output tails are replaced by a marker, newest
-/// first, until the line fits; then the parity report, findings, crate maps and SBOMs are halved.
-/// Checks, names and the verdict always survive.
+/// first, until the line fits; then the parity and contract reports drop entries, and findings,
+/// crate maps and SBOMs are halved. Checks, names and the verdict always survive.
 #[allow(clippy::too_many_lines)] // reason: one bounded trim sequence; order is the budget contract.
 fn bounded_line(result: &RunnerResult) -> Option<String> {
     let mut result = result.clone();
@@ -1289,6 +1302,14 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
     }
     if line.len() > RESULT_LINE_BUDGET
         && let Some(report) = result.parity_behaviour.as_mut()
+    {
+        report.drop_entries();
+        line = serialise(&result)?;
+    }
+    // The contract report is bounded at construction; if a job still overflows, drop its per-item
+    // detail lists while keeping the schema, mode, status and summary counts.
+    if line.len() > RESULT_LINE_BUDGET
+        && let Some(report) = result.contracts.as_mut()
     {
         report.drop_entries();
         line = serialise(&result)?;
@@ -2079,5 +2100,66 @@ mod tests {
         assert!(!duplication_artifact_complete(&[
             DuplicationTruncationReason::UnitCap
         ]));
+    }
+
+    #[test]
+    fn a_contract_result_carries_the_typed_report_and_other_kinds_do_not() {
+        let mut report = crate::contracts::Report::new("check");
+        report.fail(crate::contracts::report::Violation::new(
+            "FAIL",
+            "route_path",
+            "client calls a route that does not exist",
+        ));
+        report.finish();
+        let result = RunnerResult::new(Status::Failed, "contract check: failed")
+            .with_contracts(Some(report));
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["contracts"]["schema"], "coding.contracts/1");
+        assert_eq!(value["contracts"]["mode"], "check");
+        assert_eq!(value["contracts"]["status"], "failed");
+        assert_eq!(value["contracts"]["summary"]["violations"], 1);
+        assert_eq!(value["contracts"]["violations"][0]["kind"], "route_path");
+
+        // A non-contract job never carries the field.
+        let plain = RunnerResult::new(Status::Succeeded, "ok");
+        let plain_value = serde_json::to_value(&plain).unwrap();
+        assert!(plain_value.get("contracts").is_none());
+        let line = bounded_line(&plain).expect("serialises");
+        let line_value: Value = serde_json::from_str(&line).expect("parses");
+        assert!(line_value["coding_result"].get("contracts").is_none());
+    }
+
+    #[test]
+    fn a_contract_report_line_stays_inside_the_budget() {
+        let mut report = crate::contracts::Report::new("check");
+        for index in 0..400 {
+            let violation = crate::contracts::report::Violation::new(
+                "FAIL",
+                "route_path",
+                format!("finding {index}"),
+            );
+            report.fail(violation.evidence("x".repeat(600)));
+        }
+        report.finish();
+        let result = RunnerResult::new(Status::Failed, "contract check: failed")
+            .with_contracts(Some(report));
+        let line = bounded_line(&result).expect("serialises");
+        assert!(
+            line.len() <= RESULT_LINE_BUDGET,
+            "line is {} bytes, over {RESULT_LINE_BUDGET}",
+            line.len()
+        );
+        let value: Value = serde_json::from_str(&line).expect("parses");
+        let contracts = &value["coding_result"]["contracts"];
+        assert_eq!(contracts["schema"], "coding.contracts/1");
+        assert_eq!(contracts["mode"], "check");
+        assert_eq!(contracts["status"], "failed");
+        assert_eq!(contracts["summary"]["violations"], 400);
+        assert_eq!(contracts["summary"]["truncated"], true);
+        assert_eq!(contracts["complete"], false);
+        assert_eq!(
+            contracts["violations"].as_array().unwrap().as_slice(),
+            [] as [Value; 0]
+        );
     }
 }
