@@ -8,10 +8,14 @@
 	import Status from '$lib/ui/Status.svelte';
 	import JsonView from '$lib/ui/JsonView.svelte';
 	import JobResult from '$lib/jobs/JobResult.svelte';
+	import HistoryContract from '$lib/jobs/history-contract.svelte';
 	import { eventSummary } from '$lib/jobs/results';
+	import { extractContractReports } from '$lib/jobs/history-contract';
+	import { artifactDownloadHref, artifactFileName, jobArtifacts } from '$lib/jobs/history-artifacts';
+	import { extractJobContext, projectActionsHref } from '$lib/jobs/history-model';
 	import { apiGet } from '$lib/api/client';
 	import { ApiError } from '$lib/api/errors';
-	import { formatDurationMs, formatTime, isTerminalStatus } from '$lib/helpers';
+	import { formatBytes, formatDurationMs, formatTime, isTerminalStatus, shortId } from '$lib/helpers';
 	import type { Capabilities, Job, JobEvent, JobEventsPage } from '$lib/api/types';
 
 	interface Data {
@@ -27,6 +31,9 @@
 	const job = $derived(data.job);
 	const terminal = $derived(isTerminalStatus(job.status));
 	const capabilities = $derived(data.capabilities ?? null);
+	const context = $derived(extractJobContext(job));
+	const artifacts = $derived(jobArtifacts(job.result));
+	const contractReports = $derived(extractContractReports(job.result));
 
 	// Server load already fetched events after=0; polling appends new pages from data.next.
 	let polledEvents = $state<JobEvent[]>([]);
@@ -145,6 +152,40 @@
 		<dd class="mono">{job.id}</dd>
 		<dt>Kind</dt>
 		<dd>{job.kind}</dd>
+		{#if context}
+			{#if context.projectId || context.projectName}
+				<dt>Project</dt>
+				<dd>
+					{#if context.projectId}
+						<a href={projectActionsHref(context.projectId)} data-testid="job-context-project">
+							{context.projectName ?? context.projectId}
+						</a>
+					{:else}
+						{context.projectName}
+					{/if}
+				</dd>
+			{/if}
+			{#if context.repo}
+				<dt>Repository</dt>
+				<dd class="mono" data-testid="job-context-repo">{context.repo}</dd>
+			{/if}
+			{#if context.actionId || context.action}
+				<dt>Action</dt>
+				<dd data-testid="job-context-action">
+					{context.actionId ??
+						context.action}{#if context.actionId && context.action && context.action !== context.actionId}
+						<span class="muted"> — {context.action}</span>
+					{/if}
+				</dd>
+			{/if}
+			{#if context.workspaceId}
+				<dt>Workspace</dt>
+				<dd class="mono">{context.workspaceId}</dd>
+			{/if}
+		{:else if job.workspace_id}
+			<dt>Workspace</dt>
+			<dd class="mono">{job.workspace_id}</dd>
+		{/if}
 		<dt>Queued</dt>
 		<dd>{formatTime(job.timings?.queued_at)}</dd>
 		<dt>Started</dt>
@@ -162,9 +203,76 @@
 
 {#if job.result !== undefined && job.result !== null}
 	<Card title="Result" sub="Readable view of the job result; raw JSON is available at the bottom.">
+		{#if contractReports.length > 0}
+			<div data-testid="contract-report-section">
+				<HistoryContract reports={contractReports} />
+			</div>
+		{/if}
 		<JobResult result={job.result} {capabilities} />
 	</Card>
 {/if}
+
+<Card
+	title="Artifacts"
+	sub="Complete report artifacts stored for this job, fetched through POST /api/jobs/artifacts."
+>
+	{#if artifacts.length === 0}
+		<p class="muted empty" data-testid="artifacts-empty">
+			{#if !terminal}
+				No artifacts yet — report artifacts appear after the job finishes and uploads them.
+			{:else if job.status === 'succeeded' || job.status === 'failed'}
+				This job result declares no stored report artifacts.
+			{:else}
+				This job ended in state “{job.status}” and declares no stored report artifacts.
+			{/if}
+		</p>
+	{:else}
+		<ul class="artifact-list" data-testid="artifact-list">
+			{#each artifacts as artifact (artifact.key)}
+				<li class="artifact" data-testid="artifact-item">
+					<div class="artifact-head">
+						<span class="mono artifact-name">{artifact.name}</span>
+						{#if artifact.format}<Chip text={artifact.format} variant="tool" />{/if}
+						{#if artifact.complete === true}
+							<Chip text="complete" variant="ok" />
+						{:else if artifact.complete === false}
+							<Chip text="incomplete" variant="warn" />
+						{/if}
+					</div>
+					<div class="artifact-meta muted">
+						{#if artifact.detail}<span>{artifact.detail}</span>{/if}
+						{#if artifact.uncompressedBytes !== null}
+							<span>{formatBytes(artifact.uncompressedBytes)} uncompressed</span>
+						{/if}
+						{#if artifact.compressedBytes !== null}
+							<span>{formatBytes(artifact.compressedBytes)} stored</span>
+						{/if}
+						{#if artifact.sha256}
+							<span>
+								sha256 <code title={artifact.sha256}>{shortId(artifact.sha256, 16)}</code>
+							</span>
+						{/if}
+					</div>
+					<div class="row">
+						<a
+							class="btn sm"
+							href={artifactDownloadHref(job.id, artifact)}
+							download={artifactFileName(job.id, artifact)}
+							data-testid="artifact-download"
+						>
+							Download {artifact.name}
+						</a>
+					</div>
+				</li>
+			{/each}
+		</ul>
+		<p class="muted artifact-note">
+			Downloads stream the stored JSON via POST /api/jobs/artifacts and keep the exact uploaded bytes (sha256
+			preserved). A missing artifact answers 404 artifact_not_found; a failed verification answers 503
+			artifact_unavailable, both shown as explicit errors from the download link.
+		</p>
+	{/if}
+</Card>
 
 <Card
 	title="Events"
@@ -211,6 +319,50 @@
 	}
 	.empty {
 		margin: 0;
+	}
+	.artifact-list {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		gap: 10px;
+		min-width: 0;
+	}
+	.artifact {
+		border: 1px solid var(--line);
+		border-radius: 8px;
+		padding: 10px 12px;
+		display: grid;
+		gap: 6px;
+		min-width: 0;
+		background: var(--panel);
+	}
+	.artifact-head {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px 10px;
+		min-width: 0;
+	}
+	.artifact-name {
+		font-weight: 600;
+		overflow-wrap: anywhere;
+	}
+	.artifact-meta {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 4px 12px;
+		font-size: 12px;
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
+	.artifact-meta code {
+		font-family: var(--mono);
+		font-size: 11.5px;
+	}
+	.artifact-note {
+		margin: 10px 0 0;
+		font-size: 12px;
 	}
 	.timeline {
 		list-style: none;
