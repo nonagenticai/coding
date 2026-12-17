@@ -28,18 +28,46 @@ All notable changes to this project are documented here. The format follows
   requires a `coding` licence bearer and injects `X-Tenant-Id`; `CODING_MCP_HTTP_URL` overrides
   the loopback base URL (`CODING_MCP_POLL_MS`, `CODING_MCP_TASKS` and `CODING_MCP_TASK_TTL_MS`
   apply as for stdio). The `coding-mcp` stdio adapter is unchanged. See `docs/MCP.md`.
-- Web console at `https://coding.nonagentic.ai` (`web/`): a SvelteKit 3 app that signs in with a
-  licence token stored in an AES-256-GCM encrypted `httpOnly` session cookie, proxies the coding
-  API server-side through a same-origin BFF (`/api/[...rest]`) with no CORS, and provides
-  `/login`, `/`, `/jobs`, `/jobs/[id]` and `/access` pages (overview, job submit/upload, status,
-  events, cancel, result, and API/MCP access details). Configured by `ORIGIN`, `CODING_UPSTREAM`
-  (default `https://api.nonagentic.ai/coding`) and `SESSION_SECRET` (≥ 32 chars); see
-  `docs/ARCHITECTURE.md`.
+- Web console at `https://coding.nonagentic.ai` (`web/`): a SvelteKit 3 app that signs in through
+  Keycloak (portal realm, confidential client `coding-web`, Authorization Code + PKCE handled
+  server-side by the BFF). The token pair lives in an AES-256-GCM encrypted `httpOnly` session
+  cookie (v2 envelope), access tokens refresh server-side, logout ends the Keycloak session, and
+  the BFF forwards the Keycloak access token as Bearer to `https://api.nonagentic.ai/coding`
+  where edge JWT mode resolves `tenant_id` + the active coding licence (granted via
+  portal.nonagentic.ai). Licence-token paste login is gone; `GET /healthz` is the unauthenticated
+  probe. The console proxies the coding API server-side through same-origin `/api/[...rest]`
+  with no CORS and provides `/login`, `/`, `/jobs`, `/jobs/[id]` and `/access`. Keycloak gates
+  only the browser console: the REST API, `POST /coding/mcp` (MCP clients use licence bearer
+  tokens and do not need Keycloak), `coding-mcp` stdio, CLI `CODING_TOKEN`, CI
+  `CODING_GATE_TOKEN`, Claude Code/claude-fleet skills and git hooks keep licence-bearer auth.
+  Configured by `SESSION_SECRET`, `KEYCLOAK_CLIENT_SECRET`,
+  `ORIGIN`, `CODING_UPSTREAM`, `PUBLIC_KEYCLOAK_URL`, `PUBLIC_KEYCLOAK_REALM`,
+  `PUBLIC_KEYCLOAK_CLIENT_ID` and `KEYCLOAK_SCOPES`; see `docs/ARCHITECTURE.md`.
+- Task-first jobs UI at `/jobs` and readable results at `/jobs/[id]`: capability-driven presets
+  (Find duplicate code → `analyze` families `["duplication"]`, Full static analysis, Security &
+  dependency scan, Run tests, Lint, Build, Check, plus Other job kind), sources as archive
+  upload, browser folder packing with visible/editable default exclusions and enforced limits,
+  allowlisted git (private repos use folder pack/archive upload because the allowlist is only
+  `nonagenticai/*` and `conveyor-coding/*`), inline files or workspace id. A live "What will be
+  scanned" panel shows languages, fixed exclusions, fixed thresholds, caps and source limits; the
+  request preview is live JSON with a rotating idempotency key; invalid input lists every blocking
+  reason and 400/402/403/404/409/413/422/429/5xx errors map to actionable callouts that preserve
+  the draft. Results render duplication KPIs (files, LOC, clusters, duplicated lines), cluster
+  kind/language/similarity/tokens/lines and `path:start–end` locations with symbols, truncation
+  warnings with raw JSON still available, other analysis families and checks.
+- `GET /api/capabilities` gains additive fields for task-facing clients: `analyze_families`
+  (description, result key, supported ecosystems, fixed thresholds and caps), `scan_checks`
+  (`secret`, `dependencies`, `iac`), `sources` (kinds, upload/inline limits, git enabled/host/
+  allowlist-only), `presets`, and per-kind `title`/`description`/`source_kinds`/
+  `requires_source` on `analyze` and `scan`.
 - `analyze` gains the `duplication` family (`analysis:duplication`): deterministic, bounded
   exact/normalized/near clone detection over tree-sitter function/container units and
   normalized-token shingles (Rust, Python, JavaScript, TypeScript, Go, C/C++, Java, C#), with
   excluded generated/snapshot/locale/minified paths, per-cluster locations/symbols/token/line size
   and similarity, true cluster counts, and a deduplicated line-based duplicated-line estimate.
+  Duplication clusters now join the analyze summary findings count and surface truncation in
+  `summary`; oversized results stay inside the 192 KiB result-line budget by clipping duplication
+  detail (locations, then clusters) with `truncated: true` while keeping the counts.
 - `input.options.test_filter` restricts a `test`/`check` run to matching tests (a nextest filter
   expression on the Rust test step, a pytest `-k` expression on the Python one) and skips Rust
   doctests when set; gated on the runner image's `CODING_RUNNER_TEST_FILTER` flag.

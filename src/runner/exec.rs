@@ -2213,6 +2213,10 @@ fn finish_analysis(mut result: RunnerResult) -> RunnerResult {
                 findings += report_findings.count;
                 truncated |= report_findings.truncated;
             }
+            if let Some(duplication) = &family.duplication {
+                findings += duplication.clusters;
+                truncated |= duplication.truncated;
+            }
         }
     }
     let total = ran + failed + unsupported;
@@ -3473,6 +3477,9 @@ pub fn default_source_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::result::{
+        AnalysisReport, DuplicationReport, FamilyReport, FamilyStatus, Findings,
+    };
 
     #[test]
     fn parses_both_sccache_stats_shapes_and_refuses_a_guess() {
@@ -3652,5 +3659,73 @@ mod tests {
         let result = finish_security(result);
         assert_eq!(result.status, Status::Unsupported, "{result:?}");
         assert_eq!(result.summary, "no scanner could run on this tree");
+    }
+
+    fn quality_family(findings: usize) -> FamilyReport {
+        FamilyReport {
+            family: "quality".to_owned(),
+            status: FamilyStatus::Ran,
+            reason: None,
+            findings: Some(Findings {
+                count: findings,
+                truncated: false,
+                items: Vec::new(),
+            }),
+            structure: None,
+            complexity: None,
+            duplication: None,
+            dependencies: None,
+            duration_ms: 1,
+        }
+    }
+
+    fn duplication_family(clusters: usize, truncated: bool) -> AnalysisReport {
+        AnalysisReport {
+            source: None,
+            ecosystem: "rust".to_owned(),
+            families: vec![FamilyReport {
+                family: "duplication".to_owned(),
+                status: FamilyStatus::Ran,
+                reason: None,
+                findings: None,
+                structure: None,
+                complexity: None,
+                duplication: Some(DuplicationReport {
+                    files: 2,
+                    loc: 20,
+                    clusters,
+                    duplicated_lines: 12,
+                    truncated,
+                    items: Vec::new(),
+                }),
+                dependencies: None,
+                duration_ms: 1,
+            }],
+        }
+    }
+
+    #[test]
+    fn analyze_summary_counts_duplication_clusters_and_truncation() {
+        let mut result = RunnerResult::new(Status::Succeeded, "");
+        let mut report = duplication_family(3, false);
+        report.families.push(quality_family(2));
+        result.analysis.push(report);
+        let result = finish_analysis(result);
+        assert_eq!(result.status, Status::Succeeded);
+        assert!(
+            result.summary.contains("(5 findings)"),
+            "duplication clusters must join the findings count: {}",
+            result.summary
+        );
+        assert!(!result.summary.contains("list truncated"));
+
+        let mut truncated = RunnerResult::new(Status::Succeeded, "");
+        truncated.analysis.push(duplication_family(31, true));
+        let truncated = finish_analysis(truncated);
+        assert!(
+            truncated.summary.contains("(31 findings, list truncated)"),
+            "a bounded duplication report must surface its truncation: {}",
+            truncated.summary
+        );
     }
 }

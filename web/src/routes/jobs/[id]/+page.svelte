@@ -7,22 +7,26 @@
 	import Chip from '$lib/ui/Chip.svelte';
 	import Status from '$lib/ui/Status.svelte';
 	import JsonView from '$lib/ui/JsonView.svelte';
+	import JobResult from '$lib/jobs/JobResult.svelte';
+	import { eventSummary } from '$lib/jobs/results';
 	import { apiGet } from '$lib/api/client';
 	import { ApiError } from '$lib/api/errors';
 	import { formatDurationMs, formatTime, isTerminalStatus } from '$lib/helpers';
-	import type { Job, JobEvent, JobEventsPage } from '$lib/api/types';
+	import type { Capabilities, Job, JobEvent, JobEventsPage } from '$lib/api/types';
 
 	interface Data {
 		job: Job;
 		events: JobEvent[];
 		next: number;
 		eventsError: string | null;
+		capabilities?: Capabilities | null;
 	}
 
 	let { data, form }: { data: Data; form?: { cancelMessage?: string | null } | null } = $props();
 
 	const job = $derived(data.job);
 	const terminal = $derived(isTerminalStatus(job.status));
+	const capabilities = $derived(data.capabilities ?? null);
 
 	// Server load already fetched events after=0; polling appends new pages from data.next.
 	let polledEvents = $state<JobEvent[]>([]);
@@ -99,7 +103,7 @@
 
 <svelte:head><title>Job {job.id} · Coding</title></svelte:head>
 
-<PageHead title="Job {job.id}" sub="Status, event log and result for one coding job.">
+<PageHead title="Job {job.id}" sub="Status, event log and readable result for one coding job.">
 	{#snippet actions()}
 		<a class="btn" href="/jobs">← Jobs</a>
 		<form method="POST" action="?/cancel">
@@ -157,8 +161,8 @@
 </Card>
 
 {#if job.result !== undefined && job.result !== null}
-	<Card title="Result">
-		<JsonView value={job.result} />
+	<Card title="Result" sub="Readable view of the job result; raw JSON is available at the bottom.">
+		<JobResult result={job.result} {capabilities} />
 	</Card>
 {/if}
 
@@ -176,34 +180,25 @@
 	{#if events.length === 0}
 		<p class="empty pad">No events yet.</p>
 	{:else}
-		<div class="tbl-wrap">
-			<table class="tbl">
-				<thead>
-					<tr>
-						<th class="r">Seq</th>
-						<th>At</th>
-						<th>Kind</th>
-						<th>Payload</th>
-					</tr>
-				</thead>
-				<tbody>
-					{#each events as event (event.seq)}
-						<tr>
-							<td class="r mono">{event.seq}</td>
-							<td>{formatTime(event.at)}</td>
-							<td><Chip text={event.kind} variant="accent" /></td>
-							<td>
-								{#if event.payload !== undefined}
-									<JsonView value={event.payload} />
-								{:else}
-									<span class="muted">—</span>
-								{/if}
-							</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-		</div>
+		<ol class="timeline pad" aria-label="Job events" aria-live="polite">
+			{#each events as event (event.seq)}
+				{@const summary = eventSummary(event)}
+				<li class="event">
+					<div class="event-head">
+						<span class="mono seq">#{event.seq}</span>
+						<Chip text={event.kind} variant="accent" />
+						<time class="muted at" datetime={event.at}>{formatTime(event.at)}</time>
+						{#if summary}<span class="event-summary">{summary}</span>{/if}
+					</div>
+					{#if event.payload !== undefined}
+						<details class="event-payload">
+							<summary>Show payload</summary>
+							<JsonView value={event.payload} />
+						</details>
+					{/if}
+				</li>
+			{/each}
+		</ol>
 	{/if}
 </Card>
 
@@ -216,5 +211,47 @@
 	}
 	.empty {
 		margin: 0;
+	}
+	.timeline {
+		list-style: none;
+		margin: 0;
+		display: grid;
+		gap: 0;
+	}
+	.event {
+		padding: 10px 0;
+		border-bottom: 1px solid var(--line-2);
+		display: grid;
+		gap: 6px;
+		min-width: 0;
+	}
+	.event:last-child {
+		border-bottom: 0;
+	}
+	.event-head {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px 10px;
+		min-width: 0;
+	}
+	.seq {
+		color: var(--muted);
+	}
+	.at {
+		font-size: 12px;
+	}
+	.event-summary {
+		font-size: 12.5px;
+		color: var(--muted);
+		overflow-wrap: anywhere;
+	}
+	.event-payload summary {
+		cursor: pointer;
+		font-size: 12px;
+		color: var(--accent);
+	}
+	.event-payload[open] summary {
+		margin-bottom: 6px;
 	}
 </style>

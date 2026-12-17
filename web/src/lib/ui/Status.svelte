@@ -7,6 +7,8 @@
 		completed: 'ok',
 		success: 'ok',
 		succeeded: 'ok',
+		passed: 'ok',
+		ran: 'ok',
 		PUBLISHED: 'ok',
 		warn: 'warn',
 		beta: 'warn',

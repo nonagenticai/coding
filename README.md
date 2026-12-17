@@ -14,7 +14,9 @@ Consumers:
   checks in the same job image CI uses, from a machine with no toolchain and no Docker: cargo
   fmt/clippy/test for Rust, uv/ruff/ty/pytest for Python.
 - **Browser** — the web console at `https://coding.nonagentic.ai` (`web/`, SvelteKit), which
-  signs in with a licence token and proxies the coding API server-side.
+  signs in through Keycloak (portal realm, confidential client `coding-web`) and proxies the
+  coding API server-side. Keycloak gates only the browser host; every other consumer keeps the
+  licence-bearer credentials below.
 
 The service's API base behind the licence gateway is `https://api.nonagentic.ai/coding`
 (paths are unversioned: `/api/<resource>`; the edge rewrites `/coding/` to `/` and injects the
@@ -40,21 +42,75 @@ The `coding-mcp` stdio binary remains the local adapter (journal file, unchanged
 
 ### Web console (`web/`)
 
-The console at `https://coding.nonagentic.ai` is a Kit 3 / Svelte 5 app in `web/` (Node 26).
-A licence holder signs in at `/login` with a licence token; the server validates it against
-`POST ${CODING_UPSTREAM}/api/jobs/list {"limit":1}`, then keeps it in an AES-256-GCM encrypted
-`httpOnly` cookie (`coding_session`, `SameSite=Lax`, 12 h). The token is never placed in browser
-storage, URLs, logs or page data. Pages: `/` (overview), `/jobs` (list, filters, submit, upload),
-`/jobs/[id]` (status, events, cancel, result) and `/access` (API base, MCP endpoint, Bearer
-header, curl and MCP client snippets).
+The console at `https://coding.nonagentic.ai` is a Kit 3 / Svelte 5 app in `web/` (Node 26) that
+signs in through Keycloak's **portal** realm as the confidential client `coding-web`.
 
-The browser never calls the coding API directly: same-origin `/api/[...rest]` is a server-side
-proxy that rejects requests without a valid session (401, no upstream fetch), refuses
-cross-origin writes (403), whitelists headers and injects `Authorization: Bearer <session
-token>` and adds no CORS. Configuration: `ORIGIN` (e.g. `https://coding.nonagentic.ai`),
-`CODING_UPSTREAM` (default `https://api.nonagentic.ai/coding`), `SESSION_SECRET` (required,
-≥ 32 chars), plus `PORT` (default 3000), `HOST` (`0.0.0.0` in the container),
-`PUBLIC_APP_NAME`, `PUBLIC_CODING_API_URL` and `PUBLIC_CODING_MCP_URL`.
+**Sign-in and session.** An unauthenticated browser opening the console is sent to `/login`,
+which redirects (303) to Keycloak using Authorization Code + PKCE (S256). The OAuth `state`,
+`nonce` and PKCE verifier are sealed into a short-lived encrypted `httpOnly` cookie
+(`coding_oidc`, 10 min). `GET /auth/callback` checks the state in constant time, exchanges the
+code with the client secret server-to-server, verifies the ID token against Keycloak JWKS
+(issuer, audience, nonce), and stores the token pair in the AES-256-GCM encrypted `httpOnly`
+`coding_session` cookie (envelope v2, `SameSite=Lax`, 12 h); an optional encrypted `coding_id`
+cookie keeps the ID token only as the Keycloak end-session hint. Tokens never reach browser
+JavaScript, browser storage, URLs, logs or page data. Legacy v1 licence-token cookies are
+rejected. Access tokens are refreshed server-side (single-flight per refresh token, 60 s skew);
+an upstream 401 triggers one forced refresh and retry, and a second 401 (or `invalid_grant`)
+clears the session. Logout (`POST /logout`, and `GET /auth/logout`) clears the local cookies and
+ends the Keycloak session (`id_token_hint` when available) with the post-logout landing on
+`/login`. `/healthz` is the unauthenticated 200 liveness probe used by Docker and Kubernetes
+(`/login` redirects to Keycloak, so it cannot be probed).
+
+**Proxy and licence.** The browser never calls the coding API directly: same-origin
+`/api/[...rest]` is a server-side BFF proxy that rejects requests without a valid session (401,
+no upstream fetch), refuses cross-origin writes (403), whitelists headers and forwards the
+Keycloak access token as `Authorization: Bearer <access-token>` to
+`https://api.nonagentic.ai/coding` (no CORS). At the edge, JWT mode accepts the portal token and
+resolves its `tenant_id` claim plus the tenant's active `coding` licence (granted via
+portal.nonagentic.ai); a 402/403 licence denial is shown as an actionable message and keeps the
+session. Licence-token paste login is gone.
+
+**Keycloak gates only the browser console.** These use licence-bearer credentials:
+`https://api.nonagentic.ai/coding` REST API, `POST https://api.nonagentic.ai/coding/mcp` (MCP
+clients are not required to use Keycloak), the `coding-mcp` stdio adapter, the CLI `CODING_TOKEN`,
+CI `CODING_GATE_TOKEN`, Claude Code/claude-fleet skills and the git hooks.
+
+**Pages and task-first jobs UI.** Pages are `/login`, `/` (overview), `/jobs` (composer and job
+list), `/jobs/[id]` (status, event log, cancel, readable result) and `/access` (API base, MCP
+endpoint, licence-bearer curl and MCP client snippets; it states Keycloak sign-in is not the
+API/MCP credential). `/jobs` leads with task presets derived from `/api/capabilities`: **Find
+duplicate code** (`analyze`, families `["duplication"]`), **Full static analysis**, **Security &
+dependency scan**, **Run tests**, **Lint**, **Build**, **Check**, plus **Other job kind** for a
+raw capability-listed kind with analyze-family checkboxes and advanced options JSON. Sources are
+an archive upload (`.tar.gz`, gzip magic and size checked client-side, then `POST /api/sources`),
+browser folder packing (deterministic sorted tar, gzip, default exclusions `.git`, `node_modules`,
+`target`, `dist`, `build`, `.venv`, `vendor`, `caches` — visible and editable, all upload limits
+enforced before upload), an allowlisted git repo (`owner/repo` + ref, depth 1, shown only when
+capabilities allow git), inline files (48 KiB cap) or a workspace id. Because the git allowlist
+is only `nonagenticai/*` and `conveyor-coding/*`, a private repository is scanned by packing the
+local folder or uploading an archive. A live **What will be scanned** panel shows the languages,
+fixed duplication exclusions, fixed thresholds, caps and upload limits from capabilities; the
+request preview is live JSON, the idempotency key rotates when the payload changes and is reused
+on retry, blocked submissions list every reason, and 400/402/403/404/409/413/422/429/5xx
+responses show an actionable callout while preserving the draft. Results render by shape:
+duplication KPIs (files, LOC, clusters, duplicated lines), cluster kind/language/similarity/
+tokens/lines and `path:start–end` locations with symbols, a truncation warning with the bounded
+raw JSON still available, other analysis families with status/reason, checks with findings, and a
+1 s polled event timeline.
+
+`GET /api/capabilities` gains additive fields consumed by the console (`analyze_families`,
+`scan_checks`, `sources`, `presets`, and per-kind `title`/`description`/`source_kinds`/
+`requires_source`) — see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+**Configuration.** `SESSION_SECRET` (required, ≥ 32 chars), `KEYCLOAK_CLIENT_SECRET` (required),
+`ORIGIN` (e.g. `https://coding.nonagentic.ai`), `CODING_UPSTREAM` (default
+`https://api.nonagentic.ai/coding`), `PUBLIC_KEYCLOAK_URL` (default
+`https://auth.nonagentic.ai`), `PUBLIC_KEYCLOAK_REALM` (default `portal`),
+`PUBLIC_KEYCLOAK_CLIENT_ID` (default `coding-web`), `KEYCLOAK_SCOPES` (default `openid profile
+email`), plus `PORT` (default 3000), `HOST` (`0.0.0.0` in the container), `PUBLIC_APP_NAME`,
+`PUBLIC_CODING_API_URL` and `PUBLIC_CODING_MCP_URL`. The `PUBLIC_KEYCLOAK_*` values are declared
+private in the app: the browser only navigates to Keycloak, and token/JWKS calls are
+server-to-server.
 
 ## Quality gate: `coding check`
 
@@ -301,12 +357,15 @@ cd web && npm ci --registry=https://registry.npmjs.org/
 npm run build && npm run test && npm run ci:verify   # plus lint/prettier check, prod audit
 npx playwright install --with-deps chromium && npm run test:e2e
 npx vite dev --host 127.0.0.1 --port 3410 --strictPort   # local dev; needs CODING_UPSTREAM,
-                                # SESSION_SECRET (>=32 chars), ORIGIN=http://127.0.0.1:3410
+                                # SESSION_SECRET (>=32 chars), KEYCLOAK_CLIENT_SECRET, ORIGIN,
+                                # PUBLIC_KEYCLOAK_URL/REALM/CLIENT_ID
 ```
 
-The web tests are PR-safe and fully mocked: the Playwright `webServer` runs a Node stub upstream
-on `127.0.0.1:3411` (`CODING_UPSTREAM=http://127.0.0.1:3411`). The production container listens
-on `PORT=3000` (never port 8000) and requires `ORIGIN`, `CODING_UPSTREAM` and `SESSION_SECRET`.
+The web tests are PR-safe and fully mocked: the Playwright `webServer` runs a mock Keycloak on
+`127.0.0.1:3412`, a Node stub upstream on `127.0.0.1:3411` (`CODING_UPSTREAM=http://127.0.0.1:3411`)
+and waits for `/healthz`. The production container listens on `PORT=3000` (never port 8000),
+healthchecks `/healthz`, and requires `ORIGIN`, `CODING_UPSTREAM`, `SESSION_SECRET` and
+`KEYCLOAK_CLIENT_SECRET` plus the `PUBLIC_KEYCLOAK_*` values.
 
 Migrations run at startup. Through a transaction-pooling PgBouncer, set `DATABASE_MIGRATE_URL`
 to a direct PostgreSQL URL: sqlx's migrator holds a session-level advisory lock.

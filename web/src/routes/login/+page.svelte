@@ -5,13 +5,18 @@
 
 	let {
 		data,
-		form,
 	}: {
-		data: { next: string };
-		form?: { message?: string; next?: string } | null;
+		data: { next: string; error: string | null; loggedOut: boolean };
 	} = $props();
 
-	const next = $derived(form?.next ?? data.next ?? '/');
+	const next = $derived(data.next ?? '/');
+	const signInHref = $derived(`/login?next=${encodeURIComponent(next)}`);
+	const authErrorMessage = $derived.by(() => {
+		if (!data.error) return null;
+		if (data.error === 'keycloak_denied') return 'Sign-in was cancelled or denied by Keycloak.';
+		if (data.error === 'auth_failed') return 'Sign-in could not be completed. Please try again.';
+		return 'Sign-in failed. Please try again.';
+	});
 </script>
 
 <svelte:head><title>Sign in · Coding</title></svelte:head>
@@ -19,34 +24,20 @@
 <div class="login-page">
 	<PageHead
 		title="Sign in to Coding"
-		sub="Use your coding licence token. The token is stored only in an encrypted, httpOnly session cookie."
+		sub="Use your Keycloak account. Tokens stay in an encrypted, httpOnly session cookie and never reach browser JavaScript."
 	/>
 	<Card
-		title="Licence token"
-		sub="Your token is validated against the coding service before a session is created."
+		title="Keycloak sign-in"
+		sub="You will be redirected to Keycloak and returned to the console after signing in."
 	>
-		{#if form?.message}
-			<Callout kind="err" title="Sign-in failed">{form.message}</Callout>
+		{#if data.loggedOut}
+			<Callout kind="info" title="Signed out">You have been signed out.</Callout>
+		{:else if authErrorMessage}
+			<Callout kind="err" title="Sign-in failed">{authErrorMessage}</Callout>
 		{/if}
-		<form class="stack" method="POST">
-			<input type="hidden" name="next" value={next} />
-			<div class="field">
-				<label for="token">Licence token</label>
-				<input
-					id="token"
-					class="input"
-					name="token"
-					type="password"
-					autocomplete="off"
-					required
-					spellcheck="false"
-					placeholder="Paste your coding licence token"
-				/>
-			</div>
-			<div class="row">
-				<button class="btn primary" type="submit">Sign in</button>
-			</div>
-		</form>
+		<div class="row">
+			<a class="btn primary" href={signInHref}>Sign in with Keycloak</a>
+		</div>
 	</Card>
 </div>
 

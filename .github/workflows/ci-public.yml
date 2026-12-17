@@ -298,6 +298,7 @@ jobs:
           # private vars are read at runtime, not inlined, so a build-stage placeholder is
           # enough in CI (the runtime image sets the real SESSION_SECRET).
           SESSION_SECRET: ci-build-session-secret-placeholder
+          KEYCLOAK_CLIENT_SECRET: ci-build-keycloak-client-secret-placeholder
         run: npm run build
 
       - name: lint (prettier)
@@ -413,24 +414,38 @@ jobs:
       - name: build
         run: docker build --file web/Dockerfile --tag "$IMG" web
 
-      - name: smoke (/login answers 200 on PORT)
+      - name: smoke (/healthz answers 200 and /login redirects to Keycloak)
         run: |
           set -euo pipefail
           cid="$(docker run -d \
             -e PORT=3000 \
             -e ORIGIN=http://127.0.0.1:3000 \
             -e SESSION_SECRET=smoke-session-secret-at-least-32-chars \
+            -e KEYCLOAK_CLIENT_SECRET=smoke-keycloak-client-secret-at-least-32-chars \
+            -e PUBLIC_KEYCLOAK_URL=https://auth.nonagentic.ai \
+            -e PUBLIC_KEYCLOAK_REALM=portal \
+            -e PUBLIC_KEYCLOAK_CLIENT_ID=coding-web \
             -e CODING_UPSTREAM=http://127.0.0.1:9 \
             -p 127.0.0.1:3000:3000 "$IMG")"
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           for _ in $(seq 1 30); do
-            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/login || true)"
-            [ "$code" = "200" ] && exit 0
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/healthz || true)"
+            [ "$code" = "200" ] && break
             sleep 1
           done
-          echo "coding-web did not answer 200 on /login within 30s"
-          docker logs "$cid" || true
-          exit 1
+          [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/healthz || true)" = "200" ] || {
+            echo "coding-web did not answer 200 on /healthz within 30s"
+            docker logs "$cid" || true
+            exit 1
+          }
+          headers="$(curl -s -D - -o /dev/null http://127.0.0.1:3000/login || true)"
+          status="$(printf '%s' "$headers" | head -1 | awk '{print $2}')"
+          location="$(printf '%s' "$headers" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')"
+          [ "$status" = "303" ] || { echo "expected 303 on /login, got $status"; printf '%s\n' "$headers"; exit 1; }
+          case "$location" in
+            https://auth.nonagentic.ai/realms/portal/protocol/openid-connect/auth\?*) ;;
+            *) echo "unexpected /login Location: $location"; exit 1 ;;
+          esac
 
       - name: push to ghcr.io (main only)
         if: ${{ vars.PUBLISH_IMAGE == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}

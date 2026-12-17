@@ -4662,6 +4662,149 @@ async fn analyze_duplication_reports_clusters() {
 }
 
 #[tokio::test]
+async fn analyze_duplication_runs_on_manifest_less_python_tree() {
+    use coding::runner::result::FamilyStatus;
+    let work = WorkDir::new("analyze-duplication-python-no-manifest");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let duplicate = "def add(left, right):\n    total = left + right\n    return total\n";
+    let source = inline_source(&[
+        ("src/a.py", duplicate),
+        ("src/b.py", duplicate),
+        ("index.html", "<html><body>docs</body></html>\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Duplication]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let analysis = &result.analysis[0];
+    assert_eq!(analysis.ecosystem, "python");
+    let family = &analysis.families[0];
+    assert_eq!(family.family, "duplication");
+    assert_eq!(family.status, FamilyStatus::Ran, "{family:?}");
+    let report = family.duplication.as_ref().expect("duplication report");
+    assert_eq!(report.files, 2, "{report:?}");
+    assert_eq!(report.clusters, 1, "{report:?}");
+    let cluster = report.items.first().expect("duplication cluster");
+    assert_eq!(cluster.kind, "exact");
+    assert_eq!(cluster.language, "Python");
+    assert_eq!(cluster.locations.len(), 2);
+    let paths: Vec<&str> = cluster
+        .locations
+        .iter()
+        .map(|location| location.path.as_str())
+        .collect();
+    assert!(
+        paths.contains(&"src/a.py") && paths.contains(&"src/b.py"),
+        "{paths:?}"
+    );
+    let check = result
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis:duplication")
+        .expect("duplication check");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Passed);
+}
+
+#[tokio::test]
+async fn analyze_duplication_runs_on_manifest_less_rust_and_javascript_trees() {
+    use coding::runner::result::FamilyStatus;
+    let rust_source =
+        "pub fn add(left: i32, right: i32) -> i32 {\n    let total = left + right;\n    total\n}\n";
+    let js_source =
+        "function add(left, right) {\n  const total = left + right;\n  return total;\n}\n";
+    for (ecosystem, first, second, text, language) in [
+        ("rust", "src/a.rs", "src/b.rs", rust_source, "Rust"),
+        (
+            "javascript",
+            "src/a.js",
+            "src/b.js",
+            js_source,
+            "JavaScript",
+        ),
+    ] {
+        let work = WorkDir::new(&format!("analyze-duplication-no-manifest-{ecosystem}"));
+        let tools = tools_with(
+            work.source(),
+            "echo '[]'; exit 0",
+            "echo '{}'; exit 0",
+            "echo '{}'; exit 0",
+            "echo '[]'; exit 0",
+        );
+        let source = inline_source(&[(first, text), (second, text)]);
+        let mut cancel = Cancellation::new().expect("signal handler");
+        let result = exec::run_in_with(
+            &tools,
+            &analyze_spec(source, vec![AnalyzeFamily::Duplication]),
+            &mut cancel,
+            work.source(),
+        )
+        .await;
+        assert_eq!(result.status, Status::Succeeded, "{result:?}");
+        assert_eq!(result.analysis[0].ecosystem, ecosystem, "{result:?}");
+        let family = &result.analysis[0].families[0];
+        assert_eq!(family.status, FamilyStatus::Ran, "{family:?}");
+        let report = family.duplication.as_ref().expect("duplication report");
+        assert_eq!(report.clusters, 1, "{report:?}");
+        let cluster = report.items.first().expect("duplication cluster");
+        assert_eq!(cluster.kind, "exact");
+        assert_eq!(cluster.language, language);
+        let paths: Vec<&str> = cluster
+            .locations
+            .iter()
+            .map(|location| location.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&first) && paths.contains(&second),
+            "{paths:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn analyze_duplication_stays_unsupported_for_non_code_tree() {
+    use coding::runner::result::FamilyStatus;
+    let work = WorkDir::new("analyze-duplication-non-code");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        ("README.md", "# docs\n"),
+        ("notes.txt", "not source\n"),
+        ("data.json", "{}\n"),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Duplication]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Unsupported, "{result:?}");
+    assert_eq!(result.analysis[0].ecosystem, "unknown");
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.status, FamilyStatus::Unsupported);
+    let reason = family.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("duplication"), "{reason}");
+    assert!(reason.contains("unknown trees"), "{reason}");
+}
+
+#[tokio::test]
 async fn analyze_duplication_is_unsupported_for_ruby() {
     use coding::runner::result::FamilyStatus;
     let work = WorkDir::new("analyze-duplication-ruby");

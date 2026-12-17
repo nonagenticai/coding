@@ -93,6 +93,27 @@ export function resolveUpstreamUrl(base: string, rest: string | undefined, searc
 	return resolved;
 }
 
+/**
+ * Actionable message for a licence/authz denial returned by the coding edge. These are
+ * entitlement problems (402/403) or a temporarily unavailable licence service (503), never
+ * an authentication failure, so the session is kept and the user sees what to do next.
+ */
+export function authFailureMessage(status: number, code?: string | null): string | null {
+	if (status === 402 && (code === 'license_required' || code == null)) {
+		return 'Your Keycloak account has no active coding licence (tenant/app not entitled).';
+	}
+	if (
+		status === 403 &&
+		(code === 'realm_owner_mismatch' || code === 'app_route_mismatch' || code === 'app_host_mismatch')
+	) {
+		return 'Your account is not authorized for the coding app.';
+	}
+	if (status === 503 && code === 'licenses_unavailable') {
+		return 'Licence service temporarily unavailable.';
+	}
+	return null;
+}
+
 export const TERMINAL_JOB_STATUSES = new Set([
 	'succeeded',
 	'failed',
@@ -118,6 +139,20 @@ export const JOB_STATUSES = [
 export function shortId(id: string | null | undefined, length = 10): string {
 	if (!id) return '—';
 	return id.length > length ? id.slice(0, length) : id;
+}
+
+/** Binary byte size for limits and uploads: `32 MiB`, `48 KiB`, `512 bytes`. */
+export function formatBytes(bytes: number | null | undefined): string {
+	if (bytes == null || !Number.isFinite(bytes)) return '—';
+	const units = ['bytes', 'KiB', 'MiB', 'GiB'];
+	let value = Math.max(0, bytes);
+	let unit = 0;
+	while (value >= 1024 && unit < units.length - 1) {
+		value /= 1024;
+		unit += 1;
+	}
+	const rounded = unit === 0 ? Math.round(value) : Math.round(value * 10) / 10;
+	return `${rounded.toLocaleString('en-GB')} ${units[unit]}`;
 }
 
 /** A compact ISO timestamp for tables (falls back to the raw string when unparseable). */

@@ -213,13 +213,6 @@ fn detect_ecosystem(dir: &Path) -> AnalyzeEcosystem {
             _ => AnalyzeEcosystem::Unknown,
         };
     }
-    let markers = security::tree_markers(dir);
-    if markers.html {
-        return AnalyzeEcosystem::Html;
-    }
-    if markers.shell {
-        return AnalyzeEcosystem::Shell;
-    }
     // Manifests in subdirectories (monorepos) still name an ecosystem.
     let files = security::dependency_files(dir);
     let has = |names: &[&str]| files.iter().any(|file| names.contains(&file.name.as_str()));
@@ -248,7 +241,78 @@ fn detect_ecosystem(dir: &Path) -> AnalyzeEcosystem {
     if has(&["packages.lock.json", "packages.config"]) {
         return AnalyzeEcosystem::CSharp;
     }
+    // A code folder without a manifest is still a code tree: score source extensions (including
+    // HTML and shell) by majority before the remaining generic markers, so a Python web app with
+    // templates stays Python while a shell repo with one helper `.py` stays Shell.
+    let by_source = source_extension_ecosystem(dir);
+    if by_source != AnalyzeEcosystem::Unknown {
+        return by_source;
+    }
+    let markers = security::tree_markers(dir);
+    if markers.html {
+        return AnalyzeEcosystem::Html;
+    }
+    if markers.shell {
+        return AnalyzeEcosystem::Shell;
+    }
     AnalyzeEcosystem::Unknown
+}
+
+/// Extension-to-ecosystem table in deterministic tie-break order: the first entry with the
+/// highest source-file count wins a tie.
+const SOURCE_EXTENSION_ECOSYSTEMS: &[(AnalyzeEcosystem, &[&str])] = &[
+    (AnalyzeEcosystem::Rust, &["rs"]),
+    (AnalyzeEcosystem::Python, &["py"]),
+    (AnalyzeEcosystem::JavaScript, &["js", "jsx", "mjs", "cjs"]),
+    (AnalyzeEcosystem::TypeScript, &["ts", "tsx", "mts", "cts"]),
+    (AnalyzeEcosystem::Go, &["go"]),
+    (
+        AnalyzeEcosystem::C,
+        &["c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx"],
+    ),
+    (AnalyzeEcosystem::Java, &["java"]),
+    (AnalyzeEcosystem::CSharp, &["cs"]),
+    (AnalyzeEcosystem::Ruby, &["rb"]),
+    (AnalyzeEcosystem::Php, &["php"]),
+    (AnalyzeEcosystem::Html, &["html", "htm"]),
+    (AnalyzeEcosystem::Shell, &["sh", "bash", "zsh"]),
+];
+
+/// Detect a tree's ecosystem from the dominant source-file extension count when no manifest or
+/// semgrep marker does. Uses the same bounded walk and excluded directories as the other analyze
+/// families; counts include HTML/HTML-like and shell source files so majority decides.
+fn source_extension_ecosystem(dir: &Path) -> AnalyzeEcosystem {
+    let (files, _truncated) = collect_source_files(dir, MAX_ANALYSIS_FILES);
+    let mut counts = vec![0usize; SOURCE_EXTENSION_ECOSYSTEMS.len()];
+    for relative in &files {
+        if duplication::is_excluded_path(relative) {
+            continue;
+        }
+        let Some(extension) = Path::new(relative)
+            .extension()
+            .and_then(|extension| extension.to_str())
+        else {
+            continue;
+        };
+        let extension = extension.to_ascii_lowercase();
+        if let Some(index) = SOURCE_EXTENSION_ECOSYSTEMS
+            .iter()
+            .position(|(_, extensions)| extensions.contains(&extension.as_str()))
+        {
+            counts[index] = counts[index].saturating_add(1);
+        }
+    }
+    let mut best: Option<(usize, AnalyzeEcosystem)> = None;
+    for (index, &(ecosystem, _)) in SOURCE_EXTENSION_ECOSYSTEMS.iter().enumerate() {
+        let count = counts[index];
+        if count == 0 {
+            continue;
+        }
+        if best.is_none_or(|(best_count, _)| count > best_count) {
+            best = Some((count, ecosystem));
+        }
+    }
+    best.map_or(AnalyzeEcosystem::Unknown, |(_, ecosystem)| ecosystem)
 }
 
 /// The outcome of one family, before it is wrapped into a check and a family report.
@@ -2546,6 +2610,205 @@ mod tests {
         assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::TypeScript);
         std::fs::write(dir.join("Cargo.toml"), "[package]").expect("cargo");
         assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Rust);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_tree(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-analysis-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tree");
+        dir
+    }
+
+    #[test]
+    fn manifest_less_trees_fall_back_to_source_extensions() {
+        let dir = temp_tree("fallback-python");
+        std::fs::create_dir_all(dir.join("src")).expect("src");
+        std::fs::write(dir.join("src/a.py"), "def add(a, b):\n    return a + b\n").expect("a");
+        std::fs::write(dir.join("src/b.py"), "def add(a, b):\n    return a + b\n").expect("b");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Python);
+        // Generic HTML markers must not outrank real Python sources.
+        std::fs::write(dir.join("index.html"), "<html></html>\n").expect("html");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Python);
+        // Excluded dependency directories do not vote.
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).expect("node_modules");
+        for index in 0..5 {
+            std::fs::write(
+                dir.join(format!("node_modules/pkg/f{index}.rs")),
+                "pub fn f() {}\n",
+            )
+            .expect("vendored rust");
+        }
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Python);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for (extension, expected) in [
+            ("rs", AnalyzeEcosystem::Rust),
+            ("py", AnalyzeEcosystem::Python),
+            ("js", AnalyzeEcosystem::JavaScript),
+            ("jsx", AnalyzeEcosystem::JavaScript),
+            ("mjs", AnalyzeEcosystem::JavaScript),
+            ("cjs", AnalyzeEcosystem::JavaScript),
+            ("ts", AnalyzeEcosystem::TypeScript),
+            ("tsx", AnalyzeEcosystem::TypeScript),
+            ("go", AnalyzeEcosystem::Go),
+            ("c", AnalyzeEcosystem::C),
+            ("h", AnalyzeEcosystem::C),
+            ("cc", AnalyzeEcosystem::C),
+            ("cpp", AnalyzeEcosystem::C),
+            ("hpp", AnalyzeEcosystem::C),
+            ("hh", AnalyzeEcosystem::C),
+            ("java", AnalyzeEcosystem::Java),
+            ("cs", AnalyzeEcosystem::CSharp),
+            ("rb", AnalyzeEcosystem::Ruby),
+            ("php", AnalyzeEcosystem::Php),
+            ("html", AnalyzeEcosystem::Html),
+            ("htm", AnalyzeEcosystem::Html),
+            ("sh", AnalyzeEcosystem::Shell),
+            ("bash", AnalyzeEcosystem::Shell),
+            ("zsh", AnalyzeEcosystem::Shell),
+        ] {
+            let dir = temp_tree(&format!("ext-{extension}"));
+            std::fs::write(dir.join(format!("main.{extension}")), "source\n").expect("source");
+            assert_eq!(
+                detect_ecosystem(&dir),
+                expected,
+                "extension .{extension} must map to {}",
+                expected.display()
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn manifest_less_html_and_shell_trees_vote_by_extension_majority() {
+        // A shell repo with one stray Python helper is still a shell tree.
+        let dir = temp_tree("shell-with-helper-py");
+        std::fs::create_dir_all(dir.join("scripts")).expect("scripts");
+        for index in 0..3 {
+            std::fs::write(
+                dir.join(format!("scripts/step{index}.sh")),
+                "#!/bin/sh\necho step\n",
+            )
+            .expect("sh");
+        }
+        std::fs::write(dir.join("tools.py"), "def helper():\n    return 1\n").expect("py");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Shell);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // An HTML site with one helper script is still a static/HTML tree.
+        let dir = temp_tree("html-with-helper-js");
+        std::fs::create_dir_all(dir.join("site")).expect("site");
+        for index in 0..3 {
+            std::fs::write(
+                dir.join(format!("site/page{index}.html")),
+                "<html><body>page</body></html>\n",
+            )
+            .expect("html");
+        }
+        std::fs::write(dir.join("site/app.js"), "console.log('hi');\n").expect("js");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Html);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A Python web app with HTML templates keeps Python as the dominant language.
+        let dir = temp_tree("python-with-templates");
+        std::fs::create_dir_all(dir.join("app/templates")).expect("templates");
+        for index in 0..3 {
+            std::fs::write(
+                dir.join(format!("app/mod{index}.py")),
+                "def handler():\n    return 'ok'\n",
+            )
+            .expect("py");
+        }
+        for index in 0..2 {
+            std::fs::write(
+                dir.join(format!("app/templates/page{index}.html")),
+                "<html><body>{{ page }}</body></html>\n",
+            )
+            .expect("template");
+        }
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Python);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_less_mixed_trees_are_dominant_and_deterministic() {
+        let dir = temp_tree("mixed-python-rust");
+        std::fs::write(dir.join("a.py"), "x = 1\n").expect("py");
+        std::fs::write(dir.join("b.py"), "y = 2\n").expect("py");
+        std::fs::write(dir.join("main.rs"), "fn main() {}\n").expect("rs");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Python);
+        // Equal counts break the tie by the fixed table order (Rust before Python).
+        std::fs::write(dir.join("lib.rs"), "pub fn lib() {}\n").expect("rs");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Rust);
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Rust);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_tree("mixed-js-ts");
+        std::fs::write(dir.join("a.ts"), "export const a = 1;\n").expect("ts");
+        std::fs::write(dir.join("b.ts"), "export const b = 2;\n").expect("ts");
+        std::fs::write(dir.join("c.js"), "export const c = 3;\n").expect("js");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::TypeScript);
+        std::fs::remove_file(dir.join("b.ts")).expect("rm");
+        // JavaScript precedes TypeScript in the tie-break table.
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::JavaScript);
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::JavaScript);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifests_and_markers_keep_priority_over_source_extensions() {
+        let dir = temp_tree("manifest-rust");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").expect("cargo");
+        for index in 0..4 {
+            std::fs::write(dir.join(format!("m{index}.py")), "x = 1\n").expect("py");
+        }
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Rust);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_tree("manifest-python");
+        std::fs::write(dir.join("pyproject.toml"), "[project]\nname = \"x\"\n").expect("pyproject");
+        for index in 0..4 {
+            std::fs::write(dir.join(format!("m{index}.rs")), "fn m() {}\n").expect("rs");
+        }
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Python);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_tree("manifest-js-ts");
+        std::fs::write(dir.join("package.json"), "{\"name\":\"x\"}\n").expect("package");
+        std::fs::write(dir.join("app.ts"), "export const x = 1;\n").expect("ts");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::JavaScript);
+        std::fs::write(dir.join("tsconfig.json"), "{}\n").expect("tsconfig");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::TypeScript);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_tree("manifest-nested");
+        std::fs::create_dir_all(dir.join("service")).expect("service");
+        std::fs::write(dir.join("service/Cargo.toml"), "[package]\nname = \"x\"\n").expect("cargo");
+        for index in 0..4 {
+            std::fs::write(dir.join(format!("m{index}.py")), "x = 1\n").expect("py");
+        }
+        std::fs::write(dir.join("index.html"), "<html></html>\n").expect("html");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Rust);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_tree("marker-html-shell");
+        std::fs::write(dir.join("index.html"), "<html></html>\n").expect("html");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Html);
+        std::fs::remove_file(dir.join("index.html")).expect("rm");
+        std::fs::write(dir.join("deploy.sh"), "#!/bin/sh\n").expect("sh");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Shell);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_tree("non-code");
+        std::fs::write(dir.join("README.md"), "# docs\n").expect("md");
+        std::fs::write(dir.join("notes.txt"), "notes\n").expect("txt");
+        std::fs::write(dir.join("data.json"), "{}\n").expect("json");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Unknown);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

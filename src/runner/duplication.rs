@@ -26,15 +26,15 @@ use crate::runner::result::{
 };
 use crate::symbols;
 
-const MAX_DUPLICATION_UNITS: usize = 5_000;
-const MAX_DUPLICATION_SHINGLES: usize = 500_000;
-const MAX_NEAR_CANDIDATES: usize = 256;
-const MAX_UNIT_TOKENS_FOR_SHINGLES: usize = 8_000;
-const SHINGLE_TOKENS: usize = 4;
-const WINNOW_WINDOW: usize = 4;
-const MIN_UNIT_TOKENS: u32 = 10;
-const MIN_NEAR_SHARED: usize = 2;
-const NEAR_THRESHOLD_BP: u16 = 5_000;
+pub(crate) const MAX_DUPLICATION_UNITS: usize = 5_000;
+pub(crate) const MAX_DUPLICATION_SHINGLES: usize = 500_000;
+pub(crate) const MAX_NEAR_CANDIDATES: usize = 256;
+pub(crate) const MAX_UNIT_TOKENS_FOR_SHINGLES: usize = 8_000;
+pub(crate) const SHINGLE_TOKENS: usize = 4;
+pub(crate) const WINNOW_WINDOW: usize = 4;
+pub(crate) const MIN_UNIT_TOKENS: u32 = 10;
+pub(crate) const MIN_NEAR_SHARED: usize = 2;
+pub(crate) const NEAR_THRESHOLD_BP: u16 = 5_000;
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 

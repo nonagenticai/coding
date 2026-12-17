@@ -202,10 +202,107 @@ async fn capabilities_route_is_static_and_in_openapi() {
     assert_eq!(runner["java"], true);
     assert_eq!(runner["csharp"], true);
     assert!(runner["profiles"].is_array());
+
+    let families = doc["analyze_families"]
+        .as_array()
+        .expect("analyze families");
+    assert_eq!(families.len(), 6);
+    let duplication = families
+        .iter()
+        .find(|family| family["name"] == "duplication")
+        .expect("duplication family");
+    assert_eq!(duplication["result_key"], "duplication");
+    assert!(
+        duplication["thresholds"]
+            .as_array()
+            .is_some_and(|thresholds| !thresholds.is_empty())
+    );
+    assert!(
+        duplication["caps"]
+            .as_array()
+            .is_some_and(|caps| !caps.is_empty())
+    );
+    assert!(
+        duplication["supported_ecosystems"]
+            .as_array()
+            .is_some_and(|ecosystems| ecosystems.contains(&serde_json::json!("rust")))
+    );
+    let checks = doc["scan_checks"].as_array().expect("scan checks");
+    for name in ["secret", "dependencies", "iac"] {
+        assert!(
+            checks
+                .iter()
+                .any(|check| check["name"] == name && check["description"].is_string()),
+            "missing scan check {name}: {checks:?}"
+        );
+    }
+    let analyze = doc["job_kinds"]
+        .as_array()
+        .expect("job kinds")
+        .iter()
+        .find(|kind| kind["name"] == "analyze")
+        .expect("analyze kind");
+    assert_eq!(analyze["execution"], "pod");
+    assert!(analyze["title"].is_string());
+    assert!(analyze["description"].is_string());
+    assert_eq!(analyze["requires_source"], true);
+    assert!(
+        analyze["source_kinds"]
+            .as_array()
+            .is_some_and(|kinds| kinds.contains(&serde_json::json!("upload")))
+    );
+    let sources = &doc["sources"];
+    assert_eq!(
+        sources["upload"]["max_compressed_bytes"].as_u64(),
+        Some(32 * 1024 * 1024)
+    );
+    assert_eq!(
+        sources["upload"]["max_expanded_bytes"].as_u64(),
+        Some(128 * 1024 * 1024)
+    );
+    assert_eq!(sources["upload"]["max_entries"].as_u64(), Some(100_000));
+    assert_eq!(
+        sources["upload"]["max_file_bytes"].as_u64(),
+        Some(8 * 1024 * 1024)
+    );
+    assert_eq!(sources["inline"]["max_bytes"].as_u64(), Some(48 * 1024));
+    assert_eq!(sources["git"]["enabled"], false);
+    assert_eq!(sources["git"]["host"], "github.com");
+    assert_eq!(sources["git"]["allowlist_only"], true);
+    let presets = doc["presets"].as_array().expect("presets");
+    assert!(presets.iter().any(|preset| {
+        preset["id"] == "find_duplicate_code"
+            && preset["kind"] == "analyze"
+            && preset["families"] == serde_json::json!(["duplication"])
+    }));
+    assert!(presets.iter().any(|preset| preset["kind"] == "scan"));
     assert!(
         serde_json::to_value(openapi()).unwrap()["paths"]["/api/capabilities"]["get"].is_object(),
         "GET /api/capabilities must be in the OpenAPI document"
     );
+}
+
+#[tokio::test]
+async fn capabilities_reflect_git_source_allowlist_without_leaking_entries() {
+    let resp = app(state_allowlisting(&["private/repo"]))
+        .oneshot(
+            Request::get("/api/capabilities")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(
+        !body.contains("private/repo"),
+        "git allowlist entries must not leak into capabilities: {body}"
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(doc["sources"]["git"]["enabled"], true);
+    assert_eq!(doc["sources"]["git"]["host"], "github.com");
+    assert_eq!(doc["sources"]["git"]["allowlist_only"], true);
 }
 
 #[tokio::test]
