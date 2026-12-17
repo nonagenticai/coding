@@ -39,9 +39,8 @@ use crate::runner::result::{
     DuplicationConfigKey, DuplicationConfigReport, DuplicationCoverage, DuplicationEngine,
     DuplicationGate, DuplicationOptionsReport, DuplicationReport, DuplicationScopeReport,
     DuplicationTruncationReason, FamilyReport, FamilyStatus, Finding, Findings, FunctionComplexity,
-    MAX_COMPLEXITY_TOP, MAX_DEPENDENCY_ITEMS, MAX_DUPLICATION_CLUSTERS, MAX_DUPLICATION_LOCATIONS,
-    MAX_FINDING_ITEMS, MAX_STRUCTURE_LANGUAGES, ReportArtifact, StructureSummary,
-    duplication_artifact_complete,
+    MAX_COMPLEXITY_TOP, MAX_DEPENDENCY_ITEMS, MAX_DUPLICATION_CLUSTERS, MAX_FINDING_ITEMS,
+    MAX_STRUCTURE_LANGUAGES, ReportArtifact, StructureSummary, duplication_artifact_complete,
 };
 use crate::runner::security::{self, ToolRun, Tools};
 use crate::symbols;
@@ -3976,7 +3975,7 @@ mod tests {
         // More locations than the per-cluster cap truncates the engine output: both the report
         // and the artifact payload are incomplete.
         let dir = temp_tree("artifact-location-cap");
-        for index in 0..(MAX_DUPLICATION_LOCATIONS + 1) {
+        for index in 0..=crate::runner::result::MAX_DUPLICATION_LOCATIONS {
             std::fs::write(dir.join(format!("f{index}.py")), DUPLICATE_FUNCTION).expect("source");
         }
         let family = run_duplication(&dir, &spec);
