@@ -2049,10 +2049,8 @@ mod tests {
         assert!(duplication_artifact_complete(&[]));
         assert!(duplication_artifact_complete(&[
             DuplicationTruncationReason::ItemCap,
+            DuplicationTruncationReason::LocationCap,
             DuplicationTruncationReason::ResultLineBudget,
-        ]));
-        assert!(!duplication_artifact_complete(&[
-            DuplicationTruncationReason::LocationCap
         ]));
         assert!(!duplication_artifact_complete(&[
             DuplicationTruncationReason::UnitCap
