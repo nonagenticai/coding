@@ -3813,6 +3813,7 @@ mod tests {
         assert_eq!(gate.metric, "duplicated-lines-union/v1");
         assert_eq!(gate.value_bp, report.ratio_bp);
         assert_eq!(gate.passed, report.ratio_bp <= 125);
+        assert_eq!(gate.passed, false);
         assert!(
             report
                 .config

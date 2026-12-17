@@ -4330,12 +4330,14 @@ async fn analyze_structure_reports_bounded_counts() {
     assert_eq!(result.status, Status::Succeeded, "{result:?}");
     let family = &result.analysis[0].families[0];
     let structure = family.structure.as_ref().expect("structure summary");
-    assert!(structure.files >= 3, "{structure:?}");
+    // The scoped walker analyzes parseable source files only: app.py is counted; the
+    // `pyproject.toml` and `README.md` are skipped as unsupported language for this family.
+    assert_eq!(structure.files, 1, "{structure:?}");
     assert!(structure.symbols >= 3, "{structure:?}");
-    assert!(structure.loc >= 9, "{structure:?}");
+    assert!(structure.loc >= 5, "{structure:?}");
     assert_eq!(structure.languages.get("Python"), Some(&1), "{structure:?}");
     assert!(
-        structure.languages.contains_key("Markdown"),
+        !structure.languages.contains_key("Markdown"),
         "{structure:?}"
     );
 }
