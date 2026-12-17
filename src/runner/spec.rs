@@ -292,7 +292,12 @@ impl RunnerSpec {
     pub fn needs_source(&self) -> bool {
         matches!(
             self.kind,
-            JobKind::Test | JobKind::Lint | JobKind::Build | JobKind::Check | JobKind::Command
+            JobKind::Test
+                | JobKind::Lint
+                | JobKind::Build
+                | JobKind::Check
+                | JobKind::Command
+                | JobKind::Analyze
         )
     }
 }
@@ -685,10 +690,23 @@ mod tests {
         let spec = RunnerSpec::from_json(git).expect("worker-prepared git source must validate");
         assert_eq!(spec.kind, JobKind::Analyze);
 
+        // Multi-source named uploads validate the same way.
+        let multi = r#"{"job_id":"j","kind":"analyze","input":{"sources":[{"name":"target","profile":"python","source":{"kind":"upload","id":"11111111-1111-4111-8111-111111111111","url":"https://api.example/api/sources/11111111-1111-4111-8111-111111111111/blob","token":"abababababababababababababababab","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}],"analyze":{"families":["duplication"],"duplication":{"min_tokens":20}}}}"#;
+        assert!(RunnerSpec::from_json(multi).is_ok());
+
         // Invalid analyze options are still refused on a prepared source.
         let bad = r#"{"job_id":"j","kind":"analyze","input":{"source":{"kind":"upload","id":"11111111-1111-4111-8111-111111111111","url":"https://api.example/api/sources/11111111-1111-4111-8111-111111111111/blob","token":"abababababababababababababababab","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"analyze":{"families":["structure"],"duplication":{"min_tokens":50}}}}"#;
+        match RunnerSpec::from_json(bad) {
+            Err(SpecError::Invalid(message)) => {
+                assert!(message.contains("duplication"), "{message}");
+            }
+            other => panic!("expected Invalid analyze options, got {other:?}"),
+        }
+        // A source-less analyze spec is still refused on the runner.
+        let no_source =
+            r#"{"job_id":"j","kind":"analyze","input":{"analyze":{"families":["duplication"]}}}"#;
         assert!(matches!(
-            RunnerSpec::from_json(bad),
+            RunnerSpec::from_json(no_source),
             Err(SpecError::Invalid(_))
         ));
     }
