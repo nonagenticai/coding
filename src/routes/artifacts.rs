@@ -9,7 +9,6 @@
 use std::io::Read;
 
 use axum::Json;
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderMap, StatusCode};
@@ -97,7 +96,7 @@ pub struct JobArtifactRequest {
 pub async fn job_artifact_upload(
     State(state): State<AppState>,
     headers: HeaderMap,
-    payload: Bytes,
+    payload: Result<Json<JobArtifactUpload>, JsonRejection>,
 ) -> Result<Json<JobArtifactUploaded>, AppError> {
     let token = headers
         .get("x-artifact-token")
@@ -106,8 +105,13 @@ pub async fn job_artifact_upload(
     if token.is_empty() {
         return Err(AppError::NotFound("job artifact token".to_owned()));
     }
-    let body: JobArtifactUpload = serde_json::from_slice(&payload)
-        .map_err(|error| AppError::BadRequest(format!("invalid artifact upload body: {error}")))?;
+    let Json(body) = payload.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            AppError::PayloadTooLarge(rejection.body_text())
+        } else {
+            AppError::BadRequest(rejection.body_text())
+        }
+    })?;
     let Some((job_id, tenant_id)) = store_token(&state, token).await? else {
         return Err(AppError::NotFound("job artifact token".to_owned()));
     };
