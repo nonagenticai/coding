@@ -1,0 +1,37 @@
+{
+	"name": "coding-web",
+	"private": true,
+	"license": "Apache-2.0",
+	"type": "module",
+	"engines": {
+		"node": ">=26"
+	},
+	"scripts": {
+		"dev": "vite dev --host 127.0.0.1 --port 3410 --strictPort",
+		"build": "vite build",
+		"preview": "vite preview --host 127.0.0.1 --port 3410 --strictPort",
+		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+		"ci:verify": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+		"format": "prettier --write .",
+		"format:check": "prettier --check .",
+		"lint": "prettier --check .",
+		"test": "SESSION_SECRET=test-session-secret-at-least-32-chars CODING_UPSTREAM=http://127.0.0.1:9 vitest run",
+		"test:e2e": "playwright test"
+	},
+	"devDependencies": {
+		"@playwright/test": "1.66.0",
+		"@sveltejs/adapter-node": "6.0.5",
+		"@sveltejs/kit": "3.4.0",
+		"@sveltejs/vite-plugin-svelte": "7.3.3",
+		"@testing-library/svelte": "5.4.2",
+		"@types/node": "26.6.12",
+		"jsdom": "31.2.0",
+		"prettier": "3.10.2",
+		"prettier-plugin-svelte": "4.2.0",
+		"svelte": "5.60.2",
+		"svelte-check": "4.7.9",
+		"typescript": "6.0.3",
+		"vite": "8.4.2",
+		"vitest": "5.1.2"
+	}
+}

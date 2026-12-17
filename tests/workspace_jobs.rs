@@ -172,6 +172,7 @@ fn app_state(pool: &PgPool) -> AppState {
         github_app: None,
         create_orgs: Vec::new(),
         github_admin_repos: Vec::new(),
+        mcp_http: None,
     }
 }
 

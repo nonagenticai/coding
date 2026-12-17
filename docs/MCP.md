@@ -1,12 +1,106 @@
-# `coding-mcp` — local stdio MCP adapter and Claude Code hook
+# MCP access to coding — HTTP endpoint and `coding-mcp` stdio adapter
 
-`coding-mcp` is a local stdio MCP server that adapts the coding service's existing HTTP API
-for Claude Code and other stdio MCP frameworks. It is an HTTP client only: it adds no service
-routes, needs no database, and stores **no repository content and no tokens**.
+The coding service is reachable over MCP in two ways with the same tool surface:
 
-A second subcommand, `coding mcp-hook`, is a fail-closed Claude Code `PreToolUse` hook that
-allows only `mcp__coding__*` tool calls and denies built-in tools (Bash, Read, Edit, Write, …)
-and every other MCP server.
+- **Remote Streamable HTTP** — `POST https://api.nonagentic.ai/coding/mcp`, served by the
+  `coding` service itself when `CODING_MCP_HTTP` is enabled. This is stateless and holds no
+  journal on the caller's machine.
+- **Local stdio** — `coding-mcp`, a local adapter binary that maps the same tools onto the
+  service's HTTP API and keeps an append-only journal file. It is an HTTP client only, adds no
+  service routes, needs no database, and stores **no repository content and no tokens**.
+
+The licence-gated API base is `https://api.nonagentic.ai/coding` (unversioned routes:
+`/api/<resource>`). A second subcommand, `coding mcp-hook`, is a fail-closed Claude Code
+`PreToolUse` hook that allows only `mcp__coding__*` tool calls and denies built-in tools
+(Bash, Read, Edit, Write, …) and every other MCP server.
+
+## Remote HTTP MCP (`https://api.nonagentic.ai/coding/mcp`)
+
+The `coding` server mounts `POST /mcp` beside `/api/openapi.json` (raw JSON-RPC, not part of the
+DTO OpenAPI document). It is exposed through the gateway as
+`https://api.nonagentic.ai/coding/mcp`: the istio virtual service rewrites the `/coding/` prefix
+to `/`, so `/coding/mcp` reaches the app as `/mcp`. The edge requires `Authorization: Bearer
+<licence-token>` for the `coding` app (401 without a bearer, 403 for another app), strips any
+client-supplied `X-Tenant-Id` and injects the trusted `X-Tenant-Id`; the service never reads the
+bearer itself.
+
+### Enablement
+
+| variable | meaning |
+|---|---|
+| `CODING_MCP_HTTP` | Truthy (`1`, `true`, `yes` or `on`) enables `POST /mcp`; default off. When off, every method on `/mcp` returns **404** (checked before tenant extraction and body reading/limits, so an oversized body still gets 404). |
+| `CODING_MCP_HTTP_URL` | Optional base URL the HTTP transport calls its own `/api/...` routes on. Default derived from `BIND_ADDR` (`http://127.0.0.1:{port}` for `0.0.0.0`/loopback, else `http://{ip}:{port}`, `http://[::1]:{port}` for `::`). |
+| `CODING_MCP_POLL_MS` | Status poll interval, clamped 10..=5000 ms; default 500 ms. Advertised as `pollIntervalMs`. |
+| `CODING_MCP_TASKS` | Truthy enables the SEP-2663 tasks extension; default off. |
+| `CODING_MCP_TASK_TTL_MS` | Task TTL in ms, clamped 60 000..=31 536 000 000; default 7 days. |
+
+The HTTP path never calls the stdio configuration path: it does not read `CODING_URL`,
+`CODING_TENANT`, `CODING_TOKEN` or `CODING_MCP_JOURNAL`.
+
+### Transport
+
+- **Method** — only `POST` is served. `GET`, `DELETE` and `OPTIONS` return **405** with
+  `Allow: POST`; there is no SSE stream and no session DELETE.
+- **Headers** — `Content-Type` must be `application/json` (else **415**). `Accept` must include
+  `application/json` or `*/*` (absent is accepted; `text/event-stream` alone is **406**).
+  Responses are always `Content-Type: application/json`. Bodies are capped at 2 MiB (**413**).
+- **JSON-RPC mapping** — a request with an `id` returns **200** with a JSON-RPC result or error
+  (`-32601` unknown method, `-32602` bad params/task not found, `-32021` missing capability);
+  all JSON-RPC errors are 200 with the same bodies as stdio. Notifications (no `id`,
+  including `notifications/initialized` and `notifications/cancelled`) return **202** empty and
+  are discarded. Malformed JSON (`-32700`), a batch array (`-32600` "batch requests are not
+  supported"), a non-object, a wrong `jsonrpc`, or a JSON object with no `id` and no `method`
+  returns **400** with that JSON-RPC error (`-32600`).
+- **Stateless** — no `Mcp-Session-Id` is issued or read (a client-supplied one is ignored).
+  `initialize` is pure: its session is not stored, and every subsequent request repeats the
+  protocol version and client capabilities in `params._meta`.
+- **Protocol versions** — `2026-07-28` is the latest served version; `initialize` echoes a
+  supported requested version, else the latest. `MCP-Protocol-Version` if present must be
+  supported (else 400 `-32600`); on `initialize` a present header must match
+  `params.protocolVersion` (else 400). For a non-initialize request the version comes from
+  `params._meta["io.modelcontextprotocol/protocolVersion"]`, else the header, else
+  `"2025-03-26"`; a `_meta`/header mismatch or unsupported version is 400. `Mcp-Method` and
+  `Mcp-Name` are accepted and ignored.
+
+### Tasks extension over HTTP
+
+A task-capable call repeats these signals on every non-initialize request:
+
+- `params._meta["io.modelcontextprotocol/protocolVersion"] = "2026-07-28"`;
+- `params._meta["io.modelcontextprotocol/clientCapabilities"] = {"extensions":
+  {"io.modelcontextprotocol/tasks": {}}}`;
+- header `MCP-Protocol-Version: 2026-07-28`.
+
+With `CODING_MCP_TASKS` on and those present, the request builds a `Session` with
+`task_capable = true` for that request only: `tools/call` on a task-augmentable tool returns a
+SEP-2663 task handle (`resultType: "task"`, `taskId` = the coding job id) and `tasks/get` /
+`tasks/cancel` work. Without the extension capability the task methods answer `-32021`
+`Missing required client capability`; with tasks disabled server-side they answer `-32601`.
+Legacy requests (no `_meta`, no header) negotiate `2025-03-26` and run synchronously only. The
+task table, status mapping, TTL and error classes are identical to the stdio adapter below.
+
+### State and tools
+
+Tool execution runs in HTTP mode with a Postgres-backed state store
+(`migrations/0013_mcp_http_state.sql`) — no session affinity and no local files. Every query is
+scoped by tenant; the tables are `mcp_aliases`, `mcp_current_workspaces`,
+`mcp_workspace_revisions`, `mcp_deleted_workspaces`, `mcp_jobs`, `mcp_idempotency` and
+`mcp_tasks`, and store identifiers only (no repository content, no tokens). Task creation is
+idempotent through primary keys and two replicas share the same rows.
+
+Requests loop back to the service's own listener at `POST {base_url}/api/...` with only
+`x-tenant-id: <inbound tenant>` — no `Authorization`, cookies or other inbound headers are
+forwarded, and the tenant matches the inbound request. Cross-tenant or unknown tasks return the
+same `-32602 "task not found"`. The service never reads, logs, stores or forwards the
+`Authorization` header and logs no request/response bodies. The tool list, names, arguments and
+error classes are the same as the stdio adapter (`coding-mcp`); see [Tool surface](#tool-surface)
+and [Error classes](#error-classes).
+
+`tests/http_mcp.rs` drives a real listener against PostgreSQL and covers initialize, tools/list,
+synchronous calls, task handles, `tasks/get`/`tasks/cancel`, tenant isolation, the `405`/`406`/
+`413`/`415` validation cases (including an oversized >2 MiB body returning 413), invalid JSON-RPC
+objects returning 400, HTTP rejection of local-filesystem sources, protocol version checks,
+two-replica shared state and the disabled-flag 404 (including an oversized body).
 
 ## Build
 
@@ -18,6 +112,9 @@ cargo build --release --bin coding
 ```
 
 ## Environment
+
+These variables configure the local `coding-mcp` stdio adapter; the HTTP endpoint uses the
+variables in [Enablement](#enablement) above.
 
 | variable | meaning |
 |---|---|
@@ -55,8 +152,8 @@ All tool names are exposed under the MCP server name `coding`, so Claude Code se
 
 | tool | coding route |
 |---|---|
-| `workspace_open` | `POST /api/workspaces` (empty/upload/git/local; records alias, current workspace, revision) |
-| `source_upload` | `POST /api/sources` (packs a local working tree confined under the MCP server cwd as a gzip tar, at most 32 MiB; returns `id`, `sha256`, `bytes`, `files`) |
+| `workspace_open` | `POST /api/workspaces` (empty/upload/git; `local` is stdio-only; records alias, current workspace, revision) |
+| `source_upload` | `POST /api/sources` (packs a local working tree confined under the MCP server cwd as a gzip tar, at most 32 MiB; stdio-only; returns `id`, `sha256`, `bytes`, `files`) |
 | `workspace_use` | `POST /api/workspaces/status` then selects the current workspace |
 | `workspace_import` | `POST /api/workspaces/import` (pinned `expected_revision`, `Idempotency-Key`) |
 | `workspace_status` | `POST /api/workspaces/status` |
@@ -99,6 +196,11 @@ files under that subdirectory are packed, re-rooted at `dir`.
 upload and then opens the workspace from `{"kind": "upload", "id": <source id>}`. To upload
 once and reference the source from several jobs, call `source_upload` and pass
 `{"kind": "upload", "id": ...}` explicitly.
+
+Local working-tree sources are **stdio-only**. The remote HTTP transport has no caller working
+tree and serves remote tenants, so HTTP `tools/call` on `source_upload`, or on `workspace_open`
+with `from.kind: "local"`, fails with class `unsupported` before any file is read; use a git or
+uploaded source over HTTP instead.
 
 ### GitHub gateway (`github_call`)
 
@@ -418,8 +520,9 @@ not edit them. The owner applies the two entries below.
 
 ## Verification
 
-`tests/mcp_adapter.rs` and `tests/mcp_tasks.rs` start a mock coding HTTP server (no Postgres, no
-cluster) and drive `coding-mcp` over stdin/stdout plus `coding mcp-hook`, covering every
+`tests/http_mcp.rs` covers the remote HTTP transport against a real PostgreSQL test database
+(see above). `tests/mcp_adapter.rs` and `tests/mcp_tasks.rs` start a mock coding HTTP server (no
+Postgres, no cluster) and drive `coding-mcp` over stdin/stdout plus `coding mcp-hook`, covering every
 `@verify=L11.*` scenario in issue #85, the local `source_upload`/`workspace_open` flow and cwd
 confinement escape refusals, the `deliver` `root`/`prune` contract, and MCP task negotiation,
 task-augmented calls, `tasks/get`, `tasks/cancel`, concurrency, TTL/expiry and journal task

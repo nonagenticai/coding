@@ -4,25 +4,56 @@ One Rust crate, three faces:
 
 | binary | run as | what it is |
 |---|---|---|
-| `coding` | `coding serve` | the HTTP API (2 replicas) |
+| `coding` | `coding serve` | the HTTP API (2 replicas); also `POST /mcp` when `CODING_MCP_HTTP` is enabled |
 | `coding` | `coding worker` | the queue consumer that runs one kata Pod per job (1 replica) |
 | `coding` | `coding check` / `coding hook install` | the developer client and its git hooks |
 | `coding` | `coding mcp-hook` | fail-closed Claude Code PreToolUse hook: allows only `mcp__coding__*` |
 | `coding-mcp` | stdio MCP server | local adapter over the coding HTTP API; journal only, no content/tokens |
 | `coding-runner` | Pod ENTRYPOINT | the in-Pod executor; never talks to the cluster |
+| `web/` | Node 26 SvelteKit server | the browser console at `coding.nonagentic.ai`; BFF proxy, no CORS |
 
-The stdio MCP adapter (`src/mcp/`, `src/bin/coding_mcp.rs`, documented in `docs/MCP.md`) is an
-HTTP client only: it maps workspace, file, job, run, `job_apply_files`, `deliver` and
-`create_repo` tools onto the existing static-POST routes, keeps an append-only fsynced/locked
-journal for aliases, revisions, job ids, idempotency keys and tenant-scoped task records
-(`{task_id, tenant, tool, created_at, ttl_ms, snapshot?}`, no tokens or content), and never
-stores repository content or the tenant token. Stdio requests are handled concurrently (one tokio
-task per request) with a single serialized stdout writer, so `ping`, `tasks/get` and
+The service's API base behind the licence gateway is `https://api.nonagentic.ai/coding`; the
+edge rewrites `/coding/` to `/` and injects the trusted `X-Tenant-Id`, and a `coding` licence
+bearer is required. MCP clients reach the same service through the remote Streamable HTTP
+endpoint `POST https://api.nonagentic.ai/coding/mcp` (when `CODING_MCP_HTTP` is enabled) or
+through the local `coding-mcp` stdio adapter (`src/mcp/`, `src/bin/coding_mcp.rs`, documented in
+`docs/MCP.md`). Both transports share the protocol and tool layer (`src/mcp/protocol.rs`,
+`src/mcp/tools.rs`) and expose the same tool surface, protocol `2026-07-28` and SEP-2663
+`io.modelcontextprotocol/tasks` extension.
+
+The stdio adapter is an HTTP client only: it adds no service routes, keeps an append-only
+fsynced/locked journal for aliases, revisions, job ids, idempotency keys and tenant-scoped task
+records (`{task_id, tenant, tool, created_at, ttl_ms, snapshot?}`, no tokens or content), and
+never stores repository content or the tenant token. Stdio requests are handled concurrently
+(one tokio task per request) with a single serialized stdout writer, so `ping`, `tasks/get` and
 `tasks/cancel` are answered while a tool call is in flight. With `CODING_MCP_TASKS` enabled it
-implements the SEP-2663 `io.modelcontextprotocol/tasks` extension (protocol `2026-07-28`): task
-state is a projection over the durable job rows (`taskId` = job id), and the journal task record
-supplies the tool name and snapshot needed to rebuild the synchronous `CallToolResult`. It does
-not add routes and is not a service dependency.
+implements the tasks extension: task state is a projection over the durable job rows (`taskId` =
+job id), and the journal task record supplies the tool name and snapshot needed to rebuild the
+synchronous `CallToolResult`.
+
+The HTTP transport (`src/routes/mcp.rs`, `src/mcp/http.rs`) is a route on `coding serve`, not a
+separate binary. `POST /mcp` is raw JSON-RPC 2.0 over `application/json` (method-only `POST`:
+other methods are 405; no SSE, no session DELETE, no `Mcp-Session-Id`). It is stateless and
+shared across replicas through Postgres (`migrations/0013_mcp_http_state.sql`): `initialize` is a
+pure negotiation, every request carries its protocol version and task capability in
+`params._meta`, and the HTTP path loops back to the service's own `POST {base}/api/...` with
+only `x-tenant-id` (no bearer or inbound headers forwarded; no env leakage from the stdio
+configuration). Task, alias, workspace and job state lives in tenant-scoped tables
+(`mcp_aliases`, `mcp_current_workspaces`, `mcp_workspace_revisions`, `mcp_deleted_workspaces`,
+`mcp_jobs`, `mcp_idempotency`, `mcp_tasks`) holding identifiers only. Off by default: with
+`CODING_MCP_HTTP` unset the route answers 404 on every method and the rest of the API is
+unchanged. `CODING_MCP_HTTP_URL` overrides the loopback base URL derived from `BIND_ADDR`.
+
+The web console (`web/`) is a Kit 3 / Svelte 5 SvelteKit app served at
+`https://coding.nonagentic.ai` and built as its own Node 26 container image. It signs in with a
+licence token at `/login` (validated against `POST ${CODING_UPSTREAM}/api/jobs/list {"limit":1}`)
+and stores it in an AES-256-GCM encrypted `httpOnly` cookie (`coding_session`). Every browser
+call goes to same-origin `/api/[...rest]`, a server-side proxy that injects the session bearer,
+strips browser `Authorization`/`Cookie`/`X-Tenant-Id`, rejects unauthenticated requests with 401
+before any upstream fetch, refuses cross-origin writes, and adds no CORS. Required env:
+`ORIGIN`, `CODING_UPSTREAM` (default `https://api.nonagentic.ai/coding`) and `SESSION_SECRET`
+(≥ 32 chars, fail-fast). Pages are `/` (overview), `/jobs`, `/jobs/[id]` and `/access`; the
+console never displays the token.
 
 ## Job lifecycle
 
@@ -424,11 +455,16 @@ code. The worker's clock starts at Pod creation and adds the `Pending` interval 
 
 PostgreSQL (`sqlx`, runtime queries only, migrations embedded from `migrations/`). The tenant is
 the trusted `X-Tenant-Id` header (`src/tenant.rs`), with `CODING_DEFAULT_TENANT` as the fallback
-used by the client when none is configured. Every store query is tenant-scoped.
+used by the client when none is configured. Every store query is tenant-scoped, including the
+HTTP MCP state tables from migration `0013_mcp_http_state.sql` (`mcp_aliases`,
+`mcp_current_workspaces`, `mcp_workspace_revisions`, `mcp_deleted_workspaces`, `mcp_jobs`,
+`mcp_idempotency`, `mcp_tasks`), whose primary keys include `tenant_id` so replicas share state
+without session affinity and cross-tenant tasks are indistinguishable from unknown ones.
 
 ## HTTP surface
 
-`/health`, `/api/health`, `/api/health/ready`, `/api/jobs` (POST), `/api/jobs/status` (POST),
+`/health`, `/api/health`, `/api/health/ready`, `/mcp` (POST, raw JSON-RPC; 404 unless
+`CODING_MCP_HTTP` is enabled), `/api/jobs` (POST), `/api/jobs/status` (POST),
 `/api/jobs/list` (POST),
 `/api/jobs/{id}` (GET), `/api/jobs/{id}/cancel` (POST), `/api/jobs/{id}/events` (GET),
 `/api/jobs/files` (POST), `/api/jobs/files/upload` (POST), `/api/sources` (POST),
@@ -669,12 +705,58 @@ Each identity keeps its own installation token cache. The public trio and the ow
 all-or-nothing: a partial configuration or an owner list without the App refuses startup rather
 than silently downgrading to the primary identity.
 
+## Web console (`web/`)
+
+The console at `https://coding.nonagentic.ai` is the browser front door for licence holders. It
+is a SvelteKit (Kit 3, Svelte 5, Node 26) app with server-side rendering and no client-side token
+storage.
+
+- **Login** — `/login` posts a licence token; the server validates it with `POST
+  ${CODING_UPSTREAM}/api/jobs/list {"limit":1}` (a tenant-gated route, since health/capabilities
+  are unauthenticated) carrying `Authorization: Bearer <token>`, and on 2xx sets the session
+  cookie. 401/403 is shown as an invalid token; upstream failure is 502. The token is never
+  echoed back or logged.
+- **Session** — cookie `coding_session`, value `base64url(JSON {v:1, token, exp})` encrypted
+  AES-256-GCM with `node:crypto`; key = HKDF-SHA256(`SESSION_SECRET`, salt `coding-web`, info
+  `session-v1`, 32 bytes), random 12-byte IV per cookie, AAD `coding_session:v1`, 12 h expiry.
+  Cookie flags: `httpOnly`, `SameSite=Lax`, `Path=/`, `Secure` when `ORIGIN` is https. The token
+  never appears in `localStorage`/`sessionStorage`, URLs, logs or page data. Logout clears it.
+- **BFF proxy** — `src/routes/api/[...rest]` exports the same HTTP methods on one shared handler.
+  It opens the session cookie (missing/invalid/expired → 401 JSON with no upstream fetch),
+  refuses cross-origin writes (403), rejects paths escaping `${CODING_UPSTREAM}/api/`, forwards
+  only `content-type`/`accept`/`idempotency-key`, injects `Authorization: Bearer <token>` and
+  never forwards browser `Authorization`, `Cookie`, `X-Tenant-Id` or `X-Forwarded-*`. Bodies are
+  capped at 34 MiB (32 MiB gzip archive plus slack; 413), `content-type` must be
+  `application/json` or `application/gzip` (415), responses are streamed back, hop-by-hop and
+  `set-cookie` headers are stripped, and an upstream 401 clears the session cookie. No CORS
+  headers are added. The tenant is always derived by the edge, never by the console.
+- **Pages** — `/` (overview: health, capabilities summary, latest jobs), `/jobs` (filters,
+  cursor paging, submit form with profile/options/timeout, `.tar.gz` source upload or inline
+  files), `/jobs/[id]` (status, timings, cancel, event log polled while non-terminal, result and
+  error), `/access` (API base `https://api.nonagentic.ai/coding`, MCP endpoint
+  `https://api.nonagentic.ai/coding/mcp`, `Authorization: Bearer <licence-token>`, curl and MCP
+  client configuration; states the token is never shown by the console).
+- **Configuration** — `ORIGIN` (e.g. `https://coding.nonagentic.ai`, used by adapter-node for
+  CSRF/form origin and URLs), `CODING_UPSTREAM` (default `https://api.nonagentic.ai/coding`),
+  `SESSION_SECRET` (required, ≥ 32 chars, validated fail-fast), `PORT` (default 3000), `HOST`
+  (`0.0.0.0` in the container), `PUBLIC_APP_NAME` (default `Coding`),
+  `PUBLIC_CODING_API_URL` and `PUBLIC_CODING_MCP_URL` (defaults to the live endpoints above).
+- **Dockerfile** — two-stage `node:26-alpine`: `npm ci`, `npm run build`, `npm prune --omit=dev`;
+  runtime copies `build`, `node_modules`, `package.json`, runs as `node`, listens on `PORT=3000`,
+  healthchecks `/login`.
+- **Local dev/test** — from `web/`: `npm ci --registry=https://registry.npmjs.org/`, `npm run
+  build`, the lint/prettier check and production dependency audit, `npm run test` (Vitest),
+  `npm run ci:verify` (svelte-check) and `npm run test:e2e` (Playwright; PR-safe and fully mocked
+  — a Node stub upstream on `127.0.0.1:3411`, `npx vite dev --host 127.0.0.1 --port 3410
+  --strictPort` with `CODING_UPSTREAM=http://127.0.0.1:3411`, `SESSION_SECRET` ≥ 32 chars and
+  `ORIGIN=http://127.0.0.1:3410`). Port 8000 is never used.
+
 ## Module map
 
 | module | role |
 |---|---|
 | `domain.rs` | the closed contract and its validation |
-| `routes/` | the handlers above |
+| `routes/` | the handlers above (including `routes/mcp.rs`, the HTTP MCP endpoint) |
 | `store.rs` | tenant-scoped PostgreSQL access; the source reaper |
 | `worker.rs` | claim → prepare → create → reap → record; concurrency, lease, reapers |
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |
@@ -701,7 +783,8 @@ than silently downgrading to the primary identity.
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |
 | `source_archive.rs` | the gzip-tar packer, per-entry reader and hostile-input validator |
 | `client/` | `coding check` and the generated git hooks |
-| `mcp/` | local stdio MCP adapter (`coding-mcp`) and the fail-closed `coding mcp-hook` |
+| `mcp/` | shared MCP protocol/tools, local stdio adapter (`coding-mcp`), HTTP transport (`http.rs`) and the fail-closed `coding mcp-hook` |
 | `github_app.rs` | App JWT → installation token for github.com clones |
 | `tenant.rs` | the trusted-header extractor |
 | `config.rs` | environment configuration |
+| `web/` | SvelteKit 3 web console (`coding.nonagentic.ai`), BFF proxy, tests and Dockerfile |
