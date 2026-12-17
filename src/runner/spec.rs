@@ -270,10 +270,18 @@ impl RunnerSpec {
                 | JobKind::ParitySchema
                 | JobKind::ParityBehaviour
                 | JobKind::ParityPerf
-                | JobKind::Analyze
         ) {
             self.input
                 .validate(self.kind)
+                .map_err(|error| SpecError::Invalid(error.message))?;
+        }
+        // The runner receives the worker-prepared spec: upload, workspace and GitHub-App git
+        // sources are materialized with server-minted `url`/`token`/`sha256`, which the
+        // client-request source rules in `JobInput::validate` refuse. Validate the analyze
+        // contract only; `validate_source` above already checked the materialized source.
+        if self.kind == JobKind::Analyze {
+            self.input
+                .validate_analyze_options()
                 .map_err(|error| SpecError::Invalid(error.message))?;
         }
         Ok(())
@@ -660,5 +668,28 @@ mod tests {
         ));
         let good_upload = r#"{"job_id":"j","kind":"analyze","artifact_upload":{"url":"http://127.0.0.1:1/upload","token":"abababababababab"},"input":{"source":{"kind":"inline","files":[{"path":"a.py","text":"x"}]}}}"#;
         assert!(RunnerSpec::from_json(good_upload).is_ok());
+    }
+
+    #[test]
+    fn analyze_accepts_the_worker_prepared_sources() {
+        // The worker materializes an upload (and a workspace snapshot) into an upload source
+        // carrying server-minted url/token/sha256, and a GitHub-App git source with a minted
+        // token. The runner must validate the analyze contract without re-running the
+        // client-request source rules that refuse those server-filled fields.
+        let upload = r#"{"job_id":"j","kind":"analyze","input":{"source":{"kind":"upload","id":"11111111-1111-4111-8111-111111111111","url":"https://api.example/api/sources/11111111-1111-4111-8111-111111111111/blob","token":"abababababababababababababababab","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"analyze":{"families":["duplication"],"scope":{"include":["app/**"],"languages":["python"]},"duplication":{"config":"repo","min_tokens":50,"min_lines":6,"threshold_bp":100,"report":"artifact"}}}}"#;
+        let spec = RunnerSpec::from_json(upload).expect("worker-prepared upload must validate");
+        assert_eq!(spec.kind, JobKind::Analyze);
+        assert!(spec.input.analyze.is_some());
+
+        let git = r#"{"job_id":"j","kind":"analyze","input":{"source":{"kind":"git","url":"https://github.com/o/r.git","ref":"main","depth":1,"token":"ghs_abcdefghijklmnop"},"analyze":{"families":["duplication"],"duplication":{"min_tokens":20}}}}"#;
+        let spec = RunnerSpec::from_json(git).expect("worker-prepared git source must validate");
+        assert_eq!(spec.kind, JobKind::Analyze);
+
+        // Invalid analyze options are still refused on a prepared source.
+        let bad = r#"{"job_id":"j","kind":"analyze","input":{"source":{"kind":"upload","id":"11111111-1111-4111-8111-111111111111","url":"https://api.example/api/sources/11111111-1111-4111-8111-111111111111/blob","token":"abababababababababababababababab","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"analyze":{"families":["structure"],"duplication":{"min_tokens":50}}}}"#;
+        assert!(matches!(
+            RunnerSpec::from_json(bad),
+            Err(SpecError::Invalid(_))
+        ));
     }
 }
