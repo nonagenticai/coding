@@ -374,6 +374,44 @@ describe('overview, jobs and job detail pages', () => {
 		expect(profile.value).toBe('rust');
 	});
 
+	it('jobs page shows explicit marker-labelled profile choices and sends the selected profile', async () => {
+		const capsWithPython: Capabilities = {
+			...FULL_CAPS,
+			profiles: [
+				{ name: 'rust', markers: ['Cargo.toml'] },
+				{ name: 'python', markers: ['pyproject.toml'] },
+			],
+			presets: (FULL_CAPS.presets ?? []).map((preset) =>
+				preset.kind === 'test' ? { ...preset, profiles: ['rust', 'python'] } : preset,
+			),
+		};
+		const { container } = render(JobsPage, { data: jobsData(capsWithPython), form: null });
+		const runTests = screen.getByRole('radio', { name: /Run tests/ }) as HTMLInputElement;
+		runTests.click();
+		await tick();
+		const select = container.querySelector('#job-profile') as HTMLSelectElement;
+		expect(select).toBeTruthy();
+		const labels = [...select.options].map((option) => option.textContent ?? '');
+		expect(labels).toContain('rust — Cargo.toml');
+		expect(labels).toContain('python — pyproject.toml');
+		expect(labels.join(' ')).not.toMatch(/detect/i);
+		expect(select.value).toBe('rust');
+		const summary = screen.getByTestId('scan-summary').textContent ?? '';
+		expect(summary).toContain('Toolchain profile: rust — Cargo.toml');
+		expect(summary).not.toMatch(/detect from source|detected default/i);
+		expect(document.body.textContent).toMatch(/Must match the repository/);
+
+		select.value = 'python';
+		select.dispatchEvent(new Event('change', { bubbles: true }));
+		await tick();
+		const preview = screen.getByTestId('request-preview').textContent ?? '';
+		expect(preview).toMatch(/"kind":\s*"test"/);
+		expect(preview).toMatch(/"profile":\s*"python"/);
+		expect(screen.getByTestId('scan-summary').textContent).toContain(
+			'Toolchain profile: python — pyproject.toml',
+		);
+	});
+
 	it('jobs page defaults to Find duplicate code and shows what will be scanned with fixed thresholds', () => {
 		render(JobsPage, { data: jobsData(), form: null });
 		const duplicate = screen.getByRole('radio', { name: /Find duplicate code/ }) as HTMLInputElement;

@@ -14,12 +14,13 @@ The licence-gated API base is `https://api.nonagentic.ai/coding` (unversioned ro
 `PreToolUse` hook that allows only `mcp__coding__*` tool calls and denies built-in tools
 (Bash, Read, Edit, Write, …) and every other MCP server.
 
-**Authentication is unchanged: MCP stays licence-bearer.** Keycloak login (portal realm, client
-`coding-web`) gates only the browser console at `https://coding.nonagentic.ai`; MCP cannot use
-Keycloak. Both `POST https://api.nonagentic.ai/coding/mcp` and the `coding-mcp` stdio adapter
-still send `Authorization: Bearer <coding-licence-token>` (the stdio adapter takes it from
-`CODING_TOKEN`). The same licence bearer remains the credential for the REST API, the CLI, CI
-(`CODING_GATE_TOKEN`), Claude Code/claude-fleet skills and the git hooks.
+**Authentication: MCP clients use licence bearer tokens.** Both
+`POST https://api.nonagentic.ai/coding/mcp` and the `coding-mcp` stdio adapter send
+`Authorization: Bearer <coding-licence-token>` (the stdio adapter takes it from `CODING_TOKEN`);
+MCP clients are not required to use Keycloak. Keycloak login (portal realm, client `coding-web`)
+gates only the browser console at `https://coding.nonagentic.ai`. The same licence bearer remains
+the credential for the REST API, the CLI, CI (`CODING_GATE_TOKEN`), Claude Code/claude-fleet
+skills and the git hooks.
 
 ## Remote HTTP MCP (`https://api.nonagentic.ai/coding/mcp`)
 
@@ -29,8 +30,8 @@ DTO OpenAPI document). It is exposed through the gateway as
 to `/`, so `/coding/mcp` reaches the app as `/mcp`. The edge requires `Authorization: Bearer
 <licence-token>` for the `coding` app (401 without a bearer, 403 for another app), strips any
 client-supplied `X-Tenant-Id` and injects the trusted `X-Tenant-Id`; the service never reads the
-bearer itself. A Keycloak access token is not a substitute here: the browser console's Keycloak
-session applies to browser requests only, never to `/mcp`.
+bearer itself. The browser console's Keycloak session applies to browser requests only; an MCP
+client needs no Keycloak session and presents its licence bearer token instead.
 
 ### Enablement
 

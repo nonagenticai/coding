@@ -241,9 +241,9 @@ fn detect_ecosystem(dir: &Path) -> AnalyzeEcosystem {
     if has(&["packages.lock.json", "packages.config"]) {
         return AnalyzeEcosystem::CSharp;
     }
-    // A code folder without a manifest is still a code tree: pick the dominant source language
-    // by file extension before the generic static/HTML and shell markers, so a Python tree with
-    // an index.html is Python.
+    // A code folder without a manifest is still a code tree: score source extensions (including
+    // HTML and shell) by majority before the remaining generic markers, so a Python web app with
+    // templates stays Python while a shell repo with one helper `.py` stays Shell.
     let by_source = source_extension_ecosystem(dir);
     if by_source != AnalyzeEcosystem::Unknown {
         return by_source;
@@ -274,10 +274,13 @@ const SOURCE_EXTENSION_ECOSYSTEMS: &[(AnalyzeEcosystem, &[&str])] = &[
     (AnalyzeEcosystem::CSharp, &["cs"]),
     (AnalyzeEcosystem::Ruby, &["rb"]),
     (AnalyzeEcosystem::Php, &["php"]),
+    (AnalyzeEcosystem::Html, &["html", "htm"]),
+    (AnalyzeEcosystem::Shell, &["sh", "bash", "zsh"]),
 ];
 
-/// Detect a tree's ecosystem from source-file extensions when no manifest or marker does.
-/// Uses the same bounded walk and excluded directories as the other analyze families.
+/// Detect a tree's ecosystem from the dominant source-file extension count when no manifest or
+/// semgrep marker does. Uses the same bounded walk and excluded directories as the other analyze
+/// families; counts include HTML/HTML-like and shell source files so majority decides.
 fn source_extension_ecosystem(dir: &Path) -> AnalyzeEcosystem {
     let (files, _truncated) = collect_source_files(dir, MAX_ANALYSIS_FILES);
     let mut counts = vec![0usize; SOURCE_EXTENSION_ECOSYSTEMS.len()];
@@ -2663,6 +2666,11 @@ mod tests {
             ("cs", AnalyzeEcosystem::CSharp),
             ("rb", AnalyzeEcosystem::Ruby),
             ("php", AnalyzeEcosystem::Php),
+            ("html", AnalyzeEcosystem::Html),
+            ("htm", AnalyzeEcosystem::Html),
+            ("sh", AnalyzeEcosystem::Shell),
+            ("bash", AnalyzeEcosystem::Shell),
+            ("zsh", AnalyzeEcosystem::Shell),
         ] {
             let dir = temp_tree(&format!("ext-{extension}"));
             std::fs::write(dir.join(format!("main.{extension}")), "source\n").expect("source");
@@ -2674,6 +2682,57 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn manifest_less_html_and_shell_trees_vote_by_extension_majority() {
+        // A shell repo with one stray Python helper is still a shell tree.
+        let dir = temp_tree("shell-with-helper-py");
+        std::fs::create_dir_all(dir.join("scripts")).expect("scripts");
+        for index in 0..3 {
+            std::fs::write(
+                dir.join(format!("scripts/step{index}.sh")),
+                "#!/bin/sh\necho step\n",
+            )
+            .expect("sh");
+        }
+        std::fs::write(dir.join("tools.py"), "def helper():\n    return 1\n").expect("py");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Shell);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // An HTML site with one helper script is still a static/HTML tree.
+        let dir = temp_tree("html-with-helper-js");
+        std::fs::create_dir_all(dir.join("site")).expect("site");
+        for index in 0..3 {
+            std::fs::write(
+                dir.join(format!("site/page{index}.html")),
+                "<html><body>page</body></html>\n",
+            )
+            .expect("html");
+        }
+        std::fs::write(dir.join("site/app.js"), "console.log('hi');\n").expect("js");
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Html);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A Python web app with HTML templates keeps Python as the dominant language.
+        let dir = temp_tree("python-with-templates");
+        std::fs::create_dir_all(dir.join("app/templates")).expect("templates");
+        for index in 0..3 {
+            std::fs::write(
+                dir.join(format!("app/mod{index}.py")),
+                "def handler():\n    return 'ok'\n",
+            )
+            .expect("py");
+        }
+        for index in 0..2 {
+            std::fs::write(
+                dir.join(format!("app/templates/page{index}.html")),
+                "<html><body>{{ page }}</body></html>\n",
+            )
+            .expect("template");
+        }
+        assert_eq!(detect_ecosystem(&dir), AnalyzeEcosystem::Python);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

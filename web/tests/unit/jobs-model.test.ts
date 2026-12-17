@@ -6,12 +6,14 @@ import {
 	analyzeFamilies,
 	buildPresets,
 	defaultPresetId,
+	defaultProfile,
 	duplicationExclusions,
 	findAnalyzeFamily,
 	kindOptions,
 	kindRequiresSource,
 	languagesForFamily,
 	normalizeSources,
+	profileOptions,
 	scanChecks,
 } from '../../src/lib/jobs/capabilities';
 import {
@@ -381,6 +383,7 @@ describe('job payloads', () => {
 			CAPS,
 		);
 		expect(git.input).toEqual({
+			profile: 'rust',
 			source: { kind: 'git', url: 'https://github.com/nonagenticai/coding', ref: 'main', depth: 1 },
 		});
 
@@ -398,6 +401,7 @@ describe('job payloads', () => {
 			CAPS,
 		);
 		expect(inline.input).toEqual({
+			profile: 'rust',
 			source: { kind: 'inline', files: [{ path: 'src/a.ts', text: 'const a = 1;\n' }] },
 		});
 
@@ -411,13 +415,65 @@ describe('job payloads', () => {
 			}),
 			CAPS,
 		);
-		expect(workspace.input).toEqual({ source: { kind: 'workspace', id: 'ws-123' } });
+		expect(workspace.input).toEqual({ profile: 'rust', source: { kind: 'workspace', id: 'ws-123' } });
 
 		const folder = buildJobPayload(draft({ sourceMode: 'folder' }), CAPS);
 		expect(folder.input).toEqual({
 			source: { kind: 'upload', id: 'src-0001' },
 			analyze: { families: ['duplication'] },
 		});
+	});
+
+	it('sends the chosen profile for constrained kinds, defaulting to rust or the first offered profile', () => {
+		const caps: Capabilities = {
+			...CAPS,
+			profiles: [
+				{ name: 'rust', markers: ['Cargo.toml'] },
+				{ name: 'python', markers: ['pyproject.toml'] },
+			],
+			presets: CAPS.presets!.map((preset) =>
+				preset.kind === 'test' ? { ...preset, profiles: ['rust', 'python'] } : preset,
+			),
+		};
+		const python = buildJobPayload(draft({ presetId: 'run_tests', profile: 'python' }), caps);
+		expect(python).toEqual({
+			kind: 'test',
+			input: { profile: 'python', source: { kind: 'upload', id: 'src-0001' } },
+			timeout_seconds: 900,
+		});
+		// No explicit choice: the payload still carries the chosen default instead of an implicit one.
+		const defaulted = buildJobPayload(draft({ presetId: 'run_tests' }), caps);
+		expect(defaulted.input).toEqual({
+			profile: 'rust',
+			source: { kind: 'upload', id: 'src-0001' },
+		});
+		// Analyze and scan still ignore the profile entirely.
+		const analyze = buildJobPayload(draft({ presetId: 'full_static_analysis', profile: 'python' }), caps);
+		expect(analyze.input).not.toHaveProperty('profile');
+		const scan = buildJobPayload(draft({ presetId: 'security_dependency_scan', profile: 'python' }), caps);
+		expect(scan.input).not.toHaveProperty('profile');
+	});
+
+	it('labels profile choices with capability detection markers and picks rust or the first offered', () => {
+		const caps: Capabilities = {
+			...CAPS,
+			profiles: [
+				{ name: 'python', markers: ['pyproject.toml'] },
+				{ name: 'rust', markers: ['Cargo.toml'] },
+			],
+		};
+		expect(profileOptions(caps)).toEqual([
+			{ name: 'python', label: 'python — pyproject.toml', markers: ['pyproject.toml'] },
+			{ name: 'rust', label: 'rust — Cargo.toml', markers: ['Cargo.toml'] },
+		]);
+		// Markers omitted by an older service fall back to the runner's documented markers.
+		expect(profileOptions({ profiles: [{ name: 'js' }] })).toEqual([
+			{ name: 'js', label: 'js — package.json / tsconfig.json', markers: ['package.json', 'tsconfig.json'] },
+		]);
+		expect(defaultProfile(caps)).toBe('rust');
+		expect(defaultProfile(caps, ['python'])).toBe('python');
+		expect(defaultProfile({ profiles: [{ name: 'python', markers: ['pyproject.toml'] }] })).toBe('python');
+		expect(defaultProfile({})).toBe('');
 	});
 
 	it('fingerprints the payload without the idempotency key so it rotates only on change', () => {

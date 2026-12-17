@@ -9,6 +9,7 @@ import {
 	analyzeFamilies,
 	buildPresets,
 	DEFAULT_LIMITS,
+	defaultProfile,
 	kindRequiresSource,
 	kindUnsupported,
 	normalizeSources,
@@ -149,8 +150,11 @@ export function buildJobPayload(
 	const selection = resolveSelection(draft, caps);
 	const input: Record<string, unknown> = {};
 	const kind = selection.kind;
-	if (kind && kind !== 'analyze' && kind !== 'scan' && draft.profile.trim()) {
-		input.profile = draft.profile.trim();
+	if (kind && kind !== 'analyze' && kind !== 'scan') {
+		// Profile-constrained kinds always carry the chosen profile; when none is chosen use the
+		// sensible default (rust or first offered for the preset) instead of an implicit backend default.
+		const chosen = draft.profile.trim() || defaultProfile(caps, selection.preset?.profiles ?? []);
+		if (chosen) input.profile = chosen;
 	}
 	const source = sourceForDraft(draft, caps);
 	if (source) input.source = source;
@@ -303,6 +307,16 @@ export function validateComposer(
 		!caps.profiles.some((profile) => profile.name === draft.profile.trim())
 	) {
 		reasons.push(`Profile "${draft.profile.trim()}" is not offered by this service.`);
+	} else if (
+		kind &&
+		kind !== 'analyze' &&
+		kind !== 'scan' &&
+		!draft.profile.trim() &&
+		Array.isArray(caps.profiles) &&
+		caps.profiles.length > 0 &&
+		!defaultProfile(caps, selection.preset?.profiles ?? [])
+	) {
+		reasons.push('Choose a toolchain profile that this service offers for the selected task.');
 	}
 
 	if (draft.mode === 'raw' && draft.optionsJson.trim()) {

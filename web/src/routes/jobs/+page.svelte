@@ -20,6 +20,7 @@
 		analyzeFamilies,
 		buildPresets,
 		defaultPresetId,
+		defaultProfile,
 		defaultSourceMode,
 		duplicationExclusions,
 		findAnalyzeFamily,
@@ -27,6 +28,7 @@
 		kindRequiresSource,
 		languageLabel,
 		normalizeSources,
+		profileOptions,
 		scanChecks,
 		type SourceMode,
 	} from '$lib/jobs/capabilities';
@@ -94,7 +96,7 @@
 	let rawKind = $state('');
 	let rawFamilies = $state<string[]>([]);
 	let showAdvanced = $state(false);
-	let profile = $state('');
+	let profile = $state(untrack(() => defaultProfile(data.capabilities)));
 	let sourceMode = $state<SourceMode>(
 		untrack(() => defaultSourceMode(initialKind(data.capabilities), data.capabilities)),
 	);
@@ -164,9 +166,19 @@
 	const selectedPreset = $derived(selection.preset);
 	const allowedModes = $derived(allowedSourceModes(kind, caps, sourcesCfg));
 	const requiresSource = $derived(!!kind && kindRequiresSource(kind, caps));
-	const showProfile = $derived(
-		!!kind && kind !== 'analyze' && kind !== 'scan' && (caps?.profiles?.length ?? 0) > 0,
+	const profileChoices = $derived.by(() => {
+		const all = profileOptions(caps);
+		const allowed = selectedPreset?.profiles ?? [];
+		return allowed.length > 0 ? all.filter((option) => allowed.includes(option.name)) : all;
+	});
+	const defaultProfileName = $derived(
+		profileChoices.find((option) => option.name === 'rust')?.name ?? profileChoices[0]?.name ?? '',
 	);
+	const effectiveProfile = $derived(profile.trim() || defaultProfileName);
+	const selectedProfileLabel = $derived(
+		profileChoices.find((option) => option.name === effectiveProfile)?.label ?? effectiveProfile,
+	);
+	const showProfile = $derived(!!kind && kind !== 'analyze' && kind !== 'scan' && profileChoices.length > 0);
 	const selectedKindOption = $derived(kindList.find((k) => k.name === kind) ?? null);
 	const fingerprint = $derived(payloadFingerprint(draft, caps));
 	const validation = $derived(
@@ -195,6 +207,16 @@
 		const modes = allowedModes;
 		if (modes.length > 0 && !modes.includes(sourceMode)) {
 			sourceMode = modes[0] ?? 'upload';
+		}
+	});
+
+	// Keep the chosen toolchain profile valid for the selected task; default to rust or the
+	// first offered profile instead of leaving the backend's implicit Rust default in play.
+	$effect(() => {
+		if (!showProfile) return;
+		const names = profileChoices.map((option) => option.name);
+		if (names.length > 0 && !names.includes(profile)) {
+			profile = defaultProfileName;
 		}
 	});
 
@@ -888,7 +910,7 @@
 						<p class="muted">No task chosen yet.</p>
 					{/if}
 					{#if showProfile}
-						<p class="muted">Toolchain profile: {profile || 'default (detect from source)'}</p>
+						<p class="muted">Toolchain profile: {selectedProfileLabel}</p>
 					{/if}
 				</section>
 
@@ -976,7 +998,7 @@
 						<p class="muted">
 							Runs in a sandboxed pod{selectedKindOption?.execution
 								? ` (${selectedKindOption.execution})`
-								: ''} using profile {profile || 'detected default'}.
+								: ''} using profile {selectedProfileLabel}.
 						</p>
 					{:else}
 						<p class="muted">Choose a task to see what will be analysed.</p>
@@ -1010,13 +1032,14 @@
 						<div class="field">
 							<label for="job-profile">Toolchain profile</label>
 							<select id="job-profile" class="input" bind:value={profile}>
-								<option value="">Default (detect from source)</option>
-								{#each caps?.profiles ?? [] as entry (entry.name)}
-									<option value={entry.name}>{entry.name}</option>
+								{#each profileChoices as option (option.name)}
+									<option value={option.name}>{option.label}</option>
 								{/each}
 							</select>
 							<p class="muted hint">
-								Used by test, lint, build and check tasks. Analyze and scan detect the ecosystem themselves.
+								Must match the repository: the runner checks the marker files shown in each option and reports
+								a mismatch as unsupported. Analyze and scan detect the ecosystem themselves and ignore this
+								profile.
 							</p>
 						</div>
 					{/if}

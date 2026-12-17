@@ -7,6 +7,7 @@ import type {
 	Capabilities,
 	JobKindCapability,
 	PresetCapability,
+	ProfileCapability,
 	ScanCheckCapability,
 } from '$lib/api/types';
 
@@ -389,6 +390,52 @@ export function defaultPresetId(caps: Capabilities | null | undefined): string {
 		presets.find((p) => p.available)?.id ??
 		''
 	);
+}
+
+/** Markers the runner checks when a service omits `profiles[].markers` from capabilities. */
+const FALLBACK_PROFILE_MARKERS: Record<string, readonly string[]> = {
+	rust: ['Cargo.toml'],
+	python: ['pyproject.toml'],
+	js: ['package.json', 'tsconfig.json'],
+	go: ['go.mod'],
+	c: ['CMakeLists.txt', 'Makefile'],
+	java: ['pom.xml', 'build.gradle', 'build.gradle.kts'],
+	csharp: ['.sln', '.csproj'],
+};
+
+export interface UiProfileOption {
+	name: string;
+	label: string;
+	markers: string[];
+}
+
+/** Toolchain profile choices labelled with the repository markers the runner checks. */
+export function profileOptions(caps: Capabilities | null | undefined): UiProfileOption[] {
+	if (!Array.isArray(caps?.profiles)) return [];
+	return caps.profiles
+		.filter(
+			(entry): entry is ProfileCapability =>
+				!!entry && typeof entry.name === 'string' && entry.name.length > 0,
+		)
+		.map((entry) => {
+			const declared = Array.isArray(entry.markers)
+				? entry.markers.filter((marker): marker is string => typeof marker === 'string' && marker.length > 0)
+				: [];
+			const markers = declared.length > 0 ? declared : [...(FALLBACK_PROFILE_MARKERS[entry.name] ?? [])];
+			return {
+				name: entry.name,
+				markers,
+				label: markers.length > 0 ? `${entry.name} — ${markers.join(' / ')}` : entry.name,
+			};
+		});
+}
+
+/** Sensible default profile: rust when offered (and allowed), else the first available profile. */
+export function defaultProfile(caps: Capabilities | null | undefined, allowed: string[] = []): string {
+	const options = profileOptions(caps).filter(
+		(option) => allowed.length === 0 || allowed.includes(option.name),
+	);
+	return options.find((option) => option.name === 'rust')?.name ?? options[0]?.name ?? '';
 }
 
 export function languageLabel(ecosystem: string): string {

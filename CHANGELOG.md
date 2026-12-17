@@ -37,9 +37,10 @@ All notable changes to this project are documented here. The format follows
   portal.nonagentic.ai). Licence-token paste login is gone; `GET /healthz` is the unauthenticated
   probe. The console proxies the coding API server-side through same-origin `/api/[...rest]`
   with no CORS and provides `/login`, `/`, `/jobs`, `/jobs/[id]` and `/access`. Keycloak gates
-  only the browser host: the REST API, `POST /coding/mcp` (MCP cannot use Keycloak), `coding-mcp`
-  stdio, CLI `CODING_TOKEN`, CI `CODING_GATE_TOKEN`, Claude Code/claude-fleet skills and git
-  hooks keep licence-bearer auth. Configured by `SESSION_SECRET`, `KEYCLOAK_CLIENT_SECRET`,
+  only the browser console: the REST API, `POST /coding/mcp` (MCP clients use licence bearer
+  tokens and do not need Keycloak), `coding-mcp` stdio, CLI `CODING_TOKEN`, CI
+  `CODING_GATE_TOKEN`, Claude Code/claude-fleet skills and git hooks keep licence-bearer auth.
+  Configured by `SESSION_SECRET`, `KEYCLOAK_CLIENT_SECRET`,
   `ORIGIN`, `CODING_UPSTREAM`, `PUBLIC_KEYCLOAK_URL`, `PUBLIC_KEYCLOAK_REALM`,
   `PUBLIC_KEYCLOAK_CLIENT_ID` and `KEYCLOAK_SCOPES`; see `docs/ARCHITECTURE.md`.
 - Task-first jobs UI at `/jobs` and readable results at `/jobs/[id]`: capability-driven presets

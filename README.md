@@ -70,10 +70,10 @@ resolves its `tenant_id` claim plus the tenant's active `coding` licence (grante
 portal.nonagentic.ai); a 402/403 licence denial is shown as an actionable message and keeps the
 session. Licence-token paste login is gone.
 
-**Keycloak gates only the browser host.** These remain licence-bearer and unchanged:
+**Keycloak gates only the browser console.** These use licence-bearer credentials:
 `https://api.nonagentic.ai/coding` REST API, `POST https://api.nonagentic.ai/coding/mcp` (MCP
-cannot use Keycloak), the `coding-mcp` stdio adapter, the CLI `CODING_TOKEN`, CI
-`CODING_GATE_TOKEN`, Claude Code/claude-fleet skills and the git hooks.
+clients are not required to use Keycloak), the `coding-mcp` stdio adapter, the CLI `CODING_TOKEN`,
+CI `CODING_GATE_TOKEN`, Claude Code/claude-fleet skills and the git hooks.
 
 **Pages and task-first jobs UI.** Pages are `/login`, `/` (overview), `/jobs` (composer and job
 list), `/jobs/[id]` (status, event log, cancel, readable result) and `/access` (API base, MCP

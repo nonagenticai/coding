@@ -54,9 +54,9 @@ unauthenticated requests with 401 before any upstream fetch, refuses cross-origi
 adds no CORS. Required env: `ORIGIN`, `CODING_UPSTREAM` (default
 `https://api.nonagentic.ai/coding`), `SESSION_SECRET` (≥ 32 chars, fail-fast),
 `KEYCLOAK_CLIENT_SECRET` plus `PUBLIC_KEYCLOAK_URL`/`PUBLIC_KEYCLOAK_REALM`/
-`PUBLIC_KEYCLOAK_CLIENT_ID`/`KEYCLOAK_SCOPES`. Keycloak gates only this browser host; the REST
-API, `POST /coding/mcp`, `coding-mcp`, CLI `CODING_TOKEN`, CI `CODING_GATE_TOKEN`, Claude
-Code/claude-fleet skills and git hooks keep their licence-bearer credentials. Pages are `/login`,
+`PUBLIC_KEYCLOAK_CLIENT_ID`/`KEYCLOAK_SCOPES`. Keycloak login gates only this browser console;
+the REST API, `POST /coding/mcp`, `coding-mcp`, CLI `CODING_TOKEN`, CI `CODING_GATE_TOKEN`,
+Claude Code/claude-fleet skills and git hooks use licence-bearer credentials. Pages are `/login`,
 `/`, `/jobs` (task-first composer), `/jobs/[id]` (readable results) and `/access`; tokens are
 never exposed to browser code.
 
@@ -771,16 +771,18 @@ storage.
   At the edge, JWT mode accepts the portal access token and resolves its `tenant_id` claim plus
   the tenant's active `coding` licence (granted via portal.nonagentic.ai); the console never
   sets the tenant header. The same refresh/retry path backs SSR page loads (`pageUpstream`).
-- **Keycloak is browser-only** — Keycloak gates only the browser host. `https://api.nonagentic.ai/coding`
-  REST, `POST https://api.nonagentic.ai/coding/mcp` (MCP cannot use Keycloak), the `coding-mcp`
-  stdio adapter, CLI `CODING_TOKEN`, CI `CODING_GATE_TOKEN`, Claude Code/claude-fleet skills and
-  the git hooks all stay licence-bearer and unchanged.
+- **Keycloak is for the browser console** — Keycloak login gates only the browser console at
+  `https://coding.nonagentic.ai`. `https://api.nonagentic.ai/coding` REST,
+  `POST https://api.nonagentic.ai/coding/mcp`, the `coding-mcp` stdio adapter, CLI `CODING_TOKEN`,
+  CI `CODING_GATE_TOKEN`, Claude Code/claude-fleet skills and the git hooks use licence-bearer
+  tokens; MCP clients are not required to use Keycloak.
 - **Pages** — `/login` (Keycloak sign-in), `/` (overview: health, capabilities summary, latest
   jobs), `/jobs` (task-first composer plus filters, cursor paging and job list), `/jobs/[id]`
   (status, timings, cancel, event log polled while non-terminal, readable result and error),
   `/access` (API base `https://api.nonagentic.ai/coding`, MCP endpoint
   `https://api.nonagentic.ai/coding/mcp`, `Authorization: Bearer <licence-token>`, curl and MCP
-  client configuration; explains that Keycloak sign-in is not the API/MCP credential). The shell
+  client configuration; explains that API and MCP clients use licence bearer tokens, not Keycloak
+  sign-in). The shell
   shows the signed-in user's name/email and a Sign out form.
 - **Task-first jobs composer** — `/jobs` reads `/api/capabilities` and offers task presets:
   **Find duplicate code** (`analyze`, families `["duplication"]`), **Full static analysis**
