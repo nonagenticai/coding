@@ -6127,7 +6127,7 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
         .as_ref()
         .expect("duplication report");
     let manifest = report.artifact.as_ref().expect("artifact manifest");
-    assert_eq!(manifest.format, "coding.duplication/3");
+    assert_eq!(manifest.format, "coding.duplication/4");
     assert_eq!(manifest.encoding, "gzip+json");
     assert_eq!(manifest.sha256.len(), 64);
     assert_eq!(manifest.clusters, 1);
@@ -6141,7 +6141,7 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
     assert_eq!(captured[0].0, token);
     let body = &captured[0].1;
     assert_eq!(body["kind"], "duplication_report");
-    assert_eq!(body["format"], "coding.duplication/3");
+    assert_eq!(body["format"], "coding.duplication/4");
     assert_eq!(body["encoding"], "gzip+json");
     assert!(body.get("source").is_none());
     let payload_bytes = decode_gzip_bytes(body["data"].as_str().expect("data"));
@@ -6150,7 +6150,7 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
         manifest.sha256
     );
     let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).expect("json payload");
-    assert_eq!(payload["format"], "coding.duplication/3");
+    assert_eq!(payload["format"], "coding.duplication/4");
     assert_eq!(payload["complete"], true);
     assert_eq!(payload["coverage"]["complete"], true);
     assert_eq!(payload["clusters"].as_array().expect("clusters").len(), 1);

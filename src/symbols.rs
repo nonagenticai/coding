@@ -1021,6 +1021,328 @@ fn function_kind(lang: Lang, node: Node<'_>) -> &'static str {
     }
 }
 
+/// One AST statement block (a statement or a short window of consecutive statements) offered
+/// to the duplication engine at sub-symbol granularity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementBlock {
+    /// 1-based first line of the block.
+    pub start_line: u32,
+    /// 1-based last line of the block.
+    pub end_line: u32,
+    /// Enclosing function, method or container name when known.
+    pub enclosing_symbol: Option<String>,
+}
+
+/// Maximum number of consecutive statements in one block window.
+pub const MAX_BLOCK_STATEMENTS: usize = 3;
+
+/// Extract bounded AST statement blocks for block-level duplication.
+///
+/// Blocks come from three AST scopes: function/method bodies (sliding windows of up to
+/// [`MAX_BLOCK_STATEMENTS`] consecutive statements, plus long single statements), class/container
+/// bodies (windows of member declarations and long single declarations) and module/top-level
+/// statements (excluding imports and declarations handled elsewhere). Comments, `pass` and
+/// import statements are skipped. Returns `(blocks, truncated)`; `truncated` is true when the
+/// per-file `limit` cut the list.
+#[must_use]
+pub fn statement_blocks(path: &str, text: &str, limit: usize) -> (Vec<StatementBlock>, bool) {
+    if limit == 0 {
+        return (Vec::new(), false);
+    }
+    let Some(lang) = language_for(path) else {
+        return (Vec::new(), false);
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&ts_language(lang)).is_err() {
+        return (Vec::new(), false);
+    }
+    let Some(tree) = parser.parse(text, None) else {
+        return (Vec::new(), false);
+    };
+    let source = text.as_bytes();
+    let mut blocks = Vec::new();
+    let mut truncated = false;
+    let mut seen = std::collections::BTreeSet::new();
+    collect_statement_blocks(
+        tree.root_node(),
+        lang,
+        source,
+        None,
+        limit,
+        &mut blocks,
+        &mut truncated,
+        &mut seen,
+        true,
+    );
+    (blocks, truncated)
+}
+
+#[allow(clippy::too_many_arguments)] // reason: one traversal carries the parser state, cap and dedupe set.
+fn collect_statement_blocks(
+    node: Node<'_>,
+    lang: Lang,
+    source: &[u8],
+    enclosing: Option<&str>,
+    limit: usize,
+    blocks: &mut Vec<StatementBlock>,
+    truncated: &mut bool,
+    seen: &mut std::collections::BTreeSet<(u32, u32)>,
+    is_root: bool,
+) {
+    if blocks.len() >= limit {
+        *truncated = true;
+        return;
+    }
+    let kind = node.kind();
+    if is_function_node(lang, kind) {
+        let name = function_name(lang, node, source);
+        let enclosing = (!name.is_empty() && name != "<anonymous>").then_some(name.as_str());
+        let body = node
+            .child_by_field_name("body")
+            .or_else(|| node.child(node.child_count().saturating_sub(1)));
+        if let Some(body) = body {
+            emit_block_windows(lang, body, enclosing, limit, blocks, truncated, seen);
+            for index in 0..body.named_child_count() {
+                if blocks.len() >= limit {
+                    *truncated = true;
+                    break;
+                }
+                if let Some(child) = body.named_child(index) {
+                    collect_statement_blocks(
+                        child, lang, source, enclosing, limit, blocks, truncated, seen, false,
+                    );
+                }
+            }
+        }
+        return;
+    }
+    if is_container_node(lang, kind) {
+        let name = field_text(node, source, "name")
+            .or_else(|| Some(function_name(lang, node, source)))
+            .filter(|name| !name.is_empty() && name != "<anonymous>");
+        let body = container_body(node);
+        if let Some(body) = body {
+            emit_block_windows(lang, body, name.as_deref(), limit, blocks, truncated, seen);
+        }
+        for index in 0..node.named_child_count() {
+            if blocks.len() >= limit {
+                *truncated = true;
+                break;
+            }
+            let Some(child) = node.named_child(index) else {
+                continue;
+            };
+            if let Some(body) = body
+                && child.id() == body.id()
+            {
+                for inner in 0..body.named_child_count() {
+                    if blocks.len() >= limit {
+                        *truncated = true;
+                        break;
+                    }
+                    if let Some(grandchild) = body.named_child(inner) {
+                        collect_statement_blocks(
+                            grandchild,
+                            lang,
+                            source,
+                            name.as_deref(),
+                            limit,
+                            blocks,
+                            truncated,
+                            seen,
+                            false,
+                        );
+                    }
+                }
+                continue;
+            }
+            collect_statement_blocks(
+                child,
+                lang,
+                source,
+                name.as_deref(),
+                limit,
+                blocks,
+                truncated,
+                seen,
+                false,
+            );
+        }
+        return;
+    }
+    if is_root || is_module_root(lang, kind) {
+        emit_block_windows(lang, node, None, limit, blocks, truncated, seen);
+    }
+    for index in 0..node.named_child_count() {
+        if blocks.len() >= limit {
+            *truncated = true;
+            break;
+        }
+        if let Some(child) = node.named_child(index) {
+            collect_statement_blocks(
+                child, lang, source, enclosing, limit, blocks, truncated, seen, false,
+            );
+        }
+    }
+}
+
+fn is_module_root(lang: Lang, kind: &str) -> bool {
+    match lang {
+        Lang::Rust | Lang::Go => kind == "source_file",
+        Lang::Python => kind == "module",
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => kind == "program",
+        Lang::C | Lang::Cpp => kind == "translation_unit",
+        Lang::Java => kind == "program",
+        Lang::CSharp => kind == "compilation_unit",
+    }
+}
+
+fn is_container_node(lang: Lang, kind: &str) -> bool {
+    match lang {
+        Lang::Rust => matches!(
+            kind,
+            "impl_item" | "struct_item" | "enum_item" | "trait_item" | "mod_item"
+        ),
+        Lang::Python => kind == "class_definition",
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => matches!(
+            kind,
+            "class_declaration"
+                | "abstract_class_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+        ),
+        Lang::Go => matches!(kind, "struct_type" | "interface_type"),
+        Lang::C | Lang::Cpp => matches!(
+            kind,
+            "struct_specifier"
+                | "class_specifier"
+                | "union_specifier"
+                | "enum_specifier"
+                | "namespace_definition"
+        ),
+        Lang::Java => matches!(
+            kind,
+            "class_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "record_declaration"
+        ),
+        Lang::CSharp => matches!(
+            kind,
+            "class_declaration"
+                | "struct_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "namespace_declaration"
+                | "file_scoped_namespace_declaration"
+        ),
+    }
+}
+
+fn container_body<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
+    if let Some(body) = node.child_by_field_name("body") {
+        return Some(body);
+    }
+    // Class-like nodes whose body is a `_body`/`declaration_list` child.
+    for index in 0..node.named_child_count() {
+        let Some(child) = node.named_child(index) else {
+            continue;
+        };
+        if matches!(
+            child.kind(),
+            "declaration_list"
+                | "class_body"
+                | "field_declaration_list"
+                | "interface_body"
+                | "enum_body"
+                | "enum_body_declarations"
+                | "struct_body"
+        ) {
+            return Some(child);
+        }
+    }
+    None
+}
+
+fn block_statement(lang: Lang, node: Node<'_>) -> bool {
+    if is_function_node(lang, node.kind()) || is_container_node(lang, node.kind()) {
+        return false;
+    }
+    !matches!(
+        node.kind(),
+        "comment"
+            | "line_comment"
+            | "block_comment"
+            | "pass_statement"
+            | "import_statement"
+            | "import_from_statement"
+            | "import_declaration"
+            | "use_declaration"
+            | "extern_crate_declaration"
+            | "preproc_include"
+            | "package_declaration"
+            | "export_statement"
+    )
+}
+
+fn emit_block_windows(
+    lang: Lang,
+    scope: Node<'_>,
+    enclosing: Option<&str>,
+    limit: usize,
+    blocks: &mut Vec<StatementBlock>,
+    truncated: &mut bool,
+    seen: &mut std::collections::BTreeSet<(u32, u32)>,
+) {
+    let mut statements: Vec<Node<'_>> = Vec::new();
+    for index in 0..scope.named_child_count() {
+        if let Some(child) = scope.named_child(index)
+            && block_statement(lang, child)
+        {
+            statements.push(child);
+        }
+    }
+    if statements.is_empty() {
+        return;
+    }
+    let span = |node: Node<'_>| -> (u32, u32) {
+        (
+            u32::try_from(node.start_position().row + 1).unwrap_or(u32::MAX),
+            u32::try_from(node.end_position().row + 1).unwrap_or(u32::MAX),
+        )
+    };
+    let mut push = |start: u32, end: u32| {
+        if blocks.len() >= limit {
+            *truncated = true;
+            return;
+        }
+        if end < start || !seen.insert((start, end)) {
+            return;
+        }
+        blocks.push(StatementBlock {
+            start_line: start,
+            end_line: end,
+            enclosing_symbol: enclosing.map(str::to_owned),
+        });
+    };
+    // Long single statements (mapping declarations, loops, with-bodies) are blocks on their own.
+    for statement in &statements {
+        let (start, end) = span(*statement);
+        if end.saturating_sub(start).saturating_add(1) >= 3 {
+            push(start, end);
+        }
+    }
+    // Windows of up to MAX_BLOCK_STATEMENTS consecutive statements cover small blocks
+    // (setup sequences, field runs, short top-level blocks).
+    if statements.len() > 1 {
+        for window in statements.windows(MAX_BLOCK_STATEMENTS) {
+            let start = span(window[0]).0;
+            let end = span(*window.last().expect("non-empty window")).1;
+            push(start, end);
+        }
+    }
+}
+
 /// Per-function complexity metrics for one file, bounded at `limit` functions.
 ///
 /// The same tree-sitter parse rules as [`parse_file`] are used: a function's metric is its

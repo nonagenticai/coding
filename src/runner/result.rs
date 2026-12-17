@@ -329,6 +329,9 @@ pub struct DuplicationCluster {
     pub similarity: u16,
     /// Name of the similarity metric used.
     pub similarity_metric: String,
+    /// Unit granularity of the cluster: `symbol` (function/container/whole-file unit) or
+    /// `block` (AST statement window). Clusters never mix granularities.
+    pub granularity: String,
     /// Total member locations the engine clustered (`locations.len() + locations_omitted`).
     pub locations_total: usize,
     /// Member locations omitted from this projection (0 in the artifact; inline items truncate
@@ -342,9 +345,9 @@ pub struct DuplicationCluster {
 /// The duplication engine's stable identity.
 pub const DUPLICATION_ENGINE_NAME: &str = "coding-duplication";
 /// The engine implementation version.
-pub const DUPLICATION_ENGINE_VERSION: &str = "3.0.0";
+pub const DUPLICATION_ENGINE_VERSION: &str = "4.0.0";
 /// The report/artifact contract version.
-pub const DUPLICATION_CONTRACT: &str = "coding.duplication/3";
+pub const DUPLICATION_CONTRACT: &str = "coding.duplication/4";
 
 /// Identity of the duplication engine that produced a report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -381,6 +384,8 @@ pub enum DuplicationTruncationReason {
     SymbolsCap,
     /// The unit cap cut unit collection.
     UnitCap,
+    /// The per-file block candidate cap or the block unit budget cut block collection.
+    BlockCap,
     /// The shingle cap cut shingle retention.
     ShingleCap,
     /// The near-candidate cap cut candidate collection.
@@ -507,6 +512,9 @@ pub struct DuplicationOptionsReport {
     pub min_tokens: u32,
     pub min_lines: u32,
     pub min_similarity_bp: u16,
+    pub granularity: String,
+    pub block_min_tokens: u32,
+    pub block_min_lines: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threshold_bp: Option<u32>,
     pub kinds: Vec<String>,
@@ -526,6 +534,9 @@ impl Default for DuplicationOptionsReport {
             "kinds",
             "threshold_bp",
             "report",
+            "granularity",
+            "block_min_tokens",
+            "block_min_lines",
             "use_default_excludes",
         ] {
             sources.insert(key.to_owned(), "default".to_owned());
@@ -534,6 +545,9 @@ impl Default for DuplicationOptionsReport {
             min_tokens: 10,
             min_lines: 1,
             min_similarity_bp: 6_500,
+            granularity: "symbol".to_owned(),
+            block_min_tokens: 30,
+            block_min_lines: 3,
             threshold_bp: None,
             kinds: vec![
                 "exact".to_owned(),
@@ -579,18 +593,27 @@ pub struct DuplicationGate {
 /// Unit extraction accounting for the duplication family.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct DuplicationUnitStats {
-    /// Unit collection cap.
+    /// Symbol unit collection cap.
     pub cap: usize,
-    /// Units collected (parsed into candidate units before clustering).
+    /// Symbol units collected (parsed into candidate units before clustering).
     pub collected: usize,
-    /// Files parsed for units.
+    /// Block unit budget (only used when `granularity` includes `block`).
+    pub block_cap: usize,
+    /// Block units collected.
+    pub block_collected: usize,
+    /// Files parsed for units/seeds.
     pub files_parsed: u64,
-    /// Files that reached the unit cap and were not parsed for units.
+    /// Files that reached the unit cap and were not parsed for units (always 0 under fair
+    /// round-robin allocation; kept for schema stability).
     pub files_unit_skipped: u64,
     /// Lines in files parsed for units (the ratio denominator).
     pub loc_parsed: u64,
     /// Lines in files skipped because of the unit cap.
     pub loc_unit_skipped: u64,
+    /// Candidate seeds across all parsed files (symbol + block).
+    pub seeds_total: u64,
+    /// Seeds not attempted because a unit budget was exhausted.
+    pub seeds_unattempted: u64,
 }
 
 /// Per-kind totals computed from the retained clusters.
@@ -679,7 +702,7 @@ pub struct DuplicationReport {
     pub exact_normalized_ratio_bp: u16,
     /// Distinct files with at least one retained cluster member.
     pub files_with_duplicates: u64,
-    /// Unit extraction accounting (cap, collected, parsed/skipped LOC).
+    /// Unit extraction accounting (cap, collected, parsed/skipped LOC, block budget, seeds).
     pub units: DuplicationUnitStats,
     /// Per-kind totals over retained clusters (always three entries: exact, normalized, near).
     pub by_kind: Vec<DuplicationKindSummary>,
@@ -792,7 +815,7 @@ pub fn duplication_artifact_complete(reasons: &[DuplicationTruncationReason]) ->
 pub struct ReportArtifact {
     /// Artifact kind (`duplication_report`).
     pub kind: &'static str,
-    /// Payload format (`coding.duplication/3`).
+    /// Payload format (`coding.duplication/4`).
     pub format: &'static str,
     /// Named source key; empty for a single-source job.
     pub source_key: String,
@@ -1798,6 +1821,7 @@ mod tests {
                 lines: 12,
                 similarity: 10_000,
                 similarity_metric: "content_identity".to_owned(),
+                granularity: "symbol".to_owned(),
                 locations_total: locations,
                 locations_omitted: 0,
                 locations: (0..locations)
@@ -1903,7 +1927,7 @@ mod tests {
 
     fn artifact_manifest(clusters: usize, locations: usize) -> DuplicationArtifactManifest {
         DuplicationArtifactManifest {
-            format: "coding.duplication/3".to_owned(),
+            format: "coding.duplication/4".to_owned(),
             encoding: "gzip+json".to_owned(),
             sha256: "a".repeat(64),
             compressed_bytes: 10,

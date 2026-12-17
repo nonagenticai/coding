@@ -764,6 +764,45 @@ pub enum DuplicationReportMode {
     Artifact,
 }
 
+/// Unit granularity the duplication family extracts from the tree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicationGranularity {
+    /// Whole symbols only: functions/methods, function-less containers and whole-file fallback
+    /// units (the default; identical to contract `coding.duplication/3`).
+    #[default]
+    Symbol,
+    /// AST statement blocks only: statement windows inside functions, class/container bodies
+    /// and module top level.
+    Block,
+    /// Both symbol units and AST statement blocks.
+    Both,
+}
+
+impl DuplicationGranularity {
+    /// Whether symbol units are collected.
+    #[must_use]
+    pub fn symbol(self) -> bool {
+        matches!(self, Self::Symbol | Self::Both)
+    }
+
+    /// Whether block units are collected.
+    #[must_use]
+    pub fn block(self) -> bool {
+        matches!(self, Self::Block | Self::Both)
+    }
+
+    /// The wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Symbol => "symbol",
+            Self::Block => "block",
+            Self::Both => "both",
+        }
+    }
+}
+
 /// One duplication clone kind selected for clustering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -817,6 +856,15 @@ pub struct DuplicationOptions {
     /// Inline top-N report (default) or complete report artifact.
     #[serde(default)]
     pub report: DuplicationReportMode,
+    /// Unit granularity (default `symbol`; `block`/`both` add AST statement-block units).
+    #[serde(default)]
+    pub granularity: DuplicationGranularity,
+    /// Minimum normalized token count for a block unit (1..=10000; default 30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_min_tokens: Option<u32>,
+    /// Minimum line span for a block unit (1..=1000; default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_min_lines: Option<u32>,
     /// Apply the built-in generated/snapshot/locale/minified exclusions. When unset, defaults
     /// apply for `config: "off"`, and are disabled when a `.jscpd.json` is read (`config:
     /// "repo"` with a present config) so the repo's own `ignore` list is authoritative; set
@@ -835,6 +883,9 @@ impl Default for DuplicationOptions {
             kinds: Vec::new(),
             threshold_bp: None,
             report: DuplicationReportMode::Inline,
+            granularity: DuplicationGranularity::Symbol,
+            block_min_tokens: None,
+            block_min_lines: None,
             use_default_excludes: None,
         }
     }
@@ -3377,6 +3428,20 @@ impl JobInput {
         {
             return Err(InputError::new(
                 "input.analyze.duplication.threshold_bp must be between 0 and 10000",
+            ));
+        }
+        if let Some(min_tokens) = duplication.block_min_tokens
+            && !(1..=10_000).contains(&min_tokens)
+        {
+            return Err(InputError::new(
+                "input.analyze.duplication.block_min_tokens must be between 1 and 10000",
+            ));
+        }
+        if let Some(min_lines) = duplication.block_min_lines
+            && !(1..=1_000).contains(&min_lines)
+        {
+            return Err(InputError::new(
+                "input.analyze.duplication.block_min_lines must be between 1 and 1000",
             ));
         }
         let mut seen_kinds = std::collections::HashSet::new();
@@ -6027,6 +6092,7 @@ mod tests {
                     threshold_bp: Some(100),
                     report: DuplicationReportMode::Artifact,
                     use_default_excludes: Some(false),
+                    ..DuplicationOptions::default()
                 },
             }),
             ..JobInput::default()
@@ -6143,6 +6209,43 @@ mod tests {
                 r#"{"analyze":{"families":["duplication"],"duplication":{"minTokens":50}}}"#
             )
             .is_err()
+        );
+        // Block granularity and block thresholds are bounded and parse on the wire.
+        let mut with_blocks = base();
+        if let Some(analyze) = with_blocks.analyze.as_mut() {
+            analyze.duplication.granularity = DuplicationGranularity::Both;
+            analyze.duplication.block_min_tokens = Some(30);
+            analyze.duplication.block_min_lines = Some(3);
+        }
+        assert_eq!(with_blocks.validate(JobKind::Analyze), Ok(()));
+        for (tokens, lines) in [
+            (Some(0), None),
+            (Some(10_001), None),
+            (None, Some(0)),
+            (None, Some(1001)),
+        ] {
+            let mut invalid = base();
+            if let Some(analyze) = invalid.analyze.as_mut() {
+                analyze.duplication.block_min_tokens = tokens;
+                analyze.duplication.block_min_lines = lines;
+            }
+            assert!(
+                reject(&invalid, JobKind::Analyze)
+                    .message
+                    .contains("block_min")
+            );
+        }
+        let parsed_blocks: JobInput = serde_json::from_str(
+            r#"{"analyze":{"families":["duplication"],"duplication":{"granularity":"both","block_min_tokens":40,"block_min_lines":4}}}"#,
+        )
+        .expect("block options parse");
+        assert_eq!(
+            parsed_blocks
+                .analyze
+                .expect("analyze")
+                .duplication
+                .granularity,
+            DuplicationGranularity::Both
         );
         // A parsed escaping glob is refused by validation.
         let mut escaping = JobInput {
