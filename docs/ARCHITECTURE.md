@@ -387,22 +387,38 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     function/container units from the tree-sitter outline plus normalized-token shingles for
     symbol-less files. The report (`duplication`) carries `engine` (`coding-duplication` 2.0.0,
     contract `coding.duplication/2`), `files`, `loc`, `clusters` (true count), `items_returned`,
-    `items_omitted`, `duplicated_lines`, `ratio_bp`, `truncated`, closed `truncation_reasons`,
-    `coverage` (`files_walked`, `files_in_scope`, `files_analyzed`, `files_skipped` with fixed
-    keys `outside_scope`/`excluded_path`/`unsupported_language`/`too_large`/`unreadable`/`cap`,
-    `complete`), `scope` (`requested`/`effective`), `exclusions` with matched file counts,
-    `config` (`.jscpd.json` path/sha256 and per-key `applied`/`superseded`/`ignored`), `options`
-    with per-field `sources`, optional `gate` (only when a threshold was configured), bounded
-    `items[]` (top-30 ranked by size) and optional `artifact` manifest. Default exclusions are
-    the generated/snapshot/locale/minified/declaration rules (disabled by
-    `use_default_excludes: false`); repo `.jscpd.json` `ignore` entries are additive. In
-    `report: "artifact"` mode the complete retained cluster list (`coding.duplication/2`) is
-    gzip+json uploaded to `POST /api/jobs/artifacts/upload` with a per-job capability token and
-    fetched by the tenant through `POST /api/jobs/artifacts`; upload failure marks the family and
-    its check failed. Duplication clusters join the analyze summary findings count and set
-    `list truncated` when any report is truncated; if the result line exceeds its 192 KiB
-    budget, inline items are halved, locations trimmed, then items dropped (`result_line_budget`)
-    while counts, gate, coverage and the artifact manifest survive.
+    `items_omitted`, `duplicated_lines`, `ratio_bp`, `truncated`, `complete` (report-level
+    completeness, always serialized: `true` only when there are no `truncation_reasons` and
+    `items_omitted == 0`, i.e. inline `items` holds every cluster and location the engine
+    produced with no cap; equivalent to `!truncated`), closed `truncation_reasons`, `coverage`
+    (`files_walked`, `files_in_scope`, `files_analyzed`, `files_skipped` with fixed keys
+    `outside_scope`/`excluded_path`/`unsupported_language`/`too_large`/`unreadable`/`cap`,
+    `complete` — **file-coverage completeness only**: every in-scope file was walked, read and
+    analyzed with no walk/file/size/read gap; it stays `true` when cluster, location or item
+    caps truncate the report and is NOT cluster-list completeness — consumers must use the
+    report-level `complete`/`truncated`/`truncation_reasons`), `scope` (`requested`/`effective`),
+    `exclusions` with matched file counts, `config` (`.jscpd.json` path/sha256 and per-key
+    `applied`/`superseded`/`ignored`), `options` with per-field `sources`, optional `gate` (only
+    when a threshold was configured), bounded `items[]` (top-30 ranked by size) and optional
+    `artifact` manifest. `duplicated_lines` uses the `duplicated-lines-union/v1` metric: the
+    deduplicated union of unit line spans across all clusters, merged per path so overlapping
+    clusters count once — NOT the sum of cluster `lines`; `ratio_bp` is half-up
+    `duplicated_lines / loc` in basis points. `gate` (`{metric: "duplicated-lines-union/v1",
+    threshold_bp, value_bp, passed}`) is a reported verdict even when the analyze job succeeds
+    (`passed: false` does not fail the job). jscpd is a different engine with a different scope
+    and metric; its numbers are not comparable. Default exclusions are the
+    generated/snapshot/locale/minified/declaration rules (disabled by `use_default_excludes:
+    false`); repo `.jscpd.json` `ignore` entries are additive. In `report: "artifact"` mode the
+    retained cluster list the engine produced (`coding.duplication/2`) is gzip+json uploaded to
+    `POST /api/jobs/artifacts/upload` with a per-job capability token and fetched by the tenant
+    through `POST /api/jobs/artifacts`; the payload's and manifest's `complete` are engine/
+    coverage completeness only (false on engine/coverage caps, ignoring inline `item_cap` and
+    `result_line_budget`), while the inline report's `complete` also observes inline trimming;
+    upload failure marks the family and its check failed. Duplication clusters join the analyze
+    summary findings count and set `list truncated` when any report is truncated; if the result
+    line exceeds its 192 KiB budget, inline items are halved, locations trimmed, then items
+    dropped (`result_line_budget`, which clears the report's `complete`) while counts, gate,
+    coverage and the artifact manifest survive.
   - `dependency` — bounded recursive lockfile/manifest inventory (`dependencies`, `items[]` with
     `{name, version?, kind, path}`) covering uv/poetry/Pipenv/conda, npm/yarn/pnpm/bun, Cargo,
     Go, Maven/Gradle, NuGet, composer and Bundler, with per-manifest paths.
@@ -822,9 +838,10 @@ storage.
   disables submit and lists every reason; API errors 400/402/403/404/409/413/422/429/5xx map to
   callouts with a next step while preserving the draft.
 - **Result rendering** — results dispatch by shape: duplication (`Duplicate clusters` KPI from
-  `clusters`, files, LOC, deduplicated duplicated lines, cluster cards with kind/language/
-  similarity/tokens/lines and `path:start_line–end_line` locations plus symbols; a truncated
-  report shows a warning and the bounded raw JSON stays available), other analysis families
+  `clusters`, files, LOC, `duplicated-lines-union/v1` duplicated lines — the deduplicated union
+  of unit line spans across clusters, not the sum of cluster lines — cluster cards with
+  kind/language/similarity/tokens/lines and `path:start_line–end_line` locations plus symbols; a
+  truncated report shows a warning and the bounded raw JSON stays available), other analysis families
   (structure, complexity, dependency, findings; status `ran|failed|unsupported`, supported
   languages and reason), checks with findings, and raw JSON. The event timeline polls every
   second while non-terminal and renders readable event summaries with expandable payloads.

@@ -395,6 +395,13 @@ pub struct DuplicationSkipCounts {
 }
 
 /// File coverage of one duplication analysis.
+///
+/// `complete` here is **file-coverage completeness only**: it says every in-scope file was
+/// walked, read and analyzed without a file-coverage gap. It is NOT cluster-list completeness:
+/// it stays `true` when the cluster, location or item caps or the result-line budget truncate
+/// the reported cluster list (`unit_cap`, `near_candidate_cap`, `location_cap`, `item_cap`, …).
+/// Consumers asking whether `items` lists every duplicate cluster must use
+/// [`DuplicationReport::complete`], `truncated` and `truncation_reasons`, never this field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DuplicationCoverage {
     /// Files seen by the raw walk (bounded by the walk cap).
@@ -406,7 +413,10 @@ pub struct DuplicationCoverage {
     /// Mutually exclusive skip counts; their sum (`outside_scope` excluded) plus
     /// `files_analyzed` equals `files_in_scope`.
     pub files_skipped: DuplicationSkipCounts,
-    /// Whether the walk/read phase was complete (no walk, file, size or read gap).
+    /// Whether every in-scope file was walked, read and analyzed without a file-coverage gap
+    /// (`walk_cap`, `file_cap`, `file_too_large` or `unreadable`). Only the file walk/read phase:
+    /// `true` does not mean the reported cluster list is complete — use
+    /// [`DuplicationReport::complete`] for that.
     pub complete: bool,
 }
 
@@ -517,6 +527,10 @@ impl Default for DuplicationOptionsReport {
 }
 
 /// The duplication-ratio gate verdict; present only when a threshold was configured.
+///
+/// `metric` is `duplicated-lines-union/v1`: the deduplicated union of unit line spans across
+/// all clusters, not the sum of cluster `lines`. The gate is a reported verdict even when the
+/// analyze job succeeds; `passed: false` does not make the job fail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DuplicationGate {
     pub metric: String,
@@ -535,12 +549,19 @@ pub struct DuplicationArtifactManifest {
     pub uncompressed_bytes: u64,
     pub clusters: usize,
     pub locations: usize,
+    /// Whether the artifact holds the full retained cluster/location list the engine produced:
+    /// engine/coverage truncation only, per [`duplication_artifact_complete`]. Inline-only
+    /// truncation (`item_cap`, `result_line_budget`) does not make the artifact incomplete.
     pub complete: bool,
 }
 
 /// The `duplication` family's report: bounded inline items plus scope, coverage, provenance and
 /// the optional complete-report artifact manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+///
+/// The report-level completeness field is [`Self::complete`]: use it (with `truncated` and
+/// `truncation_reasons`) to decide whether the reported cluster list is complete. Do not use
+/// `coverage.complete`, which only covers the file walk/read phase.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DuplicationReport {
     pub engine: DuplicationEngine,
     /// Source files analysed (bounded by the analysis file cap).
@@ -553,24 +574,66 @@ pub struct DuplicationReport {
     pub items_returned: usize,
     /// Clusters omitted from the inline `items` list (`clusters - items_returned`).
     pub items_omitted: usize,
-    /// Deduplicated line-based estimate of lines participating in duplication.
+    /// Deduplicated union of unit line spans across all clusters (`duplicated-lines-union/v1`):
+    /// per path, the union of line ranges covered by duplicated unit locations, so overlapping
+    /// clusters are counted once. This is NOT the sum of cluster `lines`, and is not comparable
+    /// to jscpd's metric (different engine, scope and definition).
     pub duplicated_lines: u64,
-    /// `duplicated_lines / loc` in basis points, half-up rounded.
+    /// `duplicated_lines / loc` in basis points, half-up rounded and clamped to `0..=10_000`.
+    /// Uses the `duplicated-lines-union/v1` metric.
     pub ratio_bp: u16,
-    /// Whether any truncation reason applies or inline items were omitted.
+    /// Whether any truncation reason applies or inline items were omitted (`complete == !truncated`).
     pub truncated: bool,
+    /// Whether this report is complete: `true` only when there are no `truncation_reasons` and
+    /// `items_omitted == 0` — the inline report contains every cluster the engine produced, each
+    /// with all its locations, with no cap (equivalent to `!truncated`). Any truncation reason
+    /// (`unit_cap`, `near_candidate_cap`, `location_cap`, `item_cap`, `result_line_budget`, …)
+    /// or any omitted item makes it `false`. Always serialized.
+    ///
+    /// Distinct from `coverage.complete` (file walk/read coverage only) and from
+    /// `artifact.complete` (the artifact's engine/coverage caps only, ignoring inline `item_cap`
+    /// and `result_line_budget`).
+    pub complete: bool,
     pub truncation_reasons: Vec<DuplicationTruncationReason>,
     pub coverage: DuplicationCoverage,
     pub scope: DuplicationScopeReport,
     pub exclusions: Vec<DuplicationExclusion>,
     pub config: DuplicationConfigReport,
     pub options: DuplicationOptionsReport,
+    /// Optional `duplicated-lines-union/v1` threshold verdict; reported even when the analyze
+    /// job succeeds (`passed: false` is a verdict, not a job failure).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate: Option<DuplicationGate>,
     /// Inline top-N clusters ordered by size (lines desc, tokens desc, locations desc, path).
     pub items: Vec<DuplicationCluster>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact: Option<DuplicationArtifactManifest>,
+}
+
+impl Default for DuplicationReport {
+    fn default() -> Self {
+        Self {
+            engine: DuplicationEngine::default(),
+            files: 0,
+            loc: 0,
+            clusters: 0,
+            items_returned: 0,
+            items_omitted: 0,
+            duplicated_lines: 0,
+            ratio_bp: 0,
+            truncated: false,
+            complete: true,
+            truncation_reasons: Vec::new(),
+            coverage: DuplicationCoverage::default(),
+            scope: DuplicationScopeReport::default(),
+            exclusions: Vec::new(),
+            config: DuplicationConfigReport::default(),
+            options: DuplicationOptionsReport::default(),
+            gate: None,
+            items: Vec::new(),
+            artifact: None,
+        }
+    }
 }
 
 impl DuplicationReport {
@@ -582,17 +645,20 @@ impl DuplicationReport {
         }
     }
 
-    /// Recompute `truncated` from the invariant
-    /// `truncated == (!truncation_reasons.is_empty() || items_omitted > 0)`, and keep the
-    /// inline counts in step with `items`.
+    /// Recompute `truncated` and `complete` from the invariants
+    /// `truncated == (!truncation_reasons.is_empty() || items_omitted > 0)` and
+    /// `complete == !truncated`, and keep the inline counts in step with `items`.
     pub fn refresh_counts(&mut self) {
         self.items_returned = self.items.len();
         self.items_omitted = self.clusters.saturating_sub(self.items_returned);
         self.truncated = !self.truncation_reasons.is_empty() || self.items_omitted > 0;
+        self.complete = !self.truncated;
     }
 }
 
-/// Whether the engine/coverage truncation reasons allow a complete report artifact.
+/// Whether the engine/coverage truncation reasons allow a complete report artifact: `false` on
+/// any engine or coverage cap/gap (`unit_cap`, `location_cap`, `cluster_cap`, `file_cap`, …),
+/// ignoring inline-only truncation (`item_cap`, `result_line_budget`).
 #[must_use]
 pub fn duplication_artifact_complete(reasons: &[DuplicationTruncationReason]) -> bool {
     !reasons.iter().any(|reason| {
@@ -1626,7 +1692,7 @@ mod tests {
             })
             .collect();
         let items_returned = items.len();
-        DuplicationReport {
+        let mut report = DuplicationReport {
             files: 100,
             loc: 10_000,
             clusters,
@@ -1636,7 +1702,9 @@ mod tests {
             ratio_bp: 1_200,
             items,
             ..DuplicationReport::default()
-        }
+        };
+        report.refresh_counts();
+        report
     }
 
     fn analysis_with_duplication(report: DuplicationReport, source: &str) -> AnalysisReport {
@@ -1695,6 +1763,7 @@ mod tests {
             assert_eq!(duplication["clusters"], MAX_DUPLICATION_CLUSTERS);
             assert_eq!(duplication["duplicated_lines"], 1_200);
             assert_eq!(duplication["truncated"], true);
+            assert_eq!(duplication["complete"], false);
             let items = duplication["items"].as_array().expect("items array");
             let clipped = items.len() < MAX_DUPLICATION_CLUSTERS
                 || items.iter().any(|cluster| {
@@ -1760,6 +1829,7 @@ mod tests {
         assert_eq!(dup["artifact"]["sha256"], "a".repeat(64));
         assert_eq!(dup["artifact"]["complete"], true);
         assert_eq!(dup["truncated"], true);
+        assert_eq!(dup["complete"], false);
         assert!(
             dup["truncation_reasons"]
                 .as_array()
@@ -1793,11 +1863,70 @@ mod tests {
         assert_eq!(dup["items_returned"], 0);
         assert_eq!(dup["items_omitted"], 1);
         assert_eq!(dup["truncated"], true);
+        assert_eq!(dup["complete"], false);
         assert!(
             dup["truncation_reasons"]
                 .as_array()
                 .is_some_and(|reasons| reasons.iter().any(|reason| reason == "result_line_budget"))
         );
         assert_eq!(dup["artifact"]["sha256"], "a".repeat(64));
+        assert_eq!(dup["artifact"]["complete"], true);
+    }
+
+    #[test]
+    fn duplication_report_complete_is_derived_from_reasons_and_omissions() {
+        // An empty clean report defaults complete and serializes the field always.
+        let clean = DuplicationReport::default();
+        assert!(clean.complete);
+        assert!(!clean.truncated);
+        let json: Value = serde_json::from_str(&serde_json::to_string(&clean).expect("serialises"))
+            .expect("parses");
+        assert_eq!(json["complete"], true);
+        assert_eq!(json["coverage"]["complete"], true);
+
+        // A truncation reason clears report completeness even though the file-coverage flag
+        // stays true: coverage.complete is not cluster-list completeness.
+        let mut reason_truncated = clean.clone();
+        reason_truncated.add_truncation_reason(DuplicationTruncationReason::LocationCap);
+        reason_truncated.refresh_counts();
+        assert!(reason_truncated.coverage.complete);
+        assert!(reason_truncated.truncated);
+        assert!(!reason_truncated.complete);
+        let json: Value =
+            serde_json::from_str(&serde_json::to_string(&reason_truncated).expect("serialises"))
+                .expect("parses");
+        assert_eq!(json["complete"], false);
+        assert_eq!(json["coverage"]["complete"], true);
+
+        // Items omitted without a reason also clear completeness.
+        let mut omitted = clean.clone();
+        omitted.clusters = 3;
+        omitted.items = Vec::new();
+        omitted.refresh_counts();
+        assert_eq!(omitted.items_omitted, 3);
+        assert!(omitted.truncated);
+        assert!(!omitted.complete);
+
+        // Restoring the full item set and clearing the reasons restores completeness.
+        omitted.clusters = 0;
+        omitted.truncation_reasons.clear();
+        omitted.refresh_counts();
+        assert!(omitted.complete);
+        assert!(!omitted.truncated);
+    }
+
+    #[test]
+    fn artifact_manifest_complete_ignores_inline_only_reasons() {
+        assert!(duplication_artifact_complete(&[]));
+        assert!(duplication_artifact_complete(&[
+            DuplicationTruncationReason::ItemCap,
+            DuplicationTruncationReason::ResultLineBudget,
+        ]));
+        assert!(!duplication_artifact_complete(&[
+            DuplicationTruncationReason::LocationCap
+        ]));
+        assert!(!duplication_artifact_complete(&[
+            DuplicationTruncationReason::UnitCap
+        ]));
     }
 }

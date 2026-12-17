@@ -39,8 +39,9 @@ use crate::runner::result::{
     DuplicationConfigKey, DuplicationConfigReport, DuplicationCoverage, DuplicationEngine,
     DuplicationGate, DuplicationOptionsReport, DuplicationReport, DuplicationScopeReport,
     DuplicationTruncationReason, FamilyReport, FamilyStatus, Finding, Findings, FunctionComplexity,
-    MAX_COMPLEXITY_TOP, MAX_DEPENDENCY_ITEMS, MAX_DUPLICATION_CLUSTERS, MAX_FINDING_ITEMS,
-    MAX_STRUCTURE_LANGUAGES, ReportArtifact, StructureSummary,
+    MAX_COMPLEXITY_TOP, MAX_DEPENDENCY_ITEMS, MAX_DUPLICATION_CLUSTERS, MAX_DUPLICATION_LOCATIONS,
+    MAX_FINDING_ITEMS, MAX_STRUCTURE_LANGUAGES, ReportArtifact, StructureSummary,
+    duplication_artifact_complete,
 };
 use crate::runner::security::{self, ToolRun, Tools};
 use crate::symbols;
@@ -782,6 +783,8 @@ fn walk_scoped(
             text,
         });
     }
+    // File-coverage completeness only: cluster/location/item caps do not clear this flag.
+    // Report-level completeness is `DuplicationReport::complete`.
     coverage.complete = !reasons.iter().any(|reason| {
         matches!(
             reason,
@@ -1099,6 +1102,10 @@ struct DuplicationArtifactPayload<'a> {
     options: &'a DuplicationOptionsReport,
     coverage: &'a DuplicationCoverage,
     truncation_reasons: &'a [DuplicationTruncationReason],
+    /// Whether the artifact carries the full retained cluster/location list the engine
+    /// produced: engine/coverage truncation only (matches `artifact.complete`; inline
+    /// `item_cap` and `result_line_budget` do not make the artifact incomplete).
+    complete: bool,
     clusters: &'a [DuplicationCluster],
 }
 
@@ -1182,6 +1189,7 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
             options: &resolved.options,
             coverage: &coverage,
             truncation_reasons: &reasons_vec,
+            complete: duplication_artifact_complete(&reasons_vec),
             clusters: &retained,
         };
         match serde_json::to_vec(&payload) {
@@ -1212,6 +1220,7 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         duplicated_lines,
         ratio_bp: ratio,
         truncated: false,
+        complete: false,
         truncation_reasons: reasons_vec,
         coverage,
         scope,
@@ -3478,6 +3487,7 @@ mod tests {
         );
         assert_eq!(report.coverage.files_skipped.unreadable, 1);
         assert!(!report.coverage.complete);
+        assert!(!report.complete);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3730,6 +3740,8 @@ mod tests {
         assert_eq!(report.coverage.files_skipped.outside_scope, 2);
         assert_eq!(report.coverage.files_skipped.cap, 0);
         assert!(report.coverage.complete);
+        assert!(report.complete);
+        assert!(!report.truncated);
         assert_eq!(report.scope.effective["include"], json!(["app/**"]));
         let paths: Vec<&str> = report.items[0]
             .locations
@@ -3896,6 +3908,7 @@ mod tests {
         assert_eq!(report.files, 2, "{report:?}");
         assert!(report.truncation_reasons.is_empty(), "{report:?}");
         assert!(report.coverage.complete);
+        assert!(report.complete);
         assert_eq!(
             report.coverage.files_skipped.unsupported_language,
             u64::try_from(MAX_ANALYSIS_FILES + 5).expect("fits")
@@ -3926,9 +3939,68 @@ mod tests {
                 .contains(&DuplicationTruncationReason::FileCap)
         );
         assert!(!report.coverage.complete);
+        assert!(!report.complete);
         assert!(
             report.gate.is_none(),
             "no threshold was configured, so no gate is emitted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artifact_payload_carries_artifact_level_complete() {
+        let dir = temp_tree("artifact-complete");
+        std::fs::write(dir.join("a.py"), DUPLICATE_FUNCTION).expect("a");
+        std::fs::write(dir.join("b.py"), DUPLICATE_FUNCTION).expect("b");
+        let spec = AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            duplication: crate::domain::DuplicationOptions {
+                report: DuplicationReportMode::Artifact,
+                ..crate::domain::DuplicationOptions::default()
+            },
+            ..AnalyzeSpec::default()
+        };
+        let family = run_duplication(&dir, &spec);
+        assert_eq!(family.status, FamilyStatus::Ran);
+        let report = family.duplication.as_ref().expect("report");
+        assert!(report.complete);
+        let artifact = family.artifact.expect("artifact");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&artifact.bytes).expect("artifact json");
+        assert_eq!(payload["format"], "coding.duplication/2");
+        assert_eq!(payload["complete"], true);
+        assert_eq!(payload["coverage"]["complete"], true);
+        assert_eq!(payload["clusters"].as_array().expect("clusters").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // More locations than the per-cluster cap truncates the engine output: both the report
+        // and the artifact payload are incomplete.
+        let dir = temp_tree("artifact-location-cap");
+        for index in 0..(MAX_DUPLICATION_LOCATIONS + 1) {
+            std::fs::write(dir.join(format!("f{index}.py")), DUPLICATE_FUNCTION).expect("source");
+        }
+        let family = run_duplication(&dir, &spec);
+        let report = family.duplication.as_ref().expect("report");
+        assert!(report.truncated);
+        assert!(!report.complete);
+        assert!(report.coverage.complete, "file coverage had no gap");
+        assert!(
+            report
+                .truncation_reasons
+                .contains(&DuplicationTruncationReason::LocationCap)
+        );
+        let artifact = family.artifact.expect("artifact");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&artifact.bytes).expect("artifact json");
+        assert_eq!(payload["complete"], false);
+        assert_eq!(
+            payload["truncation_reasons"]
+                .as_array()
+                .expect("reasons")
+                .iter()
+                .filter(|reason| *reason == "location_cap")
+                .count(),
+            1
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

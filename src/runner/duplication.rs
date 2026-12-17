@@ -16,9 +16,10 @@
 //! bundles are excluded by the default rules unless `use_default_excludes` is false, and
 //! `.jscpd.json` `ignore` entries add exclusions (see [`ExclusionRules`]). The inline report is
 //! bounded by [`MAX_DUPLICATION_CLUSTERS`], [`MAX_DUPLICATION_LOCATIONS`] and internal
-//! unit/shingle/cluster caps; true cluster counts, a deduplicated line-based duplicated-line
-//! estimate and closed truncation reasons are kept. [`detect_with_options`] returns every
-//! retained cluster so the caller can upload a complete report artifact.
+//! unit/shingle/cluster caps; true cluster counts, `duplicated_lines` (the
+//! `duplicated-lines-union/v1` deduplicated union of unit line spans across clusters, not the
+//! sum of cluster lines) and closed truncation reasons are kept. [`detect_with_options`]
+//! returns every retained cluster so the caller can upload a complete report artifact.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -127,7 +128,9 @@ pub(crate) fn supports_path(path: &str) -> bool {
     CodeLanguage::from_path(path).is_some()
 }
 
-/// Ratio of `duplicated_lines` to `loc` in basis points, half-up rounded, clamped `0..=10_000`.
+/// Ratio of `duplicated_lines` (the `duplicated-lines-union/v1` deduplicated union of unit line
+/// spans across clusters, not the sum of cluster lines) to `loc` in basis points, half-up
+/// rounded and clamped `0..=10_000`.
 #[must_use]
 pub(crate) fn ratio_bp(duplicated_lines: u64, loc: u64) -> u16 {
     if loc == 0 {
@@ -166,11 +169,13 @@ pub(crate) fn detect(files: &[InputFile], walk_truncated: bool) -> DuplicationRe
         duplicated_lines,
         ratio_bp: ratio,
         truncated: false,
+        complete: false,
         truncation_reasons: reasons.into_iter().collect(),
         coverage: DuplicationCoverage {
             files_walked: files_analyzed,
             files_in_scope: files_analyzed,
             files_analyzed: outcome.files_analyzed,
+            complete: !walk_truncated,
             ..DuplicationCoverage::default()
         },
         items,
@@ -1668,6 +1673,9 @@ fn sort_clusters(clusters: &mut [Cluster], units: &[Unit]) {
     });
 }
 
+/// The `duplicated-lines-union/v1` metric: the union of line ranges covered by every cluster
+/// member's unit span, merged per path (adjacent or overlapping ranges count once). This is a
+/// deduplicated union, NOT the sum of cluster `lines`, and is not comparable to jscpd.
 fn estimate_duplicated_lines(clusters: &[Cluster], units: &[Unit]) -> u64 {
     let mut intervals: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
     for cluster in clusters {
@@ -1740,6 +1748,8 @@ mod tests {
         assert_eq!(first.symbol.as_deref(), Some("add"));
         assert_eq!(report.duplicated_lines, 6);
         assert!(!report.truncated);
+        assert!(report.complete);
+        assert!(report.coverage.complete);
     }
 
     #[test]
@@ -1783,6 +1793,27 @@ mod tests {
         assert_eq!(report.clusters, 0);
         assert_eq!(report.items, Vec::<DuplicationCluster>::new());
         assert_eq!(report.duplicated_lines, 0);
+        assert!(report.complete);
+        assert!(!report.truncated);
+        let json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&report).expect("serialises"))
+                .expect("parses");
+        assert_eq!(json["complete"], true);
+    }
+
+    #[test]
+    fn legacy_detect_marks_truncated_walk_incomplete() {
+        let source = "def add(a, b):\n    total = a + b\n    return total\n";
+        let files = vec![input("a.py", source), input("b.py", source)];
+        let report = detect(&files, true);
+        assert!(report.truncated);
+        assert!(!report.complete);
+        assert!(!report.coverage.complete);
+        assert!(
+            report
+                .truncation_reasons
+                .contains(&DuplicationTruncationReason::FileCap)
+        );
     }
 
     #[test]
@@ -1823,6 +1854,8 @@ mod tests {
         assert_eq!(report.clusters, MAX_DUPLICATION_CLUSTERS + 5);
         assert_eq!(report.items.len(), MAX_DUPLICATION_CLUSTERS);
         assert!(report.truncated);
+        assert!(!report.complete);
+        assert!(report.coverage.complete, "file coverage had no gap");
 
         let shared = "def repeated(value):\n    result = value + 1\n    return result\n";
         let files: Vec<InputFile> = (0..25)
@@ -1833,6 +1866,12 @@ mod tests {
         let cluster = &report.items[0];
         assert_eq!(cluster.locations.len(), MAX_DUPLICATION_LOCATIONS);
         assert!(report.truncated);
+        assert!(!report.complete);
+        assert!(
+            report
+                .truncation_reasons
+                .contains(&DuplicationTruncationReason::LocationCap)
+        );
         assert_eq!(report.duplicated_lines, 25 * 3);
     }
 
@@ -1987,6 +2026,8 @@ mod tests {
             report.truncated,
             !report.truncation_reasons.is_empty() || report.items_omitted > 0
         );
+        assert!(!report.complete);
+        assert!(report.coverage.complete);
         assert_eq!(
             report.engine.contract,
             crate::runner::result::DUPLICATION_CONTRACT
