@@ -54,8 +54,8 @@ export const GET: RequestHandler = async ({ cookies, url }) => {
 			...(refreshExp !== undefined ? { refresh_exp: refreshExp } : {}),
 			user: claims,
 		});
-		// The id token is optional (kept outside coding_session for the 4 KiB cookie limit) and
-		// only used as the end-session hint. Too large: skip it and keep the session.
+		// The id token is optional (kept in its own single cookie, separate from the chunked
+		// session, and only used as the end-session hint). Too large: skip it and keep the session.
 		try {
 			setIdTokenCookie(cookies, tokens.id_token, now);
 		} catch (err) {
