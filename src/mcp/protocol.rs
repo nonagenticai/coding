@@ -1,113 +1,111 @@
 //! JSON-RPC 2.0 / MCP protocol handling over stdio.
 //!
-//! Only `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` and
-//! `notifications/cancelled` are handled. Every response is one JSON line on stdout; logs (if
-//! any) go to stderr.
+//! Handles `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`,
+//! the SEP-2663 task RPCs (`tasks/get`, `tasks/cancel`), `tasks/list`/`tasks/result`/
+//! `tasks/update` (method not found) and `notifications/cancelled`. Every request runs in its
+//! own tokio task and all responses are serialised through one stdout writer task; logs (if any)
+//! go to stderr.
 
+use std::collections::HashMap;
 use std::io;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 
+use super::client::clamp_task_ttl_ms;
 use super::error::{AdapterError, ErrorClass};
+use super::tasks;
 use super::tools::{self, Context};
 
-const PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
-const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
+const PROTOCOL_VERSIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2026-07-28"];
+const LATEST_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// Per-connection negotiation state established by `initialize`.
+struct Session {
+    protocol_version: String,
+    task_capable: bool,
+}
 
 struct Server {
     ctx: Context,
+    session: Mutex<Session>,
 }
 
 impl Server {
     fn new() -> Result<Self, AdapterError> {
         Ok(Self {
             ctx: Context::new()?,
+            session: Mutex::new(Session {
+                protocol_version: LATEST_PROTOCOL_VERSION.to_owned(),
+                task_capable: false,
+            }),
         })
     }
 
-    async fn handle_line(&self, line: &str) -> Option<Value> {
-        let parsed: Value = match serde_json::from_str(line) {
-            Ok(value) => value,
-            Err(_) => {
-                return Some(rpc_error(
-                    &Value::Null,
-                    -32_700,
-                    "parse error",
-                    ErrorClass::InvalidArgument,
-                ));
-            }
-        };
-        if parsed.is_array() {
-            return Some(rpc_error(
-                &Value::Null,
-                -32_600,
-                "batch requests are not supported",
-                ErrorClass::InvalidArgument,
-            ));
+    fn task_capable(&self) -> bool {
+        self.session.lock().ok().is_some_and(|session| {
+            session.task_capable && session.protocol_version == tasks::TASK_PROTOCOL_VERSION
+        })
+    }
+
+    fn poll_interval_ms(&self) -> u64 {
+        u64::try_from(self.ctx.poll_interval.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn handle_initialize(&self, id: &Value, params: &Value) -> Value {
+        let version = params
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .filter(|version| PROTOCOL_VERSIONS.contains(version))
+            .unwrap_or(LATEST_PROTOCOL_VERSION);
+        let client_tasks = params
+            .pointer("/capabilities/extensions")
+            .and_then(Value::as_object)
+            .is_some_and(|extensions| extensions.contains_key(tasks::TASK_EXTENSION));
+        let advertise = self.ctx.tasks_enabled && client_tasks;
+        let task_capable = advertise && version == tasks::TASK_PROTOCOL_VERSION;
+        if let Ok(mut session) = self.session.lock() {
+            session.protocol_version = version.to_owned();
+            session.task_capable = task_capable;
         }
-        let Some(object) = parsed.as_object() else {
-            return Some(rpc_error(
-                &Value::Null,
-                -32_600,
-                "request must be a JSON object",
-                ErrorClass::InvalidArgument,
-            ));
+        let capabilities = if advertise {
+            let mut extensions = Map::new();
+            extensions.insert(tasks::TASK_EXTENSION.to_owned(), json!({}));
+            json!({"tools": {"listChanged": false}, "extensions": extensions})
+        } else {
+            json!({"tools": {"listChanged": false}})
         };
-        let id = object.get("id").cloned();
-        let is_notification = id.is_none();
-        let id_for_error = id.clone().unwrap_or(Value::Null);
-        let Some(method) = object.get("method").and_then(Value::as_str) else {
-            if is_notification {
-                return None;
-            }
-            return Some(rpc_error(
-                &id_for_error,
-                -32_600,
-                "missing method",
-                ErrorClass::InvalidArgument,
-            ));
-        };
-        if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            if is_notification {
-                return None;
-            }
-            return Some(rpc_error(
-                &id_for_error,
-                -32_600,
-                "jsonrpc must be 2.0",
-                ErrorClass::InvalidArgument,
-            ));
-        }
-        let params = object.get("params").cloned().unwrap_or(Value::Null);
+        rpc_result(
+            id,
+            &json!({
+                "protocolVersion": version,
+                "capabilities": capabilities,
+                "serverInfo": {"name": "coding-mcp", "version": env!("CARGO_PKG_VERSION")}
+            }),
+        )
+    }
+
+    async fn handle_request(&self, method: &str, id: &Value, params: &Value) -> Value {
         match method {
-            "initialize" => {
-                let id = id?;
-                Some(rpc_result(&id, &initialize_result(&params)))
+            "initialize" => self.handle_initialize(id, params),
+            "ping" => rpc_result(id, &json!({})),
+            "tools/list" => rpc_result(id, &json!({"tools": tools::definitions()})),
+            "tools/call" => self.handle_tool_call(id, params).await,
+            "tasks/get" => self.handle_task_get(id, params).await,
+            "tasks/cancel" => self.handle_task_cancel(id, params).await,
+            "tasks/list" | "tasks/result" | "tasks/update" => {
+                tasks::method_not_found_error(id, method)
             }
-            "notifications/initialized" | "notifications/cancelled" => None,
-            "ping" => {
-                let id = id?;
-                Some(rpc_result(&id, &json!({})))
-            }
-            "tools/list" => {
-                let id = id?;
-                Some(rpc_result(&id, &json!({"tools": tools::definitions()})))
-            }
-            "tools/call" => {
-                let id = id?;
-                Some(self.handle_tool_call(&id, &params).await)
-            }
-            _ => {
-                let id = id?;
-                Some(rpc_error(
-                    &id,
-                    -32_601,
-                    format!("method not found: {method}"),
-                    ErrorClass::Unsupported,
-                ))
-            }
+            _ => rpc_error(
+                id,
+                -32_601,
+                format!("method not found: {method}"),
+                ErrorClass::Unsupported,
+            ),
         }
     }
 
@@ -140,43 +138,318 @@ impl Server {
                 ErrorClass::InvalidArgument,
             );
         }
-        match tools::call(&self.ctx, name, &args).await {
-            Ok(value) => rpc_result(id, &tool_ok(&value)),
-            Err(error) => rpc_result(id, &tool_error(&error)),
+        if self.task_capable() && tools::is_task_augmentable(name) {
+            let ttl = requested_task_ttl(params).map_or(self.ctx.task_ttl_ms, clamp_task_ttl_ms);
+            match tools::call_with_task(&self.ctx, name, &args, Some(ttl)).await {
+                tools::CallOutcome::Result(value) => rpc_result(id, &tasks::tool_ok(&value)),
+                tools::CallOutcome::Error(error) => rpc_result(id, &tasks::tool_error(&error)),
+                tools::CallOutcome::Task { record, job } => {
+                    let view = tasks::build_task_view(&record, &job, self.poll_interval_ms(), None);
+                    rpc_result(id, &tasks::create_task_result(&view))
+                }
+            }
+        } else {
+            match tools::call(&self.ctx, name, &args).await {
+                Ok(value) => rpc_result(id, &tasks::tool_ok(&value)),
+                Err(error) => rpc_result(id, &tasks::tool_error(&error)),
+            }
+        }
+    }
+
+    async fn handle_task_get(&self, id: &Value, params: &Value) -> Value {
+        if !self.ctx.tasks_enabled {
+            return tasks::method_not_found_error(id, "tasks/get");
+        }
+        if !self.task_capable() {
+            return tasks::missing_client_capability_error(id);
+        }
+        let Some(task_id) = task_id_param(params) else {
+            return tasks::task_not_found_error(id);
+        };
+        let (record, job) = match tools::task_lookup(&self.ctx, task_id).await {
+            Ok(pair) => pair,
+            Err(error) => return task_lookup_error(id, &error),
+        };
+        if tasks::is_task_expired(&record, &job, tasks::now_unix_ms()) {
+            return tasks::task_not_found_error(id);
+        }
+        let status = tasks::TaskStatus::from_job_status(
+            job.get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
+        );
+        let result = if status == tasks::TaskStatus::Completed {
+            tasks::embedded_result(tools::task_result(&self.ctx, &record, &job).await)
+        } else {
+            None
+        };
+        let view = tasks::build_task_view(&record, &job, self.poll_interval_ms(), result);
+        rpc_result(id, &tasks::task_get_result(&view))
+    }
+
+    async fn handle_task_cancel(&self, id: &Value, params: &Value) -> Value {
+        if !self.ctx.tasks_enabled {
+            return tasks::method_not_found_error(id, "tasks/cancel");
+        }
+        if !self.task_capable() {
+            return tasks::missing_client_capability_error(id);
+        }
+        let Some(task_id) = task_id_param(params) else {
+            return tasks::task_not_found_error(id);
+        };
+        let (record, job) = match tools::task_lookup(&self.ctx, task_id).await {
+            Ok(pair) => pair,
+            Err(error) => return task_lookup_error(id, &error),
+        };
+        if tasks::is_task_expired(&record, &job, tasks::now_unix_ms()) {
+            return tasks::task_not_found_error(id);
+        }
+        match tools::task_cancel(&self.ctx, task_id).await {
+            Ok(()) => rpc_result(id, &tasks::task_cancel_ack()),
+            Err(error) if tools::is_task_not_found(&error) => tasks::task_not_found_error(id),
+            Err(error) => {
+                let class = error.class;
+                rpc_error(id, -32_603, error.message, class)
+            }
         }
     }
 }
 
-fn initialize_result(params: &Value) -> Value {
-    let requested = params.get("protocolVersion").and_then(Value::as_str);
-    let version = match requested {
-        Some(version) if PROTOCOL_VERSIONS.contains(&version) => version,
-        _ => LATEST_PROTOCOL_VERSION,
+fn requested_task_ttl(params: &Map<String, Value>) -> Option<u64> {
+    params
+        .get("task")
+        .and_then(Value::as_object)
+        .and_then(|task| task.get("ttl"))
+        .and_then(Value::as_u64)
+}
+
+fn task_id_param(params: &Value) -> Option<&str> {
+    params
+        .get("taskId")
+        .and_then(Value::as_str)
+        .filter(|task_id| tasks::is_uuid_shaped(task_id))
+}
+
+fn task_lookup_error(id: &Value, error: &AdapterError) -> Value {
+    if tools::is_task_not_found(error) {
+        tasks::task_not_found_error(id)
+    } else {
+        rpc_error(id, -32_603, error.message.clone(), error.class)
+    }
+}
+
+enum Incoming {
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Invalid(Value),
+    Ignore,
+}
+
+fn classify_line(line: &str) -> Incoming {
+    let parsed: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(_) => {
+            return Incoming::Invalid(rpc_error(
+                &Value::Null,
+                -32_700,
+                "parse error",
+                ErrorClass::InvalidArgument,
+            ));
+        }
     };
-    json!({
-        "protocolVersion": version,
-        "capabilities": {"tools": {"listChanged": false}},
-        "serverInfo": {"name": "coding-mcp", "version": env!("CARGO_PKG_VERSION")}
-    })
+    if parsed.is_array() {
+        return Incoming::Invalid(rpc_error(
+            &Value::Null,
+            -32_600,
+            "batch requests are not supported",
+            ErrorClass::InvalidArgument,
+        ));
+    }
+    let Some(object) = parsed.as_object() else {
+        return Incoming::Invalid(rpc_error(
+            &Value::Null,
+            -32_600,
+            "request must be a JSON object",
+            ErrorClass::InvalidArgument,
+        ));
+    };
+    let id = object.get("id").cloned();
+    let is_notification = id.is_none();
+    let id_for_error = id.clone().unwrap_or(Value::Null);
+    let Some(method) = object.get("method").and_then(Value::as_str) else {
+        if is_notification {
+            return Incoming::Ignore;
+        }
+        return Incoming::Invalid(rpc_error(
+            &id_for_error,
+            -32_600,
+            "missing method",
+            ErrorClass::InvalidArgument,
+        ));
+    };
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        if is_notification {
+            return Incoming::Ignore;
+        }
+        return Incoming::Invalid(rpc_error(
+            &id_for_error,
+            -32_600,
+            "jsonrpc must be 2.0",
+            ErrorClass::InvalidArgument,
+        ));
+    }
+    let params = object.get("params").cloned().unwrap_or(Value::Null);
+    match id {
+        Some(id) => Incoming::Request {
+            id,
+            method: method.to_owned(),
+            params,
+        },
+        None => Incoming::Notification {
+            method: method.to_owned(),
+            params,
+        },
+    }
 }
 
-fn tool_ok(value: &Value) -> Value {
-    let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned());
-    json!({
-        "content": [{"type": "text", "text": text}],
-        "structuredContent": value,
-        "isError": false
-    })
+fn id_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_default()
 }
 
-fn tool_error(error: &AdapterError) -> Value {
-    let body = error.to_json();
-    let text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_owned());
-    json!({
-        "content": [{"type": "text", "text": text}],
-        "structuredContent": body,
-        "isError": true
-    })
+fn send_value(tx: &mpsc::UnboundedSender<String>, value: &Value) {
+    match serde_json::to_string(value) {
+        Ok(serialized) => {
+            let _ = tx.send(serialized);
+        }
+        Err(error) => eprintln!("coding-mcp: cannot serialise response: {error}"),
+    }
+}
+
+async fn write_serialized(stdout: &mut tokio::io::Stdout, serialized: &str) -> io::Result<()> {
+    stdout.write_all(serialized.as_bytes()).await?;
+    stdout.write_all(b"\n").await?;
+    stdout.flush().await
+}
+
+type StdinLines = tokio::io::Lines<BufReader<tokio::io::Stdin>>;
+
+async fn serve_stdio() -> io::Result<()> {
+    let stdin = tokio::io::stdin();
+    let mut lines = BufReader::new(stdin).lines();
+    let server = match Server::new() {
+        Ok(server) => Arc::new(server),
+        Err(error) => {
+            report_initialisation_error(&error, &mut lines).await?;
+            return Ok(());
+        }
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(serialized) = rx.recv().await {
+            if let Err(error) = write_serialized(&mut stdout, &serialized).await {
+                eprintln!("coding-mcp: stdout write failed: {error}");
+                return Err(error);
+            }
+        }
+        Ok(())
+    });
+    let input_result = read_requests(&server, &tx, &mut lines).await;
+    drop(tx);
+    let output_result = match writer.await {
+        Ok(result) => result,
+        Err(error) => Err(io::Error::other(format!(
+            "stdout writer task failed: {error}"
+        ))),
+    };
+    input_result.and(output_result)
+}
+
+async fn report_initialisation_error(
+    error: &AdapterError,
+    lines: &mut StdinLines,
+) -> io::Result<()> {
+    let mut stdout = tokio::io::stdout();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response = rpc_error(
+            &Value::Null,
+            -32_000,
+            format!("adapter initialisation failed: {error}"),
+            ErrorClass::InfraTransient,
+        );
+        let serialized = match serde_json::to_string(&response) {
+            Ok(text) => text,
+            Err(serialize_error) => {
+                eprintln!("coding-mcp: cannot serialise response: {serialize_error}");
+                continue;
+            }
+        };
+        write_serialized(&mut stdout, &serialized).await?;
+    }
+    Ok(())
+}
+
+async fn read_requests(
+    server: &Arc<Server>,
+    tx: &mpsc::UnboundedSender<String>,
+    lines: &mut StdinLines,
+) -> io::Result<()> {
+    let mut in_flight: HashMap<String, AbortHandle> = HashMap::new();
+    let read_result: io::Result<()> = loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        in_flight.retain(|_, handle| !handle.is_finished());
+        match classify_line(&line) {
+            Incoming::Ignore => {}
+            Incoming::Invalid(response) => send_value(tx, &response),
+            Incoming::Notification { method, params } => {
+                if method == "notifications/cancelled"
+                    && let Some(request_id) = params.get("requestId")
+                    && let Some(handle) = in_flight.remove(&id_key(request_id))
+                {
+                    handle.abort();
+                }
+            }
+            Incoming::Request { id, method, params } => {
+                if method == "initialize" {
+                    let response = server.handle_initialize(&id, &params);
+                    send_value(tx, &response);
+                    continue;
+                }
+                if tx.is_closed() {
+                    break Ok(());
+                }
+                let key = id_key(&id);
+                let task_server = Arc::clone(server);
+                let task_tx = tx.clone();
+                let handle = tokio::spawn(async move {
+                    let response = task_server.handle_request(&method, &id, &params).await;
+                    send_value(&task_tx, &response);
+                });
+                in_flight.insert(key, handle.abort_handle());
+            }
+        }
+    };
+    for handle in in_flight.into_values() {
+        handle.abort();
+    }
+    read_result
 }
 
 fn rpc_result(id: &Value, result: &Value) -> Value {
@@ -193,41 +466,6 @@ fn rpc_error(id: &Value, code: i64, message: impl Into<String>, class: ErrorClas
             "data": {"class": class.as_str()}
         }
     })
-}
-
-async fn serve_stdio() -> io::Result<()> {
-    let server = Server::new();
-    let stdin = tokio::io::stdin();
-    let mut lines = BufReader::new(stdin).lines();
-    let mut stdout = tokio::io::stdout();
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let response = match &server {
-            Ok(server) => server.handle_line(&line).await,
-            Err(error) => Some(rpc_error(
-                &Value::Null,
-                -32_000,
-                format!("adapter initialisation failed: {error}"),
-                ErrorClass::InfraTransient,
-            )),
-        };
-        let Some(response) = response else {
-            continue;
-        };
-        let serialized = match serde_json::to_string(&response) {
-            Ok(text) => text,
-            Err(error) => {
-                eprintln!("coding-mcp: cannot serialise response: {error}");
-                continue;
-            }
-        };
-        stdout.write_all(serialized.as_bytes()).await?;
-        stdout.write_all(b"\n").await?;
-        stdout.flush().await?;
-    }
-    Ok(())
 }
 
 /// Run the stdio MCP server until stdin closes.
