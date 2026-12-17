@@ -11,6 +11,19 @@ use serde_json::Value;
 use super::error::AdapterError;
 use super::journal::Journal;
 
+/// Default adapter task TTL: 7 days in milliseconds.
+pub(crate) const DEFAULT_TASK_TTL_MS: u64 = 604_800_000;
+/// Minimum accepted adapter task TTL: 60 seconds in milliseconds.
+pub(crate) const MIN_TASK_TTL_MS: u64 = 60_000;
+/// Maximum accepted adapter task TTL: 365 days in milliseconds.
+pub(crate) const MAX_TASK_TTL_MS: u64 = 31_536_000_000;
+
+/// Clamp a requested task TTL into the adapter's accepted range.
+#[must_use]
+pub(crate) fn clamp_task_ttl_ms(ttl_ms: u64) -> u64 {
+    ttl_ms.clamp(MIN_TASK_TTL_MS, MAX_TASK_TTL_MS)
+}
+
 /// Runtime configuration from the process environment.
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
@@ -19,6 +32,8 @@ pub(crate) struct Config {
     pub(crate) token: Option<String>,
     pub(crate) journal: Journal,
     pub(crate) poll_interval: Duration,
+    pub(crate) tasks_enabled: bool,
+    pub(crate) task_ttl_ms: u64,
 }
 
 impl Config {
@@ -33,12 +48,16 @@ impl Config {
                 || Duration::from_millis(500),
                 |millis| Duration::from_millis(millis.clamp(10, 5_000)),
             );
+        let tasks_enabled = env_nonempty("CODING_MCP_TASKS").is_some_and(|value| truthy(&value));
+        let task_ttl_ms = parse_task_ttl(env_nonempty("CODING_MCP_TASK_TTL_MS").as_deref());
         Self {
             base_url,
             tenant,
             token,
             journal,
             poll_interval,
+            tasks_enabled,
+            task_ttl_ms,
         }
     }
 }
@@ -48,6 +67,19 @@ fn env_nonempty(key: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+fn truthy(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn parse_task_ttl(value: Option<&str>) -> u64 {
+    value
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_TASK_TTL_MS, clamp_task_ttl_ms)
 }
 
 /// The HTTP client over the coding service.
@@ -163,5 +195,40 @@ async fn decode_response(response: reqwest::Response) -> Result<Value, AdapterEr
         Ok(parsed)
     } else {
         Err(AdapterError::from_http(status, &parsed, &text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_ttl_clamps_into_the_accepted_range() {
+        assert_eq!(clamp_task_ttl_ms(0), MIN_TASK_TTL_MS);
+        assert_eq!(clamp_task_ttl_ms(MIN_TASK_TTL_MS - 1), MIN_TASK_TTL_MS);
+        assert_eq!(clamp_task_ttl_ms(MIN_TASK_TTL_MS), MIN_TASK_TTL_MS);
+        assert_eq!(clamp_task_ttl_ms(DEFAULT_TASK_TTL_MS), DEFAULT_TASK_TTL_MS);
+        assert_eq!(clamp_task_ttl_ms(MAX_TASK_TTL_MS), MAX_TASK_TTL_MS);
+        assert_eq!(clamp_task_ttl_ms(MAX_TASK_TTL_MS + 1), MAX_TASK_TTL_MS);
+        assert_eq!(clamp_task_ttl_ms(u64::MAX), MAX_TASK_TTL_MS);
+    }
+
+    #[test]
+    fn task_ttl_env_defaults_and_clamps() {
+        assert_eq!(parse_task_ttl(None), DEFAULT_TASK_TTL_MS);
+        assert_eq!(parse_task_ttl(Some("not-a-number")), DEFAULT_TASK_TTL_MS);
+        assert_eq!(parse_task_ttl(Some("1000")), MIN_TASK_TTL_MS);
+        assert_eq!(parse_task_ttl(Some(" 120000 ")), 120_000);
+        assert_eq!(parse_task_ttl(Some("99999999999999")), MAX_TASK_TTL_MS);
+    }
+
+    #[test]
+    fn tasks_flag_accepts_only_truthy_spellings() {
+        for value in ["1", "true", "TRUE", "True", "yes", "YES", "on", "On"] {
+            assert!(truthy(value), "{value:?}");
+        }
+        for value in ["", "0", "false", "no", "off", "enabled", "2"] {
+            assert!(!truthy(value), "{value:?}");
+        }
     }
 }
