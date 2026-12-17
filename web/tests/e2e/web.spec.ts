@@ -93,7 +93,8 @@ test('list, upload, submit, poll events and cancel a job through the proxy', asy
 	});
 	await page.getByRole('button', { name: 'Upload source' }).click();
 	await expect(page.getByText('Source uploaded')).toBeVisible();
-	await expect(page.locator('#source-id')).toHaveValue('src-1');
+	// The mock upstream assigns deterministic zero-padded ids (src-0001 for the first upload).
+	await expect(page.locator('#source-id')).toHaveValue('src-0001');
 
 	// Submit a job using the uploaded source.
 	await page.selectOption('#job-kind', 'lint');
