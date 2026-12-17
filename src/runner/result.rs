@@ -1789,7 +1789,7 @@ mod tests {
         let value: Value = serde_json::from_str(&line).expect("parses");
         let dup = &value["coding_result"]["analysis"][0]["families"][0]["duplication"];
         assert_eq!(dup["clusters"], 1);
-        assert!(dup["items"].as_array().expect("items").is_empty());
+        assert_eq!(dup["items"].as_array().expect("items").len(), 0);
         assert_eq!(dup["items_returned"], 0);
         assert_eq!(dup["items_omitted"], 1);
         assert_eq!(dup["truncated"], true);

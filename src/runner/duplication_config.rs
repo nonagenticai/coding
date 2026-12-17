@@ -608,7 +608,7 @@ mod tests {
         let load = load_config(&dir).expect("absent is fine");
         assert!(!load.report.present);
         assert!(load.report.sha256.is_none());
-        assert!(load.records.is_empty());
+        assert_eq!(load.records.len(), 0);
         assert!(load.min_tokens.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
