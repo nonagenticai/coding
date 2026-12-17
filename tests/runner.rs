@@ -6133,6 +6133,8 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
     assert_eq!(manifest.clusters, 1);
     assert_eq!(manifest.locations, 2);
     assert!(manifest.complete);
+    assert!(report.complete);
+    assert!(!report.truncated);
     assert_eq!(report.items.len(), 1, "inline top-N still present");
     let captured = stub.requests.lock().expect("stub lock").clone();
     assert_eq!(captured.len(), 1);
@@ -6149,6 +6151,8 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
     );
     let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).expect("json payload");
     assert_eq!(payload["format"], "coding.duplication/2");
+    assert_eq!(payload["complete"], true);
+    assert_eq!(payload["coverage"]["complete"], true);
     assert_eq!(payload["clusters"].as_array().expect("clusters").len(), 1);
 }
 

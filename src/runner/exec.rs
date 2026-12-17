@@ -3877,6 +3877,7 @@ mod tests {
                     clusters,
                     duplicated_lines: 12,
                     truncated,
+                    complete: !truncated,
                     ..DuplicationReport::default()
                 }),
                 dependencies: None,

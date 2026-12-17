@@ -231,15 +231,27 @@ per family as `scope_applied`; filtering happens before the 1,000-file analysis 
 provenance. `result.analysis[]` reports each family as `ran`, `failed` or `unsupported` with a
 reason: `structure` (files/symbols/LOC), `complexity` (bounded top-N per-function metrics),
 `duplication` (deterministic exact/normalized/near clusters with locations, token/line size,
-similarity, duplicated-line estimate, `ratio_bp`, optional `gate`
-`{metric: "duplicated-lines-union/v1", threshold_bp, value_bp, passed}`, closed
-`truncation_reasons`, `coverage` with per-reason skip counts, `scope`, `exclusions`, `config`,
-`options`), `dependency` (lockfile/manifest inventory), `quality` (clippy, ruff, eslint, `go vet`)
-and `hunts` (clippy security lints, ruff `S`, semgrep community rules). With
-`report: "artifact"` the complete retained cluster list (`coding.duplication/2`) is uploaded by
-the Pod to `POST /api/jobs/artifacts/upload` (gzip+json, sha256 over the uncompressed JSON) and
-the inline report carries its `artifact` manifest; the tenant fetches it with
-`POST /api/jobs/artifacts {id, kind: "duplication_report", source?}`. Findings are on both the
+similarity, `duplicated_lines`, `ratio_bp`, report-level `complete`, `truncated`, closed
+`truncation_reasons`, optional `gate`
+`{metric: "duplicated-lines-union/v1", threshold_bp, value_bp, passed}`, `coverage` with
+per-reason skip counts, `scope`, `exclusions`, `config`, `options`), `dependency`
+(lockfile/manifest inventory), `quality` (clippy, ruff, eslint, `go vet`) and `hunts` (clippy
+security lints, ruff `S`, semgrep community rules). For duplication: `complete` is `true` only
+when there are no `truncation_reasons` and `items_omitted == 0` (inline `items` holds every
+cluster and location the engine produced, no cap; equivalent to `!truncated`); `coverage.complete`
+means only that every in-scope file was walked/read/analyzed without a file-coverage gap and is
+NOT cluster-list completeness, so `coverage.complete: true` with `truncated: true` is possible
+and consumers must use `complete`/`truncated`/`truncation_reasons`. `duplicated_lines` is the
+`duplicated-lines-union/v1` deduplicated union of unit line spans across all clusters (merged
+per path, overlapping clusters counted once), NOT the sum of cluster `lines`; `ratio_bp` is
+half-up `duplicated_lines / loc` in basis points; `gate` is a reported verdict even when the
+analyze job succeeds; jscpd is a different engine/scope/metric and is not comparable. With
+`report: "artifact"` the retained cluster list (`coding.duplication/2`) is uploaded by the Pod
+to `POST /api/jobs/artifacts/upload` (gzip+json, sha256 over the uncompressed JSON) and the
+inline report carries its `artifact` manifest; the tenant fetches it with
+`POST /api/jobs/artifacts {id, kind: "duplication_report", source?}`. The artifact payload and
+manifest `complete` cover engine/coverage caps only (ignoring inline `item_cap` and
+`result_line_budget`), unlike the inline report's `complete`. Findings are on both the
 check and family report (`file`/target `path`, `line`, rule `id`, message `title`); a green job
 means the analyzer ran, not that the tree is clean. A missing analyzer binary/ruleset or an
 unsupported ecosystem family reports `unsupported` with the reason — never a silent empty result.
