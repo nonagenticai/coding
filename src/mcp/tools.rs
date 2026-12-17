@@ -973,6 +973,7 @@ struct JobSpec {
 ///
 /// With `task_ttl_ms` absent, tasks disabled, or a tool that is not task-augmentable, this is
 /// exactly the synchronous [`call`] path.
+#[allow(clippy::too_many_lines)] // reason: one match arm per task-augmentable tool.
 pub(crate) async fn call_with_task(
     ctx: &Context,
     name: &str,
