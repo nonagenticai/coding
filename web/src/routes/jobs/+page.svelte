@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import PageHead from '$lib/ui/PageHead.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import Callout from '$lib/ui/Callout.svelte';
@@ -40,6 +41,15 @@
 	const profiles = $derived(data.capabilities?.profiles?.map((p) => p.name) ?? []);
 	const sourceIdValue = $derived(form?.uploaded?.id ?? form?.values?.source_id ?? '');
 
+	// Selects must be two-way bound: a one-way `value={...}` leaves Svelte 5's select
+	// mutation observer reverting user choices to the initial value whenever the
+	// option list updates (e.g. during/after hydration), so the browser submits the
+	// placeholder instead of the chosen kind.
+	let selectedKind = $state(untrack(() => form?.values?.kind ?? ''));
+	let selectedProfile = $state(untrack(() => form?.values?.profile ?? ''));
+	let filterKind = $state(untrack(() => data.filters.kind));
+	let filterStatus = $state(untrack(() => data.filters.status));
+
 	const olderHref = $derived(
 		data.next
 			? jobsHref({
@@ -74,7 +84,7 @@
 		<div class="form-grid">
 			<div class="field">
 				<label for="job-kind">Job kind</label>
-				<select id="job-kind" class="input" name="kind" required value={form?.values?.kind ?? ''}>
+				<select id="job-kind" class="input" name="kind" required bind:value={selectedKind}>
 					<option value="">Choose…</option>
 					{#each kinds as kind (kind)}
 						<option value={kind}>{kind}</option>
@@ -83,7 +93,7 @@
 			</div>
 			<div class="field">
 				<label for="job-profile">Profile (optional)</label>
-				<select id="job-profile" class="input" name="profile" value={form?.values?.profile ?? ''}>
+				<select id="job-profile" class="input" name="profile" bind:value={selectedProfile}>
 					<option value="">Default</option>
 					{#each profiles as profile (profile)}
 						<option value={profile}>{profile}</option>
@@ -196,7 +206,7 @@
 		<form class="row" method="GET" action="/jobs">
 			<div class="field">
 				<label for="filter-kind">Kind</label>
-				<select id="filter-kind" class="input" name="kind" value={data.filters.kind}>
+				<select id="filter-kind" class="input" name="kind" bind:value={filterKind}>
 					<option value="">All</option>
 					{#each kinds as kind (kind)}
 						<option value={kind}>{kind}</option>
@@ -205,7 +215,7 @@
 			</div>
 			<div class="field">
 				<label for="filter-status">Status</label>
-				<select id="filter-status" class="input" name="status" value={data.filters.status}>
+				<select id="filter-status" class="input" name="status" bind:value={filterStatus}>
 					<option value="">All</option>
 					{#each JOB_STATUSES as status (status)}
 						<option value={status}>{status}</option>

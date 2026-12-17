@@ -166,6 +166,62 @@ describe('overview, jobs and job detail pages', () => {
 		expect(older.getAttribute('href')).toContain('trail=');
 	});
 
+	it('jobs page keeps a user-selected job kind across option-list mutations', async () => {
+		const { container } = render(JobsPage, {
+			data: {
+				capabilities: {
+					job_kinds: [{ name: 'lint' }, { name: 'test' }, { name: 'build' }, { name: 'scan' }],
+					profiles: [{ name: 'rust' }, { name: 'javascript' }],
+				},
+				capabilitiesMessage: null,
+				jobs: [],
+				next: null,
+				after: null,
+				trail: [],
+				filters: { kind: '', status: '' },
+				listError: null,
+			},
+			form: null,
+		});
+		const kind = container.querySelector('#job-kind') as HTMLSelectElement;
+		const profile = container.querySelector('#job-profile') as HTMLSelectElement;
+		kind.value = 'lint';
+		kind.dispatchEvent(new Event('change', { bubbles: true }));
+		profile.value = 'rust';
+		profile.dispatchEvent(new Event('change', { bubbles: true }));
+		await Promise.resolve();
+		// A late option mutation makes Svelte 5's select mutation observer resync the
+		// selection; with bind:value the chosen option must survive.
+		kind.querySelector('option[value="lint"]')?.setAttribute('value', 'lint');
+		profile.querySelector('option[value="rust"]')?.setAttribute('value', 'rust');
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(kind.value).toBe('lint');
+		expect(profile.value).toBe('rust');
+	});
+
+	it('jobs page preselects kind and profile from a failed submit', () => {
+		const { container } = render(JobsPage, {
+			data: {
+				capabilities: {
+					job_kinds: [{ name: 'lint' }, { name: 'test' }],
+					profiles: [{ name: 'rust' }],
+				},
+				capabilitiesMessage: null,
+				jobs: [],
+				next: null,
+				after: null,
+				trail: [],
+				filters: { kind: 'lint', status: 'running' },
+				listError: null,
+			},
+			form: { submitMessage: 'Kind not supported', values: { kind: 'lint', profile: 'rust' } },
+		});
+		expect((container.querySelector('#job-kind') as HTMLSelectElement).value).toBe('lint');
+		expect((container.querySelector('#job-profile') as HTMLSelectElement).value).toBe('rust');
+		expect((container.querySelector('#filter-kind') as HTMLSelectElement).value).toBe('lint');
+		expect((container.querySelector('#filter-status') as HTMLSelectElement).value).toBe('running');
+	});
+
 	it('job detail shows timings, result JSON, error callout, events and disabled cancel', () => {
 		render(JobDetailPage, {
 			data: {
