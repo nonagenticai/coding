@@ -195,11 +195,23 @@ const RUST_COVERAGE_STEP: Planned = Planned {
 };
 const RUST_COVERAGE: &[Planned] = &[RUST_COVERAGE_STEP];
 
-/// Rust test-name discovery through nextest's short listing.
+/// Rust test-name discovery through nextest's one-test-per-line listing.
+///
+/// `--message-format` accepts `auto`, `human`, `oneline`, `json` and `json-pretty`; `short` is a
+/// `--cargo-message-format` value, not a list output format, and nextest rejects it with exit 2.
+/// `--color never` keeps ANSI escapes out of the captured stdout the parser reads.
 const RUST_TEST_LIST_STEP: Planned = Planned {
     name: "cargo nextest list",
     program: "cargo-nextest",
-    args: &["nextest", "list", "--message-format", "short", "--locked"],
+    args: &[
+        "nextest",
+        "list",
+        "--message-format",
+        "oneline",
+        "--color",
+        "never",
+        "--locked",
+    ],
     needs_database: false,
     needs_redis: false,
     capture_stdout: true,
@@ -2396,6 +2408,21 @@ mod tests {
         assert!(test_list_plan(Profile::C, JsManager::Npm, CBuild::Cmake).is_some());
         assert!(test_list_plan(Profile::C, JsManager::Npm, CBuild::Make).is_none());
         assert!(test_list_plan(Profile::Js, JsManager::Bun, CBuild::Cmake).is_none());
+        let rust =
+            test_list_plan(Profile::Rust, JsManager::Npm, CBuild::Cmake).expect("rust lister");
+        assert_eq!(rust[0].program, "cargo-nextest");
+        assert_eq!(
+            rust[0].args,
+            [
+                "nextest",
+                "list",
+                "--message-format",
+                "oneline",
+                "--color",
+                "never",
+                "--locked"
+            ]
+        );
         let csharp =
             test_list_plan(Profile::CSharp, JsManager::Npm, CBuild::Cmake).expect("csharp lister");
         assert_eq!(csharp[0].args, ["test", "--list-tests"]);

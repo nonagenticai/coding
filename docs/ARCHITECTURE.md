@@ -208,7 +208,7 @@ Python pytest-cov JSON (via `uv run --with pytest-cov`), Go `go test -coverprofi
 `.coding-jacoco.init.gradle` init script enabling `reports.xml.required`) and C# coverlet
 Cobertura XML under `.coding-coverage/`. With
 `input.options.list_tests`, `src/runner/discovery.rs` parses the lister output
-(`cargo nextest list --message-format short`, `pytest --collect-only -q`,
+(`cargo nextest list --message-format oneline`, `pytest --collect-only -q`,
 `go test -list . ./...`, `ctest -N`, `dotnet test --list-tests`).
 
 Single-source jobs materialise at `/tmp/src`; multi-source jobs at `/tmp/sources/<name>` with a

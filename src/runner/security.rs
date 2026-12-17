@@ -70,6 +70,7 @@ const TRIVY_CACHE: &str = "/tmp/trivy-cache";
 pub struct Tools {
     pub betterleaks: &'static str,
     pub cargo: &'static str,
+    pub cargo_nextest: &'static str,
     pub uv: &'static str,
     pub cargo_audit: &'static str,
     pub cargo_deny: &'static str,
@@ -104,6 +105,7 @@ impl Tools {
     #[must_use]
     pub fn program(&self, name: &'static str) -> &'static str {
         match name {
+            "cargo-nextest" => self.cargo_nextest,
             "bun" => self.bun,
             "npm" => self.npm,
             "pnpm" => self.pnpm,
@@ -130,6 +132,7 @@ impl Default for Tools {
         Self {
             betterleaks: IMAGE_BETTERLEAKS,
             cargo: "cargo",
+            cargo_nextest: "cargo-nextest",
             uv: "uv",
             cargo_audit: IMAGE_CARGO_AUDIT,
             cargo_deny: IMAGE_CARGO_DENY,

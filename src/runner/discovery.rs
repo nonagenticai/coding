@@ -93,8 +93,12 @@ pub fn parse_pytest_collect(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parse `cargo nextest list --message-format short` or `cargo test -- --list`
-/// (`name: test` lines).
+/// Parse `cargo nextest list --message-format oneline` (`<binary-id> <test-name>` lines) or
+/// `cargo test -- --list` (`name: test` lines).
+///
+/// Nextest's oneline format writes one test per line as `<package>::<binary> <test-path>`; the
+/// binary id is dropped so callers receive bare test names, matching `cargo test -- --list` and
+/// the multi-source prefixing in the runner.
 #[must_use]
 pub fn parse_rust_test_list(stdout: &str) -> Vec<String> {
     let mut names = Vec::new();
@@ -120,8 +124,11 @@ pub fn parse_rust_test_list(stdout: &str) -> Vec<String> {
             if !name.is_empty() {
                 names.push(name.to_owned());
             }
-        } else if line.contains("::") {
-            names.push(line.to_owned());
+        } else if let Some((binary_id, name)) = line.split_once(' ') {
+            let name = name.trim();
+            if binary_id.contains("::") && !name.is_empty() {
+                names.push(name.to_owned());
+            }
         }
     }
     names
@@ -437,10 +444,22 @@ mod tests {
 
     #[test]
     fn rust_nextest_and_cargo_test_lists_parse() {
-        let fixture = "warning: unused\nFinished `test` profile\nsample::tests::adds\n\
-                       sample::tests::subs: test\nrunning 0 tests\n1 test, 0 benchmarks\n";
+        let fixture = "warning: unused\nFinished `test` profile\n\
+                       sample::sample sample::tests::adds\n\
+                       sample::sample sample::tests::subs\n\
+                       sample::sample adds\n\
+                       sample::tests::legacy: test\n\
+                       running 0 tests\n1 test, 0 benchmarks\n";
         let names = parse_rust_test_list(fixture);
-        assert_eq!(names, vec!["sample::tests::adds", "sample::tests::subs"]);
+        assert_eq!(
+            names,
+            vec![
+                "sample::tests::adds",
+                "sample::tests::subs",
+                "adds",
+                "sample::tests::legacy"
+            ]
+        );
     }
 
     #[test]

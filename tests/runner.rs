@@ -1364,6 +1364,7 @@ fn tools_with(
     coding::runner::security::Tools {
         betterleaks: fake_tool(&dir, "betterleaks", betterleaks),
         cargo: fake_tool(&dir, "cargo-fixture", "echo '{}'; exit 0"),
+        cargo_nextest: fake_tool(&dir, "cargo-nextest", "exit 0"),
         uv: fake_tool(&dir, "uv", "exit 0"),
         cargo_audit: fake_tool(&dir, "cargo-audit", cargo_audit),
         cargo_deny: fake_tool(
@@ -2318,6 +2319,7 @@ fn report_tools(work: &Path, uv: &str, cargo: &str) -> coding::runner::security:
     coding::runner::security::Tools {
         betterleaks: fake_tool(&dir, "betterleaks", "exit 0"),
         cargo: fake_tool(&dir, "cargo-fixture", cargo),
+        cargo_nextest: fake_tool(&dir, "cargo-nextest", "exit 0"),
         uv: fake_tool(&dir, "uv", uv),
         cargo_audit: fake_tool(&dir, "cargo-audit", "exit 0"),
         cargo_deny: fake_tool(
@@ -5499,6 +5501,59 @@ async fn csharp_coverage_without_report_is_explicitly_uncomputed() {
             .as_deref()
             .is_some_and(|error| error.contains("coverlet")),
         "{coverage:?}"
+    );
+}
+
+#[tokio::test]
+async fn list_tests_for_rust_uses_nextest_oneline_format() {
+    let work = WorkDir::new("list-tests-rust");
+    let dir = work.source().join(".tools");
+    // Reject the retired `short` format as real nextest does, and emit the real oneline shape:
+    // `<package>::<binary> <test-name>`.
+    let body = log_script(
+        work.source(),
+        r#"if [ "$1" = "nextest" ] && [ "$2" = "list" ]; then
+  case " $* " in
+    *" --message-format short "*) echo "error: invalid value 'short' for '--message-format <FMT>'" >&2; exit 2 ;;
+  esac
+  if [ "$3" = "--message-format" ] && [ "$4" = "oneline" ]; then
+    printf 'sample::sample sample::tests::adds\nsample::sample sample::tests::subs\nsample::sample adds\n'
+  else
+    echo "unexpected nextest list args: $*" >&2; exit 2
+  fi
+fi
+exit 0"#,
+    );
+    let tools = coding::runner::security::Tools {
+        cargo_nextest: fake_tool(&dir, "cargo-nextest", &body),
+        ..coding::runner::security::Tools::default()
+    };
+    let source = inline_source(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        ),
+    ]);
+    let mut request = spec(JobKind::Test, Some(source));
+    request.input.profile = Profile::Rust;
+    request.input.options.list_tests = true;
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.list_tests.expect("rust list report");
+    assert_eq!(report.check, "cargo nextest list");
+    assert_eq!(
+        report.names,
+        ["adds", "sample::tests::adds", "sample::tests::subs"]
+    );
+    assert_eq!(report.count, 3);
+    assert_eq!(
+        log_lines(work.source()),
+        ["nextest list --message-format oneline --color never --locked"]
     );
 }
 
