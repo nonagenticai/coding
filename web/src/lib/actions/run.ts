@@ -46,6 +46,65 @@ export async function sendBuiltRequest(built: BuiltRequest): Promise<unknown> {
 	});
 }
 
+/**
+ * Catalogued actions whose endpoint cannot be submitted from the typed form because the request
+ * needs data the `ActionRequest` contract does not carry (for example signed HTTP headers).
+ */
+const SUBMIT_BLOCKERS: Record<string, string> = {
+	'webhooks.github.receive':
+		'This endpoint requires the X-GitHub-Event, X-GitHub-Delivery and X-Hub-Signature-256 HMAC headers over the raw body. The typed form sends only a JSON body with no custom headers, so it cannot submit a valid delivery. Deliver webhooks from GitHub to the signing secret instead.',
+};
+
+/** Why a catalogued action cannot be submitted directly from this form, or null when it can. */
+export function actionSubmitBlocker(action: Pick<ActionEntry, 'id'>): string | null {
+	return SUBMIT_BLOCKERS[action.id] ?? null;
+}
+
+export type JobTargetResponse =
+	| { kind: 'job'; id: string }
+	| { kind: 'jobs'; ids: string[] }
+	| { kind: 'bundle'; schema: string; bundle: string }
+	| { kind: 'result' }
+	| { kind: 'unknown' };
+
+function nonEmptyString(value: unknown): string | null {
+	return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+/**
+ * Classify the response of a `target: 'job'` action. Most actions return a job with top-level
+ * `id`, but the catalog also contains job-target endpoints that wrap the job (`{job: {id}}`),
+ * create a batch (`{jobs: [{id}, ...]}`), return an `EvidenceBundle` without a job id, or
+ * report a degraded submission (`{state, ...}` with no job).
+ */
+export function classifyJobTargetResponse(response: unknown): JobTargetResponse {
+	if (!isRecord(response)) return { kind: 'unknown' };
+	const id = nonEmptyString(response.id);
+	if (id) return { kind: 'job', id };
+	if (isRecord(response.job)) {
+		const nestedId = nonEmptyString(response.job.id);
+		if (nestedId) return { kind: 'job', id: nestedId };
+	}
+	if (Array.isArray(response.jobs)) {
+		const jobs = response.jobs;
+		if (jobs.length === 0) return { kind: 'jobs', ids: [] };
+		const ids: string[] = [];
+		for (const job of jobs) {
+			const jobId = isRecord(job) ? nonEmptyString(job.id) : null;
+			if (!jobId) return { kind: 'unknown' };
+			ids.push(jobId);
+		}
+		return { kind: 'jobs', ids };
+	}
+	const schema = nonEmptyString(response.schema) ?? '';
+	const bundle = nonEmptyString(response.bundle) ?? '';
+	if (bundle || schema.startsWith('coding.evidence/')) {
+		return { kind: 'bundle', schema, bundle };
+	}
+	if (typeof response.state === 'string') return { kind: 'result' };
+	return { kind: 'unknown' };
+}
+
 export type ConfirmationGate = (built: BuiltRequest, action: ActionEntry) => boolean | Promise<boolean>;
 
 export type RunActionResult =

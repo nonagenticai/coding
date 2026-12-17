@@ -20,7 +20,13 @@
 		type ActionFormState,
 		type FieldState,
 	} from './form';
-	import { describeConfirmation, runAction, type BuiltRequest } from './run';
+	import {
+		actionSubmitBlocker,
+		classifyJobTargetResponse,
+		describeConfirmation,
+		runAction,
+		type BuiltRequest,
+	} from './run';
 
 	interface Props {
 		action: ActionEntry;
@@ -51,24 +57,21 @@
 	let lastBuilt = $state<BuiltRequest | null>(null);
 	let confirmResolve: ((allow: boolean) => void) | null = null;
 
+	const submitBlocker = $derived(actionSubmitBlocker(action));
 	const submitProblem = $derived(
 		pending
 			? pending
 			: pendingConfirm
 				? 'Confirm or cancel the pending action first.'
-				: !built.valid
-					? 'Fix the highlighted fields before submitting.'
-					: null,
+				: submitBlocker
+					? 'Direct submission is unavailable for this action.'
+					: !built.valid
+						? 'Fix the highlighted fields before submitting.'
+						: null,
 	);
 	const submitLabel = $derived(action.destructive ? 'Review request' : 'Submit action');
 	const confirmation = $derived(pendingConfirm ? describeConfirmation(action, pendingConfirm) : null);
 	const showStructuredJobResult = $derived(resultReady && resultKind(result) !== 'generic');
-
-	function jobIdFromResult(response: unknown): string | null {
-		if (!response || typeof response !== 'object' || Array.isArray(response)) return null;
-		const id = (response as Record<string, unknown>).id;
-		return typeof id === 'string' && id.trim() ? id.trim() : null;
-	}
 
 	function updateField(name: string, value: FieldState): void {
 		formState = { ...formState, [name]: value };
@@ -109,6 +112,7 @@
 
 	async function submit(): Promise<void> {
 		if (pending || pendingConfirm) return;
+		if (submitBlocker) return;
 		if (!built.valid) return;
 		serverError = null;
 		notice = null;
@@ -129,15 +133,37 @@
 			}
 			lastBuilt = outcome.built;
 			if (action.target === 'job') {
-				const id = jobIdFromResult(outcome.result);
-				if (!id) {
-					serverError = 'The service returned a job response without an id.';
+				const classified = classifyJobTargetResponse(outcome.result);
+				if (classified.kind === 'job') {
+					notice = `Job ${classified.id} created; opening /jobs/${classified.id}…`;
+					await goto(`/jobs/${encodeURIComponent(classified.id)}`);
+					return;
+				}
+				if (classified.kind === 'jobs') {
+					notice =
+						classified.ids.length > 0
+							? `${classified.ids.length} job${classified.ids.length === 1 ? '' : 's'} created.`
+							: 'No jobs were created; see the response below.';
 					result = outcome.result;
 					resultReady = true;
 					return;
 				}
-				notice = `Job ${id} created; opening /jobs/${id}…`;
-				await goto(`/jobs/${encodeURIComponent(id)}`);
+				if (classified.kind === 'bundle') {
+					notice = classified.bundle
+						? `Evidence bundle "${classified.bundle}" returned.`
+						: 'Evidence bundle returned.';
+					result = outcome.result;
+					resultReady = true;
+					return;
+				}
+				if (classified.kind === 'result') {
+					result = outcome.result;
+					resultReady = true;
+					return;
+				}
+				serverError = 'The service returned a job response without an id.';
+				result = outcome.result;
+				resultReady = true;
 				return;
 			}
 			result = outcome.result;
@@ -184,6 +210,11 @@
 			{#if serverError}
 				<div role="alert" aria-live="assertive" data-testid="action-error">
 					<Callout kind="err" title="Action failed">{serverError}</Callout>
+				</div>
+			{/if}
+			{#if submitBlocker}
+				<div data-testid="action-submit-blocker">
+					<Callout kind="gap" title="Cannot submit this action from the form">{submitBlocker}</Callout>
 				</div>
 			{/if}
 

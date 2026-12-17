@@ -1,22 +1,56 @@
 // Machine-readable action catalogue (GET /api/actions): lenient parsing of the contract,
 // ordered grouping by group, and search/target filtering for the project Actions page.
 
-export type FieldKind =
-	| 'string'
-	| 'text'
-	| 'enum'
-	| 'integer'
-	| 'boolean'
-	| 'list'
-	| 'path'
-	| 'ref'
-	| 'repo'
-	| 'source'
-	| 'file'
-	| 'symbol'
-	| 'snippet'
-	| 'edits'
-	| 'named_sources';
+export const FIELD_KINDS = [
+	'string',
+	'text',
+	'enum',
+	'integer',
+	'boolean',
+	'list',
+	'path',
+	'ref',
+	'repo',
+	'source',
+	'file',
+	'symbol',
+	'snippet',
+	'edits',
+	'named_sources',
+] as const;
+
+export type FieldKind = (typeof FIELD_KINDS)[number];
+
+const FIELD_KIND_SET: ReadonlySet<string> = new Set(FIELD_KINDS);
+
+/** Whether a catalog field kind is one the form model and widgets implement. */
+export function isKnownFieldKind(kind: string): kind is FieldKind {
+	return FIELD_KIND_SET.has(kind);
+}
+
+/**
+ * Item kinds the list widget and form model can render and validate. `enum` and `integer`
+ * render specialized inputs; the rest are string-valued items.
+ */
+export const LIST_ITEM_KINDS = [
+	'string',
+	'text',
+	'path',
+	'ref',
+	'repo',
+	'file',
+	'symbol',
+	'snippet',
+	'enum',
+	'integer',
+] as const;
+
+const LIST_ITEM_KIND_SET: ReadonlySet<string> = new Set(LIST_ITEM_KINDS);
+
+/** Whether a `list` field's `item_kind` is supported by the list widget. */
+export function isSupportedListItemKind(kind: string): boolean {
+	return LIST_ITEM_KIND_SET.has(kind);
+}
 
 export interface FieldLimits {
 	min?: number;

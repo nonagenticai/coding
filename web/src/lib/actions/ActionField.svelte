@@ -1,6 +1,11 @@
 <script lang="ts">
 	import type { ProjectRepo } from '$lib/api/types';
-	import { fieldLimitsText, type FieldDescriptor } from './catalog';
+	import {
+		fieldLimitsText,
+		isKnownFieldKind,
+		isSupportedListItemKind,
+		type FieldDescriptor,
+	} from './catalog';
 	import {
 		emptySourceState,
 		isSourceFormState,
@@ -57,6 +62,7 @@
 		Array.isArray(value) ? value.map((item) => (typeof item === 'string' ? item : String(item ?? ''))) : [],
 	);
 	const itemKind = $derived(field.item_kind ?? 'string');
+	const itemSupported = $derived(isSupportedListItemKind(itemKind));
 	const itemEnumValues = $derived(field.enum_values ?? []);
 	const itemCap = $derived(field.limits?.max_items);
 	const atItemCap = $derived(itemCap !== undefined && listRows.length >= itemCap);
@@ -119,7 +125,12 @@
 ]`;
 </script>
 
-<div class="field" data-testid={`field-${field.name}`}>
+<div
+	class="field"
+	data-testid={`field-${field.name}`}
+	data-kind={field.kind}
+	data-unsupported={isKnownFieldKind(field.kind) ? undefined : 'true'}
+>
 	{#if field.kind === 'boolean'}
 		<label class="check-label" for={fieldId}>
 			<input
@@ -150,7 +161,9 @@
 		<p class="hint" id={`${fieldId}-desc`}>{field.description}</p>
 	{/if}
 
-	{#if field.kind === 'source'}
+	{#if field.kind === 'boolean'}
+		<!-- the checkbox is rendered inside the label in the header block above -->
+	{:else if field.kind === 'source'}
 		<div class="source-widget" role="group" aria-labelledby={`${fieldId}-mode`}>
 			<select
 				id={`${fieldId}-mode`}
@@ -337,67 +350,73 @@
 			aria-describedby={describedBy}
 			oninput={(event) => setString((event.currentTarget as HTMLTextAreaElement).value)}></textarea>
 	{:else if field.kind === 'list'}
-		<div class="list-widget" role="group" aria-labelledby={`${fieldId}-label`}>
-			{#if listRows.length === 0}
-				<p class="muted hint">No items yet.</p>
-			{/if}
-			{#each listRows as row, index (index)}
-				<div class="list-row">
-					{#if itemKind === 'enum' && itemEnumValues.length > 0}
-						<select
-							id={`${fieldId}-${index}`}
-							class="input"
-							value={row}
-							aria-label={`${label} item ${index + 1}`}
-							aria-describedby={describedBy}
-							onchange={(event) => setListItem(index, (event.currentTarget as HTMLSelectElement).value)}
-						>
-							<option value="">Select…</option>
-							{#each itemEnumValues as option (option)}
-								<option value={option}>{option}</option>
-							{/each}
-						</select>
-					{:else if itemKind === 'integer'}
-						<input
-							id={`${fieldId}-${index}`}
-							class="input"
-							type="number"
-							step="1"
-							min={field.limits?.min}
-							max={field.limits?.max}
-							value={row}
-							aria-label={`${label} item ${index + 1}`}
-							aria-describedby={describedBy}
-							oninput={(event) => setListItem(index, (event.currentTarget as HTMLInputElement).value)}
-						/>
-					{:else}
-						<input
-							id={`${fieldId}-${index}`}
-							class="input"
-							value={row}
-							aria-label={`${label} item ${index + 1}`}
-							aria-describedby={describedBy}
-							spellcheck="false"
-							oninput={(event) => setListItem(index, (event.currentTarget as HTMLInputElement).value)}
-						/>
-					{/if}
-					<button
-						type="button"
-						class="btn sm"
-						aria-label={`Remove ${label} item ${index + 1}`}
-						onclick={() => removeListItem(index)}
-					>
-						Remove
-					</button>
-				</div>
-			{/each}
-			<div class="row">
-				<button type="button" class="btn sm" disabled={atItemCap} onclick={addListItem}> Add item </button>
-				{#if atItemCap}
-					<span class="muted hint">At most {itemCap} items.</span>
-				{/if}
+		{#if !itemSupported}
+			<div class="unsupported" role="alert" data-testid={`field-unsupported-${field.name}`}>
+				Unsupported list item type <code>{itemKind}</code>. This form cannot render or submit this field.
 			</div>
-		</div>
+		{:else}
+			<div class="list-widget" role="group" aria-labelledby={`${fieldId}-label`}>
+				{#if listRows.length === 0}
+					<p class="muted hint">No items yet.</p>
+				{/if}
+				{#each listRows as row, index (index)}
+					<div class="list-row">
+						{#if itemKind === 'enum' && itemEnumValues.length > 0}
+							<select
+								id={`${fieldId}-${index}`}
+								class="input"
+								value={row}
+								aria-label={`${label} item ${index + 1}`}
+								aria-describedby={describedBy}
+								onchange={(event) => setListItem(index, (event.currentTarget as HTMLSelectElement).value)}
+							>
+								<option value="">Select…</option>
+								{#each itemEnumValues as option (option)}
+									<option value={option}>{option}</option>
+								{/each}
+							</select>
+						{:else if itemKind === 'integer'}
+							<input
+								id={`${fieldId}-${index}`}
+								class="input"
+								type="number"
+								step="1"
+								min={field.limits?.min}
+								max={field.limits?.max}
+								value={row}
+								aria-label={`${label} item ${index + 1}`}
+								aria-describedby={describedBy}
+								oninput={(event) => setListItem(index, (event.currentTarget as HTMLInputElement).value)}
+							/>
+						{:else}
+							<input
+								id={`${fieldId}-${index}`}
+								class="input"
+								value={row}
+								aria-label={`${label} item ${index + 1}`}
+								aria-describedby={describedBy}
+								spellcheck="false"
+								oninput={(event) => setListItem(index, (event.currentTarget as HTMLInputElement).value)}
+							/>
+						{/if}
+						<button
+							type="button"
+							class="btn sm"
+							aria-label={`Remove ${label} item ${index + 1}`}
+							onclick={() => removeListItem(index)}
+						>
+							Remove
+						</button>
+					</div>
+				{/each}
+				<div class="row">
+					<button type="button" class="btn sm" disabled={atItemCap} onclick={addListItem}> Add item </button>
+					{#if atItemCap}
+						<span class="muted hint">At most {itemCap} items.</span>
+					{/if}
+				</div>
+			</div>
+		{/if}
 	{:else if field.kind === 'repo'}
 		<input
 			id={fieldId}
@@ -449,7 +468,7 @@
 			aria-describedby={describedBy}
 			oninput={(event) => setString((event.currentTarget as HTMLInputElement).value)}
 		/>
-	{:else}
+	{:else if field.kind === 'string'}
 		<input
 			id={fieldId}
 			class="input"
@@ -459,6 +478,10 @@
 			aria-describedby={describedBy}
 			oninput={(event) => setString((event.currentTarget as HTMLInputElement).value)}
 		/>
+	{:else}
+		<div class="unsupported" role="alert" data-testid={`field-unsupported-${field.name}`}>
+			Unsupported field type <code>{field.kind}</code>. This form cannot render or submit this field.
+		</div>
 	{/if}
 
 	{#if limitsText}
@@ -540,5 +563,13 @@
 		margin: 0;
 		font-size: 12px;
 		color: var(--err);
+	}
+	.unsupported {
+		padding: 8px 10px;
+		border: 1px solid color-mix(in srgb, var(--err) 45%, var(--line));
+		border-radius: 6px;
+		background: color-mix(in srgb, var(--err) 6%, var(--panel));
+		color: var(--err);
+		font-size: 12.5px;
 	}
 </style>

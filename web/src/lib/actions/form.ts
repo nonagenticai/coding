@@ -4,7 +4,13 @@
 
 import type { ProjectRepo } from '$lib/api/types';
 import { validateSourcePath } from '$lib/jobs/source-pack';
-import type { ActionEntry, FieldDescriptor, FieldLimits } from './catalog';
+import {
+	isKnownFieldKind,
+	isSupportedListItemKind,
+	type ActionEntry,
+	type FieldDescriptor,
+	type FieldLimits,
+} from './catalog';
 
 export const PROFILE_VALUES = ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'] as const;
 
@@ -203,8 +209,10 @@ function validEnum(field: FieldDescriptor, value: string): boolean {
 }
 
 function enumError(field: FieldDescriptor, label: string, value: string): string | null {
-	if (validEnum(field, value)) return null;
-	return `${label} must be one of: ${(field.enum_values ?? []).join(', ')}.`;
+	const values = field.enum_values ?? [];
+	if (values.length === 0) return `${label} has no allowed values.`;
+	if (values.includes(value)) return null;
+	return `${label} must be one of: ${values.join(', ')}.`;
 }
 
 function maxLengthError(label: string, limits: FieldLimits | undefined, value: string): string | null {
@@ -519,7 +527,7 @@ function buildStringLike(field: FieldDescriptor, label: string, raw: FieldState 
 		const refMsg = gitRefError(value);
 		if (refMsg) return { include: false, error: refMsg };
 	}
-	if (field.kind === 'path') {
+	if (field.kind === 'path' || field.kind === 'file') {
 		const pathMsg = relativePathError(value);
 		if (pathMsg) return { include: false, error: `${label}: ${pathMsg}` };
 	}
@@ -570,6 +578,9 @@ function buildList(field: FieldDescriptor, label: string, raw: FieldState | unde
 		return { include: false, error: `${label} must have at most ${maxItems} items.` };
 	}
 	const itemKind = field.item_kind ?? 'string';
+	if (!isSupportedListItemKind(itemKind)) {
+		return { include: false, error: `${label}: unsupported list item type "${itemKind}".` };
+	}
 	const built: unknown[] = [];
 	for (let index = 0; index < rows.length; index += 1) {
 		const text = (rows[index] ?? '').trim();
@@ -598,10 +609,8 @@ function buildList(field: FieldDescriptor, label: string, raw: FieldState | unde
 				error: `${where} must be one of: ${(field.enum_values ?? []).join(', ')}.`,
 			};
 		}
-		if (itemKind === 'enum') {
-			const lengthMsg = maxLengthError(where, field.limits, text);
-			if (lengthMsg) return { include: false, error: lengthMsg };
-		}
+		const lengthMsg = maxLengthError(where, field.limits, text);
+		if (lengthMsg) return { include: false, error: lengthMsg };
 		built.push(text);
 	}
 	return { include: true, value: built };
@@ -655,6 +664,9 @@ function buildJsonListField(
 
 function buildOneField(field: FieldDescriptor, raw: FieldState | undefined): BuiltField {
 	const label = field.title || field.name;
+	if (!isKnownFieldKind(field.kind)) {
+		return { include: false, error: `${label}: unsupported field type "${field.kind}".` };
+	}
 	switch (field.kind) {
 		case 'integer':
 			return buildInteger(field, label, raw);
