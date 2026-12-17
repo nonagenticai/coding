@@ -31,6 +31,7 @@ fn state_with(default_tenant: Option<&str>) -> AppState {
         github_app: None,
         create_orgs: Vec::new(),
         github_admin_repos: Vec::new(),
+        mcp_http: None,
     }
 }
 
@@ -609,6 +610,7 @@ async fn state_with_db() -> (AppState, sqlx::PgPool) {
             github_app: None,
             create_orgs: Vec::new(),
             github_admin_repos: Vec::new(),
+            mcp_http: None,
         },
         pool,
     )

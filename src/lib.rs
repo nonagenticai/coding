@@ -67,6 +67,9 @@ pub struct AppState {
     /// `CODING_GITHUB_ADMIN_REPOS`: repositories merge and workflow control may touch. When empty,
     /// those elevated writes fall back to `output_repos`.
     pub github_admin_repos: Vec<String>,
+    /// HTTP MCP transport configuration. `None` when `CODING_MCP_HTTP` is off: `/mcp` answers
+    /// 404 for every method.
+    pub mcp_http: Option<std::sync::Arc<crate::mcp::http::McpHttpConfig>>,
 }
 
 /// Document-level `OpenAPI` metadata. `info` (title, version, description) comes from
@@ -159,6 +162,7 @@ pub fn app(state: AppState) -> Router {
     router
         .route("/api/openapi.json", get(routes::openapi_json))
         .route("/docs/openapi.json", get(routes::openapi_json))
+        .route("/mcp", axum::routing::any(routes::mcp::mcp_endpoint))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

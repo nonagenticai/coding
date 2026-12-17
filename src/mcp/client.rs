@@ -38,18 +38,23 @@ pub(crate) struct Config {
 
 impl Config {
     pub(crate) fn from_env() -> Self {
-        let base_url = env_nonempty("CODING_URL").map(|url| url.trim_end_matches('/').to_owned());
-        let tenant = env_nonempty("CODING_TENANT").unwrap_or_else(|| "local".to_owned());
-        let token = env_nonempty("CODING_TOKEN");
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Testable core of [`Config::from_env`]. Empty values count as unset.
+    pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let value = |key: &str| {
+            lookup(key)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let base_url = value("CODING_URL").map(|url| url.trim_end_matches('/').to_owned());
+        let tenant = value("CODING_TENANT").unwrap_or_else(|| "local".to_owned());
+        let token = value("CODING_TOKEN");
         let journal = Journal::new(Journal::default_path());
-        let poll_interval = env_nonempty("CODING_MCP_POLL_MS")
-            .and_then(|value| value.parse::<u64>().ok())
-            .map_or_else(
-                || Duration::from_millis(500),
-                |millis| Duration::from_millis(millis.clamp(10, 5_000)),
-            );
-        let tasks_enabled = env_nonempty("CODING_MCP_TASKS").is_some_and(|value| truthy(&value));
-        let task_ttl_ms = parse_task_ttl(env_nonempty("CODING_MCP_TASK_TTL_MS").as_deref());
+        let poll_interval = parse_poll_interval(value("CODING_MCP_POLL_MS").as_deref());
+        let tasks_enabled = parse_tasks_enabled(value("CODING_MCP_TASKS").as_deref());
+        let task_ttl_ms = parse_task_ttl(value("CODING_MCP_TASK_TTL_MS").as_deref());
         Self {
             base_url,
             tenant,
@@ -62,13 +67,6 @@ impl Config {
     }
 }
 
-fn env_nonempty(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-}
-
 fn truthy(value: &str) -> bool {
     matches!(
         value.to_ascii_lowercase().as_str(),
@@ -76,7 +74,23 @@ fn truthy(value: &str) -> bool {
     )
 }
 
-fn parse_task_ttl(value: Option<&str>) -> u64 {
+/// Parse `CODING_MCP_POLL_MS`: default 500 ms, clamped to 10..=5000 ms.
+pub(crate) fn parse_poll_interval(value: Option<&str>) -> Duration {
+    value
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map_or_else(
+            || Duration::from_millis(500),
+            |millis| Duration::from_millis(millis.clamp(10, 5_000)),
+        )
+}
+
+/// Parse a boolean flag (`CODING_MCP_TASKS`, `CODING_MCP_HTTP`): default off.
+pub(crate) fn parse_tasks_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|text| truthy(text.trim()))
+}
+
+/// Parse `CODING_MCP_TASK_TTL_MS`: default 7 days, clamped to 60 s..=365 days.
+pub(crate) fn parse_task_ttl(value: Option<&str>) -> u64 {
     value
         .and_then(|text| text.trim().parse::<u64>().ok())
         .map_or(DEFAULT_TASK_TTL_MS, clamp_task_ttl_ms)
@@ -92,6 +106,18 @@ pub(crate) struct CodingHttp {
 }
 
 impl CodingHttp {
+    /// Client for the in-service HTTP MCP transport: loops back to the service's own listener
+    /// with only the inbound tenant header, never a bearer token.
+    #[must_use]
+    pub(crate) fn for_http(client: reqwest::Client, base_url: &str, tenant: &str) -> Self {
+        Self {
+            client,
+            base_url: Some(base_url.trim_end_matches('/').to_owned()),
+            tenant: tenant.to_owned(),
+            token: None,
+        }
+    }
+
     pub(crate) fn from_config(config: &Config) -> Result<Self, AdapterError> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
@@ -230,5 +256,34 @@ mod tests {
         for value in ["", "0", "false", "no", "off", "enabled", "2"] {
             assert!(!truthy(value), "{value:?}");
         }
+    }
+
+    #[test]
+    fn from_lookup_reads_adapter_settings_with_clamps_and_defaults() {
+        let get = |key: &str| match key {
+            "CODING_URL" => Some("http://127.0.0.1:8687/".to_owned()),
+            "CODING_TENANT" => Some(" tenant-a ".to_owned()),
+            "CODING_MCP_POLL_MS" => Some("5".to_owned()),
+            "CODING_MCP_TASKS" => Some("on".to_owned()),
+            "CODING_MCP_TASK_TTL_MS" => Some("120000".to_owned()),
+            _ => None,
+        };
+        let config = Config::from_lookup(get);
+        assert_eq!(config.base_url.as_deref(), Some("http://127.0.0.1:8687"));
+        assert_eq!(config.tenant, "tenant-a");
+        assert_eq!(config.poll_interval, Duration::from_millis(10));
+        assert!(config.tasks_enabled);
+        assert_eq!(config.task_ttl_ms, 120_000);
+
+        let defaults = Config::from_lookup(|_| None);
+        assert_eq!(defaults.base_url, None);
+        assert_eq!(defaults.tenant, "local");
+        assert_eq!(defaults.poll_interval, Duration::from_millis(500));
+        assert!(!defaults.tasks_enabled);
+        assert_eq!(defaults.task_ttl_ms, DEFAULT_TASK_TTL_MS);
+        assert_eq!(
+            parse_poll_interval(Some("99999")),
+            Duration::from_millis(5_000)
+        );
     }
 }

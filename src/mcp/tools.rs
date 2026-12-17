@@ -5,13 +5,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
+use sqlx::PgPool;
 
 use crate::client::pack;
 use crate::workspace;
 
 use super::client::{CodingHttp, Config, clamp_task_ttl_ms};
 use super::error::{AdapterError, ErrorClass};
-use super::journal::{Journal, Snapshot};
+use super::http::McpHttpConfig;
+use super::journal::{JournalStore, PgJournal, Snapshot};
 use super::tasks::{TaskRecord, TaskSnapshot, now_timestamp};
 
 /// Maximum seconds `job_wait` and the run helpers may poll in one call.
@@ -100,7 +102,7 @@ pub(crate) enum TaskResult {
 /// Per-call tool context.
 pub(crate) struct Context {
     http: CodingHttp,
-    journal: Journal,
+    journal: JournalStore,
     tenant: String,
     pub(crate) poll_interval: Duration,
     pub(crate) tasks_enabled: bool,
@@ -113,12 +115,26 @@ impl Context {
         let http = CodingHttp::from_config(&config)?;
         Ok(Self {
             http,
-            journal: config.journal,
+            journal: JournalStore::File(config.journal),
             tenant: config.tenant,
             poll_interval: config.poll_interval,
             tasks_enabled: config.tasks_enabled,
             task_ttl_ms: config.task_ttl_ms,
         })
+    }
+
+    /// Context for one HTTP MCP request: loops back to the service's own listener with the
+    /// inbound tenant and keeps MCP state in the per-tenant Postgres tables. Never reads the
+    /// stdio adapter's environment (`CODING_URL`, `CODING_TENANT`, `CODING_TOKEN`, journal path).
+    pub(crate) fn for_http(config: &McpHttpConfig, tenant: &str, pool: PgPool) -> Self {
+        Self {
+            http: CodingHttp::for_http(config.client.clone(), &config.base_url, tenant),
+            journal: JournalStore::Pg(PgJournal::new(pool, tenant)),
+            tenant: tenant.to_owned(),
+            poll_interval: config.poll_interval,
+            tasks_enabled: config.tasks_enabled,
+            task_ttl_ms: config.task_ttl_ms,
+        }
     }
 }
 
@@ -998,7 +1014,7 @@ pub(crate) async fn call_with_task(
             submit_task_job_submit(
                 ctx,
                 name,
-                checked_task_spec(map, prepare_job_submit(ctx, map)),
+                checked_task_spec(map, prepare_job_submit(ctx, map).await),
                 ttl_ms,
             )
             .await
@@ -1007,7 +1023,7 @@ pub(crate) async fn call_with_task(
             submit_task_with_check(
                 ctx,
                 name,
-                checked_task_spec(map, prepare_run_gate(ctx, "check", map)),
+                checked_task_spec(map, prepare_run_gate(ctx, "check", map).await),
                 ttl_ms,
             )
             .await
@@ -1016,7 +1032,7 @@ pub(crate) async fn call_with_task(
             submit_task_with_check(
                 ctx,
                 name,
-                checked_task_spec(map, prepare_run_gate(ctx, "test", map)),
+                checked_task_spec(map, prepare_run_gate(ctx, "test", map).await),
                 ttl_ms,
             )
             .await
@@ -1025,7 +1041,7 @@ pub(crate) async fn call_with_task(
             submit_task_with_check(
                 ctx,
                 name,
-                checked_task_spec(map, prepare_run_gate(ctx, "lint", map)),
+                checked_task_spec(map, prepare_run_gate(ctx, "lint", map).await),
                 ttl_ms,
             )
             .await
@@ -1034,7 +1050,7 @@ pub(crate) async fn call_with_task(
             submit_task_with_check(
                 ctx,
                 name,
-                checked_task_spec(map, prepare_run_gate(ctx, "build", map)),
+                checked_task_spec(map, prepare_run_gate(ctx, "build", map).await),
                 ttl_ms,
             )
             .await
@@ -1043,7 +1059,7 @@ pub(crate) async fn call_with_task(
             submit_task_with_check(
                 ctx,
                 name,
-                checked_task_spec(map, prepare_run_gate(ctx, "format", map)),
+                checked_task_spec(map, prepare_run_gate(ctx, "format", map).await),
                 ttl_ms,
             )
             .await
@@ -1052,7 +1068,7 @@ pub(crate) async fn call_with_task(
             submit_task_with_check(
                 ctx,
                 name,
-                checked_task_spec(map, prepare_run_gate(ctx, "lock", map)),
+                checked_task_spec(map, prepare_run_gate(ctx, "lock", map).await),
                 ttl_ms,
             )
             .await
@@ -1061,7 +1077,7 @@ pub(crate) async fn call_with_task(
             submit_task_with_check(
                 ctx,
                 name,
-                checked_task_spec(map, prepare_run_gate(ctx, "evaluate", map)),
+                checked_task_spec(map, prepare_run_gate(ctx, "evaluate", map).await),
                 ttl_ms,
             )
             .await
@@ -1070,7 +1086,7 @@ pub(crate) async fn call_with_task(
             submit_task_with_check(
                 ctx,
                 name,
-                checked_task_spec(map, prepare_run_gate(ctx, "scan", map)),
+                checked_task_spec(map, prepare_run_gate(ctx, "scan", map).await),
                 ttl_ms,
             )
             .await
@@ -1079,7 +1095,7 @@ pub(crate) async fn call_with_task(
             submit_task_with_check(
                 ctx,
                 name,
-                checked_task_spec(map, prepare_run_gate(ctx, "analyze", map)),
+                checked_task_spec(map, prepare_run_gate(ctx, "analyze", map).await),
                 ttl_ms,
             )
             .await
@@ -1088,7 +1104,7 @@ pub(crate) async fn call_with_task(
             submit_task_with_check(
                 ctx,
                 name,
-                checked_task_spec(map, prepare_run_upgrade(ctx, map)),
+                checked_task_spec(map, prepare_run_upgrade(ctx, map).await),
                 ttl_ms,
             )
             .await
@@ -1097,7 +1113,7 @@ pub(crate) async fn call_with_task(
             submit_task_with_check(
                 ctx,
                 name,
-                checked_task_spec(map, prepare_run_report(ctx, map)),
+                checked_task_spec(map, prepare_run_report(ctx, map).await),
                 ttl_ms,
             )
             .await
@@ -1106,7 +1122,7 @@ pub(crate) async fn call_with_task(
             submit_task_with_check(
                 ctx,
                 name,
-                checked_task_spec(map, prepare_run_parity(ctx, map)),
+                checked_task_spec(map, prepare_run_parity(ctx, map).await),
                 ttl_ms,
             )
             .await
@@ -1115,7 +1131,7 @@ pub(crate) async fn call_with_task(
             submit_task_with_check(
                 ctx,
                 name,
-                checked_task_spec(map, prepare_deliver(ctx, map)),
+                checked_task_spec(map, prepare_deliver(ctx, map).await),
                 ttl_ms,
             )
             .await
@@ -1161,7 +1177,7 @@ fn job_created_at(job: &Value) -> String {
         .map_or_else(now_timestamp, str::to_owned)
 }
 
-fn ensure_task_record(
+async fn ensure_task_record(
     ctx: &Context,
     task_id: &str,
     tool: &str,
@@ -1169,7 +1185,7 @@ fn ensure_task_record(
     ttl_ms: u64,
     snapshot: Option<TaskSnapshot>,
 ) -> Result<TaskRecord, AdapterError> {
-    if let Some(existing) = ctx.journal.lookup_task(&ctx.tenant, task_id)? {
+    if let Some(existing) = ctx.journal.lookup_task(&ctx.tenant, task_id).await? {
         return Ok(existing);
     }
     let record = TaskRecord {
@@ -1180,7 +1196,7 @@ fn ensure_task_record(
         ttl_ms,
         snapshot,
     };
-    ctx.journal.record_task(&record)?;
+    ctx.journal.record_task(&record).await?;
     Ok(record)
 }
 
@@ -1212,7 +1228,7 @@ async fn submit_task_job_submit(
         );
     };
     let created_at = job_created_at(&response);
-    match ensure_task_record(ctx, job_id, name, created_at, ttl_ms, None) {
+    match ensure_task_record(ctx, job_id, name, created_at, ttl_ms, None).await {
         Ok(record) => CallOutcome::Task {
             record,
             job: response,
@@ -1252,7 +1268,7 @@ async fn submit_task_with_check(
         Ok(result) => result,
         Err(error) => return CallOutcome::Error(error),
     };
-    match ctx.journal.lookup_task(&ctx.tenant, job_id) {
+    match ctx.journal.lookup_task(&ctx.tenant, job_id).await {
         Ok(Some(record)) => return CallOutcome::Task { record, job },
         Ok(None) => {}
         Err(error) => return CallOutcome::Error(error),
@@ -1264,18 +1280,18 @@ async fn submit_task_with_check(
         };
     }
     let created_at = job_created_at(&job);
-    match ensure_task_record(ctx, job_id, name, created_at, ttl_ms, None) {
+    match ensure_task_record(ctx, job_id, name, created_at, ttl_ms, None).await {
         Ok(record) => CallOutcome::Task { record, job },
         Err(error) => CallOutcome::Error(error),
     }
 }
 
-fn job_apply_task_snapshot(
+async fn job_apply_task_snapshot(
     ctx: &Context,
     map: &Map<String, Value>,
     job_id: &str,
 ) -> Result<TaskSnapshot, AdapterError> {
-    let journal = ctx.journal.load()?;
+    let journal = ctx.journal.load().await?;
     let job_record = journal.jobs.get(job_id).cloned();
     let workspace = opt_str(map, "workspace")?.map(str::to_owned);
     let requested_id = workspace
@@ -1327,7 +1343,7 @@ async fn job_apply_files_task_inner(
     let status = job.get("status").and_then(Value::as_str).ok_or_else(|| {
         AdapterError::infra_transient("job status response has no status").with_retryable(false)
     })?;
-    match ctx.journal.lookup_task(&ctx.tenant, job_id)? {
+    match ctx.journal.lookup_task(&ctx.tenant, job_id).await? {
         Some(record) if record.tool == "job_apply_files" => {
             return Ok(CallOutcome::Task { record, job });
         }
@@ -1346,7 +1362,7 @@ async fn job_apply_files_task_inner(
         let value = apply_job_files_job(ctx, map, job_id, &job).await?;
         return Ok(CallOutcome::Result(value));
     }
-    let snapshot = job_apply_task_snapshot(ctx, map, job_id)?;
+    let snapshot = job_apply_task_snapshot(ctx, map, job_id).await?;
     let created_at = job_created_at(&job);
     let record = ensure_task_record(
         ctx,
@@ -1355,7 +1371,8 @@ async fn job_apply_files_task_inner(
         created_at,
         ttl_ms,
         Some(snapshot),
-    )?;
+    )
+    .await?;
     Ok(CallOutcome::Task { record, job })
 }
 
@@ -1437,7 +1454,8 @@ pub(crate) async fn task_lookup(
 ) -> Result<(TaskRecord, Value), AdapterError> {
     let record = ctx
         .journal
-        .lookup_task(&ctx.tenant, task_id)?
+        .lookup_task(&ctx.tenant, task_id)
+        .await?
         .ok_or_else(task_not_found)?;
     let job = match ctx
         .http
@@ -1650,8 +1668,11 @@ fn resolve_token_in(snapshot: &Snapshot, token: &str) -> Result<String, AdapterE
     Ok(token.to_owned())
 }
 
-fn resolve_workspace_id(ctx: &Context, map: &Map<String, Value>) -> Result<String, AdapterError> {
-    let snapshot = ctx.journal.load()?;
+async fn resolve_workspace_id(
+    ctx: &Context,
+    map: &Map<String, Value>,
+) -> Result<String, AdapterError> {
+    let snapshot = ctx.journal.load().await?;
     match opt_str(map, "workspace")? {
         Some(token) => {
             if token.is_empty() {
@@ -1677,7 +1698,14 @@ async fn pinned_revision(
     if let Some(revision) = explicit {
         return Ok(revision);
     }
-    if let Some(revision) = ctx.journal.load()?.revisions.get(workspace_id).copied() {
+    if let Some(revision) = ctx
+        .journal
+        .load()
+        .await?
+        .revisions
+        .get(workspace_id)
+        .copied()
+    {
         return Ok(revision);
     }
     let status = ctx
@@ -1691,17 +1719,17 @@ async fn pinned_revision(
             AdapterError::infra_transient("workspace status response has no revision")
                 .with_retryable(false)
         })?;
-    ctx.journal.record_revision(workspace_id, revision)?;
+    ctx.journal.record_revision(workspace_id, revision).await?;
     Ok(revision)
 }
 
-fn record_revision(
+async fn record_revision(
     ctx: &Context,
     workspace_id: &str,
     response: &Value,
 ) -> Result<(), AdapterError> {
     if let Some(revision) = response.get("revision").and_then(Value::as_i64) {
-        ctx.journal.record_revision(workspace_id, revision)?;
+        ctx.journal.record_revision(workspace_id, revision).await?;
     }
     Ok(())
 }
@@ -1906,7 +1934,8 @@ async fn workspace_open(ctx: &Context, map: &Map<String, Value>) -> Result<Value
         &fingerprint,
     )?;
     ctx.journal
-        .record_idempotency(&key, "workspace.open", None, None)?;
+        .record_idempotency(&key, "workspace.open", None, None)
+        .await?;
     let response = ctx
         .http
         .post("/api/workspaces", &payload, Some(&key))
@@ -1921,24 +1950,24 @@ async fn workspace_open(ctx: &Context, map: &Map<String, Value>) -> Result<Value
         })?
         .to_owned();
     if let Some(alias) = alias {
-        ctx.journal.record_alias(alias, &id)?;
+        ctx.journal.record_alias(alias, &id).await?;
     }
-    ctx.journal.set_current(&id)?;
-    record_revision(ctx, &id, &response)?;
+    ctx.journal.set_current(&id).await?;
+    record_revision(ctx, &id, &response).await?;
     Ok(response)
 }
 
 async fn workspace_use(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     check_keys(map, &["workspace"])?;
     let token = req_nonempty(map, "workspace")?;
-    let snapshot = ctx.journal.load()?;
+    let snapshot = ctx.journal.load().await?;
     let id = resolve_token_in(&snapshot, token)?;
     let response = ctx
         .http
         .post("/api/workspaces/status", &json!({"id": id}), None)
         .await?;
-    ctx.journal.set_current(&id)?;
-    record_revision(ctx, &id, &response)?;
+    ctx.journal.set_current(&id).await?;
+    record_revision(ctx, &id, &response).await?;
     Ok(response)
 }
 
@@ -1957,7 +1986,7 @@ async fn workspace_import(ctx: &Context, map: &Map<String, Value>) -> Result<Val
             "idempotency_key",
         ],
     )?;
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let from = map
         .get("from")
         .cloned()
@@ -1992,23 +2021,24 @@ async fn workspace_import(ctx: &Context, map: &Map<String, Value>) -> Result<Val
         &payload,
     )?;
     ctx.journal
-        .record_idempotency(&key, "workspace.import", Some(&id), None)?;
+        .record_idempotency(&key, "workspace.import", Some(&id), None)
+        .await?;
     let response = ctx
         .http
         .post("/api/workspaces/import", &payload, Some(&key))
         .await?;
-    record_revision(ctx, &id, &response)?;
+    record_revision(ctx, &id, &response).await?;
     Ok(response)
 }
 
 async fn workspace_status(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     check_keys(map, &["workspace"])?;
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let response = ctx
         .http
         .post("/api/workspaces/status", &json!({"id": id}), None)
         .await?;
-    record_revision(ctx, &id, &response)?;
+    record_revision(ctx, &id, &response).await?;
     Ok(response)
 }
 
@@ -2024,7 +2054,7 @@ async fn workspace_list(ctx: &Context, map: &Map<String, Value>) -> Result<Value
 
 async fn workspace_delete(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     check_keys(map, &["workspace", "idempotency_key"])?;
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let payload = json!({"id": id});
     let key = idempotency_key(
         opt_str(map, "idempotency_key")?,
@@ -2033,12 +2063,13 @@ async fn workspace_delete(ctx: &Context, map: &Map<String, Value>) -> Result<Val
         &payload,
     )?;
     ctx.journal
-        .record_idempotency(&key, "workspace.delete", Some(&id), None)?;
+        .record_idempotency(&key, "workspace.delete", Some(&id), None)
+        .await?;
     let response = ctx
         .http
         .post("/api/workspaces/delete", &payload, Some(&key))
         .await?;
-    ctx.journal.record_delete(&id)?;
+    ctx.journal.record_delete(&id).await?;
     Ok(response)
 }
 
@@ -2047,7 +2078,7 @@ async fn workspace_restore(ctx: &Context, map: &Map<String, Value>) -> Result<Va
         map,
         &["workspace", "paths", "expected_revision", "idempotency_key"],
     )?;
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let explicit = opt_i64(map, "expected_revision")?;
     let revision = pinned_revision(ctx, &id, explicit).await?;
     let mut body = Map::new();
@@ -2063,18 +2094,19 @@ async fn workspace_restore(ctx: &Context, map: &Map<String, Value>) -> Result<Va
         &payload,
     )?;
     ctx.journal
-        .record_idempotency(&key, "workspace.restore", Some(&id), None)?;
+        .record_idempotency(&key, "workspace.restore", Some(&id), None)
+        .await?;
     let response = ctx
         .http
         .post("/api/workspaces/restore", &payload, Some(&key))
         .await?;
-    record_revision(ctx, &id, &response)?;
+    record_revision(ctx, &id, &response).await?;
     Ok(response)
 }
 
 async fn workspace_diff(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     check_keys(map, &["workspace", "paths"])?;
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let mut body = Map::new();
     body.insert("id".to_owned(), json!(id));
     let paths = opt_str_array(map, "paths")?;
@@ -2089,7 +2121,7 @@ async fn workspace_revisions(
     map: &Map<String, Value>,
 ) -> Result<Value, AdapterError> {
     check_keys(map, &["workspace", "limit", "after"])?;
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let mut body = Map::new();
     body.insert("id".to_owned(), json!(id));
     insert_opt(&mut body, "limit", opt_u64(map, "limit")?.map(Value::from));
@@ -2104,7 +2136,7 @@ async fn workspace_checkpoint(
     map: &Map<String, Value>,
 ) -> Result<Value, AdapterError> {
     check_keys(map, &["workspace", "label", "revision", "idempotency_key"])?;
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let label = req_nonempty(map, "label")?;
     let mut body = Map::new();
     body.insert("id".to_owned(), json!(id));
@@ -2122,7 +2154,8 @@ async fn workspace_checkpoint(
         &payload,
     )?;
     ctx.journal
-        .record_idempotency(&key, "workspace.checkpoint", Some(&id), None)?;
+        .record_idempotency(&key, "workspace.checkpoint", Some(&id), None)
+        .await?;
     ctx.http
         .post("/api/workspaces/checkpoint", &payload, Some(&key))
         .await
@@ -2130,7 +2163,7 @@ async fn workspace_checkpoint(
 
 async fn workspace_blob(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     check_keys(map, &["workspace", "path", "offset", "length"])?;
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let path = req_nonempty(map, "path")?;
     let mut body = Map::new();
     body.insert("id".to_owned(), json!(id));
@@ -2166,7 +2199,7 @@ async fn list_files(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ad
             "limit",
         ],
     )?;
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let mut body = Map::new();
     body.insert("id".to_owned(), json!(id));
     insert_str(&mut body, "prefix", opt_str(map, "prefix")?);
@@ -2196,7 +2229,7 @@ async fn grep(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterE
             "max_results",
         ],
     )?;
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let pattern = req_str(map, "pattern")?;
     let mut body = Map::new();
     body.insert("id".to_owned(), json!(id));
@@ -2222,7 +2255,7 @@ async fn read_file(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ada
         map,
         &["workspace", "path", "paths", "start_line", "end_line"],
     )?;
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let path = opt_str(map, "path")?;
     let paths = opt_str_array(map, "paths")?;
     let has_paths = match &paths {
@@ -2258,7 +2291,7 @@ async fn symbols(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Adapt
             "exclude",
         ],
     )?;
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let mut body = Map::new();
     body.insert("id".to_owned(), json!(id));
     insert_str(&mut body, "path", opt_str(map, "path")?);
@@ -2284,7 +2317,7 @@ async fn apply_operations(
     ops: Vec<Value>,
     action: &str,
 ) -> Result<Value, AdapterError> {
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let explicit = opt_i64(map, "expected_revision")?;
     let revision = pinned_revision(ctx, &id, explicit).await?;
     let payload = json!({
@@ -2299,12 +2332,13 @@ async fn apply_operations(
         &payload,
     )?;
     ctx.journal
-        .record_idempotency(&key, action, Some(&id), None)?;
+        .record_idempotency(&key, action, Some(&id), None)
+        .await?;
     let response = ctx
         .http
         .post("/api/workspaces/apply", &payload, Some(&key))
         .await?;
-    record_revision(ctx, &id, &response)?;
+    record_revision(ctx, &id, &response).await?;
     Ok(response)
 }
 
@@ -2542,7 +2576,7 @@ async fn submit_job(
             "job input must be a JSON object",
         ));
     }
-    let snapshot = ctx.journal.load()?;
+    let snapshot = ctx.journal.load().await?;
     resolve_input_aliases(&snapshot, &mut input)?;
     let binding = workspace_binding(&input);
     let mut job_snapshot: Option<(String, i64)> = None;
@@ -2574,14 +2608,16 @@ async fn submit_job(
         "timeout_seconds",
         timeout_seconds.map(Value::from),
     );
-    ctx.journal.record_idempotency(
-        &key,
-        "job.submit",
-        job_snapshot
-            .as_ref()
-            .map(|(workspace_id, _)| workspace_id.as_str()),
-        None,
-    )?;
+    ctx.journal
+        .record_idempotency(
+            &key,
+            "job.submit",
+            job_snapshot
+                .as_ref()
+                .map(|(workspace_id, _)| workspace_id.as_str()),
+            None,
+        )
+        .await?;
     let response = ctx
         .http
         .post("/api/jobs", &Value::Object(body), None)
@@ -2594,19 +2630,24 @@ async fn submit_job(
             AdapterError::infra_transient("job create response has no id").with_retryable(false)
         })?
         .to_owned();
-    ctx.journal.record_job(
-        &job_id,
-        kind,
-        job_snapshot
-            .as_ref()
-            .map(|(workspace_id, _)| workspace_id.as_str()),
-        job_snapshot.as_ref().map(|(_, revision)| *revision),
-        Some(&key),
-    )?;
+    ctx.journal
+        .record_job(
+            &job_id,
+            kind,
+            job_snapshot
+                .as_ref()
+                .map(|(workspace_id, _)| workspace_id.as_str()),
+            job_snapshot.as_ref().map(|(_, revision)| *revision),
+            Some(&key),
+        )
+        .await?;
     Ok(response)
 }
 
-fn prepare_job_submit(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec, AdapterError> {
+async fn prepare_job_submit(
+    ctx: &Context,
+    map: &Map<String, Value>,
+) -> Result<JobSpec, AdapterError> {
     check_keys(
         map,
         &[
@@ -2633,7 +2674,7 @@ fn prepare_job_submit(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec
             "repo_create" | "image_scan" | "repo_tree" | "repo_file" | "github"
         )
     {
-        let id = resolve_workspace_id(ctx, map)?;
+        let id = resolve_workspace_id(ctx, map).await?;
         if let Some(object) = input.as_object_mut() {
             object.insert("source".to_owned(), json!({"kind": "workspace", "id": id}));
         }
@@ -2648,7 +2689,7 @@ fn prepare_job_submit(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec
 }
 
 async fn job_submit(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
-    let spec = prepare_job_submit(ctx, map)?;
+    let spec = prepare_job_submit(ctx, map).await?;
     submit_job(
         ctx,
         &spec.kind,
@@ -2902,7 +2943,7 @@ async fn intelligence_tool(
     ];
     allowed.extend_from_slice(extra_keys);
     check_keys(map, &allowed)?;
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let mut body = Map::new();
     body.insert("id".to_owned(), json!(id));
     insert_str(&mut body, "path_prefix", opt_str(map, "path_prefix")?);
@@ -2954,7 +2995,10 @@ fn parity_kind_hint(input: &Map<String, Value>) -> Option<String> {
     }
 }
 
-fn prepare_run_parity(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec, AdapterError> {
+async fn prepare_run_parity(
+    ctx: &Context,
+    map: &Map<String, Value>,
+) -> Result<JobSpec, AdapterError> {
     check_keys(map, PARITY_KEYS)?;
     let mut input = base_input(map)?;
     if let Some(source) = map.get("source")
@@ -2972,7 +3016,7 @@ fn prepare_run_parity(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec
         && !input.contains_key("sources")
         && map.contains_key("workspace")
     {
-        insert_workspace_source(ctx, map, &mut input, profile.as_deref())?;
+        insert_workspace_source(ctx, map, &mut input, profile.as_deref()).await?;
     }
     if let Some(profile) = profile.as_deref()
         && profile != "rust"
@@ -3034,7 +3078,7 @@ fn prepare_run_parity(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec
 }
 
 async fn run_parity(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
-    let spec = prepare_run_parity(ctx, map)?;
+    let spec = prepare_run_parity(ctx, map).await?;
     let response = submit_job(
         ctx,
         &spec.kind,
@@ -3087,7 +3131,7 @@ fn base_input(map: &Map<String, Value>) -> Result<Map<String, Value>, AdapterErr
     }
 }
 
-fn insert_workspace_source(
+async fn insert_workspace_source(
     ctx: &Context,
     map: &Map<String, Value>,
     input: &mut Map<String, Value>,
@@ -3103,7 +3147,7 @@ fn insert_workspace_source(
     if map.get("sources").is_some() {
         return Ok(());
     }
-    let id = resolve_workspace_id(ctx, map)?;
+    let id = resolve_workspace_id(ctx, map).await?;
     let source = json!({"kind": "workspace", "id": id});
     if let Some(root) = opt_str(map, "root")? {
         let named_profile = profile.unwrap_or("rust");
@@ -3152,7 +3196,7 @@ fn apply_options(
     Ok(())
 }
 
-fn prepare_run_gate(
+async fn prepare_run_gate(
     ctx: &Context,
     kind: &str,
     map: &Map<String, Value>,
@@ -3160,7 +3204,7 @@ fn prepare_run_gate(
     check_keys(map, RUN_KEYS)?;
     let mut input = base_input(map)?;
     let profile = opt_str(map, "profile")?;
-    insert_workspace_source(ctx, map, &mut input, profile)?;
+    insert_workspace_source(ctx, map, &mut input, profile).await?;
     if kind == "evaluate" {
         let mut evaluate = match input.get("evaluate") {
             Some(Value::Object(object)) => object.clone(),
@@ -3217,7 +3261,7 @@ async fn run_gate(
     kind: &str,
     map: &Map<String, Value>,
 ) -> Result<Value, AdapterError> {
-    let spec = prepare_run_gate(ctx, kind, map)?;
+    let spec = prepare_run_gate(ctx, kind, map).await?;
     let response = submit_job(
         ctx,
         &spec.kind,
@@ -3253,12 +3297,15 @@ fn reject_gate_only_keys(tool: &str, map: &Map<String, Value>) -> Result<(), Ada
     Ok(())
 }
 
-fn prepare_run_upgrade(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec, AdapterError> {
+async fn prepare_run_upgrade(
+    ctx: &Context,
+    map: &Map<String, Value>,
+) -> Result<JobSpec, AdapterError> {
     check_keys(map, RUN_KEYS)?;
     reject_gate_only_keys("run_upgrade", map)?;
     let mut input = base_input(map)?;
     let profile = opt_str(map, "profile")?;
-    insert_workspace_source(ctx, map, &mut input, profile)?;
+    insert_workspace_source(ctx, map, &mut input, profile).await?;
     let mut upgrade = match input.get("upgrade") {
         Some(Value::Object(object)) => object.clone(),
         _ => match map.get("upgrade") {
@@ -3285,7 +3332,7 @@ fn prepare_run_upgrade(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpe
 }
 
 async fn run_upgrade(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
-    let spec = prepare_run_upgrade(ctx, map)?;
+    let spec = prepare_run_upgrade(ctx, map).await?;
     let response = submit_job(
         ctx,
         &spec.kind,
@@ -3315,7 +3362,10 @@ fn report_kind(report: &str) -> Result<&'static str, AdapterError> {
     }
 }
 
-fn prepare_run_report(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec, AdapterError> {
+async fn prepare_run_report(
+    ctx: &Context,
+    map: &Map<String, Value>,
+) -> Result<JobSpec, AdapterError> {
     check_keys(map, RUN_KEYS)?;
     reject_gate_only_keys("run_report", map)?;
     let report = opt_str(map, "report")?
@@ -3346,7 +3396,7 @@ fn prepare_run_report(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec
         }
         _ => {
             let profile = opt_str(map, "profile")?;
-            insert_workspace_source(ctx, map, &mut input, profile)?;
+            insert_workspace_source(ctx, map, &mut input, profile).await?;
             if let Some(profile) = profile
                 && profile != "rust"
             {
@@ -3364,7 +3414,7 @@ fn prepare_run_report(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec
 }
 
 async fn run_report(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
-    let spec = prepare_run_report(ctx, map)?;
+    let spec = prepare_run_report(ctx, map).await?;
     let response = submit_job(
         ctx,
         &spec.kind,
@@ -3378,7 +3428,7 @@ async fn run_report(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ad
 }
 
 #[allow(clippy::too_many_lines)] // reason: one linear delivery flow; argument mapping stays together.
-fn prepare_deliver(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec, AdapterError> {
+async fn prepare_deliver(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec, AdapterError> {
     check_keys(
         map,
         &[
@@ -3401,7 +3451,7 @@ fn prepare_deliver(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec, A
             "idempotency_key",
         ],
     )?;
-    let workspace_id = resolve_workspace_id(ctx, map)?;
+    let workspace_id = resolve_workspace_id(ctx, map).await?;
     let repo = req_nonempty(map, "repo")?;
     let title = req_nonempty(map, "title")?;
     let mut output = Map::new();
@@ -3454,7 +3504,7 @@ fn prepare_deliver(ctx: &Context, map: &Map<String, Value>) -> Result<JobSpec, A
 }
 
 async fn deliver(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
-    let spec = prepare_deliver(ctx, map)?;
+    let spec = prepare_deliver(ctx, map).await?;
     let response = submit_job(
         ctx,
         &spec.kind,
@@ -3594,7 +3644,7 @@ async fn apply_job_files_job(
     job: &Value,
 ) -> Result<Value, AdapterError> {
     verdict(job)?;
-    let snapshot = ctx.journal.load()?;
+    let snapshot = ctx.journal.load().await?;
     let record = snapshot.jobs.get(job_id).cloned().ok_or_else(|| {
         AdapterError::stale_snapshot(format!(
             "job {job_id} has no journal-recorded workspace revision; submit it through coding-mcp or pass a recorded revision"
@@ -3718,18 +3768,20 @@ async fn apply_job_result_files(
     });
     let key = idempotency_key(provided_key, &ctx.tenant, "job.apply_files", &payload)?;
     ctx.journal
-        .record_idempotency(&key, "job.apply_files", Some(workspace_id), Some(job_id))?;
+        .record_idempotency(&key, "job.apply_files", Some(workspace_id), Some(job_id))
+        .await?;
     let response = ctx
         .http
         .post("/api/workspaces/apply", &payload, Some(&key))
         .await?;
-    record_revision(ctx, workspace_id, &response)?;
+    record_revision(ctx, workspace_id, &response).await?;
     Ok(response)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::client::{CodingHttp, Config, DEFAULT_TASK_TTL_MS};
+    use super::super::journal::Journal;
     use super::*;
 
     #[test]
@@ -3853,7 +3905,7 @@ mod tests {
         };
         Context {
             http: CodingHttp::from_config(&config).expect("http client"),
-            journal,
+            journal: JournalStore::File(journal),
             tenant: tenant.to_owned(),
             poll_interval: Duration::from_millis(10),
             tasks_enabled: true,
@@ -3861,8 +3913,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ensure_task_record_reuses_an_existing_record_and_scopes_tenants() {
+    #[tokio::test]
+    async fn ensure_task_record_reuses_an_existing_record_and_scopes_tenants() {
         let path = std::env::temp_dir().join(format!(
             "coding-mcp-tools-task-unit-{}.ndjson",
             std::process::id()
@@ -3880,6 +3932,7 @@ mod tests {
             600_000,
             None,
         )
+        .await
         .unwrap();
         let second = ensure_task_record(
             &ctx_a,
@@ -3889,6 +3942,7 @@ mod tests {
             120_000,
             None,
         )
+        .await
         .unwrap();
         assert_eq!(second.tool, "job_submit");
         assert_eq!(second.created_at, "2026-12-17T10:00:00Z");
@@ -3903,6 +3957,7 @@ mod tests {
             600_000,
             None,
         )
+        .await
         .unwrap();
         assert_eq!(other.tenant, "tenant-b");
         assert_eq!(other.tool, "deliver");

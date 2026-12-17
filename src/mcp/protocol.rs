@@ -21,15 +21,193 @@ use super::error::{AdapterError, ErrorClass};
 use super::tasks;
 use super::tools::{self, Context};
 
-const PROTOCOL_VERSIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2026-07-28"];
-const LATEST_PROTOCOL_VERSION: &str = "2026-07-28";
+pub(crate) const PROTOCOL_VERSIONS: [&str; 4] =
+    ["2024-11-05", "2025-03-26", "2025-06-18", "2026-07-28"];
+pub(crate) const LATEST_PROTOCOL_VERSION: &str = "2026-07-28";
 
-/// Per-connection negotiation state established by `initialize`.
-struct Session {
-    protocol_version: String,
-    task_capable: bool,
+/// Negotiation state. The stdio adapter keeps one per connection (`initialize` sets it); the
+/// stateless HTTP transport builds a fresh one per request from `_meta`.
+#[derive(Debug, Clone)]
+pub(crate) struct Session {
+    pub(crate) protocol_version: String,
+    pub(crate) task_capable: bool,
 }
 
+impl Session {
+    pub(crate) fn task_capable(&self) -> bool {
+        self.task_capable && self.protocol_version == tasks::TASK_PROTOCOL_VERSION
+    }
+}
+
+/// Negotiate `initialize`. Pure: the caller decides whether to keep the returned session.
+pub(crate) fn initialize_response(ctx: &Context, id: &Value, params: &Value) -> (Session, Value) {
+    let version = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .filter(|version| PROTOCOL_VERSIONS.contains(version))
+        .unwrap_or(LATEST_PROTOCOL_VERSION);
+    let client_tasks = params
+        .pointer("/capabilities/extensions")
+        .and_then(Value::as_object)
+        .is_some_and(|extensions| extensions.contains_key(tasks::TASK_EXTENSION));
+    let advertise = ctx.tasks_enabled && client_tasks && version == tasks::TASK_PROTOCOL_VERSION;
+    let session = Session {
+        protocol_version: version.to_owned(),
+        task_capable: advertise,
+    };
+    let capabilities = if advertise {
+        let mut extensions = Map::new();
+        extensions.insert(tasks::TASK_EXTENSION.to_owned(), json!({}));
+        json!({"tools": {"listChanged": false}, "extensions": extensions})
+    } else {
+        json!({"tools": {"listChanged": false}})
+    };
+    let response = rpc_result(
+        id,
+        &json!({
+            "protocolVersion": version,
+            "capabilities": capabilities,
+            "serverInfo": {"name": "coding-mcp", "version": env!("CARGO_PKG_VERSION")}
+        }),
+    );
+    (session, response)
+}
+
+fn poll_interval_ms(ctx: &Context) -> u64 {
+    u64::try_from(ctx.poll_interval.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Dispatch one JSON-RPC request for `session`.
+pub(crate) async fn handle_request(
+    ctx: &Context,
+    method: &str,
+    id: &Value,
+    params: &Value,
+    session: &Session,
+) -> Value {
+    match method {
+        "initialize" => initialize_response(ctx, id, params).1,
+        "ping" => rpc_result(id, &json!({})),
+        "tools/list" => rpc_result(id, &json!({"tools": tools::definitions()})),
+        "tools/call" => handle_tool_call(ctx, id, params, session).await,
+        "tasks/get" => handle_task_get(ctx, id, params, session).await,
+        "tasks/cancel" => handle_task_cancel(ctx, id, params, session).await,
+        "tasks/list" | "tasks/result" | "tasks/update" => tasks::method_not_found_error(id, method),
+        _ => rpc_error(
+            id,
+            -32_601,
+            format!("method not found: {method}"),
+            ErrorClass::Unsupported,
+        ),
+    }
+}
+
+async fn handle_tool_call(ctx: &Context, id: &Value, params: &Value, session: &Session) -> Value {
+    let Some(params) = params.as_object() else {
+        return rpc_error(
+            id,
+            -32_602,
+            "tools/call params must be an object",
+            ErrorClass::InvalidArgument,
+        );
+    };
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return rpc_error(
+            id,
+            -32_602,
+            "tools/call requires params.name",
+            ErrorClass::InvalidArgument,
+        );
+    };
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if !args.is_object() {
+        return rpc_error(
+            id,
+            -32_602,
+            "tools/call params.arguments must be an object",
+            ErrorClass::InvalidArgument,
+        );
+    }
+    if session.task_capable() && tools::is_task_augmentable(name) {
+        let ttl = requested_task_ttl(params).map_or(ctx.task_ttl_ms, clamp_task_ttl_ms);
+        match tools::call_with_task(ctx, name, &args, Some(ttl)).await {
+            tools::CallOutcome::Result(value) => rpc_result(id, &tasks::tool_ok(&value)),
+            tools::CallOutcome::Error(error) => rpc_result(id, &tasks::tool_error(&error)),
+            tools::CallOutcome::Task { record, job } => {
+                let view = tasks::build_task_view(&record, &job, poll_interval_ms(ctx), None);
+                rpc_result(id, &tasks::create_task_result(&view))
+            }
+        }
+    } else {
+        match tools::call(ctx, name, &args).await {
+            Ok(value) => rpc_result(id, &tasks::tool_ok(&value)),
+            Err(error) => rpc_result(id, &tasks::tool_error(&error)),
+        }
+    }
+}
+
+async fn handle_task_get(ctx: &Context, id: &Value, params: &Value, session: &Session) -> Value {
+    if !ctx.tasks_enabled {
+        return tasks::method_not_found_error(id, "tasks/get");
+    }
+    if !session.task_capable() {
+        return tasks::missing_client_capability_error(id);
+    }
+    let Some(task_id) = task_id_param(params) else {
+        return tasks::task_not_found_error(id);
+    };
+    let (record, job) = match tools::task_lookup(ctx, task_id).await {
+        Ok(pair) => pair,
+        Err(error) => return task_lookup_error(id, &error),
+    };
+    if tasks::is_task_expired(&record, &job, tasks::now_unix_ms()) {
+        return tasks::task_not_found_error(id);
+    }
+    let status = tasks::TaskStatus::from_job_status(
+        job.get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+    );
+    let result = if status == tasks::TaskStatus::Completed {
+        tasks::embedded_result(tools::task_result(ctx, &record, &job).await)
+    } else {
+        None
+    };
+    let view = tasks::build_task_view(&record, &job, poll_interval_ms(ctx), result);
+    rpc_result(id, &tasks::task_get_result(&view))
+}
+
+async fn handle_task_cancel(ctx: &Context, id: &Value, params: &Value, session: &Session) -> Value {
+    if !ctx.tasks_enabled {
+        return tasks::method_not_found_error(id, "tasks/cancel");
+    }
+    if !session.task_capable() {
+        return tasks::missing_client_capability_error(id);
+    }
+    let Some(task_id) = task_id_param(params) else {
+        return tasks::task_not_found_error(id);
+    };
+    let (record, job) = match tools::task_lookup(ctx, task_id).await {
+        Ok(pair) => pair,
+        Err(error) => return task_lookup_error(id, &error),
+    };
+    if tasks::is_task_expired(&record, &job, tasks::now_unix_ms()) {
+        return tasks::task_not_found_error(id);
+    }
+    match tools::task_cancel(ctx, task_id).await {
+        Ok(()) => rpc_result(id, &tasks::task_cancel_ack()),
+        Err(error) if tools::is_task_not_found(&error) => tasks::task_not_found_error(id),
+        Err(error) => {
+            let class = error.class;
+            rpc_error(id, -32_603, error.message, class)
+        }
+    }
+}
+
+/// The stdio adapter's per-connection state: one [`Context`] and the negotiated [`Session`].
 struct Server {
     ctx: Context,
     session: Mutex<Session>,
@@ -46,173 +224,14 @@ impl Server {
         })
     }
 
-    fn task_capable(&self) -> bool {
-        self.session.lock().is_ok_and(|session| {
-            session.task_capable && session.protocol_version == tasks::TASK_PROTOCOL_VERSION
-        })
-    }
-
-    fn poll_interval_ms(&self) -> u64 {
-        u64::try_from(self.ctx.poll_interval.as_millis()).unwrap_or(u64::MAX)
-    }
-
-    fn handle_initialize(&self, id: &Value, params: &Value) -> Value {
-        let version = params
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .filter(|version| PROTOCOL_VERSIONS.contains(version))
-            .unwrap_or(LATEST_PROTOCOL_VERSION);
-        let client_tasks = params
-            .pointer("/capabilities/extensions")
-            .and_then(Value::as_object)
-            .is_some_and(|extensions| extensions.contains_key(tasks::TASK_EXTENSION));
-        let advertise =
-            self.ctx.tasks_enabled && client_tasks && version == tasks::TASK_PROTOCOL_VERSION;
-        let task_capable = advertise;
-        if let Ok(mut session) = self.session.lock() {
-            version.clone_into(&mut session.protocol_version);
-            session.task_capable = task_capable;
-        }
-        let capabilities = if advertise {
-            let mut extensions = Map::new();
-            extensions.insert(tasks::TASK_EXTENSION.to_owned(), json!({}));
-            json!({"tools": {"listChanged": false}, "extensions": extensions})
-        } else {
-            json!({"tools": {"listChanged": false}})
-        };
-        rpc_result(
-            id,
-            &json!({
-                "protocolVersion": version,
-                "capabilities": capabilities,
-                "serverInfo": {"name": "coding-mcp", "version": env!("CARGO_PKG_VERSION")}
-            }),
+    fn session(&self) -> Session {
+        self.session.lock().map_or_else(
+            |_| Session {
+                protocol_version: LATEST_PROTOCOL_VERSION.to_owned(),
+                task_capable: false,
+            },
+            |session| session.clone(),
         )
-    }
-
-    async fn handle_request(&self, method: &str, id: &Value, params: &Value) -> Value {
-        match method {
-            "initialize" => self.handle_initialize(id, params),
-            "ping" => rpc_result(id, &json!({})),
-            "tools/list" => rpc_result(id, &json!({"tools": tools::definitions()})),
-            "tools/call" => self.handle_tool_call(id, params).await,
-            "tasks/get" => self.handle_task_get(id, params).await,
-            "tasks/cancel" => self.handle_task_cancel(id, params).await,
-            "tasks/list" | "tasks/result" | "tasks/update" => {
-                tasks::method_not_found_error(id, method)
-            }
-            _ => rpc_error(
-                id,
-                -32_601,
-                format!("method not found: {method}"),
-                ErrorClass::Unsupported,
-            ),
-        }
-    }
-
-    async fn handle_tool_call(&self, id: &Value, params: &Value) -> Value {
-        let Some(params) = params.as_object() else {
-            return rpc_error(
-                id,
-                -32_602,
-                "tools/call params must be an object",
-                ErrorClass::InvalidArgument,
-            );
-        };
-        let Some(name) = params.get("name").and_then(Value::as_str) else {
-            return rpc_error(
-                id,
-                -32_602,
-                "tools/call requires params.name",
-                ErrorClass::InvalidArgument,
-            );
-        };
-        let args = params
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        if !args.is_object() {
-            return rpc_error(
-                id,
-                -32_602,
-                "tools/call params.arguments must be an object",
-                ErrorClass::InvalidArgument,
-            );
-        }
-        if self.task_capable() && tools::is_task_augmentable(name) {
-            let ttl = requested_task_ttl(params).map_or(self.ctx.task_ttl_ms, clamp_task_ttl_ms);
-            match tools::call_with_task(&self.ctx, name, &args, Some(ttl)).await {
-                tools::CallOutcome::Result(value) => rpc_result(id, &tasks::tool_ok(&value)),
-                tools::CallOutcome::Error(error) => rpc_result(id, &tasks::tool_error(&error)),
-                tools::CallOutcome::Task { record, job } => {
-                    let view = tasks::build_task_view(&record, &job, self.poll_interval_ms(), None);
-                    rpc_result(id, &tasks::create_task_result(&view))
-                }
-            }
-        } else {
-            match tools::call(&self.ctx, name, &args).await {
-                Ok(value) => rpc_result(id, &tasks::tool_ok(&value)),
-                Err(error) => rpc_result(id, &tasks::tool_error(&error)),
-            }
-        }
-    }
-
-    async fn handle_task_get(&self, id: &Value, params: &Value) -> Value {
-        if !self.ctx.tasks_enabled {
-            return tasks::method_not_found_error(id, "tasks/get");
-        }
-        if !self.task_capable() {
-            return tasks::missing_client_capability_error(id);
-        }
-        let Some(task_id) = task_id_param(params) else {
-            return tasks::task_not_found_error(id);
-        };
-        let (record, job) = match tools::task_lookup(&self.ctx, task_id).await {
-            Ok(pair) => pair,
-            Err(error) => return task_lookup_error(id, &error),
-        };
-        if tasks::is_task_expired(&record, &job, tasks::now_unix_ms()) {
-            return tasks::task_not_found_error(id);
-        }
-        let status = tasks::TaskStatus::from_job_status(
-            job.get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown"),
-        );
-        let result = if status == tasks::TaskStatus::Completed {
-            tasks::embedded_result(tools::task_result(&self.ctx, &record, &job).await)
-        } else {
-            None
-        };
-        let view = tasks::build_task_view(&record, &job, self.poll_interval_ms(), result);
-        rpc_result(id, &tasks::task_get_result(&view))
-    }
-
-    async fn handle_task_cancel(&self, id: &Value, params: &Value) -> Value {
-        if !self.ctx.tasks_enabled {
-            return tasks::method_not_found_error(id, "tasks/cancel");
-        }
-        if !self.task_capable() {
-            return tasks::missing_client_capability_error(id);
-        }
-        let Some(task_id) = task_id_param(params) else {
-            return tasks::task_not_found_error(id);
-        };
-        let (record, job) = match tools::task_lookup(&self.ctx, task_id).await {
-            Ok(pair) => pair,
-            Err(error) => return task_lookup_error(id, &error),
-        };
-        if tasks::is_task_expired(&record, &job, tasks::now_unix_ms()) {
-            return tasks::task_not_found_error(id);
-        }
-        match tools::task_cancel(&self.ctx, task_id).await {
-            Ok(()) => rpc_result(id, &tasks::task_cancel_ack()),
-            Err(error) if tools::is_task_not_found(&error) => tasks::task_not_found_error(id),
-            Err(error) => {
-                let class = error.class;
-                rpc_error(id, -32_603, error.message, class)
-            }
-        }
     }
 }
 
@@ -239,7 +258,7 @@ fn task_lookup_error(id: &Value, error: &AdapterError) -> Value {
     }
 }
 
-enum Incoming {
+pub(crate) enum Incoming {
     Request {
         id: Value,
         method: String,
@@ -253,7 +272,7 @@ enum Incoming {
     Ignore,
 }
 
-fn classify_line(line: &str) -> Incoming {
+pub(crate) fn classify_message(line: &str) -> Incoming {
     let parsed: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(_) => {
@@ -416,7 +435,7 @@ async fn read_requests(
             continue;
         }
         in_flight.retain(|_, handle| !handle.is_finished());
-        match classify_line(&line) {
+        match classify_message(&line) {
             Incoming::Ignore => {}
             Incoming::Invalid(response) => send_value(tx, &response),
             Incoming::Notification { method, params } => {
@@ -429,7 +448,10 @@ async fn read_requests(
             }
             Incoming::Request { id, method, params } => {
                 if method == "initialize" {
-                    let response = server.handle_initialize(&id, &params);
+                    let (new_session, response) = initialize_response(&server.ctx, &id, &params);
+                    if let Ok(mut session) = server.session.lock() {
+                        *session = new_session;
+                    }
                     send_value(tx, &response);
                     continue;
                 }
@@ -442,10 +464,12 @@ async fn read_requests(
                 if let Some(previous) = in_flight.remove(&key) {
                     previous.abort();
                 }
+                let session = server.session();
                 let task_server = Arc::clone(server);
                 let task_tx = tx.clone();
                 let handle = tokio::spawn(async move {
-                    let response = task_server.handle_request(&method, &id, &params).await;
+                    let response =
+                        handle_request(&task_server.ctx, &method, &id, &params, &session).await;
                     send_value(&task_tx, &response);
                 });
                 in_flight.insert(key, handle.abort_handle());
@@ -458,11 +482,16 @@ async fn read_requests(
     read_result
 }
 
-fn rpc_result(id: &Value, result: &Value) -> Value {
+pub(crate) fn rpc_result(id: &Value, result: &Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-fn rpc_error(id: &Value, code: i64, message: impl Into<String>, class: ErrorClass) -> Value {
+pub(crate) fn rpc_error(
+    id: &Value,
+    code: i64,
+    message: impl Into<String>,
+    class: ErrorClass,
+) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,

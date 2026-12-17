@@ -32,12 +32,21 @@ impl TenantId {
         &self.0
     }
 
-    /// The extraction itself: pure header inspection, so no future is needed.
-    fn from_parts(parts: &Parts, state: &crate::AppState) -> Result<Self, AppError> {
-        let Some(raw) = parts.headers.get(TENANT_HEADER) else {
+    /// Extract the tenant from the trusted edge header (or the configured default tenant when
+    /// the header is absent).
+    ///
+    /// # Errors
+    ///
+    /// `AppError::Unauthorized` when `X-Tenant-Id` is absent and no default tenant is configured,
+    /// or when its value is not a valid tenant id.
+    pub(crate) fn from_headers(
+        headers: &axum::http::HeaderMap,
+        default_tenant: Option<&str>,
+    ) -> Result<Self, AppError> {
+        let Some(raw) = headers.get(TENANT_HEADER) else {
             // Fail-closed unless a deployment deliberately names a default tenant for callers
             // that sit inside the cluster with no trusted edge (conveyor).
-            return match state.default_tenant.as_deref() {
+            return match default_tenant {
                 Some(default) => {
                     tracing::debug!(tenant = default, "using CODING_DEFAULT_TENANT");
                     Ok(TenantId(default.to_owned()))
@@ -62,6 +71,11 @@ impl TenantId {
             )));
         }
         Ok(TenantId(value.to_owned()))
+    }
+
+    /// The extraction itself: pure header inspection, so no future is needed.
+    fn from_parts(parts: &Parts, state: &crate::AppState) -> Result<Self, AppError> {
+        Self::from_headers(&parts.headers, state.default_tenant.as_deref())
     }
 }
 

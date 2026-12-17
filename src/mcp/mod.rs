@@ -4,9 +4,10 @@
 //! routes, keeps a small append-only journal (aliases, revisions, job ids, idempotency keys) and
 //! never stores repository content or the tenant token.
 
-mod client;
+pub(crate) mod client;
 mod error;
 pub mod hook;
+pub mod http;
 mod journal;
 mod protocol;
 mod tasks;
