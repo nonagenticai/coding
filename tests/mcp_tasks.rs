@@ -414,7 +414,7 @@ async fn mcpt_2_tools_list_marks_only_the_sixteen_task_augmentable_tools() {
     }
     assert_eq!(marked.len(), 16);
     assert_eq!(marked, augmentable);
-    assert_eq!(tools.len(), 51);
+    assert_eq!(tools.len(), 50);
     let _ = std::fs::remove_file(&journal);
 }
 
