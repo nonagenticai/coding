@@ -72,6 +72,32 @@ function bearerToken(stats: UpstreamStats): string {
 	return (stats.lastAuthorization ?? '').slice('Bearer '.length);
 }
 
+// The encrypted session is stored across ordered `coding_s0`, `coding_s1`, … chunk cookies
+// (value format `index.total.data`); `coding_session` is the legacy single-cookie name.
+type CookieLike = { name: string; value: string };
+
+function sessionChunkCookies(cookies: CookieLike[]): CookieLike[] {
+	return cookies
+		.filter((c) => /^coding_s\d+$/.test(c.name))
+		.sort((a, b) => Number(a.name.slice('coding_s'.length)) - Number(b.name.slice('coding_s'.length)));
+}
+
+function hasSessionCookie(cookies: CookieLike[]): boolean {
+	return cookies.some((c) => c.name === 'coding_session' || /^coding_s\d+$/.test(c.name));
+}
+
+function chunkPayload(value: string): string {
+	const first = value.indexOf('.');
+	const second = value.indexOf('.', first + 1);
+	return value.slice(second + 1);
+}
+
+function sessionCookiePayload(cookies: CookieLike[]): string {
+	return sessionChunkCookies(cookies)
+		.map((c) => chunkPayload(c.value))
+		.join('');
+}
+
 // Visiting a protected path while signed out runs the full OIDC redirect chain through the
 // deterministic mock Keycloak, whose /auth endpoint auto-approves and returns a code.
 async function signInViaKeycloak(page: Page, next = '/') {
@@ -122,11 +148,21 @@ test('an unauthenticated visit signs in through Keycloak and stores only an encr
 	await expect(page.getByRole('heading', { name: 'Jobs', level: 1 })).toBeVisible();
 
 	const cookies = await context.cookies();
-	const session = cookies.find((c) => c.name === 'coding_session');
-	expect(session).toBeTruthy();
-	expect(session?.value.startsWith('v2.')).toBe(true);
-	expect(session?.httpOnly).toBe(true);
-	expect((session?.sameSite ?? '').toLowerCase()).toBe('lax');
+	const sessionChunks = sessionChunkCookies(cookies);
+	expect(sessionChunks.length).toBeGreaterThanOrEqual(1);
+	expect(sessionChunks.map((c) => c.name)).toEqual(sessionChunks.map((_, i) => `coding_s${i}`));
+	for (const chunk of sessionChunks) {
+		expect(chunk.value).toMatch(/^\d+\.\d+\./);
+		expect(Buffer.byteLength(chunk.value, 'utf8')).toBeLessThanOrEqual(3200);
+		const full = (await context.cookies()).find((c) => c.name === chunk.name);
+		expect(full?.value).toBe(chunk.value);
+		expect(full?.httpOnly).toBe(true);
+		expect((full?.sameSite ?? '').toLowerCase()).toBe('lax');
+	}
+	const sessionPayload = sessionCookiePayload(cookies);
+	expect(sessionPayload.startsWith('v2.')).toBe(true);
+	expect(hasSessionCookie(cookies)).toBe(true);
+	expect(cookies.find((c) => c.name === 'coding_session')).toBeUndefined();
 	expect(cookies.find((c) => c.name === 'coding_oidc')).toBeUndefined();
 	const idCookie = cookies.find((c) => c.name === 'coding_id');
 	expect(idCookie?.value.startsWith('v2.')).toBe(true);
@@ -136,7 +172,8 @@ test('an unauthenticated visit signs in through Keycloak and stores only an encr
 	const token = bearerToken(stats);
 	expect(token.split('.')).toHaveLength(3);
 	expect(stats.lastPayload?.tenant_id).toBe('0195f48b-d000-7000-8000-000000000099');
-	expect(session?.value).not.toContain(token);
+	expect(sessionPayload).not.toContain(token);
+	expect(sessionChunks.map((c) => c.value).join('')).not.toContain(token);
 	expect(idCookie?.value).not.toContain(token);
 
 	const leak = await page.evaluate(() => ({
@@ -177,7 +214,7 @@ test('a tampered OIDC state is rejected and lands on the login error page', asyn
 	await expect(page.getByText('Sign-in could not be completed. Please try again.')).toBeVisible();
 	await expect(page.getByRole('link', { name: 'Sign in with Keycloak' })).toBeVisible();
 	const cookies = await context.cookies();
-	expect(cookies.find((c) => c.name === 'coding_session')).toBeUndefined();
+	expect(hasSessionCookie(cookies)).toBe(false);
 	expect(cookies.find((c) => c.name === 'coding_oidc')).toBeUndefined();
 });
 
@@ -191,7 +228,7 @@ test('a denied Keycloak login shows the denied message without a session', async
 	await waitForHydration(page);
 	await expect(page).toHaveURL(/\/login\?error=keycloak_denied$/);
 	await expect(page.getByText('Sign-in was cancelled or denied by Keycloak.')).toBeVisible();
-	expect((await context.cookies()).find((c) => c.name === 'coding_session')).toBeUndefined();
+	expect(hasSessionCookie(await context.cookies())).toBe(false);
 });
 
 test('an expired access token is refreshed server-side and upstream receives a new bearer', async ({
@@ -206,8 +243,10 @@ test('an expired access token is refreshed server-side and upstream receives a n
 	const firstStub = await upstreamStats(request);
 	const firstToken = bearerToken(firstStub);
 	const firstKc = await kcStats(request);
-	const firstCookie = (await context.cookies()).find((c) => c.name === 'coding_session')?.value;
-	expect(firstCookie?.startsWith('v2.')).toBe(true);
+	const firstCookie = sessionChunkCookies(await context.cookies())
+		.map((c) => c.value)
+		.join('|');
+	expect(sessionCookiePayload(await context.cookies()).startsWith('v2.')).toBe(true);
 
 	// Let the short-lived access token expire, then load again: the server refreshes first.
 	await page.waitForTimeout(1300);
@@ -218,7 +257,10 @@ test('an expired access token is refreshed server-side and upstream receives a n
 	const secondStub = await upstreamStats(request);
 	const secondToken = bearerToken(secondStub);
 	const secondKc = await kcStats(request);
-	const secondCookie = (await context.cookies()).find((c) => c.name === 'coding_session')?.value;
+	const secondCookie = sessionChunkCookies(await context.cookies())
+		.map((c) => c.value)
+		.join('|');
+	expect(sessionCookiePayload(await context.cookies()).startsWith('v2.')).toBe(true);
 	expect(secondKc.refreshCount).toBeGreaterThan(firstKc.refreshCount);
 	expect(secondToken).not.toBe(firstToken);
 	expect(secondCookie).not.toBe(firstCookie);
@@ -251,7 +293,7 @@ test('refresh failure invalidates the session cookie and the proxy answers 401',
 		error: { code: 'unauthorized', message: 'Sign in to continue', retryable: false },
 	});
 	const cookies = await context.cookies();
-	expect(cookies.find((c) => c.name === 'coding_session')).toBeUndefined();
+	expect(hasSessionCookie(cookies)).toBe(false);
 	expect(cookies.find((c) => c.name === 'coding_id')).toBeUndefined();
 	const after = await kcStats(request);
 	expect(after.refreshFailures).toBeGreaterThan(before.refreshFailures);
@@ -280,7 +322,7 @@ test('an upstream 401 triggers one server-side refresh and a retry with the new 
 	expect(afterToken).not.toBe(beforeToken);
 	expect(afterStub.lastRejectedAuthorization).toBe(`Bearer ${beforeToken}`);
 	expect(afterKc.refreshCount).toBeGreaterThan(beforeKc.refreshCount);
-	expect((await context.cookies()).find((c) => c.name === 'coding_session')).toBeTruthy();
+	expect(hasSessionCookie(await context.cookies())).toBe(true);
 });
 
 test('402 and 403 licence denials show actionable messages and keep the session', async ({
@@ -298,7 +340,7 @@ test('402 and 403 licence denials show actionable messages and keep the session'
 	await expect(
 		page.getByText('Your Keycloak account has no active coding licence (tenant/app not entitled).'),
 	).toBeVisible();
-	expect((await context.cookies()).find((c) => c.name === 'coding_session')).toBeTruthy();
+	expect(hasSessionCookie(await context.cookies())).toBe(true);
 	await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
 
 	await upstreamControl(request, { licenceDenial: 'realm_owner_mismatch' });
@@ -306,7 +348,7 @@ test('402 and 403 licence denials show actionable messages and keep the session'
 	await waitForHydration(page);
 	await expect(page).toHaveURL(`${WEB}/jobs`);
 	await expect(page.getByText('Your account is not authorized for the coding app.')).toBeVisible();
-	expect((await context.cookies()).find((c) => c.name === 'coding_session')).toBeTruthy();
+	expect(hasSessionCookie(await context.cookies())).toBe(true);
 });
 
 test('sign out clears the local session and ends the Keycloak session', async ({
@@ -325,7 +367,7 @@ test('sign out clears the local session and ends the Keycloak session', async ({
 	await expect(page.getByRole('link', { name: 'Sign in with Keycloak' })).toBeVisible();
 
 	const cookies = await context.cookies();
-	expect(cookies.find((c) => c.name === 'coding_session')).toBeUndefined();
+	expect(hasSessionCookie(cookies)).toBe(false);
 	expect(cookies.find((c) => c.name === 'coding_id')).toBeUndefined();
 	expect(cookies.find((c) => c.name === 'coding_oidc')).toBeUndefined();
 	expect(cookies.find((c) => c.name === 'coding_logout')).toBeUndefined();
@@ -363,8 +405,10 @@ test('the access page keeps the licence-token MCP snippet and explains Keycloak 
 	expect(bodyText).toContain('not the MCP/API/CLI credential');
 	expect(bodyText).toContain('never shown by this console');
 	expect(await page.content()).not.toContain('eyJ');
-	const session = (await context.cookies()).find((c) => c.name === 'coding_session');
-	expect(session?.value.startsWith('v2.')).toBe(true);
+	const sessionChunkList = sessionChunkCookies(await context.cookies());
+	expect(sessionChunkList.length).toBeGreaterThanOrEqual(1);
+	expect(sessionChunkList.every((c) => Buffer.byteLength(c.value, 'utf8') <= 3200)).toBe(true);
+	expect(sessionCookiePayload(await context.cookies()).startsWith('v2.')).toBe(true);
 });
 
 test('an unauthenticated proxy request gets 401 and never reaches upstream', async ({ request }) => {
@@ -629,7 +673,7 @@ test('a licence denial on submit shows an actionable callout, keeps the draft an
 	await expect(page).toHaveURL(`${WEB}/jobs`);
 	await expect(page.getByTestId('uploaded-id')).toHaveText('src-0001');
 	await expect(page.getByRole('radio', { name: /Find duplicate code/ })).toBeChecked();
-	expect((await context.cookies()).find((c) => c.name === 'coding_session')).toBeTruthy();
+	expect(hasSessionCookie(await context.cookies())).toBe(true);
 	await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
 
 	const keyBefore = ((await page.getByTestId('idempotency-key').textContent()) ?? '').trim();

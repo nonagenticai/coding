@@ -17,14 +17,16 @@ import {
 } from '../../src/lib/session';
 import { authorizeUrl } from '../../src/lib/server/oidc';
 import {
+	MAX_CHUNK_BYTES,
 	getIdToken,
+	getSession,
 	openLogoutMarker,
 	openOidcState,
-	openSession,
 	sealIdToken,
 	sealLogoutMarker,
 	sealOidcState,
 	sealSession,
+	splitSessionCookie,
 	type CookieJar,
 } from '../../src/lib/server/session';
 
@@ -41,12 +43,38 @@ function makeJar(initial: Record<string, string> = {}) {
 	const del = vi.fn((name: string) => {
 		store.delete(name);
 	});
+	const getAll = vi.fn(() => [...store.entries()].map(([name, value]) => ({ name, value })));
 	const jar: CookieJar = {
 		get: (name: string) => store.get(name),
 		set,
 		delete: del,
+		getAll,
 	} as unknown as CookieJar;
 	return { jar, store, set, delete: del };
+}
+
+/** Seed a cookie jar with the ordered chunk cookies for a sealed session envelope. */
+function seedSession(sealed: string): Record<string, string> {
+	return Object.fromEntries(splitSessionCookie(sealed).map((c) => [c.name, c.value]));
+}
+
+function sessionChunkKeys(store: Map<string, string>): string[] {
+	return [...store.keys()].filter((name) => /^coding_s\d+$/.test(name)).sort();
+}
+
+function expectNoSession(store: Map<string, string>) {
+	expect(sessionChunkKeys(store)).toEqual([]);
+	expect(store.has(SESSION_COOKIE)).toBe(false);
+}
+
+function largeSessionInput(now: number) {
+	return {
+		access_token: 'a'.repeat(3000),
+		refresh_token: 'r'.repeat(3000),
+		exp: now + 300_000,
+		refresh_exp: now + 1800_000,
+		user: { sub: 'u1' },
+	};
 }
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -222,7 +250,7 @@ describe('/login', () => {
 			refresh_exp: now + 1800_000,
 			user: { sub: 'u1' },
 		});
-		const { jar } = makeJar({ [SESSION_COOKIE]: cookie });
+		const { jar } = makeJar(seedSession(cookie));
 		const out = await invoke(loginLoad, {
 			cookies: jar,
 			url: new URL('https://coding.nonagentic.ai/login?next=%2Fjobs'),
@@ -266,10 +294,14 @@ describe('/auth/callback', () => {
 		expect(tokenBody?.get('client_id')).toBe('coding-web');
 		expect(tokenBody?.get('client_secret')).toBe('test-keycloak-client-secret-at-least-32-chars');
 
-		const sessionCookie = store.get(SESSION_COOKIE);
-		expect(sessionCookie?.startsWith('v2.')).toBe(true);
-		expect(sessionCookie).not.toContain('kc-access-token');
-		const session = openSession(sessionCookie);
+		expect(store.has(SESSION_COOKIE)).toBe(false);
+		const chunkNames = sessionChunkKeys(store);
+		expect(chunkNames.length).toBeGreaterThanOrEqual(1);
+		const sessionChunk = store.get(chunkNames[0]!);
+		expect(sessionChunk).toMatch(/^\d+\.\d+\.v2\./);
+		expect(sessionChunk).not.toContain('kc-access-token');
+		const session = getSession(jar);
+		expect(session).toBeTruthy();
 		expect(session?.access_token).toBe('kc-access-token');
 		expect(session?.refresh_token).toBe('kc-refresh-token');
 		expect(session?.user).toEqual({
@@ -280,6 +312,44 @@ describe('/auth/callback', () => {
 		expect(session?.refresh_exp).toBeGreaterThan(Date.now());
 		expect(store.has(OIDC_COOKIE)).toBe(false);
 		expect(getIdToken(jar)).toBe(stub.idToken);
+	});
+
+	it('stores a >3800-byte Keycloak token pair across multiple valid-size chunk cookies', async () => {
+		const tx = await validTransaction();
+		const { jar, store } = makeJar({ [OIDC_COOKIE]: sealOidcState(tx) });
+		const access = 'a'.repeat(3000);
+		const refresh = 'r'.repeat(3000);
+		await stubOidcFetch({
+			nonce: tx.nonce,
+			tokenBody: {
+				access_token: access,
+				refresh_token: refresh,
+				id_token: await signIdToken(tx.nonce),
+				expires_in: 300,
+				refresh_expires_in: 1800,
+			},
+		});
+		const out = await invoke(callbackGet, {
+			cookies: jar,
+			url: new URL(`${ORIGIN}/auth/callback?code=c&state=${tx.state}`),
+		});
+		expect(out).toEqual({ kind: 'redirect', status: 303, location: '/jobs?kind=lint' });
+		expect(store.has(SESSION_COOKIE)).toBe(false);
+		const chunkNames = sessionChunkKeys(store);
+		expect(chunkNames.length).toBeGreaterThan(1);
+		expect(chunkNames).toEqual(chunkNames.map((_, i) => `coding_s${i}`));
+		for (const name of chunkNames) {
+			const value = store.get(name) ?? '';
+			expect(value).toMatch(/^\d+\.\d+\./);
+			expect(Buffer.byteLength(value, 'utf8')).toBeLessThanOrEqual(MAX_CHUNK_BYTES);
+			expect(Buffer.byteLength(name) + Buffer.byteLength(value)).toBeLessThan(4096);
+			expect(value).not.toContain(access);
+			expect(value).not.toContain(refresh);
+		}
+		const session = getSession(jar);
+		expect(session?.access_token).toBe(access);
+		expect(session?.refresh_token).toBe(refresh);
+		expect(store.has(OIDC_COOKIE)).toBe(false);
 	});
 
 	it('rejects a missing or tampered state cookie without creating a session', async () => {
@@ -304,7 +374,7 @@ describe('/auth/callback', () => {
 			status: 303,
 			location: '/login?error=auth_failed',
 		});
-		expect(store.has(SESSION_COOKIE)).toBe(false);
+		expectNoSession(store);
 		expect(store.has(OIDC_COOKIE)).toBe(false);
 	});
 
@@ -320,7 +390,7 @@ describe('/auth/callback', () => {
 			status: 303,
 			location: '/login?error=keycloak_denied',
 		});
-		expect(store.has(SESSION_COOKIE)).toBe(false);
+		expectNoSession(store);
 		expect(store.has(OIDC_COOKIE)).toBe(false);
 	});
 
@@ -336,7 +406,7 @@ describe('/auth/callback', () => {
 			status: 303,
 			location: '/login?error=auth_failed',
 		});
-		expect(noCode.store.has(SESSION_COOKIE)).toBe(false);
+		expectNoSession(noCode.store);
 
 		const { jar, store } = makeJar({ [OIDC_COOKIE]: sealOidcState(tx) });
 		vi.stubGlobal(
@@ -352,7 +422,7 @@ describe('/auth/callback', () => {
 			status: 303,
 			location: '/login?error=auth_failed',
 		});
-		expect(store.has(SESSION_COOKIE)).toBe(false);
+		expectNoSession(store);
 		expect(store.has(OIDC_COOKIE)).toBe(false);
 	});
 
@@ -370,7 +440,7 @@ describe('/auth/callback', () => {
 			status: 303,
 			location: '/login?error=auth_failed',
 		});
-		expect(store.has(SESSION_COOKIE)).toBe(false);
+		expectNoSession(store);
 		expect(log).toHaveBeenCalled();
 		expect(JSON.stringify(log.mock.calls)).not.toContain('kc-access-token');
 		expect(JSON.stringify(log.mock.calls)).not.toContain('eyJ');
@@ -379,7 +449,8 @@ describe('/auth/callback', () => {
 	it('fails loudly with only the byte count when the sealed session exceeds the cookie cap', async () => {
 		const tx = await validTransaction();
 		const { jar, store } = makeJar({ [OIDC_COOKIE]: sealOidcState(tx) });
-		const huge = 'x'.repeat(4000);
+		// 8192-char non-ASCII tokens pass token validation but exceed the 24 KiB session cap.
+		const huge = 'é'.repeat(8192);
 		await stubOidcFetch({
 			nonce: tx.nonce,
 			tokenBody: {
@@ -399,24 +470,30 @@ describe('/auth/callback', () => {
 			status: 303,
 			location: '/login?error=auth_failed',
 		});
-		expect(store.has(SESSION_COOKIE)).toBe(false);
+		expectNoSession(store);
 		expect(store.has(OIDC_COOKIE)).toBe(false);
 		const logged = log.mock.calls.map((c) => c.join(' ')).join('\n');
 		expect(logged).toMatch(/session cookie too large: \d+ bytes/);
 		expect(logged).not.toContain(huge);
+		expect(logged).not.toContain('é'.repeat(100));
 	});
 });
 
 describe('/logout and /auth/logout', () => {
 	it('POST /logout (same origin) clears cookies and returns an end-session interstitial', async () => {
 		const idToken = 'id-token-for-hint';
+		const now = Date.now();
+		const sealed = sealSession(largeSessionInput(now));
+		const chunks = splitSessionCookie(sealed);
+		expect(chunks.length).toBeGreaterThan(1);
 		const {
 			jar,
 			store,
 			delete: del,
 		} = makeJar({
-			[SESSION_COOKIE]: 'x',
-			[ID_COOKIE]: sealIdToken(idToken, Date.now()),
+			...seedSession(sealed),
+			[SESSION_COOKIE]: 'legacy',
+			[ID_COOKIE]: sealIdToken(idToken, now),
 		});
 		const request = new Request(`${ORIGIN}/logout`, {
 			method: 'POST',
@@ -442,6 +519,9 @@ describe('/logout and /auth/logout', () => {
 		expect(url.searchParams.get('post_logout_redirect_uri')).toBe(`${ORIGIN}/login`);
 		expect(url.searchParams.get('id_token_hint')).toBe(idToken);
 		expect(html).toContain('Continue to sign out');
+		for (const chunk of chunks) {
+			expect(del).toHaveBeenCalledWith(chunk.name, expect.objectContaining({ path: '/' }));
+		}
 		expect(del).toHaveBeenCalledWith(SESSION_COOKIE, expect.objectContaining({ path: '/' }));
 		expect(del).toHaveBeenCalledWith(ID_COOKIE, expect.objectContaining({ path: '/' }));
 		expect(del).toHaveBeenCalledWith(OIDC_COOKIE, expect.objectContaining({ path: '/' }));
@@ -472,7 +552,17 @@ describe('/logout and /auth/logout', () => {
 	it('GET /auth/logout 303s to Keycloak end-session with id_token_hint when available', async () => {
 		const now = Date.now();
 		const idToken = 'id-token-for-hint';
-		const { jar, store, delete: del } = makeJar({ [ID_COOKIE]: sealIdToken(idToken, now) });
+		const sealed = sealSession(largeSessionInput(now));
+		const chunks = splitSessionCookie(sealed);
+		expect(chunks.length).toBeGreaterThan(1);
+		const {
+			jar,
+			store,
+			delete: del,
+		} = makeJar({
+			...seedSession(sealed),
+			[ID_COOKIE]: sealIdToken(idToken, now),
+		});
 		const out = await invoke(authLogoutGet, { cookies: jar });
 		expect(out.kind).toBe('redirect');
 		if (out.kind !== 'redirect') return;
@@ -484,7 +574,9 @@ describe('/logout and /auth/logout', () => {
 		expect(url.searchParams.get('id_token_hint')).toBe(idToken);
 		expect(openLogoutMarker(store.get(LOGOUT_COOKIE))).toBe(true);
 		expect(del).toHaveBeenCalledWith(ID_COOKIE, expect.objectContaining({ path: '/' }));
-		expect(del).toHaveBeenCalledWith(SESSION_COOKIE, expect.objectContaining({ path: '/' }));
+		for (const chunk of chunks) {
+			expect(del).toHaveBeenCalledWith(chunk.name, expect.objectContaining({ path: '/' }));
+		}
 	});
 
 	it('GET /auth/logout omits id_token_hint when no id cookie is present', async () => {
@@ -522,7 +614,7 @@ describe('/healthz and layout', () => {
 			refresh_exp: now + 1800_000,
 			user: { sub: 'u1', name: 'Ada Lovelace', email: 'ada@example.com' },
 		});
-		const { jar } = makeJar({ [SESSION_COOKIE]: cookie });
+		const { jar } = makeJar(seedSession(cookie));
 		const signedIn = await invoke(layoutLoad, { cookies: jar });
 		expect(signedIn).toEqual({
 			kind: 'result',
@@ -532,15 +624,17 @@ describe('/healthz and layout', () => {
 			},
 		});
 		const anonymous = await invoke(layoutLoad, {
-			cookies: makeJar({
-				[SESSION_COOKIE]: sealSession({
-					access_token: 'a',
-					refresh_token: 'r',
-					exp: now + 300_000,
-					refresh_exp: now + 1800_000,
-					user: { sub: 'only-sub' },
-				}),
-			}).jar,
+			cookies: makeJar(
+				seedSession(
+					sealSession({
+						access_token: 'a',
+						refresh_token: 'r',
+						exp: now + 300_000,
+						refresh_exp: now + 1800_000,
+						user: { sub: 'only-sub' },
+					}),
+				),
+			).jar,
 		});
 		expect(anonymous).toEqual({
 			kind: 'result',

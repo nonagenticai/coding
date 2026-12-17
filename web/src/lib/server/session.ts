@@ -3,7 +3,13 @@
 // Everything sealed here uses AES-256-GCM via node:crypto with an HKDF-SHA256 key derived
 // from SESSION_SECRET (salt `coding-web`). The envelope is versioned (`v2.`) and authenticated
 // with a per-purpose AAD, so v1 licence-token cookies and cross-purpose cookie reuse are
-// rejected. Sealed cookies are byte-capped (~3800 bytes) to stay under the browser 4 KiB limit.
+// rejected.
+//
+// The session envelope (Keycloak access+refresh tokens) can exceed the browser's 4 KiB
+// single-cookie limit, so it is split across ordered `coding_s0`, `coding_s1`, … cookies.
+// Each chunk value is `index.total.data` (all ASCII, cookie-safe) and stays under
+// MAX_CHUNK_BYTES; the whole sealed envelope is capped at MAX_SESSION_BYTES. Single-value
+// cookies (OIDC state, id token, logout marker) keep the ~3800 byte cap.
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 import { error, redirect, type Cookies } from '@sveltejs/kit';
 import { SESSION_SECRET } from '$app/env/private';
@@ -11,10 +17,13 @@ import {
 	ID_COOKIE,
 	LOGOUT_COOKIE,
 	LOGOUT_MARKER_TTL_SECONDS,
+	MAX_SESSION_CHUNKS,
 	OIDC_COOKIE,
 	OIDC_TTL_SECONDS,
 	SESSION_COOKIE,
+	SESSION_COOKIE_PREFIX,
 	SESSION_TTL_SECONDS,
+	sessionChunkCookieName,
 } from '$lib/session';
 import { safeNext } from '$lib/helpers';
 import { isSecureOrigin } from './origin';
@@ -34,6 +43,13 @@ const MAX_TOKEN_LENGTH = 8192;
 const MAX_USER_FIELD = 512;
 
 export const MAX_SEALED_BYTES = 3800;
+// Chunked session bounds. Each cookie value is capped at 3200 bytes (well under the 4096-byte
+// browser cookie limit, name included); the reassembled sealed envelope is capped at 24 KiB.
+export const MAX_CHUNK_BYTES = 3200;
+export const MAX_SESSION_BYTES = 24 * 1024;
+// "${index}.${total}." header: 4 bytes while both are single digits (index <= 7, total <= 8).
+const CHUNK_HEADER_BYTES = 4;
+const CHUNK_DATA_BYTES = MAX_CHUNK_BYTES - CHUNK_HEADER_BYTES;
 export const REFRESH_SKEW_MS = 60_000;
 
 export type CookieJar = Pick<Cookies, 'get' | 'set' | 'delete'>;
@@ -204,27 +220,132 @@ function parseSessionPayload(raw: unknown): SessionPayload | null {
 }
 
 export function sealSession(input: SessionInput): string {
-	return sealEnvelope(KEY, SESSION_AAD, buildPayload(input));
+	return sealEnvelope(KEY, SESSION_AAD, buildPayload(input), MAX_SESSION_BYTES);
 }
 
 /**
- * Open the session cookie. The access token `exp` may already be in the past: that is what
- * server-side refresh is for. A session whose optional refresh-token expiry has passed is
+ * Open a sealed session envelope. The access token `exp` may already be in the past: that is
+ * what server-side refresh is for. A session whose optional refresh-token expiry has passed is
  * rejected outright.
  */
 export function openSession(
 	cookie: string | null | undefined,
 	now: number = Date.now(),
 ): SessionPayload | null {
-	const raw = openEnvelope<unknown>(KEY, SESSION_AAD, cookie);
+	const raw = openEnvelope<unknown>(KEY, SESSION_AAD, cookie, MAX_SESSION_BYTES);
 	const payload = parseSessionPayload(raw);
 	if (!payload) return null;
 	if (payload.refresh_exp !== undefined && payload.refresh_exp <= now) return null;
 	return payload;
 }
 
-export function getSession(cookies: Pick<Cookies, 'get'>, now: number = Date.now()): SessionPayload | null {
-	return openSession(cookies.get(SESSION_COOKIE), now);
+export interface SessionChunk {
+	name: string;
+	value: string;
+}
+
+/**
+ * Split a sealed session envelope into ordered cookie chunks. Each value is
+ * `index.total.data` so a chunk cannot be moved to another slot or duplicated under another
+ * name without failing validation. The sealed envelope is always ASCII (base64url + dots).
+ */
+export function splitSessionCookie(sealed: string): SessionChunk[] {
+	const bytes = Buffer.byteLength(sealed, 'utf8');
+	if (bytes === 0) throw new Error('empty session cookie');
+	if (bytes > MAX_SESSION_BYTES) throw new SealedSizeError(bytes, MAX_SESSION_BYTES);
+	const buf = Buffer.from(sealed, 'utf8');
+	const total = Math.ceil(bytes / CHUNK_DATA_BYTES);
+	if (total > MAX_SESSION_CHUNKS) throw new SealedSizeError(bytes, MAX_SESSION_BYTES);
+	const chunks: SessionChunk[] = [];
+	for (let index = 0; index < total; index++) {
+		const start = index * CHUNK_DATA_BYTES;
+		const data = buf.subarray(start, Math.min(start + CHUNK_DATA_BYTES, bytes)).toString('utf8');
+		const value = `${index}.${total}.${data}`;
+		if (Buffer.byteLength(value, 'utf8') > MAX_CHUNK_BYTES) {
+			throw new SealedSizeError(bytes, MAX_SESSION_BYTES);
+		}
+		chunks.push({ name: sessionChunkCookieName(index), value });
+	}
+	return chunks;
+}
+
+interface ParsedSessionChunk {
+	total: number;
+	data: string;
+}
+
+function parseSessionChunk(nameIndex: number, raw: string): ParsedSessionChunk | null {
+	if (typeof raw !== 'string' || raw.length === 0) return null;
+	if (Buffer.byteLength(raw, 'utf8') > MAX_CHUNK_BYTES) return null;
+	const firstDot = raw.indexOf('.');
+	if (firstDot <= 0) return null;
+	const secondDot = raw.indexOf('.', firstDot + 1);
+	if (secondDot <= firstDot + 1) return null;
+	const indexPart = raw.slice(0, firstDot);
+	const totalPart = raw.slice(firstDot + 1, secondDot);
+	if (!/^(?:0|[1-9]\d?)$/.test(indexPart) || !/^[1-9]\d?$/.test(totalPart)) return null;
+	const index = Number(indexPart);
+	const total = Number(totalPart);
+	// The embedded index must match the cookie slot: moving a chunk to another name is a
+	// reorder/duplicate and is rejected before any decryption is attempted.
+	if (index !== nameIndex) return null;
+	if (total < 1 || total > MAX_SESSION_CHUNKS || index >= total) return null;
+	const data = raw.slice(secondDot + 1);
+	if (data.length === 0) return null;
+	return { total, data };
+}
+
+type SessionCookieReader = Pick<Cookies, 'get'> & {
+	getAll?: () => Array<{ name: string; value: string }>;
+};
+
+function hasDuplicateSessionChunks(cookies: SessionCookieReader): boolean {
+	if (typeof cookies.getAll !== 'function') return false;
+	const seen = new Set<string>();
+	for (const entry of cookies.getAll()) {
+		if (!entry || typeof entry.name !== 'string') continue;
+		if (!entry.name.startsWith(SESSION_COOKIE_PREFIX)) continue;
+		const suffix = entry.name.slice(SESSION_COOKIE_PREFIX.length);
+		if (!/^\d+$/.test(suffix)) continue;
+		if (seen.has(entry.name)) return true;
+		seen.add(entry.name);
+	}
+	return false;
+}
+
+/**
+ * Reassemble the sealed session envelope from `coding_s0`, `coding_s1`, … cookies.
+ * Returns null when chunks are missing, non-contiguous, duplicated, stale, oversized or
+ * tampered; the caller still has to authenticate the envelope with openSession().
+ */
+export function joinSessionCookie(cookies: SessionCookieReader): string | null {
+	if (hasDuplicateSessionChunks(cookies)) return null;
+	let total: number | null = null;
+	const parts: string[] = [];
+	for (let index = 0; index < MAX_SESSION_CHUNKS; index++) {
+		const raw = cookies.get(sessionChunkCookieName(index));
+		if (raw === undefined) continue;
+		const parsed = parseSessionChunk(index, raw);
+		if (!parsed) return null;
+		if (total === null) {
+			// Chunks must start at index 0; a stray `coding_sN` without `coding_s0` is rejected.
+			if (index !== 0) return null;
+			total = parsed.total;
+		} else if (parsed.total !== total) {
+			return null;
+		}
+		// No chunk may exist past the declared chunk count (stale chunk from an older session).
+		if (index >= total) return null;
+		parts.push(parsed.data);
+	}
+	if (total === null || parts.length !== total) return null;
+	const sealed = parts.join('');
+	if (Buffer.byteLength(sealed, 'utf8') > MAX_SESSION_BYTES) return null;
+	return sealed;
+}
+
+export function getSession(cookies: SessionCookieReader, now: number = Date.now()): SessionPayload | null {
+	return openSession(joinSessionCookie(cookies), now);
 }
 
 export function sessionCookieOptions() {
@@ -237,13 +358,30 @@ export function sessionCookieOptions() {
 	};
 }
 
-export function setSessionCookie(cookies: Pick<Cookies, 'set'>, input: SessionInput): void {
-	cookies.set(SESSION_COOKIE, sealSession(input), sessionCookieOptions());
+export function setSessionCookie(
+	cookies: Pick<Cookies, 'get' | 'set' | 'delete'>,
+	input: SessionInput,
+): void {
+	// Seal and split before touching the jar: an oversized payload leaves cookies unchanged.
+	const chunks = splitSessionCookie(sealSession(input));
+	const options = sessionCookieOptions();
+	const { maxAge: _maxAge, ...deleteOptions } = options;
+	for (const chunk of chunks) cookies.set(chunk.name, chunk.value, options);
+	// Remove chunks left over from a longer previous session and the legacy single cookie.
+	for (let index = chunks.length; index < MAX_SESSION_CHUNKS; index++) {
+		const name = sessionChunkCookieName(index);
+		if (cookies.get(name) !== undefined) cookies.delete(name, deleteOptions);
+	}
+	if (cookies.get(SESSION_COOKIE) !== undefined) cookies.delete(SESSION_COOKIE, deleteOptions);
 }
 
-export function clearSessionCookie(cookies: Pick<Cookies, 'delete'>): void {
+export function clearSessionCookie(cookies: Pick<Cookies, 'get' | 'delete'>): void {
 	const { maxAge: _maxAge, ...opts } = sessionCookieOptions();
-	cookies.delete(SESSION_COOKIE, opts);
+	for (let index = 0; index < MAX_SESSION_CHUNKS; index++) {
+		const name = sessionChunkCookieName(index);
+		if (cookies.get(name) !== undefined) cookies.delete(name, opts);
+	}
+	if (cookies.get(SESSION_COOKIE) !== undefined) cookies.delete(SESSION_COOKIE, opts);
 }
 
 // ── OIDC transaction cookie (`coding_oidc`) ────────────────────────────────────────────────
