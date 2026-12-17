@@ -2,7 +2,7 @@ import { error, fail } from '@sveltejs/kit';
 import { requireSession } from '$lib/server/session';
 import { pageUpstream } from '$lib/server/proxy';
 import { apiErrorFrom } from '$lib/api/errors';
-import type { Job, JobEvent, JobEventsPage } from '$lib/api/types';
+import type { Capabilities, Job, JobEvent, JobEventsPage } from '$lib/api/types';
 import type { Actions, PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ params, cookies, url, depends }) => {
@@ -10,9 +10,10 @@ export const load: PageServerLoad = async ({ params, cookies, url, depends }) =>
 	await requireSession(cookies, url);
 	const encoded = encodeURIComponent(params.id);
 
-	const [jobRes, eventsRes] = await Promise.all([
+	const [jobRes, eventsRes, capsRes] = await Promise.all([
 		pageUpstream<Job>(cookies, url, `/api/jobs/${encoded}`, {}),
 		pageUpstream<JobEventsPage>(cookies, url, `/api/jobs/${encoded}/events?after=0`, {}),
+		pageUpstream<Capabilities>(cookies, url, '/api/capabilities', {}),
 	]);
 
 	if (jobRes.status === 404) throw error(404, 'Job not found');
@@ -27,6 +28,7 @@ export const load: PageServerLoad = async ({ params, cookies, url, depends }) =>
 		events,
 		next,
 		eventsError: eventsRes.ok ? null : apiErrorFrom(eventsRes.status, eventsRes.data).message,
+		capabilities: capsRes.ok && capsRes.data ? capsRes.data : null,
 	};
 };
 

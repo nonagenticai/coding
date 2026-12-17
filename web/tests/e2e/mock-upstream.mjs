@@ -4,6 +4,7 @@
 // Test controls: POST /__control { reset, force401Times, licenceDenial }; GET /__stats.
 import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import http from 'node:http';
+import { gunzipSync } from 'node:zlib';
 
 const PORT = Number(process.env.PORT || 3411);
 const KEYCLOAK_URL = (process.env.KEYCLOAK_URL || 'http://127.0.0.1:3412').replace(/\/+$/, '');
@@ -26,6 +27,12 @@ let authFailures = 0;
 let lastAuthorization = null;
 let lastRejectedAuthorization = null;
 let lastPayload = null;
+/** @type {any} */
+let lastJobPayload = null;
+/** @type {any[]} */
+let jobPayloads = [];
+/** @type {any[]} */
+let sourceUploads = [];
 /** @type {string[]} */
 let authorizationHistory = [];
 let force401Times = 0;
@@ -45,6 +52,9 @@ function resetAll() {
 	lastAuthorization = null;
 	lastRejectedAuthorization = null;
 	lastPayload = null;
+	lastJobPayload = null;
+	jobPayloads = [];
+	sourceUploads = [];
 	authorizationHistory = [];
 	force401Times = 0;
 	licenceDenial = null;
@@ -59,6 +69,9 @@ function stats() {
 		lastRejectedAuthorization,
 		authorizationHistory,
 		lastPayload,
+		lastJobPayload,
+		jobPayloads,
+		sourceUploads,
 		force401Times,
 		licenceDenial,
 		jobCount: jobs.size,
@@ -235,21 +248,212 @@ function createJob(kind, input) {
 	return job;
 }
 
+const DUPLICATION_REPORT = {
+	files: 12,
+	loc: 1840,
+	clusters: 3,
+	duplicated_lines: 96,
+	truncated: false,
+	items: [
+		{
+			kind: 'exact',
+			language: 'Rust',
+			tokens: 48,
+			lines: 22,
+			similarity: 10000,
+			locations: [
+				{ path: 'src/billing/charge.rs', start_line: 12, end_line: 33, symbol: 'charge_invoice' },
+				{ path: 'src/legacy/charge.rs', start_line: 40, end_line: 61, symbol: 'charge_invoice_v1' },
+			],
+		},
+		{
+			kind: 'near',
+			language: 'Rust',
+			tokens: 64,
+			lines: 30,
+			similarity: 7500,
+			locations: [
+				{ path: 'src/api/handler.rs', start_line: 100, end_line: 129, symbol: 'handle_request' },
+				{ path: 'src/api/legacy_handler.rs', start_line: 15, end_line: 44 },
+			],
+		},
+	],
+};
+
+function clone(value) {
+	return JSON.parse(JSON.stringify(value));
+}
+
+function buildAnalyzeResult(input) {
+	const requested = Array.isArray(input?.analyze?.families) ? input.analyze.families : [];
+	const families = [];
+	if (requested.length === 0 || requested.includes('duplication')) {
+		families.push({
+			family: 'duplication',
+			status: 'ran',
+			duration_ms: 42,
+			duplication: clone(DUPLICATION_REPORT),
+		});
+	}
+	for (const name of requested) {
+		if (name === 'duplication') continue;
+		if (name === 'quality' || name === 'hunts') {
+			families.push({
+				family: name,
+				status: 'unsupported',
+				reason: `no ${name} tool is available for html trees in the mock`,
+				duration_ms: 2,
+			});
+		} else if (name === 'structure') {
+			families.push({
+				family: 'structure',
+				status: 'ran',
+				duration_ms: 5,
+				structure: {
+					files: 12,
+					symbols: 40,
+					loc: 1840,
+					languages: { Rust: 12 },
+					truncated: false,
+				},
+			});
+		} else {
+			families.push({ family: name, status: 'ran', duration_ms: 5 });
+		}
+	}
+	if (requested.length === 0) {
+		families.push({
+			family: 'quality',
+			status: 'unsupported',
+			reason: 'no quality linter is available for html trees',
+			duration_ms: 2,
+		});
+	}
+	const checks = families.map((family) => ({
+		name: `analysis:${family.family}`,
+		status: family.status === 'ran' ? 'passed' : family.status === 'failed' ? 'failed' : 'unavailable',
+		duration_ms: family.duration_ms,
+		...(family.reason ? { reason: family.reason } : {}),
+	}));
+	return {
+		status: 'succeeded',
+		summary: 'analysis completed',
+		checks,
+		analysis: [{ ecosystem: 'rust', families }],
+		log: { truncated: false },
+	};
+}
+
+function buildScanResult() {
+	return {
+		status: 'succeeded',
+		summary: 'scan completed',
+		checks: [
+			{
+				name: 'scan:secret',
+				status: 'passed',
+				duration_ms: 12,
+				findings: {
+					count: 1,
+					truncated: false,
+					items: [
+						{
+							id: 'secret.aws-access-key',
+							title: 'AWS access key committed',
+							severity: 'high',
+							path: 'src/config.ts',
+							line: 4,
+						},
+					],
+				},
+			},
+			{
+				name: 'scan:dependencies',
+				status: 'passed',
+				duration_ms: 20,
+				findings: { count: 0, truncated: false, items: [] },
+			},
+		],
+		log: { truncated: false },
+	};
+}
+
+function finishJob(job, result) {
+	const now = new Date().toISOString();
+	job.status = 'succeeded';
+	job.timings = { ...job.timings, finished_at: now, duration_ms: 42 };
+	job.result = result;
+	const list = events.get(job.id) ?? [];
+	const seq = (list[list.length - 1]?.seq ?? 0) + 1;
+	list.push({ seq, kind: 'finished', at: now, payload: { status: 'succeeded' } });
+	events.set(job.id, list);
+	return job;
+}
+
+function countTarEntries(buf) {
+	try {
+		const tar = gunzipSync(buf);
+		let offset = 0;
+		let count = 0;
+		while (offset + 512 <= tar.length) {
+			const block = tar.subarray(offset, offset + 512);
+			if (block.every((byte) => byte === 0)) break;
+			const sizeText = block.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim();
+			const size = Number.parseInt(sizeText || '0', 8) || 0;
+			const type = String.fromCharCode(block[156] || 0x30);
+			if (type === '0' || type === '\0') count += 1;
+			offset += 512 + Math.ceil(size / 512) * 512;
+		}
+		return count;
+	} catch {
+		return 1;
+	}
+}
+
+const PARSED_ECOSYSTEMS = ['rust', 'python', 'javascript', 'typescript', 'go', 'c', 'java', 'csharp'];
+const INVENTORY_ECOSYSTEMS = ['rust', 'python', 'javascript', 'typescript', 'go', 'java', 'csharp'];
+const ALL_PROFILES = ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'];
+const BUILD_PROFILES = ['rust', 'js', 'go', 'c', 'java', 'csharp'];
+const SOURCE_KINDS = ['inline', 'upload', 'workspace', 'git'];
+
 const CAPABILITIES = {
 	service: 'coding',
 	profiles: [
-		{ name: 'rust', markers: ['Cargo.toml'], job_kinds: ['lint', 'test', 'build'], tools: ['cargo'] },
-		{ name: 'javascript', markers: ['package.json'], job_kinds: ['lint', 'test'], tools: ['node'] },
+		{
+			name: 'rust',
+			markers: ['Cargo.toml'],
+			job_kinds: ['test', 'lint', 'build', 'check'],
+			tools: ['cargo'],
+		},
+		{ name: 'js', markers: ['package.json'], job_kinds: ['test', 'lint', 'build', 'check'], tools: ['node'] },
 	],
 	job_kinds: [
-		{ name: 'lint', execution: 'pod' },
 		{ name: 'test', execution: 'pod' },
+		{ name: 'lint', execution: 'pod' },
 		{ name: 'build', execution: 'pod' },
-		{ name: 'scan', execution: 'worker' },
+		{ name: 'check', execution: 'pod' },
+		{
+			name: 'analyze',
+			execution: 'pod',
+			title: 'Static analysis',
+			description:
+				'Run static-analysis families over a source tree: structure, complexity, duplication, dependency inventory, quality linters and security hunts.',
+			source_kinds: SOURCE_KINDS,
+			requires_source: true,
+		},
+		{
+			name: 'scan',
+			execution: 'pod',
+			title: 'Security & dependency scan',
+			description:
+				'Scan a source tree for committed secrets, vulnerable dependencies and infrastructure-as-code misconfiguration.',
+			source_kinds: SOURCE_KINDS,
+			requires_source: true,
+		},
 	],
 	unsupported_kinds: ['mutate'],
 	runner_capabilities: {
-		profiles: ['rust', 'javascript'],
+		profiles: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
 		multi_source: true,
 		nextest: true,
 		scan: true,
@@ -263,6 +467,272 @@ const CAPABILITIES = {
 		command: false,
 	},
 	schemas: [],
+	analyze_families: [
+		{
+			name: 'structure',
+			description: 'Files, symbols and lines of code from the tree-sitter outline of the tree.',
+			result_key: 'structure',
+			supported_ecosystems: PARSED_ECOSYSTEMS,
+			thresholds: [],
+			caps: [
+				{
+					name: 'max_files',
+					value: 1000,
+					unit: 'files',
+					description: 'Maximum source files read from one tree.',
+				},
+				{
+					name: 'max_file_bytes',
+					value: 524288,
+					unit: 'bytes',
+					description: 'Maximum size of one source file read (512 KiB).',
+				},
+				{
+					name: 'max_languages',
+					value: 32,
+					unit: 'languages',
+					description: 'Maximum distinct languages named in the summary.',
+				},
+			],
+		},
+		{
+			name: 'complexity',
+			description: 'Per-function cyclomatic complexity and line span, highest complexity first.',
+			result_key: 'complexity',
+			supported_ecosystems: PARSED_ECOSYSTEMS,
+			thresholds: [],
+			caps: [
+				{
+					name: 'max_files',
+					value: 1000,
+					unit: 'files',
+					description: 'Maximum source files read from one tree.',
+				},
+				{
+					name: 'max_file_bytes',
+					value: 524288,
+					unit: 'bytes',
+					description: 'Maximum size of one source file read (512 KiB).',
+				},
+				{
+					name: 'max_functions',
+					value: 2000,
+					unit: 'functions',
+					description: 'Maximum functions analyzed before the report is marked truncated.',
+				},
+				{
+					name: 'top_functions',
+					value: 20,
+					unit: 'functions',
+					description: 'Maximum highest-complexity functions returned in the report.',
+				},
+			],
+		},
+		{
+			name: 'duplication',
+			description:
+				'Deterministic exact, normalized and near duplicate code clusters across functions, methods and files.',
+			result_key: 'duplication',
+			supported_ecosystems: PARSED_ECOSYSTEMS,
+			thresholds: [
+				{
+					name: 'min_unit_tokens',
+					value: 10,
+					unit: 'tokens',
+					description: 'Minimum normalized tokens for a function or file unit to be compared.',
+				},
+				{
+					name: 'min_near_shared',
+					value: 2,
+					unit: 'shingles',
+					description: 'Minimum shared winnowed shingles for a near-duplicate candidate pair.',
+				},
+				{
+					name: 'shingle_tokens',
+					value: 4,
+					unit: 'tokens',
+					description: 'Token width of each fingerprint shingle.',
+				},
+				{
+					name: 'winnow_window',
+					value: 4,
+					unit: 'shingles',
+					description: "Winnowing window over each unit's shingle sequence.",
+				},
+				{
+					name: 'near_similarity_bp',
+					value: 5000,
+					unit: 'basis_points',
+					description: 'Minimum full shingle-set Jaccard similarity for a near cluster (50%).',
+				},
+			],
+			caps: [
+				{
+					name: 'max_files',
+					value: 1000,
+					unit: 'files',
+					description: 'Maximum source files read from one tree.',
+				},
+				{
+					name: 'max_file_bytes',
+					value: 524288,
+					unit: 'bytes',
+					description: 'Maximum size of one source file read (512 KiB).',
+				},
+				{
+					name: 'max_units',
+					value: 5000,
+					unit: 'units',
+					description: 'Maximum code units collected for clustering.',
+				},
+				{
+					name: 'max_shingles',
+					value: 500000,
+					unit: 'shingles',
+					description: 'Maximum fingerprint shingles built across the tree.',
+				},
+				{
+					name: 'max_near_candidates',
+					value: 256,
+					unit: 'candidates',
+					description: 'Maximum near-duplicate candidate pairs scored with full similarity.',
+				},
+				{
+					name: 'max_unit_tokens_for_shingles',
+					value: 8000,
+					unit: 'tokens',
+					description: 'Units longer than this are excluded from near-shingle fingerprinting.',
+				},
+				{
+					name: 'max_clusters',
+					value: 30,
+					unit: 'clusters',
+					description: 'Maximum duplication clusters returned in the report.',
+				},
+				{
+					name: 'max_locations',
+					value: 10,
+					unit: 'locations',
+					description: 'Maximum locations returned per duplication cluster.',
+				},
+			],
+		},
+		{
+			name: 'quality',
+			description:
+				'Existing linter diagnostics from clippy, ruff, eslint, go vet, google-java-format and dotnet format.',
+			result_key: 'findings',
+			supported_ecosystems: INVENTORY_ECOSYSTEMS,
+			thresholds: [],
+			caps: [
+				{
+					name: 'max_finding_items',
+					value: 100,
+					unit: 'items',
+					description: 'Maximum finding items returned in the result line.',
+				},
+			],
+		},
+		{
+			name: 'hunts',
+			description: 'Security rules from clippy security lints, ruff S rules and semgrep community rules.',
+			result_key: 'findings',
+			supported_ecosystems: [...INVENTORY_ECOSYSTEMS, 'c', 'ruby', 'php'],
+			thresholds: [],
+			caps: [
+				{
+					name: 'max_finding_items',
+					value: 100,
+					unit: 'items',
+					description: 'Maximum finding items returned in the result line.',
+				},
+			],
+		},
+	],
+	scan_checks: [
+		{
+			name: 'secret',
+			description: 'Scans the tree for committed secrets with Betterleaks; matched secrets are redacted.',
+		},
+		{ name: 'dependencies', description: 'Scans lockfiles and manifests for vulnerable dependencies.' },
+		{
+			name: 'iac',
+			description: 'Scans infrastructure-as-code files for misconfiguration with trivy config.',
+		},
+	],
+	sources: {
+		kinds: SOURCE_KINDS,
+		upload: {
+			content_type: 'application/gzip',
+			max_compressed_bytes: 32 * 1024 * 1024,
+			max_expanded_bytes: 128 * 1024 * 1024,
+			max_entries: 100000,
+			max_file_bytes: 8 * 1024 * 1024,
+		},
+		inline: { max_bytes: 48 * 1024 },
+		git: { enabled: true, host: 'github.com', allowlist_only: true },
+	},
+	presets: [
+		{
+			id: 'find_duplicate_code',
+			title: 'Find duplicate code',
+			description:
+				'Find exact, normalized and near duplicate code blocks across source files in supported languages.',
+			kind: 'analyze',
+			families: ['duplication'],
+			profiles: ALL_PROFILES,
+		},
+		{
+			id: 'full_static_analysis',
+			title: 'Full static analysis',
+			description:
+				'Run every static-analysis family the detected ecosystem supports: structure, complexity, duplication, dependencies, quality and hunts.',
+			kind: 'analyze',
+			families: [],
+			profiles: ALL_PROFILES,
+		},
+		{
+			id: 'security_dependency_scan',
+			title: 'Security & dependency scan',
+			description:
+				'Scan for committed secrets, vulnerable dependencies and infrastructure-as-code misconfiguration.',
+			kind: 'scan',
+			families: [],
+			profiles: ALL_PROFILES,
+		},
+		{
+			id: 'run_tests',
+			title: 'Run tests',
+			description: "Run the repository's test suite under the selected toolchain profile.",
+			kind: 'test',
+			families: [],
+			profiles: ALL_PROFILES,
+		},
+		{
+			id: 'lint',
+			title: 'Lint',
+			description: 'Run lint diagnostics under the selected toolchain profile.',
+			kind: 'lint',
+			families: [],
+			profiles: ALL_PROFILES,
+		},
+		{
+			id: 'build',
+			title: 'Build',
+			description: 'Build the repository under the selected toolchain profile.',
+			kind: 'build',
+			families: [],
+			profiles: BUILD_PROFILES,
+		},
+		{
+			id: 'check',
+			title: 'Check',
+			description: "Run the profile's combined check plan.",
+			kind: 'check',
+			families: [],
+			profiles: ALL_PROFILES,
+		},
+	],
 };
 
 const server = http.createServer(async (req, res) => {
@@ -338,7 +808,15 @@ const server = http.createServer(async (req, res) => {
 				send(res, 404, errorBody('source_not_found', `unknown source ${source.id}`));
 				return;
 			}
+			lastJobPayload = body;
+			jobPayloads.push(body);
+			if (jobPayloads.length > 20) jobPayloads.shift();
 			const job = createJob(body.kind, body.input);
+			if (body.kind === 'analyze') {
+				finishJob(job, buildAnalyzeResult(body.input));
+			} else if (body.kind === 'scan') {
+				finishJob(job, buildScanResult());
+			}
 			send(res, 202, job);
 			return;
 		}
@@ -371,8 +849,10 @@ const server = http.createServer(async (req, res) => {
 			sourceCounter += 1;
 			const id = `src-${String(sourceCounter).padStart(4, '0')}`;
 			const sha256 = createHash('sha256').update(buf).digest('hex');
-			const source = { id, sha256, bytes: buf.length, files: 1 };
+			const files = countTarEntries(buf);
+			const source = { id, sha256, bytes: buf.length, files };
 			sources.set(id, source);
+			sourceUploads.push(source);
 			send(res, 201, source);
 			return;
 		}

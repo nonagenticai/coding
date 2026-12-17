@@ -1,8 +1,15 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const WEB = 'http://127.0.0.1:3410';
 const STUB = 'http://127.0.0.1:3411';
 const KC = 'http://127.0.0.1:3412';
+
+// Minimal gzip-magic buffer accepted by the client-side prefix check (the mock does not
+// decompress uploaded archives listed in the generic flow; folder packs are real gzip tars).
+const GZIP_BUFFER = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02]);
 
 // The root layout sets data-hydrated on <html> in onMount. Server-rendered controls are
 // visible before Svelte attaches its bindings, so every full-page navigation must wait
@@ -37,6 +44,9 @@ interface UpstreamStats {
 	lastRejectedAuthorization: string | null;
 	authorizationHistory: string[];
 	lastPayload: { sub?: string; tenant_id?: string; iss?: string } | null;
+	lastJobPayload: Record<string, any> | null;
+	jobPayloads: Record<string, any>[];
+	sourceUploads: { id: string; sha256: string; bytes: number; files: number }[];
 }
 
 async function kcStats(request: APIRequestContext): Promise<KeycloakStats> {
@@ -67,6 +77,27 @@ function bearerToken(stats: UpstreamStats): string {
 async function signInViaKeycloak(page: Page, next = '/') {
 	await page.goto(next);
 	await waitForHydration(page);
+}
+
+async function uploadArchive(page: Page) {
+	await page.locator('#source-file').setInputFiles({
+		name: 'src.tar.gz',
+		mimeType: 'application/gzip',
+		buffer: GZIP_BUFFER,
+	});
+	await page.getByRole('button', { name: 'Upload archive' }).click();
+	await expect(page.getByText('Source uploaded')).toBeVisible();
+	await expect(page.getByTestId('uploaded-id')).toHaveText(/^src-\d+$/);
+}
+
+async function expectNoHorizontalScroll(page: Page) {
+	const sizes = await page.evaluate(() => ({
+		doc: document.documentElement.scrollWidth,
+		body: document.body.scrollWidth,
+		win: window.innerWidth,
+	}));
+	expect(sizes.doc, JSON.stringify(sizes)).toBeLessThanOrEqual(sizes.win + 1);
+	expect(sizes.body, JSON.stringify(sizes)).toBeLessThanOrEqual(sizes.win + 1);
 }
 
 test.beforeEach(async ({ request }) => {
@@ -356,25 +387,27 @@ test('an unauthenticated proxy request gets 401 and never reaches upstream', asy
 	expect(after.hits).toBe(before.hits);
 });
 
-test('list, upload, submit, poll events and cancel a job through the proxy', async ({ page, request }) => {
+test('list, upload, submit, poll events and cancel a generic job through the proxy', async ({
+	page,
+	request,
+}) => {
 	await signInViaKeycloak(page, '/jobs');
 	await expect(page).toHaveURL(`${WEB}/jobs`);
 
-	// Upload a .tar.gz source.
-	await page.setInputFiles('#source-file', {
-		name: 'src.tar.gz',
-		mimeType: 'application/gzip',
-		buffer: Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02]),
-	});
-	await page.getByRole('button', { name: 'Upload source' }).click();
-	await waitForHydration(page);
-	await expect(page.getByText('Source uploaded')).toBeVisible();
-	// The mock upstream assigns deterministic zero-padded ids (src-0001 for the first upload).
-	await expect(page.locator('#source-id')).toHaveValue('src-0001');
+	// Upload a .tar.gz source and check the returned id/sha256/bytes/files summary.
+	await uploadArchive(page);
+	const uploadedCallout = page.locator('.callout', { hasText: 'Source uploaded' });
+	await expect(uploadedCallout).toContainText('src-0001');
+	await expect(uploadedCallout).toContainText('sha256');
+	await expect(uploadedCallout).toContainText('files');
+	await expect(uploadedCallout).toContainText('bytes');
 
-	// Submit a job using the uploaded source.
+	// Choose the raw lint kind (advanced toggle), the rust profile and submit.
+	await page.getByRole('button', { name: 'Other job kind' }).click();
 	await page.selectOption('#job-kind', 'lint');
 	await page.selectOption('#job-profile', 'rust');
+	await expect(page.getByTestId('request-preview')).toContainText('"lint"');
+	await expect(page.getByTestId('request-preview')).toContainText('"rust"');
 	await page.getByRole('button', { name: 'Submit job' }).click();
 	await page.waitForURL(/\/jobs\/job-\d+$/);
 	await waitForHydration(page);
@@ -384,6 +417,7 @@ test('list, upload, submit, poll events and cancel a job through the proxy', asy
 	// The event log starts with the queued event; polling adds the mock upstream's heartbeat.
 	await expect(page.getByText('queued').first()).toBeVisible();
 	await expect(page.getByText('heartbeat').first()).toBeVisible({ timeout: 10_000 });
+	await expect(page.locator('.event-payload').first()).toBeVisible();
 
 	// Cancellation: status becomes cancelled, the cancelled event arrives and the button disables.
 	await page.getByRole('button', { name: 'Cancel job' }).click();
@@ -402,4 +436,287 @@ test('list, upload, submit, poll events and cancel a job through the proxy', asy
 	expect(stats.authRequests).toBeGreaterThan(0);
 	expect(stats.authFailures).toBe(0);
 	expect(stats.lastPayload?.tenant_id).toBe('0195f48b-d000-7000-8000-000000000099');
+	expect(stats.lastJobPayload).toMatchObject({
+		kind: 'lint',
+		input: {
+			profile: 'rust',
+			source: { kind: 'upload', id: 'src-0001' },
+		},
+		timeout_seconds: 900,
+	});
+	expect(typeof stats.lastJobPayload?.idempotency_key).toBe('string');
+});
+
+test('duplicate-code flow: pack a folder, submit analyze duplication and read the clusters', async ({
+	page,
+	request,
+}) => {
+	const tempRoot = await mkdtemp(join(tmpdir(), 'coding-web-pack-'));
+	const project = join(tempRoot, 'sample-project');
+	await mkdir(join(project, 'src'), { recursive: true });
+	await mkdir(join(project, 'node_modules', 'pkg'), { recursive: true });
+	await mkdir(join(project, '.git'), { recursive: true });
+	await writeFile(
+		join(project, 'src', 'dup_a.ts'),
+		'export function charge(invoice: Invoice) { return invoice.lines.reduce((sum, line) => sum + line.amount, 0); }\n',
+	);
+	await writeFile(
+		join(project, 'src', 'dup_b.ts'),
+		'export function chargeCopy(invoice: Invoice) { return invoice.lines.reduce((sum, line) => sum + line.amount, 0); }\n',
+	);
+	await writeFile(join(project, 'node_modules', 'pkg', 'ignored.js'), 'module.exports = 1;\n');
+	await writeFile(join(project, '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n');
+
+	try {
+		await signInViaKeycloak(page, '/jobs');
+		await expect(page).toHaveURL(`${WEB}/jobs`);
+
+		// The task-first composer defaults to duplicate-code analysis and explains what will be scanned.
+		const duplicateRadio = page.getByRole('radio', { name: /Find duplicate code/ });
+		await expect(duplicateRadio).toBeChecked();
+		const summary = page.getByTestId('scan-summary');
+		await expect(summary).toContainText('Find duplicate code');
+		await expect(summary).toContainText('Languages:');
+		await expect(summary).toContainText('Rust');
+		await expect(summary).toContainText('min_unit_tokens');
+		await expect(summary).toContainText('Fixed exclusions:');
+
+		// Pack the folder in the browser (sorted tar.gz; default exclusions hide .git and node_modules).
+		await page.getByRole('radio', { name: 'Pack a folder' }).check();
+		await page.locator('#folder-input').setInputFiles(project);
+		await expect(page.locator('#folder-exclusions')).toHaveValue(
+			/\.git, node_modules, target, dist, build, \.venv, vendor, caches/,
+		);
+		await expect(page.getByTestId('folder-selection')).toContainText('4 files selected');
+		await expect(page.getByTestId('folder-selection')).toContainText('2 will be packed');
+		await expect(page.getByTestId('folder-selection')).toContainText('2 excluded');
+		await page.getByRole('button', { name: 'Pack & upload folder' }).click();
+		await expect(page.getByText('Source uploaded')).toBeVisible();
+		await expect(page.locator('.callout', { hasText: 'Source uploaded' })).toContainText('src-0001');
+		// The mock counts the real tar entries after gunzip; only the two kept files arrived.
+		await expect(page.locator('.callout', { hasText: 'Source uploaded' })).toContainText('2 files');
+
+		const preview = page.getByTestId('request-preview');
+		await expect(preview).toContainText('"kind"');
+		await expect(preview).toContainText('"analyze"');
+		await expect(preview).toContainText('"duplication"');
+		await expect(preview).toContainText('"src-0001"');
+		await expect(preview).toContainText('"timeout_seconds": 900');
+
+		const submit = page.getByRole('button', { name: 'Submit job' });
+		await expect(submit).toBeEnabled();
+		await submit.click();
+		await page.waitForURL(/\/jobs\/job-\d+$/);
+		await waitForHydration(page);
+
+		// Readable duplication result: summary, cluster cards and locations.
+		const report = page.getByTestId('duplication-report');
+		await expect(report).toBeVisible();
+		await expect(report).toContainText('Files analysed');
+		await expect(report).toContainText('1,840');
+		await expect(report).toContainText('Duplicated lines');
+		await expect(report).toContainText('96');
+		const clusters = page.getByTestId('duplication-cluster');
+		await expect(clusters).toHaveCount(2);
+		await expect(clusters.first()).toContainText('exact');
+		await expect(clusters.first()).toContainText('Rust');
+		await expect(clusters.first()).toContainText('100%');
+		await expect(clusters.first()).toContainText('48');
+		await expect(clusters.first()).toContainText('22');
+		await expect(clusters.first()).toContainText('src/billing/charge.rs:12–33');
+		await expect(clusters.first()).toContainText('charge_invoice');
+		await expect(clusters.nth(1)).toContainText('near');
+		await expect(clusters.nth(1)).toContainText('75%');
+		await expect(clusters.nth(1)).toContainText('src/api/legacy_handler.rs:15–44');
+
+		// Raw JSON stays available, events render as a timeline with expandable payloads.
+		const raw = page.getByTestId('raw-json');
+		await expect(raw).toContainText('Raw JSON');
+		await raw.locator('summary').click();
+		await expect(raw).toContainText('"duplicated_lines": 96');
+		await expect(page.locator('.timeline')).toContainText('job kind analyze');
+		await expect(page.locator('.timeline')).toContainText('status succeeded');
+		await expect(page.locator('.event-payload')).toHaveCount(2);
+		await page.locator('.event-payload summary').first().click();
+		await expect(page.locator('.event-payload').first()).toContainText('"analyze"');
+		await expect(page.getByRole('button', { name: 'Cancel job' })).toBeDisabled();
+
+		// The exact analyze request reached the API with duplication selected and the upload id.
+		const stats = await upstreamStats(request);
+		expect(stats.sourceUploads).toHaveLength(1);
+		expect(stats.sourceUploads[0]).toMatchObject({ id: 'src-0001', files: 2 });
+		expect(stats.lastJobPayload).toMatchObject({
+			kind: 'analyze',
+			input: {
+				source: { kind: 'upload', id: 'src-0001' },
+				analyze: { families: ['duplication'] },
+			},
+			timeout_seconds: 900,
+		});
+		expect(typeof stats.lastJobPayload?.idempotency_key).toBe('string');
+		expect(stats.lastPayload?.tenant_id).toBe('0195f48b-d000-7000-8000-000000000099');
+	} finally {
+		await rm(tempRoot, { recursive: true, force: true });
+	}
+});
+
+test('full static analysis renders other families including an unsupported one', async ({
+	page,
+	request,
+}) => {
+	await signInViaKeycloak(page, '/jobs');
+	await page.getByRole('radio', { name: /Full static analysis/ }).check();
+	await uploadArchive(page);
+	await page.getByRole('button', { name: 'Submit job' }).click();
+	await page.waitForURL(/\/jobs\/job-\d+$/);
+	await waitForHydration(page);
+
+	await expect(page.getByTestId('duplication-report')).toBeVisible();
+	const families = page.getByTestId('analysis-family');
+	await expect(families).toHaveCount(2);
+	await expect(families.nth(1)).toContainText('quality');
+	await expect(families.nth(1)).toContainText('unsupported');
+	await expect(families.nth(1)).toContainText('no quality linter is available for html trees');
+	await expect(families.nth(1).getByTestId('supported-languages')).toContainText('Supported languages');
+	await expect(families.nth(1).getByTestId('supported-languages')).toContainText('Rust');
+	await expect(page.getByTestId('raw-json')).toBeVisible();
+
+	const stats = await upstreamStats(request);
+	expect(stats.lastJobPayload).toMatchObject({
+		kind: 'analyze',
+		input: { source: { kind: 'upload', id: 'src-0001' } },
+	});
+	// Full static analysis omits the family filter so the service runs every applicable family.
+	expect(stats.lastJobPayload?.input?.analyze).toBeUndefined();
+});
+
+test('security scan results render checks and findings', async ({ page }) => {
+	await signInViaKeycloak(page, '/jobs');
+	await page.getByRole('radio', { name: /Security & dependency scan/ }).check();
+	await uploadArchive(page);
+	await page.getByRole('button', { name: 'Submit job' }).click();
+	await page.waitForURL(/\/jobs\/job-\d+$/);
+	await waitForHydration(page);
+
+	const checks = page.getByTestId('checks-result');
+	await expect(checks).toBeVisible();
+	await expect(checks).toContainText('scan:secret');
+	await expect(checks).toContainText('AWS access key committed');
+	await expect(checks).toContainText('high');
+	await expect(checks).toContainText('src/config.ts:4');
+	await expect(page.getByTestId('raw-json')).toBeVisible();
+});
+
+test('a licence denial on submit shows an actionable callout, keeps the draft and reuses the idempotency key on retry', async ({
+	page,
+	context,
+	request,
+}) => {
+	await signInViaKeycloak(page, '/jobs');
+	await uploadArchive(page);
+
+	await upstreamControl(request, { licenceDenial: 'license_required' });
+	await page.getByRole('button', { name: 'Submit job' }).click();
+	const error = page.getByTestId('submit-error');
+	await expect(error).toBeVisible();
+	await expect(error).toContainText('Licence required (HTTP 402)');
+	await expect(error).toContainText(
+		'Your Keycloak account has no active coding licence (tenant/app not entitled).',
+	);
+	await expect(error).toContainText('draft is preserved');
+	await expect(error).toBeFocused();
+	// Draft preserved: upload, preset and URL stay put; the session is not cleared.
+	await expect(page).toHaveURL(`${WEB}/jobs`);
+	await expect(page.getByTestId('uploaded-id')).toHaveText('src-0001');
+	await expect(page.getByRole('radio', { name: /Find duplicate code/ })).toBeChecked();
+	expect((await context.cookies()).find((c) => c.name === 'coding_session')).toBeTruthy();
+	await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+
+	const keyBefore = ((await page.getByTestId('idempotency-key').textContent()) ?? '').trim();
+	expect(keyBefore.length).toBeGreaterThan(10);
+	let stats = await upstreamStats(request);
+	// The licence gate refused before the job route recorded a payload.
+	expect(stats.jobPayloads).toHaveLength(0);
+
+	// 403 licence denial on submit also stays on the page with a clear message.
+	await upstreamControl(request, { licenceDenial: 'realm_owner_mismatch' });
+	await page.getByRole('button', { name: 'Submit job' }).click();
+	await expect(error).toContainText('Not authorized (HTTP 403)');
+	await expect(error).toContainText('Your account is not authorized for the coding app.');
+	await expect(page.getByTestId('idempotency-key')).toHaveText(keyBefore);
+	stats = await upstreamStats(request);
+	expect(stats.jobPayloads).toHaveLength(0);
+
+	// Retrying the same request after the licence is restored reuses the same key.
+	await upstreamControl(request, { licenceDenial: null });
+	await page.getByRole('button', { name: 'Submit job' }).click();
+	await page.waitForURL(/\/jobs\/job-\d+$/);
+	await waitForHydration(page);
+	stats = await upstreamStats(request);
+	expect(stats.jobPayloads).toHaveLength(1);
+	expect(stats.jobPayloads[0]?.idempotency_key).toBe(keyBefore);
+	expect(stats.lastJobPayload).toMatchObject({
+		kind: 'analyze',
+		input: { analyze: { families: ['duplication'] } },
+		timeout_seconds: 900,
+	});
+});
+
+test('changing the request rotates the idempotency key while the preview updates live', async ({ page }) => {
+	await signInViaKeycloak(page, '/jobs');
+	await uploadArchive(page);
+	const keyBefore = ((await page.getByTestId('idempotency-key').textContent()) ?? '').trim();
+	const preview = page.getByTestId('request-preview');
+	await expect(preview).toContainText('"timeout_seconds": 900');
+
+	const timeout = page.locator('#timeout-seconds');
+	await timeout.fill('901');
+	await expect(preview).toContainText('"timeout_seconds": 901');
+	await expect(page.getByTestId('idempotency-key')).not.toHaveText(keyBefore);
+
+	// Invalid timeout blocks submit with an explicit reason.
+	await timeout.fill('0');
+	await expect(page.getByText(/Timeout must be a whole number of seconds/)).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Submit job' })).toBeDisabled();
+});
+
+test('jobs page is keyboard accessible and has no horizontal scroll at 390px', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	await signInViaKeycloak(page, '/jobs');
+	await expectNoHorizontalScroll(page);
+
+	// Native radio group: arrow keys move the task selection and the summary follows.
+	const duplicate = page.getByRole('radio', { name: /Find duplicate code/ });
+	await duplicate.focus();
+	await page.keyboard.press('ArrowDown');
+	await expect(page.getByRole('radio', { name: /Full static analysis/ })).toBeChecked();
+	await expect(page.getByTestId('scan-summary')).toContainText('Full static analysis');
+
+	// Advanced raw selector opens from the keyboard.
+	const toggle = page.getByRole('button', { name: 'Other job kind' });
+	await toggle.focus();
+	await page.keyboard.press('Enter');
+	await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+	await expect(page.locator('#job-kind')).toBeVisible();
+	await page.keyboard.press('Enter');
+	await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+	// Visible labels for the key controls and the fixed source exclusions.
+	await expect(page.getByLabel('Timeout (seconds)')).toBeVisible();
+	await expect(page.getByLabel('Excluded folders and files')).toHaveCount(0);
+	await page.getByRole('radio', { name: 'Pack a folder' }).check();
+	await expect(page.getByLabel('Excluded folders and files')).toHaveValue(
+		/\.git, node_modules, target, dist, build, \.venv, vendor, caches/,
+	);
+
+	// Run a result on mobile and check the rendered report also fits.
+	await page.getByRole('radio', { name: /Find duplicate code/ }).check();
+	await page.getByRole('radio', { name: 'Upload archive' }).check();
+	await uploadArchive(page);
+	await expectNoHorizontalScroll(page);
+	await page.getByRole('button', { name: 'Submit job' }).click();
+	await page.waitForURL(/\/jobs\/job-\d+$/);
+	await waitForHydration(page);
+	await expect(page.getByTestId('duplication-report')).toBeVisible();
+	await expectNoHorizontalScroll(page);
 });
