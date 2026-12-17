@@ -1,9 +1,13 @@
 //! `GET /api/capabilities`: one machine-readable document describing the toolchain profiles,
-//! the compiled-in plans and tools each profile supports, the accepted job kinds, and the
-//! code-intelligence document schemas. Static: no database and no tenant header (like `/health`).
+//! the compiled-in plans and tools each profile supports, the accepted job kinds, the
+//! source limits, the analysis families and scan checks, the task presets and the
+//! code-intelligence document schemas. Static except for the configured git-source flag.
 
 use axum::Json;
+use axum::extract::State;
 use serde::Serialize;
+
+use crate::AppState;
 
 /// One toolchain profile and what a job may ask it to do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -64,6 +68,96 @@ pub struct RunnerCapabilities {
 pub struct JobKindCapability {
     pub name: &'static str,
     pub execution: &'static str,
+    /// Human title for task-facing UI; present for the kinds the console composes directly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<&'static str>,
+    /// Human description of what the kind does; present with `title`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<&'static str>,
+    /// Source kinds the job accepts when it requires a source tree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_kinds: Option<&'static [&'static str]>,
+    /// Whether `input.source` or `input.sources` is required.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires_source: Option<bool>,
+}
+
+/// One fixed threshold or cap published for an analyze family. Thresholds are read-only:
+/// jobs cannot override them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LimitCapability {
+    pub name: &'static str,
+    pub value: u64,
+    pub unit: &'static str,
+    pub description: &'static str,
+}
+
+/// One static-analysis family an `analyze` job may select.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AnalyzeFamilyCapability {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// Key inside `analysis[].families[]` that carries the family's result.
+    pub result_key: &'static str,
+    /// Detected tree ecosystems that can run this family.
+    pub supported_ecosystems: &'static [&'static str],
+    /// Fixed detector thresholds (not configurable per job).
+    pub thresholds: &'static [LimitCapability],
+    /// Fixed input and output caps (not configurable per job).
+    pub caps: &'static [LimitCapability],
+}
+
+/// One security check a `scan` job schedules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScanCheckCapability {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// Upload limits enforced by `POST /api/sources`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UploadSourceCapability {
+    pub content_type: &'static str,
+    pub max_compressed_bytes: usize,
+    pub max_expanded_bytes: u64,
+    pub max_entries: usize,
+    pub max_file_bytes: u64,
+}
+
+/// Limits for the inline source form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InlineSourceCapability {
+    pub max_bytes: usize,
+}
+
+/// Whether and how git sources are offered, without exposing configured repositories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GitSourceCapability {
+    pub enabled: bool,
+    pub host: &'static str,
+    pub allowlist_only: bool,
+}
+
+/// The source kinds and limits a caller must respect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourcesCapability {
+    pub kinds: &'static [&'static str],
+    pub upload: UploadSourceCapability,
+    pub inline: InlineSourceCapability,
+    pub git: GitSourceCapability,
+}
+
+/// One task-facing preset: the job kind and family filter the console submits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PresetCapability {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub kind: &'static str,
+    /// Family filter for an `analyze` preset; empty means every family the ecosystem supports.
+    pub families: &'static [&'static str],
+    /// Toolchain profiles this preset applies to (`analyze` and `scan` ignore the profile).
+    pub profiles: &'static [&'static str],
 }
 
 /// The capabilities document.
@@ -75,6 +169,10 @@ pub struct Capabilities {
     pub unsupported_kinds: &'static [&'static str],
     pub runner_capabilities: RunnerCapabilities,
     pub schemas: &'static [&'static str],
+    pub analyze_families: &'static [AnalyzeFamilyCapability],
+    pub scan_checks: &'static [ScanCheckCapability],
+    pub sources: SourcesCapability,
+    pub presets: &'static [PresetCapability],
 }
 
 const PROFILES: &[ProfileCapability] = &[
@@ -186,119 +284,74 @@ const PROFILES: &[ProfileCapability] = &[
     },
 ];
 
+/// The source kinds an `analyze` or `scan` job accepts.
+const SOURCE_KINDS: &[&str] = &["inline", "upload", "workspace", "git"];
+
+const fn job_kind(name: &'static str, execution: &'static str) -> JobKindCapability {
+    JobKindCapability {
+        name,
+        execution,
+        title: None,
+        description: None,
+        source_kinds: None,
+        requires_source: None,
+    }
+}
+
+const fn source_job_kind(
+    name: &'static str,
+    title: &'static str,
+    description: &'static str,
+) -> JobKindCapability {
+    JobKindCapability {
+        name,
+        execution: "pod",
+        title: Some(title),
+        description: Some(description),
+        source_kinds: Some(SOURCE_KINDS),
+        requires_source: Some(true),
+    }
+}
+
 const JOB_KINDS: &[JobKindCapability] = &[
-    JobKindCapability {
-        name: "test",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "lint",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "build",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "check",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "command",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "evaluate",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "format",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "lock",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "analyze",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "scan",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "sbom",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "sbom_vulns",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "image_scan",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "parity_openapi",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "parity_schema",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "parity_behaviour",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "github_op",
-        execution: "worker",
-    },
-    JobKindCapability {
-        name: "github",
-        execution: "worker",
-    },
-    JobKindCapability {
-        name: "dependency_upgrade",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "crate_map",
-        execution: "pod",
-    },
-    JobKindCapability {
-        name: "repo_create",
-        execution: "worker",
-    },
-    JobKindCapability {
-        name: "repo_tree",
-        execution: "worker",
-    },
-    JobKindCapability {
-        name: "repo_file",
-        execution: "worker",
-    },
-    JobKindCapability {
-        name: "graph",
-        execution: "worker",
-    },
-    JobKindCapability {
-        name: "diagram",
-        execution: "worker",
-    },
-    JobKindCapability {
-        name: "architecture",
-        execution: "worker",
-    },
-    JobKindCapability {
-        name: "traceability",
-        execution: "worker",
-    },
-    JobKindCapability {
-        name: "impact",
-        execution: "worker",
-    },
+    job_kind("test", "pod"),
+    job_kind("lint", "pod"),
+    job_kind("build", "pod"),
+    job_kind("check", "pod"),
+    job_kind("command", "pod"),
+    job_kind("evaluate", "pod"),
+    job_kind("format", "pod"),
+    job_kind("lock", "pod"),
+    source_job_kind(
+        "analyze",
+        "Static analysis",
+        "Run static-analysis families over a source tree: structure, complexity, duplication, \
+         dependency inventory, quality linters and security hunts.",
+    ),
+    source_job_kind(
+        "scan",
+        "Security & dependency scan",
+        "Scan a source tree for committed secrets, vulnerable dependencies and \
+         infrastructure-as-code misconfiguration.",
+    ),
+    job_kind("sbom", "pod"),
+    job_kind("sbom_vulns", "pod"),
+    job_kind("image_scan", "pod"),
+    job_kind("parity_openapi", "pod"),
+    job_kind("parity_schema", "pod"),
+    job_kind("parity_behaviour", "pod"),
+    job_kind("github_op", "worker"),
+    job_kind("github", "worker"),
+    job_kind("dependency_upgrade", "pod"),
+    job_kind("crate_map", "pod"),
+    job_kind("repo_create", "worker"),
+    job_kind("repo_tree", "worker"),
+    job_kind("repo_file", "worker"),
+    job_kind("graph", "worker"),
+    job_kind("diagram", "worker"),
+    job_kind("architecture", "worker"),
+    job_kind("traceability", "worker"),
+    job_kind("impact", "worker"),
 ];
 
 const UNSUPPORTED_KINDS: &[&str] = &["parity_perf"];
@@ -337,7 +390,366 @@ const SCHEMAS: &[&str] = &[
     "coding.impact/1",
 ];
 
-fn capabilities_doc() -> Capabilities {
+/// Ecosystems with tree-sitter parsing for structure, complexity and duplication.
+const PARSED_ECOSYSTEMS: &[&str] = &[
+    "rust",
+    "python",
+    "javascript",
+    "typescript",
+    "go",
+    "c",
+    "java",
+    "csharp",
+];
+/// Ecosystems with a dependency inventory and a quality linter.
+const INVENTORY_ECOSYSTEMS: &[&str] = &[
+    "rust",
+    "python",
+    "javascript",
+    "typescript",
+    "go",
+    "java",
+    "csharp",
+];
+/// Ecosystems with a security-hunts ruleset (clippy, ruff S rules or semgrep community rules).
+const HUNTS_ECOSYSTEMS: &[&str] = &[
+    "rust",
+    "python",
+    "javascript",
+    "typescript",
+    "go",
+    "c",
+    "java",
+    "csharp",
+    "ruby",
+    "php",
+];
+
+const STRUCTURE_CAPS: &[LimitCapability] = &[
+    LimitCapability {
+        name: "max_files",
+        value: 1_000,
+        unit: "files",
+        description: "Maximum source files read from one tree.",
+    },
+    LimitCapability {
+        name: "max_file_bytes",
+        value: 524_288,
+        unit: "bytes",
+        description: "Maximum size of one source file read (512 KiB).",
+    },
+    LimitCapability {
+        name: "max_languages",
+        value: 32,
+        unit: "languages",
+        description: "Maximum distinct languages named in the summary.",
+    },
+];
+
+const COMPLEXITY_CAPS: &[LimitCapability] = &[
+    LimitCapability {
+        name: "max_files",
+        value: 1_000,
+        unit: "files",
+        description: "Maximum source files read from one tree.",
+    },
+    LimitCapability {
+        name: "max_file_bytes",
+        value: 524_288,
+        unit: "bytes",
+        description: "Maximum size of one source file read (512 KiB).",
+    },
+    LimitCapability {
+        name: "max_functions",
+        value: 2_000,
+        unit: "functions",
+        description: "Maximum functions analyzed before the report is marked truncated.",
+    },
+    LimitCapability {
+        name: "top_functions",
+        value: 20,
+        unit: "functions",
+        description: "Maximum highest-complexity functions returned in the report.",
+    },
+];
+
+const DUPLICATION_THRESHOLDS: &[LimitCapability] = &[
+    LimitCapability {
+        name: "min_unit_tokens",
+        value: 10,
+        unit: "tokens",
+        description: "Minimum normalized tokens for a function or file unit to be compared.",
+    },
+    LimitCapability {
+        name: "min_near_shared",
+        value: 2,
+        unit: "shingles",
+        description: "Minimum shared winnowed shingles for a near-duplicate candidate pair.",
+    },
+    LimitCapability {
+        name: "shingle_tokens",
+        value: 4,
+        unit: "tokens",
+        description: "Token width of each fingerprint shingle.",
+    },
+    LimitCapability {
+        name: "winnow_window",
+        value: 4,
+        unit: "shingles",
+        description: "Winnowing window over each unit's shingle sequence.",
+    },
+    LimitCapability {
+        name: "near_similarity_bp",
+        value: 5_000,
+        unit: "basis_points",
+        description: "Minimum full shingle-set Jaccard similarity for a near cluster (50%).",
+    },
+];
+
+const DUPLICATION_CAPS: &[LimitCapability] = &[
+    LimitCapability {
+        name: "max_files",
+        value: 1_000,
+        unit: "files",
+        description: "Maximum source files read from one tree.",
+    },
+    LimitCapability {
+        name: "max_file_bytes",
+        value: 524_288,
+        unit: "bytes",
+        description: "Maximum size of one source file read (512 KiB).",
+    },
+    LimitCapability {
+        name: "max_units",
+        value: 5_000,
+        unit: "units",
+        description: "Maximum code units collected for clustering.",
+    },
+    LimitCapability {
+        name: "max_shingles",
+        value: 500_000,
+        unit: "shingles",
+        description: "Maximum fingerprint shingles built across the tree.",
+    },
+    LimitCapability {
+        name: "max_near_candidates",
+        value: 256,
+        unit: "candidates",
+        description: "Maximum near-duplicate candidate pairs scored with full similarity.",
+    },
+    LimitCapability {
+        name: "max_unit_tokens_for_shingles",
+        value: 8_000,
+        unit: "tokens",
+        description: "Units longer than this are excluded from near-shingle fingerprinting.",
+    },
+    LimitCapability {
+        name: "max_clusters",
+        value: 30,
+        unit: "clusters",
+        description: "Maximum duplication clusters returned in the report.",
+    },
+    LimitCapability {
+        name: "max_locations",
+        value: 10,
+        unit: "locations",
+        description: "Maximum locations returned per duplication cluster.",
+    },
+];
+
+const DEPENDENCY_CAPS: &[LimitCapability] = &[
+    LimitCapability {
+        name: "max_inventory_items",
+        value: 200,
+        unit: "items",
+        description: "Maximum dependency inventory entries returned.",
+    },
+    LimitCapability {
+        name: "max_finding_items",
+        value: 100,
+        unit: "items",
+        description: "Maximum finding items returned in the result line.",
+    },
+];
+
+const FINDINGS_CAPS: &[LimitCapability] = &[
+    LimitCapability {
+        name: "max_finding_items",
+        value: 100,
+        unit: "items",
+        description: "Maximum finding items returned in the result line.",
+    },
+    LimitCapability {
+        name: "max_output_bytes",
+        value: 32_768,
+        unit: "bytes",
+        description: "Maximum tool output captured for parsing (32 KiB).",
+    },
+];
+
+const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
+    AnalyzeFamilyCapability {
+        name: "structure",
+        description: "Files, symbols and lines of code from the tree-sitter outline of the tree.",
+        result_key: "structure",
+        supported_ecosystems: PARSED_ECOSYSTEMS,
+        thresholds: &[],
+        caps: STRUCTURE_CAPS,
+    },
+    AnalyzeFamilyCapability {
+        name: "complexity",
+        description: "Per-function cyclomatic complexity and line span, highest complexity first.",
+        result_key: "complexity",
+        supported_ecosystems: PARSED_ECOSYSTEMS,
+        thresholds: &[],
+        caps: COMPLEXITY_CAPS,
+    },
+    AnalyzeFamilyCapability {
+        name: "duplication",
+        description: "Deterministic exact, normalized and near duplicate code clusters across \
+                      functions, methods and files.",
+        result_key: "duplication",
+        supported_ecosystems: PARSED_ECOSYSTEMS,
+        thresholds: DUPLICATION_THRESHOLDS,
+        caps: DUPLICATION_CAPS,
+    },
+    AnalyzeFamilyCapability {
+        name: "dependency",
+        description: "Bounded lockfile and manifest dependency inventory across detected \
+                      ecosystems.",
+        result_key: "dependencies",
+        supported_ecosystems: INVENTORY_ECOSYSTEMS,
+        thresholds: &[],
+        caps: DEPENDENCY_CAPS,
+    },
+    AnalyzeFamilyCapability {
+        name: "quality",
+        description: "Existing linter diagnostics from clippy (Rust), ruff (Python), eslint \
+                      (JavaScript/TypeScript), go vet (Go), google-java-format (Java) and \
+                      dotnet format (C#).",
+        result_key: "findings",
+        supported_ecosystems: INVENTORY_ECOSYSTEMS,
+        thresholds: &[],
+        caps: FINDINGS_CAPS,
+    },
+    AnalyzeFamilyCapability {
+        name: "hunts",
+        description: "Security rules from clippy security lints (Rust), ruff S rules (Python) \
+                      and semgrep community rules (other ecosystems).",
+        result_key: "findings",
+        supported_ecosystems: HUNTS_ECOSYSTEMS,
+        thresholds: &[],
+        caps: FINDINGS_CAPS,
+    },
+];
+
+const SCAN_CHECKS: &[ScanCheckCapability] = &[
+    ScanCheckCapability {
+        name: "secret",
+        description: "Scans the tree for committed secrets with Betterleaks; matched secrets \
+                      are redacted and never copied into results.",
+    },
+    ScanCheckCapability {
+        name: "dependencies",
+        description: "Scans lockfiles and manifests for vulnerable dependencies: cargo-audit \
+                      (Rust), pip-audit (Python), trivy fs (other ecosystems).",
+    },
+    ScanCheckCapability {
+        name: "iac",
+        description: "Scans infrastructure-as-code files for misconfiguration with trivy \
+                      config when the tree carries infrastructure-as-code markers.",
+    },
+];
+
+const ALL_PROFILES: &[&str] = &["rust", "python", "js", "go", "c", "java", "csharp"];
+const BUILD_PROFILES: &[&str] = &["rust", "js", "go", "c", "java", "csharp"];
+const NO_FAMILIES: &[&str] = &[];
+const DUPLICATION_FAMILIES: &[&str] = &["duplication"];
+
+const PRESETS: &[PresetCapability] = &[
+    PresetCapability {
+        id: "find_duplicate_code",
+        title: "Find duplicate code",
+        description: "Find exact, normalized and near duplicate code blocks across source files \
+                      in supported languages.",
+        kind: "analyze",
+        families: DUPLICATION_FAMILIES,
+        profiles: ALL_PROFILES,
+    },
+    PresetCapability {
+        id: "full_static_analysis",
+        title: "Full static analysis",
+        description: "Run every static-analysis family the detected ecosystem supports: \
+                      structure, complexity, duplication, dependencies, quality and hunts.",
+        kind: "analyze",
+        families: NO_FAMILIES,
+        profiles: ALL_PROFILES,
+    },
+    PresetCapability {
+        id: "security_dependency_scan",
+        title: "Security & dependency scan",
+        description: "Scan for committed secrets, vulnerable dependencies and \
+                      infrastructure-as-code misconfiguration.",
+        kind: "scan",
+        families: NO_FAMILIES,
+        profiles: ALL_PROFILES,
+    },
+    PresetCapability {
+        id: "run_tests",
+        title: "Run tests",
+        description: "Run the repository's test suite under the selected toolchain profile.",
+        kind: "test",
+        families: NO_FAMILIES,
+        profiles: ALL_PROFILES,
+    },
+    PresetCapability {
+        id: "lint",
+        title: "Lint",
+        description: "Run lint diagnostics under the selected toolchain profile.",
+        kind: "lint",
+        families: NO_FAMILIES,
+        profiles: ALL_PROFILES,
+    },
+    PresetCapability {
+        id: "build",
+        title: "Build",
+        description: "Build the repository under the selected toolchain profile.",
+        kind: "build",
+        families: NO_FAMILIES,
+        profiles: BUILD_PROFILES,
+    },
+    PresetCapability {
+        id: "check",
+        title: "Check",
+        description: "Run the profile's combined check plan.",
+        kind: "check",
+        families: NO_FAMILIES,
+        profiles: ALL_PROFILES,
+    },
+];
+
+fn sources_capability(source_repos: &[String]) -> SourcesCapability {
+    SourcesCapability {
+        kinds: SOURCE_KINDS,
+        upload: UploadSourceCapability {
+            content_type: "application/gzip",
+            max_compressed_bytes: crate::limits::MAX_COMPRESSED_BYTES,
+            max_expanded_bytes: crate::limits::MAX_UNCOMPRESSED_BYTES,
+            max_entries: crate::limits::MAX_ENTRIES,
+            max_file_bytes: crate::limits::MAX_FILE_BYTES,
+        },
+        inline: InlineSourceCapability {
+            max_bytes: crate::runner::spec::MAX_INLINE_BYTES,
+        },
+        git: GitSourceCapability {
+            enabled: !source_repos.is_empty(),
+            host: "github.com",
+            allowlist_only: true,
+        },
+    }
+}
+
+fn capabilities_doc(source_repos: &[String]) -> Capabilities {
     Capabilities {
         service: "coding",
         profiles: PROFILES.to_vec(),
@@ -345,28 +757,59 @@ fn capabilities_doc() -> Capabilities {
         unsupported_kinds: UNSUPPORTED_KINDS,
         runner_capabilities: RUNNER_CAPABILITIES,
         schemas: SCHEMAS,
+        analyze_families: ANALYZE_FAMILIES,
+        scan_checks: SCAN_CHECKS,
+        sources: sources_capability(source_repos),
+        presets: PRESETS,
     }
 }
 
 /// Static service capabilities: profiles with markers/tools/kinds/test types, accepted job kinds
-/// with their execution side, refused kinds, and code-intelligence schema versions.
+/// with their execution side, refused kinds, analyze families, scan checks, source limits and
+/// task presets, and code-intelligence schema versions.
 #[utoipa::path(
     get,
     path = "/api/capabilities",
     tag = "meta",
-    responses((status = 200, description = "Static service capability document"))
+    responses((status = 200, description = "Service capability document"))
 )]
-pub async fn capabilities() -> Json<Capabilities> {
-    Json(capabilities_doc())
+pub async fn capabilities(State(state): State<AppState>) -> Json<Capabilities> {
+    Json(capabilities_doc(&state.source_repos))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::analysis::{
+        MAX_ANALYSIS_FILES, MAX_ANALYSIS_FUNCTIONS, MAX_ANALYZE_FILE_BYTES,
+    };
+    use crate::runner::duplication::{
+        MAX_DUPLICATION_SHINGLES, MAX_DUPLICATION_UNITS, MAX_NEAR_CANDIDATES,
+        MAX_UNIT_TOKENS_FOR_SHINGLES, MIN_NEAR_SHARED, MIN_UNIT_TOKENS, NEAR_THRESHOLD_BP,
+        SHINGLE_TOKENS, WINNOW_WINDOW,
+    };
+    use crate::runner::result::{
+        MAX_CHECK_OUTPUT_BYTES, MAX_COMPLEXITY_TOP, MAX_DEPENDENCY_ITEMS, MAX_DUPLICATION_CLUSTERS,
+        MAX_DUPLICATION_LOCATIONS, MAX_FINDING_ITEMS, MAX_STRUCTURE_LANGUAGES,
+    };
+
+    fn family<'a>(doc: &'a Capabilities, name: &str) -> &'a AnalyzeFamilyCapability {
+        doc.analyze_families
+            .iter()
+            .find(|family| family.name == name)
+            .unwrap_or_else(|| panic!("family {name}"))
+    }
+
+    fn limit<'a>(limits: &'a [LimitCapability], name: &str) -> &'a LimitCapability {
+        limits
+            .iter()
+            .find(|limit| limit.name == name)
+            .unwrap_or_else(|| panic!("limit {name}"))
+    }
 
     #[test]
     fn document_lists_profiles_kinds_and_schemas() {
-        let doc = capabilities_doc();
+        let doc = capabilities_doc(&[]);
         let names: Vec<&str> = doc.profiles.iter().map(|profile| profile.name).collect();
         assert_eq!(
             names,
@@ -465,5 +908,246 @@ mod tests {
         assert!(rust.test_types.contains(&"unit"));
         assert!(rust.test_types.contains(&"integration"));
         assert!(rust.test_types.contains(&"doc"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // reason: one test pins every family's thresholds and caps.
+    fn document_describes_analyze_families_with_fixed_thresholds_and_caps() {
+        let doc = capabilities_doc(&[]);
+        let names: Vec<&str> = doc
+            .analyze_families
+            .iter()
+            .map(|family| family.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "structure",
+                "complexity",
+                "duplication",
+                "dependency",
+                "quality",
+                "hunts"
+            ]
+        );
+        assert!(
+            doc.analyze_families
+                .iter()
+                .all(|family| !family.description.is_empty())
+        );
+        assert_eq!(family(&doc, "structure").result_key, "structure");
+        assert_eq!(family(&doc, "complexity").result_key, "complexity");
+        assert_eq!(family(&doc, "dependency").result_key, "dependencies");
+        assert_eq!(family(&doc, "quality").result_key, "findings");
+        assert_eq!(family(&doc, "hunts").result_key, "findings");
+
+        let duplication = family(&doc, "duplication");
+        assert_eq!(duplication.result_key, "duplication");
+        assert!(duplication.supported_ecosystems.contains(&"rust"));
+        assert!(duplication.supported_ecosystems.contains(&"python"));
+        assert!(duplication.supported_ecosystems.contains(&"c"));
+        assert!(!duplication.supported_ecosystems.contains(&"ruby"));
+        assert!(!duplication.supported_ecosystems.contains(&"html"));
+        assert_eq!(
+            limit(duplication.thresholds, "min_unit_tokens").value,
+            u64::from(MIN_UNIT_TOKENS)
+        );
+        assert_eq!(
+            limit(duplication.thresholds, "near_similarity_bp").value,
+            u64::from(NEAR_THRESHOLD_BP)
+        );
+        assert_eq!(
+            limit(duplication.thresholds, "shingle_tokens").value,
+            u64::try_from(SHINGLE_TOKENS).expect("fits")
+        );
+        assert_eq!(
+            limit(duplication.thresholds, "winnow_window").value,
+            u64::try_from(WINNOW_WINDOW).expect("fits")
+        );
+        assert_eq!(
+            limit(duplication.thresholds, "min_near_shared").value,
+            u64::try_from(MIN_NEAR_SHARED).expect("fits")
+        );
+        assert_eq!(
+            limit(duplication.caps, "max_clusters").value,
+            u64::try_from(MAX_DUPLICATION_CLUSTERS).expect("fits")
+        );
+        assert_eq!(
+            limit(duplication.caps, "max_locations").value,
+            u64::try_from(MAX_DUPLICATION_LOCATIONS).expect("fits")
+        );
+        assert_eq!(
+            limit(duplication.caps, "max_units").value,
+            u64::try_from(MAX_DUPLICATION_UNITS).expect("fits")
+        );
+        assert_eq!(
+            limit(duplication.caps, "max_shingles").value,
+            u64::try_from(MAX_DUPLICATION_SHINGLES).expect("fits")
+        );
+        assert_eq!(
+            limit(duplication.caps, "max_near_candidates").value,
+            u64::try_from(MAX_NEAR_CANDIDATES).expect("fits")
+        );
+        assert_eq!(
+            limit(duplication.caps, "max_unit_tokens_for_shingles").value,
+            u64::try_from(MAX_UNIT_TOKENS_FOR_SHINGLES).expect("fits")
+        );
+        assert_eq!(
+            limit(duplication.caps, "max_files").value,
+            u64::try_from(MAX_ANALYSIS_FILES).expect("fits")
+        );
+        assert_eq!(
+            limit(duplication.caps, "max_file_bytes").value,
+            u64::try_from(MAX_ANALYZE_FILE_BYTES).expect("fits")
+        );
+
+        let structure = family(&doc, "structure");
+        assert_eq!(
+            limit(structure.caps, "max_languages").value,
+            u64::try_from(MAX_STRUCTURE_LANGUAGES).expect("fits")
+        );
+        assert_eq!(
+            limit(structure.caps, "max_files").value,
+            u64::try_from(MAX_ANALYSIS_FILES).expect("fits")
+        );
+        let complexity = family(&doc, "complexity");
+        assert_eq!(
+            limit(complexity.caps, "max_functions").value,
+            u64::try_from(MAX_ANALYSIS_FUNCTIONS).expect("fits")
+        );
+        assert_eq!(
+            limit(complexity.caps, "top_functions").value,
+            u64::try_from(MAX_COMPLEXITY_TOP).expect("fits")
+        );
+        let dependency = family(&doc, "dependency");
+        assert_eq!(
+            limit(dependency.caps, "max_inventory_items").value,
+            u64::try_from(MAX_DEPENDENCY_ITEMS).expect("fits")
+        );
+        assert_eq!(
+            limit(dependency.caps, "max_finding_items").value,
+            u64::try_from(MAX_FINDING_ITEMS).expect("fits")
+        );
+        let quality = family(&doc, "quality");
+        assert_eq!(
+            limit(quality.caps, "max_finding_items").value,
+            u64::try_from(MAX_FINDING_ITEMS).expect("fits")
+        );
+        assert_eq!(
+            limit(quality.caps, "max_output_bytes").value,
+            u64::try_from(MAX_CHECK_OUTPUT_BYTES).expect("fits")
+        );
+        assert!(!dependency.supported_ecosystems.contains(&"c"));
+        assert!(family(&doc, "hunts").supported_ecosystems.contains(&"ruby"));
+    }
+
+    #[test]
+    fn document_lists_scan_checks_and_kind_metadata() {
+        let doc = capabilities_doc(&[]);
+        let names: Vec<&str> = doc.scan_checks.iter().map(|check| check.name).collect();
+        assert_eq!(names, vec!["secret", "dependencies", "iac"]);
+        assert!(
+            doc.scan_checks
+                .iter()
+                .all(|check| !check.description.is_empty())
+        );
+        for name in ["analyze", "scan"] {
+            let kind = doc
+                .job_kinds
+                .iter()
+                .find(|kind| kind.name == name)
+                .unwrap_or_else(|| panic!("kind {name}"));
+            assert_eq!(kind.execution, "pod");
+            assert!(kind.title.is_some_and(|title| !title.is_empty()));
+            assert!(kind.description.is_some_and(|text| !text.is_empty()));
+            assert_eq!(
+                kind.source_kinds,
+                Some(&["inline", "upload", "workspace", "git"][..])
+            );
+            assert_eq!(kind.requires_source, Some(true));
+        }
+        // Other kinds keep their original two-field wire shape.
+        let test_kind = doc
+            .job_kinds
+            .iter()
+            .find(|kind| kind.name == "test")
+            .expect("test kind");
+        let value = serde_json::to_value(test_kind).expect("serializes");
+        assert!(value.get("title").is_none());
+        assert!(value.get("description").is_none());
+        assert!(value.get("source_kinds").is_none());
+        assert!(value.get("requires_source").is_none());
+    }
+
+    #[test]
+    fn document_lists_source_limits_and_git_state_without_leaking_allowlist() {
+        let doc = capabilities_doc(&["private/repo".to_owned()]);
+        assert_eq!(doc.sources.kinds, &["inline", "upload", "workspace", "git"]);
+        assert_eq!(
+            doc.sources.upload.max_compressed_bytes,
+            crate::limits::MAX_COMPRESSED_BYTES
+        );
+        assert_eq!(
+            doc.sources.upload.max_expanded_bytes,
+            crate::limits::MAX_UNCOMPRESSED_BYTES
+        );
+        assert_eq!(doc.sources.upload.max_entries, crate::limits::MAX_ENTRIES);
+        assert_eq!(
+            doc.sources.upload.max_file_bytes,
+            crate::limits::MAX_FILE_BYTES
+        );
+        assert_eq!(doc.sources.upload.content_type, "application/gzip");
+        assert_eq!(
+            doc.sources.inline.max_bytes,
+            crate::runner::spec::MAX_INLINE_BYTES
+        );
+        assert_eq!(doc.sources.inline.max_bytes, 48 * 1024);
+        assert!(doc.sources.git.enabled);
+        assert_eq!(doc.sources.git.host, "github.com");
+        assert!(doc.sources.git.allowlist_only);
+        let serialized = serde_json::to_string(&doc.sources.git).expect("serializes");
+        assert!(
+            !serialized.contains("private/repo"),
+            "allowlist entries must not leak: {serialized}"
+        );
+
+        let disabled = capabilities_doc(&[]);
+        assert!(!disabled.sources.git.enabled);
+        assert_eq!(disabled.sources.git.host, "github.com");
+        assert!(disabled.sources.git.allowlist_only);
+    }
+
+    #[test]
+    fn document_lists_task_presets() {
+        let doc = capabilities_doc(&[]);
+        let preset = |id: &str| {
+            doc.presets
+                .iter()
+                .find(|preset| preset.id == id)
+                .unwrap_or_else(|| panic!("preset {id}"))
+        };
+        let duplication = preset("find_duplicate_code");
+        assert_eq!(duplication.kind, "analyze");
+        assert_eq!(duplication.families, &["duplication"]);
+        let full = preset("full_static_analysis");
+        assert_eq!(full.kind, "analyze");
+        assert!(full.families.is_empty(), "no family filter");
+        let scan = preset("security_dependency_scan");
+        assert_eq!(scan.kind, "scan");
+        for (id, kind) in [
+            ("run_tests", "test"),
+            ("lint", "lint"),
+            ("build", "build"),
+            ("check", "check"),
+        ] {
+            let preset = preset(id);
+            assert_eq!(preset.kind, kind);
+            assert!(!preset.profiles.is_empty());
+        }
+        assert!(
+            !preset("build").profiles.contains(&"python"),
+            "python has no build plan"
+        );
+        assert!(preset("run_tests").profiles.contains(&"python"));
     }
 }

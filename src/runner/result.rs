@@ -921,6 +921,25 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
                     complexity.truncated = true;
                     trimmed = true;
                 }
+                if let Some(duplication) = family.duplication.as_mut() {
+                    let mut cut = false;
+                    for cluster in &mut duplication.items {
+                        if cluster.locations.len() > 1 {
+                            cluster
+                                .locations
+                                .truncate((cluster.locations.len() / 2).max(1));
+                            cut = true;
+                        }
+                    }
+                    if !cut && !duplication.items.is_empty() {
+                        duplication.items.truncate(duplication.items.len() / 2);
+                        cut = true;
+                    }
+                    if cut {
+                        duplication.truncated = true;
+                        trimmed = true;
+                    }
+                }
             }
         }
         if !trimmed {
@@ -1218,5 +1237,109 @@ mod tests {
         assert_eq!(report["count"], MAX_SBOM_COMPONENTS);
         assert!(report["truncated"].as_bool().unwrap());
         assert!(report["components"].as_array().unwrap().len() < MAX_SBOM_COMPONENTS);
+    }
+
+    fn duplication_report(
+        clusters: usize,
+        locations: usize,
+        path_width: usize,
+    ) -> DuplicationReport {
+        let items = (0..clusters)
+            .map(|cluster_index| DuplicationCluster {
+                kind: "exact".to_owned(),
+                language: "Rust".to_owned(),
+                tokens: 120,
+                lines: 12,
+                similarity: 10_000,
+                locations: (0..locations)
+                    .map(|location_index| DuplicationLocation {
+                        path: format!(
+                            "src/cluster-{cluster_index}/file-{location_index}-{}.rs",
+                            "x".repeat(path_width)
+                        ),
+                        start_line: 1,
+                        end_line: 12,
+                        symbol: Some("duplicated_function_name".to_owned()),
+                    })
+                    .collect(),
+            })
+            .collect();
+        DuplicationReport {
+            files: 100,
+            loc: 10_000,
+            clusters,
+            duplicated_lines: 1_200,
+            truncated: false,
+            items,
+        }
+    }
+
+    fn analysis_with_duplication(report: DuplicationReport, source: &str) -> AnalysisReport {
+        AnalysisReport {
+            source: Some(source.to_owned()),
+            ecosystem: "rust".to_owned(),
+            families: vec![FamilyReport {
+                family: "duplication".to_owned(),
+                status: FamilyStatus::Ran,
+                reason: None,
+                findings: None,
+                structure: None,
+                complexity: None,
+                duplication: Some(report),
+                dependencies: None,
+                duration_ms: 1,
+            }],
+        }
+    }
+
+    #[test]
+    fn multi_source_duplication_line_stays_inside_the_budget_and_keeps_counts() {
+        // Six sources each carrying the maximum clusters and locations with long paths overflow
+        // the 192 KiB line on their own; the detail must be clipped without losing the counts.
+        let reports: Vec<AnalysisReport> = (0..6)
+            .map(|index| {
+                analysis_with_duplication(
+                    duplication_report(MAX_DUPLICATION_CLUSTERS, MAX_DUPLICATION_LOCATIONS, 600),
+                    &format!("source-{index}"),
+                )
+            })
+            .collect();
+        let result = RunnerResult::new(Status::Succeeded, "6 of 6 analysis families ran")
+            .with_analysis(reports);
+        let raw = serialise(&result).expect("serialises");
+        assert!(
+            raw.len() > RESULT_LINE_BUDGET,
+            "fixture must overflow the budget: {} bytes",
+            raw.len()
+        );
+        let line = bounded_line(&result).expect("serialises");
+        assert!(
+            line.len() <= RESULT_LINE_BUDGET,
+            "line is {} bytes, over {RESULT_LINE_BUDGET}",
+            line.len()
+        );
+        let value: serde_json::Value = serde_json::from_str(&line).expect("parses");
+        let analysis = value["coding_result"]["analysis"]
+            .as_array()
+            .expect("analysis array");
+        assert_eq!(analysis.len(), 6);
+        for report in analysis {
+            let duplication = &report["families"][0]["duplication"];
+            assert_eq!(duplication["clusters"], MAX_DUPLICATION_CLUSTERS);
+            assert_eq!(duplication["duplicated_lines"], 1_200);
+            assert_eq!(duplication["truncated"], true);
+            let items = duplication["items"].as_array().expect("items array");
+            let clipped = items.len() < MAX_DUPLICATION_CLUSTERS
+                || items.iter().any(|cluster| {
+                    cluster["locations"]
+                        .as_array()
+                        .is_some_and(|locations| locations.len() < MAX_DUPLICATION_LOCATIONS)
+                });
+            assert!(
+                clipped,
+                "over-budget duplication detail must be clipped: {} items",
+                items.len()
+            );
+        }
     }
 }
