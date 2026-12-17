@@ -249,9 +249,13 @@ job is terminal:
 - `run_*`, `deliver` and `create_repo` submit the job and perform **one** status check; if no
   task record exists and the job is already terminal inside that sync window, the normal
   synchronous `CallToolResult` is returned.
-- `job_apply_files` does not submit: it checks the existing job once; a recorded task returns the
-  same task handle (terminal or not), otherwise non-terminal returns a task handle and terminal
-  performs today's apply.
+- `job_apply_files` does not submit: it checks the existing job once; a recorded `job_apply_files`
+  task returns the same task handle (terminal or not). A record owned by another tool (such as a
+  `run_*` task for the same job) is never reused and no second record is written: the call follows
+  the synchronous `job_apply_files` flow instead. With no record, non-terminal returns a task
+  handle and terminal performs today's apply.
+- Task-mode argument validation applies the same key checks and errors as the synchronous path
+  before anything is submitted or a task is returned (including malformed `wait_seconds`).
 - Optional `params.task: {"ttl"?: number}` is accepted and clamped to `60000..=31536000000` ms
   (default `CODING_MCP_TASK_TTL_MS`).
 
@@ -336,7 +340,8 @@ idempotent, and cancelling a terminal task still acknowledges.
 
 - `job_wait`, `job_status`, `job_events` and `job_cancel` are kept for clients without tasks and
   deprecated in documentation only; `job_submit`, `run_*`, `deliver` and `create_repo` are
-  unchanged for synchronous callers, and the coding HTTP API is unchanged for API users.
+  unchanged for synchronous callers; the HTTP jobs API is backward-compatible for API users:
+  existing fields/routes unchanged; additive fields are `cancel_requested` and event `at`.
 - The coding service job view gains `cancel_requested`; job events record `queued`, `started`,
   `finished`, `failed` and `cancelled` with an `at` timestamp; worker-side cancellation converges
   for `github` and the five intelligence kinds as well as Pod kinds.

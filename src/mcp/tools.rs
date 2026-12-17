@@ -994,52 +994,157 @@ pub(crate) async fn call_with_task(
     let ttl_ms = clamp_task_ttl_ms(ttl_ms);
     match name {
         "job_submit" => {
-            submit_task_job_submit(ctx, name, prepare_job_submit(ctx, map), ttl_ms).await
+            submit_task_job_submit(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_job_submit(ctx, map)),
+                ttl_ms,
+            )
+            .await
         }
         "run_check" => {
-            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "check", map), ttl_ms).await
+            submit_task_with_check(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_run_gate(ctx, "check", map)),
+                ttl_ms,
+            )
+            .await
         }
         "run_test" => {
-            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "test", map), ttl_ms).await
+            submit_task_with_check(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_run_gate(ctx, "test", map)),
+                ttl_ms,
+            )
+            .await
         }
         "run_lint" => {
-            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "lint", map), ttl_ms).await
+            submit_task_with_check(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_run_gate(ctx, "lint", map)),
+                ttl_ms,
+            )
+            .await
         }
         "run_build" => {
-            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "build", map), ttl_ms).await
+            submit_task_with_check(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_run_gate(ctx, "build", map)),
+                ttl_ms,
+            )
+            .await
         }
         "run_format" => {
-            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "format", map), ttl_ms).await
+            submit_task_with_check(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_run_gate(ctx, "format", map)),
+                ttl_ms,
+            )
+            .await
         }
         "run_lock" => {
-            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "lock", map), ttl_ms).await
+            submit_task_with_check(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_run_gate(ctx, "lock", map)),
+                ttl_ms,
+            )
+            .await
         }
         "run_evaluate" => {
-            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "evaluate", map), ttl_ms).await
+            submit_task_with_check(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_run_gate(ctx, "evaluate", map)),
+                ttl_ms,
+            )
+            .await
         }
         "run_scan" => {
-            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "scan", map), ttl_ms).await
+            submit_task_with_check(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_run_gate(ctx, "scan", map)),
+                ttl_ms,
+            )
+            .await
         }
         "run_analyze" => {
-            submit_task_with_check(ctx, name, prepare_run_gate(ctx, "analyze", map), ttl_ms).await
+            submit_task_with_check(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_run_gate(ctx, "analyze", map)),
+                ttl_ms,
+            )
+            .await
         }
         "run_upgrade" => {
-            submit_task_with_check(ctx, name, prepare_run_upgrade(ctx, map), ttl_ms).await
+            submit_task_with_check(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_run_upgrade(ctx, map)),
+                ttl_ms,
+            )
+            .await
         }
         "run_report" => {
-            submit_task_with_check(ctx, name, prepare_run_report(ctx, map), ttl_ms).await
+            submit_task_with_check(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_run_report(ctx, map)),
+                ttl_ms,
+            )
+            .await
         }
         "run_parity" => {
-            submit_task_with_check(ctx, name, prepare_run_parity(ctx, map), ttl_ms).await
+            submit_task_with_check(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_run_parity(ctx, map)),
+                ttl_ms,
+            )
+            .await
         }
-        "deliver" => submit_task_with_check(ctx, name, prepare_deliver(ctx, map), ttl_ms).await,
-        "create_repo" => submit_task_with_check(ctx, name, prepare_create_repo(map), ttl_ms).await,
+        "deliver" => {
+            submit_task_with_check(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_deliver(ctx, map)),
+                ttl_ms,
+            )
+            .await
+        }
+        "create_repo" => {
+            submit_task_with_check(
+                ctx,
+                name,
+                checked_task_spec(map, prepare_create_repo(map)),
+                ttl_ms,
+            )
+            .await
+        }
         "job_apply_files" => job_apply_files_task(ctx, map, ttl_ms).await,
         other => match call(ctx, other, args).await {
             Ok(value) => CallOutcome::Result(value),
             Err(error) => CallOutcome::Error(error),
         },
     }
+}
+
+/// Validate the keys the synchronous path parses after `prepare_*` (here `wait_seconds`) before
+/// task mode submits the job, so malformed arguments fail with the same error as sync calls.
+fn checked_task_spec(
+    map: &Map<String, Value>,
+    spec: Result<JobSpec, AdapterError>,
+) -> Result<JobSpec, AdapterError> {
+    let spec = spec?;
+    let _ = opt_u64(map, "wait_seconds")?;
+    Ok(spec)
 }
 
 fn job_response_id(job: &Value) -> Option<&str> {
@@ -1221,8 +1326,20 @@ async fn job_apply_files_task_inner(
     let status = job.get("status").and_then(Value::as_str).ok_or_else(|| {
         AdapterError::infra_transient("job status response has no status").with_retryable(false)
     })?;
-    if let Some(record) = ctx.journal.lookup_task(&ctx.tenant, job_id)? {
-        return Ok(CallOutcome::Task { record, job });
+    match ctx.journal.lookup_task(&ctx.tenant, job_id)? {
+        Some(record) if record.tool == "job_apply_files" => {
+            return Ok(CallOutcome::Task { record, job });
+        }
+        Some(_) => {
+            // The job belongs to another tool's task record (for example run_format). Returning
+            // that handle would skip the apply, and a second record cannot use the same job id,
+            // so follow the synchronous job_apply_files path instead.
+            return Ok(match job_apply_files(ctx, map).await {
+                Ok(value) => CallOutcome::Result(value),
+                Err(error) => CallOutcome::Error(error),
+            });
+        }
+        None => {}
     }
     if is_terminal_status(status) {
         let value = apply_job_files_job(ctx, map, job_id, &job).await?;
@@ -1297,7 +1414,6 @@ pub(crate) async fn task_result(ctx: &Context, record: &TaskRecord, job: &Value)
         return TaskResult::Cancelled;
     }
     match record.tool.as_str() {
-        "job_submit" => TaskResult::Success(job.clone()),
         "job_apply_files" => match task_apply_files(ctx, record, job).await {
             Ok(value) => TaskResult::Success(value),
             Err(error) => TaskResult::Error(error),

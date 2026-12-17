@@ -618,6 +618,82 @@ async fn mcpt_3_sync_when_client_did_not_declare_extension() {
 }
 
 #[tokio::test]
+async fn mcpt_3_task_mode_validates_wait_seconds_like_sync() {
+    let (mock, url) = spawn_mock().await;
+    let journal = temp_journal("mcpt3-wait-seconds");
+    let mut client = Harness::spawn_with_env(&url, &journal, None, None, TASKS_ENV);
+    let _ = initialize(&mut client, TASK_PROTOCOL_VERSION, true).await;
+    open_workspace(&mut client, &mock, "w", 1).await;
+
+    for (tool, args) in [
+        (
+            "run_check",
+            json!({"source": {"kind": "upload", "id": "src-1"}, "wait_seconds": "soon"}),
+        ),
+        (
+            "deliver",
+            json!({
+                "workspace": "w",
+                "repo": "acme/app",
+                "title": "Fix",
+                "wait_seconds": "soon"
+            }),
+        ),
+        (
+            "create_repo",
+            json!({"repo": "acme/new", "wait_seconds": -1}),
+        ),
+        (
+            "job_apply_files",
+            json!({"job": JOB_SUBMIT, "wait_seconds": "soon"}),
+        ),
+    ] {
+        let result = client.call_task(tool, args, None).await;
+        assert_eq!(result["isError"], json!(true), "{tool}: {result}");
+        assert!(result.get("taskId").is_none(), "{tool}: {result}");
+        assert!(result.get("resultType").is_none(), "{tool}: {result}");
+        let error = &result["structuredContent"]["error"];
+        assert_eq!(error["class"], "invalid_argument", "{tool}: {result}");
+        assert_eq!(
+            error["message"], "wait_seconds must be a non-negative integer",
+            "{tool}: {result}"
+        );
+    }
+    assert!(
+        mock.requests("/api/jobs").is_empty(),
+        "malformed wait_seconds must fail before submitting"
+    );
+    assert!(mock.requests("/api/jobs/status").is_empty());
+
+    // A valid wait_seconds still submits and returns a task handle.
+    mock.push(
+        "/api/jobs",
+        202,
+        job_at(JOB_SUBMIT, "check", "queued", json!({"queued_at": Q})),
+    );
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job_at(
+            JOB_SUBMIT,
+            "check",
+            "running",
+            json!({"queued_at": Q, "started_at": S}),
+        ),
+    );
+    let created = client
+        .call_task(
+            "run_check",
+            json!({"source": {"kind": "upload", "id": "src-1"}, "wait_seconds": 5}),
+            None,
+        )
+        .await;
+    assert_eq!(created["resultType"], "task", "{created}");
+    assert_eq!(created["taskId"], JOB_SUBMIT);
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
 async fn mcpt_3_non_augmentable_tool_stays_sync_with_tasks_negotiated() {
     let (mock, url) = spawn_mock().await;
     let journal = temp_journal("mcpt3-sync");
@@ -714,6 +790,99 @@ async fn mcpt_3_terminal_job_at_first_status_check_returns_sync_result() {
 // ─────────────────────────────────────────────────────────────────────────────
 // MCPT.4 — tasks/get projects job state and reconstructs the sync result
 // ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: failed, unsupported and timed_out job_submit verdicts.
+async fn mcpt_4_tasks_get_job_submit_failed_unsupported_timed_out_are_tool_errors() {
+    let (mock, url) = spawn_mock().await;
+    let journal = temp_journal("mcpt4-submit-verdicts");
+    let mut client = Harness::spawn_with_env(&url, &journal, None, None, TASKS_ENV);
+    let _ = initialize(&mut client, TASK_PROTOCOL_VERSION, true).await;
+    mock.push(
+        "/api/jobs",
+        202,
+        job_at(JOB_SUBMIT, "command", "queued", json!({"queued_at": Q})),
+    );
+    let created = client
+        .call_task(
+            "job_submit",
+            json!({"kind": "command", "input": {"command": {"argv": ["true"]}}}),
+            None,
+        )
+        .await;
+    assert_eq!(created["taskId"], JOB_SUBMIT);
+
+    // failed with failing checks -> completed with isError true and class code_failed
+    let mut failed = job_at(
+        JOB_SUBMIT,
+        "command",
+        "failed",
+        json!({"queued_at": Q, "started_at": S, "finished_at": F}),
+    );
+    failed["error"] = json!({"code": "tests_failed", "message": "one test failed"});
+    failed["result"] = json!({"status": "failed", "checks": [{"name": "test", "status": "failed"}], "error": null});
+    mock.push("/api/jobs/status", 200, failed.clone());
+    let get = client
+        .request("tasks/get", json!({"taskId": JOB_SUBMIT}))
+        .await;
+    let result = &get["result"];
+    assert_eq!(result["status"], "completed", "{get}");
+    let expected_error = json!({
+        "class": "code_failed",
+        "message": "one test failed",
+        "retryable": false,
+        "details": {"job": failed}
+    });
+    assert_eq!(result["result"], expected_tool_error(&expected_error));
+    assert_eq!(result["result"]["isError"], json!(true));
+
+    // unsupported -> completed with isError true and class unsupported
+    let mut unsupported = job_at(
+        JOB_SUBMIT,
+        "command",
+        "unsupported",
+        json!({"queued_at": Q, "started_at": S, "finished_at": F}),
+    );
+    unsupported["error"] = json!({"code": "unsupported_job_kind", "message": "kind not supported"});
+    mock.push("/api/jobs/status", 200, unsupported.clone());
+    let get = client
+        .request("tasks/get", json!({"taskId": JOB_SUBMIT}))
+        .await;
+    let result = &get["result"];
+    assert_eq!(result["status"], "completed", "{get}");
+    let expected_error = json!({
+        "class": "unsupported",
+        "message": "kind not supported",
+        "retryable": false,
+        "details": {"job": unsupported}
+    });
+    assert_eq!(result["result"], expected_tool_error(&expected_error));
+    assert_eq!(result["result"]["isError"], json!(true));
+
+    // timed_out -> completed with isError true and class infra_transient (retryable)
+    let mut timed_out = job_at(
+        JOB_SUBMIT,
+        "command",
+        "timed_out",
+        json!({"queued_at": Q, "started_at": S, "finished_at": F}),
+    );
+    timed_out["error"] = json!({"code": "timeout", "message": "job timed out"});
+    mock.push("/api/jobs/status", 200, timed_out.clone());
+    let get = client
+        .request("tasks/get", json!({"taskId": JOB_SUBMIT}))
+        .await;
+    let result = &get["result"];
+    assert_eq!(result["status"], "completed", "{get}");
+    let expected_error = json!({
+        "class": "infra_transient",
+        "message": "job timed out",
+        "retryable": true,
+        "details": {"job": timed_out}
+    });
+    assert_eq!(result["result"], expected_tool_error(&expected_error));
+    assert_eq!(result["result"]["isError"], json!(true));
+    let _ = std::fs::remove_file(&journal);
+}
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: queued/running/succeeded projections of one task.
@@ -1213,6 +1382,146 @@ async fn mcpt_4_job_apply_files_task_replays_recorded_snapshot_only() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: task creation, terminal apply and journal assertions.
+async fn mcpt_4_job_apply_files_does_not_reuse_another_tools_task_record() {
+    let (mock, url) = spawn_mock().await;
+    let journal = temp_journal("mcpt4-apply-foreign-record");
+    let files = json!([changed_file("Cargo.toml", b"toml = true\n")]);
+    let mut client = Harness::spawn_with_env(&url, &journal, None, None, TASKS_ENV);
+    let _ = initialize(&mut client, TASK_PROTOCOL_VERSION, true).await;
+    open_workspace(&mut client, &mock, "w", 5).await;
+
+    mock.push(
+        "/api/jobs",
+        202,
+        job_at(JOB_SUBMIT, "format", "queued", json!({"queued_at": Q})),
+    );
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job_at(
+            JOB_SUBMIT,
+            "format",
+            "running",
+            json!({"queued_at": Q, "started_at": S}),
+        ),
+    );
+    let created = client
+        .call_task(
+            "run_format",
+            json!({"source": {"kind": "workspace", "id": "w"}}),
+            None,
+        )
+        .await;
+    assert_eq!(created["resultType"], "task", "{created}");
+    assert_eq!(created["taskId"], JOB_SUBMIT);
+    let task_lines = journal_task_lines(&journal);
+    assert_eq!(task_lines.len(), 1);
+    assert_eq!(task_lines[0]["tool"], "run_format");
+
+    let mut done = job_at(
+        JOB_SUBMIT,
+        "format",
+        "succeeded",
+        json!({"queued_at": Q, "started_at": S, "finished_at": F}),
+    );
+    done["result"] = json!({
+        "status": "succeeded",
+        "checks": [],
+        "files": files,
+        "workspaces": [{"id": WS, "revision": 5}]
+    });
+    let applied = json!({"id": WS, "revision": 6, "results": []});
+    mock.push("/api/jobs/status", 200, done);
+    mock.push("/api/workspaces/apply", 200, applied.clone());
+
+    let result = client
+        .call_task("job_apply_files", json!({"job": JOB_SUBMIT}), None)
+        .await;
+    assert_eq!(result, expected_tool_ok(&applied), "{result}");
+    assert!(result.get("taskId").is_none(), "{result}");
+    assert!(result.get("resultType").is_none(), "{result}");
+
+    let apply_calls = mock.requests("/api/workspaces/apply");
+    assert_eq!(apply_calls.len(), 1);
+    assert_eq!(apply_calls[0].body["id"], WS);
+    assert_eq!(apply_calls[0].body["expected_revision"], json!(5));
+    assert_eq!(apply_calls[0].body["ops"][0]["path"], "Cargo.toml");
+    let task_lines = journal_task_lines(&journal);
+    assert_eq!(
+        task_lines.len(),
+        1,
+        "job_apply_files must not write a second task record: {task_lines:?}"
+    );
+    assert_eq!(task_lines[0]["tool"], "run_format");
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+async fn mcpt_4_job_apply_files_with_another_tools_record_non_terminal_follows_sync_flow() {
+    let (mock, url) = spawn_mock().await;
+    let journal = temp_journal("mcpt4-apply-foreign-running");
+    let mut client = Harness::spawn_with_env(&url, &journal, None, None, TASKS_ENV);
+    let _ = initialize(&mut client, TASK_PROTOCOL_VERSION, true).await;
+    open_workspace(&mut client, &mock, "w", 5).await;
+    mock.push(
+        "/api/jobs",
+        202,
+        job_at(JOB_SUBMIT, "format", "queued", json!({"queued_at": Q})),
+    );
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job_at(
+            JOB_SUBMIT,
+            "format",
+            "running",
+            json!({"queued_at": Q, "started_at": S}),
+        ),
+    );
+    let created = client
+        .call_task(
+            "run_format",
+            json!({"source": {"kind": "workspace", "id": "w"}}),
+            None,
+        )
+        .await;
+    assert_eq!(created["taskId"], JOB_SUBMIT);
+
+    let running = job_at(
+        JOB_SUBMIT,
+        "format",
+        "running",
+        json!({"queued_at": Q, "started_at": S}),
+    );
+    mock.push("/api/jobs/status", 200, running.clone());
+    mock.push("/api/jobs/status", 200, running);
+    let result = client
+        .call_task("job_apply_files", json!({"job": JOB_SUBMIT}), None)
+        .await;
+    assert_eq!(result["isError"], json!(true), "{result}");
+    assert!(result.get("taskId").is_none(), "{result}");
+    assert!(result.get("resultType").is_none(), "{result}");
+    let error = &result["structuredContent"]["error"];
+    assert_eq!(error["class"], "infra_transient", "{result}");
+    assert_eq!(error["retryable"], json!(true), "{result}");
+    assert_eq!(
+        error["message"],
+        format!("job {JOB_SUBMIT} is still not terminal; call job_wait first"),
+        "{result}"
+    );
+    assert!(mock.requests("/api/workspaces/apply").is_empty());
+    let task_lines = journal_task_lines(&journal);
+    assert_eq!(
+        task_lines.len(),
+        1,
+        "job_apply_files must not write a second task record: {task_lines:?}"
+    );
+    assert_eq!(task_lines[0]["tool"], "run_format");
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
 async fn mcpt_4_tasks_get_unknown_and_service_404_are_task_not_found() {
     let (mock, url) = spawn_mock().await;
     let journal = temp_journal("mcpt4-unknown");
@@ -1529,6 +1838,63 @@ async fn mcpt_6_concurrent_requests_answered_during_inflight_call() {
         "job_wait returned before its wait elapsed: {:?}",
         start.elapsed()
     );
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+async fn mcpt_6_notifications_cancelled_aborts_inflight_request_and_adapter_stays_alive() {
+    let (mock, url) = spawn_mock().await;
+    let journal = temp_journal("mcpt6-cancel-notification");
+    let mut client = Harness::spawn_with_env(
+        &url,
+        &journal,
+        None,
+        None,
+        &[("CODING_MCP_TASKS", "1"), ("CODING_MCP_POLL_MS", "100")],
+    );
+    let _ = initialize(&mut client, TASK_PROTOCOL_VERSION, true).await;
+    mock.push(
+        "/api/jobs/status",
+        200,
+        job_at(
+            JOB_SUBMIT,
+            "command",
+            "running",
+            json!({"queued_at": Q, "started_at": S}),
+        ),
+    );
+    let start = Instant::now();
+    let long_id = client
+        .send_request(
+            "tools/call",
+            json!({"name": "job_wait", "arguments": {"job": JOB_SUBMIT, "wait_seconds": 4}}),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    client
+        .notify("notifications/cancelled", json!({"requestId": long_id}))
+        .await;
+    let ping_id = client.send_request("ping", json!({})).await;
+    let ping = client.read_response(ping_id).await;
+    assert_eq!(ping["id"], json!(ping_id));
+    assert_eq!(ping["result"], json!({}), "{ping}");
+    assert!(
+        start.elapsed() < Duration::from_millis(2000),
+        "adapter did not answer ping after cancelling the in-flight call: {:?}",
+        start.elapsed()
+    );
+
+    // Polling for the aborted request stops while the adapter stays responsive.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let settled = mock.requests("/api/jobs/status").len();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        mock.requests("/api/jobs/status").len(),
+        settled,
+        "aborted job_wait kept polling /api/jobs/status"
+    );
+    let next_ping = client.request("ping", json!({})).await;
+    assert_eq!(next_ping["result"], json!({}), "{next_ping}");
     let _ = std::fs::remove_file(&journal);
 }
 
