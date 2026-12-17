@@ -81,61 +81,65 @@ From `conveyor@origin/main`:
 - `docs/SPEC_V2.md:914-915, 1483, 2003` — implementation runs "through coding jobs"; the coding
   actions are `coding_jobs.create|get`. The retired n8n coding node's catalogue
   (`docs/design/coding-catalogue.js`) recorded **367 operations** across the Python fleet — the
-  historical size of the surface that is now 11 routes. The T13 gate ("a development job calls
+  historical size of the surface that was 11 routes at the 2026-12-14 audit and has since grown
+  with the route families recorded below. The T13 gate ("a development job calls
   coding through the broker") is recorded closed in the programme file while no seeded flow
   dispatches one, and T6 is marked "NOT built".
 
 ## Service-by-service map
 
-Status legend: **ported** = a job kind does the work; **partial** = job kind exists but does less;
-**stub** = accepted and answers `unsupported`; **absent** = no equivalent; **n/a** = library.
+Status legend: **ported** = a job kind or route does the work; **partial** = an equivalent exists
+but does less; **intentionally replaced** = a different deterministic design replaces the Python
+behaviour; **stub** = accepted and answers `unsupported`; **absent** = no equivalent; **n/a** =
+library.
 
 ### coding-containers (workspaces, port 8691)
 
 | Family (routes) | Rust status | Verdict |
 |---|---|---|
 | Workspace lifecycle: list/create/get/status/delete, mkdir/touch/write-file/files/search/move/delete (`/api/workspaces/*`) | **ported** — `/api/workspaces/*` routes (`src/routes/workspaces.rs`) create, read, search, apply, import, diff and delete workspaces; `apply` includes `mkdir` and directory-prefix `move`/`delete`; a job consumes `source: {kind: "workspace", id}` and runs in one ephemeral Pod | **ported** |
-| Workspace git: status/diff/commit/restore/branch/fetch/push | **absent** | **drop** — delivery is `github_op`; there is no persistent checkout to diff |
-| `install-dependencies`, `dependency-status`, `package-upgrade`, `package-modify` | **partial** — `dependency_upgrade` supports the outdated lookup and `input.upgrade {apply: true, packages?}` (lockfile rewrite within manifest constraints, returning changed files); `check` plans install deps; arbitrary manifest add/remove/replace is absent | **fold** — see backlog status row 3 |
-| `exec`, `exec/async`, `exec/jobs/{id}` (arbitrary allowlisted command) | **absent, by design** — the runner runs compiled-in plans only (`src/runner/mod.rs`) | **drop** |
+| Workspace git: status/diff/commit/restore/branch/fetch/push | **ported** — `POST /api/git/{status,diff,commit,restore,branch,push,fetch}` (`src/routes/git.rs`, `src/workspace_git.rs` via `src/git/{state,remote}.rs`). Git state is metadata over durable workspace revisions in Postgres (branches → commits → revision, remote base/last push), no local checkout; `push` is explicit, requires the output allowlist and a private repo, refuses protected/default branches and a moved remote head; `fetch` requires the source allowlist | **ported** |
+| `install-dependencies`, `dependency-status`, `package-upgrade`, `package-modify` | **ported** — `/api/packages/*` (`src/routes/packages.rs`, `src/packages/`) exposes deterministic status/inventory and manifest add/remove/replace edits (Cargo, Python, JS/TS), install via a bounded `command` job, in-range upgrade via `dependency_upgrade`; `/api/packages/upgrade/{major,cve}` accept explicit edits but registry/advisory lookups return `unavailable` with a reason (no registry/advisory source); `/api/packages/system/*` offers known/detect/dockerfile/ci system-dependency generation | **ported** (workspace package routes) |
+| `exec`, `exec/async`, `exec/jobs/{id}` (arbitrary allowlisted command) | **partial** — the runner runs compiled-in plans (`src/runner/mod.rs`) plus the bounded `command` job kind; interactive execution exists only inside opt-in, TTL-bounded session Pods (`POST /api/sessions/exec`, allowlisted argv, no shell) | **ported as sessions / command kind** |
 | `execute-agent` (Claude Code / Codex), `agent-capabilities` | **absent** | **drop** — conveyor runs agents itself |
 | `repos` (secondary read-only repo) | **ported** — multi-source jobs, 1–8 named sources | **ported** |
-| `services` (background workspace services start/probe/stop), container health routes, `validation/multi-line-code-snippet` | **absent** | **drop** — no long-lived container; the runner starts throwaway PG/Redis for `test`/`check` |
+| `services` (background workspace services start/probe/stop), container health routes, `validation/multi-line-code-snippet` | **partial** — session Pods start/list/stop/probe allowlisted long-running services (`POST /api/sessions/services/*`); snippets are statically validated by `/api/validation/snippet` and `/api/validation/snippets` (tree-sitter; no execution); there are no implicit long-lived workspace containers and the runner still starts throwaway PG/Redis for `test`/`check` | **ported for sessions; container health dropped** |
 
 ### coding-github (port 8692)
 
 | Family | Rust status | Verdict |
 |---|---|---|
-| Repo read: file/tree/`get-repository`/`get-branch`/`compare*` | **partial** — `repo_tree`, `repo_file` (allowlisted repos, App token); no compare/branch-list/search | **drop** the rest — conveyor's own code paths cover them |
+| Repo read: file/tree/`get-repository`/`get-branch`/`compare*` | **ported** — `repo_tree`/`repo_file` job kinds and `POST /api/github` gateway reads (`repos_get`, `repos_list`, `branches_list`/`get`, `commits_get`/`files`/`compare`, `pulls_get`/`files`/`list`, `repo_tree`, `repo_contents`, `code_search`) over the source allowlist with the App token | **ported** |
 | Delivery: `fork`, `create-upstream-pr`, `apply-changes`, `create-pull-request`, `mark-pull-request-ready`, `update-pull-request-body` | **partial** — `github_op` creates/updates a branch + PR from an overlaid tree (`src/deliver.rs`) with `branch`, `commit_message`, `body`, `draft`, `mark_ready`, `prune`, `root` and include/exclude filters; no fork | **ported** (no fork) |
-| `validate-pull-request` (security/performance/quality/comprehensive), `pr-actions/*` callbacks, `webhooks/webhook` receiver | **absent** | **drop** — orchestration of retired analyzers and webhook-driven automation; conveyor has its own trigger path |
-| Issues/PRs API: get/list/comment/labels/close/merge/pr-checks/list-pr-files/list-workflow-runs | **absent** | **drop** — conveyor owns its GitHub client for branches/commits/PRs/checks/compare/contents (it never merges); the one genuine gap is the GitHub issues API (no method in conveyor's `integrations/github.rs`) — no consumer today |
-| `ci-wait`, `ci-wait/{id}` (durable wait for PR checks) | **absent** | **drop** — conveyor polls checks itself |
+| `validate-pull-request` (security/performance/quality/comprehensive) | **partial** — `POST /api/validation/pr` (`src/git/pr_validation.rs`) computes a deterministic rule-based PR validation over two workspace revisions (diff, changed files/symbols, graph impact, security/context findings, score); no network, no model semantic review | **ported (rule-based)** |
+| `pr-actions/*` callbacks, `webhooks/webhook` receiver | **partial** — `POST /api/webhooks/github` verifies the GitHub `X-Hub-Signature-256` HMAC over the raw bounded body, stores deliveries idempotently by delivery id in `github_webhook_events`, and `POST /api/webhooks/list` lists them tenant-scoped; `pr-actions/*` callback automation is absent | **webhook intake ported; callbacks dropped** |
+| Issues/PRs API: get/list/comment/labels/close/merge/pr-checks/list-pr-files/list-workflow-runs | **ported** — `POST /api/github` typed gateway (`src/github_gateway.rs`, 47 closed operations): issues/labels/assignees/milestones, branches/commits/compare, pulls/reviews/checks/merge, Actions runs and workflows, `repos_get`/`repos_list`, with bounded diff reads; reads need `CODING_SOURCE_REPOS`, writes `CODING_OUTPUT_REPOS`, merge/workflow `CODING_GITHUB_ADMIN_REPOS` | **ported** |
+| `ci-wait`, `ci-wait/{id}` (durable wait for PR checks) | **ported** — `ci_wait` job kind (worker-side, no Pod) polls GitHub check runs and Actions runs for a PR or commit to terminal state or timeout; missing checks never report success | **ported** |
 | `internal/github/clone-token` | **absent** — the worker mints installation tokens internally and never exposes one | **drop** |
-| `create-rust-target-repo` | **absent** | **drop** — conveyor's rewrite flow creates repos through its own GitHub integration |
+| `create-rust-target-repo` | **ported (generalised)** — `repo_create` job kind creates a repository (`auto_init: true`) in a `CODING_CREATE_ORGS` organisation via the GitHub App; no Rust-specific scaffolding | **ported** |
 
 ### coding-security (port 8693)
 
 | Family | Rust status | Verdict |
 |---|---|---|
-| `scan/{container}` (sync/async/quick/report), `analyze-vulnerabilities`, `sbom/*`, `scan/{container}/image` | **ported** as job kinds `scan`, `analyze`, `sbom`, `sbom_vulns` (syft+grype) and `image_scan` (image or Dockerfile base-image tree) | **ported** |
-| `dependencies/*` read (inventory, outdated, vulnerable, report) | **ported** — `scan` dependency check and recursive multi-ecosystem inventory (uv/poetry/Pipenv/conda, npm/yarn/pnpm/bun, Cargo, Go, Maven/Gradle, NuGet, composer, Bundler), `analyze` dependency inventory, cargo-deny, `dependency_upgrade` lookup | **ported** |
-| `dependencies/*` write (`upgrade`, `upgrade-major`, `upgrade-cves`, `add`, `remove`, `replace`) | **partial** — `dependency_upgrade` with `input.upgrade.apply: true` rewrites the lockfile within manifest constraints and returns changed files; manifest add/remove/replace and major/CVE-targeted edits are absent | **fold** remaining into `dependency_upgrade` |
-| `validate` snippet, `sandbox-config/*`, `patterns`, `system/*` (detect/generate-script/dockerfile/ci-config/list-known) | **absent, documented as not ported** (`docs/ARCHITECTURE.md`) | **drop** — snippet execution and generated OS manifests were deliberately excluded; the runner toolchain is fixed at image build |
+| `scan/{container}` (sync/async/quick/report), `analyze-vulnerabilities`, `sbom/*`, `scan/{container}/image` | **ported** as job kinds `scan`, `analyze`, `sbom`, `sbom_vulns` (syft+grype) and `image_scan` (image or Dockerfile base-image tree); workspace routes `/api/security/{scan,scan/quick,scan/async,scan/results,scan/stored,report}` run the in-process regex engine and async task store, while the runner job kinds `scan`/`analyze` carry the real toolchain (betterleaks, cargo-audit/pip-audit/trivy, semgrep, syft/grype) | **ported** |
+| `dependencies/*` read (inventory, outdated, vulnerable, report) | **ported with explicit degradation** — job kinds `scan` dependency check, recursive multi-ecosystem inventory (uv/poetry/Pipenv/conda, npm/yarn/pnpm/bun, Cargo, Go, Maven/Gradle, NuGet, composer, Bundler), `analyze` dependency inventory, `dependency_upgrade` lookup; workspace routes `/api/dependencies/{inventory,outdated,vulnerable,report}` give a deterministic in-process inventory, and `outdated`/`vulnerable` always return an explicit `degraded` record with a reason (no registry/advisory source is configured — never "up to date" or "clean") | **ported** |
+| `dependencies/*` write (`upgrade`, `upgrade-major`, `upgrade-cves`, `add`, `remove`, `replace`) | **partial** — `/api/packages/*` (`src/routes/packages.rs`, `src/packages/`) implements deterministic manifest add/remove/replace and status, installs through a bounded `command` job, in-range lockfile upgrade through `dependency_upgrade` apply; `upgrade/major` and `upgrade/cve` apply only caller-supplied `new_constraint`/`target_version` edits and otherwise return `unavailable` (no registry/advisory source); manifest edits are validated and advance the workspace revision | **ported with explicit unavailable lookups** |
+| `validate` snippet, `sandbox-config/*`, `patterns`, `system/*` (detect/generate-script/dockerfile/ci-config/list-known) | **ported (deterministic rule engine)** — `/api/security/patterns`, `/api/security/validate` (snippet or workspace tree), `/api/security/sandbox-config`, `/api/packages/system/{known,detect,dockerfile,ci}` (`src/security/{rules,sandbox,scan}.rs`, `src/packages/system_deps.rs`). Validation is an in-process compiled-in regex catalog (no execution, data-flow, type or exploitability analysis); degraded/truncated validation is never `is_safe`; sandbox config is an advisory recommendation only (never enforced); system dependency detection/generation is deterministic over manifest names/imports/includes, not an OS package scan | **ported (documented limits)** |
 
 ### coding-repo-jobs (port 8695)
 
 | Family | Rust status | Verdict |
 |---|---|---|
-| Durable bulk upgrade queue (`/api/repo-jobs/*`) applying upgrades across owned repos and driving a draft PR | **partial** — `dependency_upgrade` is a per-job lookup or `apply: true` lockfile rewrite; `github_op` delivers a tree as a PR/draft | **fold** into those two kinds; the queue itself is conveyor's flow orchestration |
+| Durable bulk upgrade queue (`/api/repo-jobs/*`) applying upgrades across owned repos and driving a draft PR | **partial** — `dependency_upgrade` is a per-job lookup or `apply: true` lockfile rewrite; `/api/packages/*` adds manifest edits; `github_op` delivers a tree as a PR/draft | **fold** into those kinds and package routes; the queue itself is conveyor's flow orchestration |
 
 ### coding-testing (port 8689)
 
 | Family | Rust status | Verdict |
 |---|---|---|
 | Test execution (`/api/tests/*`, `/api/tests/execute/*`, language executors, workspace runs) | **ported** — `test`, `check`, `lint`, `build`, `format` and `lock` kinds with `rust`/`python`/`js`/`go`/`c`/`java`/`csharp` profiles, coverage for every profile (Gradle Java coverage writes the runner-owned `.coding-jacoco.init.gradle` init script to enable the JaCoCo XML report; Python coverage injects `pytest-cov` with `uv run --with pytest-cov`), bounded `list_tests` for rust/python/go/c/csharp/js/java (Makefile-only C answers `unsupported` at run), JS `test_filter`, Java/C#/Go `integration` + `build_args` plans, bundled JS eslint/prettier/tsc fallbacks, and `evaluate` options `coverage`/`list_tests`/`race` under `evaluate.kind: test`; plans and parsers are covered by unit and fake-tool tests, while real toolchains run in the kata runner image, not on the CI host | **ported** (guarded integration) |
-| Results store/history/archive, orchestration suites and plans | **absent** | **drop** — conveyor's flow records job ids; `GET /api/jobs/{id}` + events is the durable record |
-| AI test insights (`/api/tests/ai/*`, 26 routes) | **absent** | **drop** |
+| Results store/history/archive, orchestration suites and plans | **ported** — `/api/testing/*` (`src/routes/testing.rs`, `src/testing/`): static discovery, job-backed `tests/run`, `coverage/run`, `tests/list`, `tests/batch`, durable bounded suite DAGs (`suites/*`, `execute`/`runs/advance`), test history/metrics/trends/select/impact/flaky/recommendations, report parsers, and `/api/quality/{check,history,trends}`; job runs ingested from failure-only reports keep `cases_complete: false`, and suites are poll-driven | **ported** |
+| AI test insights (`/api/tests/ai/*`, 26 routes) | **intentionally replaced** — `/api/evidence/{insights,test_failure,bug_hunt,architecture_classification,similarity}` assemble bounded, versioned `coding.evidence/1` bundles and `/api/annotations/*` stores append-only tenant-scoped annotations (`note`, `review`, `proposal`, `evidence`); no LLM call, no generated prose/fix/verdict | **replaced by evidence bundles + annotations** |
 | Parity harness (`/api/parity/*`: openapi, schema, behaviour, perf) | **implemented (perf refused)** — `parity_openapi` (`src/parity.rs`), `parity_schema` (`src/parity_schema.rs`) and `parity_behaviour` (`src/parity_behaviour.rs`); `parity_perf` refused at create (`parity_perf` has no consumer). Pure diff/migration-detection and CLI behaviour tests always run in CI; the Postgres 19/Redis integration tests print an explicit `SKIP` when those binaries are absent | **done** — backlog item 1 |
 
 ### coding-gateway (port 8687)
@@ -143,25 +147,39 @@ Status legend: **ported** = a job kind does the work; **partial** = job kind exi
 `/api/graphs/*` (graph DB `code_graph`), `/api/cache/*`, `/api/grammars/*`, `/api/visualization/*`,
 `/api/health/metrics/*` (centrality, rankings, multi-language parser stats), `/api/validation/*`
 (entity-consistency checks), `/api/jobs` (Kubernetes pytest jobs), reverse proxy and WebSocket proxy
-to the other services, aggregated `/openapi.json` + `/docs`. **All absent; all drop** — the gateway
-aggregated services that no longer exist and owned the code-graph database, which gitops #5340
-dropped. The only useful residue is `/docs/openapi.json`, which this service serves for its own
-single document (PR #59).
+to the other services, aggregated `/openapi.json` + `/docs`. **Dropped:** the graph database
+(`code_graph`), cache, grammar store, visualization and metrics services, Kubernetes pytest
+orchestration, reverse proxy and WebSocket proxy — these were the multi-service product gitops
+#5340 retired. **Re-established statelessly in this service:** graph/architecture/diagram/
+traceability/impact (`/api/workspaces/*`, `src/intelligence/`), combined project graph/stats/
+architecture (`/api/projects/*`), validation/reference/consistency/architecture-rule/stats routes
+and extended analysis (`/api/validation/*`, `/api/analysis/*`, `src/intelligence/{validation,
+stats,rules,analysis_ext}.rs`), and `/docs/openapi.json` for its own single document (PR #59).
+No graph DB or long-lived cache exists.
 
 ### coding-analysis (port 8688)
 
 Tree-sitter static analysis across 8 languages (`/api/analysis/*` 6 sub-routers, `/api/analysis/graphs/*`,
-`/api/analysis/visualization/*`, `/api/bug-hunter/*`, `/api/quality/*` + WS). **Absent except**
-`analyze` (bounded `structure`/`complexity`/`duplication`/`dependency`/`quality`/`hunts`
-families) and the workspace tree-sitter symbol outline (Rust, Python, JS/TS, Go, C/C++, Java,
-C#). **Drop** — the code-graph engine, contract scanning, bug hunts and quality history were the
-retired product's engine; no estate consumer.
+`/api/analysis/visualization/*`, `/api/bug-hunter/*`, `/api/quality/*` + WS). **Ported
+statelessly:** `analyze` families (`structure`, `complexity`, `duplication`, `dependency`,
+`quality`, `hunts`), workspace tree-sitter symbols, `/api/validation/*`, `/api/analysis/*`
+(API surface, data models, entrypoints, service graph, call graph, docs), `/api/quality/*`,
+code intelligence (`src/intelligence/`), the pure-Rust `contract` job scanner (`src/contracts/`,
+modes `check`/`dead_surface`/`flow`/`graphql`, runs in the runner Pod), and the `hunt`
+job kind (`src/hunt/`) — a **new deterministic** line-based bug-hunter implementation with
+stable fingerprints and recheck against a baseline (no model, network or process execution).
+**Dropped:** the long-lived code-graph engine, visualization and quality WebSocket streams — no
+estate consumer (quality history/trends are now stored per tenant and served by `/api/quality/*`).
 
 ### coding-ai (port 8690)
 
 LLM-backed insights, failure analysis, test recommendations, architecture classification
-(`/api/ai/*`, 21 routes; all traffic through `worker_management`). **Absent. Drop** — conveyor and
-inference-router own the estate's LLM path.
+(`/api/ai/*`, 21 routes; all traffic through `worker_management`). **Intentionally replaced, not
+ported** — `/api/evidence/*` returns deterministic `coding.evidence/1` bundles (insights, bug
+hunt, test failure, architecture classification facts with a closed ArchiMate 3.2 schema,
+structural similarity) and `/api/annotations/*` records append-only annotations/proposals; no
+LLM call, prompt, generated prose, model verdict or generated fix exists (`src/annotations/`).
+Conveyor and inference-router own the estate's LLM path.
 
 ### coding-realtime (port 8694)
 
@@ -336,6 +354,77 @@ without the graph DB or containers (`src/intelligence/`, issue #111):
 
 The code graph is job/workspace-scoped and stateless (no long-lived container, no graph database);
 retired orchestration, AI-insight, realtime and IDE surfaces remain out of scope.
+
+## Route-family implementations (2026-12-18)
+
+The workspace-facing families from the retired fleet now exist in Rust, all tenant-scoped through
+`X-Tenant-Id`, registered in `src/lib.rs` and covered by the action catalog:
+
+- **Workspace git** — `/api/git/{status,diff,commit,restore,branch,push,fetch}` and
+  `/api/validation/pr` (`src/workspace_git.rs`, `src/git/{state,remote,pr_validation}.rs`).
+  Branches/commits map to immutable workspace revisions in Postgres; there is no local git
+  worktree. `push` is the only remote write, requires `CODING_OUTPUT_REPOS`, a private target,
+  and refuses protected/default branches or a moved remote head; `fetch` requires
+  `CODING_SOURCE_REPOS`. PR validation is deterministic and rule-based, with no semantic model
+  review.
+- **Sessions** — `/api/sessions/*` (`src/sessions/`, migration `0018_sessions.sql`): opt-in
+  (`opt_in: true`), TTL-bounded sandbox Pods holding one pinned workspace revision, with
+  allowlisted `exec` (Kubernetes exec subresource, no shell), service start/list/stop/probe,
+  explicit edits synced back as a new revision, verified teardown and a reaper. An expired or
+  unverified teardown is reported honestly, never hidden.
+- **Packages** — `/api/packages/*` (`src/packages/`): deterministic manifest inventory and
+  add/remove/replace edits for Cargo, Python and JS/TS, bounded install via the `command` job,
+  in-range lockfile upgrade via `dependency_upgrade`, and system-dependency detection/generation
+  (`/api/packages/system/*`). `upgrade/major` and `upgrade/cve` apply only caller-supplied
+  `new_constraint`/`target_version` edits; registry freshness and advisory lookups return explicit
+  `unavailable`/degraded responses. Generated system text is a recommendation, not an executed
+  install.
+- **Testing and quality** — `/api/testing/*` and `/api/quality/*` (`src/testing/`): static
+  discovery, job-backed test/coverage/list/batch execution, durable suite DAGs advanced by polls,
+  run history/metrics/trends/selection/impact/flaky detection/recommendations, report parsers,
+  and weighted quality scores with persisted history. History ingested from failure-only job
+  reports marks `cases_complete: false`; missing signals are never counted as perfect.
+- **Validation and analysis** — `/api/validation/*` and `/api/analysis/*`
+  (`src/intelligence/{validation,analysis_ext,stats,rules}.rs`): tree-sitter syntax checks,
+  static reference/consistency/architecture-rule checks, graph statistics (bounded centrality),
+  API surface, data models, entrypoints, service graph, call graph and documentation. Parse
+  failures and unsupported inputs are typed non-valid/`not_computed` results, never passes.
+- **Security and dependencies** — `/api/security/*` and `/api/dependencies/*`
+  (`src/security/`): an in-process compiled-in regex rule catalog and workspace scan/grading
+  engine, advisory sandbox recommendations, and deterministic dependency inventory. The workspace
+  `dependencies/outdated` and `dependencies/vulnerable` routes are **always explicit degraded**
+  (no registry or advisory source is configured in this service); the runner job kinds `scan`,
+  `analyze`, `sbom`, `sbom_vulns` and `image_scan` carry the real toolchain. Grading fails
+  closed on degraded/truncated scans.
+- **Contracts** — `contract` job kind (`src/contracts/`, `src/runner/contracts.rs`): a pure-Rust
+  scanner running inside the runner Pod with modes `check`, `dead_surface`, `flow` and `graphql`
+  returning `coding.contracts/1`. No subprocess, network or LLM; parse errors/truncation can
+  never read as a clean pass. The `src/routes/contracts.rs` route module is mounted but
+  currently has no HTTP routes.
+- **Hunt** — `hunt` job kind (`src/hunt/`): a new deterministic, line-based bug-hunter
+  implementation for Rust/Python/JS/Go/C/Java/C# with normalized findings, stable fingerprints
+  and `recheck` against a baseline job (new/fixed/unchanged). No model, network or process
+  execution; findings metadata only.
+- **Annotations and evidence** — `/api/evidence/*` and `/api/annotations/*`
+  (`src/annotations/`, migration `0022_annotations.sql`): bounded, versioned `coding.evidence/1`
+  bundles and append-only annotations (`note`, `review`, `proposal`, `evidence`) with explicit
+  supersede and soft delete; ArchiMate proposals are validated against the closed schema.
+  **No LLM call is made**: these intentionally replace `coding-ai` rather than porting it.
+- **Webhooks** — `POST /api/webhooks/github` and `POST /api/webhooks/list`
+  (`src/routes/webhooks.rs`, migration `0020_github.sql`): HMAC-SHA256 verification over the raw
+  bounded body, idempotent storage by delivery id, tenant-scoped listing. No PR callback
+  automation is triggered.
+- **Projects** — `/api/projects/*` (`src/project_store.rs`, `src/projects.rs`, migration
+  `0015_projects.sql`): tenant-scoped groups of workspace repositories with combined graph
+  (`coding.project_graph/1`), statistics (`coding.project_stats/1`) and architecture collection
+  (`coding.project_architecture/1`); cross-repository edges come only from declared manifest
+  package dependencies, never similarity or filename guessing. Deleting a project never deletes
+  its workspaces.
+
+Intentionally dropped remains: `fork`, arbitrary shell/long-lived implicit workspace containers,
+the graph DB/cache/grammars/visualization/WebSocket product surfaces, LLM-backed AI routes
+(replaced by evidence bundles + annotations), realtime WebSocket gateway, internal clone-token
+exposure, and container health routes.
 
 ## Method / evidence
 

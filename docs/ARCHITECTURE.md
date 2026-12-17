@@ -111,9 +111,15 @@ cancellation within one 200 ms cancel poll.
   the lookup could not run), `sbom` (a `CycloneDX` catalog of the materialised tree by syft),
   `sbom_vulns` (syft then grype over the materialised tree, bounded findings), `image_scan`
   (trivy over `input.image` or the `FROM` base images of a Dockerfile tree in `input.source`),
-  and the code-intelligence batch kinds `graph`, `diagram`, `architecture`, `traceability` and
+  the code-intelligence batch kinds `graph`, `diagram`, `architecture`, `traceability` and
   `impact` (worker-side, no Pod; each returns the same document as its workspace route, plus
-  `status: "succeeded"` and, for a workspace source, `workspaces`).
+  `status: "succeeded"` and, for a workspace source, `workspaces`), `repo_tree` and `repo_file`
+  (worker-side reads from allowlisted repositories), `ci_wait` (worker-side bounded poll of
+  GitHub check runs/Actions runs; missing checks are never success), `hunt` (worker-side
+  deterministic line-based bug-hunter detectors and `recheck` against a baseline job's
+  fingerprints; `input.hunt` closed spec), and `contract` (in-Pod pure-Rust contract scanner,
+  `input.contract {mode: check|dead_surface|flow|graphql, paths?}`, output schema
+  `coding.contracts/1`). `parity_perf` remains refused at create.
 - `github`: worker-side (no Pod) PR feedback loop. `input.github {operation, repo, number?, ref?, base?, body?, page?, per_page?}`: reads `pr_state`, `pr_checks`, `pr_files`, `pr_comments`, `issue`, `issue_comments`, `branch`, `compare` (repo on `CODING_SOURCE_REPOS`) and comments `pr_comment`, `issue_comment` (repo on `CODING_OUTPUT_REPOS`). Lists are capped at 100 items with `next`. A comment carries a hidden `<!-- coding-job:<id> -->` marker so a lease retry returns the existing comment instead of posting twice. No merge/fork/branch write exists.
 - `input.options.test_filter`: restrict a `test`/`check` run to matching tests where the
   compiled-in argv can honour it — Rust nextest/llvm-cov `-E`, Python pytest `-k`, Go `go test
@@ -521,36 +527,119 @@ code. The worker's clock starts at Pod creation and adds the `Pending` interval 
 
 ## Store and tenancy
 
-PostgreSQL (`sqlx`, runtime queries only, migrations embedded from `migrations/`). The tenant is
-the trusted `X-Tenant-Id` header (`src/tenant.rs`), with `CODING_DEFAULT_TENANT` as the fallback
-used by the client when none is configured. Every store query is tenant-scoped, including the
-HTTP MCP state tables from migration `0013_mcp_http_state.sql` (`mcp_aliases`,
-`mcp_current_workspaces`, `mcp_workspace_revisions`, `mcp_deleted_workspaces`, `mcp_jobs`,
-`mcp_idempotency`, `mcp_tasks`), whose primary keys include `tenant_id` so replicas share state
-without session affinity and cross-tenant tasks are indistinguishable from unknown ones.
+PostgreSQL (`sqlx`, runtime queries only, migrations embedded from `migrations/` via
+`sqlx::migrate!`). The tenant is the trusted `X-Tenant-Id` header (`src/tenant.rs`), with
+`CODING_DEFAULT_TENANT` as the fallback used by the client when none is configured. Every store
+query is tenant-scoped, including the HTTP MCP state tables from migration
+`0013_mcp_http_state.sql` (`mcp_aliases`, `mcp_current_workspaces`, `mcp_workspace_revisions`,
+`mcp_deleted_workspaces`, `mcp_jobs`, `mcp_idempotency`, `mcp_tasks`), whose primary keys
+include `tenant_id` so replicas share state without session affinity and cross-tenant tasks are
+indistinguishable from unknown ones.
+
+### Migrations (0001–0022; 0019 and 0021 unused)
+
+| migration | contents |
+|---|---|
+| `0001_init.sql` | placeholder (no schema) |
+| `0002_core.sql` | jobs, job events, initial workspaces table |
+| `0003_sources.sql` | uploaded source archives |
+| `0004_job_statuses.sql` | terminal `unsupported`/`timed_out` statuses |
+| `0005_workspaces.sql` | durable workspace trees, blobs, files, base snapshot |
+| `0006_workspace_idempotency.sql` | workspace route idempotency claims |
+| `0007_workspace_bases.sql` | per-repository delivery bases and imported entries |
+| `0008_job_idempotency.sql` | job request hash and active-key uniqueness |
+| `0009_workspace_history.sql` | immutable revision manifests (`workspace_revisions`, `workspace_revision_files`) |
+| `0010_workspace_symlinks.sql` | symlink file mode `120000` |
+| `0011_job_files.sql` | changed-file job artifact transport |
+| `0012_workspace_roots.sql` | workspace roots, origin and `read_only` |
+| `0013_mcp_http_state.sql` | HTTP MCP identifiers-only state tables |
+| `0014_job_artifacts.sql` | complete report artifact transport |
+| `0015_projects.sql` | projects and project repositories |
+| `0016_security.sql` | async security scan tasks and stored results |
+| `0017_testing.sql` | test suites/runs/steps, test runs and cases, quality scores |
+| `0018_sessions.sql` | interactive workspace sessions |
+| `0020_github.sql` | workspace git state/branches/commits and stored GitHub webhook events |
+| `0022_annotations.sql` | append-only annotations |
+
+`0019` and `0021` have no migration file (numbering gaps).
 
 ## HTTP surface
 
-`/health`, `/api/health`, `/api/health/ready`, `/mcp` (POST, raw JSON-RPC; 404 unless
-`CODING_MCP_HTTP` is enabled), `/api/jobs` (POST), `/api/jobs/status` (POST),
-`/api/jobs/list` (POST),
-`/api/jobs/{id}` (GET), `/api/jobs/{id}/cancel` (POST), `/api/jobs/{id}/events` (GET),
-`/api/jobs/files` (POST), `/api/jobs/files/upload` (POST), `/api/jobs/artifacts` (POST),
-`/api/jobs/artifacts/upload` (POST), `/api/sources` (POST),
-`/api/sources/{id}/blob` (GET), `/api/capabilities` (GET, static profile/tool/kind/schema document), `/api/openapi.json`,
-`/docs/openapi.json` (the same document, unauthenticated), and the workspace routes (all POST, id
-in the body): `/api/workspaces`, `/api/workspaces/status`, `/api/workspaces/tree`,
-`/api/workspaces/read`, `/api/workspaces/blob`, `/api/workspaces/search`,
-`/api/workspaces/apply`, `/api/workspaces/import`, `/api/workspaces/diff`,
-`/api/workspaces/symbols`, `/api/workspaces/list`, `/api/workspaces/delete`,
-`/api/workspaces/restore`, `/api/workspaces/revisions`, `/api/workspaces/checkpoint`,
-`/api/workspaces/graph`, `/api/workspaces/architecture`, `/api/workspaces/diagrams`,
-`/api/workspaces/traceability`, `/api/workspaces/impact`;
-job control is also
-reachable as static `POST /api/jobs/cancel` and `POST /api/jobs/events`. Every handler is
-registered once, through `routes!` in `src/lib.rs`, so the served router and the OpenAPI document
-cannot drift; the two spec paths are mounted directly beside the router so the document does not
-document itself.
+Every handler is registered once, through `routes!` in `src/lib.rs`, so the served router and
+the OpenAPI document cannot drift; the two spec paths are mounted directly beside the router so
+the document does not document itself. The mounted route modules are `src/routes/`:
+`actions`, `annotations`, `artifacts`, `capabilities`, `contracts`, `git`, `github`, `health`,
+`jobs`, `mcp`, `packages`, `projects`, `security`, `sessions`, `sources`, `testing`,
+`validation`, `webhooks`, `workspaces`. Route families (the workspace, project, git, security,
+testing, session, package, annotation and evidence routes are static-path `POST`s with the id in
+the JSON body):
+
+- **health / meta**: `GET /health`, `/api/health`, `/api/health/ready`, `/api/capabilities`
+  (static profile/tool/kind/schema document), `/api/openapi.json`, `/docs/openapi.json` (same
+  document, unauthenticated).
+- **actions**: `GET /api/actions` (static action catalog), `POST /api/actions/build`
+  (server-side typed request builder).
+- **jobs**: `POST /api/jobs`, `/api/jobs/status`, `/api/jobs/list`, `/api/jobs/cancel`,
+  `/api/jobs/events`, `/api/jobs/files`, `/api/jobs/files/upload`, `/api/jobs/artifacts`,
+  `/api/jobs/artifacts/upload`; `GET /api/jobs/{id}`, `/api/jobs/{id}/events`;
+  `POST /api/jobs/{id}/cancel`.
+- **sources**: `POST /api/sources`, `GET /api/sources/{id}/blob`.
+- **github**: `POST /api/github` (typed gateway, 47 closed operations).
+- **workspaces**: `POST /api/workspaces` (create), `/api/workspaces/status`, `/tree`, `/read`,
+  `/blob`, `/search`, `/apply`, `/import`, `/diff`, `/symbols`, `/list`, `/delete`, `/restore`,
+  `/revisions`, `/checkpoint`, `/graph`, `/architecture`, `/diagrams`, `/traceability`,
+  `/impact`.
+- **projects**: `POST /api/projects` (create), `/api/projects/list`, `/get`, `/delete`,
+  `/add_repo`, `/remove_repo`, `/graph`, `/stats`, `/architecture`.
+- **git / PR validation**: `POST /api/git/status`, `/api/git/diff`, `/api/git/commit`,
+  `/api/git/restore`, `/api/git/branch`, `/api/git/push`, `/api/git/fetch`;
+  `POST /api/validation/pr`.
+- **validation / analysis**: `POST /api/validation/syntax`, `/snippet`, `/snippets`,
+  `/references`, `/consistency`, `/architecture-rules`, `/stats`; `POST /api/analysis/api-surface`,
+  `/api/analysis/data-models`, `/entrypoints`, `/service-graph`, `/call-graph`, `/docs`.
+- **security / dependencies**: `POST /api/security/patterns`, `/validate`, `/sandbox-config`,
+  `/scan`, `/scan/quick`, `/scan/async`, `/scan/results`, `/scan/stored`, `/report`;
+  `POST /api/dependencies/inventory`, `/outdated`, `/vulnerable`, `/report`.
+- **testing / quality**: `POST /api/testing/discover`, `/api/testing/tests/run`,
+  `/coverage/run`, `/tests/list`, `/tests/batch`, `/suites/*` (create/update/get/list/delete,
+  `steps/*`, `execute`, `runs/get`, `runs/advance`, `history`, `metrics`), `/history/*`
+  (`record`, `ingest`, `list`, `get`), `/metrics`, `/trends`, `/select`, `/impact`, `/flaky`,
+  `/recommendations`, `/parse/failures`, `/parse/junit`, `/parse/coverage`;
+  `POST /api/quality/check`, `/history`, `/trends`.
+- **sessions**: `POST /api/sessions/open`, `/status`, `/close`, `/exec`, `/services/start`,
+  `/services/list`, `/services/stop`, `/services/probe`, `/sync`, `/reap`.
+- **packages**: `POST /api/packages/status`, `/install`, `/upgrade/in-range`, `/upgrade/major`,
+  `/upgrade/cve`, `/add`, `/remove`, `/replace`, `/system/known`, `/system/detect`,
+  `/system/dockerfile`, `/system/ci`.
+- **annotations / evidence**: `POST /api/evidence/insights`, `/api/evidence/bug_hunt`,
+  `/test_failure`, `/architecture_classification`, `/similarity`; `POST /api/annotations/create`,
+  `/list`, `/get`, `/delete`, `/supersede`.
+- **webhooks**: `POST /api/webhooks/github` (GitHub App delivery intake, HMAC-verified and
+  idempotent by delivery id), `POST /api/webhooks/list` (tenant-scoped stored deliveries).
+- **contracts**: the route module (`src/routes/contracts.rs`) is mounted but currently registers
+  no routes; contract scanning is the `contract` job kind.
+- **MCP**: `POST /mcp` (raw JSON-RPC; 404 unless `CODING_MCP_HTTP` is enabled).
+
+### Action catalog
+
+`GET /api/actions` serves the static, compiled-in action catalog (`src/action_catalog/`,
+contract version `1`): every runnable capability grouped as `execution`, `analysis`, `security`,
+`github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages` and `annotations`.
+An entry carries its stable dotted `id` (for example `job.test`, `workspace.apply`,
+`contract.graphql`, `github.gateway.issues_create`), description, execution target
+(`job|github|workspace|session`), typed binding, `requires_repo`/`requires_source`/`destructive`
+flags, target endpoint (`method`, `path`) and typed field descriptors (kind, required, enum
+values, defaults, limits). Group modules own their entries and typed request builders.
+`POST /api/actions/build` takes `{action_id, fields}`, validates the fields against the entry
+(unknown, missing, mistyped or out-of-range values are `400 invalid_action_fields`; unknown id
+`400 invalid_action`; malformed body `400 invalid_request`) and returns the typed HTTP request
+`{method, path, body}` the console submits. A unit test asserts every action's builder produces
+its declared endpoint and that every endpoint is a registered OpenAPI route.
+
+The same catalog generates the MCP tool surface: one `coding_action_<id>` tool per action
+(dots in the id become underscores, so `job.test` is `coding_action_job_test`) with the catalog
+field schema, plus four bounded resource templates. Both MCP transports expose them; see
+`docs/MCP.md`. The catalog itself is static and needs no tenant or database read.
 
 ## Code intelligence
 
@@ -746,7 +835,7 @@ commit}`. It runs in the worker (no Pod); a non-allowlisted organisation is refu
 
 ### GitHub gateway (`POST /api/github`)
 
-The typed gateway runs 42 closed operations in the worker: issues/labels/assignees/milestones,
+The typed gateway runs 47 closed operations in the worker: issues/labels/assignees/milestones,
 branches/commits/compare, pull requests/reviews/checks/merge, Actions runs and workflows, plus
 `repos_get` (one allowlisted repository's metadata) and `repos_list` (an allowlisted
 organisation's repositories, filtered to `CODING_SOURCE_REPOS`; an owner with no source
@@ -894,7 +983,8 @@ storage.
 | module | role |
 |---|---|
 | `domain.rs` | the closed contract and its validation |
-| `routes/` | the handlers above (including `routes/mcp.rs`, the HTTP MCP endpoint) |
+| `routes/` | route modules mounted from `routes/mod.rs`: `actions`, `annotations`, `artifacts`, `capabilities`, `contracts`, `git`, `github`, `health`, `jobs`, `mcp`, `packages`, `projects`, `security`, `sessions`, `sources`, `testing`, `validation`, `webhooks`, `workspaces` |
+| `action_catalog/` | static action catalog: 13 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders |
 | `store.rs` | tenant-scoped PostgreSQL access; the source reaper |
 | `worker.rs` | claim → prepare → create → reap → record; concurrency, lease, reapers |
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |
@@ -907,22 +997,35 @@ storage.
 | `runner/command.rs` | the `command` kind: compiled-in allowlist, direct-argv execution, output caps, changed files |
 | `runner/coverage.rs` | normalized coverage: profile report paths and pure parsers (pytest JSON, lcov, llvm-cov JSON, Go coverprofile, Istanbul, JaCoCo, Cobertura/gcovr) |
 | `runner/discovery.rs` | bounded `list_tests` parsers (pytest collect, nextest/cargo list, go test -list, ctest -N, dotnet test --list-tests) plus static JS/TS and Java discovery |
+| `runner/contracts.rs` | in-Pod execution of the `contract` job kind, attaching the `coding.contracts/1` report |
+| `runner/postgres.rs`, `runner/redis.rs` | lazy throwaway PostgreSQL 19 / Redis inside the Pod |
+| `runner/upgrade.rs`, `runner/crate_map.rs` | outdated dependency lookup and the compiled-in PyPI→crate map |
 | `parity.rs` | the in-Pod `OpenAPI` diff for `parity_openapi` (slice and union forms) |
 | `parity_schema.rs` | the in-Pod database schema snapshot/diff for `parity_schema` |
 | `parity_behaviour.rs` | the in-Pod bounded CLI/HTTP replay for `parity_behaviour` |
 | `limits.rs` | shared caps for upload, import, pack/unpack and delivery |
 | `workspace.rs` | pure tree engine: edit ops, strict unified patch, search, diff, caps |
 | `workspace_store.rs` | tenant-scoped Postgres storage for workspace trees (columns, blobs, revisions, history manifests, checkpoint/restore) |
-| `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped) |
+| `workspace_git.rs` | GitHub repository tarball import for `from: git` (bounded, prefixed-stripped); also re-exports `git/state.rs` (branch/commit/revision metadata in Postgres), `git/remote.rs` (explicit allowlisted fetch/push) and `git/pr_validation.rs` (deterministic PR validation) |
+| `project_store.rs`, `projects.rs` | tenant-scoped project groups of workspaces; pure combined graph, statistics and architecture composition (`coding.project_graph/1`, `coding.project_stats/1`, `coding.project_architecture/1`) |
+| `contracts.rs`, `contracts/*` | pure-Rust contract scanning (`check`, `dead_surface`, `flow`, `graphql`) and the `coding.contracts/1` report, run inside the runner Pod |
+| `hunt.rs`, `hunt/detectors.rs` | `hunt` job kind: deterministic line-based bug-hunter detectors, normalized findings with fingerprints, and `recheck` against a baseline |
+| `security/` | in-process regex pattern catalog and validation, workspace redacted scan/grading/hotspots, dependency inventory with explicit degraded outdated/vulnerable responses, advisory sandbox recommendations, async scan store |
+| `testing/` | static test discovery, job-backed test/coverage requests, durable suite DAGs, run history/metrics/trends/flaky/selection/impact/recommendations, report parsers, quality scoring and history |
+| `sessions/` | opt-in TTL-bounded workspace session Pods: model/validation, Kubernetes REST + WebSocket exec client, runtime lifecycle, services, sync/reap and Postgres store |
+| `packages/` | manifest and lockfile inventory/deterministic edits (Cargo, Python, JS/TS), runtime binding to jobs and workspaces, system-dependency detection and Dockerfile/CI text generation |
+| `annotations.rs`, `annotations/*` | deterministic `coding.evidence/1` bundles, append-only annotation store, ArchiMate validation and evidence collectors; no LLM calls |
 | `symbols.rs` | tree-sitter outline (Rust/Python/JS/TS/Go/C/C++/Java/C# definitions and imports) for `/symbols` |
-| `intelligence/` | pure code intelligence: graph, analyses, architecture bundle, diagrams, traceability/anchors, impact |
+| `intelligence/` | pure code intelligence: graph, analyses, architecture bundle, diagrams, traceability/anchors, impact; `analysis_ext.rs` (API surface, data models, entrypoints, service graph, call graph, docs); `validation.rs` (syntax, references, consistency); `stats.rs` (graph stats/centrality); `rules.rs` (architecture rules) |
 | `intelligence_jobs.rs` | worker-side `graph`/`diagram`/`architecture`/`traceability`/`impact` batch jobs (no Pod) |
 | `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |
+| `github_gateway.rs` | typed GitHub gateway (`/api/github`, 47 closed operations, read/write/admin allowlists) |
+| `routes/webhooks.rs` | GitHub App webhook intake (HMAC-SHA256 over raw bytes, idempotent by delivery id) and tenant-scoped stored-events list in `github_webhook_events` (migration `0020_github.sql`) |
 | `routes/workspaces.rs` | the workspace HTTP handlers |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |
 | `source_archive.rs` | the gzip-tar packer, per-entry reader and hostile-input validator |
 | `client/` | `coding check` and the generated git hooks |
-| `mcp/` | shared MCP protocol/tools, local stdio adapter (`coding-mcp`), HTTP transport (`http.rs`) and the fail-closed `coding mcp-hook` |
+| `mcp/` | shared MCP protocol/tools, catalog-generated tools/resources (`actions.rs`), local stdio adapter (`coding-mcp`), HTTP transport (`http.rs`) and the fail-closed `coding mcp-hook` |
 | `github_app.rs` | App JWT → installation token for github.com clones |
 | `tenant.rs` | the trusted-header extractor |
 | `config.rs` | environment configuration |

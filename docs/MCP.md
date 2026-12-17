@@ -155,7 +155,60 @@ It never writes repository file content, tool arguments with file text, or `CODI
 ## Tool surface
 
 All tool names are exposed under the MCP server name `coding`, so Claude Code sees them as
-`mcp__coding__<tool>`.
+`mcp__coding__<tool>`. `tools/list` returns the fixed tools documented below plus one generated
+tool per action in `GET /api/actions`; both transports serve the same list.
+
+### Catalog-generated tools
+
+Every action in the static action catalog (`src/action_catalog/`) becomes an MCP tool
+(`src/mcp/actions.rs`, appended to `tools::definitions()`):
+
+- **Name** — `coding_action_<id>` where dots in the action id become underscores, so `job.test`
+  is `coding_action_job_test` and `github.gateway.issues_create` is
+  `coding_action_github_gateway_issues_create`. The tool `title` is the catalog title; the
+  description names the action id, its execution target (`job`, `github`, `workspace` or
+  `session`) and adds a destructive-confirmation note when the entry is marked destructive.
+- **Input schema** — generated from the entry's typed field descriptors: `string`, `text`,
+  `path`, `ref`, `repo`, `file`, `symbol` and `snippet` fields are strings (`maxLength`/`pattern`
+  when set), `enum` is a string enum, `integer` carries `minimum`/`maximum`, `boolean` is a
+  boolean, `list` is an array (`items` typed; `maxItems` when set), `edits` and `named_sources`
+  are arrays of objects, and `source` is an object. Declared defaults are included; `required`
+  lists required fields; `additionalProperties` is `false`.
+- **Execution** — a call validates arguments through the entry's typed request builder (the same
+  builder as `POST /api/actions/build`; unknown, missing, mistyped or out-of-range values fail
+  with class `invalid_argument`), then executes the produced request against the coding API via
+  the transport's `Context.post`. Only `POST` requests are supported. Auth and tenancy are the
+  transport's own: stdio uses `CODING_URL`, `CODING_TENANT` and optional `CODING_TOKEN`; HTTP
+  loops back to the service's own listener with only the inbound `x-tenant-id`.
+- **Synchronous** — catalog-generated tools are not task-augmentable; they carry no
+  `execution.taskSupport` and always return the normal `CallToolResult` (the SEP-2663 task
+  helpers apply to the fixed job-backed tools only). The tool covers the catalog's action groups:
+  job kinds (`job.<kind>`), analyze families, security/dependencies, GitHub legacy and gateway
+  operations, workspace routes and edit ops, git, contracts, testing, quality, sessions, packages,
+  annotations/evidence, validation/analysis and webhooks.
+- **Local filesystem** — no catalog tool reads the server's local filesystem. Only the
+  stdio-only fixed tools `source_upload` and `workspace_open` with `from.kind: "local"` do (see
+  [Local source upload](#local-source-upload)); over HTTP they fail with class `unsupported`.
+
+### Resources
+
+`initialize` advertises `resources: {"listChanged": false, "subscribe": false}`. The server
+exposes no static resources: `resources/list` returns `resources: []` together with the four
+bounded templates, and `resources/templates/list` returns the same four templates. All are
+read-only projections of bounded coding API routes and use the transport's normal auth and
+tenant path:
+
+| URI template | reads | backing route |
+|---|---|---|
+| `coding://jobs/{id}/result` | job status, timings and typed result JSON | `POST /api/jobs/status` |
+| `coding://workspaces/{workspace_id}/file/{+path}` | one workspace file's text, optional `?start_line=&end_line=` | `POST /api/workspaces/read` |
+| `coding://workspaces/{workspace_id}/graph` | deterministic code graph (`coding.graph/1`) | `POST /api/workspaces/graph` |
+| `coding://projects/{project_id}/graph` | combined multi-repo project graph | `POST /api/projects/graph` |
+
+`{+path}` is percent-decoded before the read request; only `start_line` and `end_line` query
+parameters are accepted. `resources/read` returns
+`contents: [{uri, mimeType: "application/json", text: <serialized JSON>}]`; an unknown or
+malformed URI is `-32602` with class `invalid_argument`. Resources read no local filesystem.
 
 ### Workspaces
 
