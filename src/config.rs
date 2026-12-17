@@ -2,6 +2,7 @@
 //! `BIND_ADDR` explicitly (gitops onboarding picks the port), so the binary never guesses one.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
@@ -24,6 +25,16 @@ pub struct Config {
     /// `CODING_DEFAULT_TENANT` (optional). Used when a request carries no `X-Tenant-Id`.
     /// Only for in-cluster callers with no trusted edge (conveyor). Unset is fail-closed.
     pub default_tenant: Option<String>,
+    /// `CODING_MCP_HTTP`: serve the HTTP MCP transport at `POST /mcp`. Default off.
+    pub mcp_http: bool,
+    /// `CODING_MCP_HTTP_URL` (optional): overrides the loopback base URL derived from `BIND_ADDR`.
+    pub mcp_http_url: Option<String>,
+    /// `CODING_MCP_POLL_MS`: task poll interval (default 500 ms, clamped 10..=5000 ms).
+    pub mcp_poll_interval: Duration,
+    /// `CODING_MCP_TASKS`: offer the SEP-2663 tasks extension over HTTP. Default off.
+    pub mcp_tasks_enabled: bool,
+    /// `CODING_MCP_TASK_TTL_MS`: default task TTL (default 7 days, clamped 60 s..=365 days).
+    pub mcp_task_ttl_ms: u64,
 }
 
 impl Config {
@@ -54,11 +65,26 @@ impl Config {
                 name: "BIND_ADDR",
                 reason: format!("{e} (expected host:port, e.g. 0.0.0.0:9000)"),
             })?;
+        let mcp_http = crate::mcp::client::parse_tasks_enabled(get("CODING_MCP_HTTP").as_deref());
+        let mcp_http_url = get("CODING_MCP_HTTP_URL")
+            .map(|url| url.trim().trim_end_matches('/').to_owned())
+            .filter(|url| !url.is_empty());
+        let mcp_poll_interval =
+            crate::mcp::client::parse_poll_interval(get("CODING_MCP_POLL_MS").as_deref());
+        let mcp_tasks_enabled =
+            crate::mcp::client::parse_tasks_enabled(get("CODING_MCP_TASKS").as_deref());
+        let mcp_task_ttl_ms =
+            crate::mcp::client::parse_task_ttl(get("CODING_MCP_TASK_TTL_MS").as_deref());
         Ok(Self {
             database_url,
             database_migrate_url: get("DATABASE_MIGRATE_URL"),
             bind_addr,
             default_tenant: get("CODING_DEFAULT_TENANT"),
+            mcp_http,
+            mcp_http_url,
+            mcp_poll_interval,
+            mcp_tasks_enabled,
+            mcp_task_ttl_ms,
         })
     }
 }
@@ -159,9 +185,40 @@ mod tests {
         let c = cfg(&[("DATABASE_URL", "postgres://x"), ("BIND_ADDR", "0.0.0.0:9")]).unwrap();
         assert_eq!(c.bind_addr.port(), 9);
         assert_eq!(c.database_migrate_url, None);
+        assert!(!c.mcp_http);
+        assert_eq!(c.mcp_http_url, None);
+        assert_eq!(c.mcp_poll_interval, Duration::from_millis(500));
+        assert!(!c.mcp_tasks_enabled);
+        assert_eq!(c.mcp_task_ttl_ms, 604_800_000);
         assert!(matches!(
             cfg(&[("DATABASE_URL", "postgres://x"), ("BIND_ADDR", "nope")]),
             Err(ConfigError::Invalid { .. })
         ));
+    }
+
+    #[test]
+    fn parses_the_http_mcp_flag_and_settings() {
+        let c = cfg(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("BIND_ADDR", "0.0.0.0:9"),
+            ("CODING_MCP_HTTP", "On"),
+            ("CODING_MCP_HTTP_URL", "http://127.0.0.1:7000/"),
+            ("CODING_MCP_POLL_MS", "5"),
+            ("CODING_MCP_TASKS", "true"),
+            ("CODING_MCP_TASK_TTL_MS", "120000"),
+        ])
+        .unwrap();
+        assert!(c.mcp_http);
+        assert_eq!(c.mcp_http_url.as_deref(), Some("http://127.0.0.1:7000"));
+        assert_eq!(c.mcp_poll_interval, Duration::from_millis(10));
+        assert!(c.mcp_tasks_enabled);
+        assert_eq!(c.mcp_task_ttl_ms, 120_000);
+        let off = cfg(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("BIND_ADDR", "0.0.0.0:9"),
+            ("CODING_MCP_HTTP", "false"),
+        ])
+        .unwrap();
+        assert!(!off.mcp_http);
     }
 }

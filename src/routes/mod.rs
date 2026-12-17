@@ -2,6 +2,7 @@ pub mod capabilities;
 pub mod github;
 pub mod health;
 pub mod jobs;
+pub mod mcp;
 pub mod sources;
 pub mod workspaces;
 

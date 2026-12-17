@@ -330,6 +330,29 @@ async fn serve() -> Result<(), StartupError> {
         .map(std::sync::Arc::new);
     let listener = TcpListener::bind(cfg.bind_addr).await?;
     tracing::info!(addr = %listener.local_addr()?, "listening");
+    let mcp_http = if cfg.mcp_http {
+        let base_url = cfg
+            .mcp_http_url
+            .clone()
+            .unwrap_or_else(|| coding::mcp::http::default_base_url(cfg.bind_addr));
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|error| {
+                StartupError::Worker(coding::error::AppError::Unavailable(format!(
+                    "mcp http client: {error}"
+                )))
+            })?;
+        Some(std::sync::Arc::new(coding::mcp::http::McpHttpConfig::new(
+            client,
+            base_url,
+            cfg.mcp_poll_interval,
+            cfg.mcp_tasks_enabled,
+            cfg.mcp_task_ttl_ms,
+        )))
+    } else {
+        None
+    };
     axum::serve(
         listener,
         app(AppState {
@@ -340,6 +363,7 @@ async fn serve() -> Result<(), StartupError> {
             github_app,
             create_orgs: coding::repo_create::configured_create_orgs(),
             github_admin_repos: coding::allowlist::configured_github_admin_repos(),
+            mcp_http,
         }),
     )
     .with_graceful_shutdown(shutdown_signal())
