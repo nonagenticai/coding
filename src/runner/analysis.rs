@@ -22,23 +22,34 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::domain::AnalyzeFamily;
-use crate::runner::duplication;
+use crate::domain::{
+    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, DuplicationConfigMode, DuplicationKind,
+    DuplicationReportMode, canonical_analyze_language,
+};
+use crate::runner::duplication::{self, DetectOptions, KindSelection};
+use crate::runner::duplication_config::{self, ConfigKeyKind, ConfigLoad, ExclusionRules};
 use crate::runner::exec::{Cancellation, Stop};
 use crate::runner::result::{
-    Check, CheckStatus, ComplexityReport, DependencyInventory, DependencyItem, DuplicationReport,
-    FamilyReport, FamilyStatus, Finding, Findings, FunctionComplexity, MAX_COMPLEXITY_TOP,
-    MAX_DEPENDENCY_ITEMS, MAX_FINDING_ITEMS, MAX_STRUCTURE_LANGUAGES, StructureSummary,
+    Check, CheckStatus, ComplexityReport, DependencyInventory, DependencyItem, DuplicationCluster,
+    DuplicationConfigKey, DuplicationConfigReport, DuplicationCoverage, DuplicationEngine,
+    DuplicationGate, DuplicationOptionsReport, DuplicationReport, DuplicationScopeReport,
+    DuplicationTruncationReason, FamilyReport, FamilyStatus, Finding, Findings, FunctionComplexity,
+    MAX_COMPLEXITY_TOP, MAX_DEPENDENCY_ITEMS, MAX_DUPLICATION_CLUSTERS, MAX_FINDING_ITEMS,
+    MAX_STRUCTURE_LANGUAGES, ReportArtifact, StructureSummary,
 };
 use crate::runner::security::{self, ToolRun, Tools};
 use crate::symbols;
 
-/// The most files the structure and complexity families read from one tree.
+/// The most files the structure, complexity and duplication families analyze from one tree.
 pub const MAX_ANALYSIS_FILES: usize = 1_000;
+/// The raw walk cap before scope/language/policy filtering; generous so unsupported files do
+/// not consume the analysis cap. Exceeding it is reported as `walk_cap`.
+pub const MAX_ANALYSIS_WALK_FILES: usize = 50_000;
 /// The largest source file the structure and complexity families read.
 pub const MAX_ANALYZE_FILE_BYTES: usize = 512 * 1024;
 /// The most functions the complexity family analyzes before marking the report truncated.
@@ -324,6 +335,9 @@ struct FamilyRun {
     complexity: Option<ComplexityReport>,
     duplication: Option<DuplicationReport>,
     dependencies: Option<DependencyInventory>,
+    artifact: Option<ReportArtifact>,
+    scope_applied: Option<bool>,
+    scope_note: Option<String>,
 }
 
 impl FamilyRun {
@@ -336,6 +350,9 @@ impl FamilyRun {
             complexity: None,
             duplication: None,
             dependencies: None,
+            artifact: None,
+            scope_applied: None,
+            scope_note: None,
         }
     }
 
@@ -348,21 +365,29 @@ impl FamilyRun {
             complexity: None,
             duplication: None,
             dependencies: None,
+            artifact: None,
+            scope_applied: None,
+            scope_note: None,
         }
     }
 }
 
-/// Run `analyze` over one materialised tree. `requested` is the caller's family list; empty
-/// selects every family applicable to the detected ecosystem.
+/// Run `analyze` over one materialised tree. `spec` is the caller's analyze request (families,
+/// scope, duplication options); an absent spec or empty family list selects every family
+/// applicable to the detected ecosystem.
+#[allow(clippy::too_many_lines)] // reason: one analyze run assembles every family check/report.
 pub async fn run(
     tools: &Tools,
     dir: &Path,
     source: Option<&str>,
     target_dir: &Path,
-    requested: &[AnalyzeFamily],
+    spec: Option<&AnalyzeSpec>,
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> security::Verdict {
+    let default_spec = AnalyzeSpec::default();
+    let spec = spec.unwrap_or(&default_spec);
+    let requested = &spec.families;
     let ecosystem = detect_ecosystem(dir);
     let families: Vec<AnalyzeFamily> = if requested.is_empty() {
         ecosystem.applicable().to_vec()
@@ -382,13 +407,15 @@ pub async fn run(
             security::describe_ecosystem(dir)
         ));
     }
+    let scope_requested = !spec.scope.is_empty();
     let mut checks = Vec::new();
     let mut reports = Vec::new();
+    let mut artifact: Option<Box<ReportArtifact>> = None;
     for family in families {
         let started = Instant::now();
         let run = if ecosystem.supports(family) {
             match run_family(
-                tools, family, ecosystem, dir, source, target_dir, deadline, cancel,
+                tools, family, ecosystem, dir, source, target_dir, spec, deadline, cancel,
             )
             .await
             {
@@ -409,6 +436,27 @@ pub async fn run(
             FamilyStatus::Failed => CheckStatus::Failed,
             FamilyStatus::Unsupported => CheckStatus::Unavailable,
         };
+        let file_family = matches!(
+            family,
+            AnalyzeFamily::Structure | AnalyzeFamily::Complexity | AnalyzeFamily::Duplication
+        );
+        let (scope_applied, scope_note) = if let Some(applied) = run.scope_applied {
+            (Some(applied), run.scope_note)
+        } else if scope_requested && file_family {
+            (Some(true), None)
+        } else if scope_requested {
+            (
+                Some(false),
+                Some("scope applies to structure, complexity and duplication only".to_owned()),
+            )
+        } else {
+            (None, None)
+        };
+        if let Some(mut report_artifact) = run.artifact {
+            report_artifact.source_key.clear();
+            report_artifact.source_key.push_str(source.unwrap_or(""));
+            artifact = Some(Box::new(report_artifact));
+        }
         checks.push(Check {
             source: source.map(str::to_owned),
             name: check_name(family).to_owned(),
@@ -428,6 +476,8 @@ pub async fn run(
             complexity: run.complexity,
             duplication: run.duplication,
             dependencies: run.dependencies,
+            scope_applied,
+            scope_note,
             duration_ms,
         });
     }
@@ -436,6 +486,7 @@ pub async fn run(
         ecosystem: ecosystem.as_str().to_owned(),
         checks,
         families: reports,
+        artifact,
     }
 }
 
@@ -462,13 +513,14 @@ async fn run_family(
     dir: &Path,
     source: Option<&str>,
     target_dir: &Path,
+    spec: &AnalyzeSpec,
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> Result<FamilyRun, security::Verdict> {
     Ok(match family {
-        AnalyzeFamily::Structure => run_structure(dir),
-        AnalyzeFamily::Complexity => run_complexity(dir),
-        AnalyzeFamily::Duplication => run_duplication(dir),
+        AnalyzeFamily::Structure => run_structure(dir, &spec.scope),
+        AnalyzeFamily::Complexity => run_complexity(dir, &spec.scope),
+        AnalyzeFamily::Duplication => run_duplication(dir, spec),
         AnalyzeFamily::Dependency => run_dependency(dir, ecosystem),
         AnalyzeFamily::Quality => {
             run_quality(tools, ecosystem, dir, source, target_dir, deadline, cancel).await?
@@ -502,7 +554,7 @@ fn skip_dir(name: &str) -> bool {
     )
 }
 
-/// The tree's relative file paths, sorted and bounded at `max_files`.
+/// The tree's relative file paths, sorted and bounded at `max_files` (raw walk; caller filters).
 fn collect_source_files(dir: &Path, max_files: usize) -> (Vec<String>, bool) {
     let mut stack = vec![dir.to_path_buf()];
     let mut files = Vec::new();
@@ -548,6 +600,7 @@ fn collect_source_files(dir: &Path, max_files: usize) -> (Vec<String>, bool) {
     (files, truncated)
 }
 
+#[allow(dead_code)] // kept for the existing structure/complexity helper contract.
 fn read_bounded(dir: &Path, relative: &str) -> Option<String> {
     let path = dir.join(relative);
     let metadata = std::fs::metadata(&path).ok()?;
@@ -557,28 +610,223 @@ fn read_bounded(dir: &Path, relative: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+// ── scoped walker ──────────────────────────────────────────────────────────────────────────
+
+fn compile_globset(patterns: &[String], label: &str) -> Result<Option<GlobSet>, String> {
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        let glob = GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .map_err(|error| format!("{label} glob {pattern:?}: {error}"))?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map(Some)
+        .map_err(|error| format!("{label} globs: {error}"))
+}
+
+fn language_in_scope(path: &str, requested: &BTreeSet<&'static str>) -> bool {
+    let canonical = match symbols::language_name(path).to_ascii_lowercase().as_str() {
+        "c++" => "cpp".to_owned(),
+        "c#" => "csharp".to_owned(),
+        other => other.to_owned(),
+    };
+    match canonical.as_str() {
+        "tsx" => requested.contains("tsx") || requested.contains("typescript"),
+        other => requested.contains(other),
+    }
+}
+
+/// Compiled analyze scope: prefix, then exclude, then include, plus the language filter. No
+/// hidden default excludes (walker `skip_dir` hygiene stays separate).
+struct ScopeFilter {
+    prefix: Option<String>,
+    include: Option<GlobSet>,
+    exclude: Option<GlobSet>,
+    languages: Option<BTreeSet<&'static str>>,
+}
+
+impl ScopeFilter {
+    fn compile(
+        prefix: Option<String>,
+        include: &[String],
+        exclude: &[String],
+        languages: &[String],
+    ) -> Result<Self, String> {
+        let mut requested_languages = BTreeSet::new();
+        for language in languages {
+            let canonical = canonical_analyze_language(language)
+                .ok_or_else(|| format!("unknown analyze language {language:?}"))?;
+            requested_languages.insert(canonical);
+        }
+        Ok(Self {
+            prefix,
+            include: compile_globset(include, "include")?,
+            exclude: compile_globset(exclude, "exclude")?,
+            languages: if requested_languages.is_empty() {
+                None
+            } else {
+                Some(requested_languages)
+            },
+        })
+    }
+
+    fn from_scope(scope: &AnalyzeScope) -> Result<Self, String> {
+        Self::compile(
+            scope.path_prefix.clone(),
+            &scope.include,
+            &scope.exclude,
+            &scope.languages,
+        )
+    }
+
+    fn in_scope(&self, path: &str) -> bool {
+        if let Some(prefix) = &self.prefix
+            && !(path == prefix.as_str() || path.starts_with(&format!("{prefix}/")))
+        {
+            return false;
+        }
+        if let Some(exclude) = &self.exclude
+            && exclude.is_match(path)
+        {
+            return false;
+        }
+        if let Some(include) = &self.include
+            && !include.is_match(path)
+        {
+            return false;
+        }
+        if let Some(languages) = &self.languages
+            && !language_in_scope(path, languages)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+struct WalkedFile {
+    path: String,
+    text: String,
+}
+
+struct WalkOutcome {
+    files: Vec<WalkedFile>,
+    coverage: DuplicationCoverage,
+    reasons: BTreeSet<DuplicationTruncationReason>,
+    matched_exclusions: BTreeMap<String, u64>,
+}
+
+/// Walk one tree, classify every file with the mutually exclusive precedence
+/// `outside_scope → excluded_path → unsupported_language → too_large → unreadable → cap →
+/// analyzed`, and apply the analysis cap after scope/language/policy filtering.
+fn walk_scoped(
+    dir: &Path,
+    scope: &ScopeFilter,
+    exclusions: &ExclusionRules,
+    require_parseable: fn(&str) -> bool,
+) -> WalkOutcome {
+    let mut reasons = BTreeSet::new();
+    let mut coverage = DuplicationCoverage::default();
+    let mut matched_exclusions: BTreeMap<String, u64> = BTreeMap::new();
+    let mut files = Vec::new();
+    let (paths, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
+    if walk_truncated {
+        reasons.insert(DuplicationTruncationReason::WalkCap);
+    }
+    for relative in paths {
+        coverage.files_walked = coverage.files_walked.saturating_add(1);
+        if !scope.in_scope(&relative) {
+            coverage.files_skipped.outside_scope += 1;
+            continue;
+        }
+        coverage.files_in_scope = coverage.files_in_scope.saturating_add(1);
+        if let Some(label) = exclusions.matched_label(&relative) {
+            coverage.files_skipped.excluded_path += 1;
+            *matched_exclusions.entry(label).or_insert(0) += 1;
+            continue;
+        }
+        if !require_parseable(&relative) {
+            coverage.files_skipped.unsupported_language += 1;
+            continue;
+        }
+        let path = dir.join(&relative);
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            coverage.files_skipped.unreadable += 1;
+            reasons.insert(DuplicationTruncationReason::Unreadable);
+            continue;
+        };
+        if metadata.len() > MAX_ANALYZE_FILE_BYTES as u64 {
+            coverage.files_skipped.too_large += 1;
+            reasons.insert(DuplicationTruncationReason::FileTooLarge);
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            coverage.files_skipped.unreadable += 1;
+            reasons.insert(DuplicationTruncationReason::Unreadable);
+            continue;
+        };
+        if usize::try_from(coverage.files_analyzed).unwrap_or(usize::MAX) >= MAX_ANALYSIS_FILES {
+            coverage.files_skipped.cap += 1;
+            reasons.insert(DuplicationTruncationReason::FileCap);
+            continue;
+        }
+        coverage.files_analyzed = coverage.files_analyzed.saturating_add(1);
+        files.push(WalkedFile {
+            path: relative,
+            text,
+        });
+    }
+    coverage.complete = !reasons.iter().any(|reason| {
+        matches!(
+            reason,
+            DuplicationTruncationReason::WalkCap
+                | DuplicationTruncationReason::FileCap
+                | DuplicationTruncationReason::FileTooLarge
+                | DuplicationTruncationReason::Unreadable
+        )
+    });
+    WalkOutcome {
+        files,
+        coverage,
+        reasons,
+        matched_exclusions,
+    }
+}
+
 // ── structure ──────────────────────────────────────────────────────────────────────────────
 
-fn run_structure(dir: &Path) -> FamilyRun {
-    let (files, mut truncated) = collect_source_files(dir, MAX_ANALYSIS_FILES);
+fn run_structure(dir: &Path, scope: &AnalyzeScope) -> FamilyRun {
+    let filter = match ScopeFilter::from_scope(scope) {
+        Ok(filter) => filter,
+        Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
+    };
+    let walk = walk_scoped(
+        dir,
+        &filter,
+        &ExclusionRules::none(),
+        symbols::supports_path,
+    );
+    let mut truncated = !walk.reasons.is_empty();
     let mut outline = symbols::Outline::default();
     let mut languages: BTreeMap<String, u64> = BTreeMap::new();
     let mut loc: u64 = 0;
     let mut counted: u64 = 0;
-    for relative in &files {
-        let Some(text) = read_bounded(dir, relative) else {
-            truncated = true;
-            continue;
-        };
+    for file in &walk.files {
         counted = counted.saturating_add(1);
-        loc = loc.saturating_add(u64::try_from(text.lines().count()).unwrap_or(u64::MAX));
-        let language = symbols::language_name(relative);
+        loc = loc.saturating_add(u64::try_from(file.text.lines().count()).unwrap_or(u64::MAX));
+        let language = symbols::language_name(&file.path);
         if languages.len() < MAX_STRUCTURE_LANGUAGES || languages.contains_key(&language) {
             *languages.entry(language).or_insert(0) += 1;
         } else {
             truncated = true;
         }
-        symbols::parse_file(relative, &text, &mut outline);
+        symbols::parse_file(&file.path, &file.text, &mut outline);
     }
     truncated |= outline.truncated;
     FamilyRun {
@@ -595,25 +843,34 @@ fn run_structure(dir: &Path) -> FamilyRun {
         complexity: None,
         duplication: None,
         dependencies: None,
+        artifact: None,
+        scope_applied: if scope.is_empty() { None } else { Some(true) },
+        scope_note: None,
     }
 }
 
 // ── complexity ─────────────────────────────────────────────────────────────────────────────
 
-fn run_complexity(dir: &Path) -> FamilyRun {
-    let (files, mut truncated) = collect_source_files(dir, MAX_ANALYSIS_FILES);
+fn run_complexity(dir: &Path, scope: &AnalyzeScope) -> FamilyRun {
+    let filter = match ScopeFilter::from_scope(scope) {
+        Ok(filter) => filter,
+        Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
+    };
+    let walk = walk_scoped(
+        dir,
+        &filter,
+        &ExclusionRules::none(),
+        symbols::supports_path,
+    );
+    let mut truncated = !walk.reasons.is_empty();
     let mut metrics: Vec<symbols::FunctionMetric> = Vec::new();
-    for relative in &files {
+    for file in &walk.files {
         if metrics.len() >= MAX_ANALYSIS_FUNCTIONS {
             truncated = true;
             break;
         }
-        let Some(text) = read_bounded(dir, relative) else {
-            truncated = true;
-            continue;
-        };
         let limit = MAX_ANALYSIS_FUNCTIONS - metrics.len();
-        let found = symbols::function_metrics(relative, &text, limit);
+        let found = symbols::function_metrics(&file.path, &file.text, limit);
         if found.len() >= limit
             && limit > 0
             && metrics.len() + found.len() >= MAX_ANALYSIS_FUNCTIONS
@@ -658,35 +915,314 @@ fn run_complexity(dir: &Path) -> FamilyRun {
         }),
         duplication: None,
         dependencies: None,
+        artifact: None,
+        scope_applied: if scope.is_empty() { None } else { Some(true) },
+        scope_note: None,
     }
 }
 
 // ── duplication ────────────────────────────────────────────────────────────────────────────
 
-fn run_duplication(dir: &Path) -> FamilyRun {
-    let (files, mut truncated) = collect_source_files(dir, MAX_ANALYSIS_FILES);
-    let mut inputs = Vec::new();
-    for relative in files {
-        if !symbols::supports_path(&relative) || duplication::is_excluded_path(&relative) {
-            continue;
+/// The resolved duplication request: effective scope, options with provenance, exclusions and
+/// the detector options.
+struct ResolvedDuplication {
+    effective_scope: AnalyzeScope,
+    options: DuplicationOptionsReport,
+    config: DuplicationConfigReport,
+    exclusions: ExclusionRules,
+    detect: DetectOptions,
+    report_mode: DuplicationReportMode,
+    threshold_bp: Option<u32>,
+}
+
+/// Resolve request > `.jscpd.json` > default without executing anything from the tree.
+#[allow(clippy::too_many_lines)] // reason: one linear precedence resolution over every option.
+fn resolve_duplication(dir: &Path, spec: &AnalyzeSpec) -> Result<ResolvedDuplication, String> {
+    let requested_options = &spec.duplication;
+    let load: Option<ConfigLoad> = match requested_options.config {
+        DuplicationConfigMode::Off => None,
+        DuplicationConfigMode::Repo => Some(
+            duplication_config::load_config(dir)
+                .map_err(|reason| format!("duplication config: {reason}"))?,
+        ),
+    };
+    let mut effective_scope = spec.scope.clone();
+    let mut config_keys: Vec<DuplicationConfigKey> = Vec::new();
+    let mut config_report = load
+        .as_ref()
+        .map_or_else(DuplicationConfigReport::default, |load| load.report.clone());
+    let mut sources: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(load) = &load {
+        for record in &load.records {
+            let (applied, superseded_by): (bool, Option<&str>) = match record.kind {
+                ConfigKeyKind::Path => {
+                    let applied = spec.scope.include.is_empty() && spec.scope.path_prefix.is_none();
+                    if applied {
+                        effective_scope.include.extend(load.path_patterns.clone());
+                    }
+                    (applied, Some("input.analyze.scope.include"))
+                }
+                ConfigKeyKind::Ignore => (true, None),
+                ConfigKeyKind::MinTokens => (
+                    requested_options.min_tokens.is_none(),
+                    Some("input.analyze.duplication.min_tokens"),
+                ),
+                ConfigKeyKind::MinLines => (
+                    requested_options.min_lines.is_none(),
+                    Some("input.analyze.duplication.min_lines"),
+                ),
+                ConfigKeyKind::Threshold => (
+                    requested_options.threshold_bp.is_none(),
+                    Some("input.analyze.duplication.threshold_bp"),
+                ),
+                ConfigKeyKind::Ignored => (false, None),
+            };
+            config_keys.push(duplication_config::config_key(
+                record,
+                applied,
+                superseded_by,
+            ));
         }
-        let path = dir.join(&relative);
-        let Ok(metadata) = std::fs::metadata(&path) else {
-            continue;
-        };
-        if metadata.len() > MAX_ANALYZE_FILE_BYTES as u64 {
-            truncated = true;
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        inputs.push(duplication::InputFile {
-            path: relative,
-            text,
-        });
     }
-    let report = duplication::detect(&inputs, truncated);
+    config_report.keys = config_keys;
+    let (min_tokens, min_tokens_source) = if let Some(value) = requested_options.min_tokens {
+        (value, "request")
+    } else if let Some(value) = load.as_ref().and_then(|load| load.min_tokens) {
+        (value, "repo_config")
+    } else {
+        (10, "default")
+    };
+    let (min_lines, min_lines_source) = if let Some(value) = requested_options.min_lines {
+        (value, "request")
+    } else if let Some(value) = load.as_ref().and_then(|load| load.min_lines) {
+        (value, "repo_config")
+    } else {
+        (1, "default")
+    };
+    let (min_similarity_bp, min_similarity_source) =
+        if let Some(value) = requested_options.min_similarity_bp {
+            (value, "request")
+        } else {
+            (5_000, "default")
+        };
+    let (threshold_bp, threshold_source) = if let Some(value) = requested_options.threshold_bp {
+        (Some(value), "request")
+    } else if let Some(value) = load.as_ref().and_then(|load| load.threshold_bp) {
+        (Some(value), "repo_config")
+    } else {
+        (None, "default")
+    };
+    let (kinds, kinds_source) = if requested_options.kinds.is_empty() {
+        (
+            vec![
+                DuplicationKind::Exact,
+                DuplicationKind::Normalized,
+                DuplicationKind::Near,
+            ],
+            "default",
+        )
+    } else {
+        (requested_options.kinds.clone(), "request")
+    };
+    let kind_names: Vec<String> = kinds.iter().map(|kind| kind.as_str().to_owned()).collect();
+    let selection = KindSelection {
+        exact: kinds.contains(&DuplicationKind::Exact),
+        normalized: kinds.contains(&DuplicationKind::Normalized),
+        near: kinds.contains(&DuplicationKind::Near),
+    };
+    let report_mode = requested_options.report;
+    let report_source = if report_mode == DuplicationReportMode::Inline {
+        "default"
+    } else {
+        "request"
+    };
+    let config_source = match requested_options.config {
+        DuplicationConfigMode::Off => "default",
+        DuplicationConfigMode::Repo => "request",
+    };
+    let use_default_excludes = requested_options.use_default_excludes;
+    let default_excludes_source = if use_default_excludes {
+        "default"
+    } else {
+        "request"
+    };
+    sources.insert("config".to_owned(), config_source.to_owned());
+    sources.insert("min_tokens".to_owned(), min_tokens_source.to_owned());
+    sources.insert("min_lines".to_owned(), min_lines_source.to_owned());
+    sources.insert(
+        "min_similarity_bp".to_owned(),
+        min_similarity_source.to_owned(),
+    );
+    sources.insert("kinds".to_owned(), kinds_source.to_owned());
+    sources.insert("threshold_bp".to_owned(), threshold_source.to_owned());
+    sources.insert("report".to_owned(), report_source.to_owned());
+    sources.insert(
+        "use_default_excludes".to_owned(),
+        default_excludes_source.to_owned(),
+    );
+    let ignore_entries = load
+        .as_ref()
+        .map_or_else(Vec::new, |load| load.ignore_entries.clone());
+    let exclusions = ExclusionRules::build(use_default_excludes, &ignore_entries)?;
+    let options = DuplicationOptionsReport {
+        min_tokens,
+        min_lines,
+        min_similarity_bp,
+        threshold_bp,
+        kinds: kind_names,
+        use_default_excludes,
+        sources,
+    };
+    let detect = DetectOptions {
+        min_tokens,
+        min_lines,
+        min_similarity_bp,
+        kinds: selection,
+        exclusions: exclusions.clone(),
+    };
+    Ok(ResolvedDuplication {
+        effective_scope,
+        options,
+        config: config_report,
+        exclusions,
+        detect,
+        report_mode,
+        threshold_bp,
+    })
+}
+
+#[derive(serde::Serialize)]
+struct DuplicationArtifactPayload<'a> {
+    format: &'a str,
+    engine: DuplicationEngine,
+    scope: &'a DuplicationScopeReport,
+    options: &'a DuplicationOptionsReport,
+    coverage: &'a DuplicationCoverage,
+    truncation_reasons: &'a [DuplicationTruncationReason],
+    clusters: &'a [DuplicationCluster],
+}
+
+#[allow(clippy::too_many_lines)] // reason: one bounded report assembly over resolved options.
+fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
+    let resolved = match resolve_duplication(dir, spec) {
+        Ok(resolved) => resolved,
+        Err(reason) => return FamilyRun::failed(reason),
+    };
+    let scope_filter = match ScopeFilter::from_scope(&resolved.effective_scope) {
+        Ok(filter) => filter,
+        Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
+    };
+    let walk = walk_scoped(
+        dir,
+        &scope_filter,
+        &resolved.exclusions,
+        duplication::supports_path,
+    );
+    let inputs: Vec<duplication::InputFile> = walk
+        .files
+        .iter()
+        .map(|file| duplication::InputFile {
+            path: file.path.clone(),
+            text: file.text.clone(),
+        })
+        .collect();
+    let outcome = duplication::detect_with_options(&inputs, &resolved.detect, false);
+    let mut reasons = walk.reasons.clone();
+    reasons.extend(outcome.reasons.iter().copied());
+    let mut coverage = walk.coverage.clone();
+    coverage.files_analyzed = outcome.files_analyzed;
+    coverage.files_in_scope = coverage
+        .files_skipped
+        .excluded_path
+        .saturating_add(coverage.files_skipped.unsupported_language)
+        .saturating_add(coverage.files_skipped.too_large)
+        .saturating_add(coverage.files_skipped.unreadable)
+        .saturating_add(coverage.files_skipped.cap)
+        .saturating_add(coverage.files_analyzed);
+    coverage.files_walked = coverage
+        .files_in_scope
+        .saturating_add(coverage.files_skipped.outside_scope);
+    let clusters_true = outcome.clusters;
+    let retained = outcome.retained;
+    let mut items = retained.clone();
+    items.truncate(MAX_DUPLICATION_CLUSTERS);
+    let items_returned = items.len();
+    let items_omitted = clusters_true.saturating_sub(items_returned);
+    if items_omitted > 0 {
+        reasons.insert(DuplicationTruncationReason::ItemCap);
+    }
+    let duplicated_lines = outcome.duplicated_lines;
+    let ratio = duplication::ratio_bp(duplicated_lines, outcome.loc);
+    let gate = resolved.threshold_bp.map(|threshold_bp| DuplicationGate {
+        metric: "duplicated-lines-union/v1".to_owned(),
+        threshold_bp,
+        value_bp: ratio,
+        passed: u32::from(ratio) <= threshold_bp,
+    });
+    let scope_is_empty = resolved.effective_scope.is_empty();
+    let scope_requested = serde_json::to_value(&spec.scope).unwrap_or_else(|_| json!({}));
+    let scope_effective = json!({
+        "path_prefix": resolved.effective_scope.path_prefix.clone(),
+        "include": resolved.effective_scope.include.clone(),
+        "exclude": resolved.effective_scope.exclude.clone(),
+        "languages": resolved.effective_scope.languages.clone(),
+    });
+    let scope = DuplicationScopeReport {
+        requested: scope_requested,
+        effective: scope_effective,
+    };
+    let exclusions_report = resolved.exclusions.report(&walk.matched_exclusions);
+    let reasons_vec: Vec<DuplicationTruncationReason> = reasons.iter().copied().collect();
+    let mut artifact = None;
+    if resolved.report_mode == DuplicationReportMode::Artifact {
+        let payload = DuplicationArtifactPayload {
+            format: crate::runner::result::DUPLICATION_CONTRACT,
+            engine: DuplicationEngine::default(),
+            scope: &scope,
+            options: &resolved.options,
+            coverage: &coverage,
+            truncation_reasons: &reasons_vec,
+            clusters: &retained,
+        };
+        match serde_json::to_vec(&payload) {
+            Ok(bytes) => {
+                artifact = Some(ReportArtifact {
+                    kind: "duplication_report",
+                    format: crate::runner::result::DUPLICATION_CONTRACT,
+                    source_key: String::new(),
+                    bytes,
+                    clusters: retained.len(),
+                    locations: outcome.locations,
+                });
+            }
+            Err(error) => {
+                return FamilyRun::failed(format!(
+                    "duplication artifact could not be serialized: {error}"
+                ));
+            }
+        }
+    }
+    let mut report = DuplicationReport {
+        engine: DuplicationEngine::default(),
+        files: outcome.files_analyzed,
+        loc: outcome.loc,
+        clusters: clusters_true,
+        items_returned,
+        items_omitted,
+        duplicated_lines,
+        ratio_bp: ratio,
+        truncated: false,
+        truncation_reasons: reasons_vec,
+        coverage,
+        scope,
+        exclusions: exclusions_report,
+        config: resolved.config,
+        options: resolved.options,
+        gate,
+        items,
+        artifact: None,
+    };
+    report.refresh_counts();
     FamilyRun {
         status: FamilyStatus::Ran,
         reason: None,
@@ -695,6 +1231,9 @@ fn run_duplication(dir: &Path) -> FamilyRun {
         complexity: None,
         duplication: Some(report),
         dependencies: None,
+        artifact,
+        scope_applied: if scope_is_empty { None } else { Some(true) },
+        scope_note: None,
     }
 }
 
@@ -741,6 +1280,9 @@ fn run_dependency(dir: &Path, ecosystem: AnalyzeEcosystem) -> FamilyRun {
                 complexity: None,
                 duplication: None,
                 dependencies: Some(inventory),
+                artifact: None,
+                scope_applied: None,
+                scope_note: None,
             }
         }
         Err(FamilyError::Unsupported(reason)) => FamilyRun::unsupported(reason),
@@ -2075,6 +2617,9 @@ async fn run_semgrep(
                 complexity: None,
                 duplication: None,
                 dependencies: None,
+                artifact: None,
+                scope_applied: None,
+                scope_note: None,
             })
         }
     }
@@ -2128,6 +2673,9 @@ fn finish_findings_run(
                 complexity: None,
                 duplication: None,
                 dependencies: None,
+                artifact: None,
+                scope_applied: None,
+                scope_note: None,
             })
         }
     }
@@ -2180,6 +2728,9 @@ fn finish_go_vet(outcome: ToolRun, dir: &Path) -> Result<FamilyRun, security::Ve
                 complexity: None,
                 duplication: None,
                 dependencies: None,
+                artifact: None,
+                scope_applied: None,
+                scope_note: None,
             })
         }
     }
@@ -2270,6 +2821,9 @@ async fn run_google_java_format(
                 complexity: None,
                 duplication: None,
                 dependencies: None,
+                artifact: None,
+                scope_applied: None,
+                scope_note: None,
             })
         }
     }
@@ -2355,6 +2909,9 @@ async fn run_dotnet_format(
                 complexity: None,
                 duplication: None,
                 dependencies: None,
+                artifact: None,
+                scope_applied: None,
+                scope_note: None,
             })
         }
     }
@@ -2902,7 +3459,7 @@ mod tests {
         std::fs::write(dir.join("empty.py"), "").expect("empty");
         std::fs::write(dir.join("generated/c.py"), source).expect("generated");
         std::fs::write(dir.join("binary.py"), vec![0xffu8, 0xfe, 0x00]).expect("binary");
-        let family = run_duplication(&dir);
+        let family = run_duplication(&dir, &AnalyzeSpec::default());
         assert_eq!(family.status, FamilyStatus::Ran);
         let report = family.duplication.expect("duplication report");
         assert_eq!(report.files, 3);
@@ -2913,7 +3470,14 @@ mod tests {
         assert_eq!(cluster.language, "Python");
         assert_eq!(cluster.locations.len(), 2);
         assert_eq!(report.duplicated_lines, 6);
-        assert!(!report.truncated);
+        assert!(report.truncated);
+        assert!(
+            report
+                .truncation_reasons
+                .contains(&DuplicationTruncationReason::Unreadable)
+        );
+        assert_eq!(report.coverage.files_skipped.unreadable, 1);
+        assert!(!report.coverage.complete);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2999,7 +3563,7 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert!(truncated, "a capped walk marks truncation");
 
-        let structure = run_structure(&dir);
+        let structure = run_structure(&dir, &AnalyzeScope::default());
         let summary = structure.structure.expect("structure summary");
         assert_eq!(summary.files, 3);
         assert_eq!(summary.symbols, 3);
@@ -3014,7 +3578,7 @@ mod tests {
             );
         }
         std::fs::write(dir.join("many.py"), functions).expect("functions");
-        let complexity = run_complexity(&dir);
+        let complexity = run_complexity(&dir, &AnalyzeScope::default());
         let report = complexity.complexity.expect("complexity report");
         assert_eq!(report.top.len(), MAX_COMPLEXITY_TOP);
         assert!(report.truncated, "top-N truncation is flagged");
@@ -3129,5 +3693,243 @@ mod tests {
         );
         assert_eq!(normalise_path("./app.py", dir), "app.py");
         assert_eq!(normalise_path("app.py", dir), "app.py");
+    }
+
+    const DUPLICATE_FUNCTION: &str = "def compute(values):\n    total = 0\n    count = 0\n    for value in values:\n        if value > 0:\n            total += value\n            count += 1\n        else:\n            count += 0\n    average = total / count if count else 0\n    return average\n";
+
+    #[test]
+    fn scope_filters_files_and_reports_coverage() {
+        let dir = temp_tree("scope");
+        for path in ["app/a.py", "app/b.py", "tests/c.py", "scripts/d.py"] {
+            let full = dir.join(path);
+            std::fs::create_dir_all(full.parent().expect("parent")).expect("dirs");
+            std::fs::write(full, DUPLICATE_FUNCTION).expect("source");
+        }
+        let spec = AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            scope: AnalyzeScope {
+                include: vec!["app/**".to_owned()],
+                languages: vec!["python".to_owned()],
+                ..AnalyzeScope::default()
+            },
+            duplication: crate::domain::DuplicationOptions {
+                min_tokens: Some(10),
+                min_lines: Some(1),
+                ..crate::domain::DuplicationOptions::default()
+            },
+        };
+        let family = run_duplication(&dir, &spec);
+        assert_eq!(family.status, FamilyStatus::Ran);
+        assert_eq!(family.scope_applied, Some(true));
+        let report = family.duplication.expect("report");
+        assert_eq!(report.files, 2, "{report:?}");
+        assert_eq!(report.clusters, 1);
+        assert_eq!(report.coverage.files_walked, 4);
+        assert_eq!(report.coverage.files_in_scope, 2);
+        assert_eq!(report.coverage.files_analyzed, 2);
+        assert_eq!(report.coverage.files_skipped.outside_scope, 2);
+        assert_eq!(report.coverage.files_skipped.cap, 0);
+        assert!(report.coverage.complete);
+        assert_eq!(report.scope.effective["include"], json!(["app/**"]));
+        let paths: Vec<&str> = report.items[0]
+            .locations
+            .iter()
+            .map(|location| location.path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["app/a.py", "app/b.py"]);
+        assert_eq!(
+            u64::try_from(report.items[0].locations.len()).expect("fits"),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplication_exclusions_do_not_apply_to_structure() {
+        let dir = temp_tree("family-exclusions");
+        for path in ["generated/g.py", "app/a.py"] {
+            let full = dir.join(path);
+            std::fs::create_dir_all(full.parent().expect("parent")).expect("dirs");
+            std::fs::write(full, DUPLICATE_FUNCTION).expect("source");
+        }
+        let structure = run_structure(&dir, &AnalyzeScope::default());
+        assert_eq!(
+            structure.structure.expect("summary").files,
+            2,
+            "duplication default exclusions never filter structure"
+        );
+        let duplication = run_duplication(&dir, &AnalyzeSpec::default());
+        let report = duplication.duplication.expect("report");
+        assert_eq!(report.files, 1);
+        assert_eq!(report.coverage.files_skipped.excluded_path, 1);
+        assert!(
+            report
+                .exclusions
+                .iter()
+                .any(|entry| entry.pattern.contains("generated") && entry.matched_files == 1)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jscpd_config_is_resolved_with_provenance_and_request_wins() {
+        let dir = temp_tree("jscpd-resolution");
+        std::fs::create_dir_all(dir.join("app")).expect("app");
+        std::fs::write(dir.join("app/a.py"), DUPLICATE_FUNCTION).expect("a");
+        std::fs::write(dir.join("app/b.py"), DUPLICATE_FUNCTION).expect("b");
+        std::fs::write(
+            dir.join(".jscpd.json"),
+            r#"{
+              "path": ["app"],
+              "ignore": ["app/skip/**"],
+              "minTokens": 20,
+              "minLines": 6,
+              "threshold": 1.25,
+              "reporters": ["console"],
+              "gitignore": true
+            }"#,
+        )
+        .expect("config");
+        let mut spec = AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            duplication: crate::domain::DuplicationOptions {
+                config: DuplicationConfigMode::Repo,
+                ..crate::domain::DuplicationOptions::default()
+            },
+            ..AnalyzeSpec::default()
+        };
+        let report = run_duplication(&dir, &spec).duplication.expect("report");
+        assert!(report.config.present);
+        assert_eq!(report.config.sha256.as_deref().map(str::len), Some(64));
+        assert_eq!(report.options.min_tokens, 20);
+        assert_eq!(
+            report.options.sources.get("min_tokens").map(String::as_str),
+            Some("repo_config")
+        );
+        assert_eq!(
+            report
+                .options
+                .sources
+                .get("threshold_bp")
+                .map(String::as_str),
+            Some("repo_config")
+        );
+        assert_eq!(report.options.threshold_bp, Some(125));
+        let gate = report.gate.expect("gate");
+        assert_eq!(gate.threshold_bp, 125);
+        assert_eq!(gate.metric, "duplicated-lines-union/v1");
+        assert_eq!(gate.value_bp, report.ratio_bp);
+        assert_eq!(gate.passed, report.ratio_bp <= 125);
+        assert!(!gate.passed);
+        assert!(
+            report
+                .config
+                .keys
+                .iter()
+                .any(|key| key.key == "reporters" && key.status == "ignored")
+        );
+        assert!(
+            report
+                .config
+                .keys
+                .iter()
+                .any(|key| key.key == "minTokens" && key.status == "applied")
+        );
+        assert!(
+            report.scope.effective["include"]
+                .as_array()
+                .is_some_and(|list| list.contains(&json!("app/**")))
+        );
+        assert!(
+            report
+                .exclusions
+                .iter()
+                .any(|entry| entry.pattern == "app/skip/**" && entry.source == "repo_config")
+        );
+
+        // A request value supersedes the repo config and the key says so.
+        spec.scope.include = vec!["app/**".to_owned()];
+        spec.duplication.min_tokens = Some(10);
+        let overridden = run_duplication(&dir, &spec).duplication.expect("report");
+        assert_eq!(overridden.options.min_tokens, 10);
+        assert_eq!(
+            overridden
+                .options
+                .sources
+                .get("min_tokens")
+                .map(String::as_str),
+            Some("request")
+        );
+        let superseded = overridden
+            .config
+            .keys
+            .iter()
+            .find(|key| key.key == "minTokens")
+            .expect("minTokens");
+        assert_eq!(superseded.status, "superseded");
+        assert_eq!(
+            superseded.detail.as_deref(),
+            Some("input.analyze.duplication.min_tokens")
+        );
+        assert!(
+            overridden
+                .config
+                .keys
+                .iter()
+                .any(|key| key.key == "path" && key.status == "superseded")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analysis_cap_applies_after_filtering_and_reports_skips() {
+        // Unsupported files do not consume the 1,000-file analysis cap.
+        let dir = temp_tree("cap-after-filter");
+        for index in 0..(MAX_ANALYSIS_FILES + 5) {
+            std::fs::write(dir.join(format!("note{index}.txt")), "not code\n").expect("txt");
+        }
+        std::fs::write(dir.join("a.py"), DUPLICATE_FUNCTION).expect("a");
+        std::fs::write(dir.join("b.py"), DUPLICATE_FUNCTION).expect("b");
+        let report = run_duplication(&dir, &AnalyzeSpec::default())
+            .duplication
+            .expect("report");
+        assert_eq!(report.files, 2, "{report:?}");
+        assert!(report.truncation_reasons.is_empty(), "{report:?}");
+        assert!(report.coverage.complete);
+        assert_eq!(
+            report.coverage.files_skipped.unsupported_language,
+            u64::try_from(MAX_ANALYSIS_FILES + 5).expect("fits")
+        );
+        assert_eq!(report.coverage.files_skipped.cap, 0);
+        assert_eq!(
+            report.coverage.files_walked,
+            report.coverage.files_in_scope + report.coverage.files_skipped.outside_scope
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Eligible files beyond the cap are counted as skipped with their reason.
+        let dir = temp_tree("cap-eligible");
+        for index in 0..(MAX_ANALYSIS_FILES + 3) {
+            std::fs::write(dir.join(format!("m{index}.py")), "x = 1\n").expect("py");
+        }
+        let report = run_duplication(&dir, &AnalyzeSpec::default())
+            .duplication
+            .expect("report");
+        assert_eq!(
+            report.files,
+            u64::try_from(MAX_ANALYSIS_FILES).expect("fits")
+        );
+        assert_eq!(report.coverage.files_skipped.cap, 3);
+        assert!(
+            report
+                .truncation_reasons
+                .contains(&DuplicationTruncationReason::FileCap)
+        );
+        assert!(!report.coverage.complete);
+        assert!(
+            report.gate.is_none(),
+            "no threshold was configured, so no gate is emitted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

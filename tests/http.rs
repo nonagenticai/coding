@@ -89,6 +89,9 @@ async fn openapi_documents_the_job_contract() {
         ("/api/jobs/{id}/events", "get"),
         ("/api/jobs/list", "post"),
         ("/api/jobs/files", "post"),
+        ("/api/jobs/files/upload", "post"),
+        ("/api/jobs/artifacts", "post"),
+        ("/api/jobs/artifacts/upload", "post"),
         ("/api/jobs/cancel", "post"),
         ("/api/jobs/events", "post"),
         ("/api/sources", "post"),
@@ -1928,6 +1931,246 @@ async fn job_files_pages_artifact_and_rejects_wrong_token() {
     let applied = coding::workspace::apply_ops(&coding::workspace::Tree::new(), 0, 0, &ops)
         .expect("paged files apply");
     assert_eq!(applied.outcomes.len(), 3);
+
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    pool.close().await;
+}
+
+async fn post_artifact(
+    state: AppState,
+    path: &str,
+    tenant: Option<&str>,
+    token: Option<&str>,
+    body: &serde_json::Value,
+) -> axum::response::Response {
+    let mut request = Request::post(path).header("content-type", "application/json");
+    if let Some(tenant) = tenant {
+        request = request.header("x-tenant-id", tenant);
+    }
+    if let Some(token) = token {
+        request = request.header("x-artifact-token", token);
+    }
+    app(state)
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end artifact upload/fetch/upsert test.
+async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
+    let (state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-artifacts");
+    let other = unique_tenant("http-artifacts-other");
+    let job = coding::store::create_job(
+        &pool,
+        &tenant,
+        coding::domain::JobKind::Analyze,
+        None,
+        &serde_json::json!({}),
+        None,
+        900,
+        "test-hash",
+    )
+    .await
+    .expect("job");
+    let token = coding::store::mint_job_artifact_token(&pool, &tenant, &job.id, 300)
+        .await
+        .expect("mint")
+        .expect("the job row exists");
+
+    let payload = serde_json::json!({
+        "format": "coding.duplication/2",
+        "engine": {"name": "coding-duplication", "version": "2.0.0", "contract": "coding.duplication/2"},
+        "clusters": [{
+            "kind": "exact",
+            "language": "Python",
+            "tokens": 15,
+            "lines": 3,
+            "similarity": 10000,
+            "locations": [
+                {"path": "a.py", "start_line": 1, "end_line": 3},
+                {"path": "b.py", "start_line": 1, "end_line": 3}
+            ]
+        }]
+    });
+    let bytes = serde_json::to_vec(&payload).expect("payload");
+    let sha256 = coding::workspace::sha256_hex(&bytes);
+    let data = coding::runner::mutate::encode_gzip_base64(&bytes);
+    let upload = serde_json::json!({
+        "kind": "duplication_report",
+        "format": "coding.duplication/2",
+        "encoding": "gzip+json",
+        "sha256": sha256,
+        "data": data,
+    });
+
+    // Missing/wrong token, bad format and bad sha are refused before storing.
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts/upload",
+        None,
+        None,
+        &upload,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts/upload",
+        None,
+        Some("not-the-token"),
+        &upload,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let mut bad_format = upload.clone();
+    bad_format["format"] = serde_json::json!("coding.unknown/9");
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts/upload",
+        None,
+        Some(&token),
+        &bad_format,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let mut bad_sha = upload.clone();
+    bad_sha["sha256"] = serde_json::json!("0".repeat(64));
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts/upload",
+        None,
+        Some(&token),
+        &bad_sha,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts/upload",
+        None,
+        Some(&token),
+        &upload,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let uploaded = body_json(resp).await;
+    assert_eq!(uploaded["sha256"], sha256, "{uploaded}");
+    assert!(uploaded["compressed_bytes"].as_u64().is_some());
+    assert_eq!(uploaded["uncompressed_bytes"], bytes.len());
+
+    // Another tenant cannot fetch this job's artifact.
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts",
+        Some(&other),
+        None,
+        &serde_json::json!({"id": job.id, "kind": "duplication_report"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts",
+        Some(&tenant),
+        None,
+        &serde_json::json!({"id": job.id, "kind": "duplication_report"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await, payload);
+
+    // A retry replaces the deterministic report (upsert).
+    let second = serde_json::json!({
+        "format": "coding.duplication/2",
+        "clusters": [],
+        "revision": 2
+    });
+    let second_bytes = serde_json::to_vec(&second).expect("payload");
+    let second_data = coding::runner::mutate::encode_gzip_base64(&second_bytes);
+    let second_upload = serde_json::json!({
+        "kind": "duplication_report",
+        "format": "coding.duplication/2",
+        "encoding": "gzip+json",
+        "sha256": coding::workspace::sha256_hex(&second_bytes),
+        "data": second_data,
+    });
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts/upload",
+        None,
+        Some(&token),
+        &second_upload,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts",
+        Some(&tenant),
+        None,
+        &serde_json::json!({"id": job.id, "kind": "duplication_report"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await, second);
+
+    // Multi-source artifacts are keyed by source; a missing source is artifact_not_found.
+    let mut sourced = upload.clone();
+    sourced["source"] = serde_json::json!("widget");
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts/upload",
+        None,
+        Some(&token),
+        &sourced,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts",
+        Some(&tenant),
+        None,
+        &serde_json::json!({"id": job.id, "kind": "duplication_report", "source": "widget"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await, payload);
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts",
+        Some(&tenant),
+        None,
+        &serde_json::json!({"id": job.id, "kind": "duplication_report", "source": "missing"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(resp).await["error"]["code"], "artifact_not_found");
+
+    // The compressed cap is enforced (413).
+    let oversized = serde_json::json!({
+        "kind": "duplication_report",
+        "format": "coding.duplication/2",
+        "encoding": "gzip+json",
+        "sha256": "0".repeat(64),
+        "data": "A".repeat(5_592_420usize),
+    });
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts/upload",
+        None,
+        Some(&token),
+        &oversized,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
     sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
         .bind(&tenant)

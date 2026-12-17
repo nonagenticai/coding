@@ -203,6 +203,7 @@ fn spec_with(
             ..JobInput::default()
         },
         files_upload: None,
+        artifact_upload: None,
     }
 }
 

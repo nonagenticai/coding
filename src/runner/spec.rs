@@ -40,6 +40,16 @@ pub struct FilesUpload {
     pub token: String,
 }
 
+/// Where an `analyze` job uploads a complete report artifact (`POST /api/jobs/artifacts/upload`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactUpload {
+    /// The API route that stores the report artifact.
+    pub url: String,
+    /// The per-job capability token, sent as `x-artifact-token`.
+    pub token: String,
+}
+
 /// One job as the worker hands it to a Pod.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +78,10 @@ pub struct RunnerSpec {
     /// mints it; a caller never supplies it, and it is absent on jobs that cannot mutate files.
     #[serde(default)]
     pub files_upload: Option<FilesUpload>,
+    /// Where an `analyze` job uploads a complete duplication report artifact. Minted by the
+    /// worker only when the request asks for the artifact mode.
+    #[serde(default)]
+    pub artifact_upload: Option<ArtifactUpload>,
 }
 
 fn default_deadline() -> u64 {
@@ -117,27 +131,10 @@ impl RunnerSpec {
             )));
         }
         if let Some(upload) = &self.files_upload {
-            if upload.url.len() < 8
-                || upload.url.len() > 2048
-                || !(upload.url.starts_with("http://") || upload.url.starts_with("https://"))
-                || upload
-                    .url
-                    .chars()
-                    .any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
-            {
-                return Err(SpecError::Invalid(
-                    "files_upload.url must be an http(s) URL of 8..=2048 characters with no \
-                     whitespace or control characters"
-                        .to_owned(),
-                ));
-            }
-            if !(16..=256).contains(&upload.token.len())
-                || !upload.token.chars().all(|c| c.is_ascii_hexdigit())
-            {
-                return Err(SpecError::Invalid(
-                    "files_upload.token must be 16..=256 hex characters".to_owned(),
-                ));
-            }
+            validate_upload("files_upload", &upload.url, &upload.token)?;
+        }
+        if let Some(upload) = &self.artifact_upload {
+            validate_upload("artifact_upload", &upload.url, &upload.token)?;
         }
         if self.kind == JobKind::Command {
             if !self.input.sources.is_empty() {
@@ -273,6 +270,7 @@ impl RunnerSpec {
                 | JobKind::ParitySchema
                 | JobKind::ParityBehaviour
                 | JobKind::ParityPerf
+                | JobKind::Analyze
         ) {
             self.input
                 .validate(self.kind)
@@ -289,6 +287,28 @@ impl RunnerSpec {
             JobKind::Test | JobKind::Lint | JobKind::Build | JobKind::Check | JobKind::Command
         )
     }
+}
+
+/// Shared URL/token validation for an artifact upload capability.
+fn validate_upload(label: &str, url: &str, token: &str) -> Result<(), SpecError> {
+    if url.len() < 8
+        || url.len() > 2048
+        || !(url.starts_with("http://") || url.starts_with("https://"))
+        || url
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+    {
+        return Err(SpecError::Invalid(format!(
+            "{label}.url must be an http(s) URL of 8..=2048 characters with no whitespace or \
+             control characters"
+        )));
+    }
+    if !(16..=256).contains(&token.len()) || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(SpecError::Invalid(format!(
+            "{label}.token must be 16..=256 hex characters"
+        )));
+    }
+    Ok(())
 }
 
 /// The source rules, enforced identically here and in the API.
@@ -504,6 +524,7 @@ mod tests {
                 ..Default::default()
             },
             files_upload: None,
+            artifact_upload: None,
         }
     }
 
@@ -621,5 +642,23 @@ mod tests {
             RunnerSpec::from_json(raw),
             Err(SpecError::Json(_))
         ));
+    }
+
+    #[test]
+    fn analyze_options_and_artifact_upload_are_validated_before_a_pod() {
+        let rejected = r#"{"job_id":"j","kind":"analyze","input":{"source":{"kind":"inline","files":[{"path":"a.py","text":"x"}]},"analyze":{"families":["structure"],"duplication":{"min_tokens":50}}}}"#;
+        assert!(matches!(
+            RunnerSpec::from_json(rejected),
+            Err(SpecError::Invalid(_))
+        ));
+        let valid = r#"{"job_id":"j","kind":"analyze","input":{"source":{"kind":"inline","files":[{"path":"a.py","text":"x"}]},"analyze":{"families":["duplication"],"duplication":{"min_tokens":50}}}}"#;
+        assert!(RunnerSpec::from_json(valid).is_ok());
+        let bad_upload = r#"{"job_id":"j","kind":"analyze","artifact_upload":{"url":"ftp://x","token":"abcd"},"input":{"source":{"kind":"inline","files":[{"path":"a.py","text":"x"}]}}}"#;
+        assert!(matches!(
+            RunnerSpec::from_json(bad_upload),
+            Err(SpecError::Invalid(_))
+        ));
+        let good_upload = r#"{"job_id":"j","kind":"analyze","artifact_upload":{"url":"http://127.0.0.1:1/upload","token":"abababababababab"},"input":{"source":{"kind":"inline","files":[{"path":"a.py","text":"x"}]}}}"#;
+        assert!(RunnerSpec::from_json(good_upload).is_ok());
     }
 }

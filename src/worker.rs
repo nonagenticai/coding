@@ -840,7 +840,7 @@ pub async fn execute_sandbox(
         "workspace_id": &claim.workspace_id,
         "attempt": claim.attempts,
         "input": prepared.input,
-        // The runner self-times-out just before the worker's own poll deadline, so its final
+        // The runner self-times out just before the worker's own poll deadline, so its final
         // result line is still written and readable before the Pod is deleted.
         "deadline_seconds": claim
             .timeout_seconds
@@ -849,6 +849,28 @@ pub async fn execute_sandbox(
     });
     if let Some(upload) = files_upload {
         spec["files_upload"] = upload;
+    }
+    if needs_report_artifact(spec_kind, &prepared.input) && sandbox.analyze_options_enabled() {
+        let base = api_url.ok_or_else(|| {
+            invalid_spec(format!(
+                "job {} requests a complete report artifact but this worker has no API URL",
+                claim.id
+            ))
+        })?;
+        let ttl = claim.timeout_seconds.saturating_add(300).clamp(60, 90_000);
+        let token = store::mint_job_artifact_token(pool, &claim.tenant_id, &claim.id, ttl)
+            .await
+            .map_err(app_to_job)?
+            .ok_or_else(|| {
+                invalid_spec(format!(
+                    "job {} has no row for a report artifact upload token",
+                    claim.id
+                ))
+            })?;
+        spec["artifact_upload"] = json!({
+            "url": format!("{}/api/jobs/artifacts/upload", base.trim_end_matches('/')),
+            "token": token,
+        });
     }
 
     let pod = sandbox
@@ -867,6 +889,15 @@ pub async fn execute_sandbox(
         );
     }
     Ok(attach_prepared(outcome?, &prepared))
+}
+
+/// Whether this analyze job requests the complete duplication report artifact.
+fn needs_report_artifact(kind: JobKind, input: &Value) -> bool {
+    kind == JobKind::Analyze
+        && input
+            .pointer("/analyze/duplication/report")
+            .and_then(Value::as_str)
+            == Some("artifact")
 }
 
 /// Whether this job kind can return changed files and therefore needs an artifact upload
@@ -1096,6 +1127,7 @@ fn sandbox_job_error(error: &SandboxError) -> JobError {
         | SandboxError::TestRunnerNotEnabled
         | SandboxError::ScanNotEnabled
         | SandboxError::AnalyzeNotEnabled
+        | SandboxError::AnalyzeOptionsNotEnabled
         | SandboxError::CrateMapNotEnabled
         | SandboxError::DependencyUpgradeNotEnabled
         | SandboxError::SbomNotEnabled
@@ -1983,5 +2015,32 @@ mod tests {
         .await
         .expect("no database error");
         assert!(matches!(outcome, WorkerSideOutcome::LeaseLost));
+    }
+
+    #[test]
+    fn report_artifact_transport_is_only_requested_by_duplication_artifact_mode() {
+        assert!(needs_report_artifact(
+            JobKind::Analyze,
+            &json!({"analyze": {"duplication": {"report": "artifact"}}})
+        ));
+        assert!(!needs_report_artifact(
+            JobKind::Analyze,
+            &json!({"analyze": {"duplication": {"report": "inline"}}})
+        ));
+        assert!(!needs_report_artifact(
+            JobKind::Test,
+            &json!({"analyze": {"duplication": {"report": "artifact"}}})
+        ));
+        assert!(!needs_report_artifact(
+            JobKind::Analyze,
+            &json!({"analyze": {"families": ["duplication"]}})
+        ));
+    }
+
+    #[test]
+    fn analyze_options_refusal_is_non_retryable_sandbox_not_configured() {
+        let error = sandbox_job_error(&crate::sandbox::SandboxError::AnalyzeOptionsNotEnabled);
+        assert_eq!(error.code, "sandbox_not_configured");
+        assert!(!error.retryable);
     }
 }

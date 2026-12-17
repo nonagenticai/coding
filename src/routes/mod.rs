@@ -1,3 +1,4 @@
+pub mod artifacts;
 pub mod capabilities;
 pub mod github;
 pub mod health;

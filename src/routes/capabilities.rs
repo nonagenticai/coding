@@ -40,6 +40,9 @@ pub struct RunnerCapabilities {
     pub nextest: bool,
     pub scan: bool,
     pub analyze: bool,
+    /// Whether the runner understands the additive `input.analyze.scope` and
+    /// `input.analyze.duplication` request fields (worker env `CODING_RUNNER_ANALYZE_OPTIONS`).
+    pub analyze_options: bool,
     pub crate_map: bool,
     pub dependency_upgrade: bool,
     pub sbom: bool,
@@ -361,6 +364,7 @@ const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
     nextest: true,
     scan: true,
     analyze: true,
+    analyze_options: true,
     crate_map: true,
     dependency_upgrade: true,
     sbom: true,
@@ -388,6 +392,7 @@ const SCHEMAS: &[&str] = &[
     "coding.diagram/1",
     "coding.traceability/1",
     "coding.impact/1",
+    "coding.duplication/2",
 ];
 
 /// Ecosystems with tree-sitter parsing for structure, complexity and duplication.

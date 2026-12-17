@@ -165,6 +165,7 @@ pub fn config(api_url: &str) -> SandboxConfig {
         nextest: true,
         scan: true,
         analyze: true,
+        analyze_options: true,
         crate_map: true,
         dependency_upgrade: true,
         sbom: true,

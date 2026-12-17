@@ -32,6 +32,7 @@ built for.
 | `CODING_RUNNER_PROFILES` | worker | e.g. `rust,python,js,go,c,java,csharp` (unset means `rust`) |
 | `CODING_RUNNER_MULTI_SOURCE` | worker | `1` enables `input.sources` |
 | `CODING_RUNNER_SCAN`, `CODING_RUNNER_ANALYZE` | worker | `1` enables the `scan`/`analyze` kinds |
+| `CODING_RUNNER_ANALYZE_OPTIONS` | worker | `1` enables the additive analyze request fields (`input.analyze.scope` and `input.analyze.duplication`); off by default, refused pre-Pod as `sandbox_not_configured` (`AnalyzeOptionsNotEnabled`) |
 | `CODING_RUNNER_OPTIONS` | worker | `1` enables `input.options` |
 | `CODING_RUNNER_TEST_FILTER` | worker | `1` enables `input.options.test_filter` (nextest `-E` / pytest `-k`) |
 | `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`, `CODING_RUNNER_IMAGE_SCAN` | worker | each `1` enables its report kind; all off by default |
@@ -220,15 +221,28 @@ tree's manifest (cargo-audit for `Cargo.lock`, pip-audit for Python, `trivy fs` 
 known lockfile) and, when the tree carries IaC files, an `iac` check (`trivy config`).
 `kind: analyze` selects families with `input.analyze.families` (`structure`, `complexity`,
 `duplication`, `dependency`, `quality`, `hunts`; omitted/empty = all applicable to the detected
-ecosystem). `result.analysis[]` reports each family as `ran`, `failed` or `unsupported` with a
+ecosystem). Optional `input.analyze.scope` (`path_prefix`, `include`, `exclude`, `languages`)
+applies to the file-walking families (`structure`, `complexity`, `duplication`) and is recorded
+per family as `scope_applied`; filtering happens before the 1,000-file analysis cap. Optional
+`input.analyze.duplication` carries `config: "repo"` (bounded `.jscpd.json` subset:
+`path`, `ignore`, `minTokens`, `minLines`, `threshold`; never executed), `min_tokens`,
+`min_lines`, `min_similarity_bp`, `kinds`, `threshold_bp`, `report: "inline"|"artifact"` and
+`use_default_excludes`; request values win over repo config over defaults and the report records
+provenance. `result.analysis[]` reports each family as `ran`, `failed` or `unsupported` with a
 reason: `structure` (files/symbols/LOC), `complexity` (bounded top-N per-function metrics),
-`duplication` (bounded deterministic exact/normalized/near clusters with locations, token/line
-size, similarity and deduplicated duplicated-line estimate), `dependency` (lockfile/manifest
-inventory), `quality` (clippy, ruff, eslint, `go vet`) and `hunts` (clippy security lints, ruff
-`S`, semgrep community rules). Findings are on both the check and family report (`file`/target
-`path`, `line`, rule `id`, message `title`); a green job means the analyzer ran, not that the
-tree is clean. A missing analyzer binary/ruleset or an unsupported ecosystem family reports
-`unsupported` with the reason — never a silent empty result.
+`duplication` (deterministic exact/normalized/near clusters with locations, token/line size,
+similarity, duplicated-line estimate, `ratio_bp`, optional `gate`
+`{metric: "duplicated-lines-union/v1", threshold_bp, value_bp, passed}`, closed
+`truncation_reasons`, `coverage` with per-reason skip counts, `scope`, `exclusions`, `config`,
+`options`), `dependency` (lockfile/manifest inventory), `quality` (clippy, ruff, eslint, `go vet`)
+and `hunts` (clippy security lints, ruff `S`, semgrep community rules). With
+`report: "artifact"` the complete retained cluster list (`coding.duplication/2`) is uploaded by
+the Pod to `POST /api/jobs/artifacts/upload` (gzip+json, sha256 over the uncompressed JSON) and
+the inline report carries its `artifact` manifest; the tenant fetches it with
+`POST /api/jobs/artifacts {id, kind: "duplication_report", source?}`. Findings are on both the
+check and family report (`file`/target `path`, `line`, rule `id`, message `title`); a green job
+means the analyzer ran, not that the tree is clean. A missing analyzer binary/ruleset or an
+unsupported ecosystem family reports `unsupported` with the reason — never a silent empty result.
 
 `POST /api/workspaces/symbols` outlines Rust, Python, JS/TS, Go, C/C++, Java and C# definitions
 and imports with aggregate caps across files; an unsupported file language is named in
@@ -241,8 +255,9 @@ only). A tree without the marker a kind needs gets a check `unavailable` or an `
 job — never an empty pass.
 
 The capabilities are flags on the worker and are raised only with the image that carries them:
-`CODING_RUNNER_SCAN`, `CODING_RUNNER_ANALYZE`, `CODING_RUNNER_OPTIONS` (the `skip_doc_tests`
-option), `CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`,
+`CODING_RUNNER_SCAN`, `CODING_RUNNER_ANALYZE`, `CODING_RUNNER_ANALYZE_OPTIONS` (analyze
+scope/duplication options), `CODING_RUNNER_OPTIONS` (the `skip_doc_tests` option),
+`CODING_RUNNER_CRATE_MAP`, `CODING_RUNNER_DEPENDENCY_UPGRADE`, `CODING_RUNNER_SBOM`,
 `CODING_RUNNER_IMAGE_SCAN`, `CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C`,
 `CODING_RUNNER_JAVA` and `CODING_RUNNER_CSHARP`. All are off unless set. A job of a kind the image does not
 implement is refused at create time with `sandbox_not_configured`, before a Pod exists. Roll a

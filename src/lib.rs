@@ -106,7 +106,19 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::sources::source_blob))
         .routes(routes!(routes::github::execute))
         .merge(job_files_router())
+        .merge(job_artifacts_router())
         .merge(workspace_router())
+}
+
+/// The complete report artifact routes, wrapped with a larger body limit for a runner's upload
+/// (base64-inflated compressed cap plus envelope).
+fn job_artifacts_router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(routes::artifacts::job_artifact_upload))
+        .routes(routes!(routes::artifacts::job_artifact))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            crate::domain::MAX_JOB_ARTIFACT_REQUEST_BYTES,
+        ))
 }
 
 /// The changed-file artifact routes, wrapped with a larger body limit for a runner's upload.

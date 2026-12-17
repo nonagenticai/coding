@@ -177,6 +177,8 @@ pub enum Verdict {
         checks: Vec<Check>,
         /// One report per requested family.
         families: Vec<FamilyReport>,
+        /// Complete report payload staged for the job artifact transport, when requested.
+        artifact: Option<Box<crate::runner::result::ReportArtifact>>,
     },
     /// Nothing here can be analysed; the job is `unsupported`, never green.
     Unsupported(String),
@@ -523,25 +525,25 @@ pub async fn run_unit(
     match kind {
         JobKind::Scan => scan(tools, dir, source, target_dir, deadline, cancel).await,
         JobKind::Analyze => {
-            crate::runner::analysis::run(tools, dir, source, target_dir, &[], deadline, cancel)
+            crate::runner::analysis::run(tools, dir, source, target_dir, None, deadline, cancel)
                 .await
         }
         _ => Verdict::Unsupported(format!("kind {} is not a security kind", kind.as_str())),
     }
 }
 
-/// `analyze` with an explicit family selection; an empty slice selects every family applicable
-/// to the detected ecosystem.
+/// `analyze` with an explicit family/scope/options spec; an absent spec or empty family list
+/// selects every family applicable to the detected ecosystem.
 pub async fn run_analyze(
     tools: &Tools,
     dir: &Path,
     source: Option<&str>,
     target_dir: &Path,
-    families: &[crate::domain::AnalyzeFamily],
+    spec: Option<&crate::domain::AnalyzeSpec>,
     deadline: Instant,
     cancel: &mut Cancellation,
 ) -> Verdict {
-    crate::runner::analysis::run(tools, dir, source, target_dir, families, deadline, cancel).await
+    crate::runner::analysis::run(tools, dir, source, target_dir, spec, deadline, cancel).await
 }
 
 /// `scan`: secrets always, dependencies by manifest, infrastructure as code when the tree has it.

@@ -1192,6 +1192,177 @@ pub async fn job_files_page(
     Ok((rows, has_more, total))
 }
 
+/// One complete report artifact ready to store in the job artifact transport.
+#[derive(Debug, Clone)]
+pub struct NewJobArtifact {
+    pub kind: String,
+    pub source_key: String,
+    pub format: String,
+    pub encoding: String,
+    pub sha256: String,
+    pub bytes: i64,
+    pub compressed_bytes: i64,
+    pub data: String,
+}
+
+/// One stored complete report artifact row.
+#[derive(Debug, Clone)]
+pub struct StoredJobArtifact {
+    pub format: String,
+    pub encoding: String,
+    pub sha256: String,
+    pub bytes: i64,
+    pub compressed_bytes: i64,
+    pub data: String,
+}
+
+/// Mint the capability token one job's Pod presents to upload a complete report artifact.
+///
+/// Idempotent per job while live, so a worker reattaching to its own Pod gives it the same
+/// credential. Returns `None` when the job row does not exist for this tenant.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for an id that is not a UUID, and `AppError::Database` when the mint
+/// fails.
+pub async fn mint_job_artifact_token(
+    pool: &PgPool,
+    tenant: &str,
+    job_id: &str,
+    ttl_seconds: i64,
+) -> Result<Option<String>, AppError> {
+    let ttl = i32::try_from(ttl_seconds.clamp(60, 90_000)).unwrap_or(90_000);
+    let row: Option<(String,)> = sqlx::query_as(
+        r"
+        WITH fresh AS (
+            SELECT replace(gen_random_uuid()::text, '-', '')
+                || replace(gen_random_uuid()::text, '-', '') AS raw
+        )
+        INSERT INTO job_artifact_tokens (job_id, tenant_id, token, expires_at)
+        SELECT j.id, $1, (SELECT raw FROM fresh), now() + make_interval(secs => $3::int)
+        FROM jobs j
+        WHERE j.id = $2::uuid AND j.tenant_id = $1
+        ON CONFLICT (job_id) DO UPDATE
+        SET token = CASE WHEN job_artifact_tokens.expires_at > now()
+                         THEN job_artifact_tokens.token ELSE EXCLUDED.token END,
+            expires_at = CASE WHEN job_artifact_tokens.expires_at > now()
+                              THEN job_artifact_tokens.expires_at ELSE EXCLUDED.expires_at END,
+            tenant_id = EXCLUDED.tenant_id
+        RETURNING token
+        ",
+    )
+    .bind(tenant)
+    .bind(job_id)
+    .bind(ttl)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| map_job_id_error(error, job_id))?;
+    Ok(row.map(|(token,)| token))
+}
+
+/// Resolve a live job-artifact upload token to `(job_id, tenant_id)`.
+///
+/// # Errors
+///
+/// `AppError::Database` when the lookup fails.
+pub async fn job_artifact_token(
+    pool: &PgPool,
+    token: &str,
+) -> Result<Option<(String, String)>, AppError> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        r"
+        SELECT job_id::text, tenant_id FROM job_artifact_tokens
+        WHERE token = $1 AND expires_at > now()
+        ",
+    )
+    .bind(token)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Store or replace one complete report artifact for a job (deterministic report upsert).
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a malformed job id, and `AppError::Database` when the write fails.
+pub async fn upsert_job_artifact(
+    pool: &PgPool,
+    job_id: &str,
+    tenant: &str,
+    artifact: &NewJobArtifact,
+) -> Result<(), AppError> {
+    sqlx::query(
+        r"
+        INSERT INTO job_artifacts
+            (tenant_id, job_id, kind, source_key, format, encoding, sha256, bytes,
+             compressed_bytes, data)
+        VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10)
+        ON CONFLICT (job_id, kind, source_key) DO UPDATE
+        SET tenant_id = EXCLUDED.tenant_id,
+            format = EXCLUDED.format,
+            encoding = EXCLUDED.encoding,
+            sha256 = EXCLUDED.sha256,
+            bytes = EXCLUDED.bytes,
+            compressed_bytes = EXCLUDED.compressed_bytes,
+            data = EXCLUDED.data,
+            created_at = now()
+        ",
+    )
+    .bind(tenant)
+    .bind(job_id)
+    .bind(&artifact.kind)
+    .bind(&artifact.source_key)
+    .bind(&artifact.format)
+    .bind(&artifact.encoding)
+    .bind(&artifact.sha256)
+    .bind(artifact.bytes)
+    .bind(artifact.compressed_bytes)
+    .bind(&artifact.data)
+    .execute(pool)
+    .await
+    .map_err(|error| map_job_id_error(error, job_id))?;
+    Ok(())
+}
+
+/// Fetch one stored complete report artifact for a tenant-owned job.
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a malformed job id, and `AppError::Database` when the lookup fails.
+pub async fn get_job_artifact(
+    pool: &PgPool,
+    tenant: &str,
+    job_id: &str,
+    kind: &str,
+    source_key: &str,
+) -> Result<Option<StoredJobArtifact>, AppError> {
+    let row: Option<(String, String, String, i64, i64, String)> = sqlx::query_as(
+        r"
+        SELECT format, encoding, sha256, bytes, compressed_bytes, data
+        FROM job_artifacts
+        WHERE tenant_id = $1 AND job_id = $2::uuid AND kind = $3 AND source_key = $4
+        ",
+    )
+    .bind(tenant)
+    .bind(job_id)
+    .bind(kind)
+    .bind(source_key)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| map_job_id_error(error, job_id))?;
+    Ok(row.map(
+        |(format, encoding, sha256, bytes, compressed_bytes, data)| StoredJobArtifact {
+            format,
+            encoding,
+            sha256,
+            bytes,
+            compressed_bytes,
+            data,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

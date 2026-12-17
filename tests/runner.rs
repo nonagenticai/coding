@@ -35,6 +35,7 @@ fn spec(kind: JobKind, source: Option<Source>) -> RunnerSpec {
             ..Default::default()
         },
         files_upload: None,
+        artifact_upload: None,
     }
 }
 
@@ -2129,6 +2130,7 @@ async fn analyze_without_semgrep_rules_is_unsupported() {
     let mut runner_spec = spec(JobKind::Analyze, Some(source));
     runner_spec.input.analyze = Some(AnalyzeSpec {
         families: vec![AnalyzeFamily::Hunts],
+        ..AnalyzeSpec::default()
     });
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(&tools, &runner_spec, &mut cancel, work.source()).await;
@@ -4216,7 +4218,10 @@ async fn trivy_findings_carry_the_target_path() {
 
 fn analyze_spec(source: Source, families: Vec<AnalyzeFamily>) -> RunnerSpec {
     let mut runner_spec = spec(JobKind::Analyze, Some(source));
-    runner_spec.input.analyze = Some(AnalyzeSpec { families });
+    runner_spec.input.analyze = Some(AnalyzeSpec {
+        families,
+        ..AnalyzeSpec::default()
+    });
     runner_spec
 }
 
@@ -4325,12 +4330,14 @@ async fn analyze_structure_reports_bounded_counts() {
     assert_eq!(result.status, Status::Succeeded, "{result:?}");
     let family = &result.analysis[0].families[0];
     let structure = family.structure.as_ref().expect("structure summary");
-    assert!(structure.files >= 3, "{structure:?}");
+    // The scoped walker analyzes parseable source files only: app.py is counted; the
+    // `pyproject.toml` and `README.md` are skipped as unsupported language for this family.
+    assert_eq!(structure.files, 1, "{structure:?}");
     assert!(structure.symbols >= 3, "{structure:?}");
-    assert!(structure.loc >= 9, "{structure:?}");
+    assert!(structure.loc >= 5, "{structure:?}");
     assert_eq!(structure.languages.get("Python"), Some(&1), "{structure:?}");
     assert!(
-        structure.languages.contains_key("Markdown"),
+        !structure.languages.contains_key("Markdown"),
         "{structure:?}"
     );
 }
@@ -4557,12 +4564,16 @@ async fn analyze_quality_reports_each_tool() {
         ..coding::runner::security::Tools::default()
     };
     let mut cancel = Cancellation::new().expect("signal handler");
+    let analyze = AnalyzeSpec {
+        families: vec![AnalyzeFamily::Quality],
+        ..AnalyzeSpec::default()
+    };
     let verdict = coding::runner::analysis::run(
         &tools,
         src,
         None,
         &work.source().join(".coding-target"),
-        &[AnalyzeFamily::Quality],
+        Some(&analyze),
         tokio::time::Instant::now() + std::time::Duration::from_secs(30),
         &mut cancel,
     )
@@ -5985,4 +5996,208 @@ async fn java_and_csharp_format_jobs_edit_sources_and_lock_is_unsupported() {
     let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
     assert_eq!(result.status, Status::Unsupported, "{result:?}");
     assert!(result.summary.contains("C#"), "{}", result.summary);
+}
+
+#[derive(Clone, Default)]
+struct ArtifactStub {
+    requests: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    status: Arc<Mutex<u16>>,
+}
+
+async fn capture_artifact(
+    State(stub): State<ArtifactStub>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> StatusCode {
+    let token = headers
+        .get("x-artifact-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let status = *stub.status.lock().expect("stub status");
+    stub.requests.lock().expect("stub lock").push((token, body));
+    StatusCode::from_u16(status).unwrap_or(StatusCode::OK)
+}
+
+async fn start_artifact_stub(status: u16) -> (String, ArtifactStub) {
+    let stub = ArtifactStub {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        status: Arc::new(Mutex::new(status)),
+    };
+    let app = Router::new()
+        .route("/api/jobs/artifacts/upload", post(capture_artifact))
+        .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+        .with_state(stub.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upload stub");
+    let address = listener.local_addr().expect("stub address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}/api/jobs/artifacts/upload"), stub)
+}
+
+fn decode_artifact_base64(input: &str) -> Vec<u8> {
+    fn value(byte: u8) -> u32 {
+        match byte {
+            b'A'..=b'Z' => u32::from(byte - b'A'),
+            b'a'..=b'z' => u32::from(byte - b'a') + 26,
+            b'0'..=b'9' => u32::from(byte - b'0') + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 0,
+        }
+    }
+    let mut out = Vec::new();
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        buffer = (buffer << 6) | value(byte);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((buffer >> bits) & 0xFF).expect("byte"));
+        }
+        buffer &= (1u32 << bits) - 1;
+    }
+    out
+}
+
+fn decode_gzip_bytes(data: &str) -> Vec<u8> {
+    use std::io::Read as _;
+    let compressed = decode_artifact_base64(data);
+    let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+    let mut bytes = Vec::new();
+    decoder.read_to_end(&mut bytes).expect("gzip bytes");
+    bytes
+}
+
+fn artifact_analyze_request(source: Source) -> RunnerSpec {
+    let mut request = spec(JobKind::Analyze, Some(source));
+    request.input.analyze = Some(AnalyzeSpec {
+        families: vec![AnalyzeFamily::Duplication],
+        duplication: coding::domain::DuplicationOptions {
+            report: coding::domain::DuplicationReportMode::Artifact,
+            min_tokens: Some(10),
+            min_lines: Some(2),
+            ..coding::domain::DuplicationOptions::default()
+        },
+        ..AnalyzeSpec::default()
+    });
+    request
+}
+
+#[tokio::test]
+async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
+    let (url, stub) = start_artifact_stub(200).await;
+    let token = "cd".repeat(16);
+    let work = WorkDir::new("analyze-duplication-artifact");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        ("pyproject.toml", "[project]\nname=\"x\"\n"),
+        (
+            "a.py",
+            "def add(left, right):\n    total = left + right\n    return total\n",
+        ),
+        (
+            "b.py",
+            "def add(left, right):\n    total = left + right\n    return total\n",
+        ),
+    ]);
+    let mut request = artifact_analyze_request(source);
+    request.artifact_upload = Some(coding::runner::spec::ArtifactUpload {
+        url: url.clone(),
+        token: token.clone(),
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.analysis[0].families[0]
+        .duplication
+        .as_ref()
+        .expect("duplication report");
+    let manifest = report.artifact.as_ref().expect("artifact manifest");
+    assert_eq!(manifest.format, "coding.duplication/2");
+    assert_eq!(manifest.encoding, "gzip+json");
+    assert_eq!(manifest.sha256.len(), 64);
+    assert_eq!(manifest.clusters, 1);
+    assert_eq!(manifest.locations, 2);
+    assert!(manifest.complete);
+    assert_eq!(report.items.len(), 1, "inline top-N still present");
+    let captured = stub.requests.lock().expect("stub lock").clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].0, token);
+    let body = &captured[0].1;
+    assert_eq!(body["kind"], "duplication_report");
+    assert_eq!(body["format"], "coding.duplication/2");
+    assert_eq!(body["encoding"], "gzip+json");
+    assert!(body.get("source").is_none());
+    let payload_bytes = decode_gzip_bytes(body["data"].as_str().expect("data"));
+    assert_eq!(
+        coding::workspace::sha256_hex(&payload_bytes),
+        manifest.sha256
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).expect("json payload");
+    assert_eq!(payload["format"], "coding.duplication/2");
+    assert_eq!(payload["clusters"].as_array().expect("clusters").len(), 1);
+}
+
+#[tokio::test]
+async fn analyze_duplication_artifact_upload_failure_marks_family_and_check_failed() {
+    let (url, _stub) = start_artifact_stub(500).await;
+    let work = WorkDir::new("analyze-duplication-artifact-fail");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        ("pyproject.toml", "[project]\nname=\"x\"\n"),
+        (
+            "a.py",
+            "def add(left, right):\n    total = left + right\n    return total\n",
+        ),
+        (
+            "b.py",
+            "def add(left, right):\n    total = left + right\n    return total\n",
+        ),
+    ]);
+    let mut request = artifact_analyze_request(source);
+    request.artifact_upload = Some(coding::runner::spec::ArtifactUpload {
+        url,
+        token: "ef".repeat(16),
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Failed, "{result:?}");
+    let family = &result.analysis[0].families[0];
+    assert_eq!(family.status, coding::runner::result::FamilyStatus::Failed);
+    let reason = family.reason.as_deref().expect("failure reason");
+    assert!(reason.contains("report artifact upload failed"), "{reason}");
+    let report = family.duplication.as_ref().expect("report");
+    assert!(report.artifact.is_none());
+    let check = result
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis:duplication")
+        .expect("duplication check");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Failed);
+    assert_eq!(check.reason.as_deref(), Some(reason));
+    assert!(
+        result.summary.contains("report artifact upload failed"),
+        "{}",
+        result.summary
+    );
 }
