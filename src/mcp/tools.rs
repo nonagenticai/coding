@@ -1146,6 +1146,11 @@ async fn submit_task_with_check(
         Ok(result) => result,
         Err(error) => return CallOutcome::Error(error),
     };
+    match ctx.journal.lookup_task(&ctx.tenant, job_id) {
+        Ok(Some(record)) => return CallOutcome::Task { record, job },
+        Ok(None) => {}
+        Err(error) => return CallOutcome::Error(error),
+    }
     if !timed_out {
         return match verdict(&job) {
             Ok(()) => CallOutcome::Result(job),
@@ -1216,6 +1221,9 @@ async fn job_apply_files_task_inner(
     let status = job.get("status").and_then(Value::as_str).ok_or_else(|| {
         AdapterError::infra_transient("job status response has no status").with_retryable(false)
     })?;
+    if let Some(record) = ctx.journal.lookup_task(&ctx.tenant, job_id)? {
+        return Ok(CallOutcome::Task { record, job });
+    }
     if is_terminal_status(status) {
         let value = apply_job_files_job(ctx, map, job_id, &job).await?;
         return Ok(CallOutcome::Result(value));
@@ -3713,7 +3721,7 @@ mod tests {
         assert_eq!(job_created_at(&timed), "2026-12-17T10:00:00Z");
         let empty = json!({"id": "job-1", "timings": {"queued_at": ""}});
         let fallback = job_created_at(&empty);
-        assert!(!fallback.is_empty());
+        assert_ne!(fallback, "");
     }
 
     fn test_context(tenant: &str, journal: Journal) -> Context {

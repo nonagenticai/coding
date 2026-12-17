@@ -47,7 +47,7 @@ impl Server {
     }
 
     fn task_capable(&self) -> bool {
-        self.session.lock().ok().is_some_and(|session| {
+        self.session.lock().is_ok_and(|session| {
             session.task_capable && session.protocol_version == tasks::TASK_PROTOCOL_VERSION
         })
     }
@@ -66,10 +66,11 @@ impl Server {
             .pointer("/capabilities/extensions")
             .and_then(Value::as_object)
             .is_some_and(|extensions| extensions.contains_key(tasks::TASK_EXTENSION));
-        let advertise = self.ctx.tasks_enabled && client_tasks;
-        let task_capable = advertise && version == tasks::TASK_PROTOCOL_VERSION;
+        let advertise =
+            self.ctx.tasks_enabled && client_tasks && version == tasks::TASK_PROTOCOL_VERSION;
+        let task_capable = advertise;
         if let Ok(mut session) = self.session.lock() {
-            session.protocol_version = version.to_owned();
+            version.clone_into(&mut session.protocol_version);
             session.task_capable = task_capable;
         }
         let capabilities = if advertise {
@@ -436,6 +437,11 @@ async fn read_requests(
                     break Ok(());
                 }
                 let key = id_key(&id);
+                // A duplicate in-flight request id must not orphan the previous handle:
+                // abort the earlier request before tracking the replacement.
+                if let Some(previous) = in_flight.remove(&key) {
+                    previous.abort();
+                }
                 let task_server = Arc::clone(server);
                 let task_tx = tx.clone();
                 let handle = tokio::spawn(async move {
