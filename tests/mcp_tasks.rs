@@ -134,8 +134,18 @@ fn expected_tool_error(error: &Value) -> Value {
     })
 }
 
+/// Read the journal text, treating an absent file as an empty journal: the adapter opens the
+/// journal lazily on its first append, so read-only journeys never create it.
+fn journal_text(journal: &Path) -> String {
+    match std::fs::read_to_string(journal) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => panic!("journal {}: {error}", journal.display()),
+    }
+}
+
 fn journal_task_lines(journal: &Path) -> Vec<Value> {
-    let text = std::fs::read_to_string(journal).expect("journal");
+    let text = journal_text(journal);
     text.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str::<Value>(line).expect("journal line JSON"))
@@ -1580,7 +1590,7 @@ async fn mcpt_7_task_record_journal_is_tenant_scoped_and_has_no_secrets() {
         .await;
     assert_eq!(created["taskId"], JOB_SUBMIT);
 
-    let text = std::fs::read_to_string(&journal).expect("journal");
+    let text = journal_text(&journal);
     assert!(!text.contains(TOKEN), "journal stored the token");
     assert!(!text.contains(CONTENT), "journal stored repository content");
     let task_lines = journal_task_lines(&journal);
