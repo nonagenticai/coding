@@ -188,7 +188,9 @@ cancellation within one 200 ms cancel poll.
   globs per list, ≤256 bytes each, ≤32 languages) applies to `structure`, `complexity` and
   `duplication`; escaping or malformed globs are rejected. `duplication` (`config: off|repo`,
   `min_tokens` 1..=100000, `min_lines` 1..=10000, `min_similarity_bp`/`threshold_bp` 0..=10000,
-  `kinds` exact|normalized|near, `report` inline|artifact, `use_default_excludes` optional bool)
+  `kinds` exact|normalized|near, `report` inline|artifact, `granularity` symbol|block|both,
+  `block_min_tokens` 1..=10000 (default 30), `block_min_lines` 1..=1000 (default 3),
+  `use_default_excludes` optional bool)
   is accepted only when `families` is empty or includes `duplication`. When unset,
   `use_default_excludes` applies for `config: "off"` and is disabled when a `.jscpd.json` is
   read so the repo's own `ignore` list is authoritative. Only `analyze` may set it; unknown,
@@ -387,7 +389,15 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     parse, bounded top-N (`complexity`).
   - `duplication` — deterministic, bounded exact/normalized/near clone clusters over
     function/container units from the tree-sitter outline plus normalized-token shingles for
-    symbol-less files. Engine `coding-duplication` 3.0.0, contract `coding.duplication/3`. The
+    symbol-less files, plus (with `granularity: block|both`) AST statement-block units from
+    tree-sitter function bodies, class/container bodies and module top level. Engine
+    `coding-duplication` 4.0.0, contract `coding.duplication/4`. Symbol units are allocated
+    round-robin across files (fair: no alphabetical starvation) within a 5,000-unit budget;
+    block units have their own 5,000-unit budget and per-file 256-seed cap (`block_cap`
+    truncation detail), and clusters never mix granularities. Near candidates are ranked by
+    shared index-key count across all keys before the 256 cap. Block clusters fully contained in
+    a retained symbol/file or higher-priority block cluster are pruned. Each cluster carries
+    `granularity` (`symbol`/`file`/`block`). The
     report (`duplication`) carries `engine`, `files`, `loc`, `clusters` (true count),
     `clusters_retained`, `clusters_omitted`, `items_returned`, `items_omitted`,
     `duplicated_lines`, `ratio_bp`, `removable_lines`, `removable_ratio_bp`,
@@ -400,7 +410,7 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     (`.jscpd.json` path/sha256, per-key `applied`/`superseded`/`ignored`, and `unimplemented`
     recognized keys such as `gitignore`), `options` with per-field `sources`, optional `gate`
     and optional `artifact` manifest. Each cluster carries `cluster_id` (stable fingerprint over
-    kind, language and full member locations), `similarity_metric` (`content_identity`,
+    kind, language, granularity and full member locations), `similarity_metric` (`content_identity`,
     `token_sequence_identity`, `token_set_jaccard`), `locations_total`, `locations_omitted` and
     `locations[]`; `tokens` is the largest member token count and `lines` the largest member
     line span. Inline `items` are ordered by kind priority exact -> normalized -> near, then
@@ -421,7 +431,7 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     (generated/snapshot/locale/minified/declaration) apply unless disabled or a repo config is
     present; repo `.jscpd.json` `path`/`ignore` entries are normalized (`./app`, `app/`, `.`)
     and `ignore` is additive. In `report: "artifact"` mode the self-contained payload
-    (`coding.duplication/3`) carries the full report metadata plus every retained cluster and
+    (`coding.duplication/4`; `/2`/`/3` still accepted on upload for legacy runners) carries the full report metadata plus every retained cluster and
     its full member locations; it is gzip+json uploaded and fetched as the exact uploaded bytes
     (no JSON re-serialisation), so `sha256(response) == artifact.sha256`. Upload failure marks
     the family and its check failed. If the result line exceeds its 192 KiB budget, inline items
@@ -497,7 +507,8 @@ capability are refused
 `CODING_RUNNER_MULTI_SOURCE`), and so is every kind an image may or may not implement:
 `scan`, `analyze`, `crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns`, `image_scan`, the bounded
 `command` kind and the mutating `format`/`lock` kinds each need their own `CODING_RUNNER_*`
-flag, off by default. The new language profiles are also gated by their own capability flags —
+flag, off by default. AST block duplication (`granularity: block|both` or block thresholds) is gated by
+`CODING_RUNNER_ANALYZE_BLOCKS`. The new language profiles are also gated by their own capability flags —
 `CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C`, `CODING_RUNNER_JAVA` and
 `CODING_RUNNER_CSHARP` — and the profile must also appear in `CODING_RUNNER_PROFILES`; with a
 flag off a job naming that profile is refused before a Pod exists. `CODING_RUNNER_MUTATE` gates
