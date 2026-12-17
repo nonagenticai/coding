@@ -3279,6 +3279,20 @@ impl JobInput {
         Ok(())
     }
 
+    /// Validate only the analyze request contract (`input.analyze`), without the request-shape
+    /// source rules. The runner receives a worker-prepared spec whose upload/git/workspace
+    /// sources are server-materialized (`url`/`token`/`sha256`), which the client-request
+    /// source validator deliberately refuses; the runner validates the materialized source
+    /// itself.
+    ///
+    /// # Errors
+    ///
+    /// The same `InputError` [`Self::validate`] returns for an invalid analyze scope, family
+    /// list, duplication option or kind.
+    pub fn validate_analyze_options(&self) -> Result<(), InputError> {
+        self.validate_analyze(JobKind::Analyze)
+    }
+
     /// `input.analyze` is only for `analyze`; family names are closed and unique, the scope
     /// globs are bounded relative patterns and duplication options are bounded and only valid
     /// when the duplication family is selected.
@@ -6150,5 +6164,36 @@ mod tests {
             ..AnalyzeSpec::default()
         });
         assert!(escaping.validate(JobKind::Analyze).is_err());
+    }
+
+    #[test]
+    fn analyze_option_validation_accepts_the_worker_materialized_upload() {
+        let input = JobInput {
+            source: Some(Source::Upload {
+                id: "11111111-1111-4111-8111-111111111111".to_owned(),
+                url: Some(
+                    "https://api.example/api/sources/11111111-1111-4111-8111-111111111111/blob"
+                        .to_owned(),
+                ),
+                token: Some("ab".repeat(16)),
+                sha256: Some("a".repeat(64)),
+            }),
+            analyze: Some(AnalyzeSpec {
+                families: vec![AnalyzeFamily::Duplication],
+                scope: AnalyzeScope {
+                    include: vec!["app/**".to_owned()],
+                    ..AnalyzeScope::default()
+                },
+                duplication: DuplicationOptions {
+                    config: DuplicationConfigMode::Repo,
+                    min_tokens: Some(50),
+                    ..DuplicationOptions::default()
+                },
+            }),
+            ..JobInput::default()
+        };
+        assert_eq!(input.validate_analyze_options(), Ok(()));
+        // The client-request validator still refuses a request-supplied url/token/sha256.
+        assert!(input.validate(JobKind::Analyze).is_err());
     }
 }
