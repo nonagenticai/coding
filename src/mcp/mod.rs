@@ -4,6 +4,7 @@
 //! routes, keeps a small append-only journal (aliases, revisions, job ids, idempotency keys) and
 //! never stores repository content or the tenant token.
 
+mod actions;
 pub(crate) mod client;
 mod error;
 pub mod hook;

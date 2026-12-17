@@ -358,6 +358,38 @@ const JOB_KINDS: &[JobKindCapability] = &[
     job_kind("architecture", "worker"),
     job_kind("traceability", "worker"),
     job_kind("impact", "worker"),
+    JobKindCapability {
+        name: "contract",
+        execution: "pod",
+        title: Some("Contract check"),
+        description: Some(
+            "Check a source tree's implemented HTTP, GraphQL, CLI and UI surfaces against \
+             declared contracts in the runner Pod.",
+        ),
+        source_kinds: Some(SOURCE_KINDS),
+        requires_source: Some(true),
+    },
+    JobKindCapability {
+        name: "hunt",
+        execution: "worker",
+        title: Some("Bug hunt"),
+        description: Some(
+            "Hunt a source tree for bug-hunter findings in the worker process, with no Pod.",
+        ),
+        source_kinds: Some(SOURCE_KINDS),
+        requires_source: Some(true),
+    },
+    JobKindCapability {
+        name: "ci_wait",
+        execution: "worker",
+        title: Some("Wait for CI"),
+        description: Some(
+            "Poll GitHub check runs and Actions runs for a pull request or commit until they \
+             reach a terminal state, in the worker process.",
+        ),
+        source_kinds: None,
+        requires_source: Some(false),
+    },
 ];
 
 const UNSUPPORTED_KINDS: &[&str] = &["parity_perf"];
@@ -399,6 +431,7 @@ const SCHEMAS: &[&str] = &[
     "coding.duplication/2",
     "coding.duplication/3",
     "coding.duplication/4",
+    "coding.contracts/1",
 ];
 
 /// Ecosystems with tree-sitter parsing for structure, complexity and duplication.

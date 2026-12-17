@@ -1257,7 +1257,7 @@ fn parse_csproj_dependencies(text: &str) -> Vec<(&'static str, String)> {
 }
 
 #[allow(clippy::too_many_lines)] // reason: one closed table per importer language.
-fn resolve_import(importer: &str, raw: &str, files: &BTreeSet<&str>) -> Option<String> {
+pub(crate) fn resolve_import(importer: &str, raw: &str, files: &BTreeSet<&str>) -> Option<String> {
     let extension = importer
         .rsplit_once('.')
         .map_or("", |(_, ext)| ext)

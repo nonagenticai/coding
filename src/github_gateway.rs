@@ -78,6 +78,18 @@ pub const MAX_TOTAL_PATCH_BYTES: usize = 128 * 1024;
 pub const MAX_COMMITS_LIST: usize = 100;
 /// Largest commit message kept in a bounded commit summary.
 pub const MAX_COMMIT_SUMMARY_BYTES: usize = 4_096;
+/// Largest code-search query accepted.
+pub const MAX_CODE_QUERY_BYTES: usize = 256;
+/// Largest number of tree entries returned by `repo_tree`.
+pub const MAX_TREE_ENTRIES: usize = 2_000;
+/// Largest number of directory entries returned by `repo_contents`.
+pub const MAX_CONTENTS_ENTRIES: usize = 500;
+/// Largest file content returned by `repo_contents`.
+pub const MAX_FILE_CONTENT_BYTES: usize = 512 * 1024;
+/// Largest number of code-search items returned by `code_search`.
+pub const MAX_SEARCH_ITEMS: usize = 100;
+/// Largest number of CI check runs / Actions runs returned by `ci_snapshot`.
+pub const MAX_CI_RUNS: usize = 200;
 
 const MAX_REPO_BYTES: usize = 140;
 const MAX_REF_BYTES: usize = 255;
@@ -224,10 +236,25 @@ pub enum GithubOp {
     /// List an allowlisted organisation's repositories (filtered to the source allowlist).
     #[serde(rename = "repos_list")]
     ReposList,
+    /// Read one allowlisted repository's recursive tree at a ref or sha.
+    #[serde(rename = "repo_tree")]
+    RepoTree,
+    /// Read a file or directory's contents from an allowlisted repository.
+    #[serde(rename = "repo_contents")]
+    RepoContents,
+    /// Search code inside one allowlisted repository.
+    #[serde(rename = "code_search")]
+    CodeSearch,
+    /// Read a commit's check runs and combined status with a three-valued verdict.
+    #[serde(rename = "commits_checks")]
+    CommitsChecks,
+    /// Mark a draft pull request ready for review.
+    #[serde(rename = "pulls_mark_ready")]
+    PullsMarkReady,
 }
 
 /// Every [`GithubOp`], in declaration order.
-pub const ALL_OPS: [GithubOp; 42] = [
+pub const ALL_OPS: [GithubOp; 47] = [
     GithubOp::IssuesCreate,
     GithubOp::IssuesGet,
     GithubOp::IssuesList,
@@ -270,6 +297,11 @@ pub const ALL_OPS: [GithubOp; 42] = [
     GithubOp::WorkflowsDisable,
     GithubOp::ReposGet,
     GithubOp::ReposList,
+    GithubOp::RepoTree,
+    GithubOp::RepoContents,
+    GithubOp::CodeSearch,
+    GithubOp::CommitsChecks,
+    GithubOp::PullsMarkReady,
 ];
 
 /// Which authority an operation needs.
@@ -330,6 +362,11 @@ impl GithubOp {
             Self::WorkflowsDisable => "workflows_disable",
             Self::ReposGet => "repos_get",
             Self::ReposList => "repos_list",
+            Self::RepoTree => "repo_tree",
+            Self::RepoContents => "repo_contents",
+            Self::CodeSearch => "code_search",
+            Self::CommitsChecks => "commits_checks",
+            Self::PullsMarkReady => "pulls_mark_ready",
         }
     }
 
@@ -362,7 +399,11 @@ impl GithubOp {
             | Self::ActionsRunsLogs
             | Self::WorkflowsList
             | Self::ReposGet
-            | Self::ReposList => GithubAccess::Read,
+            | Self::ReposList
+            | Self::RepoTree
+            | Self::RepoContents
+            | Self::CodeSearch
+            | Self::CommitsChecks => GithubAccess::Read,
             Self::PullsMerge
             | Self::ActionsRunsRerun
             | Self::ActionsRunsCancel
@@ -568,6 +609,12 @@ pub struct GithubRequest {
     /// Commit sha or ref.
     #[serde(default)]
     pub sha: Option<String>,
+    /// Repository-relative path for `repo_contents` (empty/omitted is the repository root).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Free-text query for `code_search`.
+    #[serde(default)]
+    pub query: Option<String>,
     /// Ref for workflow dispatch.
     #[serde(default, rename = "ref")]
     pub git_ref: Option<String>,
@@ -717,6 +764,22 @@ impl GithubRequest {
         if let Some(required) = &self.required_checks {
             validate_required_checks(required)?;
         }
+        if let Some(path) = &self.path {
+            let trimmed = path.trim_matches('/');
+            if trimmed.is_empty() {
+                if path.len() > 2 || (path.len() == 1 && path != "/") {
+                    return Err(bad("path is empty or malformed".to_owned()));
+                }
+            } else {
+                validate_relative_path(path)?;
+            }
+        }
+        if let Some(query) = &self.query {
+            optional_text("query", Some(query), MAX_CODE_QUERY_BYTES)?;
+            if query.chars().any(char::is_control) {
+                return Err(bad("query must not contain control characters".to_owned()));
+            }
+        }
         if let Some(changes) = &self.changes {
             validate_changes(changes)?;
         }
@@ -738,7 +801,8 @@ impl GithubRequest {
             | GithubOp::ActionsRunsList
             | GithubOp::WorkflowsList
             | GithubOp::ReposGet
-            | GithubOp::ReposList => {}
+            | GithubOp::ReposList
+            | GithubOp::RepoContents => {}
             GithubOp::IssuesUpdate => {
                 require_number("issue_number", self.issue_number)?;
                 reject_all_state(self.state)?;
@@ -791,7 +855,7 @@ impl GithubRequest {
                     return Err(bad("branches_create takes sha or base, not both".to_owned()));
                 }
             }
-            GithubOp::CommitsGet | GithubOp::CommitsFiles => {
+            GithubOp::CommitsGet | GithubOp::CommitsFiles | GithubOp::CommitsChecks => {
                 required_text("sha", self.sha.as_deref(), MAX_REF_BYTES)?;
             }
             GithubOp::CommitsCompare => {
@@ -816,7 +880,8 @@ impl GithubRequest {
             | GithubOp::PullsListFiles
             | GithubOp::PullsCommitsList
             | GithubOp::PullsChecks
-            | GithubOp::PullsMerge => {
+            | GithubOp::PullsMerge
+            | GithubOp::PullsMarkReady => {
                 require_number("pull_number", self.pull_number)?;
             }
             GithubOp::PullsUpdate => {
@@ -868,6 +933,17 @@ impl GithubRequest {
                     self.workflow_id.as_deref(),
                     MAX_WORKFLOW_ID_BYTES,
                 )?;
+            }
+            GithubOp::RepoTree => {
+                if self.sha.is_none() && self.git_ref.is_none() {
+                    return Err(bad("repo_tree requires sha or ref".to_owned()));
+                }
+                if self.sha.is_some() && self.git_ref.is_some() {
+                    return Err(bad("repo_tree takes sha or ref, not both".to_owned()));
+                }
+            }
+            GithubOp::CodeSearch => {
+                required_text("query", self.query.as_deref(), MAX_CODE_QUERY_BYTES)?;
             }
         }
         Ok(())
@@ -1064,7 +1140,8 @@ pub async fn execute(
         GithubOp::CommitsGet
         | GithubOp::CommitsFiles
         | GithubOp::CommitsCompare
-        | GithubOp::CommitsCreateFileChanges => commits_group(&api, req).await,
+        | GithubOp::CommitsCreateFileChanges
+        | GithubOp::CommitsChecks => commits_group(&api, req).await,
         GithubOp::PullsCreate
         | GithubOp::PullsGet
         | GithubOp::PullsFiles
@@ -1075,7 +1152,8 @@ pub async fn execute(
         | GithubOp::PullsReview
         | GithubOp::PullsComment
         | GithubOp::PullsChecks
-        | GithubOp::PullsMerge => pulls_group(&api, req, repo_meta.as_ref()).await,
+        | GithubOp::PullsMerge
+        | GithubOp::PullsMarkReady => pulls_group(&api, req, repo_meta.as_ref()).await,
         GithubOp::ActionsRunsList
         | GithubOp::ActionsRunsGet
         | GithubOp::ActionsRunsLogs
@@ -1087,6 +1165,183 @@ pub async fn execute(
         | GithubOp::WorkflowsDisable => workflows_group(&api, req).await,
         GithubOp::ReposGet => repos_get_group(&api, req).await,
         GithubOp::ReposList => repos_list_group(&api, req, lists).await,
+        GithubOp::RepoTree | GithubOp::RepoContents | GithubOp::CodeSearch => {
+            repo_content_group(&api, req).await
+        }
+    }
+}
+
+/// `repo_tree`, `repo_contents` and `code_search`: bounded reads over one allowlisted repository.
+#[allow(clippy::too_many_lines)] // reason: three flat read operations over the same API.
+async fn repo_content_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppError> {
+    let repo = req.repo.as_str();
+    match req.op {
+        GithubOp::RepoTree => {
+            let target = req
+                .sha
+                .as_deref()
+                .or(req.git_ref.as_deref())
+                .ok_or_else(|| bad("repo_tree requires sha or ref".to_owned()))?;
+            let path = format!(
+                "/repos/{repo}/git/trees/{}?recursive=1",
+                encode_path(target)
+            );
+            let body = api.expect_ok(Method::GET, &path, None).await?;
+            let items = array_field(&body, "tree");
+            let total = items.len();
+            let mut entries = Vec::with_capacity(total.min(MAX_TREE_ENTRIES));
+            for item in items.iter().take(MAX_TREE_ENTRIES) {
+                entries.push(json!({
+                    "path": item.get("path").cloned().unwrap_or(Value::Null),
+                    "mode": item.get("mode").cloned().unwrap_or(Value::Null),
+                    "type": item.get("type").cloned().unwrap_or(Value::Null),
+                    "size": item.get("size").cloned().unwrap_or(Value::Null),
+                    "sha": item.get("sha").cloned().unwrap_or(Value::Null),
+                }));
+            }
+            let github_truncated = body
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(json!({
+                "repo": repo,
+                "target": target,
+                "tree_sha": body.get("sha").cloned().unwrap_or(Value::Null),
+                "entries": entries,
+                "total_entries": total,
+                "truncated": github_truncated || total > MAX_TREE_ENTRIES,
+            }))
+        }
+        GithubOp::RepoContents => {
+            let raw_path = req.path.as_deref().unwrap_or("").trim_matches('/');
+            let path_suffix = if raw_path.is_empty() {
+                String::new()
+            } else {
+                format!("/{}", encode_path(raw_path))
+            };
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            if let Some(git_ref) = req.git_ref.as_deref().or(req.sha.as_deref()) {
+                pairs.push(("ref", git_ref.to_owned()));
+            }
+            let path = format!(
+                "/repos/{repo}/contents{path_suffix}{}",
+                query_string(&pairs)
+            );
+            let body = api.expect_ok(Method::GET, &path, None).await?;
+            match body {
+                Value::Array(items) => {
+                    let total = items.len();
+                    let entries: Vec<Value> = items
+                        .iter()
+                        .take(MAX_CONTENTS_ENTRIES)
+                        .map(|item| {
+                            json!({
+                                "name": item.get("name").cloned().unwrap_or(Value::Null),
+                                "path": item.get("path").cloned().unwrap_or(Value::Null),
+                                "type": item.get("type").cloned().unwrap_or(Value::Null),
+                                "size": item.get("size").cloned().unwrap_or(Value::Null),
+                                "sha": item.get("sha").cloned().unwrap_or(Value::Null),
+                            })
+                        })
+                        .collect();
+                    Ok(json!({
+                        "repo": repo,
+                        "path": raw_path,
+                        "kind": "directory",
+                        "entries": entries,
+                        "total_entries": total,
+                        "truncated": total > MAX_CONTENTS_ENTRIES,
+                    }))
+                }
+                Value::Object(object) => {
+                    let size = object.get("size").and_then(Value::as_u64).unwrap_or(0);
+                    let truncated =
+                        size > u64::try_from(MAX_FILE_CONTENT_BYTES).unwrap_or(u64::MAX);
+                    let content = if truncated {
+                        Value::Null
+                    } else {
+                        object
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .map_or(Value::Null, |raw| {
+                                Value::String(
+                                    raw.chars()
+                                        .filter(|ch| *ch != '\n' && *ch != '\r')
+                                        .collect(),
+                                )
+                            })
+                    };
+                    Ok(json!({
+                        "repo": repo,
+                        "path": object.get("path").cloned().unwrap_or_else(|| json!(raw_path)),
+                        "kind": "file",
+                        "name": object.get("name").cloned().unwrap_or(Value::Null),
+                        "sha": object.get("sha").cloned().unwrap_or(Value::Null),
+                        "size": size,
+                        "encoding": "base64",
+                        "content": content,
+                        "truncated": truncated,
+                    }))
+                }
+                _ => Err(AppError::coded(
+                    StatusCode::BAD_GATEWAY,
+                    "github_api_error",
+                    "GitHub returned an unexpected contents document".to_owned(),
+                )),
+            }
+        }
+        GithubOp::CodeSearch => {
+            let query = req
+                .query
+                .as_deref()
+                .ok_or_else(|| bad("code_search requires query".to_owned()))?;
+            let per_page = req.per_page.unwrap_or(30).min(MAX_PER_PAGE);
+            let page = req.page.unwrap_or(1);
+            let scoped = format!("{query} repo:{repo}");
+            let pairs = [
+                ("q", scoped),
+                ("per_page", per_page.to_string()),
+                ("page", page.to_string()),
+            ];
+            let path = format!("/search/code{}", query_string(&pairs));
+            let body = api.expect_ok(Method::GET, &path, None).await?;
+            let total_count = body.get("total_count").and_then(Value::as_u64).unwrap_or(0);
+            let items = array_field(&body, "items");
+            let mut results: Vec<Value> = Vec::with_capacity(items.len().min(MAX_SEARCH_ITEMS));
+            for item in items.iter().take(MAX_SEARCH_ITEMS) {
+                let full_name = item
+                    .get("repository")
+                    .and_then(|repository| repository.get("full_name"))
+                    .and_then(Value::as_str);
+                if let Some(name) = full_name
+                    && !name.eq_ignore_ascii_case(repo)
+                {
+                    continue;
+                }
+                results.push(json!({
+                    "path": item.get("path").cloned().unwrap_or(Value::Null),
+                    "name": item.get("name").cloned().unwrap_or(Value::Null),
+                    "sha": item.get("sha").cloned().unwrap_or(Value::Null),
+                    "repository": full_name,
+                    "html_url": item.get("html_url").cloned().unwrap_or(Value::Null),
+                    "text_matches": item
+                        .get("text_matches")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                }));
+            }
+            Ok(json!({
+                "repo": repo,
+                "query": query,
+                "total_count": total_count,
+                "items": results,
+                "page": page,
+                "per_page": per_page,
+                "truncated": total_count > u64::try_from(results.len()).unwrap_or(u64::MAX)
+                    || items.len() > MAX_SEARCH_ITEMS,
+            }))
+        }
+        _ => Err(unexpected_op(req.op)),
     }
 }
 
@@ -1844,8 +2099,63 @@ async fn commits_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppE
                 "ref": updated_ref,
             }))
         }
+        GithubOp::CommitsChecks => {
+            let sha = need(req.sha.as_deref(), "sha")?;
+            let (check_runs, combined) = fetch_checks(api, repo, sha).await?;
+            let mut summary = evaluate_checks(
+                &check_runs,
+                &combined,
+                req.expected_checks,
+                req.required_checks.as_deref().unwrap_or(&[]),
+            );
+            if let Some(object) = summary.as_object_mut() {
+                object.insert("repo".to_owned(), json!(repo));
+                object.insert("sha".to_owned(), json!(sha));
+                object.insert("checks".to_owned(), Value::Array(check_runs));
+                object.insert("combined_status".to_owned(), combined);
+            }
+            Ok(summary)
+        }
         _ => Err(unexpected_op(req.op)),
     }
+}
+
+/// Fetch all check runs (bounded pages) and the combined commit status for one commit sha.
+async fn fetch_checks(
+    api: &Api<'_>,
+    repo: &str,
+    sha: &str,
+) -> Result<(Vec<Value>, Value), AppError> {
+    let mut check_runs: Vec<Value> = Vec::new();
+    let mut page = 1u32;
+    loop {
+        let path = format!(
+            "/repos/{repo}/commits/{}/check-runs?per_page=100&page={page}",
+            encode_path(sha)
+        );
+        let body = api.expect_ok(Method::GET, &path, None).await?;
+        let runs = body["check_runs"].as_array().cloned().unwrap_or_default();
+        let count = runs.len();
+        check_runs.extend(runs);
+        let total = body["total_count"]
+            .as_u64()
+            .unwrap_or(u64::try_from(check_runs.len()).unwrap_or(u64::MAX));
+        if count < usize::try_from(MAX_PER_PAGE).unwrap_or(usize::MAX)
+            || u64::try_from(check_runs.len()).unwrap_or(u64::MAX) >= total
+            || page >= 10
+        {
+            break;
+        }
+        page += 1;
+    }
+    let combined = api
+        .expect_ok(
+            Method::GET,
+            &format!("/repos/{repo}/commits/{}/status", encode_path(sha)),
+            None,
+        )
+        .await?;
+    Ok((check_runs, combined))
 }
 
 #[allow(clippy::too_many_lines)] // reason: one flat table of pull request operations over the same API.
@@ -2057,35 +2367,7 @@ async fn pulls_group(
                     format!("GitHub returned no head sha for pull request #{number}"),
                 )
             })?;
-            let mut check_runs: Vec<Value> = Vec::new();
-            let mut page = 1u32;
-            loop {
-                let path = format!(
-                    "/repos/{repo}/commits/{}/check-runs?per_page=100&page={page}",
-                    encode_path(head_sha)
-                );
-                let body = api.expect_ok(Method::GET, &path, None).await?;
-                let runs = body["check_runs"].as_array().cloned().unwrap_or_default();
-                let count = runs.len();
-                check_runs.extend(runs);
-                let total = body["total_count"]
-                    .as_u64()
-                    .unwrap_or(u64::try_from(check_runs.len()).unwrap_or(u64::MAX));
-                if count < usize::try_from(MAX_PER_PAGE).unwrap_or(usize::MAX)
-                    || u64::try_from(check_runs.len()).unwrap_or(u64::MAX) >= total
-                    || page >= 10
-                {
-                    break;
-                }
-                page += 1;
-            }
-            let combined = api
-                .expect_ok(
-                    Method::GET,
-                    &format!("/repos/{repo}/commits/{}/status", encode_path(head_sha)),
-                    None,
-                )
-                .await?;
+            let (check_runs, combined) = fetch_checks(api, repo, head_sha).await?;
             let mut summary = evaluate_checks(
                 &check_runs,
                 &combined,
@@ -2099,6 +2381,15 @@ async fn pulls_group(
                 object.insert("combined_status".to_owned(), combined);
             }
             Ok(summary)
+        }
+        GithubOp::PullsMarkReady => {
+            let number = need(req.pull_number, "pull_number")?;
+            api.expect_ok(
+                Method::PATCH,
+                &format!("/repos/{repo}/pulls/{number}"),
+                Some(&json!({"draft": false})),
+            )
+            .await
         }
         GithubOp::PullsMerge => {
             let number = need(req.pull_number, "pull_number")?;
@@ -2277,6 +2568,180 @@ async fn workflows_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, Ap
         }
         _ => Err(unexpected_op(req.op)),
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CI snapshot used by the worker-side `ci_wait` job
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Fetch one bounded CI snapshot for a pull request or commit: check runs, combined status and
+/// Actions runs for the resolved head sha. Read-only against the source allowlist.
+///
+/// # Errors
+///
+/// `github_permission_denied` (403) when the repository is not on the source allowlist,
+/// `github_not_configured` (503) without the App, `github_not_found` (404), `bad_request` for
+/// both/neither `pr`/`commit`, and `github_api_error` on upstream failures.
+#[allow(clippy::too_many_lines)] // reason: one bounded snapshot over three GitHub read endpoints.
+pub(crate) async fn ci_snapshot(
+    github_app: Option<&GitHubApp>,
+    lists: &GithubAllowlists<'_>,
+    repo: &str,
+    pr: Option<u32>,
+    commit: Option<&str>,
+) -> Result<Value, AppError> {
+    validate_repo(repo)?;
+    if pr.is_some() == commit.is_some() {
+        return Err(bad(
+            "ci_snapshot requires exactly one of pr or commit".to_owned()
+        ));
+    }
+    authorize(repo, GithubOp::CommitsChecks, lists)?;
+    let app = github_app.ok_or_else(|| {
+        AppError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "github_not_configured",
+            "the GitHub App is not configured, so CI state cannot be read".to_owned(),
+        )
+    })?;
+    let (token, api_base) = app.token_and_api_for(repo).await.map_err(|err| {
+        AppError::coded_retryable(
+            StatusCode::BAD_GATEWAY,
+            "github_api_error",
+            format!("the GitHub App installation token could not be obtained: {err}"),
+        )
+    })?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| {
+            AppError::coded_retryable(
+                StatusCode::BAD_GATEWAY,
+                "github_api_error",
+                format!("could not build the GitHub client: {err}"),
+            )
+        })?;
+    let api = Api {
+        client: &client,
+        base: &api_base,
+        token: &token,
+    };
+    let mut pull_info: Option<Value> = None;
+    let head_sha = if let Some(number) = pr {
+        let pull = api
+            .expect_ok(Method::GET, &format!("/repos/{repo}/pulls/{number}"), None)
+            .await?;
+        let sha = pull["head"]["sha"]
+            .as_str()
+            .filter(|sha| !sha.is_empty())
+            .ok_or_else(|| {
+                AppError::coded(
+                    StatusCode::BAD_GATEWAY,
+                    "github_api_error",
+                    format!("GitHub returned no head sha for pull request #{number}"),
+                )
+            })?
+            .to_owned();
+        pull_info = Some(json!({
+            "number": pull.get("number").cloned().unwrap_or(json!(number)),
+            "state": pull.get("state").cloned().unwrap_or(Value::Null),
+            "draft": pull.get("draft").cloned().unwrap_or(Value::Null),
+            "merged": pull.get("merged").cloned().unwrap_or(Value::Null),
+            "mergeable": pull.get("mergeable").cloned().unwrap_or(Value::Null),
+            "title": pull.get("title").cloned().unwrap_or(Value::Null),
+            "head_ref": pull["head"]["ref"].clone(),
+            "base_ref": pull["base"]["ref"].clone(),
+        }));
+        sha
+    } else {
+        let sha = commit.unwrap_or_default().trim();
+        validate_ref("commit", sha, false)?;
+        sha.to_owned()
+    };
+
+    let (check_runs, combined) = fetch_checks(&api, repo, &head_sha).await?;
+    let check_summary = evaluate_checks(&check_runs, &combined, None, &[]);
+    let projected_checks: Vec<Value> = check_runs
+        .iter()
+        .take(MAX_CI_RUNS)
+        .map(|run| {
+            json!({
+                "id": run.get("id").cloned().unwrap_or(Value::Null),
+                "name": run.get("name").cloned().unwrap_or(Value::Null),
+                "status": run.get("status").cloned().unwrap_or(Value::Null),
+                "conclusion": run.get("conclusion").cloned().unwrap_or(Value::Null),
+                "started_at": run.get("started_at").cloned().unwrap_or(Value::Null),
+                "completed_at": run.get("completed_at").cloned().unwrap_or(Value::Null),
+                "url": run.get("html_url").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+
+    let pairs: Vec<(&str, String)> = vec![
+        ("head_sha", head_sha.clone()),
+        ("per_page", "100".to_owned()),
+        ("page", "1".to_owned()),
+    ];
+    let runs_path = format!("/repos/{repo}/actions/runs{}", query_string(&pairs));
+    let runs_doc = api.expect_ok(Method::GET, &runs_path, None).await?;
+    let raw_runs = array_field(&runs_doc, "runs");
+    let mut runs: Vec<Value> = Vec::with_capacity(raw_runs.len().min(MAX_CI_RUNS));
+    for run in raw_runs {
+        let run_sha = run
+            .get("head_sha")
+            .and_then(Value::as_str)
+            .unwrap_or(&head_sha);
+        if !run_sha.eq_ignore_ascii_case(&head_sha) {
+            continue;
+        }
+        if runs.len() >= MAX_CI_RUNS {
+            break;
+        }
+        runs.push(json!({
+            "id": run.get("id").cloned().unwrap_or(Value::Null),
+            "name": run.get("name").cloned().unwrap_or(Value::Null),
+            "workflow_id": run.get("workflow_id").cloned().unwrap_or(Value::Null),
+            "run_number": run.get("run_number").cloned().unwrap_or(Value::Null),
+            "event": run.get("event").cloned().unwrap_or(Value::Null),
+            "status": run.get("status").cloned().unwrap_or(Value::Null),
+            "conclusion": run.get("conclusion").cloned().unwrap_or(Value::Null),
+            "head_sha": run.get("head_sha").cloned().unwrap_or(Value::Null),
+            "html_url": run.get("html_url").cloned().unwrap_or(Value::Null),
+            "created_at": run.get("created_at").cloned().unwrap_or(Value::Null),
+            "updated_at": run.get("updated_at").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    let actions_total = runs_doc
+        .get("total_count")
+        .cloned()
+        .unwrap_or_else(|| json!(raw_runs.len()));
+    Ok(json!({
+        "repo": repo,
+        "pr": pr,
+        "commit": commit,
+        "head_sha": head_sha,
+        "pull_request": pull_info,
+        "checks": check_summary,
+        "check_runs": projected_checks,
+        "combined_status": {
+            "state": combined.get("state").cloned().unwrap_or(Value::Null),
+            "statuses_total": combined
+                .get("statuses")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+            "successes": combined
+                .get("statuses")
+                .and_then(Value::as_array)
+                .map_or(0, |items| items
+                    .iter()
+                    .filter(|item| item.get("state").and_then(Value::as_str) == Some("success"))
+                    .count()),
+        },
+        "actions_runs": runs,
+        "actions_total_count": actions_total,
+    }))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3198,6 +3663,97 @@ mod tests {
             .validate()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn parity_ops_validate_required_and_bounded_inputs() {
+        assert!(bad_message(json!({"op": "repo_tree", "repo": "o/r"})).contains("sha or ref"));
+        assert!(
+            bad_message(json!({
+                "op": "repo_tree",
+                "repo": "o/r",
+                "sha": "main",
+                "ref": "main"
+            }))
+            .contains("not both")
+        );
+        assert!(
+            parse_request(json!({"op": "repo_tree", "repo": "o/r", "ref": "main"}))
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            bad_message(json!({
+                "op": "repo_contents",
+                "repo": "o/r",
+                "path": "../escape"
+            }))
+            .contains("escapes")
+        );
+        assert!(
+            parse_request(
+                json!({"op": "repo_contents", "repo": "o/r", "path": "src/lib.rs", "ref": "main"})
+            )
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            parse_request(json!({"op": "repo_contents", "repo": "o/r"}))
+                .validate()
+                .is_ok()
+        );
+        assert!(bad_message(json!({"op": "code_search", "repo": "o/r"})).contains("query"));
+        assert!(
+            bad_message(json!({
+                "op": "code_search",
+                "repo": "o/r",
+                "query": "x".repeat(MAX_CODE_QUERY_BYTES + 1)
+            }))
+            .contains("query")
+        );
+        assert!(
+            parse_request(json!({
+                "op": "code_search",
+                "repo": "o/r",
+                "query": "fn main",
+                "per_page": 50
+            }))
+            .validate()
+            .is_ok()
+        );
+        assert!(bad_message(json!({"op": "commits_checks", "repo": "o/r"})).contains("sha"));
+        assert!(
+            parse_request(json!({
+                "op": "commits_checks",
+                "repo": "o/r",
+                "sha": "0123456789abcdef0123456789abcdef01234567"
+            }))
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            bad_message(json!({"op": "pulls_mark_ready", "repo": "o/r"})).contains("pull_number")
+        );
+        assert!(
+            parse_request(json!({"op": "pulls_mark_ready", "repo": "o/r", "pull_number": 3}))
+                .validate()
+                .is_ok()
+        );
+        // New reads use the source allowlist; mark-ready is an ordinary write.
+        let source = vec!["acme/src".to_owned()];
+        let output = vec!["acme/out".to_owned()];
+        let lists = GithubAllowlists {
+            source: &source,
+            output: &output,
+            admin: &[],
+        };
+        assert!(authorize("acme/src", GithubOp::RepoTree, &lists).is_ok());
+        assert!(authorize("acme/src", GithubOp::RepoContents, &lists).is_ok());
+        assert!(authorize("acme/src", GithubOp::CodeSearch, &lists).is_ok());
+        assert!(authorize("acme/src", GithubOp::CommitsChecks, &lists).is_ok());
+        assert!(authorize("acme/out", GithubOp::RepoTree, &lists).is_err());
+        assert!(authorize("acme/out", GithubOp::PullsMarkReady, &lists).is_ok());
+        assert!(authorize("acme/src", GithubOp::PullsMarkReady, &lists).is_err());
     }
 
     #[test]

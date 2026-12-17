@@ -81,6 +81,14 @@ pub enum JobKind {
     /// Change impact (`coding.impact/1`) for changed paths over a source tree
     /// (worker-side; no Pod).
     Impact,
+    /// Check a source tree against declared contracts (`coding.contracts/1`); runs in the
+    /// runner Pod because it parses untrusted source.
+    Contract,
+    /// Poll GitHub checks/Actions runs for a commit or pull request to terminal state
+    /// (worker-side; no Pod).
+    CiWait,
+    /// Bug-hunter findings over a source tree (worker-side; no Pod).
+    Hunt,
 }
 
 impl JobKind {
@@ -117,6 +125,9 @@ impl JobKind {
             Self::Architecture => "architecture",
             Self::Traceability => "traceability",
             Self::Impact => "impact",
+            Self::Contract => "contract",
+            Self::CiWait => "ci_wait",
+            Self::Hunt => "hunt",
         }
     }
 
@@ -154,6 +165,9 @@ impl JobKind {
             "architecture" => Self::Architecture,
             "traceability" => Self::Traceability,
             "impact" => Self::Impact,
+            "contract" => Self::Contract,
+            "ci_wait" => Self::CiWait,
+            "hunt" => Self::Hunt,
             _ => return None,
         })
     }
@@ -568,6 +582,15 @@ pub struct JobInput {
     /// `impact`. Only those worker-side kinds may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intelligence: Option<IntelligenceSpec>,
+    /// The contract settings for `contract`. Only `contract` may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<crate::contracts::ContractSpec>,
+    /// The CI-wait settings for `ci_wait`. Only `ci_wait` may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_wait: Option<crate::ci_wait::CiWaitSpec>,
+    /// The hunt settings for `hunt`. Only `hunt` may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hunt: Option<crate::hunt::HuntSpec>,
 }
 
 /// The `repo_create` settings: a new repository in an allowlisted organisation.
@@ -2494,6 +2517,8 @@ fn needs_source(kind: JobKind) -> bool {
             | JobKind::Architecture
             | JobKind::Traceability
             | JobKind::Impact
+            | JobKind::Contract
+            | JobKind::Hunt
     )
 }
 
@@ -2683,6 +2708,9 @@ impl JobInput {
         }
         self.validate_upgrade(kind)?;
         self.validate_analyze(kind)?;
+        self.validate_contract(kind)?;
+        self.validate_ci_wait(kind)?;
+        self.validate_hunt(kind)?;
         if kind == JobKind::Github {
             let Some(spec) = &self.github else {
                 return Err(InputError::new(
@@ -3127,6 +3155,73 @@ impl JobInput {
             ));
         }
         crate::runner::command::validate_spec(command).map_err(InputError::new)?;
+        Ok(())
+    }
+
+    /// `input.contract` is only for `contract`, which requires its spec and a source tree.
+    fn validate_contract(&self, kind: JobKind) -> Result<(), InputError> {
+        if kind != JobKind::Contract {
+            if self.contract.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.contract; only contract checks contracts",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        let Some(spec) = &self.contract else {
+            return Err(InputError::new(
+                "kind contract requires input.contract {mode, paths?}: there is nothing to check \
+                 without it",
+            ));
+        };
+        crate::contracts::validate_spec(spec).map_err(InputError::new)?;
+        Ok(())
+    }
+
+    /// `input.ci_wait` is only for `ci_wait`, which polls GitHub without a source tree.
+    fn validate_ci_wait(&self, kind: JobKind) -> Result<(), InputError> {
+        if kind != JobKind::CiWait {
+            if self.ci_wait.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.ci_wait; only ci_wait polls GitHub CI state",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        if self.ci_wait.is_none() {
+            return Err(InputError::new(
+                "kind ci_wait requires input.ci_wait {repo, pr? or commit?}: there is nothing to \
+                 watch without it",
+            ));
+        }
+        if self.source.is_some() || !self.sources.is_empty() {
+            return Err(InputError::new(
+                "kind ci_wait polls GitHub without code: input.source and input.sources must be \
+                 omitted",
+            ));
+        }
+        Ok(())
+    }
+
+    /// `input.hunt` is only for `hunt`, which requires its spec and a source tree.
+    fn validate_hunt(&self, kind: JobKind) -> Result<(), InputError> {
+        if kind != JobKind::Hunt {
+            if self.hunt.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.hunt; only hunt runs bug-hunter findings",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        if self.hunt.is_none() {
+            return Err(InputError::new(
+                "kind hunt requires input.hunt {profile?, include?, exclude?}: there is nothing \
+                 to hunt without it",
+            ));
+        }
         Ok(())
     }
 
@@ -4439,6 +4534,9 @@ mod tests {
             command: None,
             analyze: None,
             intelligence: None,
+            contract: None,
+            ci_wait: None,
+            hunt: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -4468,6 +4566,9 @@ mod tests {
             command: None,
             analyze: None,
             intelligence: None,
+            contract: None,
+            ci_wait: None,
+            hunt: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -4706,6 +4807,9 @@ mod tests {
                 command: None,
                 analyze: None,
                 intelligence: None,
+                contract: None,
+                ci_wait: None,
+                hunt: None,
                 profile: Profile::Rust,
                 output: None,
                 outputs: Vec::new(),
@@ -4736,6 +4840,9 @@ mod tests {
             command: None,
             analyze: None,
             intelligence: None,
+            contract: None,
+            ci_wait: None,
+            hunt: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -4780,6 +4887,9 @@ mod tests {
             command: None,
             analyze: None,
             intelligence: None,
+            contract: None,
+            ci_wait: None,
+            hunt: None,
             profile: Profile::Rust,
             output: output_spec,
             outputs: Vec::new(),
@@ -4951,6 +5061,9 @@ mod tests {
             command: None,
             analyze: None,
             intelligence: None,
+            contract: None,
+            ci_wait: None,
+            hunt: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -5127,6 +5240,9 @@ mod tests {
             command: None,
             analyze: None,
             intelligence: None,
+            contract: None,
+            ci_wait: None,
+            hunt: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -5213,6 +5329,9 @@ mod tests {
             command: None,
             analyze: None,
             intelligence: None,
+            contract: None,
+            ci_wait: None,
+            hunt: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),

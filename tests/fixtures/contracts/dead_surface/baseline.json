@@ -1,0 +1,7 @@
+{
+  "_comment": "Attribution: shape translated from nonagenticai/contract_scanner_service dead_surface_baseline.json.",
+  "total_dead": 2,
+  "per_service": {
+    "specra-core": 2
+  }
+}

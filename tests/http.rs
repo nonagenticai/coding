@@ -2214,3 +2214,106 @@ async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
         .expect("cleanup");
     pool.close().await;
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Action catalog and typed request builder (no database: lazy pool)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[allow(clippy::similar_names)] // reason: repeated built request values in one scenario.
+#[tokio::test]
+async fn actions_catalog_lists_capabilities_and_builder_returns_typed_requests() {
+    let response = app(state())
+        .oneshot(
+            Request::get("/api/actions")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let catalog = body_json(response).await;
+    assert_eq!(catalog["version"], "1");
+    let actions = catalog["actions"].as_array().expect("actions array");
+    let test = actions
+        .iter()
+        .find(|entry| entry["id"] == "job.test")
+        .expect("job.test entry");
+    assert_eq!(test["endpoint"]["path"], "/api/jobs");
+    assert_eq!(test["target"], "job");
+    assert!(
+        test["fields"]
+            .as_array()
+            .expect("fields")
+            .iter()
+            .any(|field| field["name"] == "source" && field["required"] == true)
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|entry| entry["id"] == "github.gateway.pulls_get"),
+        "gateway operations are catalogued"
+    );
+
+    let build = |action_id: &str, fields: serde_json::Value| {
+        Request::post("/api/actions/build")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"action_id": action_id, "fields": fields}).to_string(),
+            ))
+            .expect("request")
+    };
+
+    let response = app(state())
+        .oneshot(build(
+            "job.test",
+            serde_json::json!({"source": {"kind": "workspace", "id": "ws-1"}}),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let built = body_json(response).await;
+    assert_eq!(built["method"], "POST");
+    assert_eq!(built["path"], "/api/jobs");
+    assert_eq!(built["body"]["kind"], "test");
+    assert_eq!(built["body"]["input"]["source"]["kind"], "workspace");
+    assert_eq!(built["body"]["timeout_seconds"], 900);
+
+    let response = app(state())
+        .oneshot(build(
+            "github.gateway.pulls_get",
+            serde_json::json!({"repo": "owner/repo", "pull_number": 7}),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let built = body_json(response).await;
+    assert_eq!(built["path"], "/api/github");
+    assert_eq!(built["body"]["op"], "pulls_get");
+    assert_eq!(built["body"]["pull_number"], 7);
+
+    let response = app(state())
+        .oneshot(build("workspace.status", serde_json::json!({"id": "ws-1"})))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let built = body_json(response).await;
+    assert_eq!(built["path"], "/api/workspaces/status");
+    assert_eq!(built["body"]["id"], "ws-1");
+
+    let response = app(state())
+        .oneshot(build("job.nope", serde_json::json!({})))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["error"]["code"], "invalid_action");
+
+    let response = app(state())
+        .oneshot(build("job.test", serde_json::json!({"unknown": true})))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["error"]["code"],
+        "invalid_action_fields"
+    );
+}

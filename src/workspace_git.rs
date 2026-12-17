@@ -7,6 +7,15 @@
 //! streamed with a hard byte cap; redirects are followed only to GitHub's own hosts, with the
 //! installation token re-attached explicitly (the HTTP client strips credentials across hosts).
 
+#[path = "git/state.rs"]
+pub mod state;
+
+#[path = "git/remote.rs"]
+pub mod remote;
+
+#[path = "git/pr_validation.rs"]
+pub mod pr_validation;
+
 use std::time::Duration;
 
 use axum::http::StatusCode;

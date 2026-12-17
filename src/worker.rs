@@ -171,6 +171,10 @@ pub fn sandbox_executor(
                 crate::read::execute(github_app.as_deref(), claim).await
             } else if claim.kind == crate::domain::JobKind::RepoCreate {
                 crate::repo_create::execute(github_app.as_deref(), claim).await
+            } else if claim.kind == crate::domain::JobKind::CiWait {
+                crate::ci_wait::execute(github_app.as_deref(), claim).await
+            } else if claim.kind == crate::domain::JobKind::Hunt {
+                crate::hunt::execute(&pool, github_app.as_deref(), claim).await
             } else if matches!(
                 claim.kind,
                 crate::domain::JobKind::Graph
@@ -1385,6 +1389,8 @@ const fn is_worker_side(kind: JobKind) -> bool {
             | JobKind::Architecture
             | JobKind::Traceability
             | JobKind::Impact
+            | JobKind::CiWait
+            | JobKind::Hunt
     )
 }
 
@@ -1923,6 +1929,8 @@ mod tests {
             JobKind::Architecture,
             JobKind::Traceability,
             JobKind::Impact,
+            JobKind::CiWait,
+            JobKind::Hunt,
         ] {
             assert!(
                 is_worker_side(kind),
@@ -1949,6 +1957,7 @@ mod tests {
             JobKind::ParitySchema,
             JobKind::ParityBehaviour,
             JobKind::ParityPerf,
+            JobKind::Contract,
         ] {
             assert!(
                 !is_worker_side(kind),

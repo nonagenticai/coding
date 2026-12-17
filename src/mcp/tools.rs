@@ -50,6 +50,9 @@ const JOB_KINDS: &[&str] = &[
     "architecture",
     "traceability",
     "impact",
+    "contract",
+    "ci_wait",
+    "hunt",
 ];
 /// Kinds refused by the service at create time; the adapter names them unsupported early.
 const UNSUPPORTED_KINDS: &[&str] = &["parity_perf"];
@@ -140,6 +143,13 @@ impl Context {
             tasks_enabled: config.tasks_enabled,
             task_ttl_ms: config.task_ttl_ms,
         }
+    }
+}
+
+impl Context {
+    /// POST a typed action request body to a service route with this transport's auth.
+    pub(crate) async fn post(&self, path: &str, body: &Value) -> Result<Value, AdapterError> {
+        self.http.post(path, body, None).await
     }
 }
 
@@ -870,6 +880,7 @@ pub(crate) fn definitions() -> Vec<Value> {
             object.insert("execution".to_owned(), json!({"taskSupport": "optional"}));
         }
     }
+    tools.extend(super::actions::definitions());
     tools
 }
 
@@ -978,6 +989,9 @@ pub(crate) async fn call(ctx: &Context, name: &str, args: &Value) -> Result<Valu
         "job_apply_files" => job_apply_files(ctx, map).await,
         "deliver" => deliver(ctx, map).await,
         "create_repo" => create_repo(ctx, map).await,
+        other if other.starts_with(super::actions::TOOL_PREFIX) => {
+            super::actions::call(ctx, other, args).await
+        }
         other => Err(AdapterError::unsupported(format!("unknown tool {other:?}"))),
     }
 }
@@ -3859,7 +3873,10 @@ mod tests {
     #[test]
     fn definitions_mark_only_augmentable_tools_with_optional_task_support() {
         let tools = definitions();
-        assert_eq!(tools.len(), 50);
+        assert_eq!(
+            tools.len(),
+            50 + crate::action_catalog::catalog().actions.len()
+        );
         let mut marked = 0usize;
         for tool in &tools {
             let name = tool["name"].as_str().expect("tool name");

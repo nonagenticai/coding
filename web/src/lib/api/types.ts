@@ -271,3 +271,171 @@ export interface RunnerResult {
 	error?: string;
 	log?: { truncated?: boolean };
 }
+
+// ── Projects, project repositories and combined statistics ──
+
+export interface ProjectRepo {
+	workspace_id: string;
+	name: string;
+	position: number;
+	revision: number;
+	files: number;
+	bytes: number;
+	base_kind: string;
+	base_repo?: string;
+	base_ref?: string;
+}
+
+export interface ProjectMeta {
+	id: string;
+	name: string;
+	created_at: string;
+	updated_at: string;
+	repos?: ProjectRepo[];
+}
+
+export interface ProjectListResponse {
+	projects: ProjectMeta[];
+}
+
+export interface ProjectRepoError {
+	repo: string;
+	error: string;
+}
+
+export interface LanguageStat {
+	files: number;
+	bytes: number;
+}
+
+export interface DegreeRank {
+	id: string;
+	name: string;
+	kind: string;
+	repo: string;
+	degree: number;
+}
+
+export interface GraphStats {
+	files: number;
+	bytes: number;
+	languages: Record<string, LanguageStat>;
+	nodes: number;
+	edges: number;
+	nodes_by_kind: Record<string, number>;
+	edges_by_kind: Record<string, number>;
+	/** Edges divided by `nodes * (nodes - 1)`; zero when fewer than two nodes exist. */
+	density: number;
+	top_in_degree?: DegreeRank[];
+	top_out_degree?: DegreeRank[];
+}
+
+export interface RepoStats extends GraphStats {
+	repo: string;
+}
+
+export interface ProjectStatsResponse {
+	schema?: string;
+	repos?: RepoStats[];
+	combined?: GraphStats;
+	errors?: ProjectRepoError[];
+	truncated?: boolean;
+}
+
+export interface ProjectRepoStatus {
+	repo: string;
+	files_parsed: number;
+	files_skipped: number;
+	truncated: boolean;
+	digest: string;
+}
+
+export interface GraphNode {
+	id: string;
+	kind: string;
+	name: string;
+	qualified?: string;
+	path?: string;
+	language?: string;
+	start_line?: number;
+	end_line?: number;
+	signature?: string;
+	attrs?: Record<string, string>;
+}
+
+export interface GraphEdge {
+	from: string;
+	to: string;
+	kind: string;
+	confidence?: string;
+	path?: string;
+	line?: number;
+}
+
+export interface GraphDocument {
+	schema?: string;
+	nodes?: GraphNode[];
+	edges?: GraphEdge[];
+	files_parsed?: number;
+	files_skipped?: number;
+	truncated?: boolean;
+	unsupported?: unknown[];
+	digest?: string;
+}
+
+export interface ProjectGraphResponse {
+	schema?: string;
+	graph?: GraphDocument;
+	repos?: ProjectRepoStatus[];
+	errors?: ProjectRepoError[];
+	truncated?: boolean;
+}
+
+export interface ProjectArchitectureResponse {
+	schema?: string;
+	repos?: { repo: string; architecture: unknown }[];
+	errors?: ProjectRepoError[];
+}
+
+export interface DeleteProjectResponse {
+	deleted: boolean;
+}
+
+// ── Workspaces (a project repository is an ordinary workspace) ──
+
+export interface WorkspaceMeta {
+	id: string;
+	name?: string;
+	base_kind: string;
+	base_repo?: string;
+	base_ref?: string;
+	base_commit?: string;
+	revision: number;
+	files: number;
+	bytes: number;
+	created_at: string;
+	updated_at: string;
+	roots?: {
+		root: string;
+		origin_kind: string;
+		origin_repo?: string;
+		origin_ref?: string;
+		origin_commit?: string;
+		read_only: boolean;
+	}[];
+}
+
+export type WorkspaceFrom =
+	{ kind: 'empty' } | { kind: 'upload'; id: string } | { kind: 'git'; repo: string; ref?: string };
+
+export interface CreateWorkspaceRequest {
+	name?: string;
+	from: WorkspaceFrom;
+	read_only?: boolean;
+}
+
+export interface ProjectScope {
+	include?: string[];
+	exclude?: string[];
+	languages?: string[];
+}

@@ -16,6 +16,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
+use super::actions;
 use super::client::clamp_task_ttl_ms;
 use super::error::{AdapterError, ErrorClass};
 use super::tasks;
@@ -55,12 +56,13 @@ pub(crate) fn initialize_response(ctx: &Context, id: &Value, params: &Value) -> 
         protocol_version: version.to_owned(),
         task_capable: advertise,
     };
+    let resources = json!({"listChanged": false, "subscribe": false});
     let capabilities = if advertise {
         let mut extensions = Map::new();
         extensions.insert(tasks::TASK_EXTENSION.to_owned(), json!({}));
-        json!({"tools": {"listChanged": false}, "extensions": extensions})
+        json!({"tools": {"listChanged": false}, "resources": resources, "extensions": extensions})
     } else {
-        json!({"tools": {"listChanged": false}})
+        json!({"tools": {"listChanged": false}, "resources": resources})
     };
     let response = rpc_result(
         id,
@@ -90,6 +92,15 @@ pub(crate) async fn handle_request(
         "ping" => rpc_result(id, &json!({})),
         "tools/list" => rpc_result(id, &json!({"tools": tools::definitions()})),
         "tools/call" => handle_tool_call(ctx, id, params, session).await,
+        "resources/list" => rpc_result(
+            id,
+            &json!({"resources": [], "resourceTemplates": actions::resource_templates()}),
+        ),
+        "resources/templates/list" => rpc_result(
+            id,
+            &json!({"resourceTemplates": actions::resource_templates()}),
+        ),
+        "resources/read" => handle_resource_read(ctx, id, params).await,
         "tasks/get" => handle_task_get(ctx, id, params, session).await,
         "tasks/cancel" => handle_task_cancel(ctx, id, params, session).await,
         "tasks/list" | "tasks/result" | "tasks/update" => tasks::method_not_found_error(id, method),
@@ -145,6 +156,28 @@ async fn handle_tool_call(ctx: &Context, id: &Value, params: &Value, session: &S
         match tools::call(ctx, name, &args).await {
             Ok(value) => rpc_result(id, &tasks::tool_ok(&value)),
             Err(error) => rpc_result(id, &tasks::tool_error(&error)),
+        }
+    }
+}
+
+async fn handle_resource_read(ctx: &Context, id: &Value, params: &Value) -> Value {
+    let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+        return rpc_error(
+            id,
+            -32_602,
+            "resources/read requires params.uri",
+            ErrorClass::InvalidArgument,
+        );
+    };
+    match actions::read_resource(ctx, uri).await {
+        Ok(value) => rpc_result(id, &value),
+        Err(error) => {
+            let code = match error.class {
+                ErrorClass::InvalidArgument => -32_602,
+                ErrorClass::NotFound => -32_002,
+                _ => -32_603,
+            };
+            rpc_error(id, code, error.message, error.class)
         }
     }
 }

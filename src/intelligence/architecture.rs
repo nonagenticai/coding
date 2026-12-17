@@ -124,6 +124,9 @@ pub struct ArchitectureBundle {
     pub integrations: Vec<Integration>,
     pub entrypoints: Vec<Entrypoint>,
     pub dependency_edges: Vec<ComponentDependency>,
+    /// Architecture rule results from `.coding/architecture.json`, when the graph was evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<super::rules::RulesReport>,
     pub digest: String,
 }
 
@@ -380,6 +383,7 @@ pub fn build(graph: &Graph, files: &BTreeMap<&str, &str>) -> ArchitectureBundle 
             })
         })
         .collect();
+    let rules = Some(super::rules::evaluate_config(graph, files));
     let mut bundled = ArchitectureBundle {
         schema: ARCHITECTURE_SCHEMA.to_owned(),
         components,
@@ -389,6 +393,7 @@ pub fn build(graph: &Graph, files: &BTreeMap<&str, &str>) -> ArchitectureBundle 
         integrations,
         entrypoints,
         dependency_edges,
+        rules,
         digest: String::new(),
     };
     if let Ok(digest) = digest_value(&bundled) {
