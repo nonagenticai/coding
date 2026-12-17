@@ -271,6 +271,85 @@ jobs:
             exit 1
           fi
 
+  # The coding web console (SvelteKit 3 + adapter-node): unit/component/guard tests,
+  # svelte-check, prettier and a production build.
+  web:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: install (locked)
+        run: npm ci --registry=https://registry.npmjs.org/
+
+      - name: build
+        env:
+          # Kit 3 validates every env schema during the build's route analysis. Dynamic
+          # private vars are read at runtime, not inlined, so a build-stage placeholder is
+          # enough in CI (the runtime image sets the real SESSION_SECRET).
+          SESSION_SECRET: ci-build-session-secret-placeholder
+        run: npm run build
+
+      - name: lint (prettier)
+        run: npm run lint
+
+      - name: test (vitest)
+        run: npm test
+
+      - name: svelte-check
+        run: npm run ci:verify
+
+      - name: audit (production dependencies)
+        run: npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org/
+
+  # Browser e2e against the in-memory mock coding upstream (tests/e2e/mock-upstream.mjs):
+  # fully mocked, no cluster or real service, so it is PR-safe in CI.
+  web-e2e:
+    if: ${{ !github.event.repository.private }}
+    needs: web
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: install (locked)
+        run: npm ci --registry=https://registry.npmjs.org/
+
+      - name: install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: e2e (mock upstream)
+        run: npm run test:e2e
+
+      - name: upload e2e diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-e2e-diagnostics
+          if-no-files-found: ignore
+          path: |
+            web/test-results
+            web/playwright-report
+
   # Build the image on every run; PUSH it only when the repository is deployed.
   # ⛔ The build is not optional. Gating the whole job on `PUBLISH_IMAGE` meant a repo that is
   #   not deployed yet never proved its Dockerfile compiles — the first time anyone found out
@@ -307,6 +386,57 @@ jobs:
         run: |
           set -euo pipefail
           ref="ghcr.io/${{ github.repository }}"
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          sha="sha-${GITHUB_SHA::7}"
+          run="$(printf 'main-%06d' "${{ github.run_number }}")"
+          for tag in "$sha" "$run" latest; do
+            docker tag "$IMG" "$ref:$tag"
+            docker push "$ref:$tag"
+          done
+          echo "pushed $ref:$sha $ref:$run $ref:latest"
+
+  # Build the coding web console image on every run; push to ghcr.io only from main /
+  # workflow_dispatch when PUBLISH_IMAGE=true. Tag: ghcr.io/nonagenticai/coding-web.
+  image-web:
+    if: ${{ !github.event.repository.private }}
+    needs: web
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMG: coding-web:ci
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: build
+        run: docker build --file web/Dockerfile --tag "$IMG" web
+
+      - name: smoke (/login answers 200 on PORT)
+        run: |
+          set -euo pipefail
+          cid="$(docker run -d \
+            -e PORT=3000 \
+            -e ORIGIN=http://127.0.0.1:3000 \
+            -e SESSION_SECRET=smoke-session-secret-at-least-32-chars \
+            -e CODING_UPSTREAM=http://127.0.0.1:9 \
+            -p 127.0.0.1:3000:3000 "$IMG")"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/login || true)"
+            [ "$code" = "200" ] && exit 0
+            sleep 1
+          done
+          echo "coding-web did not answer 200 on /login within 30s"
+          docker logs "$cid" || true
+          exit 1
+
+      - name: push to ghcr.io (main only)
+        if: ${{ vars.PUBLISH_IMAGE == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/${{ github.repository_owner }}/coding-web"
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           sha="sha-${GITHUB_SHA::7}"
           run="$(printf 'main-%06d' "${{ github.run_number }}")"
