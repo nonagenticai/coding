@@ -599,7 +599,7 @@ async fn task_augmented_call_returns_handle_and_records_the_task() {
     .await
     .expect("mcp_tasks row");
     assert_eq!(row.0, "job_submit");
-    assert!(!row.1.is_empty());
+    assert_ne!(row.1, "");
     assert_eq!(row.2, 600_000);
 }
 
@@ -814,7 +814,7 @@ async fn disabled_flag_returns_404_for_every_method() {
         )
         .await;
     assert_eq!(response.status().as_u16(), 404);
-    assert!(body_text(response).await.is_empty());
+    assert_eq!(body_text(response).await, "");
 
     let response = replica
         .send(
@@ -825,7 +825,7 @@ async fn disabled_flag_returns_404_for_every_method() {
         )
         .await;
     assert_eq!(response.status().as_u16(), 404);
-    assert!(body_text(response).await.is_empty());
+    assert_eq!(body_text(response).await, "");
 
     let health = replica
         .send(reqwest::Method::GET, "/api/health", &[], None)
