@@ -3457,7 +3457,7 @@ mod tests {
         std::fs::write(dir.join("empty.py"), "").expect("empty");
         std::fs::write(dir.join("generated/c.py"), source).expect("generated");
         std::fs::write(dir.join("binary.py"), vec![0xffu8, 0xfe, 0x00]).expect("binary");
-        let family = run_duplication(&dir);
+        let family = run_duplication(&dir, &AnalyzeSpec::default());
         assert_eq!(family.status, FamilyStatus::Ran);
         let report = family.duplication.expect("duplication report");
         assert_eq!(report.files, 3);
@@ -3554,7 +3554,7 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert!(truncated, "a capped walk marks truncation");
 
-        let structure = run_structure(&dir);
+        let structure = run_structure(&dir, &AnalyzeScope::default());
         let summary = structure.structure.expect("structure summary");
         assert_eq!(summary.files, 3);
         assert_eq!(summary.symbols, 3);
@@ -3569,7 +3569,7 @@ mod tests {
             );
         }
         std::fs::write(dir.join("many.py"), functions).expect("functions");
-        let complexity = run_complexity(&dir);
+        let complexity = run_complexity(&dir, &AnalyzeScope::default());
         let report = complexity.complexity.expect("complexity report");
         assert_eq!(report.top.len(), MAX_COMPLEXITY_TOP);
         assert!(report.truncated, "top-N truncation is flagged");

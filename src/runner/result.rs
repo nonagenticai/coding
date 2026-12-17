@@ -1630,7 +1630,7 @@ mod tests {
         locations: usize,
         path_width: usize,
     ) -> DuplicationReport {
-        let items = (0..clusters)
+        let items: Vec<DuplicationCluster> = (0..clusters)
             .map(|cluster_index| DuplicationCluster {
                 kind: "exact".to_owned(),
                 language: "Rust".to_owned(),

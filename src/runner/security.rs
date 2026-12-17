@@ -525,7 +525,7 @@ pub async fn run_unit(
     match kind {
         JobKind::Scan => scan(tools, dir, source, target_dir, deadline, cancel).await,
         JobKind::Analyze => {
-            crate::runner::analysis::run(tools, dir, source, target_dir, &[], deadline, cancel)
+            crate::runner::analysis::run(tools, dir, source, target_dir, None, deadline, cancel)
                 .await
         }
         _ => Verdict::Unsupported(format!("kind {} is not a security kind", kind.as_str())),
