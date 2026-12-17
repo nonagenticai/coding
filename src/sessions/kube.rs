@@ -610,7 +610,9 @@ impl SessionKube {
         let deadline = Instant::now() + timeout;
         loop {
             let phase = self.phase(pod_name).await?;
-            if phase != PodPhase::Pending {
+            // A freshly created Pod can answer before its status block exists (`Unknown`);
+            // keep polling it like `Pending` until the deadline rather than failing the open.
+            if !matches!(phase, PodPhase::Pending | PodPhase::Unknown) {
                 return Ok(phase);
             }
             if Instant::now() >= deadline {
