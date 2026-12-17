@@ -511,14 +511,8 @@ pub(crate) fn detect_with_options(
             }
         }
     }
-    let symbol_unattempted = (symbol_seeds_total + fallback_seeds_total).saturating_sub(
-        symbol_attempted.iter().sum::<usize>()
-            + if options.granularity.symbol {
-                fallback_attempted(&plans, &symbol_built)
-            } else {
-                0
-            },
-    );
+    let symbol_unattempted = (symbol_seeds_total + fallback_seeds_total)
+        .saturating_sub(symbol_attempted.iter().sum::<usize>() + fallback_attempts);
     let symbol_affected = plans
         .iter()
         .enumerate()
@@ -2018,24 +2012,29 @@ fn near_candidates(
     reasons: &mut BTreeSet<DuplicationTruncationReason>,
     counters: &mut EngineCounters,
 ) -> Vec<(usize, u16)> {
-    let mut candidate_indices: BTreeSet<usize> = BTreeSet::new();
+    // Rank candidates by how many index keys they share with the seed across all keys, so a
+    // common boilerplate shingle cannot fill the 256 cap before the true partner is seen.
+    let mut candidate_hits: BTreeMap<usize, usize> = BTreeMap::new();
     let mut saturated = false;
     'collect: for &key in &seed.index_keys {
-        let Some(bucket) = index_map.get(&(seed.language, key)) else {
+        let Some(bucket) = index_map.get(&(seed.scope, seed.language, key)) else {
             continue;
         };
         for &candidate in bucket {
             if candidate == seed_index || assigned[candidate] {
                 continue;
             }
-            if !candidate_indices.contains(&candidate) {
-                if candidate_indices.len() >= MAX_NEAR_CANDIDATES {
-                    saturated = true;
-                    break 'collect;
-                }
-                candidate_indices.insert(candidate);
+            *candidate_hits.entry(candidate).or_insert(0) += 1;
+            if candidate_hits.len() >= MAX_NEAR_CANDIDATE_SCAN {
+                saturated = true;
+                break 'collect;
             }
         }
+    }
+    let mut ranked: Vec<(usize, usize)> = candidate_hits.into_iter().collect();
+    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    if ranked.len() > MAX_NEAR_CANDIDATES {
+        saturated = true;
     }
     if saturated {
         reasons.insert(DuplicationTruncationReason::NearCandidateCap);
@@ -2043,9 +2042,9 @@ fn near_candidates(
             counters.near_candidate_saturated_seeds.saturating_add(1);
     }
     let mut matches = Vec::new();
-    for candidate in candidate_indices {
+    for (candidate, _) in ranked.into_iter().take(MAX_NEAR_CANDIDATES) {
         let other = &units[candidate];
-        if other.language != seed.language {
+        if other.language != seed.language || other.scope != seed.scope {
             continue;
         }
         let shared = intersection_size(&seed.shingles, &other.shingles);
