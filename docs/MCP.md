@@ -28,7 +28,7 @@ bearer itself.
 
 | variable | meaning |
 |---|---|
-| `CODING_MCP_HTTP` | Truthy (`1`, `true`, `yes` or `on`) enables `POST /mcp`; default off. When off, every method on `/mcp` returns **404** (checked before tenant extraction). |
+| `CODING_MCP_HTTP` | Truthy (`1`, `true`, `yes` or `on`) enables `POST /mcp`; default off. When off, every method on `/mcp` returns **404** (checked before tenant extraction and body reading/limits, so an oversized body still gets 404). |
 | `CODING_MCP_HTTP_URL` | Optional base URL the HTTP transport calls its own `/api/...` routes on. Default derived from `BIND_ADDR` (`http://127.0.0.1:{port}` for `0.0.0.0`/loopback, else `http://{ip}:{port}`, `http://[::1]:{port}` for `::`). |
 | `CODING_MCP_POLL_MS` | Status poll interval, clamped 10..=5000 ms; default 500 ms. Advertised as `pollIntervalMs`. |
 | `CODING_MCP_TASKS` | Truthy enables the SEP-2663 tasks extension; default off. |
@@ -49,7 +49,8 @@ The HTTP path never calls the stdio configuration path: it does not read `CODING
   all JSON-RPC errors are 200 with the same bodies as stdio. Notifications (no `id`,
   including `notifications/initialized` and `notifications/cancelled`) return **202** empty and
   are discarded. Malformed JSON (`-32700`), a batch array (`-32600` "batch requests are not
-  supported") or a non-object/wrong `jsonrpc` returns **400** with that JSON-RPC error.
+  supported"), a non-object, a wrong `jsonrpc`, or a JSON object with no `id` and no `method`
+  returns **400** with that JSON-RPC error (`-32600`).
 - **Stateless** — no `Mcp-Session-Id` is issued or read (a client-supplied one is ignored).
   `initialize` is pure: its session is not stored, and every subsequent request repeats the
   protocol version and client capabilities in `params._meta`.
@@ -97,8 +98,9 @@ and [Error classes](#error-classes).
 
 `tests/http_mcp.rs` drives a real listener against PostgreSQL and covers initialize, tools/list,
 synchronous calls, task handles, `tasks/get`/`tasks/cancel`, tenant isolation, the `405`/`406`/
-`413`/`415` validation cases, protocol version checks, two-replica shared state and the
-disabled-flag 404.
+`413`/`415` validation cases (including an oversized >2 MiB body returning 413), invalid JSON-RPC
+objects returning 400, HTTP rejection of local-filesystem sources, protocol version checks,
+two-replica shared state and the disabled-flag 404 (including an oversized body).
 
 ## Build
 
@@ -150,8 +152,8 @@ All tool names are exposed under the MCP server name `coding`, so Claude Code se
 
 | tool | coding route |
 |---|---|
-| `workspace_open` | `POST /api/workspaces` (empty/upload/git/local; records alias, current workspace, revision) |
-| `source_upload` | `POST /api/sources` (packs a local working tree confined under the MCP server cwd as a gzip tar, at most 32 MiB; returns `id`, `sha256`, `bytes`, `files`) |
+| `workspace_open` | `POST /api/workspaces` (empty/upload/git; `local` is stdio-only; records alias, current workspace, revision) |
+| `source_upload` | `POST /api/sources` (packs a local working tree confined under the MCP server cwd as a gzip tar, at most 32 MiB; stdio-only; returns `id`, `sha256`, `bytes`, `files`) |
 | `workspace_use` | `POST /api/workspaces/status` then selects the current workspace |
 | `workspace_import` | `POST /api/workspaces/import` (pinned `expected_revision`, `Idempotency-Key`) |
 | `workspace_status` | `POST /api/workspaces/status` |
@@ -194,6 +196,11 @@ files under that subdirectory are packed, re-rooted at `dir`.
 upload and then opens the workspace from `{"kind": "upload", "id": <source id>}`. To upload
 once and reference the source from several jobs, call `source_upload` and pass
 `{"kind": "upload", "id": ...}` explicitly.
+
+Local working-tree sources are **stdio-only**. The remote HTTP transport has no caller working
+tree and serves remote tenants, so HTTP `tools/call` on `source_upload`, or on `workspace_open`
+with `from.kind: "local"`, fails with class `unsupported` before any file is read; use a git or
+uploaded source over HTTP instead.
 
 ### GitHub gateway (`github_call`)
 

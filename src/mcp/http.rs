@@ -15,8 +15,8 @@ use sqlx::PgPool;
 
 use super::error::ErrorClass;
 use super::protocol::{
-    Incoming, PROTOCOL_VERSIONS, Session, classify_message, handle_request, initialize_response,
-    rpc_error,
+    Incoming, PROTOCOL_VERSIONS, Session, classify_http_message, handle_request,
+    initialize_response, rpc_error,
 };
 use super::tasks::{TASK_EXTENSION, TASK_PROTOCOL_VERSION};
 use super::tools::Context;
@@ -110,8 +110,16 @@ pub(crate) async fn respond(
             ),
         );
     };
-    match classify_message(text) {
-        Incoming::Ignore => StatusCode::ACCEPTED.into_response(),
+    match classify_http_message(text) {
+        Incoming::Ignore => json_response(
+            StatusCode::BAD_REQUEST,
+            &rpc_error(
+                &Value::Null,
+                -32_600,
+                "invalid request",
+                ErrorClass::InvalidArgument,
+            ),
+        ),
         Incoming::Invalid(error) => json_response(StatusCode::BAD_REQUEST, &error),
         Incoming::Notification { params, .. } => {
             if let Err(message) = resolve_version(&params, header_version) {

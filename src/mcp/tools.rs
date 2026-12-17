@@ -104,6 +104,9 @@ pub(crate) struct Context {
     http: CodingHttp,
     journal: JournalStore,
     tenant: String,
+    /// Whether this transport may read the server process's local working tree. Only stdio does;
+    /// the HTTP transport serves remote tenants and must never expose the service cwd.
+    local_sources: bool,
     pub(crate) poll_interval: Duration,
     pub(crate) tasks_enabled: bool,
     pub(crate) task_ttl_ms: u64,
@@ -117,6 +120,7 @@ impl Context {
             http,
             journal: JournalStore::File(config.journal),
             tenant: config.tenant,
+            local_sources: true,
             poll_interval: config.poll_interval,
             tasks_enabled: config.tasks_enabled,
             task_ttl_ms: config.task_ttl_ms,
@@ -131,6 +135,7 @@ impl Context {
             http: CodingHttp::for_http(config.client.clone(), &config.base_url, tenant),
             journal: JournalStore::Pg(PgJournal::new(pool, tenant)),
             tenant: tenant.to_owned(),
+            local_sources: false,
             poll_interval: config.poll_interval,
             tasks_enabled: config.tasks_enabled,
             task_ttl_ms: config.task_ttl_ms,
@@ -1831,6 +1836,11 @@ fn restrict_tree_to_dir(tree: &mut pack::Tree, dir: &Path) -> Result<(), Adapter
 /// Pack a local working tree confined under the MCP server cwd and upload it to
 /// `POST /api/sources`, returning the service's `{id, sha256, bytes, files}` response.
 async fn local_upload(ctx: &Context, dir: &str) -> Result<Value, AdapterError> {
+    if !ctx.local_sources {
+        return Err(AdapterError::unsupported(
+            "local working-tree sources are not available over the HTTP MCP transport; pass an uploaded source id or a git source instead",
+        ));
+    }
     let canonical = confine_local_dir(dir)?;
     let mut tree =
         pack::collect(&canonical, pack::Snapshot::Worktree).map_err(|error| match error {
@@ -3907,6 +3917,7 @@ mod tests {
             http: CodingHttp::from_config(&config).expect("http client"),
             journal: JournalStore::File(journal),
             tenant: tenant.to_owned(),
+            local_sources: true,
             poll_interval: Duration::from_millis(10),
             tasks_enabled: true,
             task_ttl_ms: DEFAULT_TASK_TTL_MS,

@@ -162,7 +162,12 @@ pub fn app(state: AppState) -> Router {
     router
         .route("/api/openapi.json", get(routes::openapi_json))
         .route("/docs/openapi.json", get(routes::openapi_json))
-        .route("/mcp", axum::routing::any(routes::mcp::mcp_endpoint))
+        .route(
+            "/mcp",
+            axum::routing::any(routes::mcp::mcp_endpoint).layer(
+                axum::extract::DefaultBodyLimit::max(routes::mcp::MAX_BODY_BYTES),
+            ),
+        )
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

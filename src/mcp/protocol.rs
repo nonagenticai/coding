@@ -272,7 +272,20 @@ pub(crate) enum Incoming {
     Ignore,
 }
 
+/// Classify one stdio message. Malformed notifications without an `id` are ignored so a noisy
+/// peer cannot stall the line loop.
 pub(crate) fn classify_message(line: &str) -> Incoming {
+    classify(line, false)
+}
+
+/// Classify one HTTP JSON-RPC message. Unlike stdio, HTTP never ignores a structurally invalid
+/// message: a JSON object with no `id` and no method (or a wrong `jsonrpc`) is an invalid request
+/// (`-32600`, HTTP 400), not a notification.
+pub(crate) fn classify_http_message(line: &str) -> Incoming {
+    classify(line, true)
+}
+
+fn classify(line: &str, strict: bool) -> Incoming {
     let parsed: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(_) => {
@@ -304,7 +317,7 @@ pub(crate) fn classify_message(line: &str) -> Incoming {
     let is_notification = id.is_none();
     let id_for_error = id.clone().unwrap_or(Value::Null);
     let Some(method) = object.get("method").and_then(Value::as_str) else {
-        if is_notification {
+        if is_notification && !strict {
             return Incoming::Ignore;
         }
         return Incoming::Invalid(rpc_error(
@@ -315,7 +328,7 @@ pub(crate) fn classify_message(line: &str) -> Incoming {
         ));
     };
     if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        if is_notification {
+        if is_notification && !strict {
             return Incoming::Ignore;
         }
         return Incoming::Invalid(rpc_error(

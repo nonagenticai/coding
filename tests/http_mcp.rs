@@ -173,6 +173,12 @@ async fn body_text(response: reqwest::Response) -> String {
     response.text().await.expect("response body")
 }
 
+/// A syntactically valid `ping` request whose JSON body is over the 2 MiB MCP cap.
+fn oversized_ping() -> String {
+    let pad = "a".repeat(2 * 1024 * 1024);
+    format!(r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{{"pad":"{pad}"}}}}"#)
+}
+
 async fn body_json(response: reqwest::Response) -> Value {
     let text = body_text(response).await;
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("not JSON ({error}): {text}"))
@@ -827,6 +833,23 @@ async fn disabled_flag_returns_404_for_every_method() {
     assert_eq!(response.status().as_u16(), 404);
     assert_eq!(body_text(response).await, "");
 
+    // An oversized body is still a 404 when the flag is off: the flag check precedes body limits.
+    let oversized = oversized_ping();
+    let response = replica
+        .send(
+            reqwest::Method::POST,
+            "/mcp",
+            &[
+                ("x-tenant-id", tenant.as_str()),
+                ("content-type", "application/json"),
+                ("accept", "application/json"),
+            ],
+            Some(&oversized),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 404);
+    assert_eq!(body_text(response).await, "");
+
     let health = replica
         .send(reqwest::Method::GET, "/api/health", &[], None)
         .await;
@@ -999,6 +1022,99 @@ async fn http_framing_and_json_validation_gates() {
         assert_rpc_error(&value, -32_600)["message"],
         "batch requests are not supported"
     );
+
+    // A JSON object with no id and no method, or a wrong jsonrpc, is an invalid request (400),
+    // never a notification (202).
+    let no_method = json!({"jsonrpc": "2.0"});
+    let response = replica.mcp(&tenant, &no_method).await;
+    assert_eq!(response.status().as_u16(), 400);
+    assert_eq!(
+        assert_rpc_error(&body_json(response).await, -32_600)["message"],
+        "missing method"
+    );
+    let wrong_jsonrpc = json!({"method": "notifications/initialized"});
+    let response = replica.mcp(&tenant, &wrong_jsonrpc).await;
+    assert_eq!(response.status().as_u16(), 400);
+    assert_eq!(
+        assert_rpc_error(&body_json(response).await, -32_600)["message"],
+        "jsonrpc must be 2.0"
+    );
+}
+
+#[tokio::test]
+async fn oversized_body_is_413() {
+    let pool = test_pool().await;
+    let replica = spawn_replica(&pool, true).await;
+    let tenant = unique_tenant("oversized");
+    let response = replica
+        .send(
+            reqwest::Method::POST,
+            "/mcp",
+            &[
+                ("x-tenant-id", tenant.as_str()),
+                ("content-type", "application/json"),
+                ("accept", "application/json"),
+            ],
+            Some(&oversized_ping()),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 413);
+}
+
+#[tokio::test]
+async fn http_transport_rejects_local_filesystem_sources() {
+    let pool = test_pool().await;
+    let replica = spawn_replica(&pool, true).await;
+    let tenant = unique_tenant("local-off");
+
+    let open = json!({
+        "jsonrpc": "2.0",
+        "id": 31,
+        "method": "tools/call",
+        "params": {
+            "name": "workspace_open",
+            "arguments": {"from": {"kind": "local", "dir": "."}, "alias": "local-http"}
+        }
+    });
+    let response = replica.mcp(&tenant, &open).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let value = body_json(response).await;
+    let error = tool_error_structured(&value);
+    assert_eq!(error["class"], "unsupported", "{value}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("HTTP MCP transport")),
+        "{value}"
+    );
+
+    let upload = json!({
+        "jsonrpc": "2.0",
+        "id": 32,
+        "method": "tools/call",
+        "params": {"name": "source_upload", "arguments": {"dir": "."}}
+    });
+    let response = replica.mcp(&tenant, &upload).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let value = body_json(response).await;
+    let error = tool_error_structured(&value);
+    assert_eq!(error["class"], "unsupported", "{value}");
+
+    let sources: i64 = sqlx::query_scalar("SELECT count(*) FROM sources WHERE tenant_id = $1")
+        .bind(&tenant)
+        .fetch_one(&pool)
+        .await
+        .expect("count sources");
+    assert_eq!(
+        sources, 0,
+        "HTTP caller must not read or upload the service cwd"
+    );
+    let aliases: i64 = sqlx::query_scalar("SELECT count(*) FROM mcp_aliases WHERE tenant_id = $1")
+        .bind(&tenant)
+        .fetch_one(&pool)
+        .await
+        .expect("count aliases");
+    assert_eq!(aliases, 0);
 }
 
 #[tokio::test]
