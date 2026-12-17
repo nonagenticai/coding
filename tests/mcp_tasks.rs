@@ -36,6 +36,7 @@ const TASKS_ENV: &[(&str, &str)] = &[("CODING_MCP_TASKS", "1")];
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[allow(clippy::needless_pass_by_value)] // reason: call sites pass json! literals as the timings object.
 fn job_at(id: &str, kind: &str, status: &str, timings: Value) -> Value {
     json!({
         "id": id,
@@ -288,7 +289,7 @@ async fn mcpt_1_older_protocol_has_no_task_capability() {
     assert!(result.get("resultType").is_none());
     assert!(result.get("taskId").is_none());
     assert!(mock.requests("/api/jobs/status").is_empty());
-    assert!(journal_task_lines(&journal).is_empty());
+    assert_eq!(journal_task_lines(&journal), Vec::<Value>::new());
     let _ = std::fs::remove_file(&journal);
 }
 
@@ -578,7 +579,7 @@ async fn mcpt_3_sync_result_byte_identical_when_tasks_off() {
     assert!(result.get("resultType").is_none());
     assert!(result.get("taskId").is_none());
     assert!(mock.requests("/api/jobs/status").is_empty());
-    assert!(journal_task_lines(&journal).is_empty());
+    assert_eq!(journal_task_lines(&journal), Vec::<Value>::new());
     let _ = std::fs::remove_file(&journal);
 }
 
@@ -602,7 +603,7 @@ async fn mcpt_3_sync_when_client_did_not_declare_extension() {
     assert!(result.get("resultType").is_none());
     assert!(result.get("taskId").is_none());
     assert!(mock.requests("/api/jobs/status").is_empty());
-    assert!(journal_task_lines(&journal).is_empty());
+    assert_eq!(journal_task_lines(&journal), Vec::<Value>::new());
     let _ = std::fs::remove_file(&journal);
 }
 
@@ -626,7 +627,7 @@ async fn mcpt_3_non_augmentable_tool_stays_sync_with_tasks_negotiated() {
     assert_eq!(result, expected_tool_ok(&succeeded));
     assert!(result.get("resultType").is_none());
     assert!(result.get("taskId").is_none());
-    assert!(journal_task_lines(&journal).is_empty());
+    assert_eq!(journal_task_lines(&journal), Vec::<Value>::new());
     let _ = std::fs::remove_file(&journal);
 }
 
@@ -662,7 +663,7 @@ async fn mcpt_3_terminal_job_at_first_status_check_returns_sync_result() {
     assert_eq!(result, expected_tool_ok(&succeeded));
     assert!(result.get("resultType").is_none());
     assert!(result.get("taskId").is_none());
-    assert!(journal_task_lines(&journal).is_empty());
+    assert_eq!(journal_task_lines(&journal), Vec::<Value>::new());
     assert_eq!(mock.requests("/api/jobs/status").len(), 1);
 
     // Failed at the first status check -> ordinary failed CallToolResult.
@@ -696,7 +697,7 @@ async fn mcpt_3_terminal_job_at_first_status_check_returns_sync_result() {
     assert_eq!(error_result, expected_tool_error(&expected_error));
     assert!(error_result.get("resultType").is_none());
     assert!(error_result.get("taskId").is_none());
-    assert!(journal_task_lines(&journal).is_empty());
+    assert_eq!(journal_task_lines(&journal), Vec::<Value>::new());
     let _ = std::fs::remove_file(&journal);
 }
 
@@ -1127,9 +1128,9 @@ async fn mcpt_4_job_apply_files_task_replays_recorded_snapshot_only() {
         .await;
     assert_eq!(get["result"]["status"], "completed", "{get}");
     assert_eq!(get["result"]["result"], expected_tool_ok(&applied));
-    let applies = mock.requests("/api/workspaces/apply");
-    assert_eq!(applies.len(), 1);
-    let replay = &applies[0];
+    let apply_calls = mock.requests("/api/workspaces/apply");
+    assert_eq!(apply_calls.len(), 1);
+    let replay = &apply_calls[0];
     assert_eq!(replay.body["id"], WS);
     assert_eq!(replay.body["expected_revision"], json!(5));
     assert_eq!(replay.body["ops"][0]["path"], "Cargo.toml");
