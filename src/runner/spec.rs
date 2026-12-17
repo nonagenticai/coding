@@ -643,4 +643,22 @@ mod tests {
             Err(SpecError::Json(_))
         ));
     }
+
+    #[test]
+    fn analyze_options_and_artifact_upload_are_validated_before_a_pod() {
+        let rejected = r#"{"job_id":"j","kind":"analyze","input":{"source":{"kind":"inline","files":[{"path":"a.py","text":"x"}]},"analyze":{"families":["structure"],"duplication":{"min_tokens":50}}}}"#;
+        assert!(matches!(
+            RunnerSpec::from_json(rejected),
+            Err(SpecError::Invalid(_))
+        ));
+        let valid = r#"{"job_id":"j","kind":"analyze","input":{"source":{"kind":"inline","files":[{"path":"a.py","text":"x"}]},"analyze":{"families":["duplication"],"duplication":{"min_tokens":50}}}}"#;
+        assert!(RunnerSpec::from_json(valid).is_ok());
+        let bad_upload = r#"{"job_id":"j","kind":"analyze","artifact_upload":{"url":"ftp://x","token":"abcd"},"input":{"source":{"kind":"inline","files":[{"path":"a.py","text":"x"}]}}}"#;
+        assert!(matches!(
+            RunnerSpec::from_json(bad_upload),
+            Err(SpecError::Invalid(_))
+        ));
+        let good_upload = r#"{"job_id":"j","kind":"analyze","artifact_upload":{"url":"http://127.0.0.1:1/upload","token":"abababababababab"},"input":{"source":{"kind":"inline","files":[{"path":"a.py","text":"x"}]}}}"#;
+        assert!(RunnerSpec::from_json(good_upload).is_ok());
+    }
 }

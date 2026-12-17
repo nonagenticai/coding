@@ -181,10 +181,16 @@ cancellation within one 200 ms cancel poll.
   `title`, `description`, `kind`, `families`, `profiles`). Job-kind entries for `analyze` and
   `scan` additionally carry `title`, `description`, `source_kinds` (`inline`, `upload`,
   `workspace`, `git`) and `requires_source`; other kinds omit these keys.
-- `input.analyze.families`: which static-analysis families an `analyze` job runs — a bounded list
-  of `structure`, `complexity`, `duplication`, `dependency`, `quality` and `hunts`; omitted/empty
-  means every family applicable to the tree's detected ecosystem. Only `analyze` may set it;
-  unknown, repeated or non-`analyze` use is `400 invalid_job_input`.
+- `input.analyze`: closed analyze request (`families`, optional `scope`, optional
+  `duplication`). `families` is a bounded list of `structure`, `complexity`, `duplication`,
+  `dependency`, `quality` and `hunts`; omitted/empty means every family applicable to the tree's
+  detected ecosystem. `scope` (`path_prefix`, `include`, `exclude`, `languages`; ≤64 relative
+  globs per list, ≤256 bytes each, ≤32 languages) applies to `structure`, `complexity` and
+  `duplication`; escaping or malformed globs are rejected. `duplication` (`config: off|repo`,
+  `min_tokens` 1..=100000, `min_lines` 1..=10000, `min_similarity_bp`/`threshold_bp` 0..=10000,
+  `kinds` exact|normalized|near, `report` inline|artifact, `use_default_excludes`) is accepted
+  only when `families` is empty or includes `duplication`. Only `analyze` may set it; unknown,
+  repeated, out-of-range or non-`analyze` use is `400 invalid_job_input`.
 - `input.intelligence`: closed options for the five code-intelligence batch kinds, only those
   kinds may set it. Shared scope fields `path_prefix`, `include`, `exclude`, `languages` (same
   semantics as the workspace intelligence routes) and per-kind fields: `analyses` (only `graph`;
@@ -379,14 +385,24 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     parse, bounded top-N (`complexity`).
   - `duplication` — deterministic, bounded exact/normalized/near clone clusters over
     function/container units from the tree-sitter outline plus normalized-token shingles for
-    symbol-less files (`duplication` with `files`, `loc`, `clusters`, `duplicated_lines`,
-    `truncated` and bounded `items[]` of `{kind, language, tokens, lines, similarity,
-    locations[{path, start_line, end_line, symbol?}]}`). Generated, snapshot, locale/i18n and
-    minified/declaration files are excluded; unsupported ecosystems report `unsupported`.
-    Duplication clusters join the analyze summary findings count and set `list truncated` when
-    the report is truncated; if the result line exceeds its 192 KiB budget, duplication detail
-    (locations per cluster, then clusters) is clipped with `truncated: true` while `files`,
-    `loc`, `clusters` and `duplicated_lines` counts stay intact.
+    symbol-less files. The report (`duplication`) carries `engine` (`coding-duplication` 2.0.0,
+    contract `coding.duplication/2`), `files`, `loc`, `clusters` (true count), `items_returned`,
+    `items_omitted`, `duplicated_lines`, `ratio_bp`, `truncated`, closed `truncation_reasons`,
+    `coverage` (`files_walked`, `files_in_scope`, `files_analyzed`, `files_skipped` with fixed
+    keys `outside_scope`/`excluded_path`/`unsupported_language`/`too_large`/`unreadable`/`cap`,
+    `complete`), `scope` (`requested`/`effective`), `exclusions` with matched file counts,
+    `config` (`.jscpd.json` path/sha256 and per-key `applied`/`superseded`/`ignored`), `options`
+    with per-field `sources`, optional `gate` (only when a threshold was configured), bounded
+    `items[]` (top-30 ranked by size) and optional `artifact` manifest. Default exclusions are
+    the generated/snapshot/locale/minified/declaration rules (disabled by
+    `use_default_excludes: false`); repo `.jscpd.json` `ignore` entries are additive. In
+    `report: "artifact"` mode the complete retained cluster list (`coding.duplication/2`) is
+    gzip+json uploaded to `POST /api/jobs/artifacts/upload` with a per-job capability token and
+    fetched by the tenant through `POST /api/jobs/artifacts`; upload failure marks the family and
+    its check failed. Duplication clusters join the analyze summary findings count and set
+    `list truncated` when any report is truncated; if the result line exceeds its 192 KiB
+    budget, inline items are halved, locations trimmed, then items dropped (`result_line_budget`)
+    while counts, gate, coverage and the artifact manifest survive.
   - `dependency` — bounded recursive lockfile/manifest inventory (`dependencies`, `items[]` with
     `{name, version?, kind, path}`) covering uv/poetry/Pipenv/conda, npm/yarn/pnpm/bun, Cargo,
     Go, Maven/Gradle, NuGet, composer and Bundler, with per-manifest paths.
@@ -484,7 +500,8 @@ without session affinity and cross-tenant tasks are indistinguishable from unkno
 `CODING_MCP_HTTP` is enabled), `/api/jobs` (POST), `/api/jobs/status` (POST),
 `/api/jobs/list` (POST),
 `/api/jobs/{id}` (GET), `/api/jobs/{id}/cancel` (POST), `/api/jobs/{id}/events` (GET),
-`/api/jobs/files` (POST), `/api/jobs/files/upload` (POST), `/api/sources` (POST),
+`/api/jobs/files` (POST), `/api/jobs/files/upload` (POST), `/api/jobs/artifacts` (POST),
+`/api/jobs/artifacts/upload` (POST), `/api/sources` (POST),
 `/api/sources/{id}/blob` (GET), `/api/capabilities` (GET, static profile/tool/kind/schema document), `/api/openapi.json`,
 `/docs/openapi.json` (the same document, unauthenticated), and the workspace routes (all POST, id
 in the body): `/api/workspaces`, `/api/workspaces/status`, `/api/workspaces/tree`,
@@ -847,7 +864,8 @@ storage.
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |
 | `runner/` | the in-Pod executor: materialise, plans, throwaway PG/Redis, result |
 | `runner/security.rs` | `scan`/`analyze`: tree detection, scanner argv, JSON parsers, bounded findings |
-| `runner/analysis.rs` | `analyze` families: structure, complexity, duplication, dependency, quality, hunts |
+| `runner/analysis.rs` | `analyze` families: structure, complexity, duplication, dependency, quality, hunts; scoped walker and coverage |
+| `runner/duplication_config.rs` | bounded `.jscpd.json` subset reader and per-family exclusion rules |
 | `runner/reports.rs` | the `crate_map`, `dependency_upgrade`, `sbom`, `sbom_vulns` and `image_scan` reports |
 | `runner/mutate.rs` | the `format`/`lock` mutating kinds and their gzip+base64 changed-file result |
 | `runner/command.rs` | the `command` kind: compiled-in allowlist, direct-argv execution, output caps, changed files |

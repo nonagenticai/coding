@@ -11,6 +11,7 @@ use std::io::Read;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderMap, StatusCode};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -224,8 +225,9 @@ async fn store_token(state: &AppState, token: &str) -> Result<Option<(String, St
 pub async fn job_artifact(
     State(state): State<AppState>,
     tenant: TenantId,
-    Json(req): Json<JobArtifactRequest>,
+    payload: Result<Json<JobArtifactRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
+    let Json(req) = payload.map_err(|rejection| AppError::BadRequest(rejection.body_text()))?;
     if !KNOWN_ARTIFACT_KINDS.contains(&req.kind.as_str()) {
         return Err(AppError::BadRequest(format!(
             "unknown artifact kind {:?}",

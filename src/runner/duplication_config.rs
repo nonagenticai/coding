@@ -483,3 +483,171 @@ fn default_excluded_index(path: &str) -> Option<usize> {
 pub(crate) fn default_excluded(path: &str) -> bool {
     default_excluded_index(path).is_some()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "coding-jscpd-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tree");
+        dir
+    }
+
+    #[test]
+    fn planningstool_config_is_parsed_with_provenance() {
+        let dir = temp_dir("planningstool");
+        std::fs::write(
+            dir.join(".jscpd.json"),
+            r#"{
+              "$comment": "Copy-paste detection.",
+              "path": ["app", "tests", "widget/src"],
+              "ignore": ["**/__pycache__/**", "**/dist/**", "**/i18n/locales/**"],
+              "minTokens": 50,
+              "minLines": 6,
+              "threshold": 1,
+              "reporters": ["console"],
+              "absolute": false,
+              "gitignore": true
+            }"#,
+        )
+        .expect("config");
+        let load = load_config(&dir).expect("valid config");
+        assert!(load.report.present);
+        let sha = load.report.sha256.expect("sha256");
+        assert_eq!(sha.len(), 64);
+        assert_eq!(load.min_tokens, Some(50));
+        assert_eq!(load.min_lines, Some(6));
+        assert_eq!(load.threshold_bp, Some(100));
+        assert_eq!(
+            load.ignore_entries,
+            vec![
+                "**/__pycache__/**".to_owned(),
+                "**/dist/**".to_owned(),
+                "**/i18n/locales/**".to_owned()
+            ]
+        );
+        assert!(load.path_patterns.contains(&"app".to_owned()));
+        assert!(load.path_patterns.contains(&"app/**".to_owned()));
+        assert!(load.path_patterns.contains(&"tests/**".to_owned()));
+        assert!(load.path_patterns.contains(&"widget/src/**".to_owned()));
+        let status = |key: &str| {
+            load.records
+                .iter()
+                .find(|record| record.key == key)
+                .expect(key)
+                .kind
+                .clone()
+        };
+        assert_eq!(status("$comment"), ConfigKeyKind::Ignored);
+        assert_eq!(status("reporters"), ConfigKeyKind::Ignored);
+        assert_eq!(status("absolute"), ConfigKeyKind::Ignored);
+        assert_eq!(status("gitignore"), ConfigKeyKind::Ignored);
+        assert_eq!(
+            config_key(
+                load.records
+                    .iter()
+                    .find(|record| record.key == "minTokens")
+                    .expect("minTokens"),
+                false,
+                Some("input.analyze.duplication.min_tokens")
+            )
+            .status,
+            "superseded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn threshold_is_rounded_half_up_to_basis_points() {
+        assert_eq!(parse_threshold_bp(&serde_json::json!(1)).unwrap(), 100);
+        assert_eq!(parse_threshold_bp(&serde_json::json!(1.25)).unwrap(), 125);
+        assert_eq!(parse_threshold_bp(&serde_json::json!(0.5)).unwrap(), 50);
+        assert_eq!(parse_threshold_bp(&serde_json::json!(0)).unwrap(), 0);
+        assert_eq!(parse_threshold_bp(&serde_json::json!(100)).unwrap(), 10_000);
+        for bad in [
+            serde_json::json!(-1),
+            serde_json::json!(101),
+            serde_json::json!("1"),
+            serde_json::json!(null),
+        ] {
+            assert!(parse_threshold_bp(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bad_known_values_and_escaping_entries_fail_the_family() {
+        let dir = temp_dir("bad");
+        for config in [
+            r#"{"minTokens": -1}"#,
+            r#"{"minTokens": "50"}"#,
+            r#"{"minLines": 0}"#,
+            r#"{"path": ["../outside"]}"#,
+            r#"{"path": ["/abs"]}"#,
+            r#"{"ignore": ["a/../b"]}"#,
+            r#"{"ignore": ["["]}"#,
+            r#"{"threshold": 101}"#,
+            r#"[]"#,
+        ] {
+            std::fs::write(dir.join(".jscpd.json"), config).expect("config");
+            assert!(load_config(&dir).is_err(), "{config} must fail");
+        }
+        std::fs::write(dir.join(".jscpd.json"), vec![b' '; 65 * 1024]).expect("oversize");
+        assert!(load_config(&dir).is_err(), "over the 64 KiB cap must fail");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absent_config_is_reported_without_error() {
+        let dir = temp_dir("absent");
+        let load = load_config(&dir).expect("absent is fine");
+        assert!(!load.report.present);
+        assert!(load.report.sha256.is_none());
+        assert!(load.records.is_empty());
+        assert!(load.min_tokens.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_and_ignore_exclusions_match_as_documented() {
+        for (path, expected) in [
+            ("src/generated/a.py", true),
+            ("__generated__/b.py", true),
+            ("__snapshots__/c.py", true),
+            ("locales/d.py", true),
+            ("src/app.min.js", true),
+            ("src/app.generated.ts", true),
+            ("proto/x.pb.go", true),
+            ("x_pb2.py", true),
+            ("types.d.ts", true),
+            ("model.g.dart", true),
+            ("src/ordinary.py", false),
+        ] {
+            assert_eq!(default_excluded(path), expected, "{path}");
+        }
+        let defaults = ExclusionRules::build(true, &[]).expect("rules");
+        assert!(defaults.is_excluded("src/generated/a.py"));
+        let disabled = ExclusionRules::build(false, &[]).expect("rules");
+        assert!(!disabled.is_excluded("src/generated/a.py"));
+        let with_ignore = ExclusionRules::build(true, &["ignored/**".to_owned()]).expect("rules");
+        assert!(with_ignore.is_excluded("ignored/x.py"));
+        assert_eq!(
+            with_ignore.matched_label("ignored/x.py").as_deref(),
+            Some("ignored/**")
+        );
+        let report = with_ignore.report(&std::collections::BTreeMap::from([(
+            "ignored/**".to_owned(),
+            2u64,
+        )]));
+        assert!(report.iter().any(|entry| {
+            entry.pattern == "ignored/**"
+                && entry.source == "repo_config"
+                && entry.matched_files == 2
+        }));
+    }
+}

@@ -1850,4 +1850,146 @@ mod tests {
         assert_eq!(report.files, 1);
         assert_eq!(report.clusters, 0);
     }
+
+    #[test]
+    fn thresholds_require_both_tokens_and_lines() {
+        let short = "def add(a, b):\n    return a + b\n";
+        let files = vec![input("a.py", short), input("b.py", short)];
+        let options = DetectOptions {
+            min_tokens: 50,
+            ..DetectOptions::default()
+        };
+        assert_eq!(detect_with_options(&files, &options, false).clusters, 0);
+
+        let long = "def compute(values):\n    total = 0\n    for value in values:\n        if value > 0:\n            total += value\n    return total\n";
+        let files = vec![input("a.py", long), input("b.py", long)];
+        let accepted = DetectOptions {
+            min_tokens: 10,
+            min_lines: 6,
+            ..DetectOptions::default()
+        };
+        assert_eq!(detect_with_options(&files, &accepted, false).clusters, 1);
+        let too_many_lines = DetectOptions {
+            min_tokens: 10,
+            min_lines: 7,
+            ..DetectOptions::default()
+        };
+        assert_eq!(
+            detect_with_options(&files, &too_many_lines, false).clusters,
+            0
+        );
+        let too_many_tokens = DetectOptions {
+            min_tokens: 1_000,
+            min_lines: 1,
+            ..DetectOptions::default()
+        };
+        assert_eq!(
+            detect_with_options(&files, &too_many_tokens, false).clusters,
+            0
+        );
+    }
+
+    #[test]
+    fn kind_selection_skips_passes_without_consuming_units() {
+        let source = "def add(a, b):\n    total = a + b\n    return total\n";
+        let files = vec![input("a.py", source), input("b.py", source)];
+        let options = DetectOptions {
+            kinds: KindSelection {
+                exact: false,
+                normalized: true,
+                near: true,
+            },
+            ..DetectOptions::default()
+        };
+        let outcome = detect_with_options(&files, &options, false);
+        assert_eq!(outcome.clusters, 1);
+        assert_eq!(outcome.retained[0].kind, "normalized");
+        let none = DetectOptions {
+            kinds: KindSelection {
+                exact: false,
+                normalized: false,
+                near: false,
+            },
+            ..DetectOptions::default()
+        };
+        assert_eq!(detect_with_options(&files, &none, false).clusters, 0);
+    }
+
+    #[test]
+    fn near_similarity_threshold_is_configurable() {
+        let left = "def compute(rows):\n    total = 0\n    for row in rows:\n        if row.active:\n            total = total + row.value\n        else:\n            total = total - row.value\n    return total\n";
+        let right = "def compute(rows):\n    total = 0\n    for row in rows:\n        if row.active:\n            total = total * row.value\n        else:\n            total = total - row.value\n    return total\n";
+        let files = vec![input("a.py", left), input("b.py", right)];
+        assert_eq!(
+            detect_with_options(&files, &DetectOptions::default(), false).clusters,
+            1
+        );
+        let strict = DetectOptions {
+            min_similarity_bp: 10_000,
+            ..DetectOptions::default()
+        };
+        assert_eq!(detect_with_options(&files, &strict, false).clusters, 0);
+    }
+
+    #[test]
+    fn default_exclusions_can_be_disabled() {
+        let source = "def add(a, b):\n    total = a + b\n    return total\n";
+        let files = vec![
+            input("src/generated/a.py", source),
+            input("src/generated/b.py", source),
+        ];
+        assert_eq!(
+            detect_with_options(&files, &DetectOptions::default(), false).clusters,
+            0
+        );
+        let options = DetectOptions {
+            exclusions: ExclusionRules::build(false, &[]).expect("rules"),
+            ..DetectOptions::default()
+        };
+        assert_eq!(detect_with_options(&files, &options, false).clusters, 1);
+    }
+
+    #[test]
+    fn ratio_is_half_up_basis_points_and_never_overflows() {
+        assert_eq!(ratio_bp(1, 3), 3_333);
+        assert_eq!(ratio_bp(2, 3), 6_667);
+        assert_eq!(ratio_bp(0, 0), 0);
+        assert_eq!(ratio_bp(u64::MAX, u64::MAX), 10_000);
+        assert_eq!(ratio_bp(u64::MAX, 1), 10_000);
+        assert_eq!(ratio_bp(1, 100_000), 0);
+    }
+
+    #[test]
+    fn report_marks_item_cap_and_truncation_reasons() {
+        let mut left = String::new();
+        let mut right = String::new();
+        for index in 1..=(MAX_DUPLICATION_CLUSTERS + 2) {
+            let mut body = format!("def fn{index}(value):\n");
+            for _ in 0..index {
+                body.push_str("    value = value + 1\n");
+            }
+            body.push_str("    return value\n");
+            left.push_str(&body);
+            left.push('\n');
+            right.push_str(&body);
+            right.push('\n');
+        }
+        let report = detect(&[input("a.py", &left), input("b.py", &right)], false);
+        assert_eq!(report.clusters, MAX_DUPLICATION_CLUSTERS + 2);
+        assert_eq!(report.items_returned, MAX_DUPLICATION_CLUSTERS);
+        assert_eq!(report.items_omitted, 2);
+        assert!(
+            report
+                .truncation_reasons
+                .contains(&DuplicationTruncationReason::ItemCap)
+        );
+        assert_eq!(
+            report.truncated,
+            !report.truncation_reasons.is_empty() || report.items_omitted > 0
+        );
+        assert_eq!(
+            report.engine.contract,
+            crate::runner::result::DUPLICATION_CONTRACT
+        );
+    }
 }

@@ -1709,4 +1709,95 @@ mod tests {
             );
         }
     }
+
+    fn artifact_manifest(clusters: usize, locations: usize) -> DuplicationArtifactManifest {
+        DuplicationArtifactManifest {
+            format: "coding.duplication/2".to_owned(),
+            encoding: "gzip+json".to_owned(),
+            sha256: "a".repeat(64),
+            compressed_bytes: 10,
+            uncompressed_bytes: 20,
+            clusters,
+            locations,
+            complete: true,
+        }
+    }
+
+    #[test]
+    fn bounded_line_preserves_duplication_metadata_and_artifact_manifest() {
+        let mut report =
+            duplication_report(MAX_DUPLICATION_CLUSTERS, MAX_DUPLICATION_LOCATIONS, 600);
+        report.gate = Some(DuplicationGate {
+            metric: "duplicated-lines-union/v1".to_owned(),
+            threshold_bp: 100,
+            value_bp: 1_200,
+            passed: false,
+        });
+        report.artifact = Some(artifact_manifest(
+            MAX_DUPLICATION_CLUSTERS,
+            MAX_DUPLICATION_CLUSTERS * MAX_DUPLICATION_LOCATIONS,
+        ));
+        let result = RunnerResult::new(Status::Succeeded, "1 of 1 analysis families ran")
+            .with_analysis(vec![analysis_with_duplication(report, "source-0")]);
+        let raw = serialise(&result).expect("serialises");
+        assert!(
+            raw.len() > RESULT_LINE_BUDGET,
+            "fixture must overflow the budget: {} bytes",
+            raw.len()
+        );
+        let line = bounded_line(&result).expect("serialises");
+        assert!(
+            line.len() <= RESULT_LINE_BUDGET,
+            "line is {} bytes, over {RESULT_LINE_BUDGET}",
+            line.len()
+        );
+        let value: Value = serde_json::from_str(&line).expect("parses");
+        let dup = &value["coding_result"]["analysis"][0]["families"][0]["duplication"];
+        assert_eq!(dup["clusters"], MAX_DUPLICATION_CLUSTERS);
+        assert_eq!(dup["duplicated_lines"], 1_200);
+        assert_eq!(dup["gate"]["threshold_bp"], 100);
+        assert_eq!(dup["gate"]["passed"], false);
+        assert_eq!(dup["artifact"]["sha256"], "a".repeat(64));
+        assert_eq!(dup["artifact"]["complete"], true);
+        assert_eq!(dup["truncated"], true);
+        assert!(
+            dup["truncation_reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.iter().any(|reason| reason == "result_line_budget"))
+        );
+        let returned =
+            usize::try_from(dup["items_returned"].as_u64().expect("count")).expect("fits");
+        assert_eq!(returned, dup["items"].as_array().expect("items").len());
+        assert_eq!(
+            usize::try_from(dup["items_omitted"].as_u64().expect("count")).expect("fits"),
+            MAX_DUPLICATION_CLUSTERS - returned
+        );
+    }
+
+    #[test]
+    fn single_huge_cluster_drops_items_but_keeps_metadata() {
+        let mut report = duplication_report(1, MAX_DUPLICATION_LOCATIONS, 250_000);
+        report.artifact = Some(artifact_manifest(1, MAX_DUPLICATION_LOCATIONS));
+        let result = RunnerResult::new(Status::Succeeded, "1 of 1 analysis families ran")
+            .with_analysis(vec![analysis_with_duplication(report, "source-0")]);
+        let line = bounded_line(&result).expect("serialises");
+        assert!(
+            line.len() <= RESULT_LINE_BUDGET,
+            "line is {} bytes, over {RESULT_LINE_BUDGET}",
+            line.len()
+        );
+        let value: Value = serde_json::from_str(&line).expect("parses");
+        let dup = &value["coding_result"]["analysis"][0]["families"][0]["duplication"];
+        assert_eq!(dup["clusters"], 1);
+        assert!(dup["items"].as_array().expect("items").is_empty());
+        assert_eq!(dup["items_returned"], 0);
+        assert_eq!(dup["items_omitted"], 1);
+        assert_eq!(dup["truncated"], true);
+        assert!(
+            dup["truncation_reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.iter().any(|reason| reason == "result_line_budget"))
+        );
+        assert_eq!(dup["artifact"]["sha256"], "a".repeat(64));
+    }
 }

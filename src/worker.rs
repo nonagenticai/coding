@@ -2016,4 +2016,31 @@ mod tests {
         .expect("no database error");
         assert!(matches!(outcome, WorkerSideOutcome::LeaseLost));
     }
+
+    #[test]
+    fn report_artifact_transport_is_only_requested_by_duplication_artifact_mode() {
+        assert!(needs_report_artifact(
+            JobKind::Analyze,
+            &json!({"analyze": {"duplication": {"report": "artifact"}}})
+        ));
+        assert!(!needs_report_artifact(
+            JobKind::Analyze,
+            &json!({"analyze": {"duplication": {"report": "inline"}}})
+        ));
+        assert!(!needs_report_artifact(
+            JobKind::Test,
+            &json!({"analyze": {"duplication": {"report": "artifact"}}})
+        ));
+        assert!(!needs_report_artifact(
+            JobKind::Analyze,
+            &json!({"analyze": {"families": ["duplication"]}})
+        ));
+    }
+
+    #[test]
+    fn analyze_options_refusal_is_non_retryable_sandbox_not_configured() {
+        let error = sandbox_job_error(&crate::sandbox::SandboxError::AnalyzeOptionsNotEnabled);
+        assert_eq!(error.code, "sandbox_not_configured");
+        assert!(!error.retryable);
+    }
 }

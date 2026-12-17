@@ -5986,4 +5986,169 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn analyze_scope_and_duplication_options_are_bounded_and_relative() {
+        let source = Source::Inline {
+            files: vec![InlineFile {
+                path: "a.py".to_owned(),
+                text: "print(1)\n".to_owned(),
+            }],
+        };
+        let base = || JobInput {
+            source: Some(source.clone()),
+            analyze: Some(AnalyzeSpec {
+                families: vec![AnalyzeFamily::Duplication],
+                scope: AnalyzeScope {
+                    path_prefix: Some("app".to_owned()),
+                    include: vec!["app/**".to_owned()],
+                    exclude: vec!["app/generated/**".to_owned()],
+                    languages: vec!["py".to_owned(), "ts".to_owned()],
+                },
+                duplication: DuplicationOptions {
+                    config: DuplicationConfigMode::Repo,
+                    min_tokens: Some(50),
+                    min_lines: Some(6),
+                    min_similarity_bp: Some(8_000),
+                    kinds: vec![DuplicationKind::Exact, DuplicationKind::Near],
+                    threshold_bp: Some(100),
+                    report: DuplicationReportMode::Artifact,
+                    use_default_excludes: false,
+                },
+            }),
+            ..JobInput::default()
+        };
+        assert_eq!(base().validate(JobKind::Analyze), Ok(()));
+        assert_eq!(canonical_analyze_language("py"), Some("python"));
+        assert_eq!(canonical_analyze_language("C++"), Some("cpp"));
+        assert_eq!(canonical_analyze_language("C#"), Some("csharp"));
+        assert_eq!(canonical_analyze_language("klingon"), None);
+
+        // Escaping / malformed globs are rejected rather than normalized.
+        for bad in ["/abs/**", "../up/**", "a/../b", "a//b", "a\\b", "", "["] {
+            let mut input = base();
+            if let Some(analyze) = input.analyze.as_mut() {
+                analyze.scope.include = vec![bad.to_owned()];
+            }
+            let error = reject(&input, JobKind::Analyze);
+            assert!(
+                error.message.contains("input.analyze.scope.include"),
+                "{bad:?}: {error:?}"
+            );
+        }
+        // Unknown language and over-bound lists are rejected.
+        let mut input = base();
+        if let Some(analyze) = input.analyze.as_mut() {
+            analyze.scope.languages = vec!["klingon".to_owned()];
+        }
+        assert!(
+            reject(&input, JobKind::Analyze)
+                .message
+                .contains("languages")
+        );
+        let mut input = base();
+        if let Some(analyze) = input.analyze.as_mut() {
+            analyze.scope.include = vec!["a/**".to_owned(); MAX_ANALYZE_SCOPE_GLOBS + 1];
+        }
+        assert!(reject(&input, JobKind::Analyze).message.contains("include"));
+
+        // Duplication options require the duplication family (or empty/default-all).
+        let mut input = base();
+        if let Some(analyze) = input.analyze.as_mut() {
+            analyze.families = vec![AnalyzeFamily::Structure];
+        }
+        assert!(
+            reject(&input, JobKind::Analyze)
+                .message
+                .contains("duplication")
+        );
+
+        // Numeric bounds.
+        for (field, value) in [
+            ("min_tokens", 0u32),
+            ("min_tokens", MAX_DUPLICATION_MIN_TOKENS + 1),
+            ("min_lines", 0u32),
+        ] {
+            let mut input = base();
+            if let Some(analyze) = input.analyze.as_mut() {
+                match field {
+                    "min_tokens" => analyze.duplication.min_tokens = Some(value),
+                    _ => analyze.duplication.min_lines = Some(value),
+                }
+            }
+            assert!(reject(&input, JobKind::Analyze).message.contains(field));
+        }
+        let mut input = base();
+        if let Some(analyze) = input.analyze.as_mut() {
+            analyze.duplication.min_similarity_bp = Some(10_001);
+        }
+        assert!(
+            reject(&input, JobKind::Analyze)
+                .message
+                .contains("min_similarity_bp")
+        );
+        let mut input = base();
+        if let Some(analyze) = input.analyze.as_mut() {
+            analyze.duplication.threshold_bp = Some(10_001);
+        }
+        assert!(
+            reject(&input, JobKind::Analyze)
+                .message
+                .contains("threshold_bp")
+        );
+        let mut input = base();
+        if let Some(analyze) = input.analyze.as_mut() {
+            analyze.duplication.kinds = vec![DuplicationKind::Exact, DuplicationKind::Exact];
+        }
+        assert!(
+            reject(&input, JobKind::Analyze)
+                .message
+                .contains("kinds repeats")
+        );
+
+        // Defaults are omitted on the wire; new fields serialize when set.
+        let default = serde_json::to_string(&AnalyzeSpec::default()).expect("wire");
+        assert_eq!(default, "{}");
+        let minimal = serde_json::to_string(&AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            ..AnalyzeSpec::default()
+        })
+        .expect("wire");
+        assert!(!minimal.contains("scope"), "{minimal}");
+        assert!(!minimal.contains("duplication"), "{minimal}");
+        let parsed: JobInput = serde_json::from_str(
+            r#"{"analyze":{"families":["duplication"],"scope":{"include":["app/**"],"languages":["python"]},"duplication":{"config":"repo","min_tokens":50,"min_lines":6,"threshold_bp":100,"report":"artifact","kinds":["exact","near"]}}}"#,
+        )
+        .expect("the closed request shape parses");
+        let analyze = parsed.analyze.expect("analyze");
+        assert_eq!(analyze.scope.include, vec!["app/**".to_owned()]);
+        assert_eq!(analyze.duplication.min_tokens, Some(50));
+        assert_eq!(analyze.duplication.report, DuplicationReportMode::Artifact);
+        // Unknown keys are refused by the closed schema.
+        assert!(
+            serde_json::from_str::<JobInput>(
+                r#"{"analyze":{"families":["duplication"],"duplication":{"minTokens":50}}}"#
+            )
+            .is_err()
+        );
+        // A parsed escaping glob is refused by validation.
+        let mut escaping = JobInput {
+            source: Some(Source::Inline {
+                files: vec![InlineFile {
+                    path: "a.py".to_owned(),
+                    text: "print(1)\n".to_owned(),
+                }],
+            }),
+            ..JobInput::default()
+        };
+        escaping.analyze = Some(AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            scope: AnalyzeScope {
+                include: vec!["../x".to_owned()],
+                ..AnalyzeScope::default()
+            },
+            ..AnalyzeSpec::default()
+        });
+        assert!(escaping.validate(JobKind::Analyze).is_err());
+    }
 }

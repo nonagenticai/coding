@@ -3687,4 +3687,241 @@ mod tests {
         assert_eq!(normalise_path("./app.py", dir), "app.py");
         assert_eq!(normalise_path("app.py", dir), "app.py");
     }
+
+    const DUPLICATE_FUNCTION: &str = "def compute(values):\n    total = 0\n    count = 0\n    for value in values:\n        if value > 0:\n            total += value\n            count += 1\n        else:\n            count += 0\n    average = total / count if count else 0\n    return average\n";
+
+    #[test]
+    fn scope_filters_files_and_reports_coverage() {
+        let dir = temp_tree("scope");
+        for path in ["app/a.py", "app/b.py", "tests/c.py", "scripts/d.py"] {
+            let full = dir.join(path);
+            std::fs::create_dir_all(full.parent().expect("parent")).expect("dirs");
+            std::fs::write(full, DUPLICATE_FUNCTION).expect("source");
+        }
+        let spec = AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            scope: AnalyzeScope {
+                include: vec!["app/**".to_owned()],
+                languages: vec!["python".to_owned()],
+                ..AnalyzeScope::default()
+            },
+            duplication: crate::domain::DuplicationOptions {
+                min_tokens: Some(10),
+                min_lines: Some(1),
+                ..crate::domain::DuplicationOptions::default()
+            },
+        };
+        let family = run_duplication(&dir, &spec);
+        assert_eq!(family.status, FamilyStatus::Ran, "{family:?}");
+        assert_eq!(family.scope_applied, Some(true));
+        let report = family.duplication.expect("report");
+        assert_eq!(report.files, 2, "{report:?}");
+        assert_eq!(report.clusters, 1);
+        assert_eq!(report.coverage.files_walked, 4);
+        assert_eq!(report.coverage.files_in_scope, 2);
+        assert_eq!(report.coverage.files_analyzed, 2);
+        assert_eq!(report.coverage.files_skipped.outside_scope, 2);
+        assert_eq!(report.coverage.files_skipped.cap, 0);
+        assert!(report.coverage.complete);
+        assert_eq!(report.scope.effective["include"], json!(["app/**"]));
+        let paths: Vec<&str> = report.items[0]
+            .locations
+            .iter()
+            .map(|location| location.path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["app/a.py", "app/b.py"]);
+        assert_eq!(
+            u64::try_from(report.items[0].locations.len()).expect("fits"),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplication_exclusions_do_not_apply_to_structure() {
+        let dir = temp_tree("family-exclusions");
+        for path in ["generated/g.py", "app/a.py"] {
+            let full = dir.join(path);
+            std::fs::create_dir_all(full.parent().expect("parent")).expect("dirs");
+            std::fs::write(full, DUPLICATE_FUNCTION).expect("source");
+        }
+        let structure = run_structure(&dir, &AnalyzeScope::default());
+        assert_eq!(
+            structure.structure.expect("summary").files,
+            2,
+            "duplication default exclusions never filter structure"
+        );
+        let duplication = run_duplication(&dir, &AnalyzeSpec::default());
+        let report = duplication.duplication.expect("report");
+        assert_eq!(report.files, 1);
+        assert_eq!(report.coverage.files_skipped.excluded_path, 1);
+        assert!(
+            report
+                .exclusions
+                .iter()
+                .any(|entry| entry.pattern.contains("generated") && entry.matched_files == 1)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jscpd_config_is_resolved_with_provenance_and_request_wins() {
+        let dir = temp_tree("jscpd-resolution");
+        std::fs::create_dir_all(dir.join("app")).expect("app");
+        std::fs::write(dir.join("app/a.py"), DUPLICATE_FUNCTION).expect("a");
+        std::fs::write(dir.join("app/b.py"), DUPLICATE_FUNCTION).expect("b");
+        std::fs::write(
+            dir.join(".jscpd.json"),
+            r#"{
+              "path": ["app"],
+              "ignore": ["app/skip/**"],
+              "minTokens": 20,
+              "minLines": 6,
+              "threshold": 1.25,
+              "reporters": ["console"],
+              "gitignore": true
+            }"#,
+        )
+        .expect("config");
+        let mut spec = AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            duplication: crate::domain::DuplicationOptions {
+                config: DuplicationConfigMode::Repo,
+                ..crate::domain::DuplicationOptions::default()
+            },
+            ..AnalyzeSpec::default()
+        };
+        let report = run_duplication(&dir, &spec).duplication.expect("report");
+        assert!(report.config.present);
+        assert_eq!(report.config.sha256.as_deref().map(str::len), Some(64));
+        assert_eq!(report.options.min_tokens, 20);
+        assert_eq!(
+            report.options.sources.get("min_tokens").map(String::as_str),
+            Some("repo_config")
+        );
+        assert_eq!(
+            report
+                .options
+                .sources
+                .get("threshold_bp")
+                .map(String::as_str),
+            Some("repo_config")
+        );
+        assert_eq!(report.options.threshold_bp, Some(125));
+        let gate = report.gate.expect("gate");
+        assert_eq!(gate.threshold_bp, 125);
+        assert_eq!(gate.metric, "duplicated-lines-union/v1");
+        assert_eq!(gate.value_bp, report.ratio_bp);
+        assert_eq!(gate.passed, report.ratio_bp <= 125);
+        assert!(
+            report
+                .config
+                .keys
+                .iter()
+                .any(|key| key.key == "reporters" && key.status == "ignored")
+        );
+        assert!(
+            report
+                .config
+                .keys
+                .iter()
+                .any(|key| key.key == "minTokens" && key.status == "applied")
+        );
+        assert!(
+            report.scope.effective["include"]
+                .as_array()
+                .is_some_and(|list| list.contains(&json!("app/**")))
+        );
+        assert!(
+            report
+                .exclusions
+                .iter()
+                .any(|entry| entry.pattern == "app/skip/**" && entry.source == "repo_config")
+        );
+
+        // A request value supersedes the repo config and the key says so.
+        spec.scope.include = vec!["app/**".to_owned()];
+        spec.duplication.min_tokens = Some(10);
+        let overridden = run_duplication(&dir, &spec).duplication.expect("report");
+        assert_eq!(overridden.options.min_tokens, 10);
+        assert_eq!(
+            overridden
+                .options
+                .sources
+                .get("min_tokens")
+                .map(String::as_str),
+            Some("request")
+        );
+        let superseded = overridden
+            .config
+            .keys
+            .iter()
+            .find(|key| key.key == "minTokens")
+            .expect("minTokens");
+        assert_eq!(superseded.status, "superseded");
+        assert_eq!(
+            superseded.detail.as_deref(),
+            Some("input.analyze.duplication.min_tokens")
+        );
+        assert!(
+            overridden
+                .config
+                .keys
+                .iter()
+                .any(|key| key.key == "path" && key.status == "superseded")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analysis_cap_applies_after_filtering_and_reports_skips() {
+        // Unsupported files do not consume the 1,000-file analysis cap.
+        let dir = temp_tree("cap-after-filter");
+        for index in 0..(MAX_ANALYSIS_FILES + 5) {
+            std::fs::write(dir.join(format!("note{index}.txt")), "not code\n").expect("txt");
+        }
+        std::fs::write(dir.join("a.py"), DUPLICATE_FUNCTION).expect("a");
+        std::fs::write(dir.join("b.py"), DUPLICATE_FUNCTION).expect("b");
+        let report = run_duplication(&dir, &AnalyzeSpec::default())
+            .duplication
+            .expect("report");
+        assert_eq!(report.files, 2, "{report:?}");
+        assert!(report.truncation_reasons.is_empty(), "{report:?}");
+        assert!(report.coverage.complete);
+        assert_eq!(
+            report.coverage.files_skipped.unsupported_language,
+            u64::try_from(MAX_ANALYSIS_FILES + 5).expect("fits")
+        );
+        assert_eq!(report.coverage.files_skipped.cap, 0);
+        assert_eq!(
+            report.coverage.files_walked,
+            report.coverage.files_in_scope + report.coverage.files_skipped.outside_scope
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Eligible files beyond the cap are counted as skipped with their reason.
+        let dir = temp_tree("cap-eligible");
+        for index in 0..(MAX_ANALYSIS_FILES + 3) {
+            std::fs::write(dir.join(format!("m{index}.py")), "x = 1\n").expect("py");
+        }
+        let report = run_duplication(&dir, &AnalyzeSpec::default())
+            .duplication
+            .expect("report");
+        assert_eq!(
+            report.files,
+            u64::try_from(MAX_ANALYSIS_FILES).expect("fits")
+        );
+        assert_eq!(report.coverage.files_skipped.cap, 3);
+        assert!(
+            report
+                .truncation_reasons
+                .contains(&DuplicationTruncationReason::FileCap)
+        );
+        assert!(!report.coverage.complete);
+        assert!(
+            report.gate.is_none(),
+            "no threshold was configured, so no gate is emitted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

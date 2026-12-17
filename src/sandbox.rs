@@ -1923,6 +1923,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn analyze_options_are_refused_before_any_pod_when_the_image_predates_them() {
+        let mut pairs = base_pairs();
+        pairs.push((ANALYZE_ENV, "1"));
+        let sandbox = Sandbox::new(config_with(&pairs)).expect("client");
+        let spec = serde_json::json!({"input": {
+            "source": {"kind": "git", "url": "https://x/y"},
+            "analyze": {"families": ["duplication"], "duplication": {"min_tokens": 50}}
+        }});
+        match sandbox
+            .create_run("job-1", "tenant", JobKind::Analyze, &spec)
+            .await
+        {
+            Err(SandboxError::AnalyzeOptionsNotEnabled) => {}
+            other => panic!("expected AnalyzeOptionsNotEnabled, got {other:?}"),
+        }
+        let plain = serde_json::json!({"input": {
+            "source": {"kind": "git", "url": "https://x/y"},
+            "analyze": {"families": ["duplication"]}
+        }});
+        assert!(!analyze_options_requested(&plain));
+        assert!(analyze_options_requested(&spec));
+        let scoped = serde_json::json!({"input": {"analyze": {"scope": {"include": ["app/**"]}}}});
+        assert!(analyze_options_requested(&scoped));
+    }
+
+    #[tokio::test]
     async fn input_options_are_refused_before_any_pod_when_the_image_predates_them() {
         let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
         let spec = serde_json::json!({"input": {
