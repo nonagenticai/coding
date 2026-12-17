@@ -393,6 +393,7 @@ const SCHEMAS: &[&str] = &[
     "coding.traceability/1",
     "coding.impact/1",
     "coding.duplication/2",
+    "coding.duplication/3",
 ];
 
 /// Ecosystems with tree-sitter parsing for structure, complexity and duplication.

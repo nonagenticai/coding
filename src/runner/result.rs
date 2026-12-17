@@ -310,26 +310,41 @@ pub struct DuplicationLocation {
 /// One cluster of duplicated code units.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DuplicationCluster {
-    /// `exact`, `normalized` or `near`.
+    /// Stable fingerprint of the cluster (kind, language and canonical full member locations):
+    /// identical across re-scans of the same tree and shared by the inline item and artifact entry.
+    pub cluster_id: String,
+    /// `exact`, `normalized` or `near`. Ordered by kind priority exact -> normalized -> near for
+    /// inline items; the artifact keeps the same deterministic order.
     pub kind: String,
     /// Source language of the cloned units (`Rust`, `Python`, `JavaScript`, …).
     pub language: String,
     /// Normalised token count of the largest location in the cluster.
     pub tokens: u32,
-    /// Line count of the largest location in the cluster.
+    /// Maximum line span in the cluster (largest location's `end_line - start_line + 1`).
+    /// Individual locations carry their own start/end spans.
     pub lines: u32,
-    /// Similarity in basis points (`0..=10_000`; `10_000` is identical).
+    /// Similarity in basis points (`0..=10_000`). The metric is named by `similarity_metric`:
+    /// `content_identity` (exact), `token_sequence_identity` (normalized) or
+    /// `token_set_jaccard` (near).
     pub similarity: u16,
-    /// Participating locations, bounded at [`MAX_DUPLICATION_LOCATIONS`].
+    /// Name of the similarity metric used.
+    pub similarity_metric: String,
+    /// Total member locations the engine clustered (`locations.len() + locations_omitted`).
+    pub locations_total: usize,
+    /// Member locations omitted from this projection (0 in the artifact; inline items truncate
+    /// at [`MAX_DUPLICATION_LOCATIONS`]).
+    pub locations_omitted: usize,
+    /// Participating locations (inline bounded at [`MAX_DUPLICATION_LOCATIONS`]; the artifact
+    /// carries every retained location).
     pub locations: Vec<DuplicationLocation>,
 }
 
 /// The duplication engine's stable identity.
 pub const DUPLICATION_ENGINE_NAME: &str = "coding-duplication";
 /// The engine implementation version.
-pub const DUPLICATION_ENGINE_VERSION: &str = "2.0.0";
+pub const DUPLICATION_ENGINE_VERSION: &str = "3.0.0";
 /// The report/artifact contract version.
-pub const DUPLICATION_CONTRACT: &str = "coding.duplication/2";
+pub const DUPLICATION_CONTRACT: &str = "coding.duplication/3";
 
 /// Identity of the duplication engine that produced a report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -468,6 +483,10 @@ pub struct DuplicationConfigReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     pub keys: Vec<DuplicationConfigKey>,
+    /// Recognized `.jscpd.json` keys this engine does not implement (e.g. `gitignore`), so
+    /// consumers never assume full config parity.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unimplemented: Vec<String>,
 }
 
 impl Default for DuplicationConfigReport {
@@ -477,6 +496,7 @@ impl Default for DuplicationConfigReport {
             present: false,
             sha256: None,
             keys: Vec::new(),
+            unimplemented: Vec::new(),
         }
     }
 }
@@ -513,7 +533,7 @@ impl Default for DuplicationOptionsReport {
         Self {
             min_tokens: 10,
             min_lines: 1,
-            min_similarity_bp: 5_000,
+            min_similarity_bp: 6_500,
             threshold_bp: None,
             kinds: vec![
                 "exact".to_owned(),
@@ -533,10 +553,70 @@ impl Default for DuplicationOptionsReport {
 /// analyze job succeeds; `passed: false` does not make the job fail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DuplicationGate {
+    /// Metric id: `duplicated-lines-union/v1`.
     pub metric: String,
+    /// Explicit metric basis so the verdict is never mistaken for jscpd's own percentage.
+    pub basis: String,
+    /// Kinds counted by the gated metric (`exact`, `normalized`, `near`).
+    pub kinds: Vec<String>,
     pub threshold_bp: u32,
+    /// Where the threshold came from (`request` or `repo_config`).
+    pub threshold_origin: String,
+    /// Rounded `duplicated_lines / units.loc_parsed` in basis points (display).
     pub value_bp: u16,
+    /// Exact (unrounded) pass verdict: `duplicated_lines * 10000 <= threshold_bp * loc`.
     pub passed: bool,
+    /// The same threshold evaluated over exact+normalized clusters only.
+    pub exact_normalized_value_bp: u16,
+    pub exact_normalized_passed: bool,
+    /// Always false: this engine is not jscpd and the metric is not jscpd's.
+    pub comparable_to_jscpd: bool,
+    /// Always false: the gate is reported, the analyze job still succeeds when the family ran.
+    pub enforced: bool,
+}
+
+/// Unit extraction accounting for the duplication family.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct DuplicationUnitStats {
+    /// Unit collection cap.
+    pub cap: usize,
+    /// Units collected (parsed into candidate units before clustering).
+    pub collected: usize,
+    /// Files parsed for units.
+    pub files_parsed: u64,
+    /// Files that reached the unit cap and were not parsed for units.
+    pub files_unit_skipped: u64,
+    /// Lines in files parsed for units (the ratio denominator).
+    pub loc_parsed: u64,
+    /// Lines in files skipped because of the unit cap.
+    pub loc_unit_skipped: u64,
+}
+
+/// Per-kind totals computed from the retained clusters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationKindSummary {
+    pub kind: String,
+    pub clusters: usize,
+    pub locations: usize,
+    pub files: usize,
+    pub duplicated_lines: u64,
+    pub ratio_bp: u16,
+}
+
+/// Numeric detail for one truncation reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationTruncationDetail {
+    pub reason: DuplicationTruncationReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cap: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omitted: Option<u64>,
+    /// Reason-specific count: files for unit/symbol caps, seeds for near-candidate cap,
+    /// dropped shingles for the shingle cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affected: Option<u64>,
 }
 
 /// Manifest of a complete duplication report uploaded to the job artifact transport.
@@ -570,18 +650,40 @@ pub struct DuplicationReport {
     pub loc: u64,
     /// True number of duplication clusters produced by the engine.
     pub clusters: usize,
+    /// Clusters retained for the report/artifact (bounded by the engine retention cap).
+    pub clusters_retained: usize,
+    /// True clusters omitted from retention (`clusters - clusters_retained`).
+    pub clusters_omitted: usize,
     /// Inline clusters returned in `items`.
     pub items_returned: usize,
     /// Clusters omitted from the inline `items` list (`clusters - items_returned`).
     pub items_omitted: usize,
-    /// Deduplicated union of unit line spans across all clusters (`duplicated-lines-union/v1`):
-    /// per path, the union of line ranges covered by duplicated unit locations, so overlapping
-    /// clusters are counted once. This is NOT the sum of cluster `lines`, and is not comparable
-    /// to jscpd's metric (different engine, scope and definition).
+    /// Deduplicated union of unit line spans across all retained clusters
+    /// (`duplicated-lines-union/v1`): per path, the union of inclusive line ranges covered by
+    /// every retained cluster member, so overlapping spans are counted once. Computed from the
+    /// full retained membership carried by the artifact, so a verifier can reproduce it exactly.
     pub duplicated_lines: u64,
-    /// `duplicated_lines / loc` in basis points, half-up rounded and clamped to `0..=10_000`.
-    /// Uses the `duplicated-lines-union/v1` metric.
+    /// `duplicated_lines / units.loc_parsed` in basis points, half-up rounded and clamped to
+    /// `0..=10_000`. Uses the `duplicated-lines-union/v1` metric.
     pub ratio_bp: u16,
+    /// Union of member spans counted as removable code (all members except the first canonical
+    /// member of each retained cluster; the first copy stays).
+    pub removable_lines: u64,
+    /// `removable_lines / units.loc_parsed` in basis points.
+    pub removable_ratio_bp: u16,
+    /// Union of spans over retained exact + normalized clusters only (the jscpd-adjacent subset;
+    /// not jscpd's metric).
+    pub exact_normalized_duplicated_lines: u64,
+    /// `exact_normalized_duplicated_lines / units.loc_parsed` in basis points.
+    pub exact_normalized_ratio_bp: u16,
+    /// Distinct files with at least one retained cluster member.
+    pub files_with_duplicates: u64,
+    /// Unit extraction accounting (cap, collected, parsed/skipped LOC).
+    pub units: DuplicationUnitStats,
+    /// Per-kind totals over retained clusters (always three entries: exact, normalized, near).
+    pub by_kind: Vec<DuplicationKindSummary>,
+    /// Numeric detail for each truncation reason present.
+    pub truncation_details: Vec<DuplicationTruncationDetail>,
     /// Whether any truncation reason applies or inline items were omitted (`complete == !truncated`).
     pub truncated: bool,
     /// Whether this report is complete: `true` only when there are no `truncation_reasons` and
@@ -604,7 +706,9 @@ pub struct DuplicationReport {
     /// job succeeds (`passed: false` is a verdict, not a job failure).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate: Option<DuplicationGate>,
-    /// Inline top-N clusters ordered by size (lines desc, tokens desc, locations desc, path).
+    /// Inline top-N clusters: kind priority exact -> normalized -> near, then size (lines desc,
+    /// tokens desc, locations desc, path); locations per item bounded at
+    /// [`MAX_DUPLICATION_LOCATIONS`] with `locations_omitted` carrying the difference.
     pub items: Vec<DuplicationCluster>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact: Option<DuplicationArtifactManifest>,
@@ -617,10 +721,20 @@ impl Default for DuplicationReport {
             files: 0,
             loc: 0,
             clusters: 0,
+            clusters_retained: 0,
+            clusters_omitted: 0,
             items_returned: 0,
             items_omitted: 0,
             duplicated_lines: 0,
             ratio_bp: 0,
+            removable_lines: 0,
+            removable_ratio_bp: 0,
+            exact_normalized_duplicated_lines: 0,
+            exact_normalized_ratio_bp: 0,
+            files_with_duplicates: 0,
+            units: DuplicationUnitStats::default(),
+            by_kind: Vec::new(),
+            truncation_details: Vec::new(),
             truncated: false,
             complete: true,
             truncation_reasons: Vec::new(),
@@ -657,14 +771,17 @@ impl DuplicationReport {
 }
 
 /// Whether the engine/coverage truncation reasons allow a complete report artifact: `false` on
-/// any engine or coverage cap/gap (`unit_cap`, `location_cap`, `cluster_cap`, `file_cap`, …),
-/// ignoring inline-only truncation (`item_cap`, `result_line_budget`).
+/// any engine or coverage cap/gap (`unit_cap`, `cluster_cap`, `file_cap`, …), ignoring
+/// inline-only truncation (`item_cap`, `location_cap`, `result_line_budget`): the artifact
+/// carries every retained location and is not limited by the inline location cap.
 #[must_use]
 pub fn duplication_artifact_complete(reasons: &[DuplicationTruncationReason]) -> bool {
     !reasons.iter().any(|reason| {
         !matches!(
             reason,
-            DuplicationTruncationReason::ItemCap | DuplicationTruncationReason::ResultLineBudget
+            DuplicationTruncationReason::ItemCap
+                | DuplicationTruncationReason::LocationCap
+                | DuplicationTruncationReason::ResultLineBudget
         )
     })
 }
@@ -674,7 +791,7 @@ pub fn duplication_artifact_complete(reasons: &[DuplicationTruncationReason]) ->
 pub struct ReportArtifact {
     /// Artifact kind (`duplication_report`).
     pub kind: &'static str,
-    /// Payload format (`coding.duplication/2`).
+    /// Payload format (`coding.duplication/3`).
     pub format: &'static str,
     /// Named source key; empty for a single-source job.
     pub source_key: String,
@@ -1673,11 +1790,15 @@ mod tests {
     ) -> DuplicationReport {
         let items: Vec<DuplicationCluster> = (0..clusters)
             .map(|cluster_index| DuplicationCluster {
+                cluster_id: format!("cluster-{cluster_index}"),
                 kind: "exact".to_owned(),
                 language: "Rust".to_owned(),
                 tokens: 120,
                 lines: 12,
                 similarity: 10_000,
+                similarity_metric: "content_identity".to_owned(),
+                locations_total: locations,
+                locations_omitted: 0,
                 locations: (0..locations)
                     .map(|location_index| DuplicationLocation {
                         path: format!(
@@ -1781,7 +1902,7 @@ mod tests {
 
     fn artifact_manifest(clusters: usize, locations: usize) -> DuplicationArtifactManifest {
         DuplicationArtifactManifest {
-            format: "coding.duplication/2".to_owned(),
+            format: "coding.duplication/3".to_owned(),
             encoding: "gzip+json".to_owned(),
             sha256: "a".repeat(64),
             compressed_bytes: 10,
@@ -1798,9 +1919,16 @@ mod tests {
             duplication_report(MAX_DUPLICATION_CLUSTERS, MAX_DUPLICATION_LOCATIONS, 600);
         report.gate = Some(DuplicationGate {
             metric: "duplicated-lines-union/v1".to_owned(),
+            basis: "u".to_owned(),
+            kinds: vec!["exact".to_owned()],
             threshold_bp: 100,
+            threshold_origin: "request".to_owned(),
             value_bp: 1_200,
             passed: false,
+            exact_normalized_value_bp: 1_200,
+            exact_normalized_passed: false,
+            comparable_to_jscpd: false,
+            enforced: false,
         });
         report.artifact = Some(artifact_manifest(
             MAX_DUPLICATION_CLUSTERS,

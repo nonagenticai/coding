@@ -11,7 +11,9 @@ use std::io::Read;
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
+use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,7 +26,7 @@ use crate::tenant::{TenantHeader, TenantId};
 /// Artifact kinds accepted by this transport.
 const KNOWN_ARTIFACT_KINDS: &[&str] = &["duplication_report"];
 /// Formats accepted by this transport.
-const KNOWN_ARTIFACT_FORMATS: &[&str] = &["coding.duplication/2"];
+const KNOWN_ARTIFACT_FORMATS: &[&str] = &["coding.duplication/2", "coding.duplication/3"];
 /// The only encoding accepted by this transport.
 const ARTIFACT_ENCODING: &str = "gzip+json";
 /// The largest source name accepted by this transport.
@@ -206,7 +208,8 @@ async fn store_token(state: &AppState, token: &str) -> Result<Option<(String, St
     crate::store::job_artifact_token(&state.pool, token).await
 }
 
-/// Fetch one stored complete report artifact (decompressed and validated JSON).
+/// Fetch one stored complete report artifact as the exact uncompressed JSON bytes the runner
+/// uploaded, so `sha256(response body)` equals the `artifact.sha256` in the job result.
 ///
 /// # Errors
 ///
@@ -230,7 +233,7 @@ pub async fn job_artifact(
     State(state): State<AppState>,
     tenant: TenantId,
     payload: Result<Json<JobArtifactRequest>, JsonRejection>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Response, AppError> {
     let Json(req) = payload.map_err(|rejection| AppError::BadRequest(rejection.body_text()))?;
     if !KNOWN_ARTIFACT_KINDS.contains(&req.kind.as_str()) {
         return Err(AppError::BadRequest(format!(
@@ -275,9 +278,11 @@ pub async fn job_artifact(
             "stored artifact failed its sha256 check".to_owned(),
         ));
     }
-    let value: Value = serde_json::from_slice(&uncompressed)
+    // Validate the stored JSON without re-serialising it: the response bytes must stay
+    // byte-identical to the upload (and to the sha256 the job result reports).
+    let _: Value = serde_json::from_slice(&uncompressed)
         .map_err(|_| AppError::Unavailable("stored artifact is not valid JSON".to_owned()))?;
-    Ok(Json(value))
+    Ok(([(CONTENT_TYPE, "application/json")], uncompressed).into_response())
 }
 
 fn validate_source_name(source: &str) -> Result<(), AppError> {

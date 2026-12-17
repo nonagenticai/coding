@@ -37,9 +37,11 @@ use crate::runner::exec::{Cancellation, Stop};
 use crate::runner::result::{
     Check, CheckStatus, ComplexityReport, DependencyInventory, DependencyItem, DuplicationCluster,
     DuplicationConfigKey, DuplicationConfigReport, DuplicationCoverage, DuplicationEngine,
-    DuplicationGate, DuplicationOptionsReport, DuplicationReport, DuplicationScopeReport,
-    DuplicationTruncationReason, FamilyReport, FamilyStatus, Finding, Findings, FunctionComplexity,
-    MAX_COMPLEXITY_TOP, MAX_DEPENDENCY_ITEMS, MAX_DUPLICATION_CLUSTERS, MAX_FINDING_ITEMS,
+    DuplicationExclusion, DuplicationGate, DuplicationKindSummary, DuplicationOptionsReport,
+    DuplicationReport, DuplicationScopeReport, DuplicationTruncationDetail,
+    DuplicationTruncationReason, DuplicationUnitStats, FamilyReport, FamilyStatus, Finding,
+    Findings, FunctionComplexity, MAX_COMPLEXITY_TOP, MAX_DEPENDENCY_ITEMS,
+    MAX_DUPLICATION_CLUSTERS, MAX_DUPLICATION_LOCATIONS, MAX_FINDING_ITEMS,
     MAX_STRUCTURE_LANGUAGES, ReportArtifact, StructureSummary, duplication_artifact_complete,
 };
 use crate::runner::security::{self, ToolRun, Tools};
@@ -431,11 +433,42 @@ pub async fn run(
             ))
         };
         let duration_ms = elapsed_ms(started);
-        let check_status = match run.status {
-            FamilyStatus::Ran => CheckStatus::Passed,
-            FamilyStatus::Failed => CheckStatus::Failed,
-            FamilyStatus::Unsupported => CheckStatus::Unavailable,
+        let gate_failure = if family == AnalyzeFamily::Duplication {
+            run.duplication
+                .as_ref()
+                .and_then(|report| report.gate.as_ref())
+                .filter(|gate| !gate.passed)
+                .map(|gate| {
+                    format!(
+                        "duplication gate failed: {} bp over {} bp threshold ({}; exact+normalized {} bp)",
+                        gate.value_bp,
+                        gate.threshold_bp,
+                        gate.metric,
+                        gate.exact_normalized_value_bp
+                    )
+                })
+        } else {
+            None
         };
+        let check_status = if gate_failure.is_some() {
+            CheckStatus::Failed
+        } else {
+            match run.status {
+                FamilyStatus::Ran => CheckStatus::Passed,
+                FamilyStatus::Failed => CheckStatus::Failed,
+                FamilyStatus::Unsupported => CheckStatus::Unavailable,
+            }
+        };
+        let check_findings = if family == AnalyzeFamily::Duplication {
+            run.duplication.as_ref().map(|report| Findings {
+                count: report.clusters,
+                truncated: report.truncated,
+                items: Vec::new(),
+            })
+        } else {
+            run.findings.clone()
+        };
+        let check_reason = gate_failure.or_else(|| run.reason.clone());
         let file_family = matches!(
             family,
             AnalyzeFamily::Structure | AnalyzeFamily::Complexity | AnalyzeFamily::Duplication
@@ -464,8 +497,8 @@ pub async fn run(
             exit_code: None,
             duration_ms,
             output_tail: None,
-            findings: run.findings.clone(),
-            reason: run.reason.clone(),
+            findings: check_findings,
+            reason: check_reason,
         });
         reports.push(FamilyReport {
             family: family.as_str().to_owned(),
@@ -935,6 +968,7 @@ struct ResolvedDuplication {
     detect: DetectOptions,
     report_mode: DuplicationReportMode,
     threshold_bp: Option<u32>,
+    threshold_source: String,
 }
 
 /// Resolve request > `.jscpd.json` > default without executing anything from the tree.
@@ -1005,7 +1039,7 @@ fn resolve_duplication(dir: &Path, spec: &AnalyzeSpec) -> Result<ResolvedDuplica
         if let Some(value) = requested_options.min_similarity_bp {
             (value, "request")
         } else {
-            (5_000, "default")
+            (6_500, "default")
         };
     let (threshold_bp, threshold_source) = if let Some(value) = requested_options.threshold_bp {
         (Some(value), "request")
@@ -1042,11 +1076,18 @@ fn resolve_duplication(dir: &Path, spec: &AnalyzeSpec) -> Result<ResolvedDuplica
         DuplicationConfigMode::Off => "default",
         DuplicationConfigMode::Repo => "request",
     };
-    let use_default_excludes = requested_options.use_default_excludes;
-    let default_excludes_source = if use_default_excludes {
+    // With a present `.jscpd.json` the repo's own ignore list is authoritative; built-in
+    // defaults apply only for config-off / absent config unless the request sets the flag.
+    let repo_config_present = load.as_ref().is_some_and(|load| load.report.present);
+    let use_default_excludes = requested_options
+        .use_default_excludes
+        .unwrap_or(!repo_config_present);
+    let default_excludes_source = if requested_options.use_default_excludes.is_some() {
+        "request"
+    } else if use_default_excludes {
         "default"
     } else {
-        "request"
+        "repo_config"
     };
     sources.insert("config".to_owned(), config_source.to_owned());
     sources.insert("min_tokens".to_owned(), min_tokens_source.to_owned());
@@ -1057,6 +1098,7 @@ fn resolve_duplication(dir: &Path, spec: &AnalyzeSpec) -> Result<ResolvedDuplica
     );
     sources.insert("kinds".to_owned(), kinds_source.to_owned());
     sources.insert("threshold_bp".to_owned(), threshold_source.to_owned());
+    let threshold_origin = threshold_source.to_owned();
     sources.insert("report".to_owned(), report_source.to_owned());
     sources.insert(
         "use_default_excludes".to_owned(),
@@ -1090,21 +1132,44 @@ fn resolve_duplication(dir: &Path, spec: &AnalyzeSpec) -> Result<ResolvedDuplica
         detect,
         report_mode,
         threshold_bp,
+        threshold_source: threshold_origin,
     })
 }
 
 #[derive(serde::Serialize)]
 struct DuplicationArtifactPayload<'a> {
     format: &'a str,
-    engine: DuplicationEngine,
-    scope: &'a DuplicationScopeReport,
-    options: &'a DuplicationOptionsReport,
-    coverage: &'a DuplicationCoverage,
-    truncation_reasons: &'a [DuplicationTruncationReason],
-    /// Whether the artifact carries the full retained cluster/location list the engine
-    /// produced: engine/coverage truncation only (matches `artifact.complete`; inline
-    /// `item_cap` and `result_line_budget` do not make the artifact incomplete).
+    engine: &'a DuplicationEngine,
+    /// Artifact-level completeness: no engine/coverage cap cut the retained list
+    /// (inline `item_cap`, `location_cap` and `result_line_budget` do not make it incomplete).
     complete: bool,
+    /// Report-level truncated flag (`!report.complete`).
+    truncated: bool,
+    files: u64,
+    loc: u64,
+    clusters: usize,
+    clusters_retained: usize,
+    clusters_omitted: usize,
+    items_returned: usize,
+    items_omitted: usize,
+    duplicated_lines: u64,
+    ratio_bp: u16,
+    removable_lines: u64,
+    removable_ratio_bp: u16,
+    exact_normalized_duplicated_lines: u64,
+    exact_normalized_ratio_bp: u16,
+    files_with_duplicates: u64,
+    units: &'a DuplicationUnitStats,
+    by_kind: &'a [DuplicationKindSummary],
+    truncation_reasons: &'a [DuplicationTruncationReason],
+    truncation_details: &'a [DuplicationTruncationDetail],
+    coverage: &'a DuplicationCoverage,
+    scope: &'a DuplicationScopeReport,
+    exclusions: &'a [DuplicationExclusion],
+    config: &'a DuplicationConfigReport,
+    options: &'a DuplicationOptionsReport,
+    gate: &'a Option<DuplicationGate>,
+    /// Every retained cluster with its full member locations (no inline location/item caps).
     clusters: &'a [DuplicationCluster],
 }
 
@@ -1149,21 +1214,68 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         .files_in_scope
         .saturating_add(coverage.files_skipped.outside_scope);
     let clusters_true = outcome.clusters;
+    let clusters_retained = outcome.clusters_retained;
+    let clusters_omitted = outcome.clusters_omitted;
     let retained = outcome.retained;
-    let mut items = retained.clone();
-    items.truncate(MAX_DUPLICATION_CLUSTERS);
+    let items = duplication::project_inline_items(&retained, &mut reasons);
     let items_returned = items.len();
     let items_omitted = clusters_true.saturating_sub(items_returned);
     if items_omitted > 0 {
         reasons.insert(DuplicationTruncationReason::ItemCap);
     }
+    let units = DuplicationUnitStats {
+        cap: outcome.units.cap,
+        collected: outcome.units.collected,
+        files_parsed: outcome.units.files_parsed,
+        files_unit_skipped: outcome.units.files_unit_skipped,
+        loc_parsed: outcome.units.loc_parsed,
+        loc_unit_skipped: outcome.units.loc_unit_skipped,
+    };
+    let denominator = if units.loc_parsed > 0 {
+        units.loc_parsed
+    } else {
+        outcome.loc
+    };
     let duplicated_lines = outcome.duplicated_lines;
-    let ratio = duplication::ratio_bp(duplicated_lines, outcome.loc);
-    let gate = resolved.threshold_bp.map(|threshold_bp| DuplicationGate {
-        metric: "duplicated-lines-union/v1".to_owned(),
-        threshold_bp,
-        value_bp: ratio,
-        passed: u32::from(ratio) <= threshold_bp,
+    let ratio = duplication::ratio_bp(duplicated_lines, denominator);
+    let removable_lines = outcome.removable_lines;
+    let exact_normalized = outcome.exact_normalized_duplicated_lines;
+    let exact_normalized_ratio = duplication::ratio_bp(exact_normalized, denominator);
+    let by_kind: Vec<DuplicationKindSummary> = outcome
+        .by_kind
+        .iter()
+        .map(|totals| DuplicationKindSummary {
+            kind: totals.kind.clone(),
+            clusters: totals.clusters,
+            locations: totals.locations,
+            files: totals.files,
+            duplicated_lines: totals.duplicated_lines,
+            ratio_bp: duplication::ratio_bp(totals.duplicated_lines, denominator),
+        })
+        .collect();
+    let gate = resolved.threshold_bp.map(|threshold_bp| {
+        let passed = duplication::gate_passes(duplicated_lines, denominator, threshold_bp);
+        let exact_normalized_passed =
+            duplication::gate_passes(exact_normalized, denominator, threshold_bp);
+        DuplicationGate {
+            metric: "duplicated-lines-union/v1".to_owned(),
+            basis: "union of inclusive member line spans across retained clusters of all kinds \
+                    divided by units.loc_parsed; not comparable to jscpd"
+                .to_owned(),
+            kinds: vec![
+                "exact".to_owned(),
+                "normalized".to_owned(),
+                "near".to_owned(),
+            ],
+            threshold_bp,
+            threshold_origin: resolved.threshold_source.clone(),
+            value_bp: ratio,
+            passed,
+            exact_normalized_value_bp: exact_normalized_ratio,
+            exact_normalized_passed,
+            comparable_to_jscpd: false,
+            enforced: false,
+        }
     });
     let scope_is_empty = resolved.effective_scope.is_empty();
     let scope_requested = serde_json::to_value(&spec.scope).unwrap_or_else(|_| json!({}));
@@ -1178,17 +1290,83 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         effective: scope_effective,
     };
     let exclusions_report = resolved.exclusions.report(&walk.matched_exclusions);
+    let inline_locations: usize = items.iter().map(|item| item.locations.len()).sum();
+    let inline_omitted_locations = outcome.locations.saturating_sub(inline_locations);
     let reasons_vec: Vec<DuplicationTruncationReason> = reasons.iter().copied().collect();
+    let truncation_details = truncation_details(
+        &reasons_vec,
+        &outcome.units,
+        &outcome.counters,
+        clusters_retained,
+        clusters_omitted,
+        items_returned,
+        items_omitted,
+        inline_locations,
+        inline_omitted_locations,
+    );
+    let mut report = DuplicationReport {
+        engine: DuplicationEngine::default(),
+        files: outcome.files_analyzed,
+        loc: outcome.loc,
+        clusters: clusters_true,
+        clusters_retained,
+        clusters_omitted,
+        items_returned,
+        items_omitted,
+        duplicated_lines,
+        ratio_bp: ratio,
+        removable_lines,
+        removable_ratio_bp: duplication::ratio_bp(removable_lines, denominator),
+        exact_normalized_duplicated_lines: exact_normalized,
+        exact_normalized_ratio_bp: exact_normalized_ratio,
+        files_with_duplicates: outcome.files_with_duplicates,
+        units,
+        by_kind,
+        truncation_details,
+        truncated: false,
+        complete: false,
+        truncation_reasons: reasons_vec,
+        coverage,
+        scope,
+        exclusions: exclusions_report,
+        config: resolved.config,
+        options: resolved.options,
+        gate,
+        items,
+        artifact: None,
+    };
+    report.refresh_counts();
     let mut artifact = None;
     if resolved.report_mode == DuplicationReportMode::Artifact {
         let payload = DuplicationArtifactPayload {
             format: crate::runner::result::DUPLICATION_CONTRACT,
-            engine: DuplicationEngine::default(),
-            scope: &scope,
-            options: &resolved.options,
-            coverage: &coverage,
-            truncation_reasons: &reasons_vec,
-            complete: duplication_artifact_complete(&reasons_vec),
+            engine: &report.engine,
+            complete: duplication_artifact_complete(&report.truncation_reasons),
+            truncated: report.truncated,
+            files: report.files,
+            loc: report.loc,
+            clusters: report.clusters,
+            clusters_retained: report.clusters_retained,
+            clusters_omitted: report.clusters_omitted,
+            items_returned: report.items_returned,
+            items_omitted: report.items_omitted,
+            duplicated_lines: report.duplicated_lines,
+            ratio_bp: report.ratio_bp,
+            removable_lines: report.removable_lines,
+            removable_ratio_bp: report.removable_ratio_bp,
+            exact_normalized_duplicated_lines: report.exact_normalized_duplicated_lines,
+            exact_normalized_ratio_bp: report.exact_normalized_ratio_bp,
+            files_with_duplicates: report.files_with_duplicates,
+            units: &report.units,
+            by_kind: &report.by_kind,
+            truncation_reasons: &report.truncation_reasons,
+            truncation_details: &report.truncation_details,
+            coverage: &report.coverage,
+            scope: &report.scope,
+            exclusions: &report.exclusions,
+            config: &report.config,
+            options: &report.options,
+            gate: &report.gate,
             clusters: &retained,
         };
         match serde_json::to_vec(&payload) {
@@ -1209,28 +1387,6 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
             }
         }
     }
-    let mut report = DuplicationReport {
-        engine: DuplicationEngine::default(),
-        files: outcome.files_analyzed,
-        loc: outcome.loc,
-        clusters: clusters_true,
-        items_returned,
-        items_omitted,
-        duplicated_lines,
-        ratio_bp: ratio,
-        truncated: false,
-        complete: false,
-        truncation_reasons: reasons_vec,
-        coverage,
-        scope,
-        exclusions: exclusions_report,
-        config: resolved.config,
-        options: resolved.options,
-        gate,
-        items,
-        artifact: None,
-    };
-    report.refresh_counts();
     FamilyRun {
         status: FamilyStatus::Ran,
         reason: None,
@@ -1243,6 +1399,82 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         scope_applied: if scope_is_empty { None } else { Some(true) },
         scope_note: None,
     }
+}
+
+#[allow(clippy::too_many_arguments)] // reason: one linear truncation-detail mapping.
+fn truncation_details(
+    reasons: &[DuplicationTruncationReason],
+    units: &duplication::UnitAccounting,
+    counters: &duplication::EngineCounters,
+    clusters_retained: usize,
+    clusters_omitted: usize,
+    items_returned: usize,
+    items_omitted: usize,
+    inline_locations: usize,
+    inline_omitted_locations: usize,
+) -> Vec<DuplicationTruncationDetail> {
+    let to_u64 = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
+    reasons
+        .iter()
+        .map(|reason| match reason {
+            DuplicationTruncationReason::UnitCap => DuplicationTruncationDetail {
+                reason: *reason,
+                cap: Some(to_u64(duplication::MAX_DUPLICATION_UNITS)),
+                retained: Some(to_u64(units.collected)),
+                omitted: None,
+                affected: Some(units.files_unit_skipped),
+            },
+            DuplicationTruncationReason::NearCandidateCap => DuplicationTruncationDetail {
+                reason: *reason,
+                cap: Some(to_u64(duplication::MAX_NEAR_CANDIDATES)),
+                retained: None,
+                omitted: None,
+                affected: Some(counters.near_candidate_saturated_seeds),
+            },
+            DuplicationTruncationReason::ShingleCap => DuplicationTruncationDetail {
+                reason: *reason,
+                cap: Some(to_u64(duplication::MAX_DUPLICATION_SHINGLES)),
+                retained: None,
+                omitted: None,
+                affected: Some(counters.shingles_dropped),
+            },
+            DuplicationTruncationReason::SymbolsCap => DuplicationTruncationDetail {
+                reason: *reason,
+                cap: None,
+                retained: None,
+                omitted: None,
+                affected: Some(counters.symbols_truncated_files),
+            },
+            DuplicationTruncationReason::ClusterCap => DuplicationTruncationDetail {
+                reason: *reason,
+                cap: Some(to_u64(duplication::MAX_DUPLICATION_ENGINE_CLUSTERS)),
+                retained: Some(to_u64(clusters_retained)),
+                omitted: Some(to_u64(clusters_omitted)),
+                affected: None,
+            },
+            DuplicationTruncationReason::LocationCap => DuplicationTruncationDetail {
+                reason: *reason,
+                cap: Some(to_u64(MAX_DUPLICATION_LOCATIONS)),
+                retained: Some(to_u64(inline_locations)),
+                omitted: Some(to_u64(inline_omitted_locations)),
+                affected: None,
+            },
+            DuplicationTruncationReason::ItemCap => DuplicationTruncationDetail {
+                reason: *reason,
+                cap: Some(to_u64(MAX_DUPLICATION_CLUSTERS)),
+                retained: Some(to_u64(items_returned)),
+                omitted: Some(to_u64(items_omitted)),
+                affected: None,
+            },
+            other => DuplicationTruncationDetail {
+                reason: *other,
+                cap: None,
+                retained: None,
+                omitted: None,
+                affected: None,
+            },
+        })
+        .collect()
 }
 
 // ── dependency inventory ───────────────────────────────────────────────────────────────────
@@ -3966,7 +4198,7 @@ mod tests {
         let artifact = family.artifact.expect("artifact");
         let payload: serde_json::Value =
             serde_json::from_slice(&artifact.bytes).expect("artifact json");
-        assert_eq!(payload["format"], "coding.duplication/2");
+        assert_eq!(payload["format"], "coding.duplication/3");
         assert_eq!(payload["complete"], true);
         assert_eq!(payload["coverage"]["complete"], true);
         assert_eq!(payload["clusters"].as_array().expect("clusters").len(), 1);
@@ -3991,7 +4223,8 @@ mod tests {
         let artifact = family.artifact.expect("artifact");
         let payload: serde_json::Value =
             serde_json::from_slice(&artifact.bytes).expect("artifact json");
-        assert_eq!(payload["complete"], false);
+        // The artifact keeps every location; only the inline projection is capped.
+        assert_eq!(payload["complete"], true);
         assert_eq!(
             payload["truncation_reasons"]
                 .as_array()
@@ -4001,6 +4234,209 @@ mod tests {
                 .count(),
             1
         );
+        let cluster = &payload["clusters"][0];
+        assert_eq!(cluster["locations_total"], 11);
+        assert_eq!(cluster["locations_omitted"], 0);
+        assert_eq!(
+            cluster["locations"].as_array().expect("locations").len(),
+            11
+        );
+        let item = &report.items[0];
+        assert_eq!(
+            item.locations.len(),
+            crate::runner::result::MAX_DUPLICATION_LOCATIONS
+        );
+        assert_eq!(item.locations_total, 11);
+        assert_eq!(item.locations_omitted, 1);
+        assert_eq!(item.cluster_id, cluster["cluster_id"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn payload_union_lines(clusters: &Value) -> u64 {
+        let mut intervals: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
+        for cluster in clusters.as_array().expect("clusters") {
+            for location in cluster["locations"].as_array().expect("locations") {
+                let path = location["path"].as_str().expect("path").to_owned();
+                let start =
+                    u32::try_from(location["start_line"].as_u64().expect("start")).expect("fits");
+                let end = u32::try_from(location["end_line"].as_u64().expect("end")).expect("fits");
+                intervals.entry(path).or_default().push((start, end));
+            }
+        }
+        let mut total = 0u64;
+        for ranges in intervals.values_mut() {
+            ranges.sort_unstable();
+            let mut current: Option<(u32, u32)> = None;
+            for &(start, end) in ranges.as_slice() {
+                match current {
+                    None => current = Some((start, end)),
+                    Some((current_start, current_end)) => {
+                        if start <= current_end.saturating_add(1) {
+                            current = Some((current_start, current_end.max(end)));
+                        } else {
+                            total += u64::from(current_end - current_start + 1);
+                            current = Some((start, end));
+                        }
+                    }
+                }
+            }
+            if let Some((start, end)) = current {
+                total += u64::from(end - start + 1);
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn artifact_is_self_contained_and_metrics_are_reproducible() {
+        let dir = temp_tree("artifact-reproducible");
+        std::fs::write(dir.join("a.py"), DUPLICATE_FUNCTION).expect("a");
+        std::fs::write(dir.join("b.py"), DUPLICATE_FUNCTION).expect("b");
+        let spec = AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            duplication: crate::domain::DuplicationOptions {
+                report: DuplicationReportMode::Artifact,
+                min_tokens: Some(10),
+                min_lines: Some(1),
+                threshold_bp: Some(100),
+                ..crate::domain::DuplicationOptions::default()
+            },
+            ..AnalyzeSpec::default()
+        };
+        let family = run_duplication(&dir, &spec);
+        let report = family.duplication.as_ref().expect("report");
+        let artifact = family.artifact.expect("artifact");
+        let payload: Value = serde_json::from_slice(&artifact.bytes).expect("payload");
+        assert_eq!(payload["format"], "coding.duplication/3");
+        assert_eq!(payload["engine"]["version"], "3.0.0");
+        assert_eq!(payload["complete"], true);
+        assert_eq!(payload["truncated"], false);
+        assert_eq!(payload["duplicated_lines"], report.duplicated_lines);
+        assert_eq!(payload["ratio_bp"], report.ratio_bp);
+        assert_eq!(
+            payload_union_lines(&payload["clusters"]),
+            payload["duplicated_lines"].as_u64().expect("lines"),
+            "artifact alone reproduces duplicated_lines"
+        );
+        assert_eq!(payload["units"]["loc_parsed"], 22);
+        assert_eq!(payload["units"]["files_parsed"], 2);
+        assert_eq!(payload["by_kind"][0]["kind"], "exact");
+        assert_eq!(payload["by_kind"][0]["clusters"], 1);
+        assert_eq!(payload["by_kind"][0]["duplicated_lines"], 22);
+        assert_eq!(payload["by_kind"][1]["kind"], "normalized");
+        assert_eq!(payload["by_kind"][2]["kind"], "near");
+        assert_eq!(payload["clusters_retained"], 1);
+        assert_eq!(payload["clusters_omitted"], 0);
+        assert_eq!(payload["items_returned"], 1);
+        assert_eq!(payload["items_omitted"], 0);
+        assert_eq!(payload["gate"]["threshold_origin"], "request");
+        assert_eq!(payload["gate"]["comparable_to_jscpd"], false);
+        assert_eq!(payload["gate"]["enforced"], false);
+        assert_eq!(payload["gate"]["passed"], false);
+        assert_eq!(payload["gate"]["exact_normalized_passed"], false);
+        assert_eq!(payload["gate"]["value_bp"], 10_000);
+        assert!(payload["exclusions"].is_array());
+        assert_eq!(payload["config"]["present"], false);
+        assert_eq!(payload["options"]["min_similarity_bp"], 6_500);
+        let cluster_id = payload["clusters"][0]["cluster_id"].as_str().expect("id");
+        assert_eq!(report.items[0].cluster_id, cluster_id);
+        assert_eq!(report.items[0].similarity_metric, "content_identity");
+        assert_eq!(report.items[0].locations_total, 2);
+        assert_eq!(report.items[0].locations_omitted, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_config_disables_default_excludes_unless_requested_explicitly() {
+        let dir = temp_tree("repo-default-excludes");
+        std::fs::create_dir_all(dir.join("app/i18n")).expect("dirs");
+        std::fs::write(dir.join("app/i18n/a.py"), DUPLICATE_FUNCTION).expect("a");
+        std::fs::write(dir.join("app/b.py"), DUPLICATE_FUNCTION).expect("b");
+        std::fs::write(
+            dir.join(".jscpd.json"),
+            r#"{"ignore": ["**/snapshots/**"], "minTokens": 10, "minLines": 1}"#,
+        )
+        .expect("config");
+        let base_spec = || AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            scope: AnalyzeScope {
+                include: vec!["app/**".to_owned()],
+                ..AnalyzeScope::default()
+            },
+            duplication: crate::domain::DuplicationOptions {
+                config: DuplicationConfigMode::Repo,
+                ..crate::domain::DuplicationOptions::default()
+            },
+            ..AnalyzeSpec::default()
+        };
+        let report = run_duplication(&dir, &base_spec())
+            .duplication
+            .expect("report");
+        assert!(!report.options.use_default_excludes);
+        assert_eq!(
+            report
+                .options
+                .sources
+                .get("use_default_excludes")
+                .map(String::as_str),
+            Some("repo_config")
+        );
+        assert_eq!(report.files, 2, "app/i18n/* is analysed under repo config");
+        assert_eq!(report.files_with_duplicates, 2);
+        assert!(report.config.unimplemented.is_empty());
+        let mut spec = base_spec();
+        spec.duplication.use_default_excludes = Some(true);
+        let report = run_duplication(&dir, &spec).duplication.expect("report");
+        assert!(report.options.use_default_excludes);
+        assert_eq!(
+            report
+                .options
+                .sources
+                .get("use_default_excludes")
+                .map(String::as_str),
+            Some("request")
+        );
+        assert_eq!(
+            report.files, 1,
+            "explicit request re-enables default excludes"
+        );
+        assert_eq!(report.coverage.files_skipped.excluded_path, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncation_details_quantify_location_cap() {
+        let dir = temp_tree("truncation-details");
+        for index in 0..12 {
+            std::fs::write(dir.join(format!("f{index}.py")), DUPLICATE_FUNCTION).expect("source");
+        }
+        let spec = AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            duplication: crate::domain::DuplicationOptions {
+                min_tokens: Some(10),
+                min_lines: Some(1),
+                ..crate::domain::DuplicationOptions::default()
+            },
+            ..AnalyzeSpec::default()
+        };
+        let report = run_duplication(&dir, &spec).duplication.expect("report");
+        assert_eq!(report.clusters, 1);
+        assert_eq!(report.items[0].locations.len(), 10);
+        assert_eq!(report.items[0].locations_total, 12);
+        assert_eq!(report.items[0].locations_omitted, 2);
+        assert!(report.truncated);
+        assert!(!report.complete);
+        assert!(report.coverage.complete, "file coverage is complete");
+        let detail = report
+            .truncation_details
+            .iter()
+            .find(|detail| detail.reason == DuplicationTruncationReason::LocationCap)
+            .expect("location cap detail");
+        assert_eq!(detail.cap, Some(10));
+        assert_eq!(detail.retained, Some(10));
+        assert_eq!(detail.omitted, Some(2));
+        assert_eq!(report.units.files_parsed, 12);
+        assert_eq!(report.units.files_unit_skipped, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
