@@ -3470,7 +3470,14 @@ mod tests {
         assert_eq!(cluster.language, "Python");
         assert_eq!(cluster.locations.len(), 2);
         assert_eq!(report.duplicated_lines, 6);
-        assert!(!report.truncated);
+        assert!(report.truncated);
+        assert!(
+            report
+                .truncation_reasons
+                .contains(&DuplicationTruncationReason::Unreadable)
+        );
+        assert_eq!(report.coverage.files_skipped.unreadable, 1);
+        assert!(!report.coverage.complete);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
