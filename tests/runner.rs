@@ -6127,7 +6127,7 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
         .as_ref()
         .expect("duplication report");
     let manifest = report.artifact.as_ref().expect("artifact manifest");
-    assert_eq!(manifest.format, "coding.duplication/2");
+    assert_eq!(manifest.format, "coding.duplication/3");
     assert_eq!(manifest.encoding, "gzip+json");
     assert_eq!(manifest.sha256.len(), 64);
     assert_eq!(manifest.clusters, 1);
@@ -6141,7 +6141,7 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
     assert_eq!(captured[0].0, token);
     let body = &captured[0].1;
     assert_eq!(body["kind"], "duplication_report");
-    assert_eq!(body["format"], "coding.duplication/2");
+    assert_eq!(body["format"], "coding.duplication/3");
     assert_eq!(body["encoding"], "gzip+json");
     assert!(body.get("source").is_none());
     let payload_bytes = decode_gzip_bytes(body["data"].as_str().expect("data"));
@@ -6150,7 +6150,7 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
         manifest.sha256
     );
     let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).expect("json payload");
-    assert_eq!(payload["format"], "coding.duplication/2");
+    assert_eq!(payload["format"], "coding.duplication/3");
     assert_eq!(payload["complete"], true);
     assert_eq!(payload["coverage"]["complete"], true);
     assert_eq!(payload["clusters"].as_array().expect("clusters").len(), 1);
@@ -6204,4 +6204,61 @@ async fn analyze_duplication_artifact_upload_failure_marks_family_and_check_fail
         "{}",
         result.summary
     );
+}
+
+#[tokio::test]
+async fn analyze_duplication_gate_failure_is_visible_on_the_check() {
+    let work = WorkDir::new("analyze-duplication-gate");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        ("pyproject.toml", "[project]\nname=\"x\"\n"),
+        (
+            "a.py",
+            "def add(left, right):\n    total = left + right\n    return total\n",
+        ),
+        (
+            "b.py",
+            "def add(left, right):\n    total = left + right\n    return total\n",
+        ),
+    ]);
+    let mut request = spec(JobKind::Analyze, Some(source));
+    request.input.analyze = Some(AnalyzeSpec {
+        families: vec![AnalyzeFamily::Duplication],
+        duplication: coding::domain::DuplicationOptions {
+            min_tokens: Some(10),
+            min_lines: Some(1),
+            threshold_bp: Some(1),
+            ..coding::domain::DuplicationOptions::default()
+        },
+        ..AnalyzeSpec::default()
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.analysis[0].families[0]
+        .duplication
+        .as_ref()
+        .expect("duplication report");
+    let gate = report.gate.as_ref().expect("gate verdict");
+    assert!(!gate.passed, "{gate:?}");
+    assert_eq!(gate.threshold_origin, "request");
+    assert!(!gate.comparable_to_jscpd);
+    assert!(!gate.enforced);
+    let check = result
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis:duplication")
+        .expect("duplication check");
+    assert_eq!(check.status, coding::runner::result::CheckStatus::Failed);
+    let reason = check.reason.as_deref().expect("gate reason");
+    assert!(reason.contains("duplication gate failed"), "{reason}");
+    let findings = check.findings.as_ref().expect("check findings count");
+    assert_eq!(findings.count, report.clusters);
+    assert_eq!(findings.truncated, report.truncated);
 }

@@ -803,7 +803,8 @@ pub struct DuplicationOptions {
     /// Minimum line count for a unit (1..=10000; default 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_lines: Option<u32>,
-    /// Minimum Jaccard similarity in basis points for `near` clusters (0..=10000; default 5000).
+    /// Minimum token-set Jaccard similarity in basis points for `near` clusters
+    /// (0..=10000; default 6500).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_similarity_bp: Option<u16>,
     /// Selected clone kinds; empty means all three.
@@ -816,14 +817,12 @@ pub struct DuplicationOptions {
     /// Inline top-N report (default) or complete report artifact.
     #[serde(default)]
     pub report: DuplicationReportMode,
-    /// Apply the built-in generated/snapshot/locale/minified exclusions (default true).
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub use_default_excludes: bool,
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)] // reason: serde skip_serializing_if signature.
-fn is_true(value: &bool) -> bool {
-    *value
+    /// Apply the built-in generated/snapshot/locale/minified exclusions. When unset, defaults
+    /// apply for `config: "off"`, and are disabled when a `.jscpd.json` is read (`config:
+    /// "repo"` with a present config) so the repo's own `ignore` list is authoritative; set
+    /// `false`/`true` explicitly to override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_default_excludes: Option<bool>,
 }
 
 impl Default for DuplicationOptions {
@@ -836,7 +835,7 @@ impl Default for DuplicationOptions {
             kinds: Vec::new(),
             threshold_bp: None,
             report: DuplicationReportMode::Inline,
-            use_default_excludes: true,
+            use_default_excludes: None,
         }
     }
 }
@@ -6027,7 +6026,7 @@ mod tests {
                     kinds: vec![DuplicationKind::Exact, DuplicationKind::Near],
                     threshold_bp: Some(100),
                     report: DuplicationReportMode::Artifact,
-                    use_default_excludes: false,
+                    use_default_excludes: Some(false),
                 },
             }),
             ..JobInput::default()

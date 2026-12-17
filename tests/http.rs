@@ -1984,8 +1984,8 @@ async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
         .expect("the job row exists");
 
     let payload = serde_json::json!({
-        "format": "coding.duplication/2",
-        "engine": {"name": "coding-duplication", "version": "2.0.0", "contract": "coding.duplication/2"},
+        "format": "coding.duplication/3",
+        "engine": {"name": "coding-duplication", "version": "3.0.0", "contract": "coding.duplication/3"},
         "clusters": [{
             "kind": "exact",
             "language": "Python",
@@ -2003,7 +2003,7 @@ async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
     let data = coding::runner::mutate::encode_gzip_base64(&bytes);
     let upload = serde_json::json!({
         "kind": "duplication_report",
-        "format": "coding.duplication/2",
+        "format": "coding.duplication/3",
         "encoding": "gzip+json",
         "sha256": sha256,
         "data": data,
@@ -2084,11 +2084,13 @@ async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(body_json(resp).await, payload);
+    let fetched = resp.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(fetched.as_ref(), bytes.as_slice());
+    assert_eq!(coding::workspace::sha256_hex(&fetched), sha256);
 
     // A retry replaces the deterministic report (upsert).
     let second = serde_json::json!({
-        "format": "coding.duplication/2",
+        "format": "coding.duplication/3",
         "clusters": [],
         "revision": 2
     });
@@ -2096,7 +2098,7 @@ async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
     let second_data = coding::runner::mutate::encode_gzip_base64(&second_bytes);
     let second_upload = serde_json::json!({
         "kind": "duplication_report",
-        "format": "coding.duplication/2",
+        "format": "coding.duplication/3",
         "encoding": "gzip+json",
         "sha256": coding::workspace::sha256_hex(&second_bytes),
         "data": second_data,
@@ -2157,7 +2159,7 @@ async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
     // The compressed cap is enforced (413).
     let oversized = serde_json::json!({
         "kind": "duplication_report",
-        "format": "coding.duplication/2",
+        "format": "coding.duplication/3",
         "encoding": "gzip+json",
         "sha256": "0".repeat(64),
         "data": "A".repeat(5_592_420usize),
@@ -2171,6 +2173,39 @@ async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // The fetched bytes are exact: a payload with non-alphabetical key order is returned
+    // byte-for-byte (no Value round-trip) and its sha256 matches the manifest sha256.
+    let raw: &[u8] = br#"{"z":"last","format":"coding.duplication/3","a":[1,2,3]}"#;
+    let raw_sha = coding::workspace::sha256_hex(raw);
+    let raw_upload = serde_json::json!({
+        "kind": "duplication_report",
+        "format": "coding.duplication/3",
+        "encoding": "gzip+json",
+        "sha256": raw_sha,
+        "data": coding::runner::mutate::encode_gzip_base64(raw),
+    });
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts/upload",
+        None,
+        Some(&token),
+        &raw_upload,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts",
+        Some(&tenant),
+        None,
+        &serde_json::json!({"id": job.id, "kind": "duplication_report"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let fetched = resp.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(fetched.as_ref(), raw);
+    assert_eq!(coding::workspace::sha256_hex(&fetched), raw_sha);
 
     sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
         .bind(&tenant)

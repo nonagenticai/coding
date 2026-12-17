@@ -136,8 +136,8 @@ pub(crate) fn load_config(dir: &Path) -> Result<ConfigLoad, String> {
                 let entries = parse_string_list("path", value)?;
                 let mut entries_validated = Vec::new();
                 for entry in entries {
-                    validate_relative_entry("path", &entry)?;
-                    entries_validated.push(entry);
+                    let normalised = normalise_entry("path", &entry)?;
+                    entries_validated.push(normalised);
                 }
                 for entry in &entries_validated {
                     load.path_patterns.extend(expand_entry(entry));
@@ -146,10 +146,12 @@ pub(crate) fn load_config(dir: &Path) -> Result<ConfigLoad, String> {
             }
             "ignore" => {
                 let entries = parse_string_list("ignore", value)?;
+                let mut entries_validated = Vec::new();
                 for entry in &entries {
-                    validate_relative_entry("ignore", entry)?;
+                    let normalised = normalise_entry("ignore", entry)?;
+                    entries_validated.push(normalised);
                 }
-                load.ignore_entries.extend(entries);
+                load.ignore_entries.extend(entries_validated);
                 (ConfigKeyKind::Ignore, None)
             }
             "minTokens" => {
@@ -180,6 +182,9 @@ pub(crate) fn load_config(dir: &Path) -> Result<ConfigLoad, String> {
                 Some(format!("unknown key {other:?}; ignored")),
             ),
         };
+        if matches!(key.as_str(), "reporters" | "absolute" | "gitignore") {
+            load.report.unimplemented.push(key.clone());
+        }
         load.records.push(ConfigRecord {
             key: key.clone(),
             kind,
@@ -265,7 +270,10 @@ fn parse_threshold_bp(value: &Value) -> Result<u32, String> {
     Ok((basis_points.clamp(0.0, 10_000.0)).round() as u32)
 }
 
-fn validate_relative_entry(key: &str, entry: &str) -> Result<(), String> {
+/// Normalise a `.jscpd.json` `path`/`ignore` entry the way jscpd callers spell it: strip
+/// leading `./`, strip trailing `/`, and accept `.` as the tree root. Rejects absolute paths,
+/// backslashes, `..` and malformed globs.
+fn normalise_entry(key: &str, entry: &str) -> Result<String, String> {
     if entry.is_empty() || entry.len() > 256 {
         return Err(format!(".jscpd.json {key} entry must be 1..=256 bytes"));
     }
@@ -274,23 +282,30 @@ fn validate_relative_entry(key: &str, entry: &str) -> Result<(), String> {
             ".jscpd.json {key} entry {entry:?} is not a relative path"
         ));
     }
-    for component in entry.split('/') {
+    let mut normalised = entry.trim_end_matches('/').to_owned();
+    while let Some(stripped) = normalised.strip_prefix("./") {
+        normalised = stripped.to_owned();
+    }
+    if normalised.is_empty() || normalised == "." {
+        return Ok(".".to_owned());
+    }
+    for component in normalised.split('/') {
         if component.is_empty() || component == "." || component == ".." {
             return Err(format!(
                 ".jscpd.json {key} entry {entry:?} escapes the source tree"
             ));
         }
     }
-    if entry
+    if normalised
         .chars()
         .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
-        && compile_glob(entry).is_err()
+        && compile_glob(&normalised).is_err()
     {
         return Err(format!(
             ".jscpd.json {key} entry {entry:?} is a malformed glob"
         ));
     }
-    Ok(())
+    Ok(normalised)
 }
 
 fn has_glob_meta(entry: &str) -> bool {
@@ -300,6 +315,9 @@ fn has_glob_meta(entry: &str) -> bool {
 }
 
 fn expand_entry(entry: &str) -> Vec<String> {
+    if entry == "." {
+        return vec!["**".to_owned()];
+    }
     if has_glob_meta(entry) {
         vec![entry.to_owned()]
     } else {
@@ -649,5 +667,45 @@ mod tests {
                 && entry.source == "repo_config"
                 && entry.matched_files == 2
         }));
+    }
+
+    #[test]
+    fn entries_normalise_jscpd_spellings_and_report_unimplemented_keys() {
+        let dir = temp_dir("normalise");
+        std::fs::write(
+            dir.join(".jscpd.json"),
+            r#"{
+              "path": ["./app", "widget/src/", "."],
+              "ignore": ["./dist/", "**/snapshots/**"],
+              "gitignore": true,
+              "absolute": false,
+              "reporters": ["console"]
+            }"#,
+        )
+        .expect("config");
+        let load = load_config(&dir).expect("valid config");
+        assert!(load.path_patterns.contains(&"app".to_owned()));
+        assert!(load.path_patterns.contains(&"app/**".to_owned()));
+        assert!(load.path_patterns.contains(&"widget/src/**".to_owned()));
+        assert!(load.path_patterns.contains(&"**".to_owned()));
+        assert_eq!(
+            load.ignore_entries,
+            vec!["dist".to_owned(), "**/snapshots/**".to_owned()]
+        );
+        let mut unimplemented = load.report.unimplemented.clone();
+        unimplemented.sort();
+        assert_eq!(
+            unimplemented,
+            vec![
+                "absolute".to_owned(),
+                "gitignore".to_owned(),
+                "reporters".to_owned()
+            ]
+        );
+        let rules = ExclusionRules::build(false, &load.ignore_entries).expect("rules");
+        assert!(rules.is_excluded("dist/build.py"));
+        assert!(rules.is_excluded("a/b/snapshots/x.py"));
+        assert!(!rules.is_excluded("nested/dist/build.py"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

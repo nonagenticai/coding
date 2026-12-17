@@ -393,6 +393,7 @@ const SCHEMAS: &[&str] = &[
     "coding.traceability/1",
     "coding.impact/1",
     "coding.duplication/2",
+    "coding.duplication/3",
 ];
 
 /// Ecosystems with tree-sitter parsing for structure, complexity and duplication.
@@ -505,9 +506,9 @@ const DUPLICATION_THRESHOLDS: &[LimitCapability] = &[
     },
     LimitCapability {
         name: "near_similarity_bp",
-        value: 5_000,
+        value: 6_500,
         unit: "basis_points",
-        description: "Minimum full shingle-set Jaccard similarity for a near cluster (50%).",
+        description: "Minimum full shingle-set Jaccard similarity for a near cluster (65%; at least half the smaller shingle set must be shared).",
     },
 ];
 
