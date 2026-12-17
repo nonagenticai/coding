@@ -24,6 +24,8 @@ describe('project Files workbench routes and contracts', () => {
 		expect(page).toMatch(/FilesViewer/);
 		expect(page).toMatch(/FilesOps/);
 		expect(page).toMatch(/FilesHistory/);
+		expect(page).toMatch(/FilesRevisionDiff/);
+		expect(page).toMatch(/FilesBlob/);
 		expect(page).toMatch(/replaceState/);
 		expect(page).toMatch(/filesUrl/);
 		expect(page).toMatch(/projectPath\(data\.project\.id,\s*'actions'\)/);
@@ -49,9 +51,14 @@ describe('project Files workbench routes and contracts', () => {
 			'/api/workspaces/revisions',
 			'/api/workspaces/checkpoint',
 			'/api/workspaces/restore',
+			'/api/git/diff',
 		]) {
 			expect(api, path).toContain(path);
 		}
+		// Revision-vs-revision comparison goes through the read-only git diff route because
+		// /api/workspaces/diff accepts no revision fields.
+		expect(api).toMatch(/workspaceRevisionDiff/);
+		expect(api).toMatch(/mode/);
 		expect(api).toMatch(/from '\$lib\/api\/client'/);
 		expect(api).toMatch(/apiPost/);
 		expect(stripComments(api)).not.toMatch(/\bfetch\s*\(/);
@@ -73,6 +80,10 @@ describe('project Files workbench routes and contracts', () => {
 		expect(model).toMatch(/op: 'patch'/);
 		expect(model).toMatch(/expected_revision/);
 		expect(model).toMatch(/NO_NEWLINE_MARKER/);
+		expect(model).toMatch(/buildRevisionDiffRequest/);
+		expect(model).toMatch(/buildBlobRequest/);
+		expect(model).toMatch(/buildMkdirOp/);
+		expect(model).toMatch(/op: 'mkdir'/);
 	});
 
 	it('confirms destructive whole-file operations and restore, and keeps workspace-only wording', () => {
@@ -81,6 +92,10 @@ describe('project Files workbench routes and contracts', () => {
 		expect(ops).toMatch(/Confirm move/);
 		expect(ops).toMatch(/Confirm overwrite/);
 		expect(ops).toMatch(/encodeUploadOp/);
+		expect(ops).toMatch(/encodeUploadGzipOp/);
+		expect(ops).toMatch(/buildMkdirOp/);
+		expect(ops).toMatch(/Create directory/);
+		expect(ops).toMatch(/gzip\+base64/);
 		expect(ops).toMatch(/MAX_WORKSPACE_FILE_BYTES/);
 		expect(ops).toMatch(/Exact target:/);
 		expect(ops).toMatch(/nothing is sent to/);
@@ -97,6 +112,25 @@ describe('project Files workbench routes and contracts', () => {
 		expect(history).toMatch(/no revision parameter/);
 	});
 
+	it('documents the revision diff, blob and directory coverage on the page components', () => {
+		const revisionDiff = read('src/lib/projects/files-revision-diff.svelte');
+		expect(revisionDiff).toMatch(/workspaceRevisionDiff/);
+		expect(revisionDiff).toMatch(/mode: 'revisions'|mode “revisions”/);
+		expect(revisionDiff).toMatch(/from_revision/);
+		expect(revisionDiff).toMatch(/to_revision/);
+		expect(revisionDiff).toMatch(/never changes the workspace or writes to GitHub/i);
+		expect(revisionDiff).not.toMatch(/'\/api\/workspaces\/diff'/);
+		expect(revisionDiff).not.toMatch(/workspaceDiff\(/);
+		expect(revisionDiff).toMatch(/workspaces\/diff accepts only|api\/workspaces\/diff.*no revision/s);
+
+		const blob = read('src/lib/projects/files-blob.svelte');
+		expect(blob).toMatch(/workspaceBlob/);
+		expect(blob).toMatch(/workspaceRevisionDiff/);
+		expect(blob).toMatch(/no revision parameter/);
+		expect(blob).toMatch(/describeBlobError/);
+		expect(blob).toMatch(/base64ToBytes/);
+	});
+
 	it('keeps all browser files free of direct fetch() calls', () => {
 		for (const path of [
 			'src/lib/projects/files-model.ts',
@@ -106,6 +140,8 @@ describe('project Files workbench routes and contracts', () => {
 			'src/lib/projects/files-ops.svelte',
 			'src/lib/projects/files-history.svelte',
 			'src/lib/projects/files-diff.svelte',
+			'src/lib/projects/files-revision-diff.svelte',
+			'src/lib/projects/files-blob.svelte',
 		]) {
 			expect(existsSync(path), path).toBe(true);
 			expect(stripComments(read(path)), path).not.toMatch(/\bfetch\s*\(/);

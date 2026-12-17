@@ -8,18 +8,22 @@
 		MAX_WORKSPACE_FILE_BYTES,
 		buildCopyOp,
 		buildDeleteOp,
+		buildMkdirOp,
 		buildMoveOp,
 		buildWriteTextOp,
 		descendantCount,
+		encodeUploadGzipOp,
 		encodeUploadOp,
+		findBlockingFileAncestor,
 		isProbablyBinary,
 		pathKind,
 		validateWorkspacePath,
 		type EditOp,
 		type TreeEntry,
+		type UploadEncoding,
 	} from './files-model';
 
-	type OpMode = 'write' | 'upload' | 'copy' | 'move' | 'delete';
+	type OpMode = 'write' | 'upload' | 'mkdir' | 'copy' | 'move' | 'delete';
 
 	interface ConfirmRequest {
 		op: EditOp;
@@ -46,13 +50,18 @@
 	let mode = $state<OpMode>('write');
 	let writePath = $state('');
 	let writeText = $state('');
+	let writeExec = $state(false);
 	let uploadPath = $state('');
 	let uploadPickedName = $state<string | null>(null);
 	let uploadInfo = $state<{ name: string; size: number; binary: boolean } | null>(null);
 	let uploadReadError = $state<string | null>(null);
 	let uploadInput = $state<HTMLInputElement | null>(null);
 	let uploadBytes: Uint8Array | null = null;
+	let uploadEncoding = $state<UploadEncoding>('auto');
+	let uploadExec = $state(false);
+	let compressing = $state(false);
 	let uploadToken = 0;
+	let dirPath = $state('');
 	let copyFrom = $state('');
 	let copyTo = $state('');
 	let moveFrom = $state('');
@@ -68,13 +77,18 @@
 			void id;
 			writePath = '';
 			writeText = '';
+			writeExec = false;
 			uploadPath = '';
 			uploadPickedName = null;
 			uploadInfo = null;
 			uploadBytes = null;
 			uploadReadError = null;
+			uploadEncoding = 'auto';
+			uploadExec = false;
+			compressing = false;
 			uploadToken += 1;
 			if (uploadInput) uploadInput.value = '';
+			dirPath = '';
 			copyFrom = '';
 			copyTo = '';
 			moveFrom = '';
@@ -119,8 +133,13 @@
 		if (kind === 'write') {
 			writePath = '';
 			writeText = '';
+			writeExec = false;
 		} else if (kind === 'upload') {
 			resetUpload();
+			uploadEncoding = 'auto';
+			uploadExec = false;
+		} else if (kind === 'mkdir') {
+			dirPath = '';
 		} else if (kind === 'copy') {
 			copyTo = '';
 		} else if (kind === 'move') {
@@ -151,7 +170,7 @@
 
 	// ── Write ──
 	const wp = $derived(writePath.trim());
-	const writeBuild = $derived(buildWriteTextOp(wp, writeText));
+	const writeBuild = $derived(buildWriteTextOp(wp, writeText, writeExec));
 	const writeKind = $derived(wp ? pathKind(entries, wp) : 'missing');
 	const writeProblem = $derived.by(() => {
 		if (!workspaceId) return 'Select a repository first.';
@@ -216,6 +235,7 @@
 	const uploadProblem = $derived.by(() => {
 		if (!workspaceId) return 'Select a repository first.';
 		if (pending) return 'Applying…';
+		if (compressing) return 'Compressing…';
 		if (uploadReadError) return uploadReadError;
 		if (!uploadPickedName) return 'Choose a file to upload.';
 		if (!uploadInfo) return 'Reading the selected file…';
@@ -224,15 +244,37 @@
 		return null;
 	});
 
+	const uploadEncodingLabel = $derived.by(() => {
+		if (uploadEncoding === 'gzip+base64') return 'gzip+base64';
+		if (uploadEncoding === 'base64') return 'base64 bytes';
+		return uploadInfo?.binary ? 'base64 bytes' : 'UTF-8 text';
+	});
+
 	async function uploadSubmit() {
 		if (uploadProblem || !uploadInfo || !uploadBytes) return;
-		const built = encodeUploadOp(up, uploadBytes);
+		formError = null;
+		let built;
+		if (uploadEncoding === 'gzip+base64') {
+			compressing = true;
+			try {
+				built = await encodeUploadGzipOp(up, uploadBytes, {
+					executable: uploadExec || undefined,
+				});
+			} finally {
+				compressing = false;
+			}
+		} else {
+			built = encodeUploadOp(up, uploadBytes, {
+				encoding: uploadEncoding === 'base64' ? 'base64' : 'auto',
+				executable: uploadExec || undefined,
+			});
+		}
 		if (!built.ok || !built.op) {
 			formError = built.errors.join(' ');
 			return;
 		}
 		const op = built.op;
-		const message = `Uploaded ${uploadInfo.name} to ${up} as ${built.binary ? 'base64 bytes' : 'UTF-8 text'}`;
+		const message = `Uploaded ${uploadInfo.name} to ${up} as ${uploadEncodingLabel}`;
 		if (uploadKind === 'file') {
 			askConfirm({
 				op,
@@ -244,7 +286,36 @@
 			return;
 		}
 		const ok = await submit([op], message);
-		if (ok) resetUpload();
+		if (ok) {
+			resetUpload();
+			uploadEncoding = 'auto';
+			uploadExec = false;
+		}
+	}
+
+	// ── Create directory ──
+	const dir = $derived(dirPath.trim());
+	const dirBuild = $derived(buildMkdirOp(dir));
+	const dirKind = $derived(dir ? pathKind(entries, dir) : 'missing');
+	const dirAncestor = $derived(dir ? findBlockingFileAncestor(entries, dir) : null);
+	const mkdirProblem = $derived.by(() => {
+		if (!workspaceId) return 'Select a repository first.';
+		if (pending) return 'Applying…';
+		if (compressing) return 'Compressing…';
+		if (dir.length === 0) return 'Enter a directory path.';
+		if (dirBuild.errors.length > 0) return dirBuild.errors[0] ?? 'Enter a valid directory path.';
+		if (dirKind === 'file') return `A file already exists at ${dir}.`;
+		if (dirKind === 'dir') return `Directory ${dir} already exists; directories are implicit in file paths.`;
+		if (dirAncestor) return `Ancestor ${dirAncestor} is a file; a directory cannot live beneath a file.`;
+		return null;
+	});
+
+	async function mkdirSubmit() {
+		const op = dirBuild.op;
+		if (mkdirProblem || !op) return;
+		const message = `Validated directory path ${dir} (stored implicitly when a file is written beneath it)`;
+		const ok = await submit([op], message);
+		if (ok) afterSuccess('mkdir');
 	}
 
 	// ── Copy ──
@@ -376,6 +447,15 @@
 			<button
 				type="button"
 				class="tab"
+				class:on={mode === 'mkdir'}
+				aria-pressed={mode === 'mkdir'}
+				onclick={() => switchMode('mkdir')}
+			>
+				Create directory
+			</button>
+			<button
+				type="button"
+				class="tab"
 				class:on={mode === 'copy'}
 				aria-pressed={mode === 'copy'}
 				onclick={() => switchMode('copy')}
@@ -428,6 +508,9 @@
 						bind:value={writeText}
 						spellcheck="false"></textarea>
 				</div>
+				<label class="check">
+					<input type="checkbox" bind:checked={writeExec} /> Mark file executable (mode 100755)
+				</label>
 				<p class="note">
 					Exact target: <code class="mono">{wp || '(no path yet)'}</code>
 					{#if writeKind === 'file'}
@@ -472,11 +555,21 @@
 				{#if uploadReadError}
 					<Callout kind="err" title="Upload problem">{uploadReadError}</Callout>
 				{/if}
+				<div class="field">
+					<label for="ops-upload-encoding">Encoding</label>
+					<select id="ops-upload-encoding" class="input" bind:value={uploadEncoding}>
+						<option value="auto">Auto (UTF-8 text when valid, else base64)</option>
+						<option value="base64">base64 (raw bytes)</option>
+						<option value="gzip+base64">gzip+base64 (compressed, as job result files use)</option>
+					</select>
+				</div>
+				<label class="check">
+					<input type="checkbox" bind:checked={uploadExec} /> Mark file executable (mode 100755)
+				</label>
 				{#if uploadInfo}
 					<p class="note">
-						Selected <strong>{uploadInfo.name}</strong> ({formatBytes(uploadInfo.size)}) — will be stored as {uploadInfo.binary
-							? 'base64 binary data'
-							: 'UTF-8 text'}.
+						Selected <strong>{uploadInfo.name}</strong> ({formatBytes(uploadInfo.size)}) — will be stored as
+						{uploadEncodingLabel}.
 					</p>
 				{/if}
 				<p class="note">
@@ -492,7 +585,38 @@
 				</p>
 				<div class="row">
 					<ActionButton primary disabledReason={uploadProblem} onclick={() => void uploadSubmit()}>
-						{pending ? 'Applying…' : uploadKind === 'file' ? 'Overwrite file…' : 'Upload file'}
+						{compressing
+							? 'Compressing…'
+							: pending
+								? 'Applying…'
+								: uploadKind === 'file'
+									? 'Overwrite file…'
+									: 'Upload file'}
+					</ActionButton>
+				</div>
+			</div>
+		{:else if mode === 'mkdir'}
+			<div class="stack op-panel">
+				<div class="field">
+					<label for="ops-mkdir-path">Directory path</label>
+					<input
+						id="ops-mkdir-path"
+						class="input"
+						bind:value={dirPath}
+						placeholder="e.g. src/components"
+						spellcheck="false"
+						autocomplete="off"
+					/>
+				</div>
+				<p class="note">
+					Directories in a workspace are implicit in file paths, so <code class="mono">mkdir</code> creates no
+					entry of its own: the service validates the path and refuses a path that is an existing file or
+					beneath one. After it succeeds, write or upload a file beneath the directory. Exact target:
+					<code class="mono">{dir || '(no path yet)'}</code>
+				</p>
+				<div class="row">
+					<ActionButton primary disabledReason={mkdirProblem} onclick={() => void mkdirSubmit()}>
+						{pending ? 'Applying…' : 'Create directory…'}
 					</ActionButton>
 				</div>
 			</div>
@@ -620,6 +744,13 @@
 	.op-panel {
 		border-top: 1px solid var(--line-2);
 		padding-top: 12px;
+	}
+	.check {
+		display: inline-flex;
+		gap: 6px;
+		align-items: center;
+		font-size: 12.5px;
+		color: var(--muted);
 	}
 	.file-text {
 		min-height: 150px;

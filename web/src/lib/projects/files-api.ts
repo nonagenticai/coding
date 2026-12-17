@@ -22,6 +22,8 @@ import {
 	type ReadResponse,
 	type RestoreWorkspaceRequest,
 	type RestoreWorkspaceResponse,
+	type RevisionDiffRequest,
+	type RevisionDiffResponse,
 	type RevisionsRequest,
 	type SearchRequest,
 	type SearchResponse,
@@ -69,6 +71,15 @@ export function workspaceApply(request: ApplyRequest): Promise<ApplyResponse> {
 
 export function workspaceDiff(request: DiffRequest): Promise<DiffSummary> {
 	return apiPost<DiffSummary>('/api/workspaces/diff', request);
+}
+
+/**
+ * Compare two recorded workspace revisions. `POST /api/workspaces/diff` accepts no revision
+ * fields (`id` and `paths` only), so revision-vs-revision comparison uses the read-only
+ * `POST /api/git/diff` route with `mode: "revisions"`. It never commits, pushes or writes.
+ */
+export function workspaceRevisionDiff(request: RevisionDiffRequest): Promise<RevisionDiffResponse> {
+	return apiPost<RevisionDiffResponse>('/api/git/diff', request);
 }
 
 export function workspaceRevisions(request: RevisionsRequest): Promise<WorkspaceRevisionsPage> {

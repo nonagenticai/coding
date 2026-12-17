@@ -13,6 +13,8 @@
 	import FilesViewer from '$lib/projects/files-viewer.svelte';
 	import FilesOps from '$lib/projects/files-ops.svelte';
 	import FilesHistory from '$lib/projects/files-history.svelte';
+	import FilesRevisionDiff from '$lib/projects/files-revision-diff.svelte';
+	import FilesBlob from '$lib/projects/files-blob.svelte';
 	import {
 		loadWorkspaceTree,
 		workspaceApply,
@@ -371,6 +373,14 @@
 		currentRevision={revision}
 		refreshKey={revision ?? 0}
 		{onRestored}
+	/>
+	<FilesRevisionDiff {workspaceId} currentRevision={revision} refreshKey={revision ?? 0} />
+	<FilesBlob
+		{workspaceId}
+		{entries}
+		currentPath={selectedPath}
+		currentRevision={revision}
+		refreshKey={revision ?? 0}
 	/>
 {/if}
 

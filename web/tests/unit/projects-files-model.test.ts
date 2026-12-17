@@ -3,34 +3,49 @@ import { ApiError } from '../../src/lib/api/errors';
 import type { ProjectRepo } from '../../src/lib/api/types';
 import {
 	MAX_WORKSPACE_FILE_BYTES,
+	base64ToBytes,
 	buildApplyRequest,
+	buildBlobRequest,
 	buildCheckpointRequest,
 	buildCopyOp,
 	buildDeleteOp,
 	buildDiffRequest,
+	buildMkdirOp,
 	buildMoveOp,
 	buildRestoreRequest,
+	buildRevisionDiffRequest,
 	buildRevisionsRequest,
 	buildSearchRequest,
 	buildSelectionEdit,
 	buildTreeRequest,
 	buildWriteBase64Op,
+	buildWriteGzipBase64Op,
 	buildWriteTextOp,
 	bytesToBase64,
+	concatBytes,
 	countOccurrences,
+	defaultRevisionPair,
 	descendantCount,
 	describeApplyError,
+	describeBlobBytes,
+	describeBlobError,
+	describeRevisionDiffError,
 	diffLineArrays,
+	diffPathStatus,
+	encodeUploadGzipOp,
 	encodeUploadOp,
 	filesUrl,
 	filterTreeEntries,
+	findBlockingFileAncestor,
 	isProbablyBinary,
 	joinTextLines,
 	lineRangeSegment,
+	parseNonNegativeInt,
 	pathKind,
 	replaceLineRange,
 	replacementSegment,
 	selectInitialWorkspace,
+	splitPathList,
 	splitTextLines,
 	treeRows,
 	unifiedDiffFromTexts,
@@ -38,6 +53,7 @@ import {
 	validateLineRange,
 	validateWorkspacePath,
 	type TreeEntry,
+	type WorkspaceRevision,
 } from '../../src/lib/projects/files-model';
 
 const entry = (path: string, overrides: Partial<TreeEntry> = {}): TreeEntry => ({
@@ -623,5 +639,270 @@ describe('deep-link URLs, workspace selection and apply errors', () => {
 		const thrown = describeApplyError(new Error('network down'), null);
 		expect(thrown.message).toBe('network down');
 		expect(describeApplyError('weird', null).message).toContain('Could not apply');
+	});
+});
+
+describe('revision comparison, blob and directory op support', () => {
+	const rev = (revision: number, label?: string): WorkspaceRevision => ({
+		revision,
+		label,
+		cause: revision === 0 ? 'base' : 'apply',
+		files: 1,
+		bytes: 10,
+		created_at: '2026-12-01T00:00:00Z',
+	});
+
+	it('parses non-negative integers and splits exact path filters', () => {
+		expect(parseNonNegativeInt('0')).toBe(0);
+		expect(parseNonNegativeInt(' 12 ')).toBe(12);
+		expect(parseNonNegativeInt(7)).toBe(7);
+		for (const bad of ['', '   ', '-1', '1.5', 'abc', '1e3', null, undefined, Number.NaN, -2]) {
+			expect(parseNonNegativeInt(bad), String(bad)).toBeNull();
+		}
+		expect(splitPathList('a.ts, b.ts\n\n c.ts ,')).toEqual(['a.ts', 'b.ts', 'c.ts']);
+		expect(splitPathList('   ')).toEqual([]);
+	});
+
+	it('builds the POST /api/git/diff revisions request with exact fields', () => {
+		expect(buildRevisionDiffRequest('ws-1', 2, 5)).toEqual({
+			ok: true,
+			errors: [],
+			request: {
+				workspace_id: 'ws-1',
+				mode: 'revisions',
+				from_revision: 2,
+				to_revision: 5,
+			},
+		});
+		expect(buildRevisionDiffRequest('ws-1', '0', ' 3 ', ['src/a.ts', 'src/a.ts'])).toEqual({
+			ok: true,
+			errors: [],
+			request: {
+				workspace_id: 'ws-1',
+				mode: 'revisions',
+				from_revision: 0,
+				to_revision: 3,
+				paths: ['src/a.ts'],
+			},
+		});
+		const bad = buildRevisionDiffRequest('', 'x', -1, ['../escape']);
+		expect(bad.ok).toBe(false);
+		expect(bad.request).toBeNull();
+		expect(bad.errors.join(' ')).toContain('workspace');
+		expect(bad.errors.join(' ')).toContain('from side');
+		expect(bad.errors.join(' ')).toContain('to side');
+		expect(bad.errors.join(' ')).toContain('Path filter');
+	});
+
+	it('defaults the comparison pair to the previous revision against current', () => {
+		const revisions = [rev(0), rev(2, 'before refactor'), rev(5)];
+		expect(defaultRevisionPair(revisions, 5)).toEqual({ from: 2, to: 5 });
+		expect(defaultRevisionPair(revisions, 2)).toEqual({ from: 0, to: 2 });
+		expect(defaultRevisionPair(revisions, 9)).toEqual({ from: 5, to: 9 });
+		expect(defaultRevisionPair(revisions, 0)).toEqual({ from: 0, to: 0 });
+		expect(defaultRevisionPair(revisions, null)).toEqual({ from: 2, to: 5 });
+		expect(defaultRevisionPair([], 0)).toEqual({ from: 0, to: 0 });
+	});
+
+	it('builds blob requests and validates path, offset and chunk length', () => {
+		expect(buildBlobRequest('ws-1', 'assets/logo.png')).toEqual({
+			ok: true,
+			errors: [],
+			request: { id: 'ws-1', path: 'assets/logo.png' },
+		});
+		expect(buildBlobRequest('ws-1', 'a.bin', { offset: '512', length: 1024 })).toEqual({
+			ok: true,
+			errors: [],
+			request: { id: 'ws-1', path: 'a.bin', offset: 512, length: 1024 },
+		});
+		expect(buildBlobRequest('ws-1', 'a.bin', { offset: 0, length: '' }).request).toEqual({
+			id: 'ws-1',
+			path: 'a.bin',
+			offset: 0,
+		});
+		const bad = buildBlobRequest('ws-1', '../x', { offset: '-1', length: '0' });
+		expect(bad.ok).toBe(false);
+		expect(bad.request).toBeNull();
+		expect(bad.errors.join(' ')).toContain('Path');
+		expect(bad.errors.join(' ')).toContain('Offset');
+		expect(bad.errors.join(' ')).toContain('Chunk length');
+		const tooLong = buildBlobRequest('ws-1', 'a.bin', { length: MAX_WORKSPACE_FILE_BYTES + 1 });
+		expect(tooLong.ok).toBe(false);
+		expect(tooLong.errors[0]).toContain('at most');
+		expect(buildBlobRequest('', 'a.bin').ok).toBe(false);
+	});
+
+	it('builds mkdir, gzip+base64, executable and ancestor checks', () => {
+		expect(buildMkdirOp('src/new')).toEqual({
+			ok: true,
+			errors: [],
+			op: { op: 'mkdir', path: 'src/new' },
+		});
+		expect(buildMkdirOp('../x').ok).toBe(false);
+		expect(buildWriteTextOp('run.sh', '#!/bin/sh\n', true).op).toEqual({
+			op: 'write',
+			path: 'run.sh',
+			text: '#!/bin/sh\n',
+			executable: true,
+		});
+		expect(buildWriteTextOp('run.sh', '#!/bin/sh\n', false).op).toEqual({
+			op: 'write',
+			path: 'run.sh',
+			text: '#!/bin/sh\n',
+		});
+		expect(buildWriteGzipBase64Op('data.bin', 'H4sI', true)).toEqual({
+			ok: true,
+			errors: [],
+			op: {
+				op: 'write',
+				path: 'data.bin',
+				base64: 'H4sI',
+				encoding: 'gzip+base64',
+				executable: true,
+			},
+		});
+		const tree: TreeEntry[] = [entry('src/a.ts'), entry('docs/readme.md')];
+		expect(findBlockingFileAncestor(tree, 'src/a.ts/sub')).toBe('src/a.ts');
+		expect(findBlockingFileAncestor(tree, 'src/b/c.ts')).toBeNull();
+		expect(findBlockingFileAncestor(tree, 'src')).toBeNull();
+	});
+
+	it('encodes base64 uploads, executable bits and gzip+base64 payloads', async () => {
+		const textBytes = new TextEncoder().encode('hi\n');
+		expect(encodeUploadOp('a.txt', textBytes, { encoding: 'base64' }).op).toEqual({
+			op: 'write',
+			path: 'a.txt',
+			base64: 'aGkK',
+		});
+		expect(encodeUploadOp('a.txt', textBytes, { encoding: 'base64', executable: true }).op).toEqual({
+			op: 'write',
+			path: 'a.txt',
+			base64: 'aGkK',
+			executable: true,
+		});
+		expect(encodeUploadOp('a.txt', textBytes, { encoding: 'auto' }).encoding).toBe('utf-8');
+		expect(encodeUploadOp('a.bin', new Uint8Array([0, 1])).encoding).toBe('base64');
+
+		const gzip = await encodeUploadGzipOp('a.txt', textBytes, { executable: true });
+		if (typeof globalThis.CompressionStream !== 'function') {
+			expect(gzip.ok).toBe(false);
+			expect(gzip.errors[0]).toContain('CompressionStream');
+		} else {
+			expect(gzip.ok).toBe(true);
+			expect(gzip.encoding).toBe('gzip+base64');
+			if (gzip.op?.op === 'write') {
+				expect(gzip.op.encoding).toBe('gzip+base64');
+				expect(gzip.op.executable).toBe(true);
+				const compressed = base64ToBytes(gzip.op.base64 ?? '');
+				expect(compressed?.[0]).toBe(0x1f);
+				expect(compressed?.[1]).toBe(0x8b);
+			}
+		}
+		const tooBig = await encodeUploadGzipOp('big.bin', new Uint8Array(MAX_WORKSPACE_FILE_BYTES + 1));
+		expect(tooBig.ok).toBe(false);
+		expect(tooBig.errors[0]).toContain('single-file cap');
+		expect((await encodeUploadGzipOp('/bad', textBytes)).ok).toBe(false);
+	});
+
+	it('decodes base64 strictly like the backend', () => {
+		for (const bytes of [
+			new Uint8Array([]),
+			new Uint8Array([104, 105]),
+			new Uint8Array([0, 1, 2, 3]),
+			new Uint8Array([255, 254, 253, 252, 251]),
+		]) {
+			expect(base64ToBytes(bytesToBase64(bytes))).toEqual(bytes);
+		}
+		expect(base64ToBytes('')).toEqual(new Uint8Array(0));
+		expect(base64ToBytes('aGk=')).toEqual(new Uint8Array([104, 105]));
+		expect(base64ToBytes('AAECAw==')).toEqual(new Uint8Array([0, 1, 2, 3]));
+		for (const bad of ['aGk', 'aGk=x', 'a=lk', '!!!!', 'A===', 'AA=A']) {
+			expect(base64ToBytes(bad), bad).toBeNull();
+		}
+	});
+
+	it('concatenates bytes and previews blob text, binary and empty payloads', () => {
+		expect(concatBytes([new Uint8Array([1, 2]), new Uint8Array([3])])).toEqual(new Uint8Array([1, 2, 3]));
+		expect(concatBytes([])).toEqual(new Uint8Array(0));
+
+		expect(describeBlobBytes(new Uint8Array(0))).toEqual({
+			kind: 'empty',
+			text: '',
+			hex: '',
+			bytes: 0,
+			previewTruncated: false,
+		});
+		const text = describeBlobBytes(new TextEncoder().encode('hello\nworld\n'));
+		expect(text.kind).toBe('text');
+		expect(text.text).toBe('hello\nworld\n');
+		expect(text.hex).toBe('');
+		expect(text.previewTruncated).toBe(false);
+
+		const binary = describeBlobBytes(new Uint8Array([0, 1, 255]));
+		expect(binary.kind).toBe('binary');
+		expect(binary.hex).toBe('00 01 ff');
+		expect(binary.text).toBe('');
+		expect(binary.previewTruncated).toBe(false);
+
+		const textTruncated = describeBlobBytes(new TextEncoder().encode('abcdefghij'), {
+			maxTextChars: 4,
+		});
+		expect(textTruncated.kind).toBe('text');
+		expect(textTruncated.text).toContain('abcd');
+		expect(textTruncated.text).toContain('preview truncated');
+		expect(textTruncated.previewTruncated).toBe(true);
+
+		const hexTruncated = describeBlobBytes(new Uint8Array([0, 1, 2, 3, 4]), { maxHexBytes: 2 });
+		expect(hexTruncated.hex).toBe('00 01 …');
+		expect(hexTruncated.previewTruncated).toBe(true);
+	});
+
+	it('classifies a path against a revision diff summary', () => {
+		const summary = { added: ['new.ts'], modified: ['a.ts'], removed: ['old.ts'] };
+		expect(diffPathStatus(summary, 'new.ts')).toBe('added');
+		expect(diffPathStatus(summary, 'a.ts')).toBe('modified');
+		expect(diffPathStatus(summary, 'old.ts')).toBe('removed');
+		expect(diffPathStatus(summary, 'unchanged.ts')).toBe('unchanged');
+	});
+
+	it('describes path, limit, blob and revision diff errors clearly', () => {
+		const path = describeApplyError(new ApiError(400, 'path_invalid', 'bad path'), 5);
+		expect(path.message).toContain('Path rejected');
+		const protectedPath = describeApplyError(new ApiError(409, 'path_protected', 'read-only root'), 5);
+		expect(protectedPath.message).toContain('read-only');
+		const tooLarge = describeApplyError(new ApiError(413, 'workspace_too_large', 'over cap'), 5);
+		expect(tooLarge.message).toContain('Too large');
+		expect(tooLarge.message).toContain('Nothing was applied');
+		const invalid = describeApplyError(new ApiError(400, 'workspace_invalid', 'bad gzip'), 5);
+		expect(invalid.message).toContain('Request rejected');
+		expect(invalid.message).toContain('bad gzip');
+		expect(describeApplyError(new ApiError(404, 'file_not_found', 'gone'), 5).message).toContain(
+			'File not found',
+		);
+		expect(describeApplyError(new ApiError(404, 'workspace_not_found', 'no ws'), 5).message).toContain(
+			'Workspace not found',
+		);
+
+		expect(describeBlobError(new ApiError(404, 'file_not_found', 'missing')).toString()).toContain(
+			'File not found',
+		);
+		expect(describeBlobError(new ApiError(400, 'workspace_invalid', 'bad offset'))).toContain('chunk length');
+		expect(describeBlobError(new ApiError(400, 'path_invalid', 'bad'))).toContain('Path rejected');
+		expect(describeBlobError(new Error('network down'))).toBe('network down');
+		expect(describeBlobError('weird')).toContain('Could not read the blob');
+
+		const missingRevision = describeRevisionDiffError(
+			new ApiError(404, 'revision_not_found', 'workspace ws has no revision 9'),
+		);
+		expect(missingRevision).toContain('Revision not found');
+		expect(missingRevision).toContain('revision 0');
+		expect(describeRevisionDiffError(new ApiError(400, 'git_invalid', 'bad mode'))).toContain(
+			'Comparison rejected',
+		);
+		expect(describeRevisionDiffError(new ApiError(400, 'path_invalid', 'bad path'))).toContain(
+			'Path filter rejected',
+		);
+		expect(describeRevisionDiffError(new Error('timeout'))).toBe('timeout');
+		expect(describeRevisionDiffError(123)).toContain('Could not compare');
 	});
 });

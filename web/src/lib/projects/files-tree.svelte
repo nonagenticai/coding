@@ -37,6 +37,8 @@
 	let pathFilter = $state('');
 	let pattern = $state('');
 	let regex = $state(false);
+	let caseSensitive = $state(true);
+	let pathPrefix = $state('');
 	let searchLoading = $state(false);
 	let searchError = $state<string | null>(null);
 	let searchResult = $state<SearchResponse | null>(null);
@@ -51,6 +53,8 @@
 			pathFilter = '';
 			pattern = '';
 			regex = false;
+			caseSensitive = true;
+			pathPrefix = '';
 			searchError = null;
 			searchResult = null;
 			searchLoading = false;
@@ -86,7 +90,13 @@
 		searchLoading = true;
 		searchError = null;
 		try {
-			const response = await workspaceSearch(buildSearchRequest(workspaceId, pattern, { regex }));
+			const response = await workspaceSearch(
+				buildSearchRequest(workspaceId, pattern, {
+					regex,
+					caseSensitive,
+					pathPrefix: pathPrefix.trim() || undefined,
+				}),
+			);
 			if (token !== searchToken) return;
 			searchResult = response;
 		} catch (err) {
@@ -153,11 +163,28 @@
 					</button>
 				</div>
 			</div>
-			<label class="check">
-				<input type="checkbox" bind:checked={regex} /> Treat as regular expression
-			</label>
+			<div class="field">
+				<label for="files-search-prefix">Path prefix (optional)</label>
+				<input
+					id="files-search-prefix"
+					class="input"
+					bind:value={pathPrefix}
+					placeholder="e.g. src/lib"
+					spellcheck="false"
+					autocomplete="off"
+				/>
+			</div>
+			<div class="row search-options">
+				<label class="check">
+					<input type="checkbox" bind:checked={regex} /> Treat as regular expression
+				</label>
+				<label class="check">
+					<input type="checkbox" bind:checked={caseSensitive} /> Case sensitive
+				</label>
+			</div>
 			<p class="note">
-				Search runs on the service over the workspace's text files (POST /api/workspaces/search).
+				Search runs on the service over the workspace's text files (POST /api/workspaces/search); binary and
+				symlink entries are skipped, and the response reports files searched and truncation.
 			</p>
 		</form>
 
@@ -259,6 +286,10 @@
 	.search-row .input {
 		flex: 1;
 		min-width: 0;
+	}
+	.search-options {
+		gap: 12px;
+		flex-wrap: wrap;
 	}
 	.check {
 		display: inline-flex;

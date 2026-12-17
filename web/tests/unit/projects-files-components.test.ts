@@ -231,3 +231,86 @@ describe('FilesOps confirmations', () => {
 		);
 	});
 });
+
+describe('FilesOps directory and executable support', () => {
+	it('creates a directory through the mkdir tab and refuses existing directories', async () => {
+		const onApply = vi.fn(async () => true);
+		render(FilesOps, {
+			workspaceId: 'ws-1',
+			entries,
+			currentPath: null,
+			pending: false,
+			onApply,
+		});
+		await tick();
+		await fireEvent.click(screen.getByRole('button', { name: 'Create directory' }));
+		await tick();
+		const input = screen.getByLabelText('Directory path') as HTMLInputElement;
+
+		await fireEvent.input(input, { target: { value: 'src' } });
+		await tick();
+		expect(document.body.textContent ?? '').toContain('already exists');
+
+		await fireEvent.input(input, { target: { value: 'src/a.ts/sub' } });
+		await tick();
+		expect(document.body.textContent ?? '').toContain('Ancestor src/a.ts is a file');
+
+		await fireEvent.input(input, { target: { value: 'src/newdir' } });
+		await tick();
+		await fireEvent.click(screen.getByRole('button', { name: 'Create directory…' }));
+		await tick();
+		expect(onApply).toHaveBeenCalledTimes(1);
+		expect(onApply.mock.calls[0]).toEqual([
+			[{ op: 'mkdir', path: 'src/newdir' }],
+			'Validated directory path src/newdir (stored implicitly when a file is written beneath it)',
+		]);
+	});
+
+	it('marks a written text file executable when the checkbox is checked', async () => {
+		const onApply = vi.fn(async () => true);
+		render(FilesOps, {
+			workspaceId: 'ws-1',
+			entries,
+			currentPath: null,
+			pending: false,
+			onApply,
+		});
+		await tick();
+		const pathInput = screen.getByLabelText('Target path') as HTMLInputElement;
+		await fireEvent.input(pathInput, { target: { value: 'scripts/run.sh' } });
+		const textArea = screen.getByLabelText('File text (UTF-8, written as-is)') as HTMLTextAreaElement;
+		await fireEvent.input(textArea, { target: { value: '#!/bin/sh\necho hi\n' } });
+		const exec = screen.getByLabelText('Mark file executable (mode 100755)') as HTMLInputElement;
+		await fireEvent.click(exec);
+		await tick();
+		await fireEvent.click(screen.getByRole('button', { name: 'Write file' }));
+		await tick();
+		expect(onApply).toHaveBeenCalledWith(
+			[
+				{
+					op: 'write',
+					path: 'scripts/run.sh',
+					text: '#!/bin/sh\necho hi\n',
+					executable: true,
+				},
+			],
+			'Wrote scripts/run.sh',
+		);
+	});
+
+	it('offers upload encoding choices including gzip+base64', async () => {
+		render(FilesOps, {
+			workspaceId: 'ws-1',
+			entries,
+			currentPath: null,
+			pending: false,
+			onApply: vi.fn(async () => true),
+		});
+		await tick();
+		await fireEvent.click(screen.getByRole('button', { name: 'Upload file' }));
+		await tick();
+		const select = screen.getByLabelText('Encoding') as HTMLSelectElement;
+		expect([...select.options].map((option) => option.value)).toEqual(['auto', 'base64', 'gzip+base64']);
+		expect(document.body.textContent ?? '').toContain('gzip+base64');
+	});
+});

@@ -204,6 +204,34 @@ export interface DiffSummary {
 	truncated: boolean;
 }
 
+/**
+ * `POST /api/git/diff` request (src/git/state.rs `GitDiffRequest`). This is the route that
+ * compares two recorded workspace revisions: `mode: "revisions"` with `from_revision` and
+ * `to_revision`. (`POST /api/workspaces/diff` only takes `id` and `paths` and always compares the
+ * current tree with the creation snapshot, revision 0.)
+ */
+export interface RevisionDiffRequest {
+	workspace_id: string;
+	branch?: string;
+	mode?: 'working' | 'base' | 'revisions';
+	from_revision?: number;
+	to_revision?: number;
+	paths?: string[];
+}
+
+export interface RevisionDiffResponse {
+	workspace_id: string;
+	branch: string;
+	mode: string;
+	from_revision: number | null;
+	to_revision: number | null;
+	head_commit?: Record<string, unknown> | null;
+	base_repo?: string | null;
+	base_ref?: string | null;
+	base_commit?: string | null;
+	summary: DiffSummary;
+}
+
 export interface WorkspaceRevision {
 	revision: number;
 	label?: string;
@@ -421,6 +449,120 @@ export function buildRestoreRequest(
 	return { ok: true, errors: [], request };
 }
 
+/** Parse a whole non-negative number (revision, offset, length); blank or malformed -> null. */
+export function parseNonNegativeInt(raw: string | number | null | undefined): number | null {
+	if (raw === null || raw === undefined) return null;
+	if (typeof raw === 'number') {
+		return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+	}
+	const trimmed = raw.trim();
+	if (!/^\d+$/.test(trimmed)) return null;
+	const value = Number(trimmed);
+	return Number.isSafeInteger(value) ? value : null;
+}
+
+/** Split a comma/newline-separated exact-path filter into trimmed, non-empty paths. */
+export function splitPathList(raw: string): string[] {
+	return raw
+		.split(/[\n,]+/)
+		.map((entry) => entry.trim())
+		.filter((entry) => entry.length > 0);
+}
+
+export interface RevisionPair {
+	from: number;
+	to: number;
+}
+
+/** Default comparison pair: the revision before `currentRevision` (or 0) against current. */
+export function defaultRevisionPair(
+	revisions: readonly WorkspaceRevision[],
+	currentRevision: number | null,
+): RevisionPair {
+	const sorted = revisions.map((entry) => entry.revision).sort((a, b) => a - b);
+	const to =
+		currentRevision !== null && currentRevision >= 0 ? currentRevision : (sorted[sorted.length - 1] ?? 0);
+	const lower = sorted.filter((revision) => revision < to);
+	const from = lower.length > 0 ? (lower[lower.length - 1] ?? 0) : 0;
+	return { from, to };
+}
+
+/**
+ * Build the `POST /api/git/diff` request for revision-vs-revision comparison. The exact request
+ * struct (`GitDiffRequest`) has `deny_unknown_fields`, uses `workspace_id` (not `id`) and selects
+ * revision mode with `mode: "revisions"`, `from_revision` and `to_revision`.
+ */
+export function buildRevisionDiffRequest(
+	id: string,
+	fromRaw: string | number | null | undefined,
+	toRaw: string | number | null | undefined,
+	paths: readonly string[] = [],
+): RequestBuild<RevisionDiffRequest> {
+	const errors: string[] = [];
+	if (!id) errors.push('A workspace is required to compare revisions.');
+	const from = parseNonNegativeInt(fromRaw);
+	const to = parseNonNegativeInt(toRaw);
+	if (from === null) errors.push('Enter a non-negative whole revision for the from side.');
+	if (to === null) errors.push('Enter a non-negative whole revision for the to side.');
+	const cleanPaths: string[] = [];
+	for (const raw of paths) {
+		const path = raw.trim();
+		if (!path) continue;
+		const pathError = validateWorkspacePath(path);
+		if (pathError) errors.push(`Path filter ${path}: ${pathError}`);
+		else if (!cleanPaths.includes(path)) cleanPaths.push(path);
+	}
+	if (errors.length > 0 || from === null || to === null) {
+		return { ok: false, errors, request: null };
+	}
+	const request: RevisionDiffRequest = {
+		workspace_id: id,
+		mode: 'revisions',
+		from_revision: from,
+		to_revision: to,
+	};
+	if (cleanPaths.length > 0) request.paths = cleanPaths;
+	return { ok: true, errors: [], request };
+}
+
+/**
+ * Build a `POST /api/workspaces/blob` request (src/routes/workspaces.rs `BlobRequest`):
+ * `id`, `path`, optional `offset` (default 0) and `length` (default 512 KiB, max 8 MiB).
+ * The request has no revision field, so blobs are always read from the current tree.
+ */
+export function buildBlobRequest(
+	id: string,
+	path: string,
+	opts: { offset?: string | number | null; length?: string | number | null } = {},
+): RequestBuild<BlobRequest> {
+	const errors: string[] = [];
+	if (!id) errors.push('A workspace is required to read a blob.');
+	const pathError = validateWorkspacePath(path);
+	if (pathError) errors.push(pathError);
+	const request: BlobRequest = { id, path };
+	if (opts.offset !== undefined && opts.offset !== null && opts.offset !== '') {
+		const offset = parseNonNegativeInt(opts.offset);
+		if (offset === null) errors.push('Offset must be a non-negative whole number of bytes.');
+		else request.offset = offset;
+	}
+	if (opts.length !== undefined && opts.length !== null && opts.length !== '') {
+		const length = parseNonNegativeInt(opts.length);
+		if (length === null || length === 0) {
+			errors.push(
+				`Chunk length must be a whole number between 1 and ${MAX_WORKSPACE_FILE_BYTES.toLocaleString('en-GB')} bytes.`,
+			);
+		} else if (length > MAX_WORKSPACE_FILE_BYTES) {
+			errors.push(
+				`Chunk length must be at most the ${MAX_WORKSPACE_FILE_BYTES.toLocaleString('en-GB')}-byte single-file cap.`,
+			);
+		} else {
+			request.length = length;
+		}
+	}
+	if (errors.length > 0) return { ok: false, errors, request: null };
+	return { ok: true, errors: [], request };
+}
+
 // ── Path validation & whole-file EditOp construction ────────────────────────
 
 const encoder = new TextEncoder();
@@ -455,10 +597,14 @@ function failedOp(errors: string[]): OpBuild {
 	return { ok: false, errors, op: null };
 }
 
-export function buildWriteTextOp(path: string, text: string): OpBuild {
+export function buildWriteTextOp(path: string, text: string, executable?: boolean): OpBuild {
 	const error = validateWorkspacePath(path);
 	if (error) return failedOp([error]);
-	return { ok: true, errors: [], op: { op: 'write', path, text } };
+	const op: EditOp = { op: 'write', path, text };
+	// Only send `executable` when marking a file executable: the backend preserves the prior bit
+	// when the field is omitted and clears it when `false` is sent explicitly.
+	if (executable) op.executable = true;
+	return { ok: true, errors: [], op };
 }
 
 export function buildWriteBase64Op(path: string, base64: string, executable?: boolean): OpBuild {
@@ -467,6 +613,37 @@ export function buildWriteBase64Op(path: string, base64: string, executable?: bo
 	const op: EditOp = { op: 'write', path, base64 };
 	if (executable !== undefined) op.executable = executable;
 	return { ok: true, errors: [], op };
+}
+
+/** Write op for a `gzip+base64` payload (the encoding job `result.files[]` uses). */
+export function buildWriteGzipBase64Op(path: string, base64: string, executable?: boolean): OpBuild {
+	const error = validateWorkspacePath(path);
+	if (error) return failedOp([error]);
+	const op: EditOp = { op: 'write', path, base64, encoding: 'gzip+base64' };
+	if (executable) op.executable = true;
+	return { ok: true, errors: [], op };
+}
+
+/** Ensure a directory prefix exists. Workspace directories are implicit in file paths. */
+export function buildMkdirOp(path: string): OpBuild {
+	const error = validateWorkspacePath(path);
+	if (error) return failedOp([error]);
+	return { ok: true, errors: [], op: { op: 'mkdir', path } };
+}
+
+/**
+ * The nearest existing file that blocks creating a directory at `path` (a file cannot also be a
+ * directory prefix). Returns its path, or null when no ancestor is a file.
+ */
+export function findBlockingFileAncestor(entries: readonly TreeEntry[], path: string): string | null {
+	const parts = path.split('/');
+	let prefix = '';
+	for (let i = 0; i < parts.length - 1; i += 1) {
+		const part = parts[i] ?? '';
+		prefix = prefix ? `${prefix}/${part}` : part;
+		if (entries.some((entry) => entry.path === prefix)) return prefix;
+	}
+	return null;
 }
 
 export function buildDeleteOp(path: string): OpBuild {
@@ -527,13 +704,27 @@ export function isProbablyBinary(bytes: Uint8Array): boolean {
 	}
 }
 
+export type UploadEncoding = 'auto' | 'base64' | 'gzip+base64';
+
 export interface UploadOpBuild extends OpBuild {
 	binary?: boolean;
 	bytes?: number;
+	encoding?: 'utf-8' | 'base64' | 'gzip+base64';
+}
+
+export interface UploadEncodeOptions {
+	/** `auto` (UTF-8 text when valid, else raw base64) or `base64` (always raw base64 bytes). */
+	encoding?: 'auto' | 'base64';
+	/** Mark the written file executable (omitted when false so an existing bit is preserved). */
+	executable?: boolean;
 }
 
 /** Encode an uploaded file as a write op: UTF-8 text when valid, else base64 bytes. */
-export function encodeUploadOp(path: string, bytes: Uint8Array): UploadOpBuild {
+export function encodeUploadOp(
+	path: string,
+	bytes: Uint8Array,
+	opts: UploadEncodeOptions = {},
+): UploadOpBuild {
 	const pathError = validateWorkspacePath(path);
 	if (pathError) return failedOp([pathError]);
 	if (bytes.length > MAX_WORKSPACE_FILE_BYTES) {
@@ -541,22 +732,190 @@ export function encodeUploadOp(path: string, bytes: Uint8Array): UploadOpBuild {
 			`File is ${bytes.length.toLocaleString('en-GB')} bytes, over the ${MAX_WORKSPACE_FILE_BYTES.toLocaleString('en-GB')}-byte single-file cap.`,
 		]);
 	}
-	if (isProbablyBinary(bytes)) {
+	const binary = isProbablyBinary(bytes);
+	if (binary || opts.encoding === 'base64') {
+		const op: EditOp = { op: 'write', path, base64: bytesToBase64(bytes) };
+		if (opts.executable) op.executable = true;
 		return {
 			ok: true,
 			errors: [],
-			op: { op: 'write', path, base64: bytesToBase64(bytes) },
-			binary: true,
+			op,
+			binary,
 			bytes: bytes.length,
+			encoding: 'base64',
 		};
 	}
+	const op: EditOp = { op: 'write', path, text: new TextDecoder().decode(bytes) };
+	if (opts.executable) op.executable = true;
 	return {
 		ok: true,
 		errors: [],
-		op: { op: 'write', path, text: new TextDecoder().decode(bytes) },
+		op,
 		binary: false,
 		bytes: bytes.length,
+		encoding: 'utf-8',
 	};
+}
+
+/** Concatenate byte chunks (used for multi-chunk blob previews and gzip output). */
+export function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
+	let total = 0;
+	for (const part of parts) total += part.length;
+	const out = new Uint8Array(total);
+	let offset = 0;
+	for (const part of parts) {
+		out.set(part, offset);
+		offset += part.length;
+	}
+	return out;
+}
+
+/** Gzip-compress bytes with the browser/Node `CompressionStream('gzip')` API. */
+export async function gzipCompress(bytes: Uint8Array): Promise<Uint8Array> {
+	const Ctor = (globalThis as { CompressionStream?: typeof CompressionStream }).CompressionStream;
+	if (typeof Ctor !== 'function') {
+		throw new Error(
+			'This runtime does not expose CompressionStream; choose base64 or automatic encoding instead.',
+		);
+	}
+	const stream = new Ctor('gzip');
+	const writer = stream.writable.getWriter();
+	const writeDone = writer.write(new Uint8Array(bytes)).then(() => writer.close());
+	const reader = stream.readable.getReader();
+	const chunks: Uint8Array[] = [];
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		if (value) chunks.push(value instanceof Uint8Array ? value : new Uint8Array(value));
+	}
+	await writeDone;
+	return concatBytes(chunks);
+}
+
+/**
+ * Encode an uploaded file as a `gzip+base64` write op (the encoding job `result.files[]` uses).
+ * The original byte size is checked against the single-file cap (the backend also bounds the
+ * decompressed size).
+ */
+export async function encodeUploadGzipOp(
+	path: string,
+	bytes: Uint8Array,
+	opts: { executable?: boolean } = {},
+): Promise<UploadOpBuild> {
+	const pathError = validateWorkspacePath(path);
+	if (pathError) return failedOp([pathError]);
+	if (bytes.length > MAX_WORKSPACE_FILE_BYTES) {
+		return failedOp([
+			`File is ${bytes.length.toLocaleString('en-GB')} bytes, over the ${MAX_WORKSPACE_FILE_BYTES.toLocaleString('en-GB')}-byte single-file cap.`,
+		]);
+	}
+	try {
+		const compressed = await gzipCompress(bytes);
+		const built = buildWriteGzipBase64Op(path, bytesToBase64(compressed), opts.executable);
+		if (!built.ok || !built.op) return failedOp(built.errors);
+		return {
+			ok: true,
+			errors: [],
+			op: built.op,
+			binary: isProbablyBinary(bytes),
+			bytes: bytes.length,
+			encoding: 'gzip+base64',
+		};
+	} catch (error) {
+		const message = error instanceof Error ? error.message.trim() : '';
+		return failedOp([message || 'Could not gzip-compress the file.']);
+	}
+}
+
+// ── Blob decoding and preview (mirrors src/workspace.rs base64_decode / is_binary) ──
+
+const B64_VALUE: Record<string, number> = {};
+{
+	const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+	for (let i = 0; i < alphabet.length; i += 1) B64_VALUE[alphabet[i] ?? ''] = i;
+}
+
+/** Decode standard padded base64; null when the text is not valid base64. */
+export function base64ToBytes(encoded: string): Uint8Array | null {
+	if (encoded.length === 0) return new Uint8Array(0);
+	if (encoded.length % 4 !== 0) return null;
+	const out: number[] = [];
+	for (let i = 0; i < encoded.length; i += 4) {
+		const last = encoded[i + 3];
+		const third = encoded[i + 2];
+		let pad = 0;
+		if (last === '=') pad = third === '=' ? 2 : 1;
+		else if (third === '=') return null;
+		if (pad > 0 && i + 4 !== encoded.length) return null;
+		let triple = 0;
+		for (let k = 0; k < 4; k += 1) {
+			const ch = encoded[i + k] ?? '';
+			if (ch === '=') {
+				if (k < 4 - pad) return null;
+				triple <<= 6;
+				continue;
+			}
+			const value = B64_VALUE[ch];
+			if (value === undefined) return null;
+			triple = (triple << 6) | value;
+		}
+		out.push((triple >> 16) & 0xff);
+		if (pad < 2) out.push((triple >> 8) & 0xff);
+		if (pad < 1) out.push(triple & 0xff);
+	}
+	return Uint8Array.from(out);
+}
+
+export interface BlobPreview {
+	kind: 'empty' | 'text' | 'binary';
+	text: string;
+	hex: string;
+	bytes: number;
+	previewTruncated: boolean;
+}
+
+/** Human-readable preview of decoded blob bytes: UTF-8 text when valid, else a hex head. */
+export function describeBlobBytes(
+	bytes: Uint8Array,
+	opts: { maxTextChars?: number; maxHexBytes?: number } = {},
+): BlobPreview {
+	const maxTextChars = opts.maxTextChars ?? 8000;
+	const maxHexBytes = opts.maxHexBytes ?? 128;
+	if (bytes.length === 0) {
+		return { kind: 'empty', text: '', hex: '', bytes: 0, previewTruncated: false };
+	}
+	if (isProbablyBinary(bytes)) {
+		const head = bytes.subarray(0, Math.min(bytes.length, maxHexBytes));
+		const hex = [...head].map((byte) => byte.toString(16).padStart(2, '0')).join(' ');
+		return {
+			kind: 'binary',
+			text: '',
+			hex: bytes.length > maxHexBytes ? `${hex} …` : hex,
+			bytes: bytes.length,
+			previewTruncated: bytes.length > maxHexBytes,
+		};
+	}
+	const decoded = new TextDecoder().decode(bytes);
+	const chars = [...decoded];
+	const previewTruncated = chars.length > maxTextChars;
+	const text = previewTruncated
+		? `${chars.slice(0, maxTextChars).join('')}\n… (preview truncated; ${bytes.length.toLocaleString('en-GB')} bytes loaded)`
+		: decoded;
+	return { kind: 'text', text, hex: '', bytes: bytes.length, previewTruncated };
+}
+
+/**
+ * Classify a path against a diff summary produced by diffing revision `from` (base) to a later
+ * revision `to` (head): `added` means absent at `from`, `removed` means absent at `to`.
+ */
+export function diffPathStatus(
+	summary: Pick<DiffSummary, 'added' | 'modified' | 'removed'>,
+	path: string,
+): 'added' | 'modified' | 'removed' | 'unchanged' {
+	if (summary.added.includes(path)) return 'added';
+	if (summary.modified.includes(path)) return 'modified';
+	if (summary.removed.includes(path)) return 'removed';
+	return 'unchanged';
 }
 
 // ── Tree flattening / filtering ─────────────────────────────────────────────
@@ -1101,17 +1460,108 @@ export function describeApplyError(error: unknown, expectedRevision: number | nu
 				currentRevision: current,
 			};
 		}
+		if (error.code === 'path_invalid') {
+			return {
+				message: `Path rejected: ${error.message}. Paths must be relative POSIX paths (no leading "/", backslashes, ".." segments or trailing "/").`,
+				conflict: false,
+				currentRevision: current,
+			};
+		}
+		if (error.code === 'path_protected') {
+			return {
+				message: `Path is read-only: ${error.message}. Imported read-only roots refuse mutations; choose a destination outside the read-only root.`,
+				conflict: false,
+				currentRevision: current,
+			};
+		}
+		if (error.code === 'workspace_too_large') {
+			return {
+				message: `Too large: ${error.message}. Nothing was applied; reduce the file size or delete files before retrying.`,
+				conflict: false,
+				currentRevision: current,
+			};
+		}
+		if (error.code === 'workspace_invalid') {
+			return {
+				message: `Request rejected: ${error.message}. Nothing was applied.`,
+				conflict: false,
+				currentRevision: current,
+			};
+		}
+		if (error.code === 'file_not_found') {
+			return {
+				message: `File not found: ${error.message}. Reload the workspace tree to refresh the file list.`,
+				conflict: false,
+				currentRevision: current,
+			};
+		}
+		if (error.code === 'workspace_not_found') {
+			return {
+				message: `Workspace not found: ${error.message}. It may have been deleted; refresh the project.`,
+				conflict: false,
+				currentRevision: current,
+			};
+		}
 		return {
 			message: error.message.trim() || `Request failed (${error.status}).`,
 			conflict: false,
 			currentRevision: current,
 		};
 	}
+	return {
+		message: describeUnknownError(error, 'Could not apply the change to the workspace.'),
+		conflict: false,
+		currentRevision: null,
+	};
+}
+
+function describeUnknownError(error: unknown, fallback: string): string {
 	if (error && typeof error === 'object' && 'message' in error) {
 		const message = (error as { message?: unknown }).message;
-		if (typeof message === 'string' && message.trim()) {
-			return { message: message.trim(), conflict: false, currentRevision: null };
-		}
+		if (typeof message === 'string' && message.trim()) return message.trim();
 	}
-	return { message: 'Could not apply the change to the workspace.', conflict: false, currentRevision: null };
+	return fallback;
+}
+
+/** Explain a `POST /api/workspaces/blob` failure (missing path, invalid offset/length). */
+export function describeBlobError(error: unknown): string {
+	if (error instanceof ApiError) {
+		if (error.code === 'file_not_found') {
+			return `File not found in the current workspace tree: ${error.message}. Check the path or pick the current revision.`;
+		}
+		if (error.code === 'path_invalid') {
+			return `Path rejected: ${error.message}. Paths must be relative POSIX paths without leading "/", backslashes or ".." segments.`;
+		}
+		if (error.code === 'workspace_invalid') {
+			return `Blob request rejected: ${error.message}. Offsets must be non-negative; chunk length must be 1 byte to 8 MiB.`;
+		}
+		if (error.code === 'workspace_not_found') {
+			return `Workspace not found: ${error.message}.`;
+		}
+		return error.message.trim() || `Could not read the blob (${error.status}).`;
+	}
+	return describeUnknownError(error, 'Could not read the blob bytes.');
+}
+
+/** Explain a `POST /api/git/diff` revision-comparison failure. */
+export function describeRevisionDiffError(error: unknown): string {
+	if (error instanceof ApiError) {
+		if (error.code === 'revision_not_found') {
+			return `Revision not found: ${error.message}. Choose a revision listed in the history (revision 0 is the creation snapshot).`;
+		}
+		if (error.code === 'branch_not_found') {
+			return `No workspace branch is recorded yet: ${error.message}.`;
+		}
+		if (error.code === 'git_invalid') {
+			return `Comparison rejected: ${error.message}.`;
+		}
+		if (error.code === 'path_invalid') {
+			return `Path filter rejected: ${error.message}. Paths must be relative POSIX paths.`;
+		}
+		if (error.code === 'workspace_not_found') {
+			return `Workspace not found: ${error.message}.`;
+		}
+		return error.message.trim() || `Could not compare revisions (${error.status}).`;
+	}
+	return describeUnknownError(error, 'Could not compare the two revisions.');
 }

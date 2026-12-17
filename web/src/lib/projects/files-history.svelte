@@ -190,6 +190,10 @@
 			if (err instanceof ApiError && err.status === 401) return;
 			if (err instanceof ApiError && err.code === 'revision_conflict') {
 				restoreError = `${err.message}. Nothing was restored; reload the workspace before restoring again.`;
+			} else if (err instanceof ApiError && err.code === 'revision_not_found') {
+				restoreError = `Revision r${target} is not recorded for this workspace: ${err.message}. Reload the revision list.`;
+			} else if (err instanceof ApiError && err.code === 'path_invalid') {
+				restoreError = `Path rejected: ${err.message}.`;
 			} else {
 				restoreError = errorMessage(err, `Could not restore revision r${target}.`);
 			}
@@ -239,8 +243,9 @@
 				</span>
 			</div>
 			<p class="note">
-				The diff endpoint has no revision parameter, so arbitrary revision-vs-revision comparison is not
-				available; each revision can be restored below to inspect its state.
+				POST /api/workspaces/diff has no revision parameter: it always compares the current tree with the
+				creation snapshot (revision 0). Compare any two recorded revisions in the Revision comparison card
+				below (POST /api/git/diff with mode “revisions”).
 			</p>
 			{#if diffError}
 				<Callout kind="err" title="Diff failed">{diffError}</Callout>
