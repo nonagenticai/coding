@@ -52,10 +52,6 @@ const PR_VALIDATION_ENDPOINT: Endpoint = Endpoint {
     method: "POST",
     path: "/api/validation/pr",
 };
-const WEBHOOK_RECEIVE_ENDPOINT: Endpoint = Endpoint {
-    method: "POST",
-    path: "/api/webhooks/github",
-};
 const WEBHOOK_LIST_ENDPOINT: Endpoint = Endpoint {
     method: "POST",
     path: "/api/webhooks/list",
@@ -587,19 +583,6 @@ fn build_pr_validation(values: &Map<String, Value>) -> Result<ActionRequest, Act
     route_request(PR_VALIDATION_ENDPOINT, values, Value::Object(map))
 }
 
-fn build_webhook_receive(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
-    let payload = match build::string(values, "payload") {
-        Some(raw) => serde_json::from_str::<Value>(&raw).map_err(|error| {
-            ActionError::field("payload", format!("invalid JSON payload: {error}"))
-        })?,
-        None => json!({}),
-    };
-    if !payload.is_object() {
-        return Err(ActionError::field("payload", "must be a JSON object"));
-    }
-    route_request(WEBHOOK_RECEIVE_ENDPOINT, values, payload)
-}
-
 fn build_webhook_list(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
     let mut map = Map::new();
     if let Some(limit) = build::u32_field(values, "limit")? {
@@ -836,27 +819,6 @@ pub fn entries() -> Vec<ActionEntry> {
             build_pr_validation,
             true,
             false,
-        ),
-        route_entry(
-            "webhooks.github.receive",
-            "GitHub webhook receive",
-            "Receives a signed GitHub App webhook delivery: the request needs X-GitHub-Event, \
-             X-GitHub-Delivery and X-Hub-Signature-256 headers over the raw body; duplicate delivery \
-             ids answer success without reprocessing.",
-            WEBHOOK_RECEIVE_ENDPOINT,
-            vec![
-                FieldDescriptor::string("delivery_id", "Delivery id", "GitHub delivery UUID header value.")
-                    .required()
-                    .limits(build::string_limits(128)),
-                FieldDescriptor::string("event", "Event", "GitHub event name header value.")
-                    .required()
-                    .limits(build::string_limits(128)),
-                FieldDescriptor::text("payload", "Payload JSON", "Optional JSON object payload.")
-                    .limits(build::string_limits(1_048_576)),
-            ],
-            build_webhook_receive,
-            false,
-            true,
         ),
         route_entry(
             "webhooks.list",

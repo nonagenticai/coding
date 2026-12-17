@@ -1448,6 +1448,401 @@ async fn binary_read_and_blob_chunks() {
     db.finish().await;
 }
 
+#[allow(clippy::too_many_lines)] // reason: one end-to-end sequence over historical read, blob and refusal shapes.
+#[tokio::test]
+async fn historical_revision_read_and_blob() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_empty(&state).await;
+
+    // r2: text, unchanged, soon-deleted, binary and executable files.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [
+            {"op": "write", "path": "a.txt", "text": "v1\n"},
+            {"op": "write", "path": "unchanged.txt", "text": "same\n"},
+            {"op": "write", "path": "gone.txt", "text": "old-gone\n"},
+            {"op": "write", "path": "bin.dat", "base64": "AAECAw=="},
+            {"op": "write", "path": "run.sh", "text": "#!/bin/sh\necho v1\n", "executable": true}
+        ]}),
+    )
+    .await;
+    let status = resp.status();
+    let applied = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["revision"], 2);
+
+    // r3: change a.txt and bin.dat, delete gone.txt, add later.txt.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [
+            {"op": "write", "path": "a.txt", "text": "v2\n"},
+            {"op": "write", "path": "bin.dat", "base64": "BAUGBw=="},
+            {"op": "delete", "path": "gone.txt"},
+            {"op": "write", "path": "later.txt", "text": "new\n"}
+        ]}),
+    )
+    .await;
+    let status = resp.status();
+    let applied = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["revision"], 3);
+
+    // A changed file reads old bytes at r2 and new bytes at the current tree.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "a.txt", "revision": 2}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let old = body_json(resp).await;
+    assert_eq!(old["files"][0]["text"], "v1\n", "{old}");
+    assert_eq!(
+        old["files"][0]["sha256"],
+        coding::workspace::sha256_hex(b"v1\n")
+    );
+    let current = body_json(
+        post_json(
+            &state,
+            TENANT,
+            "/api/workspaces/read",
+            json!({"id": id, "path": "a.txt"}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(current["files"][0]["text"], "v2\n");
+
+    // Line ranges and the executable bit apply to the historical bytes.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "run.sh", "revision": 2, "start_line": 2}),
+    )
+    .await;
+    let run = body_json(resp).await;
+    assert_eq!(run["files"][0]["text"], "echo v1\n", "{run}");
+    assert_eq!(run["files"][0]["executable"], true);
+
+    // An unchanged file returns the same bytes at both revisions.
+    for request in [
+        json!({"id": id, "path": "unchanged.txt", "revision": 2}),
+        json!({"id": id, "path": "unchanged.txt", "revision": 3}),
+    ] {
+        let resp = post_json(&state, TENANT, "/api/workspaces/read", request).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["files"][0]["text"], "same\n");
+    }
+
+    // A file deleted in r3 is still readable (and blob-readable) at r2, and gone now.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "gone.txt", "revision": 2}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["files"][0]["text"], "old-gone\n");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/blob",
+        json!({"id": id, "path": "gone.txt", "revision": 2}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let gone_blob = body_json(resp).await;
+    assert_eq!(
+        coding::workspace::base64_decode(gone_blob["data"].as_str().unwrap()).unwrap(),
+        b"old-gone\n"
+    );
+    for route in ["/api/workspaces/read", "/api/workspaces/blob"] {
+        let resp = post_json(&state, TENANT, route, json!({"id": id, "path": "gone.txt"})).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{route}");
+        assert_eq!(body_json(resp).await["error"]["code"], "file_not_found");
+    }
+
+    // A file added in r3 does not exist at r2; revision 0 is the empty base snapshot.
+    for revision in [2, 0] {
+        let resp = post_json(
+            &state,
+            TENANT,
+            "/api/workspaces/read",
+            json!({"id": id, "path": "later.txt", "revision": revision}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "revision {revision}");
+        assert_eq!(body_json(resp).await["error"]["code"], "file_not_found");
+    }
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "a.txt", "revision": 0}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(resp).await["error"]["code"], "file_not_found");
+
+    // Batch reads resolve every path at the requested revision.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "paths": ["a.txt", "gone.txt"], "revision": 2}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let batch = body_json(resp).await;
+    let files = batch["files"].as_array().expect("files");
+    assert_eq!(files.len(), 2, "{batch}");
+    assert_eq!(files[0]["path"], "a.txt");
+    assert_eq!(files[0]["text"], "v1\n");
+    assert_eq!(files[1]["path"], "gone.txt");
+    assert_eq!(files[1]["text"], "old-gone\n");
+
+    // Binary inline read and paged blob chunks keep base64 at the historical revision.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "bin.dat", "revision": 2}),
+    )
+    .await;
+    let read = body_json(resp).await;
+    assert_eq!(read["files"][0]["binary"], true, "{read}");
+    assert_eq!(read["files"][0]["encoding"], "base64");
+    assert_eq!(read["files"][0]["data"], "AAECAw==");
+    assert_eq!(read["files"][0]["truncated"], false);
+    assert_eq!(
+        read["files"][0]["sha256"],
+        coding::workspace::sha256_hex(&[0_u8, 1, 2, 3])
+    );
+
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/blob",
+        json!({"id": id, "path": "bin.dat", "revision": 2, "offset": 1, "length": 2}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let chunk = body_json(resp).await;
+    assert_eq!(chunk["encoding"], "base64");
+    assert_eq!(chunk["data"], "AQI=", "{chunk}");
+    assert_eq!(chunk["offset"], 1);
+    assert_eq!(chunk["length"], 2);
+    assert_eq!(chunk["size"], 4);
+    assert_eq!(chunk["truncated"], true);
+    assert_eq!(chunk["next_offset"], 3);
+    assert_eq!(
+        chunk["sha256"],
+        coding::workspace::sha256_hex(&[0_u8, 1, 2, 3])
+    );
+    // The current tree still serves the newer bytes.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/blob",
+        json!({"id": id, "path": "bin.dat", "offset": 0, "length": 4}),
+    )
+    .await;
+    assert_eq!(body_json(resp).await["data"], "BAUGBw==");
+
+    // Missing revision: typed 404 on both routes.
+    for route in ["/api/workspaces/read", "/api/workspaces/blob"] {
+        let resp = post_json(
+            &state,
+            TENANT,
+            route,
+            json!({"id": id, "path": "a.txt", "revision": 99}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{route}");
+        assert_eq!(
+            body_json(resp).await["error"]["code"],
+            "revision_not_found",
+            "{route}"
+        );
+    }
+    // Negative revision: typed 400.
+    for route in ["/api/workspaces/read", "/api/workspaces/blob"] {
+        let resp = post_json(
+            &state,
+            TENANT,
+            route,
+            json!({"id": id, "path": "a.txt", "revision": -1}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{route}");
+        assert_eq!(
+            body_json(resp).await["error"]["code"],
+            "workspace_invalid",
+            "{route}"
+        );
+    }
+    // Tenant isolation: another tenant sees workspace_not_found even with a valid revision.
+    for route in ["/api/workspaces/read", "/api/workspaces/blob"] {
+        let resp = post_json(
+            &state,
+            OTHER_TENANT,
+            route,
+            json!({"id": id, "path": "a.txt", "revision": 2}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{route}");
+        assert_eq!(
+            body_json(resp).await["error"]["code"],
+            "workspace_not_found",
+            "{route}"
+        );
+    }
+    // Missing path at an existing revision.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/blob",
+        json!({"id": id, "path": "missing.txt", "revision": 2}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(resp).await["error"]["code"], "file_not_found");
+
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn historical_read_preserves_binary_executable_and_symlink() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let mut tree = coding::workspace::Tree::new();
+    tree.insert(
+        "target.txt".to_owned(),
+        coding::workspace::TreeFile::regular(b"target\n".to_vec(), false),
+    );
+    tree.insert(
+        "link.txt".to_owned(),
+        coding::workspace::TreeFile::link("target.txt"),
+    );
+    tree.insert(
+        "run.sh".to_owned(),
+        coding::workspace::TreeFile::regular(b"#!/bin/sh\n".to_vec(), true),
+    );
+    tree.insert(
+        "bin.dat".to_owned(),
+        coding::workspace::TreeFile::regular(vec![0, 1, 2, 3], false),
+    );
+    let workspace = coding::workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        coding::workspace_store::NewWorkspaceBase {
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
+        },
+        &tree,
+    )
+    .await
+    .expect("create workspace");
+    let id = workspace.id;
+
+    // Revision 0 (base) and revision 1 (create) hold the same tree.
+    for revision in [0, 1] {
+        let resp = post_json(
+            &state,
+            TENANT,
+            "/api/workspaces/read",
+            json!({"id": id, "path": "link.txt", "revision": revision}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "revision {revision}");
+        let link = body_json(resp).await;
+        assert_eq!(link["files"][0]["symlink"], true, "{link}");
+        assert_eq!(link["files"][0]["binary"], false);
+        assert_eq!(link["files"][0]["executable"], false);
+        assert_eq!(link["files"][0]["encoding"], "utf-8");
+        assert_eq!(link["files"][0]["text"], "target.txt");
+
+        let resp = post_json(
+            &state,
+            TENANT,
+            "/api/workspaces/read",
+            json!({"id": id, "path": "run.sh", "revision": revision}),
+        )
+        .await;
+        let run = body_json(resp).await;
+        assert_eq!(run["files"][0]["executable"], true, "{run}");
+        assert_eq!(run["files"][0]["symlink"], false);
+        assert_eq!(run["files"][0]["text"], "#!/bin/sh\n");
+
+        let resp = post_json(
+            &state,
+            TENANT,
+            "/api/workspaces/read",
+            json!({"id": id, "path": "bin.dat", "revision": revision}),
+        )
+        .await;
+        let bin = body_json(resp).await;
+        assert_eq!(bin["files"][0]["binary"], true, "{bin}");
+        assert_eq!(bin["files"][0]["encoding"], "base64");
+        assert_eq!(bin["files"][0]["data"], "AAECAw==");
+        assert_eq!(bin["files"][0]["symlink"], false);
+        assert_eq!(bin["files"][0]["executable"], false);
+
+        let resp = post_json(
+            &state,
+            TENANT,
+            "/api/workspaces/blob",
+            json!({"id": id, "path": "bin.dat", "revision": revision, "offset": 0, "length": 4}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let chunk = body_json(resp).await;
+        assert_eq!(chunk["data"], "AAECAw==", "{chunk}");
+        assert_eq!(chunk["truncated"], false);
+    }
+
+    // Deleting the target in r2 leaves the historical symlink readable at r0/r1.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({"id": id, "ops": [{"op": "delete", "path": "target.txt"}]}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["revision"], 2);
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "target.txt", "revision": 0}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["files"][0]["text"], "target\n");
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/workspaces/read",
+        json!({"id": id, "path": "target.txt"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    db.finish().await;
+}
+
 #[tokio::test]
 async fn symbols_outline_lists_definitions_for_a_workspace() {
     let db = TestDb::new().await;

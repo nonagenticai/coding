@@ -16,6 +16,7 @@
 //! A failed *check* is never 3 and an infrastructure failure is never 1: a hook can fail open on
 //! 3 and still block on 1.
 
+pub mod actions;
 pub mod hook;
 pub mod pack;
 
@@ -128,7 +129,7 @@ pub enum ClientError {
 }
 
 impl ClientError {
-    fn exit(&self) -> u8 {
+    pub(super) fn exit(&self) -> u8 {
         match self {
             Self::Usage(_) => EXIT_USAGE,
             Self::Infra(_) => EXIT_INFRA,
@@ -357,7 +358,7 @@ fn combined_exit(codes: &[u8]) -> u8 {
 }
 
 /// The outcome of polling one job.
-enum PollOutcome {
+pub(super) enum PollOutcome {
     Verdict(Value),
     Interrupted,
 }
@@ -371,7 +372,30 @@ async fn poll_or_cancel(
     timeout_seconds: u32,
     token: Option<&str>,
 ) -> Result<PollOutcome, ClientError> {
-    let poll = poll_to_verdict(client, base, tenant, job_id, timeout_seconds, token);
+    poll_or_cancel_with(client, base, tenant, job_id, timeout_seconds, token, true).await
+}
+
+/// Poll one job to a verdict, optionally narrating status transitions on stdout. The catalog
+/// action CLI runs quiet under `--json` so stdout stays a single JSON document.
+#[allow(clippy::too_many_arguments)] // reason: mirrors the polling parameters of the existing helper.
+pub(super) async fn poll_or_cancel_with(
+    client: &reqwest::Client,
+    base: &str,
+    tenant: &str,
+    job_id: &str,
+    timeout_seconds: u32,
+    token: Option<&str>,
+    narrate: bool,
+) -> Result<PollOutcome, ClientError> {
+    let poll = poll_to_verdict_with(
+        client,
+        base,
+        tenant,
+        job_id,
+        timeout_seconds,
+        token,
+        narrate,
+    );
     tokio::pin!(poll);
     tokio::select! {
         result = &mut poll => Ok(PollOutcome::Verdict(result?)),
@@ -562,13 +586,16 @@ fn is_terminal_status(status: &str) -> bool {
 }
 
 /// Poll the job until it is terminal, narrating each transition. Returns the final job.
-async fn poll_to_verdict(
+/// Prints status transitions on stdout only when `narrate` is true.
+#[allow(clippy::too_many_arguments)] // reason: mirrors the polling parameters of the existing helper.
+async fn poll_to_verdict_with(
     client: &reqwest::Client,
     base: &str,
     tenant: &str,
     job_id: &str,
     timeout_seconds: u32,
     token: Option<&str>,
+    narrate: bool,
 ) -> Result<Value, ClientError> {
     let started = std::time::Instant::now();
     let budget = Duration::from_secs(u64::from(timeout_seconds) + 120);
@@ -615,7 +642,9 @@ async fn poll_to_verdict(
                     let job = read_json(response).await?;
                     let status = created_status(&job);
                     if status != last {
-                        println!("  [{:>5.1}s] {status}", started.elapsed().as_secs_f32());
+                        if narrate {
+                            println!("  [{:>5.1}s] {status}", started.elapsed().as_secs_f32());
+                        }
                         last.clone_from(&status);
                     }
                     if is_terminal_status(&status) {

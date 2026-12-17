@@ -6,8 +6,9 @@ use serde_json::{Map, Value, json};
 use crate::action_catalog::build::{self, ActionError, ActionRequest};
 use crate::action_catalog::{
     ActionBinding, ActionBuilder, ActionEntry, ActionGroup, Endpoint, ExecutionTarget,
-    FieldDescriptor,
+    FieldDescriptor, FieldLimits,
 };
+use crate::domain::MAX_ANALYZE_SCOPE_GLOBS;
 use crate::domain::{AnalyzeFamily, AnalyzeScope, AnalyzeSpec, JobKind};
 use crate::hunt::HuntSpec;
 use crate::hunt::detectors;
@@ -47,12 +48,20 @@ fn fields() -> Vec<FieldDescriptor> {
             "include",
             "Include globs",
             "Keep only paths matching these globs (at most 64).",
-        ),
+        )
+        .limits(FieldLimits {
+            max_items: Some(MAX_ANALYZE_SCOPE_GLOBS),
+            ..FieldLimits::default()
+        }),
         FieldDescriptor::list(
             "exclude",
             "Exclude globs",
             "Skip paths matching these globs (at most 64).",
-        ),
+        )
+        .limits(FieldLimits {
+            max_items: Some(MAX_ANALYZE_SCOPE_GLOBS),
+            ..FieldLimits::default()
+        }),
         FieldDescriptor::list(
             "languages",
             "Languages",

@@ -6,9 +6,17 @@ use serde_json::{Map, Value, json};
 use crate::action_catalog::build::{self, ActionError, ActionRequest};
 use crate::action_catalog::{
     ActionBinding, ActionBuilder, ActionEntry, ActionGroup, Endpoint, ExecutionTarget,
-    FieldDescriptor,
+    FieldDescriptor, FieldKind, FieldLimits,
 };
 use crate::domain::JobKind;
+use crate::routes::testing::engine::history::RecordCase;
+
+const MAX_BATCH_FILTERS: usize = 16;
+const MAX_RECORD_CASES: usize = 500;
+const MAX_SUITE_NAME_BYTES: usize = 200;
+const MAX_LABEL_BYTES: usize = 200;
+const MAX_CASE_NAME_BYTES: usize = 500;
+const MAX_CASE_DURATION_MS: i64 = 604_800_000;
 
 const PROFILES: &[&str] = &["rust", "python", "js", "go", "c", "java", "csharp"];
 const STEP_KINDS: &[&str] = &["test", "check", "lint", "build"];
@@ -407,6 +415,51 @@ fn build_suite_metrics(values: &Map<String, Value>) -> Result<ActionRequest, Act
     Ok(finish("/api/testing/suites/metrics", body))
 }
 
+fn validate_history_cases(values: &Map<String, Value>) -> Result<Vec<Value>, ActionError> {
+    let raw = build::typed_list::<Value>(values, "cases")?;
+    if raw.is_empty() || raw.len() > MAX_RECORD_CASES {
+        return Err(ActionError::field(
+            "cases",
+            format!("must have 1..={MAX_RECORD_CASES} items"),
+        ));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for (index, item) in raw.iter().enumerate() {
+        let position = index + 1;
+        let case: RecordCase = serde_json::from_value(item.clone()).map_err(|error| {
+            ActionError::field("cases", format!("item {position} is invalid: {error}"))
+        })?;
+        let name = case.name.trim();
+        if name.is_empty() || name.len() > MAX_CASE_NAME_BYTES {
+            return Err(ActionError::field(
+                "cases",
+                format!("item {position} name must be 1..={MAX_CASE_NAME_BYTES} bytes"),
+            ));
+        }
+        if !names.insert(name.to_owned()) {
+            return Err(ActionError::field(
+                "cases",
+                format!("item {position} duplicates case name {name:?}"),
+            ));
+        }
+        if !matches!(case.status.as_str(), "passed" | "failed" | "skipped") {
+            return Err(ActionError::field(
+                "cases",
+                format!("item {position} status must be one of passed, failed, skipped"),
+            ));
+        }
+        if let Some(duration) = case.duration_ms
+            && !(0..=MAX_CASE_DURATION_MS).contains(&duration)
+        {
+            return Err(ActionError::field(
+                "cases",
+                format!("item {position} duration_ms must be 0..={MAX_CASE_DURATION_MS}"),
+            ));
+        }
+    }
+    Ok(raw)
+}
+
 fn build_history_record(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
     let mut body = Map::new();
     body.insert(
@@ -418,7 +471,7 @@ fn build_history_record(values: &Map<String, Value>) -> Result<ActionRequest, Ac
     }
     insert_opt_i64(&mut body, values, "duration_ms")?;
     // The cases field is a typed list of {name, status, duration_ms?, message?} objects.
-    let cases: Vec<Value> = build::typed_list::<Value>(values, "cases")?;
+    let cases = validate_history_cases(values)?;
     body.insert("cases".to_owned(), Value::Array(cases));
     Ok(finish("/api/testing/history/record", body))
 }
@@ -703,7 +756,12 @@ pub fn entries() -> Vec<ActionEntry> {
                 "Filters",
                 "One test filter per job (1..=16 entries).",
             )
-            .required(),
+            .required()
+            .limits(FieldLimits {
+                min_items: Some(1),
+                max_items: Some(MAX_BATCH_FILTERS),
+                ..FieldLimits::default()
+            }),
             FieldDescriptor::boolean("integration", "Integration", "Run integration plan."),
             FieldDescriptor::boolean("race", "Race", "Go race detector."),
             FieldDescriptor::boolean("skip_doc_tests", "Skip doc tests", "Skip Rust doctests."),
@@ -723,7 +781,9 @@ pub fn entries() -> Vec<ActionEntry> {
             "Create an empty durable test suite (add steps next).",
             "/api/testing/suites/create",
             vec![
-                FieldDescriptor::string("name", "Name", "Suite name 1..=200 bytes.").required(),
+                FieldDescriptor::string("name", "Name", "Suite name 1..=200 bytes.")
+                    .required()
+                    .limits(build::string_limits(MAX_SUITE_NAME_BYTES)),
                 FieldDescriptor::string("description", "Description", "Optional description."),
                 FieldDescriptor::string("workspace_id", "Workspace id", "Default workspace id."),
             ],
@@ -736,7 +796,8 @@ pub fn entries() -> Vec<ActionEntry> {
             "/api/testing/suites/update",
             vec![
                 FieldDescriptor::string("id", "Suite id", "Suite UUID.").required(),
-                FieldDescriptor::string("name", "Name", "Suite name."),
+                FieldDescriptor::string("name", "Name", "Suite name 1..=200 bytes.")
+                    .limits(build::string_limits(MAX_SUITE_NAME_BYTES)),
                 FieldDescriptor::string("description", "Description", "Optional description."),
                 FieldDescriptor::string("workspace_id", "Workspace id", "Default workspace id."),
             ],
@@ -853,7 +914,8 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::string("workspace_id", "Workspace id", "Workspace UUID.")
                     .required(),
                 FieldDescriptor::string("job_id", "Job id", "Optional linked job UUID."),
-                FieldDescriptor::string("label", "Label", "Optional label (max 200 bytes)."),
+                FieldDescriptor::string("label", "Label", "Optional label (max 200 bytes).")
+                    .limits(build::string_limits(MAX_LABEL_BYTES)),
                 FieldDescriptor::choice(
                     "status",
                     "Status",
@@ -867,12 +929,18 @@ pub fn entries() -> Vec<ActionEntry> {
                     0,
                     604_800_000,
                 ),
-                FieldDescriptor::list(
+                FieldDescriptor::new(
                     "cases",
                     "Cases",
                     "List of {name, status, duration_ms?, message?} objects (1..=500).",
+                    FieldKind::TestCases,
                 )
-                .required(),
+                .required()
+                .limits(FieldLimits {
+                    min_items: Some(1),
+                    max_items: Some(MAX_RECORD_CASES),
+                    ..FieldLimits::default()
+                }),
             ],
             build_history_record,
         ),
@@ -1032,4 +1100,127 @@ pub fn entries() -> Vec<ActionEntry> {
         ),
     ];
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Map, Value, json};
+
+    use super::*;
+
+    fn object(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(map) => map,
+            other => panic!("expected object, got {other}"),
+        }
+    }
+
+    fn field<'a>(entry: &'a ActionEntry, name: &str) -> &'a FieldDescriptor {
+        entry
+            .fields
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap_or_else(|| panic!("{} has no field {name}", entry.id))
+    }
+
+    #[test]
+    fn testing_descriptors_carry_their_real_limits() {
+        let batch = crate::action_catalog::find("testing.batch").expect("testing.batch");
+        let filters = field(&batch, "filters");
+        assert_eq!(
+            filters.limits.as_ref().and_then(|limits| limits.min_items),
+            Some(1)
+        );
+        assert_eq!(
+            filters.limits.as_ref().and_then(|limits| limits.max_items),
+            Some(16)
+        );
+
+        let record = crate::action_catalog::find("testing.history_record").expect("record");
+        let cases = field(&record, "cases");
+        assert_eq!(cases.kind, FieldKind::TestCases);
+        assert_eq!(
+            cases.limits.as_ref().and_then(|limits| limits.max_items),
+            Some(500)
+        );
+        assert_eq!(
+            cases.limits.as_ref().and_then(|limits| limits.min_items),
+            Some(1)
+        );
+        let label = field(&record, "label");
+        assert_eq!(
+            label.limits.as_ref().and_then(|limits| limits.max_length),
+            Some(200)
+        );
+
+        for id in ["testing.suites_create", "testing.suites_update"] {
+            let entry = crate::action_catalog::find(id).expect("suite entry");
+            let name = field(&entry, "name");
+            assert_eq!(
+                name.limits.as_ref().and_then(|limits| limits.max_length),
+                Some(200),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn suite_name_and_history_label_reject_over_200_bytes() {
+        let create = crate::action_catalog::find("testing.suites_create").expect("create");
+        let error = create
+            .build_request(&object(json!({"name": "x".repeat(201)})))
+            .expect_err("overlong suite name must be rejected");
+        assert!(error.to_string().contains("at most 200 bytes"), "{error}");
+
+        let record = crate::action_catalog::find("testing.history_record").expect("record");
+        let error = record
+            .build_request(&object(json!({
+                "workspace_id": "ws-1",
+                "label": "x".repeat(201),
+                "cases": [{"name": "case", "status": "passed"}]
+            })))
+            .expect_err("overlong label must be rejected");
+        assert!(error.to_string().contains("at most 200 bytes"), "{error}");
+    }
+
+    #[test]
+    fn history_record_accepts_typed_case_objects_and_rejects_invalid_ones() {
+        let record = crate::action_catalog::find("testing.history_record").expect("record");
+        let built = record
+            .build_request(&object(json!({
+                "workspace_id": "ws-1",
+                "cases": [
+                    {"name": "suite::passes", "status": "passed", "duration_ms": 12},
+                    {"name": "suite::skipped", "status": "skipped"}
+                ]
+            })))
+            .expect("valid cases");
+        assert_eq!(
+            built.body,
+            json!({
+                "workspace_id": "ws-1",
+                "cases": [
+                    {"name": "suite::passes", "status": "passed", "duration_ms": 12},
+                    {"name": "suite::skipped", "status": "skipped"}
+                ]
+            })
+        );
+        let error = record
+            .build_request(&object(json!({
+                "workspace_id": "ws-1",
+                "cases": [{"name": "suite::fails", "status": "nope"}]
+            })))
+            .expect_err("invalid case status must be rejected");
+        assert!(
+            error.to_string().contains("status must be one of"),
+            "{error}"
+        );
+        let error = record
+            .build_request(&object(json!({
+                "workspace_id": "ws-1",
+                "cases": [{"name": "suite::fails", "status": "passed", "bogus": true}]
+            })))
+            .expect_err("unknown case field must be rejected");
+        assert!(error.to_string().contains("item 1 is invalid"), "{error}");
+    }
 }

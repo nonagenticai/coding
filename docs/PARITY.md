@@ -413,7 +413,8 @@ The workspace-facing families from the retired fleet now exist in Rust, all tena
 - **Webhooks** — `POST /api/webhooks/github` and `POST /api/webhooks/list`
   (`src/routes/webhooks.rs`, migration `0020_github.sql`): HMAC-SHA256 verification over the raw
   bounded body, idempotent storage by delivery id, tenant-scoped listing. No PR callback
-  automation is triggered.
+  automation is triggered. `/api/webhooks/github` is a GitHub-to-server signed callback and is
+  deliberately not exposed as an action-catalog entry; `/api/webhooks/list` is catalogued.
 - **Projects** — `/api/projects/*` (`src/project_store.rs`, `src/projects.rs`, migration
   `0015_projects.sql`): tenant-scoped groups of workspace repositories with combined graph
   (`coding.project_graph/1`), statistics (`coding.project_stats/1`) and architecture collection

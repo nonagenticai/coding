@@ -994,9 +994,8 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::repo(
                     "repo",
                     "Repository",
-                    "Repository owner/name on github.com; cloned through the GitHub App and must be on the source allowlist. Ignored when upload_id is set.",
+                    "Repository owner/name on github.com; cloned through the GitHub App and must be on the source allowlist. Required unless upload_id is set.",
                 )
-                .required()
                 .limits(build::string_limits(140)),
                 FieldDescriptor::new(
                     "ref",
@@ -1357,12 +1356,18 @@ mod tests {
                     )
                 }
                 FieldKind::Boolean => json!(false),
-                FieldKind::List | FieldKind::Edits | FieldKind::NamedSources => json!([]),
+                FieldKind::List
+                | FieldKind::Edits
+                | FieldKind::NamedSources
+                | FieldKind::TestCases => json!([]),
                 FieldKind::Source => json!({"kind": "workspace", "id": "ws-example"}),
                 FieldKind::Symbol => json!("example"),
                 FieldKind::Snippet => json!("fn main() {}"),
             };
             values.insert(field.name.to_owned(), value);
+        }
+        if entry.id == "workspace.import" {
+            values.insert("repo".to_owned(), json!("owner/repo"));
         }
         values
     }
@@ -1477,5 +1482,88 @@ mod tests {
             .expect("build");
         let parsed: ApplyRequest = serde_json::from_value(built.body).expect("apply body");
         assert!(parsed.ops.is_empty());
+    }
+
+    #[test]
+    fn every_single_edit_op_entry_builds_its_typed_operation() {
+        let cases = [
+            (
+                "workspace.op_write",
+                json!({"id": "ws-1", "path": "src/a.rs", "text": "hi"}),
+                "write",
+            ),
+            (
+                "workspace.op_edit",
+                json!({
+                    "id": "ws-1",
+                    "path": "src/a.rs",
+                    "old_text": "hi",
+                    "new_text": "bye"
+                }),
+                "edit",
+            ),
+            (
+                "workspace.op_patch",
+                json!({"id": "ws-1", "path": "src/a.rs", "diff": "--- a\n+++ b\n"}),
+                "patch",
+            ),
+            (
+                "workspace.op_mkdir",
+                json!({"id": "ws-1", "path": "src/new"}),
+                "mkdir",
+            ),
+            (
+                "workspace.op_delete",
+                json!({"id": "ws-1", "path": "src/a.rs"}),
+                "delete",
+            ),
+            (
+                "workspace.op_move",
+                json!({"id": "ws-1", "from": "src/a.rs", "to": "src/c.rs"}),
+                "move",
+            ),
+            (
+                "workspace.op_copy",
+                json!({"id": "ws-1", "from": "src/c.rs", "to": "src/d.rs"}),
+                "copy",
+            ),
+        ];
+        for (id, payload, expected_op) in cases {
+            let entry = crate::action_catalog::find(id).expect("entry");
+            let built = entry
+                .build_request(payload.as_object().expect("object"))
+                .unwrap_or_else(|error| panic!("{id}: {error}"));
+            assert_eq!(built.path, "/api/workspaces/apply", "{id}");
+            let parsed: ApplyRequest = serde_json::from_value(built.body).expect("apply body");
+            assert_eq!(parsed.ops.len(), 1, "{id}");
+            let serialized = serde_json::to_value(&parsed.ops[0]).expect("serialize op");
+            assert_eq!(serialized["op"], json!(expected_op), "{id}");
+        }
+    }
+
+    #[test]
+    fn workspace_apply_accepts_every_typed_edit_op_object() {
+        let entry = crate::action_catalog::find("workspace.apply").expect("entry");
+        let built = entry
+            .build_request(
+                &json!({
+                    "id": "ws-1",
+                    "ops": [
+                        {"op": "write", "path": "src/a.rs", "text": "hi"},
+                        {"op": "edit", "path": "src/a.rs", "old_text": "hi", "new_text": "bye"},
+                        {"op": "patch", "path": "src/a.rs", "diff": "--- a\n+++ b\n"},
+                        {"op": "mkdir", "path": "src/new"},
+                        {"op": "delete", "path": "src/b.rs"},
+                        {"op": "move", "from": "src/a.rs", "to": "src/c.rs"},
+                        {"op": "copy", "from": "src/c.rs", "to": "src/d.rs"}
+                    ]
+                })
+                .as_object()
+                .expect("object")
+                .clone(),
+            )
+            .expect("build");
+        let parsed: ApplyRequest = serde_json::from_value(built.body).expect("apply body");
+        assert_eq!(parsed.ops.len(), 7);
     }
 }

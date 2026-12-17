@@ -12,6 +12,7 @@ import {
 	buildDiffRequest,
 	buildMkdirOp,
 	buildMoveOp,
+	buildReadRequest,
 	buildRestoreRequest,
 	buildRevisionDiffRequest,
 	buildRevisionsRequest,
@@ -730,6 +731,33 @@ describe('revision comparison, blob and directory op support', () => {
 		expect(tooLong.ok).toBe(false);
 		expect(tooLong.errors[0]).toContain('at most');
 		expect(buildBlobRequest('', 'a.bin').ok).toBe(false);
+
+		expect(buildBlobRequest('ws-1', 'a.bin', { offset: 0, revision: 2 }).request).toEqual({
+			id: 'ws-1',
+			path: 'a.bin',
+			offset: 0,
+			revision: 2,
+		});
+		expect(buildBlobRequest('ws-1', 'a.bin', { revision: '0' }).request).toEqual({
+			id: 'ws-1',
+			path: 'a.bin',
+			revision: 0,
+		});
+		expect(buildBlobRequest('ws-1', 'a.bin', { revision: '' }).request).toEqual({
+			id: 'ws-1',
+			path: 'a.bin',
+		});
+		const badRevision = buildBlobRequest('ws-1', 'a.bin', { revision: '-1' });
+		expect(badRevision.ok).toBe(false);
+		expect(badRevision.request).toBeNull();
+		expect(badRevision.errors.join(' ')).toContain('Revision');
+
+		expect(buildReadRequest('ws-1', 'src/a.ts')).toEqual({ id: 'ws-1', path: 'src/a.ts' });
+		expect(buildReadRequest('ws-1', 'src/a.ts', 2)).toEqual({
+			id: 'ws-1',
+			path: 'src/a.ts',
+			revision: 2,
+		});
 	});
 
 	it('builds mkdir, gzip+base64, executable and ancestor checks', () => {
@@ -886,6 +914,11 @@ describe('revision comparison, blob and directory op support', () => {
 		expect(describeBlobError(new ApiError(404, 'file_not_found', 'missing')).toString()).toContain(
 			'File not found',
 		);
+		const blobMissingRevision = describeBlobError(
+			new ApiError(404, 'revision_not_found', 'workspace ws has no revision 9'),
+		);
+		expect(blobMissingRevision).toContain('Revision not found');
+		expect(blobMissingRevision).toContain('revision 0');
 		expect(describeBlobError(new ApiError(400, 'workspace_invalid', 'bad offset'))).toContain('chunk length');
 		expect(describeBlobError(new ApiError(400, 'path_invalid', 'bad'))).toContain('Path rejected');
 		expect(describeBlobError(new Error('network down'))).toBe('network down');

@@ -511,7 +511,7 @@ pub fn entries() -> Vec<ActionEntry> {
             "Read a hunt job's findings (or run deterministic hunt detectors over the pinned \
              workspace revision), with bounded source slices and workspace commit-log evidence. \
              No generated fix or patch is produced.",
-            ExecutionTarget::Job,
+            ExecutionTarget::Workspace,
             "/api/evidence/bug_hunt",
             evidence_fields(true, false),
             build_bug_hunt,
@@ -522,7 +522,7 @@ pub fn entries() -> Vec<ActionEntry> {
             "Test-failure evidence bundle",
             "Assemble parsed failures, run history, workspace base diff, flaky statistics and \
              graph impact candidates for a test failure; input only, no generated fix.",
-            ExecutionTarget::Job,
+            ExecutionTarget::Workspace,
             "/api/evidence/test_failure",
             evidence_fields(true, false),
             build_test_failure,

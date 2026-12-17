@@ -962,7 +962,10 @@ mod tests {
                     )
                 }
                 FieldKind::Boolean => json!(false),
-                FieldKind::List | FieldKind::Edits | FieldKind::NamedSources => json!([]),
+                FieldKind::List
+                | FieldKind::Edits
+                | FieldKind::NamedSources
+                | FieldKind::TestCases => json!([]),
                 FieldKind::Source => json!({"kind": "workspace", "id": "ws-example"}),
                 FieldKind::Snippet => json!("fn main() {}"),
             };

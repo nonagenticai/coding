@@ -125,10 +125,16 @@ describe('project Files workbench routes and contracts', () => {
 
 		const blob = read('src/lib/projects/files-blob.svelte');
 		expect(blob).toMatch(/workspaceBlob/);
-		expect(blob).toMatch(/workspaceRevisionDiff/);
-		expect(blob).toMatch(/no revision parameter/);
+		expect(blob).toMatch(/revision/);
+		expect(blob).not.toMatch(/workspaceRevisionDiff/);
+		expect(blob).not.toMatch(/Historical bytes unavailable/);
 		expect(blob).toMatch(/describeBlobError/);
 		expect(blob).toMatch(/base64ToBytes/);
+		const api = read('src/lib/projects/files-api.ts');
+		expect(api).toMatch(/workspaceReadFile[\s\S]*revision/);
+		const model = read('src/lib/projects/files-model.ts');
+		expect(model).toMatch(/revision\?: number/);
+		expect(model).toMatch(/opts\.revision/);
 	});
 
 	it('keeps all browser files free of direct fetch() calls', () => {

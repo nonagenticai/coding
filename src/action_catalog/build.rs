@@ -161,28 +161,40 @@ fn validate_value(field: &FieldDescriptor, value: &Value) -> Result<(), ActionEr
             }
             Ok(())
         }
-        FieldKind::List | FieldKind::Edits => {
+        FieldKind::List => {
             let Some(items) = value.as_array() else {
                 return Err(ActionError::field(field.name, "must be a list"));
             };
-            if let Some(limits) = &field.limits
-                && let Some(max_items) = limits.max_items
-                && items.len() > max_items
-            {
-                return Err(ActionError::field(
-                    field.name,
-                    format!("must have at most {max_items} items"),
-                ));
-            }
-            if field.kind == FieldKind::Edits {
-                for item in items {
-                    serde_json::from_value::<crate::workspace::EditOp>(item.clone()).map_err(
-                        |error| ActionError::field(field.name, format!("invalid edit op: {error}")),
-                    )?;
-                }
-            }
+            validate_list_limits(field, items.len())?;
             for item in items {
                 validate_item(field, item)?;
+            }
+            Ok(())
+        }
+        FieldKind::Edits => {
+            let Some(items) = value.as_array() else {
+                return Err(ActionError::field(field.name, "must be a list"));
+            };
+            validate_list_limits(field, items.len())?;
+            for item in items {
+                serde_json::from_value::<crate::workspace::EditOp>(item.clone()).map_err(
+                    |error| ActionError::field(field.name, format!("invalid edit op: {error}")),
+                )?;
+            }
+            Ok(())
+        }
+        FieldKind::TestCases => {
+            let Some(items) = value.as_array() else {
+                return Err(ActionError::field(field.name, "must be a list"));
+            };
+            validate_list_limits(field, items.len())?;
+            for (index, item) in items.iter().enumerate() {
+                if !item.is_object() {
+                    return Err(ActionError::field(
+                        field.name,
+                        format!("item {} must be an object", index + 1),
+                    ));
+                }
             }
             Ok(())
         }
@@ -233,6 +245,28 @@ fn validate_string(
     Ok(())
 }
 
+fn validate_list_limits(field: &FieldDescriptor, len: usize) -> Result<(), ActionError> {
+    if let Some(limits) = &field.limits {
+        if let Some(min_items) = limits.min_items
+            && len < min_items
+        {
+            return Err(ActionError::field(
+                field.name,
+                format!("must have at least {min_items} items"),
+            ));
+        }
+        if let Some(max_items) = limits.max_items
+            && len > max_items
+        {
+            return Err(ActionError::field(
+                field.name,
+                format!("must have at most {max_items} items"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_item(field: &FieldDescriptor, item: &Value) -> Result<(), ActionError> {
     match field.item_kind.unwrap_or(FieldKind::String) {
         FieldKind::Enum => validate_string(field, item, true),
@@ -260,13 +294,14 @@ fn validate_item(field: &FieldDescriptor, item: &Value) -> Result<(), ActionErro
             }
             Ok(())
         }
-        _ => {
-            if item.is_string() {
+        FieldKind::Source | FieldKind::Edits | FieldKind::NamedSources | FieldKind::TestCases => {
+            if item.is_object() {
                 Ok(())
             } else {
-                Err(ActionError::field(field.name, "items must be strings"))
+                Err(ActionError::field(field.name, "items must be objects"))
             }
         }
+        _ => validate_string(field, item, false),
     }
 }
 

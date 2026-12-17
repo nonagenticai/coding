@@ -5,20 +5,15 @@
 	import Chip from '$lib/ui/Chip.svelte';
 	import { formatBytes } from '$lib/helpers';
 	import { ApiError } from '$lib/api/errors';
-	import { workspaceBlob, workspaceRevisionDiff } from './files-api';
-	import FilesDiff from './files-diff.svelte';
+	import { workspaceBlob } from './files-api';
 	import {
 		base64ToBytes,
 		buildBlobRequest,
-		buildRevisionDiffRequest,
 		concatBytes,
 		describeBlobBytes,
 		describeBlobError,
-		describeRevisionDiffError,
-		diffPathStatus,
 		parseNonNegativeInt,
 		type BlobResponse,
-		type DiffSummary,
 		type TreeEntry,
 	} from './files-model';
 
@@ -47,7 +42,6 @@
 	let notice = $state<string | null>(null);
 	let chunk = $state<BlobResponse | null>(null);
 	let loadedBytes = $state<Uint8Array | null>(null);
-	let diffResult = $state<DiffSummary | null>(null);
 	let loadedRevision = $state<number | null>(null);
 	let token = 0;
 
@@ -82,7 +76,6 @@
 				notice = null;
 				chunk = null;
 				loadedBytes = null;
-				diffResult = null;
 				loadedRevision = null;
 			} else {
 				if (key !== lastRefresh) {
@@ -93,7 +86,6 @@
 					notice = null;
 					chunk = null;
 					loadedBytes = null;
-					diffResult = null;
 					loadedRevision = null;
 				}
 				if (!revisionTouched && current !== null) revisionInput = String(current);
@@ -126,7 +118,6 @@
 		if (decoded === null) {
 			chunk = null;
 			loadedBytes = null;
-			diffResult = null;
 			error = 'The service returned invalid base64 data for the blob chunk.';
 			return;
 		}
@@ -136,7 +127,6 @@
 		}
 		chunk = blob;
 		loadedBytes = concatBytes([base, decoded]);
-		diffResult = null;
 		loadedRevision = revision;
 		notice = noticeText;
 		error = null;
@@ -153,17 +143,9 @@
 		if (!workspaceId || loading) return;
 		const id = workspaceId;
 		const path = pathInput.trim();
-		const offsetValue = offset !== undefined ? String(offset) : offsetInput;
-		const built = buildBlobRequest(id, path, { offset: offsetValue, length: lengthInput });
-		if (!built.ok || !built.request) {
-			error = built.errors.join(' ') || 'Enter a valid path, offset and length.';
-			diffResult = null;
-			return;
-		}
 		const revision = parseNonNegativeInt(revisionInput);
 		if (revision === null) {
 			error = `Enter a non-negative whole revision number${currentRevision !== null ? ` (current revision is r${currentRevision})` : ''}.`;
-			diffResult = null;
 			return;
 		}
 		const current = currentRevision;
@@ -175,7 +157,17 @@
 			error = `Revision r${revision} is newer than the current workspace revision r${current}; choose a recorded revision at or below r${current}.`;
 			chunk = null;
 			loadedBytes = null;
-			diffResult = null;
+			return;
+		}
+		const offsetValue = offset !== undefined ? String(offset) : offsetInput;
+		const historical = revision !== current;
+		const built = buildBlobRequest(id, path, {
+			offset: offsetValue,
+			length: lengthInput,
+			revision: historical ? revision : undefined,
+		});
+		if (!built.ok || !built.request) {
+			error = built.errors.join(' ') || 'Enter a valid path, offset and length.';
 			return;
 		}
 
@@ -184,56 +176,24 @@
 		error = null;
 		if (!append) notice = null;
 		try {
-			if (revision !== current) {
-				const diffBuild = buildRevisionDiffRequest(id, revision, current, [path]);
-				if (!diffBuild.ok || !diffBuild.request) {
-					error = diffBuild.errors.join(' ') || 'Could not verify the file at that revision.';
-					return;
-				}
-				const comparison = await workspaceRevisionDiff(diffBuild.request);
-				if (myToken !== token || workspaceId !== id) return;
-				const status = diffPathStatus(comparison.summary, path);
-				if (status !== 'unchanged') {
-					chunk = null;
-					loadedBytes = null;
-					loadedRevision = null;
-					diffResult = comparison.summary;
-					offsetInput = offsetValue;
-					error =
-						status === 'added'
-							? `${path} was added after r${revision}; it did not exist at that revision. Showing the diff from r${revision} to r${current} instead.`
-							: status === 'removed'
-								? `${path} was removed between r${revision} and r${current}. POST /api/workspaces/blob reads only the current working tree, so the historical bytes cannot be fetched; the deletion diff below carries the old text.`
-								: `${path} changed between r${revision} and r${current}. POST /api/workspaces/blob has no revision parameter, so the historical bytes cannot be fetched; showing the diff instead. Restoring r${revision} (a new revision) is required to read the old bytes.`;
-					return;
-				}
-				const blob = await workspaceBlob(built.request);
-				if (myToken !== token || workspaceId !== id) return;
-				applyChunk(
-					blob,
-					append,
-					`No changes to ${path} between r${revision} and r${current}: the current bytes are identical to r${revision}. Showing the r${revision} content.`,
-					revision,
-				);
-				offsetInput = offsetValue;
-				return;
-			}
-
 			const blob = await workspaceBlob(built.request);
 			if (myToken !== token || workspaceId !== id) return;
-			applyChunk(blob, append, `Read ${path} at the current revision r${current}.`, current);
+			applyChunk(
+				blob,
+				append,
+				historical
+					? `Read ${path} at revision r${revision}.`
+					: `Read ${path} at the current revision r${current}.`,
+				revision,
+			);
 			offsetInput = offsetValue;
 		} catch (err) {
 			if (myToken !== token || workspaceId !== id) return;
 			if (err instanceof ApiError && err.status === 401) return;
-			error =
-				err instanceof ApiError && err.code === 'revision_not_found'
-					? describeRevisionDiffError(err)
-					: describeBlobError(err);
+			error = describeBlobError(err);
 			if (!append) {
 				chunk = null;
 				loadedBytes = null;
-				diffResult = null;
 				loadedRevision = null;
 			}
 		} finally {
@@ -253,7 +213,7 @@
 
 <Card
 	title="Blob view"
-	sub="Read raw file bytes as paged base64 chunks through POST /api/workspaces/blob. The request has no revision field: earlier revisions are checked with POST /api/git/diff and show identical bytes when unchanged, or the revision diff when the file changed."
+	sub="Read raw file bytes as paged base64 chunks through POST /api/workspaces/blob. Pass revision to read a file as recorded at an earlier revision; omitted reads the current working tree."
 >
 	<form class="stack" onsubmit={(event) => void loadChunk({ event })}>
 		<div class="field">
@@ -328,10 +288,11 @@
 		</div>
 		<p class="note">
 			POST /api/workspaces/blob fields: <code class="mono">id</code>, <code class="mono">path</code>,
-			<code class="mono">offset</code>, <code class="mono">length</code>. The service returns base64 for bytes
+			optional <code class="mono">revision</code>, <code class="mono">offset</code> and
+			<code class="mono">length</code>. The service returns base64 for bytes
 			<code class="mono">offset..offset+length</code>
-			and <code class="mono">next_offset</code> when more bytes follow. This endpoint reads the current tree only;
-			it accepts no revision field.
+			and <code class="mono">next_offset</code> when more bytes follow. With a revision below the current
+			one the recorded revision's bytes are returned; the current revision reads the working tree.
 		</p>
 		<div class="row actions">
 			<button class="btn primary" type="submit" disabled={!workspaceId || loading}>
@@ -346,32 +307,12 @@
 	</form>
 
 	{#if error}
-		<Callout
-			kind={diffResult ? 'gap' : 'err'}
-			title={diffResult ? 'Historical bytes unavailable' : 'Could not load bytes'}
-		>
+		<Callout kind="err" title="Could not load bytes">
 			{error}
 		</Callout>
 	{/if}
 	{#if notice && !error}
 		<Callout kind="info" title="Blob loaded">{notice}</Callout>
-	{/if}
-
-	{#if diffResult}
-		<div class="stack comparison" data-testid="files-blob-diff">
-			<div class="row diff-stats">
-				<Chip text={`${diffResult.files_changed} files changed`} variant="accent" />
-				<Chip text={`+${diffResult.insertions} insertions`} variant="ok" />
-				<Chip text={`-${diffResult.deletions} deletions`} variant="err" />
-				<span class="muted small">revision diff for {pathInput.trim()}</span>
-			</div>
-			{#if diffResult.truncated}
-				<Callout kind="gap" title="Diff truncated">
-					The service capped the unified diff text (1 MiB); the text below is partial.
-				</Callout>
-			{/if}
-			<FilesDiff diff={diffResult.diff} empty="No textual diff (the file may be binary)." />
-		</div>
 	{/if}
 
 	{#if chunk && loadedBytes && preview}
@@ -431,14 +372,12 @@
 		gap: 8px;
 		flex-wrap: wrap;
 	}
-	.blob-result,
-	.comparison {
+	.blob-result {
 		border-top: 1px solid var(--line-2);
 		padding-top: 12px;
 		gap: 8px;
 	}
-	.blob-meta,
-	.diff-stats {
+	.blob-meta {
 		gap: 6px;
 		flex-wrap: wrap;
 	}

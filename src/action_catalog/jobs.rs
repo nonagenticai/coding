@@ -5,8 +5,9 @@ use serde_json::{Map, Value, json};
 use crate::action_catalog::build::{self, ActionError, ActionRequest};
 use crate::action_catalog::{
     ActionBinding, ActionBuilder, ActionEntry, ActionGroup, Endpoint, ExecutionTarget,
-    FieldDescriptor, FieldKind,
+    FieldDescriptor, FieldKind, FieldLimits,
 };
+use crate::domain::MAX_ANALYZE_SCOPE_GLOBS;
 use crate::domain::{
     AnalyzeFamily, AnalyzeScope, AnalyzeSpec, CommandServices, CommandSpec, EvaluateSpec,
     GithubOperation, GithubSpec, IntelligenceDiagram, IntelligenceSpec, JobKind, NamedSource,
@@ -628,8 +629,16 @@ pub fn entries() -> Vec<ActionEntry> {
                     .item_kind(FieldKind::Enum)
                     .enum_values(ANALYZE_FAMILIES),
                 FieldDescriptor::path("path_prefix", "Path prefix", "Restrict analysis to files under this relative directory."),
-                FieldDescriptor::list("include", "Include globs", "Keep only paths matching these globs (at most 64)."),
-                FieldDescriptor::list("exclude", "Exclude globs", "Skip paths matching these globs (at most 64)."),
+                FieldDescriptor::list("include", "Include globs", "Keep only paths matching these globs (at most 64).")
+                    .limits(FieldLimits {
+                        max_items: Some(MAX_ANALYZE_SCOPE_GLOBS),
+                        ..FieldLimits::default()
+                    }),
+                FieldDescriptor::list("exclude", "Exclude globs", "Skip paths matching these globs (at most 64).")
+                    .limits(FieldLimits {
+                        max_items: Some(MAX_ANALYZE_SCOPE_GLOBS),
+                        ..FieldLimits::default()
+                    }),
                 FieldDescriptor::list("languages", "Languages", "Restrict analysis to these language names."),
             ],
             build_analyze,
@@ -857,12 +866,20 @@ fn intelligence_fields(include_diagrams: bool, include_anchors: bool) -> Vec<Fie
             "include",
             "Include globs",
             "Keep only paths matching these globs.",
-        ),
+        )
+        .limits(FieldLimits {
+            max_items: Some(MAX_ANALYZE_SCOPE_GLOBS),
+            ..FieldLimits::default()
+        }),
         FieldDescriptor::list(
             "exclude",
             "Exclude globs",
             "Skip paths matching these globs.",
-        ),
+        )
+        .limits(FieldLimits {
+            max_items: Some(MAX_ANALYZE_SCOPE_GLOBS),
+            ..FieldLimits::default()
+        }),
         FieldDescriptor::list(
             "languages",
             "Languages",

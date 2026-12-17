@@ -201,7 +201,6 @@ fn catalog_carries_ci_wait_git_validation_webhook_and_new_gateway_ops() {
         "git.push",
         "git.fetch",
         "validation.pr",
-        "webhooks.github.receive",
         "webhooks.list",
         "github.gateway.repo_tree",
         "github.gateway.repo_contents",
@@ -214,6 +213,12 @@ fn catalog_carries_ci_wait_git_validation_webhook_and_new_gateway_ops() {
             "catalog is missing {id}"
         );
     }
+    // Webhook intake is a GitHub-to-server callback (signed headers over the raw body), not a
+    // user-invokable action; the route stays registered but is deliberately not catalogued.
+    assert!(
+        action_catalog::find("webhooks.github.receive").is_none(),
+        "webhooks.github.receive must not be exposed as a callable action"
+    );
     let ci_wait = action_catalog::find("job.ci_wait").expect("ci_wait entry");
     let built = ci_wait
         .build_request(

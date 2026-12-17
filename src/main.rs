@@ -50,6 +50,10 @@ enum Command {
     Worker,
     /// Check this repository's working tree in a kata Pod; exit with the verdict.
     Check(CheckCmd),
+    /// Browse the machine-readable action catalog (`list`) or show one action (`show`).
+    Actions(client::actions::ActionsCmd),
+    /// Invoke one catalog action: build its typed request and submit it.
+    Action(client::actions::ActionCmd),
     /// Install or remove a git hook that runs `coding check`.
     Hook(HookCmd),
     /// Fail-closed Claude Code `PreToolUse` hook: allow only `mcp__coding__*` tools.
@@ -225,15 +229,23 @@ async fn main() -> ExitCode {
         }
         Command::Hook(cmd) => return run_hook(cmd),
         Command::McpHook => return coding::mcp::hook::run(),
+        Command::Actions(cmd) => {
+            return ExitCode::from(client::actions::run_actions(cmd).await);
+        }
+        Command::Action(cmd) => {
+            return ExitCode::from(client::actions::run_action(cmd).await);
+        }
         other => other,
     };
     telemetry::init_tracing();
     let result = match command {
         Command::Serve => serve().await,
         Command::Worker => worker_main().await,
-        Command::Check(_) | Command::Hook(_) | Command::McpHook => {
-            unreachable!("handled before telemetry")
-        }
+        Command::Check(_)
+        | Command::Hook(_)
+        | Command::McpHook
+        | Command::Actions(_)
+        | Command::Action(_) => unreachable!("handled before telemetry"),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -428,5 +440,62 @@ mod tests {
         };
         assert_eq!(cmd.gates, vec![KindArg::Build, KindArg::Test]);
         assert!(cmd.kind.is_none());
+    }
+
+    #[test]
+    fn action_flags_after_the_id_are_captured_for_catalog_parsing() {
+        let cli = Cli::try_parse_from([
+            "coding",
+            "action",
+            "job.test",
+            "--input",
+            "fields.json",
+            "--timeout_seconds",
+            "60",
+            "--wait",
+            "--json",
+            "--help",
+        ])
+        .expect("the action command parses");
+        let Some(Command::Action(cmd)) = cli.command else {
+            panic!("action subcommand");
+        };
+        assert_eq!(cmd.id, "job.test");
+        assert_eq!(
+            cmd.rest,
+            vec![
+                "--input",
+                "fields.json",
+                "--timeout_seconds",
+                "60",
+                "--wait",
+                "--json",
+                "--help"
+            ]
+        );
+    }
+
+    #[test]
+    fn actions_list_takes_group_target_and_json_flags() {
+        let cli = Cli::try_parse_from([
+            "coding",
+            "actions",
+            "list",
+            "--group",
+            "execution",
+            "--target",
+            "job",
+            "--json",
+        ])
+        .expect("the actions list command parses");
+        let Some(Command::Actions(cmd)) = cli.command else {
+            panic!("actions subcommand");
+        };
+        let client::actions::ActionsAction::List(list) = cmd.action else {
+            panic!("list subcommand");
+        };
+        assert_eq!(list.group.as_deref(), Some("execution"));
+        assert_eq!(list.target.as_deref(), Some("job"));
+        assert!(list.json);
     }
 }

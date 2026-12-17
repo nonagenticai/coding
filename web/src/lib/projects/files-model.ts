@@ -46,6 +46,7 @@ export interface ReadRequest {
 	paths?: string[];
 	start_line?: number;
 	end_line?: number;
+	revision?: number;
 }
 
 export interface ReadFile {
@@ -73,6 +74,7 @@ export interface BlobRequest {
 	path: string;
 	offset?: number;
 	length?: number;
+	revision?: number;
 }
 
 export interface BlobResponse {
@@ -323,8 +325,10 @@ export function buildTreeRequest(
 	return req;
 }
 
-export function buildReadRequest(id: string, path: string): ReadRequest {
-	return { id, path };
+export function buildReadRequest(id: string, path: string, revision?: number): ReadRequest {
+	const request: ReadRequest = { id, path };
+	if (revision !== undefined) request.revision = revision;
+	return request;
 }
 
 export function buildSearchRequest(
@@ -527,19 +531,28 @@ export function buildRevisionDiffRequest(
 
 /**
  * Build a `POST /api/workspaces/blob` request (src/routes/workspaces.rs `BlobRequest`):
- * `id`, `path`, optional `offset` (default 0) and `length` (default 512 KiB, max 8 MiB).
- * The request has no revision field, so blobs are always read from the current tree.
+ * `id`, `path`, optional `offset` (default 0), `length` (default 512 KiB, max 8 MiB) and
+ * `revision` (read the recorded revision's bytes; omitted reads the current tree).
  */
 export function buildBlobRequest(
 	id: string,
 	path: string,
-	opts: { offset?: string | number | null; length?: string | number | null } = {},
+	opts: {
+		offset?: string | number | null;
+		length?: string | number | null;
+		revision?: string | number | null;
+	} = {},
 ): RequestBuild<BlobRequest> {
 	const errors: string[] = [];
 	if (!id) errors.push('A workspace is required to read a blob.');
 	const pathError = validateWorkspacePath(path);
 	if (pathError) errors.push(pathError);
 	const request: BlobRequest = { id, path };
+	if (opts.revision !== undefined && opts.revision !== null && opts.revision !== '') {
+		const revision = parseNonNegativeInt(opts.revision);
+		if (revision === null) errors.push('Revision must be a non-negative whole number.');
+		else request.revision = revision;
+	}
 	if (opts.offset !== undefined && opts.offset !== null && opts.offset !== '') {
 		const offset = parseNonNegativeInt(opts.offset);
 		if (offset === null) errors.push('Offset must be a non-negative whole number of bytes.');
@@ -1523,11 +1536,14 @@ function describeUnknownError(error: unknown, fallback: string): string {
 	return fallback;
 }
 
-/** Explain a `POST /api/workspaces/blob` failure (missing path, invalid offset/length). */
+/** Explain a `POST /api/workspaces/blob` failure (missing path/revision, invalid offset/length). */
 export function describeBlobError(error: unknown): string {
 	if (error instanceof ApiError) {
 		if (error.code === 'file_not_found') {
-			return `File not found in the current workspace tree: ${error.message}. Check the path or pick the current revision.`;
+			return `File not found at the requested revision: ${error.message}. Check the path and revision.`;
+		}
+		if (error.code === 'revision_not_found') {
+			return `Revision not found: ${error.message}. Choose a recorded revision (revision 0 is the creation snapshot).`;
 		}
 		if (error.code === 'path_invalid') {
 			return `Path rejected: ${error.message}. Paths must be relative POSIX paths without leading "/", backslashes or ".." segments.`;

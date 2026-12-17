@@ -261,61 +261,15 @@ describe('FilesBlob component', () => {
 		expect(document.body.textContent ?? '').toContain('Binary bytes');
 	});
 
-	it('shows the revision diff instead of fabricated bytes when the file changed', async () => {
-		api.workspaceRevisionDiff.mockResolvedValue({
-			workspace_id: 'ws-1',
-			branch: 'main',
-			mode: 'revisions',
-			from_revision: 2,
-			to_revision: 5,
-			summary: summary({
-				files_changed: 1,
-				insertions: 1,
-				deletions: 1,
-				modified: ['src/a.ts'],
-				diff: '--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n',
-			}),
-		});
-		render(FilesBlob, props);
-		await settle();
-		const revisionInput = screen.getByLabelText('Revision') as HTMLInputElement;
-		await fireEvent.input(revisionInput, { target: { value: '2' } });
-		await fireEvent.click(screen.getByRole('button', { name: 'Load bytes' }));
-		await settle();
-
-		expect(api.workspaceRevisionDiff).toHaveBeenCalledWith({
-			workspace_id: 'ws-1',
-			mode: 'revisions',
-			from_revision: 2,
-			to_revision: 5,
-			paths: ['src/a.ts'],
-		});
-		expect(api.workspaceBlob).not.toHaveBeenCalled();
-		const text = document.body.textContent ?? '';
-		expect(text).toContain('Historical bytes unavailable');
-		expect(text).toContain('changed between r2 and r5');
-		expect(text).toContain('no revision parameter');
-		expect(screen.getByTestId('files-blob-diff').textContent ?? '').toContain('-old');
-		expect(screen.queryByTestId('files-blob-result')).toBeNull();
-	});
-
-	it('shows identical current bytes when the file is unchanged at the chosen revision', async () => {
-		api.workspaceRevisionDiff.mockResolvedValue({
-			workspace_id: 'ws-1',
-			branch: 'main',
-			mode: 'revisions',
-			from_revision: 2,
-			to_revision: 5,
-			summary: summary(),
-		});
+	it('reads historical bytes natively with the revision field and no diff round-trip', async () => {
 		api.workspaceBlob.mockResolvedValue({
 			path: 'src/a.ts',
-			sha256: 'c'.repeat(64),
-			size: 5,
+			sha256: 'e'.repeat(64),
+			size: 6,
 			offset: 0,
-			length: 5,
+			length: 6,
 			encoding: 'base64',
-			data: base64('hello'),
+			data: base64('old-v2'),
 			truncated: false,
 		});
 		render(FilesBlob, props);
@@ -329,9 +283,89 @@ describe('FilesBlob component', () => {
 			id: 'ws-1',
 			path: 'src/a.ts',
 			offset: 0,
+			revision: 2,
 		});
-		expect(document.body.textContent ?? '').toContain('No changes to src/a.ts between r2 and r5');
-		expect(screen.getByTestId('files-blob-text').textContent).toBe('hello');
+		expect(api.workspaceRevisionDiff).not.toHaveBeenCalled();
+		expect(screen.getByTestId('files-blob-text').textContent).toBe('old-v2');
+		expect(screen.queryByTestId('files-blob-diff')).toBeNull();
+		const text = document.body.textContent ?? '';
+		expect(text).toContain('Read src/a.ts at revision r2.');
+		expect(text).toContain('r2');
+	});
+
+	it('passes the historical revision on paged chunks and keeps binary hex previews', async () => {
+		api.workspaceBlob
+			.mockResolvedValueOnce({
+				path: 'assets/logo.png',
+				sha256: 'd'.repeat(64),
+				size: 3,
+				offset: 0,
+				length: 2,
+				encoding: 'base64',
+				data: bytesToBase64(new Uint8Array([0, 1])),
+				truncated: true,
+				next_offset: 2,
+			})
+			.mockResolvedValueOnce({
+				path: 'assets/logo.png',
+				sha256: 'd'.repeat(64),
+				size: 3,
+				offset: 2,
+				length: 1,
+				encoding: 'base64',
+				data: bytesToBase64(new Uint8Array([255])),
+				truncated: false,
+			});
+		render(FilesBlob, { ...props, currentPath: 'assets/logo.png' });
+		await settle();
+		const revisionInput = screen.getByLabelText('Revision') as HTMLInputElement;
+		await fireEvent.input(revisionInput, { target: { value: '3' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Load bytes' }));
+		await settle();
+		await fireEvent.click(screen.getByRole('button', { name: /Load next chunk from byte 2/ }));
+		await settle();
+
+		expect(api.workspaceBlob).toHaveBeenNthCalledWith(1, {
+			id: 'ws-1',
+			path: 'assets/logo.png',
+			offset: 0,
+			revision: 3,
+		});
+		expect(api.workspaceBlob).toHaveBeenNthCalledWith(2, {
+			id: 'ws-1',
+			path: 'assets/logo.png',
+			offset: 2,
+			revision: 3,
+		});
+		expect(api.workspaceRevisionDiff).not.toHaveBeenCalled();
+		expect(screen.getByTestId('files-blob-hex').textContent).toBe('00 01 ff');
+	});
+
+	it('reports missing historical revisions and files honestly without a diff fallback', async () => {
+		render(FilesBlob, props);
+		await settle();
+		const revisionInput = screen.getByLabelText('Revision') as HTMLInputElement;
+		await fireEvent.input(revisionInput, { target: { value: '3' } });
+		api.workspaceBlob.mockRejectedValueOnce(
+			new ApiError(404, 'revision_not_found', 'workspace ws-1 has no revision 3'),
+		);
+		await fireEvent.click(screen.getByRole('button', { name: 'Load bytes' }));
+		await settle();
+		let text = document.body.textContent ?? '';
+		expect(text).toContain('Could not load bytes');
+		expect(text).toContain('Revision not found');
+		expect(text).toContain('revision 0');
+		expect(screen.queryByTestId('files-blob-result')).toBeNull();
+
+		api.workspaceBlob.mockRejectedValueOnce(
+			new ApiError(404, 'file_not_found', 'later.txt is not in workspace ws-1'),
+		);
+		await fireEvent.click(screen.getByRole('button', { name: 'Load bytes' }));
+		await settle();
+		text = document.body.textContent ?? '';
+		expect(text).toContain('File not found at the requested revision');
+		expect(api.workspaceRevisionDiff).not.toHaveBeenCalled();
+		expect(screen.queryByTestId('files-blob-diff')).toBeNull();
 	});
 
 	it('rejects a future revision and reports blob errors clearly', async () => {

@@ -14,6 +14,7 @@ pub mod git;
 pub mod github;
 pub mod jobs;
 pub mod packages;
+pub mod projects;
 pub mod quality;
 pub mod security;
 pub mod sessions;
@@ -53,6 +54,8 @@ pub enum ActionGroup {
     Packages,
     /// Evidence bundles and annotations that carry no model call.
     Annotations,
+    /// Tenant-scoped project groups of workspace repositories.
+    Projects,
 }
 
 impl ActionGroup {
@@ -71,6 +74,7 @@ impl ActionGroup {
             Self::Sessions => "sessions",
             Self::Packages => "packages",
             Self::Annotations => "annotations",
+            Self::Projects => "projects",
         }
     }
 }
@@ -136,6 +140,8 @@ pub enum FieldKind {
     Edits,
     /// A list of named sources for multi-source jobs (typed [`crate::domain::NamedSource`] objects).
     NamedSources,
+    /// A list of test case outcome objects (`{name, status, duration_ms?, message?}`).
+    TestCases,
 }
 
 impl FieldKind {
@@ -158,6 +164,7 @@ impl FieldKind {
             Self::Snippet => "snippet",
             Self::Edits => "edits",
             Self::NamedSources => "named_sources",
+            Self::TestCases => "test_cases",
         }
     }
 }
@@ -174,6 +181,9 @@ pub struct FieldLimits {
     /// Longest accepted string, in bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_length: Option<usize>,
+    /// Fewest accepted list items.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_items: Option<usize>,
     /// Most accepted list items.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_items: Option<usize>,
@@ -720,6 +730,7 @@ pub fn catalog() -> ActionCatalog {
     actions.extend(sessions::entries());
     actions.extend(packages::entries());
     actions.extend(annotations::entries());
+    actions.extend(projects::entries());
     ActionCatalog {
         version: CATALOG_VERSION,
         actions,
@@ -995,7 +1006,30 @@ mod tests {
                 ),
                 FieldKind::Integer => json!(field.limits.as_ref().and_then(|l| l.min).unwrap_or(1)),
                 FieldKind::Boolean => json!(false),
-                FieldKind::List | FieldKind::Edits => json!([]),
+                FieldKind::List | FieldKind::Edits => {
+                    if field
+                        .limits
+                        .as_ref()
+                        .and_then(|limits| limits.min_items)
+                        .is_some_and(|min| min > 0)
+                    {
+                        json!(["example"])
+                    } else {
+                        json!([])
+                    }
+                }
+                FieldKind::TestCases => {
+                    if field
+                        .limits
+                        .as_ref()
+                        .and_then(|limits| limits.min_items)
+                        .is_some_and(|min| min > 0)
+                    {
+                        json!([{"name": "example", "status": "passed"}])
+                    } else {
+                        json!([])
+                    }
+                }
                 FieldKind::Source => json!({"kind": "workspace", "id": "ws-example"}),
                 FieldKind::NamedSources => json!([{
                     "name": "target",
@@ -1007,6 +1041,9 @@ mod tests {
         }
         if entry.id == "job.image_scan" {
             values.insert("image".to_owned(), json!("ghcr.io/example/image:1"));
+        }
+        if entry.id == "workspace.import" {
+            values.insert("repo".to_owned(), json!("owner/repo"));
         }
         values
     }
@@ -1153,5 +1190,222 @@ mod tests {
             WorkspaceAction::OpMove,
             WorkspaceAction::OpCopy,
         ]
+    }
+
+    fn object(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(map) => map,
+            other => panic!("expected object, got {other}"),
+        }
+    }
+
+    fn all_edit_ops() -> Value {
+        json!([
+            {"op": "write", "path": "src/a.rs", "text": "hi"},
+            {"op": "edit", "path": "src/a.rs", "old_text": "hi", "new_text": "bye"},
+            {"op": "patch", "path": "src/a.rs", "diff": "--- a.rs\n+++ b.rs\n"},
+            {"op": "mkdir", "path": "src/new"},
+            {"op": "delete", "path": "src/b.rs"},
+            {"op": "move", "from": "src/a.rs", "to": "src/c.rs"},
+            {"op": "copy", "from": "src/c.rs", "to": "src/d.rs"}
+        ])
+    }
+
+    #[test]
+    fn edits_fields_accept_typed_edit_ops_for_every_affected_action() {
+        let ops = all_edit_ops();
+        let apply = find("workspace.apply").expect("workspace.apply");
+        let built = apply
+            .build_request(&object(json!({"id": "ws-1", "ops": ops.clone()})))
+            .expect("workspace.apply accepts edit ops");
+        assert_eq!(built.path, "/api/workspaces/apply");
+        assert_eq!(
+            built.body["ops"].as_array().expect("ops array").len(),
+            7,
+            "every EditOp variant validates"
+        );
+
+        let evaluate = find("job.evaluate").expect("job.evaluate");
+        let built = evaluate
+            .build_request(&object(json!({
+                "source": {"kind": "workspace", "id": "ws-1"},
+                "changes": ops.clone()
+            })))
+            .expect("job.evaluate accepts edit ops");
+        let parsed: crate::domain::CreateJobRequest =
+            serde_json::from_value(built.body).expect("job body");
+        assert_eq!(parsed.kind, JobKind::Evaluate);
+        assert_eq!(
+            parsed.input.evaluate.expect("evaluate spec").changes.len(),
+            7
+        );
+
+        let sync = find("session.sync").expect("session.sync");
+        let built = sync
+            .build_request(&object(json!({"id": "session-1", "changes": ops})))
+            .expect("session.sync accepts edit ops");
+        assert_eq!(built.path, "/api/sessions/sync");
+        assert_eq!(
+            built.body["changes"]
+                .as_array()
+                .expect("changes array")
+                .len(),
+            7
+        );
+    }
+
+    #[test]
+    fn edits_fields_reject_unknown_or_malformed_edit_ops_with_a_clear_error() {
+        for (id, payload, field) in [
+            (
+                "workspace.apply",
+                json!({"id": "ws-1", "ops": [{"op": "bogus", "path": "x"}]}),
+                "ops",
+            ),
+            (
+                "job.evaluate",
+                json!({"source": {"kind": "workspace", "id": "ws-1"}, "changes": [{"op": "write"}]}),
+                "changes",
+            ),
+            (
+                "session.sync",
+                json!({"id": "session-1", "changes": ["not-an-object"]}),
+                "changes",
+            ),
+        ] {
+            let entry = find(id).expect("entry");
+            let error = entry
+                .build_request(&object(payload))
+                .expect_err("invalid edit op must be rejected");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with(&format!("{field}: invalid edit op:")),
+                "{id}: unexpected error {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_item_limits_are_enforced() {
+        let batch = find("testing.batch").expect("testing.batch");
+        let too_many = Value::Array(vec![json!("t"); 17]);
+        for filters in [json!([]), too_many] {
+            let error = batch
+                .build_request(&object(json!({
+                    "source": {"kind": "workspace", "id": "ws-1"},
+                    "filters": filters
+                })))
+                .expect_err("filters count outside 1..=16 must be rejected");
+            assert!(
+                error.to_string().contains("must have at"),
+                "unexpected error {error}"
+            );
+        }
+        let built = batch
+            .build_request(&object(json!({
+                "source": {"kind": "workspace", "id": "ws-1"},
+                "filters": ["a", "b"]
+            })))
+            .expect("valid batch");
+        assert_eq!(built.body["filters"], json!(["a", "b"]));
+
+        let record = find("testing.history_record").expect("testing.history_record");
+        let cases: Vec<Value> = (0..501)
+            .map(|index| json!({"name": format!("case_{index}"), "status": "passed"}))
+            .collect();
+        let error = record
+            .build_request(&object(json!({
+                "workspace_id": "ws-1",
+                "cases": Value::Array(cases)
+            })))
+            .expect_err("over 500 cases must be rejected");
+        assert!(error.to_string().contains("at most 500 items"));
+    }
+
+    #[test]
+    fn analysis_scope_globs_cap_at_64() {
+        let globs: Vec<String> = (0..65).map(|index| format!("src/{index}/**")).collect();
+        for id in ["job.analyze", "analyze.structure", "job.graph"] {
+            let entry = find(id).expect("entry");
+            let mut fields = json!({
+                "source": {"kind": "inline", "files": []},
+                "include": globs
+            });
+            if id == "job.analyze" {
+                fields["families"] = json!([]);
+            }
+            let error = entry
+                .build_request(&object(fields))
+                .expect_err("over 64 include globs must be rejected");
+            assert!(
+                error.to_string().contains("at most 64 items"),
+                "{id}: unexpected error {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_record_cases_must_be_typed_objects() {
+        let entry = find("testing.history_record").expect("testing.history_record");
+        let built = entry
+            .build_request(&object(json!({
+                "workspace_id": "ws-1",
+                "cases": [
+                    {"name": "suite::passes", "status": "passed", "duration_ms": 5},
+                    {"name": "suite::fails", "status": "failed", "message": "boom"}
+                ]
+            })))
+            .expect("typed cases are accepted");
+        assert_eq!(built.body["cases"].as_array().expect("cases").len(), 2);
+
+        for cases in [
+            json!(["not-an-object"]),
+            json!([{"name": "x"}]),
+            json!([{"name": "x", "status": "unknown"}]),
+            json!([{"name": "x", "status": "passed", "extra": 1}]),
+            json!([{"name": "dup", "status": "passed"}, {"name": "dup", "status": "failed"}]),
+        ] {
+            let error = entry
+                .build_request(&object(json!({
+                    "workspace_id": "ws-1",
+                    "cases": cases
+                })))
+                .expect_err("malformed case objects must be rejected");
+            assert!(
+                error.to_string().starts_with("cases:"),
+                "unexpected error {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_import_accepts_upload_without_repo() {
+        let import = find("workspace.import").expect("workspace.import");
+        let built = import
+            .build_request(&object(json!({"id": "ws-1", "upload_id": "src-1"})))
+            .expect("upload import needs no repo");
+        assert_eq!(built.body["from"], json!({"kind": "upload", "id": "src-1"}));
+        let error = import
+            .build_request(&object(json!({"id": "ws-1"})))
+            .expect_err("neither upload_id nor repo must be rejected");
+        assert!(
+            error.to_string().contains("repo"),
+            "unexpected error {error}"
+        );
+    }
+
+    #[test]
+    fn webhooks_receive_route_is_registered_but_not_catalogued() {
+        assert!(find("webhooks.github.receive").is_none());
+        let spec = crate::openapi();
+        assert!(
+            spec.paths
+                .paths
+                .get("/api/webhooks/github")
+                .and_then(|item| item.post.as_ref())
+                .is_some(),
+            "POST /api/webhooks/github must stay registered"
+        );
     }
 }

@@ -66,6 +66,7 @@ fn tool_definition(entry: &ActionEntry) -> Value {
     })
 }
 
+#[allow(clippy::too_many_lines)] // reason: one exhaustive schema arm per catalog field kind.
 fn field_schema(field: &FieldDescriptor) -> Value {
     let mut schema = Map::new();
     schema.insert("title".to_owned(), json!(field.title));
@@ -115,10 +116,39 @@ fn field_schema(field: &FieldDescriptor) -> Value {
                 _ => json!({"type": "string"}),
             };
             schema.insert("items".to_owned(), items);
-            if let Some(limits) = &field.limits
-                && let Some(max_items) = limits.max_items
-            {
-                schema.insert("maxItems".to_owned(), json!(max_items));
+            if let Some(limits) = &field.limits {
+                if let Some(min_items) = limits.min_items {
+                    schema.insert("minItems".to_owned(), json!(min_items));
+                }
+                if let Some(max_items) = limits.max_items {
+                    schema.insert("maxItems".to_owned(), json!(max_items));
+                }
+            }
+        }
+        FieldKind::TestCases => {
+            schema.insert("type".to_owned(), json!("array"));
+            schema.insert(
+                "items".to_owned(),
+                json!({
+                    "type": "object",
+                    "description": "Test case outcome {name, status (passed|failed|skipped), duration_ms?, message?}.",
+                    "required": ["name", "status"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "status": {"type": "string", "enum": ["passed", "failed", "skipped"]},
+                        "duration_ms": {"type": "integer", "minimum": 0},
+                        "message": {"type": "string"}
+                    },
+                    "additionalProperties": false
+                }),
+            );
+            if let Some(limits) = &field.limits {
+                if let Some(min_items) = limits.min_items {
+                    schema.insert("minItems".to_owned(), json!(min_items));
+                }
+                if let Some(max_items) = limits.max_items {
+                    schema.insert("maxItems".to_owned(), json!(max_items));
+                }
             }
         }
         FieldKind::Edits => {

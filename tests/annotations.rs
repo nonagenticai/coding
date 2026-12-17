@@ -109,11 +109,12 @@ fn catalog_has_one_typed_entry_per_route() {
         );
         assert_eq!(entry.destructive, *destructive, "{} destructive", entry.id);
         assert!(!entry.fields.is_empty(), "{} has no fields", entry.id);
-        let expected_target = match *path {
-            "/api/evidence/bug_hunt" | "/api/evidence/test_failure" => ExecutionTarget::Job,
-            _ => ExecutionTarget::Workspace,
-        };
-        assert_eq!(entry.target, expected_target, "{} target", entry.id);
+        assert_eq!(
+            entry.target,
+            ExecutionTarget::Workspace,
+            "{} target",
+            entry.id
+        );
         for field in &entry.fields {
             if field.kind == action_catalog::FieldKind::Enum {
                 assert!(!field.enum_values.is_empty(), "{} {}", entry.id, field.name);
