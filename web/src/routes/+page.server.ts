@@ -1,16 +1,16 @@
-import { requireToken } from '$lib/server/session';
+import { requireSession } from '$lib/server/session';
 import { pageUpstream } from '$lib/server/proxy';
 import { apiErrorFrom } from '$lib/api/errors';
 import type { Capabilities, HealthResponse, Job, JobsListResponse } from '$lib/api/types';
 import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ cookies, url }) => {
-	const token = requireToken(cookies, url);
+	await requireSession(cookies, url);
 
 	const [health, capabilities, list] = await Promise.all([
-		pageUpstream<HealthResponse>(token, '/api/health', {}, cookies, url),
-		pageUpstream<Capabilities>(token, '/api/capabilities', {}, cookies, url),
-		pageUpstream<JobsListResponse>(token, '/api/jobs/list', { json: { limit: 5 } }, cookies, url),
+		pageUpstream<HealthResponse>(cookies, url, '/api/health', {}),
+		pageUpstream<Capabilities>(cookies, url, '/api/capabilities', {}),
+		pageUpstream<JobsListResponse>(cookies, url, '/api/jobs/list', { json: { limit: 5 } }),
 	]);
 
 	const jobs: Job[] = list.ok && Array.isArray(list.data?.jobs) ? list.data.jobs.slice(0, 5) : [];

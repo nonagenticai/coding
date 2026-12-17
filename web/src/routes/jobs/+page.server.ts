@@ -1,5 +1,5 @@
 import { fail, redirect } from '@sveltejs/kit';
-import { requireToken } from '$lib/server/session';
+import { requireSession } from '$lib/server/session';
 import { pageUpstream } from '$lib/server/proxy';
 import { apiErrorFrom } from '$lib/api/errors';
 import { parseTrail } from '$lib/helpers';
@@ -13,7 +13,7 @@ function failStatus(status: number): number {
 }
 
 export const load: PageServerLoad = async ({ cookies, url }) => {
-	const token = requireToken(cookies, url);
+	await requireSession(cookies, url);
 	const kind = url.searchParams.get('kind')?.trim() ?? '';
 	const status = url.searchParams.get('status')?.trim() ?? '';
 	const after = url.searchParams.get('after')?.trim() ?? '';
@@ -25,8 +25,8 @@ export const load: PageServerLoad = async ({ cookies, url }) => {
 	if (status) body.status = status;
 
 	const [capabilities, list] = await Promise.all([
-		pageUpstream<Capabilities>(token, '/api/capabilities', {}, cookies, url),
-		pageUpstream<JobsListResponse>(token, '/api/jobs/list', { json: body }, cookies, url),
+		pageUpstream<Capabilities>(cookies, url, '/api/capabilities', {}),
+		pageUpstream<JobsListResponse>(cookies, url, '/api/jobs/list', { json: body }),
 	]);
 
 	const jobs: Job[] = list.ok && Array.isArray(list.data?.jobs) ? list.data.jobs : [];
@@ -48,7 +48,7 @@ export const load: PageServerLoad = async ({ cookies, url }) => {
 
 export const actions: Actions = {
 	upload: async ({ request, cookies, url }) => {
-		const token = requireToken(cookies, url);
+		await requireSession(cookies, url);
 		let formData: FormData;
 		try {
 			formData = await request.formData();
@@ -67,13 +67,12 @@ export const actions: Actions = {
 			return fail(413, { uploadMessage: 'The source archive exceeds the 32 MiB limit.', uploaded: null });
 		}
 		const bytes = new Uint8Array(await file.arrayBuffer());
-		const res = await pageUpstream<SourceUpload>(
-			token,
-			'/api/sources',
-			{ method: 'POST', body: bytes, contentType: 'application/gzip', timeoutMs: 180_000 },
-			cookies,
-			url,
-		);
+		const res = await pageUpstream<SourceUpload>(cookies, url, '/api/sources', {
+			method: 'POST',
+			body: bytes,
+			contentType: 'application/gzip',
+			timeoutMs: 180_000,
+		});
 		if (res.ok && res.data) {
 			return { uploaded: res.data, uploadMessage: null };
 		}
@@ -84,7 +83,7 @@ export const actions: Actions = {
 	},
 
 	submit: async ({ request, cookies, url }) => {
-		const token = requireToken(cookies, url);
+		await requireSession(cookies, url);
 		const formData = await request.formData();
 		const str = (name: string) => {
 			const v = formData.get(name);
@@ -153,7 +152,7 @@ export const actions: Actions = {
 		}
 		if (idempotencyKey) payload.idempotency_key = idempotencyKey;
 
-		const res = await pageUpstream<Job>(token, '/api/jobs', { method: 'POST', json: payload }, cookies, url);
+		const res = await pageUpstream<Job>(cookies, url, '/api/jobs', { method: 'POST', json: payload });
 		if (res.ok && res.data?.id) {
 			throw redirect(303, `/jobs/${encodeURIComponent(res.data.id)}`);
 		}

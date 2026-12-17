@@ -1,9 +1,15 @@
-import { redirect, type Cookies } from '@sveltejs/kit';
+import { error, redirect } from '@sveltejs/kit';
 import { CODING_UPSTREAM } from '$app/env/private';
-import { SESSION_COOKIE } from '$lib/session';
 import { errorResponse, resolveUpstreamUrl } from '$lib/helpers';
 import { expectedOrigin } from './origin';
-import { clearSessionCookie, openSession } from './session';
+import {
+	clearIdTokenCookie,
+	clearSessionCookie,
+	getSession,
+	loginRedirect,
+	resolveSession,
+	type CookieJar,
+} from './session';
 
 export const MAX_BODY_BYTES = 34 * 1024 * 1024;
 const BODY_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -22,7 +28,7 @@ const UPLOAD_TIMEOUT_MS = 180_000;
 
 export interface ProxyEvent {
 	request: Request;
-	cookies: Pick<Cookies, 'get' | 'delete'>;
+	cookies: CookieJar;
 	params: { rest?: string };
 	url: URL;
 }
@@ -112,21 +118,38 @@ async function readRequestBody(request: Request): Promise<BodyResult> {
 	return { ok: true, body: out };
 }
 
+function forwardResponse(upstream: Response): Response {
+	const responseHeaders = new Headers();
+	for (const name of RESPONSE_HEADERS) {
+		const value = upstream.headers.get(name);
+		if (value !== null) responseHeaders.set(name, value);
+	}
+	const nullBody = upstream.status === 204 || upstream.status === 304;
+	return new Response(nullBody ? null : upstream.body, {
+		status: upstream.status,
+		headers: responseHeaders,
+	});
+}
+
 /**
  * Same-origin BFF proxy for `/api/*` → `${CODING_UPSTREAM}/api/*`.
  *
- * The session bearer is the ONLY credential sent upstream. Browser credentials,
- * tenant headers and hop-by-hop headers are never forwarded.
+ * The session's Keycloak access token is the ONLY credential sent upstream, as
+ * `Authorization: Bearer <access_token>` so the edge JWT mode resolves tenant + licence.
+ * Browser credentials, tenant headers and hop-by-hop headers are never forwarded.
  */
 export async function proxy(event: ProxyEvent, fetchImpl: FetchLike = fetch): Promise<Response> {
 	const method = event.request.method.toUpperCase();
+	const now = Date.now();
 
 	if (isForbiddenOrigin(event.request, event.url)) {
 		return errorResponse(403, 'forbidden', 'Cross-origin request refused');
 	}
 
-	const session = openSession(event.cookies.get(SESSION_COOKIE));
-	if (!session) return errorResponse(401, 'unauthorized', 'Sign in to continue');
+	// Presence check first: no cookie (or a rejected v1 cookie) is 401 before anything else.
+	if (!getSession(event.cookies, now)) {
+		return errorResponse(401, 'unauthorized', 'Sign in to continue');
+	}
 
 	const upstreamUrl = resolveUpstreamUrl(CODING_UPSTREAM, event.params.rest, event.url.search);
 	if (!upstreamUrl) return errorResponse(400, 'bad_request', 'Invalid API path');
@@ -147,53 +170,86 @@ export async function proxy(event: ProxyEvent, fetchImpl: FetchLike = fetch): Pr
 		}
 		return errorResponse(400, 'bad_request', 'Invalid request body');
 	}
+	const requestBody = bodyResult.body;
 
-	const headers = new Headers();
-	for (const name of FORWARD_HEADERS) {
-		const value = event.request.headers.get(name);
-		if (value !== null) headers.set(name, value);
+	// Refresh before calling upstream when the access token is near expiry.
+	const resolved = await resolveSession(event.cookies, { now, fetchImpl });
+	if (resolved.kind === 'unavailable') {
+		return errorResponse(503, 'auth_unavailable', 'Sign-in service temporarily unavailable', true);
 	}
-	if (bodyType && BODY_METHODS.has(method)) headers.set('content-type', bodyType);
-	// Overwrite anything the browser could have sent, then set the upstream-only auth headers.
-	headers.set('authorization', `Bearer ${session.token}`);
-	headers.set('accept-encoding', 'identity');
+	if (resolved.kind !== 'ok') return errorResponse(401, 'unauthorized', 'Sign in to continue');
+	let session = resolved.session;
 
 	const timeoutMs = bodyType === 'application/gzip' ? UPLOAD_TIMEOUT_MS : UPSTREAM_TIMEOUT_MS;
-	let upstream: Response;
-	try {
-		const init: RequestInit = {
-			method,
-			headers,
-			redirect: 'manual',
-			signal: AbortSignal.timeout(timeoutMs),
-		};
-		if (bodyResult.body && bodyResult.body.byteLength > 0) {
-			init.body = bodyResult.body as unknown as BodyInit;
+
+	const sendUpstream = async (
+		accessToken: string,
+	): Promise<{ ok: true; response: Response } | { ok: false; response: Response }> => {
+		const headers = new Headers();
+		for (const name of FORWARD_HEADERS) {
+			const value = event.request.headers.get(name);
+			if (value !== null) headers.set(name, value);
 		}
-		upstream = await fetchImpl(upstreamUrl.toString(), init);
-	} catch (err) {
-		const name = (err as { name?: string } | null)?.name;
-		const timedOut = name === 'TimeoutError' || name === 'AbortError';
-		const status = timedOut ? 504 : 502;
-		console.error(method, event.url.pathname, status);
-		return timedOut
-			? errorResponse(504, 'upstream_timeout', 'Coding service timed out', true)
-			: errorResponse(502, 'upstream_unavailable', 'Coding service unavailable', true);
+		if (bodyType && BODY_METHODS.has(method)) headers.set('content-type', bodyType);
+		// Overwrite anything the browser could have sent, then set the upstream-only auth headers.
+		headers.set('authorization', `Bearer ${accessToken}`);
+		headers.set('accept-encoding', 'identity');
+		try {
+			const init: RequestInit = {
+				method,
+				headers,
+				redirect: 'manual',
+				signal: AbortSignal.timeout(timeoutMs),
+			};
+			if (requestBody && requestBody.byteLength > 0) {
+				init.body = requestBody as unknown as BodyInit;
+			}
+			const response = await fetchImpl(upstreamUrl.toString(), init);
+			return { ok: true, response };
+		} catch (err) {
+			const name = (err as { name?: string } | null)?.name;
+			const timedOut = name === 'TimeoutError' || name === 'AbortError';
+			const status = timedOut ? 504 : 502;
+			console.error(method, event.url.pathname, status);
+			return {
+				ok: false,
+				response: timedOut
+					? errorResponse(504, 'upstream_timeout', 'Coding service timed out', true)
+					: errorResponse(502, 'upstream_unavailable', 'Coding service unavailable', true),
+			};
+		}
+	};
+
+	let attempt = await sendUpstream(session.access_token);
+	if (!attempt.ok) return attempt.response;
+
+	if (attempt.response.status === 401) {
+		// One forced refresh + retry; the request body is already buffered so retrying is safe.
+		const forced = await resolveSession(event.cookies, {
+			now: Date.now(),
+			fetchImpl,
+			force: true,
+		});
+		if (forced.kind === 'unavailable') {
+			return errorResponse(503, 'auth_unavailable', 'Sign-in service temporarily unavailable', true);
+		}
+		if (forced.kind !== 'ok') {
+			return errorResponse(401, 'unauthorized', 'Sign in to continue');
+		}
+		session = forced.session;
+		attempt = await sendUpstream(session.access_token);
+		if (!attempt.ok) return attempt.response;
+		if (attempt.response.status === 401) {
+			clearSessionCookie(event.cookies);
+			clearIdTokenCookie(event.cookies);
+			return errorResponse(401, 'unauthorized', 'Sign in to continue');
+		}
 	}
 
-	if (upstream.status === 401) clearSessionCookie(event.cookies);
+	const upstream = attempt.response;
+	// 402/403 licence/entitlement denials and 5xx pass through unchanged; the session stays.
 	if (upstream.status >= 500) console.error(method, event.url.pathname, upstream.status);
-
-	const responseHeaders = new Headers();
-	for (const name of RESPONSE_HEADERS) {
-		const value = upstream.headers.get(name);
-		if (value !== null) responseHeaders.set(name, value);
-	}
-	const nullBody = upstream.status === 204 || upstream.status === 304;
-	return new Response(nullBody ? null : upstream.body, {
-		status: upstream.status,
-		headers: responseHeaders,
-	});
+	return forwardResponse(upstream);
 }
 
 export interface UpstreamResult<T = unknown> {
@@ -210,7 +266,7 @@ export interface CallUpstreamOptions {
 	timeoutMs?: number;
 }
 
-/** Server-side JSON call to the coding upstream with the session bearer. */
+/** Server-side JSON call to the coding upstream with the Keycloak access token. */
 export async function callUpstream<T = unknown>(
 	token: string | null,
 	path: string,
@@ -257,21 +313,37 @@ export async function callUpstream<T = unknown>(
 }
 
 /**
- * Page-load wrapper: an upstream 401 clears the stale session cookie and sends the user
- * back to /login, preserving the same-origin path as `next`.
+ * Page-load wrapper: refreshes near-expiry tokens, retries once after an upstream 401 with a
+ * forced refresh, and only sends the user to /login when the session can no longer be used.
+ * 402/403 licence denials are returned as-is and never clear the session.
  */
 export async function pageUpstream<T = unknown>(
-	token: string,
-	path: string,
-	options: CallUpstreamOptions,
-	cookies: Pick<Cookies, 'delete'>,
+	cookies: CookieJar,
 	url: URL,
+	path: string,
+	options: CallUpstreamOptions = {},
 	fetchImpl: FetchLike = fetch,
 ): Promise<UpstreamResult<T>> {
-	const result = await callUpstream<T>(token, path, options, fetchImpl);
-	if (result.status === 401) {
-		clearSessionCookie(cookies);
-		throw redirect(303, '/login?next=' + encodeURIComponent(url.pathname + url.search));
+	const resolved = await resolveSession(cookies, { fetchImpl });
+	if (resolved.kind === 'unavailable') {
+		throw error(503, 'Sign-in service temporarily unavailable');
 	}
-	return result;
+	if (resolved.kind !== 'ok') throw redirect(303, loginRedirect(url));
+
+	const result = await callUpstream<T>(resolved.session.access_token, path, options, fetchImpl);
+	if (result.status !== 401) return result;
+
+	const forced = await resolveSession(cookies, { fetchImpl, force: true });
+	if (forced.kind === 'unavailable') {
+		throw error(503, 'Sign-in service temporarily unavailable');
+	}
+	if (forced.kind !== 'ok') throw redirect(303, loginRedirect(url));
+
+	const retry = await callUpstream<T>(forced.session.access_token, path, options, fetchImpl);
+	if (retry.status === 401) {
+		clearSessionCookie(cookies);
+		clearIdTokenCookie(cookies);
+		throw redirect(303, loginRedirect(url));
+	}
+	return retry;
 }

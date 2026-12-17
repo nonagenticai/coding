@@ -1,24 +1,70 @@
 // In-memory mock of the coding upstream API for Playwright e2e tests.
-// Listens on 127.0.0.1:${PORT||3411}; enforces the licence Bearer token on every
+// Listens on 127.0.0.1:${PORT||3411}; verifies mock-Keycloak RS256 access tokens on every
 // tenant-gated route (health and capabilities are unauthenticated, like the real service).
-import { createHash } from 'node:crypto';
+// Test controls: POST /__control { reset, force401Times, licenceDenial }; GET /__stats.
+import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import http from 'node:http';
 
 const PORT = Number(process.env.PORT || 3411);
-const E2E_TOKEN = process.env.E2E_TOKEN || 'good-token';
+const KEYCLOAK_URL = (process.env.KEYCLOAK_URL || 'http://127.0.0.1:3412').replace(/\/+$/, '');
+const ISSUER = `${KEYCLOAK_URL}/realms/portal`;
 const MAX_ARCHIVE_BYTES = 32 * 1024 * 1024;
 
 /** @type {Map<string, any>} */
-const jobs = new Map();
+let jobs = new Map();
 /** @type {Map<string, any[]>} */
-const events = new Map();
+let events = new Map();
 /** @type {Set<string>} */
-const heartbeatSent = new Set();
+let heartbeatSent = new Set();
 /** @type {Map<string, { id: string, sha256: string, bytes: number, files: number }>} */
-const sources = new Map();
+let sources = new Map();
 let jobCounter = 0;
 let sourceCounter = 0;
 let hits = 0;
+let authRequests = 0;
+let authFailures = 0;
+let lastAuthorization = null;
+let lastRejectedAuthorization = null;
+let lastPayload = null;
+/** @type {string[]} */
+let authorizationHistory = [];
+let force401Times = 0;
+/** @type {string | null} */
+let licenceDenial = null;
+
+function resetAll() {
+	jobs = new Map();
+	events = new Map();
+	heartbeatSent = new Set();
+	sources = new Map();
+	jobCounter = 0;
+	sourceCounter = 0;
+	hits = 0;
+	authRequests = 0;
+	authFailures = 0;
+	lastAuthorization = null;
+	lastRejectedAuthorization = null;
+	lastPayload = null;
+	authorizationHistory = [];
+	force401Times = 0;
+	licenceDenial = null;
+}
+
+function stats() {
+	return {
+		hits,
+		authRequests,
+		authFailures,
+		lastAuthorization,
+		lastRejectedAuthorization,
+		authorizationHistory,
+		lastPayload,
+		force401Times,
+		licenceDenial,
+		jobCount: jobs.size,
+		sourceCount: sources.size,
+	};
+}
 
 function send(res, status, body, headers = {}) {
 	const text = JSON.stringify(body);
@@ -62,15 +108,115 @@ async function readJson(req) {
 	}
 }
 
-function authorized(req) {
-	const header = req.headers.authorization;
-	return typeof header === 'string' && header === `Bearer ${E2E_TOKEN}`;
+// ── Mock-Keycloak bearer verification ─────────────────────────────────────────────────────
+
+/** @type {import('node:crypto').KeyObject | null} */
+let publicKey = null;
+
+async function ensureKey(force = false) {
+	if (publicKey && !force) return publicKey;
+	try {
+		const res = await fetch(`${KEYCLOAK_URL}/__key`);
+		if (!res.ok) return publicKey;
+		const data = await res.json();
+		publicKey = createPublicKey(data.publicKeyPem);
+		return publicKey;
+	} catch {
+		return publicKey;
+	}
 }
 
-function requireAuth(req, res) {
-	if (authorized(req)) return true;
-	send(res, 401, errorBody('unauthorized', 'invalid or missing licence token'));
-	return false;
+function verifyJwt(token, key) {
+	const parts = token.split('.');
+	if (parts.length !== 3) return null;
+	let header;
+	let payload;
+	try {
+		header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+		payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+	} catch {
+		return null;
+	}
+	if (!header || header.alg !== 'RS256') return null;
+	let ok = false;
+	try {
+		ok = cryptoVerify(
+			'RSA-SHA256',
+			Buffer.from(`${parts[0]}.${parts[1]}`),
+			key,
+			Buffer.from(parts[2], 'base64url'),
+		);
+	} catch {
+		ok = false;
+	}
+	if (!ok) return null;
+	if (payload.iss !== ISSUER) return null;
+	if (typeof payload.exp !== 'number' || payload.exp * 1000 <= Date.now()) return null;
+	return payload;
+}
+
+async function verifyBearer(token) {
+	const key = await ensureKey(false);
+	let payload = key ? verifyJwt(token, key) : null;
+	if (!payload) {
+		const refreshed = await ensureKey(true);
+		payload = refreshed ? verifyJwt(token, refreshed) : null;
+	}
+	return payload;
+}
+
+function denialFor(code) {
+	if (code === 'license_required') {
+		return { status: 402, body: errorBody('license_required', 'no active coding licence for tenant') };
+	}
+	if (code === 'realm_owner_mismatch') {
+		return { status: 403, body: errorBody('realm_owner_mismatch', 'tenant realm owner mismatch') };
+	}
+	if (code === 'app_route_mismatch') {
+		return { status: 403, body: errorBody('app_route_mismatch', 'app route mismatch') };
+	}
+	if (code === 'licenses_unavailable') {
+		return {
+			status: 503,
+			body: errorBody('licenses_unavailable', 'licence service temporarily unavailable', true),
+		};
+	}
+	return null;
+}
+
+async function requireAuth(req, res) {
+	authRequests += 1;
+	const header = req.headers.authorization;
+	if (typeof header !== 'string' || !header.startsWith('Bearer ')) {
+		authFailures += 1;
+		send(res, 401, errorBody('unauthorized', 'missing bearer token'));
+		return null;
+	}
+	lastAuthorization = header;
+	authorizationHistory.push(header);
+	if (authorizationHistory.length > 20) authorizationHistory.shift();
+	const payload = await verifyBearer(header.slice(7));
+	if (!payload) {
+		authFailures += 1;
+		lastRejectedAuthorization = header;
+		send(res, 401, errorBody('unauthorized', 'invalid or expired bearer token'));
+		return null;
+	}
+	lastPayload = payload;
+	if (force401Times > 0) {
+		force401Times -= 1;
+		lastRejectedAuthorization = header;
+		send(res, 401, errorBody('unauthorized', 'forced 401 for refresh test'));
+		return null;
+	}
+	if (licenceDenial) {
+		const denial = denialFor(licenceDenial);
+		if (denial) {
+			send(res, denial.status, denial.body);
+			return null;
+		}
+	}
+	return payload;
 }
 
 function createJob(kind, input) {
@@ -126,7 +272,24 @@ const server = http.createServer(async (req, res) => {
 		const method = (req.method ?? 'GET').toUpperCase();
 
 		if (pathname === '/__stats' && method === 'GET') {
-			send(res, 200, { hits });
+			send(res, 200, stats());
+			return;
+		}
+		if (pathname === '/__control' && method === 'POST') {
+			const body = await readJson(req);
+			if (!body) {
+				send(res, 400, errorBody('invalid_json', 'invalid JSON'));
+				return;
+			}
+			if (body.reset) {
+				resetAll();
+			} else {
+				if (typeof body.force401Times === 'number') force401Times = Math.max(0, body.force401Times);
+				if ('licenceDenial' in body) {
+					licenceDenial = body.licenceDenial === null ? null : String(body.licenceDenial);
+				}
+			}
+			send(res, 200, { ok: true, ...stats() });
 			return;
 		}
 		if (!pathname.startsWith('/api/')) {
@@ -146,7 +309,7 @@ const server = http.createServer(async (req, res) => {
 		}
 
 		if (pathname === '/api/jobs/list' && method === 'POST') {
-			if (!requireAuth(req, res)) return;
+			if (!(await requireAuth(req, res))) return;
 			const body = await readJson(req);
 			if (body === null) {
 				send(res, 400, errorBody('invalid_job_input', 'invalid JSON'));
@@ -164,7 +327,7 @@ const server = http.createServer(async (req, res) => {
 		}
 
 		if (pathname === '/api/jobs' && method === 'POST') {
-			if (!requireAuth(req, res)) return;
+			if (!(await requireAuth(req, res))) return;
 			const body = await readJson(req);
 			if (!body || typeof body.kind !== 'string' || body.kind.length === 0) {
 				send(res, 400, errorBody('invalid_job_input', 'kind is required'));
@@ -181,7 +344,7 @@ const server = http.createServer(async (req, res) => {
 		}
 
 		if (pathname === '/api/sources' && method === 'POST') {
-			if (!requireAuth(req, res)) return;
+			if (!(await requireAuth(req, res))) return;
 			const contentType = String(req.headers['content-type'] ?? '');
 			if (!contentType.toLowerCase().startsWith('application/gzip')) {
 				send(res, 415, errorBody('unsupported_media_type', 'expected application/gzip'));
@@ -216,7 +379,7 @@ const server = http.createServer(async (req, res) => {
 
 		const eventsMatch = /^\/api\/jobs\/([^/]+)\/events$/.exec(pathname);
 		if (eventsMatch && method === 'GET') {
-			if (!requireAuth(req, res)) return;
+			if (!(await requireAuth(req, res))) return;
 			const id = decodeURIComponent(eventsMatch[1] ?? '');
 			const job = jobs.get(id);
 			if (!job) {
@@ -238,7 +401,7 @@ const server = http.createServer(async (req, res) => {
 
 		const cancelMatch = /^\/api\/jobs\/([^/]+)\/cancel$/.exec(pathname);
 		if (cancelMatch && method === 'POST') {
-			if (!requireAuth(req, res)) return;
+			if (!(await requireAuth(req, res))) return;
 			const id = decodeURIComponent(cancelMatch[1] ?? '');
 			const job = jobs.get(id);
 			if (!job) {
@@ -261,7 +424,7 @@ const server = http.createServer(async (req, res) => {
 
 		const jobMatch = /^\/api\/jobs\/([^/]+)$/.exec(pathname);
 		if (jobMatch && method === 'GET') {
-			if (!requireAuth(req, res)) return;
+			if (!(await requireAuth(req, res))) return;
 			const id = decodeURIComponent(jobMatch[1] ?? '');
 			const job = jobs.get(id);
 			if (!job) {
@@ -272,7 +435,7 @@ const server = http.createServer(async (req, res) => {
 			return;
 		}
 
-		if (!requireAuth(req, res)) return;
+		if (!(await requireAuth(req, res))) return;
 		send(res, 404, errorBody('not_found', `no route for ${method} ${pathname}`));
 	} catch (err) {
 		console.error('mock-upstream error', err);

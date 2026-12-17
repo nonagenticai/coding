@@ -19,41 +19,69 @@ vi.mock('$app/state', () => ({
 afterEach(cleanup);
 
 describe('root layout', () => {
-	it('marks the document hydrated on mount and clears the marker on unmount', async () => {
+	it('marks the document hydrated on mount, clears the marker on unmount and shows the user', async () => {
 		delete document.documentElement.dataset.hydrated;
 		const { unmount } = render(Layout, {
-			data: { signedIn: true },
+			data: {
+				signedIn: true,
+				user: { name: 'Ada Lovelace', email: 'ada@example.com' },
+			},
 			children: createRawSnippet(() => ({ render: () => '<span>page content</span>' })),
 		});
 		await tick();
 		expect(document.documentElement.dataset.hydrated).toBe('true');
 		expect(screen.getByText('page content')).toBeTruthy();
+		const who = screen.getByTestId('signed-in-user');
+		expect(who.textContent).toContain('Ada Lovelace');
+		expect(who.textContent).toContain('ada@example.com');
+		expect(screen.getByRole('button', { name: 'Sign out' })).toBeTruthy();
+		expect(document.body.textContent).toContain('Signed in with Keycloak · httponly session');
+		expect(document.body.textContent).not.toContain('Licence token in an encrypted');
 		unmount();
 		await tick();
 		expect(document.documentElement.dataset.hydrated).toBeUndefined();
 	});
+
+	it('renders only the child page when signed out', () => {
+		render(Layout, {
+			data: { signedIn: false, user: null },
+			children: createRawSnippet(() => ({ render: () => '<span>login content</span>' })),
+		});
+		expect(screen.getByText('login content')).toBeTruthy();
+		expect(document.body.textContent).not.toContain('Sign out');
+	});
 });
 
 describe('login page', () => {
-	it('renders the licence token field and the error callout from a failed action', () => {
+	it('offers a Keycloak sign-in link and has no licence-token input', () => {
 		const { container } = render(LoginPage, {
-			data: { next: '/jobs' },
-			form: { message: 'Invalid or expired licence token', next: '/jobs' },
+			data: { next: '/jobs', error: null, loggedOut: false },
 		});
-		expect(screen.getByText('Invalid or expired licence token')).toBeTruthy();
-		const input = container.querySelector('input[name="token"]') as HTMLInputElement;
-		expect(input).toBeTruthy();
-		expect(input.type).toBe('password');
-		expect(input.required).toBe(true);
-		const next = container.querySelector('input[name="next"]') as HTMLInputElement;
-		expect(next.value).toBe('/jobs');
-		const form = container.querySelector('form') as HTMLFormElement;
-		expect(form.getAttribute('method')).toBe('POST');
+		const link = screen.getByRole('link', { name: 'Sign in with Keycloak' });
+		expect(link.getAttribute('href')).toBe('/login?next=%2Fjobs');
+		expect(container.querySelector('input[name="token"]')).toBeNull();
+		expect(container.querySelector('input')).toBeNull();
+		expect(container.querySelector('form')).toBeNull();
+		expect(container.textContent).not.toContain('Licence token');
+		expect(container.textContent).not.toContain('Sign-in failed');
 	});
 
-	it('shows no error callout before a failed submission', () => {
-		const { container } = render(LoginPage, { data: { next: '/' }, form: null });
-		expect(container.textContent).not.toContain('Sign-in failed');
+	it('shows actionable callouts for auth errors and the signed-out state', () => {
+		const failed = render(LoginPage, {
+			data: { next: '/jobs', error: 'auth_failed', loggedOut: false },
+		});
+		expect(failed.container.textContent).toContain('Sign-in could not be completed. Please try again.');
+		failed.unmount();
+		const denied = render(LoginPage, {
+			data: { next: '/', error: 'keycloak_denied', loggedOut: false },
+		});
+		expect(denied.container.textContent).toContain('Sign-in was cancelled or denied by Keycloak.');
+		denied.unmount();
+		const loggedOut = render(LoginPage, {
+			data: { next: '/', error: null, loggedOut: true },
+		});
+		expect(loggedOut.container.textContent).toContain('You have been signed out.');
+		loggedOut.unmount();
 	});
 });
 
@@ -81,7 +109,10 @@ describe('access page', () => {
 		expect(parsed.env.CODING_TOKEN).toBe('<licence-token>');
 		expect(parsed.env.CODING_TENANT).toBe('<tenant-id>');
 		expect(parsed.env.CODING_MCP_JOURNAL).toBeTruthy();
-		expect(document.body.textContent).toContain('never shown by this console');
+		const copy = (document.body.textContent ?? '').replace(/\s+/g, ' ');
+		expect(copy).toContain('never shown by this console');
+		expect(copy).toContain('Keycloak');
+		expect(copy).toContain('not the MCP/API/CLI credential');
 		expect(screen.getAllByRole('button', { name: 'Copy' }).length).toBeGreaterThanOrEqual(2);
 	});
 });

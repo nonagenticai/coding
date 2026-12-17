@@ -6,7 +6,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --registry=https://registry.npmjs.org/
 COPY . .
-RUN SESSION_SECRET=build-time-session-secret-placeholder npm run build && npm prune --omit=dev
+RUN SESSION_SECRET=build-time-session-secret-placeholder KEYCLOAK_CLIENT_SECRET=build-time-keycloak-client-secret-placeholder npm run build && npm prune --omit=dev
 
 FROM node:26-alpine
 WORKDIR /app
@@ -19,5 +19,5 @@ COPY --from=build /app/package.json ./package.json
 USER node
 EXPOSE 3000
 # Shell form: the probe reads the PORT the container runs on, not a baked-in 3000.
-HEALTHCHECK --interval=30s --timeout=3s CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+HEALTHCHECK --interval=30s --timeout=3s CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 CMD ["node", "build"]

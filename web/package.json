@@ -15,7 +15,7 @@
 		"format": "prettier --write .",
 		"format:check": "prettier --check .",
 		"lint": "prettier --check .",
-		"test": "SESSION_SECRET=test-session-secret-at-least-32-chars CODING_UPSTREAM=http://127.0.0.1:9 vitest run",
+		"test": "SESSION_SECRET=test-session-secret-at-least-32-chars CODING_UPSTREAM=http://127.0.0.1:9 ORIGIN=https://coding.nonagentic.ai PUBLIC_KEYCLOAK_URL=https://auth.nonagentic.ai PUBLIC_KEYCLOAK_REALM=portal PUBLIC_KEYCLOAK_CLIENT_ID=coding-web KEYCLOAK_CLIENT_SECRET=test-keycloak-client-secret-at-least-32-chars vitest run",
 		"test:e2e": "playwright test"
 	},
 	"devDependencies": {
@@ -33,5 +33,8 @@
 		"typescript": "6.0.3",
 		"vite": "8.4.2",
 		"vitest": "5.1.2"
+	},
+	"dependencies": {
+		"jose": "6.1.3"
 	}
 }
