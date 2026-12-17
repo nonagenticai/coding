@@ -540,7 +540,7 @@ pub struct DuplicationArtifactManifest {
 
 /// The `duplication` family's report: bounded inline items plus scope, coverage, provenance and
 /// the optional complete-report artifact manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct DuplicationReport {
     pub engine: DuplicationEngine,
     /// Source files analysed (bounded by the analysis file cap).
@@ -571,31 +571,6 @@ pub struct DuplicationReport {
     pub items: Vec<DuplicationCluster>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact: Option<DuplicationArtifactManifest>,
-}
-
-impl Default for DuplicationReport {
-    fn default() -> Self {
-        Self {
-            engine: DuplicationEngine::default(),
-            files: 0,
-            loc: 0,
-            clusters: 0,
-            items_returned: 0,
-            items_omitted: 0,
-            duplicated_lines: 0,
-            ratio_bp: 0,
-            truncated: false,
-            truncation_reasons: Vec::new(),
-            coverage: DuplicationCoverage::default(),
-            scope: DuplicationScopeReport::default(),
-            exclusions: Vec::new(),
-            config: DuplicationConfigReport::default(),
-            options: DuplicationOptionsReport::default(),
-            gate: None,
-            items: Vec::new(),
-            artifact: None,
-        }
-    }
 }
 
 impl DuplicationReport {

@@ -375,6 +375,7 @@ impl FamilyRun {
 /// Run `analyze` over one materialised tree. `spec` is the caller's analyze request (families,
 /// scope, duplication options); an absent spec or empty family list selects every family
 /// applicable to the detected ecosystem.
+#[allow(clippy::too_many_lines)] // reason: one analyze run assembles every family check/report.
 pub async fn run(
     tools: &Tools,
     dir: &Path,
@@ -409,7 +410,7 @@ pub async fn run(
     let scope_requested = !spec.scope.is_empty();
     let mut checks = Vec::new();
     let mut reports = Vec::new();
-    let mut artifact: Option<ReportArtifact> = None;
+    let mut artifact: Option<Box<ReportArtifact>> = None;
     for family in families {
         let started = Instant::now();
         let run = if ecosystem.supports(family) {
@@ -452,8 +453,9 @@ pub async fn run(
             (None, None)
         };
         if let Some(mut report_artifact) = run.artifact {
-            report_artifact.source_key = source.unwrap_or("").to_owned();
-            artifact = Some(report_artifact);
+            report_artifact.source_key.clear();
+            report_artifact.source_key.push_str(source.unwrap_or(""));
+            artifact = Some(Box::new(report_artifact));
         }
         checks.push(Check {
             source: source.map(str::to_owned),
@@ -934,6 +936,7 @@ struct ResolvedDuplication {
 }
 
 /// Resolve request > `.jscpd.json` > default without executing anything from the tree.
+#[allow(clippy::too_many_lines)] // reason: one linear precedence resolution over every option.
 fn resolve_duplication(dir: &Path, spec: &AnalyzeSpec) -> Result<ResolvedDuplication, String> {
     let requested_options = &spec.duplication;
     let load: Option<ConfigLoad> = match requested_options.config {
@@ -1183,14 +1186,13 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         };
         match serde_json::to_vec(&payload) {
             Ok(bytes) => {
-                let locations: usize = retained.iter().map(|cluster| cluster.locations.len()).sum();
                 artifact = Some(ReportArtifact {
                     kind: "duplication_report",
                     format: crate::runner::result::DUPLICATION_CONTRACT,
                     source_key: String::new(),
                     bytes,
                     clusters: retained.len(),
-                    locations,
+                    locations: outcome.locations,
                 });
             }
             Err(error) => {

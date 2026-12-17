@@ -1002,8 +1002,8 @@ pub async fn run_in_with(
                 crate::runner::security::Verdict::Analysis {
                     source,
                     ecosystem,
-                    checks: mut checks,
-                    families: mut families,
+                    mut checks,
+                    mut families,
                     artifact,
                 } => {
                     if let Some(artifact) = &artifact {

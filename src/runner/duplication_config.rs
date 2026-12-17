@@ -78,6 +78,7 @@ pub(crate) struct ConfigLoad {
 /// A reason string when the file is over the byte cap, not valid JSON, not an object, or a
 /// recognized key carries a bad value (negative/non-integer threshold inputs, escaping path
 /// entries, malformed globs).
+#[allow(clippy::too_many_lines)] // reason: one linear key-by-key parser over the supported subset.
 pub(crate) fn load_config(dir: &Path) -> Result<ConfigLoad, String> {
     let path = dir.join(".jscpd.json");
     let mut report = DuplicationConfigReport::default();

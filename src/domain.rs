@@ -821,6 +821,7 @@ pub struct DuplicationOptions {
     pub use_default_excludes: bool,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // reason: serde skip_serializing_if signature.
 fn is_true(value: &bool) -> bool {
     *value
 }

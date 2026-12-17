@@ -141,6 +141,7 @@ pub(crate) fn ratio_bp(duplicated_lines: u64, loc: u64) -> u16 {
 /// Detect duplicate units across `files` and return a bounded report using the legacy defaults
 /// (default thresholds, all kinds, default exclusions), preserving the pre-options result shape.
 #[must_use]
+#[allow(dead_code)] // reason: kept as the legacy detector entry point for unit tests.
 pub(crate) fn detect(files: &[InputFile], walk_truncated: bool) -> DuplicationReport {
     let options = DetectOptions::default();
     let outcome = detect_with_options(files, &options, walk_truncated);
