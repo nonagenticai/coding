@@ -866,6 +866,8 @@ fn decode_snapshot(value: Option<Value>) -> Result<Option<TaskSnapshot>, Adapter
     }
 }
 
+#[allow(clippy::needless_pass_by_value)]
+// reason: passed directly to `Result::map_err`, which hands ownership of the error.
 fn pg_error(error: sqlx::Error) -> AdapterError {
     AdapterError::infra_transient(format!("mcp state store: {error}"))
 }

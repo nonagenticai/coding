@@ -99,19 +99,16 @@ pub(crate) async fn respond(
             format!("unsupported protocol version: {version}"),
         );
     }
-    let text = match std::str::from_utf8(body) {
-        Ok(text) => text,
-        Err(_) => {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &rpc_error(
-                    &Value::Null,
-                    -32_700,
-                    "parse error",
-                    ErrorClass::InvalidArgument,
-                ),
-            );
-        }
+    let Ok(text) = std::str::from_utf8(body) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &rpc_error(
+                &Value::Null,
+                -32_700,
+                "parse error",
+                ErrorClass::InvalidArgument,
+            ),
+        );
     };
     match classify_message(text) {
         Incoming::Ignore => StatusCode::ACCEPTED.into_response(),
