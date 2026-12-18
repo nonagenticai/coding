@@ -1842,6 +1842,141 @@ async fn jobs_list_is_tenant_scoped_and_filtered() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one end-to-end list/status/get summary flow.
+async fn jobs_list_omits_result_while_status_and_get_keep_it() {
+    let (state, pool) = state_with_db().await;
+    let tenant = unique_tenant("http-list-summary");
+    let blob_bytes = 12_000usize;
+    let inserted: Vec<String> = sqlx::query_scalar(
+        r"
+        INSERT INTO jobs (tenant_id, kind, status, input, context, result, started_at, finished_at)
+        SELECT $1, 'test', 'succeeded', '{}'::jsonb,
+               jsonb_build_object('project_id', 'proj-big'),
+               jsonb_build_object('status', 'succeeded', 'blob', repeat('x', $2::int)),
+               now(), now()
+        FROM generate_series(1, 201)
+        RETURNING id::text
+        ",
+    )
+    .bind(&tenant)
+    .bind(i32::try_from(blob_bytes).expect("fits i32"))
+    .fetch_all(&pool)
+    .await
+    .expect("insert jobs with large results");
+    assert_eq!(inserted.len(), 201);
+    // 201 large results exceed 1 MiB in full; the limit=200 page must stay well under it.
+    // A different project stays outside the filtered page.
+    sqlx::query(
+        r"
+        INSERT INTO jobs (tenant_id, kind, status, input, context, result, started_at, finished_at)
+        VALUES ($1, 'test', 'succeeded', '{}'::jsonb,
+                jsonb_build_object('project_id', 'proj-other'),
+                jsonb_build_object('status', 'succeeded', 'blob', 'other'),
+                now(), now())
+        ",
+    )
+    .bind(&tenant)
+    .execute(&pool)
+    .await
+    .expect("insert other-project job");
+
+    let resp = post_json_at(
+        state.clone(),
+        &tenant,
+        "/api/jobs/list",
+        serde_json::json!({"limit": 200, "project_id": "proj-big"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let page_bytes = bytes.len();
+    assert!(
+        page_bytes < 1024 * 1024,
+        "limit=200 jobs page must serialize under 1 MiB, got {page_bytes} bytes"
+    );
+    let page: serde_json::Value = serde_json::from_slice(&bytes).expect("json page");
+    let jobs = page["jobs"].as_array().expect("jobs");
+    assert_eq!(jobs.len(), 200, "limit=200 page");
+    assert!(
+        page["next"].is_string(),
+        "201 project jobs leave a next cursor: {page}"
+    );
+    for job in jobs {
+        assert!(
+            job.get("result").is_none(),
+            "list rows must omit result: {job}"
+        );
+        assert_eq!(job["status"], "succeeded");
+        assert_eq!(job["context"]["project_id"], "proj-big");
+    }
+    let first_id = jobs[0]["id"].as_str().expect("id").to_owned();
+
+    // Paging and filters still work alongside the summary rows.
+    let resp = post_json_at(
+        state.clone(),
+        &tenant,
+        "/api/jobs/list",
+        serde_json::json!({"limit": 200, "after": page["next"], "project_id": "proj-big"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let second = body_json(resp).await;
+    let jobs = second["jobs"].as_array().expect("jobs");
+    assert_eq!(
+        jobs.len(),
+        1,
+        "second page holds the one remaining project job: {second}"
+    );
+    assert!(
+        jobs[0].get("result").is_none(),
+        "second page rows omit result: {second}"
+    );
+    assert!(second.get("next").is_none(), "{second}");
+
+    // Full results remain available by id on status and GET.
+    let resp = post_json_at(
+        state.clone(),
+        &tenant,
+        "/api/jobs/status",
+        serde_json::json!({"id": first_id}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let status = body_json(resp).await;
+    assert_eq!(
+        status["result"]["blob"].as_str().map(str::len),
+        Some(blob_bytes),
+        "status keeps the full result"
+    );
+    assert_eq!(status["result"]["status"], "succeeded");
+
+    let resp = app(state.clone())
+        .oneshot(
+            Request::get(format!("/api/jobs/{first_id}"))
+                .header("x-tenant-id", &tenant)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let detail = body_json(resp).await;
+    assert_eq!(
+        detail["result"]["blob"].as_str().map(str::len),
+        Some(blob_bytes),
+        "GET /api/jobs/{{id}} keeps the full result"
+    );
+    assert_eq!(detail["result"]["status"], "succeeded");
+
+    sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn idempotency_key_request_mismatch_and_terminal_retry() {
     let (state, pool) = state_with_db().await;
     let tenant = unique_tenant("http-idem");
