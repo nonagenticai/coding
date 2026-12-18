@@ -5126,9 +5126,11 @@ mod tests {
         let report = run_duplication(&dir, &spec).duplication.expect("report");
         assert_eq!(report.files, 2, "{report:?}");
         let coverage = &report.coverage;
-        assert_eq!(coverage.files_walked, 8);
+        // Nine files are walked: the seven paths plus src/page.html and .jscpd.json, which is
+        // outside the request scope like outside/other.py.
+        assert_eq!(coverage.files_walked, 9);
         assert_eq!(coverage.files_eligible, 7);
-        assert_eq!(coverage.files_outside_scope, 1);
+        assert_eq!(coverage.files_outside_scope, 2);
         assert_eq!(coverage.files_analyzed, 2);
         assert_eq!(coverage.files_skipped.excluded_scope, 1);
         assert_eq!(coverage.files_skipped.excluded_config, 2);
