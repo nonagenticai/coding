@@ -351,11 +351,20 @@ pub fn gateway_entries() -> Vec<ActionEntry> {
 fn build_ci_wait(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
     let pr = build::u64_field(values, "pr")?;
     let commit = build::string(values, "commit");
-    if pr.is_some() && commit.is_some() {
-        return Err(ActionError::field(
-            "pr",
-            "pr and commit are mutually exclusive",
-        ));
+    match (pr.is_some(), commit.is_some()) {
+        (true, true) => {
+            return Err(ActionError::field(
+                "pr",
+                "pr and commit are mutually exclusive",
+            ));
+        }
+        (false, false) => {
+            return Err(ActionError::field(
+                "pr",
+                "exactly one of pr or commit is required",
+            ));
+        }
+        _ => {}
     }
     build::job_request(JobKind::CiWait, values, |input| {
         input.ci_wait = Some(CiWaitSpec {

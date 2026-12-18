@@ -239,6 +239,7 @@
 									error={built.errors[field.name] ?? null}
 									idPrefix={`action-${action.id}`}
 									{repos}
+									actionId={action.id}
 									{workspaceHint}
 									onchange={(next) => updateField(field.name, next)}
 								/>

@@ -58,7 +58,8 @@ adds no CORS. Required env: `ORIGIN`, `CODING_UPSTREAM` (default
 `PUBLIC_KEYCLOAK_CLIENT_ID`/`KEYCLOAK_SCOPES`. Keycloak login gates only this browser console;
 the REST API, `POST /coding/mcp`, `coding-mcp`, CLI `CODING_TOKEN`, CI `CODING_GATE_TOKEN`,
 Claude Code/claude-fleet skills and git hooks use licence-bearer credentials. Pages are `/login`,
-`/`, `/jobs` (task-first composer), `/jobs/[id]` (readable results) and `/access`; tokens are
+`/` (redirects to `/projects`), `/projects` and `/projects/[id]/...`, `/jobs` (task-first
+composer), `/jobs/[id]` (readable results) and `/access`; tokens are
 never exposed to browser code.
 
 ## Job lifecycle
@@ -950,10 +951,11 @@ storage.
   `POST https://api.nonagentic.ai/coding/mcp`, the `coding-mcp` stdio adapter, CLI `CODING_TOKEN`,
   CI `CODING_GATE_TOKEN`, Claude Code/claude-fleet skills and the git hooks use licence-bearer
   tokens; MCP clients are not required to use Keycloak.
-- **Pages** — `/login` (Keycloak sign-in), `/` (overview: health, capabilities summary, latest
-  jobs), `/jobs` (task-first composer plus filters, cursor paging and job list), `/jobs/[id]`
-  (status, timings, cancel, event log polled while non-terminal, readable result and error),
-  `/access` (API base `https://api.nonagentic.ai/coding`, MCP endpoint
+- **Pages** — `/login` (Keycloak sign-in), `/` (redirects to `/projects`), `/projects` and
+  `/projects/[id]/...` (repository-first project overview, repositories, graph, insights,
+  actions and files), `/jobs` (task-first composer plus filters, cursor paging and job list),
+  `/jobs/[id]` (status, timings, cancel, event log polled while non-terminal, readable result
+  and error), `/access` (API base `https://api.nonagentic.ai/coding`, MCP endpoint
   `https://api.nonagentic.ai/coding/mcp`, `Authorization: Bearer <licence-token>`, curl and MCP
   client configuration; explains that API and MCP clients use licence bearer tokens, not Keycloak
   sign-in). The shell

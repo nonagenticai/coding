@@ -517,7 +517,7 @@ async fn async_scan_polls_to_result_and_reports_tenant_and_expiry() {
             .is_some_and(|message| message.contains("expired"))
     );
 
-    // Unknown well-formed uuid -> pending (not a result); malformed id -> 400.
+    // Unknown well-formed uuid -> the same not-found answer as a foreign task; malformed id -> 400.
     let unknown = post_json(
         &state,
         TENANT,
@@ -525,11 +525,9 @@ async fn async_scan_polls_to_result_and_reports_tenant_and_expiry() {
         json!({"task_id": "00000000-0000-4000-8000-000000000000"}),
     )
     .await;
-    assert_eq!(unknown.status(), StatusCode::OK);
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
     let unknown_body = body_json(unknown).await;
-    assert_eq!(unknown_body["status"], "pending");
-    assert_eq!(unknown_body["pending"], true);
-    assert!(unknown_body.get("result").is_none());
+    assert_eq!(unknown_body["error"]["code"], "task_not_found");
     let malformed = post_json(
         &state,
         TENANT,
@@ -538,6 +536,59 @@ async fn async_scan_polls_to_result_and_reports_tenant_and_expiry() {
     )
     .await;
     assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn scan_task_poll_is_tenant_scoped_in_sql_and_foreign_equals_unknown() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let foreign_workspace = create_workspace(&db.pool, OTHER_TENANT).await;
+    let (task_id,): (String,) = sqlx::query_as(
+        "INSERT INTO security_scan_tasks \
+             (tenant_id, workspace_id, scan_type, request, expires_at) \
+         VALUES ($1, $2::uuid, 'full', '{}'::jsonb, now() + interval '1 hour') \
+         RETURNING task_id::text",
+    )
+    .bind(OTHER_TENANT)
+    .bind(&foreign_workspace)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert foreign task");
+
+    // Another tenant's task and an unknown id answer identically.
+    let foreign = post_json(
+        &state,
+        TENANT,
+        "/api/security/scan/results",
+        json!({"task_id": task_id}),
+    )
+    .await;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(foreign).await["error"]["code"], "task_not_found");
+    let unknown = post_json(
+        &state,
+        TENANT,
+        "/api/security/scan/results",
+        json!({"task_id": "00000000-0000-4000-8000-000000000000"}),
+    )
+    .await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(unknown).await["error"]["code"], "task_not_found");
+
+    // The owning tenant still sees its queued task.
+    let owner = post_json(
+        &state,
+        OTHER_TENANT,
+        "/api/security/scan/results",
+        json!({"task_id": task_id}),
+    )
+    .await;
+    assert_eq!(owner.status(), StatusCode::OK);
+    let owner_body = body_json(owner).await;
+    assert_eq!(owner_body["task_id"], task_id);
+    assert_eq!(owner_body["pending"], true);
 
     db.finish().await;
 }

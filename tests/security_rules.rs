@@ -5,6 +5,7 @@
 use serde_json::json;
 
 use coding::action_catalog;
+use coding::domain::JobKind;
 use coding::routes::security::engine::deps;
 use coding::routes::security::engine::rules::{self, RuleGroup, Severity};
 use coding::routes::security::engine::sandbox::{self, SecurityLevel};
@@ -51,19 +52,28 @@ fn security_routes_are_registered_in_openapi() {
 }
 
 #[test]
-fn catalog_has_one_route_entry_per_new_security_route_and_keeps_scan_checks() {
+fn catalog_has_one_honest_scan_entry_and_one_route_entry_per_new_security_route() {
     let catalog = action_catalog::catalog();
     let security: Vec<_> = catalog
         .actions
         .iter()
         .filter(|entry| entry.group == action_catalog::ActionGroup::Security)
         .collect();
-    // 3 scan-check entries + 13 route entries.
-    assert_eq!(security.len(), 16);
-    for check in ["scan.secret", "scan.dependencies", "scan.iac"] {
+    // 1 honest scan-run entry + 13 route entries.
+    assert_eq!(security.len(), 14);
+    let scan_run = security
+        .iter()
+        .find(|entry| entry.id == "scan.run")
+        .expect("missing scan.run entry");
+    assert_eq!(
+        scan_run.binding,
+        action_catalog::ActionBinding::Job(JobKind::Scan)
+    );
+    assert_eq!(scan_run.target, action_catalog::ExecutionTarget::Job);
+    for old in ["scan.secret", "scan.dependencies", "scan.iac"] {
         assert!(
-            security.iter().any(|entry| entry.id == check),
-            "missing scan check entry {check}"
+            !security.iter().any(|entry| entry.id == old),
+            "obsolete per-check entry {old} must not be catalogued"
         );
     }
     for path in SECURITY_ROUTES {

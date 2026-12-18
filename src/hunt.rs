@@ -228,6 +228,22 @@ pub fn resolve_mode(spec: &HuntSpec) -> Result<String, String> {
     }
 }
 
+/// Validate a `hunt` spec at submit time without a source tree.
+///
+/// # Errors
+///
+/// A message for an unknown mode or profile, a recheck without `baseline_job_id`, a hunt
+/// carrying a baseline id, or an invalid include/exclude glob.
+pub fn validate_spec(spec: &HuntSpec) -> Result<(), String> {
+    resolve_mode(spec)?;
+    if let Some(profile) = spec.profile.as_deref() {
+        detectors::parse_profile(profile)?;
+    }
+    crate::workspace::PathFilter::new(None, &spec.include, &spec.exclude)
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// Scan `tree` with the deterministic detectors selected by `spec`.
 ///
 /// # Errors

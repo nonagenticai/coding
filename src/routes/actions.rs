@@ -11,19 +11,23 @@ use utoipa::ToSchema;
 
 use crate::action_catalog::{self, ActionCatalog};
 use crate::error::AppError;
+use crate::tenant::{TenantHeader, TenantId};
 
 /// Every runnable capability, grouped, with typed field descriptors and its execution target.
 ///
-/// The catalog is static (compiled-in); no tenant or database read is involved.
+/// The catalog is static (compiled-in); no tenant or database read is involved, but the route
+/// requires the trusted tenant header like every other route.
 #[utoipa::path(
     get,
     path = "/api/actions",
     tag = "actions",
+    params(TenantHeader),
     responses(
-        (status = 200, description = "Action catalog", body = serde_json::Value)
+        (status = 200, description = "Action catalog", body = serde_json::Value),
+        (status = 401, description = "Missing or invalid tenant")
     )
 )]
-pub async fn actions() -> Json<ActionCatalog> {
+pub async fn actions(_tenant: TenantId) -> Json<ActionCatalog> {
     Json(action_catalog::catalog())
 }
 
@@ -49,13 +53,18 @@ pub struct BuildActionRequest {
     post,
     path = "/api/actions/build",
     tag = "actions",
+    params(TenantHeader),
     request_body = BuildActionRequest,
     responses(
         (status = 200, description = "Typed request to submit", body = serde_json::Value),
-        (status = 400, description = "Invalid action id, fields or body")
+        (status = 400, description = "Invalid action id, fields or body"),
+        (status = 401, description = "Missing or invalid tenant")
     )
 )]
-pub async fn build_action(payload: Result<Json<BuildActionRequest>, JsonRejection>) -> Response {
+pub async fn build_action(
+    _tenant: TenantId,
+    payload: Result<Json<BuildActionRequest>, JsonRejection>,
+) -> Response {
     let Json(request) = match payload {
         Ok(payload) => payload,
         Err(rejection) => {

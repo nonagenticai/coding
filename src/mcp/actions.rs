@@ -15,6 +15,13 @@ use crate::action_catalog::{self, ActionEntry, FieldDescriptor, FieldKind};
 /// Prefix for every generated tool name.
 pub(crate) const TOOL_PREFIX: &str = "coding_action_";
 
+/// Largest serialized JSON text one `resources/read` response carries (256 KiB, matching the
+/// codebase's other bounded text caps). Larger route responses are replaced by a valid JSON
+/// summary with `truncated: true` instead of cutting the JSON mid-document.
+pub(crate) const MAX_RESOURCE_BYTES: usize = 256 * 1024;
+/// Longest raw JSON preview included in a truncated resource summary.
+const RESOURCE_PREVIEW_BYTES: usize = 2 * 1024;
+
 /// The MCP tool name for a catalog action id.
 #[must_use]
 pub(crate) fn tool_name(id: &str) -> String {
@@ -255,14 +262,55 @@ pub(crate) fn resource_templates() -> Vec<Value> {
 pub(crate) async fn read_resource(ctx: &Context, uri: &str) -> Result<Value, AdapterError> {
     let (path, body) = parse_resource(uri)?;
     let value = ctx.post(path, &body).await?;
-    let text = serde_json::to_string(&value).unwrap_or_else(|_| "null".to_owned());
-    Ok(json!({
+    Ok(resource_contents(uri, &value))
+}
+
+fn resource_contents(uri: &str, value: &Value) -> Value {
+    json!({
         "contents": [{
             "uri": uri,
             "mimeType": "application/json",
-            "text": text
+            "text": resource_text(uri, value)
         }]
-    }))
+    })
+}
+
+fn truncate_preview(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn resource_text(uri: &str, value: &Value) -> String {
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned());
+    if text.len() <= MAX_RESOURCE_BYTES {
+        return text;
+    }
+    let mut summary = Map::new();
+    summary.insert("truncated".to_owned(), json!(true));
+    summary.insert("uri".to_owned(), json!(truncate_preview(uri, 1024)));
+    summary.insert("byte_limit".to_owned(), json!(MAX_RESOURCE_BYTES));
+    summary.insert("original_bytes".to_owned(), json!(text.len()));
+    if let Some(object) = value.as_object() {
+        let keys: Vec<&str> = object
+            .keys()
+            .take(64)
+            .map(|key| truncate_preview(key, 128))
+            .collect();
+        summary.insert("keys".to_owned(), json!(keys));
+        summary.insert("key_count".to_owned(), json!(object.len()));
+    }
+    summary.insert(
+        "preview".to_owned(),
+        json!(truncate_preview(&text, RESOURCE_PREVIEW_BYTES)),
+    );
+    serde_json::to_string(&Value::Object(summary))
+        .unwrap_or_else(|_| "{\"truncated\":true}".to_owned())
 }
 
 fn parse_resource(uri: &str) -> Result<(&'static str, Value), AdapterError> {
@@ -413,5 +461,57 @@ mod tests {
         assert_eq!(body["id"], "p-1");
         assert!(parse_resource("coding://secrets/x").is_err());
         assert!(parse_resource("coding://workspaces/ws-1/file/").is_err());
+    }
+
+    #[test]
+    fn large_resource_reads_return_a_truncated_valid_json_summary() {
+        let small = json!({"status": "succeeded", "result": {"tests": [1, 2, 3]}});
+        let contents = resource_contents("coding://jobs/j-1/result", &small);
+        let text = contents["contents"][0]["text"]
+            .as_str()
+            .expect("resource text");
+        assert_eq!(
+            text.len(),
+            serde_json::to_string(&small).expect("small json").len()
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(text).expect("small text is JSON"),
+            small
+        );
+        assert!(contents["contents"][0].get("truncated").is_none());
+
+        // 256 KiB + characters whose UTF-8 encoding exceeds the byte cap.
+        let repeated = "é".repeat(MAX_RESOURCE_BYTES);
+        let large = json!({
+            "data": repeated,
+            "nested": {"items": [1, 2, 3]}
+        });
+        let contents = resource_contents("coding://jobs/j-2/result", &large);
+        let text = contents["contents"][0]["text"]
+            .as_str()
+            .expect("resource text");
+        let len = text.len();
+        assert!(
+            len <= MAX_RESOURCE_BYTES,
+            "truncated summary must stay within the cap, got {len} bytes"
+        );
+        let summary: Value = serde_json::from_str(text).expect("truncated summary is valid JSON");
+        assert_eq!(summary["truncated"], json!(true));
+        assert_eq!(summary["uri"], json!("coding://jobs/j-2/result"));
+        assert_eq!(summary["byte_limit"], json!(MAX_RESOURCE_BYTES));
+        assert!(
+            summary["original_bytes"]
+                .as_u64()
+                .expect("original_bytes is a number")
+                > u64::try_from(MAX_RESOURCE_BYTES).expect("cap fits u64")
+        );
+        assert_eq!(summary["key_count"], json!(2));
+        assert_eq!(summary["keys"], json!(["data", "nested"]));
+        let preview = summary["preview"].as_str().expect("preview");
+        assert!(preview.starts_with("{\"data\":\""));
+        assert!(
+            !preview.contains('\u{fffd}'),
+            "preview must not split UTF-8"
+        );
     }
 }

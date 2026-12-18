@@ -3,6 +3,7 @@ import {
 	ARCHITECTURE_LAYER_NOTE,
 	ARCHITECTURE_SCHEMA,
 	PROJECT_ARCHITECTURE_SCHEMA,
+	RULES_SCHEMA,
 	RULE_VALIDATION_NOTE,
 	RULE_VALIDATION_TITLE,
 	architectureSourceHref,
@@ -12,9 +13,12 @@ import {
 	fileLineLabel,
 	normalizeArchitectureResponse,
 	normalizeBundle,
+	offendingEdgeDetail,
 	projectRuleValidation,
+	ruleReportCounts,
 	type ArchitectureBundle,
 	type NormalizedArchitecture,
+	type RulesReport,
 } from '../../src/lib/projects/architecture';
 
 const bundleFixture: ArchitectureBundle = {
@@ -105,6 +109,71 @@ const bundleFixture: ArchitectureBundle = {
 	digest: 'archdigest',
 };
 
+const rulesFixture: RulesReport = {
+	schema: RULES_SCHEMA,
+	method: 'import-edge evaluation over the code graph',
+	graph_digest: 'graphdigest',
+	graph_truncated: false,
+	rules: [
+		{
+			index: 0,
+			name: 'no-b-to-a',
+			kind: 'no_import',
+			status: 'fail',
+			unit: 'module',
+			checked_edges: 12,
+			offending_total: 2,
+			offending_edges: [
+				{
+					from: 'b',
+					to: 'a',
+					from_file: 'b/src/b.rs',
+					to_file: 'a/src/a.rs',
+					path: 'b/src/b.rs',
+					line: 1,
+				},
+				{ from: 'c', to: 'a' },
+			],
+			violating_units: ['b'],
+			cycles: [],
+			truncated: false,
+		},
+		{
+			index: 1,
+			name: 'layers',
+			kind: 'layers',
+			status: 'pass',
+			unit: 'module',
+			checked_edges: 12,
+			offending_total: 0,
+			offending_edges: [],
+			violating_units: [],
+			cycles: [],
+			truncated: false,
+		},
+		{
+			index: 2,
+			name: 'no-cycles',
+			kind: 'no_cycles',
+			status: 'not_computed',
+			reason: 'rule has no applicable import edges',
+			unit: 'module',
+			checked_edges: 0,
+			offending_total: 0,
+			offending_edges: [],
+			violating_units: [],
+			cycles: [],
+			truncated: false,
+		},
+	],
+	passed: 1,
+	failed: 1,
+	not_computed: 1,
+	offending_total: 2,
+	truncated: false,
+	digest: 'rulesdigest',
+};
+
 const responseFixture = {
 	schema: 'coding.project_architecture/1',
 	repos: [
@@ -168,6 +237,7 @@ describe('normalizeArchitectureResponse', () => {
 		expect(svc.bundle.entrypoints.map((e) => e.kind)).toEqual(['route', 'main']);
 		expect(svc.bundle.dependency_edges).toEqual([{ from: 'module:crates/svc', to: 'module:shared' }]);
 		expect(svc.bundle.digest).toBe('archdigest');
+		expect(svc.bundle.rules).toBeUndefined();
 
 		const web = normalized.repos[1]!;
 		expect(web.bundle.interfaces[0]?.handler).toBeNull();
@@ -228,6 +298,50 @@ describe('normalizeArchitectureResponse', () => {
 	it('returns an empty structure for null or non-object responses', () => {
 		const normalized = normalizeArchitectureResponse(null);
 		expect(normalized).toEqual({ schema: '', repos: [], errors: [] });
+	});
+
+	it('preserves the rules report with pass/fail/not_computed evaluations and offending details', () => {
+		const normalized = normalizeBundle({ ...bundleFixture, rules: rulesFixture });
+		expect(normalized?.rules).toBeDefined();
+		const rules = normalized!.rules!;
+		expect(rules.schema).toBe(RULES_SCHEMA);
+		expect(rules.method).toBe('import-edge evaluation over the code graph');
+		expect(rules.passed).toBe(1);
+		expect(rules.failed).toBe(1);
+		expect(rules.not_computed).toBe(1);
+		expect(rules.offending_total).toBe(2);
+		expect(rules.rules.map((rule) => rule.status)).toEqual(['fail', 'pass', 'not_computed']);
+		expect(rules.rules[0]?.offending_edges[0]).toEqual({
+			from: 'b',
+			to: 'a',
+			from_file: 'b/src/b.rs',
+			to_file: 'a/src/a.rs',
+			path: 'b/src/b.rs',
+			line: 1,
+		});
+		expect(rules.rules[0]?.violating_units).toEqual(['b']);
+		expect(rules.rules[2]?.reason).toBe('rule has no applicable import edges');
+	});
+
+	it('keeps a config_error and degrades malformed rule entries honestly', () => {
+		const normalized = normalizeBundle({
+			...bundleFixture,
+			rules: {
+				schema: RULES_SCHEMA,
+				rules: [
+					{ index: 0, name: 'broken', kind: 'no_import', status: 'fail', offending_edges: [{ from: 'a' }] },
+					'not-a-rule',
+				],
+				config_error: 'invalid rule at index 1',
+				truncated: true,
+			},
+		});
+		const rules = normalized!.rules!;
+		expect(rules.config_error).toBe('invalid rule at index 1');
+		expect(rules.truncated).toBe(true);
+		expect(rules.rules).toHaveLength(1);
+		expect(rules.rules[0]?.offending_edges).toEqual([]);
+		expect(normalizeBundle({ ...bundleFixture, rules: 'bad' })?.rules).toBeUndefined();
 	});
 });
 
@@ -310,28 +424,112 @@ describe('architecture helpers', () => {
 		expect(edges[0]?.key).toBe('module:a -> module:unknown');
 	});
 
-	it('reports rule validation as not computed rather than inventing pass/fail', () => {
+	it('reports rule validation as not computed only when the bundle has no rules report', () => {
 		const withResponse: NormalizedArchitecture = {
 			schema: PROJECT_ARCHITECTURE_SCHEMA,
 			repos: [{ repo: 'svc', bundle: bundleFixture }],
 			errors: [],
 		};
 		const view = projectRuleValidation(withResponse);
-		expect(view).toEqual({
+		expect(view).toMatchObject({
 			status: 'not_computed',
 			title: RULE_VALIDATION_TITLE,
 			detail: RULE_VALIDATION_NOTE,
+			passed: 0,
+			failed: 0,
+			notComputed: 0,
 		});
-		expect(view.status).not.toBe('pass');
-		expect(view.status).not.toBe('fail');
-		expect(view.detail).toContain('does not include boundary-rule validation results');
-		expect(view.detail).toContain('No pass/fail result is shown');
+		expect(view.detail).toContain('No architecture rules report');
+		expect(view.detail).toContain('no boundary-rule');
+		expect(view.detail).toContain('no result is shown because none was returned');
 		expect(RULE_VALIDATION_TITLE).toBe('Rule validation not computed');
 		expect(ARCHITECTURE_LAYER_NOTE).toContain('no separate layer model');
 
 		const unavailable = projectRuleValidation(null);
 		expect(unavailable.status).toBe('unavailable');
 		expect(unavailable.detail).toContain('not available');
+	});
+
+	it('aggregates computed rule pass/fail/not_computed results across repositories', () => {
+		const withRules: NormalizedArchitecture = {
+			schema: PROJECT_ARCHITECTURE_SCHEMA,
+			repos: [
+				{ repo: 'svc', bundle: { ...bundleFixture, rules: rulesFixture } },
+				{ repo: 'web', bundle: { ...bundleFixture, digest: 'other' } },
+			],
+			errors: [],
+		};
+		const view = projectRuleValidation(withRules);
+		expect(view.status).toBe('computed');
+		expect(view.passed).toBe(1);
+		expect(view.failed).toBe(1);
+		expect(view.notComputed).toBe(1);
+		expect(view.offendingTotal).toBe(2);
+		expect(view.title).toContain('Rule validation failed');
+		expect(view.title).toContain('1 of 3');
+		expect(view.detail).toContain('1 of 2 repositories returned architecture rules results');
+		expect(view.detail).toContain('1 repository returned no rules report');
+		expect(view.configErrors).toEqual([]);
+	});
+
+	it('shows config errors and truncation, and counts unknown statuses as not computed', () => {
+		const withRules: NormalizedArchitecture = {
+			schema: PROJECT_ARCHITECTURE_SCHEMA,
+			repos: [
+				{
+					repo: 'svc',
+					bundle: {
+						...bundleFixture,
+						rules: {
+							...rulesFixture,
+							rules: [
+								{
+									...rulesFixture.rules[1]!,
+									index: 0,
+									name: 'mystery',
+									status: 'unknown_status',
+								},
+							],
+							passed: 0,
+							failed: 0,
+							not_computed: 0,
+							truncated: true,
+							config_error: 'invalid rule at index 1',
+						},
+					},
+				},
+			],
+			errors: [],
+		};
+		const view = projectRuleValidation(withRules);
+		expect(view.status).toBe('computed');
+		expect(view.passed).toBe(0);
+		expect(view.failed).toBe(0);
+		expect(view.notComputed).toBe(1);
+		expect(view.truncated).toBe(true);
+		expect(view.configErrors).toEqual(['svc: invalid rule at index 1']);
+		expect(view.title).toContain('Rule validation incomplete');
+		expect(view.detail).toContain('truncated');
+		expect(view.detail).toContain('Configuration errors: svc: invalid rule at index 1');
+	});
+
+	it('counts rule reports and formats offending edge details', () => {
+		expect(ruleReportCounts(rulesFixture)).toEqual({
+			passed: 1,
+			failed: 1,
+			notComputed: 1,
+			total: 3,
+		});
+		expect(ruleReportCounts({ ...rulesFixture, rules: [], passed: 2, failed: 1, not_computed: 3 })).toEqual({
+			passed: 2,
+			failed: 1,
+			notComputed: 3,
+			total: 6,
+		});
+		expect(offendingEdgeDetail(rulesFixture.rules[0]!.offending_edges[0]!)).toBe(
+			'b/src/b.rs:1 · from b/src/b.rs · to a/src/a.rs',
+		);
+		expect(offendingEdgeDetail({ from: 'x', to: 'y' })).toBe('');
 	});
 
 	it('builds Files links and file:line labels', () => {

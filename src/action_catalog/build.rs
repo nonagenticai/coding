@@ -106,6 +106,7 @@ pub fn validate_fields(
     Ok(values)
 }
 
+#[allow(clippy::too_many_lines)] // reason: one match arm per field kind.
 fn validate_value(field: &FieldDescriptor, value: &Value) -> Result<(), ActionError> {
     match field.kind {
         FieldKind::String
@@ -153,11 +154,12 @@ fn validate_value(field: &FieldDescriptor, value: &Value) -> Result<(), ActionEr
                 return Err(ActionError::field(field.name, "must be a list"));
             };
             for item in items {
-                serde_json::from_value::<crate::domain::NamedSource>(item.clone()).map_err(
-                    |error| {
+                let named: crate::domain::NamedSource = serde_json::from_value(item.clone())
+                    .map_err(|error| {
                         ActionError::field(field.name, format!("invalid named source: {error}"))
-                    },
-                )?;
+                    })?;
+                validate_source_fields(&named.source)
+                    .map_err(|message| ActionError::field(field.name, message))?;
             }
             Ok(())
         }
@@ -199,9 +201,11 @@ fn validate_value(field: &FieldDescriptor, value: &Value) -> Result<(), ActionEr
             Ok(())
         }
         FieldKind::Source => {
-            serde_json::from_value::<Source>(value.clone()).map_err(|error| {
+            let source = serde_json::from_value::<Source>(value.clone()).map_err(|error| {
                 ActionError::field(field.name, format!("invalid source: {error}"))
             })?;
+            validate_source_fields(&source)
+                .map_err(|message| ActionError::field(field.name, message))?;
             Ok(())
         }
     }
@@ -390,18 +394,36 @@ pub fn string_list(values: &Map<String, Value>, key: &str) -> Vec<String> {
         })
 }
 
+/// Reject server-minted source fields exactly as `POST /api/jobs` does: a request may name only
+/// an upload's `id`, and a git source may never carry its own `token`.
+fn validate_source_fields(source: &Source) -> Result<(), String> {
+    match source {
+        Source::Git { token, .. } if token.is_some() => Err(
+            "a git source's token is minted by the server, never supplied by a request".to_owned(),
+        ),
+        Source::Upload {
+            url, token, sha256, ..
+        } if url.is_some() || token.is_some() || sha256.is_some() => Err(
+            "an upload source is created by the server: a request may set only its id".to_owned(),
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Read an optional typed source field.
 ///
 /// # Errors
 ///
-/// [`ActionError`] when the value does not deserialize into [`Source`].
+/// [`ActionError`] when the value does not deserialize into [`Source`] or sets a server-minted
+/// field (`upload` url/token/sha256 or a `git` token).
 pub fn source_field(values: &Map<String, Value>, key: &str) -> Result<Option<Source>, ActionError> {
     let Some(value) = values.get(key) else {
         return Ok(None);
     };
-    serde_json::from_value(value.clone())
-        .map(Some)
-        .map_err(|error| ActionError::field(key, format!("invalid source: {error}")))
+    let source = serde_json::from_value(value.clone())
+        .map_err(|error| ActionError::field(key, format!("invalid source: {error}")))?;
+    validate_source_fields(&source).map_err(|message| ActionError::field(key, message))?;
+    Ok(Some(source))
 }
 
 /// Read a typed list field by deserializing each item into `T`.

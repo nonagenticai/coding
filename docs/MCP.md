@@ -258,7 +258,10 @@ tenant path:
 `{+path}` is percent-decoded before the read request; only `start_line` and `end_line` query
 parameters are accepted. `resources/read` returns
 `contents: [{uri, mimeType: "application/json", text: <serialized JSON>}]`; an unknown or
-malformed URI is `-32602` with class `invalid_argument`. Resources read no local filesystem.
+malformed URI is `-32602` with class `invalid_argument`. Serialized text is capped at 256 KiB:
+a larger route response is replaced by a valid JSON summary carrying `truncated: true`,
+`byte_limit`, `original_bytes`, `keys`/`key_count` and a UTF-8-safe `preview`, never cut
+mid-document. Resources read no local filesystem.
 
 ### Workspaces
 

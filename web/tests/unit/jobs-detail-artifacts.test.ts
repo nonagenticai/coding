@@ -265,6 +265,8 @@ describe('artifact download route source contract', () => {
 		expect(source).toMatch(/content-disposition/i);
 		expect(source).toMatch(/artifactFileName/);
 		expect(source).toMatch(/KNOWN_ARTIFACT_KINDS/);
+		expect(source).toMatch(/resolveSession/);
+		expect(source).toMatch(/force:\s*true/);
 		// Never forwards the session bearer to the browser response.
 		expect(source).not.toMatch(/authorization.*headers\.set/);
 	});

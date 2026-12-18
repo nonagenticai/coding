@@ -1,0 +1,482 @@
+//! Regression tests for action-catalog field contracts, builder guards, source validation and
+//! the collapsed security-scan entry. Pure: no database, network or worker.
+
+use serde_json::{Map, Value, json};
+
+use coding::action_catalog::{
+    self, ActionBinding, ActionEntry, ActionGroup, ExecutionTarget, FieldDescriptor, FieldKind,
+};
+use coding::domain::JobKind;
+
+fn object(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        other => panic!("expected object, got {other}"),
+    }
+}
+
+fn field<'a>(entry: &'a ActionEntry, name: &str) -> &'a FieldDescriptor {
+    entry
+        .fields
+        .iter()
+        .find(|field| field.name == name)
+        .unwrap_or_else(|| panic!("{} has no field {name}", entry.id))
+}
+
+fn field_names(entry: &ActionEntry) -> Vec<&str> {
+    entry.fields.iter().map(|field| field.name).collect()
+}
+
+fn two_sources() -> Value {
+    json!([
+        {"name": "target", "profile": "rust", "source": {"kind": "workspace", "id": "ws-target"}},
+        {"name": "origin", "profile": "rust", "source": {"kind": "workspace", "id": "ws-origin"}}
+    ])
+}
+
+const BEHAVIOUR: &str =
+    r#"{"cases":[{"name":"c1"}],"sides":{"target":{"kind":"cli","start":["true"]}}}"#;
+
+#[test]
+fn parity_entries_expose_only_the_fields_their_kind_accepts() {
+    let openapi = action_catalog::find("job.parity_openapi").expect("parity_openapi");
+    assert_eq!(field_names(&openapi), vec!["sources", "target"]);
+
+    let schema = action_catalog::find("job.parity_schema").expect("parity_schema");
+    assert_eq!(field_names(&schema), vec!["sources", "target", "schema"]);
+
+    let behaviour = action_catalog::find("job.parity_behaviour").expect("parity_behaviour");
+    assert_eq!(
+        field_names(&behaviour),
+        vec!["sources", "target", "behaviour"]
+    );
+    assert!(field(&behaviour, "behaviour").required);
+}
+
+#[test]
+fn parity_builders_reject_contract_fields_their_domain_contract_forbids() {
+    for (id, extra_key, extra_value) in [
+        ("job.parity_openapi", "schema", json!("{}")),
+        ("job.parity_openapi", "behaviour", json!(BEHAVIOUR)),
+        ("job.parity_schema", "behaviour", json!(BEHAVIOUR)),
+        ("job.parity_behaviour", "schema", json!("{}")),
+    ] {
+        let entry = action_catalog::find(id).expect(id);
+        let mut payload = json!({"sources": two_sources()});
+        if id == "job.parity_behaviour" {
+            payload["behaviour"] = json!(BEHAVIOUR);
+        }
+        payload[extra_key] = extra_value;
+        let error = entry
+            .build_request(&object(payload))
+            .expect_err("a contract field the kind forbids must be rejected");
+        assert!(
+            error.to_string().contains("unknown field"),
+            "{id} + {extra_key}: unexpected error {error}"
+        );
+    }
+}
+
+#[test]
+fn parity_builder_requires_at_least_two_sources() {
+    let one = json!([
+        {"name": "target", "profile": "rust", "source": {"kind": "workspace", "id": "ws-1"}}
+    ]);
+    for id in [
+        "job.parity_openapi",
+        "job.parity_schema",
+        "job.parity_behaviour",
+    ] {
+        let entry = action_catalog::find(id).expect(id);
+        let mut payload = json!({"sources": one.clone()});
+        if id == "job.parity_behaviour" {
+            payload["behaviour"] = json!(BEHAVIOUR);
+        }
+        let error = entry
+            .build_request(&object(payload))
+            .expect_err("one source must be rejected");
+        assert!(
+            error.to_string().contains("at least 2 named sources"),
+            "{id}: unexpected error {error}"
+        );
+
+        let mut payload = json!({"sources": two_sources()});
+        if id == "job.parity_behaviour" {
+            payload["behaviour"] = json!(BEHAVIOUR);
+        }
+        let built = entry
+            .build_request(&object(payload))
+            .unwrap_or_else(|error| panic!("{id}: two sources must build: {error}"));
+        assert_eq!(built.path, "/api/jobs", "{id}");
+        assert_eq!(built.body["kind"], id.trim_start_matches("job."), "{id}");
+    }
+}
+
+#[test]
+fn diagram_job_requires_a_non_empty_diagrams_list() {
+    let entry = action_catalog::find("job.diagram").expect("job.diagram");
+    let diagrams = field(&entry, "diagrams");
+    assert!(diagrams.required);
+    assert_eq!(
+        diagrams.limits.as_ref().and_then(|limits| limits.min_items),
+        Some(1)
+    );
+
+    let source = json!({"kind": "workspace", "id": "ws-1"});
+    let error = entry
+        .build_request(&object(json!({"source": source.clone()})))
+        .expect_err("missing diagrams must be rejected");
+    assert!(error.to_string().contains("is required"), "{error}");
+
+    let error = entry
+        .build_request(&object(json!({"source": source.clone(), "diagrams": "[]"})))
+        .expect_err("empty diagrams must be rejected");
+    assert!(
+        error.to_string().contains("at least one diagram"),
+        "{error}"
+    );
+
+    let built = entry
+        .build_request(&object(json!({
+            "source": source,
+            "diagrams": r#"[{"kind":"class"}]"#
+        })))
+        .expect("non-empty diagrams build");
+    assert_eq!(built.body["kind"], "diagram");
+}
+
+#[test]
+fn workspace_diagrams_requires_a_non_empty_diagrams_list() {
+    let entry = action_catalog::find("workspace.diagrams").expect("workspace.diagrams");
+    let diagrams = field(&entry, "diagrams");
+    assert!(diagrams.required);
+    assert_eq!(
+        diagrams.limits.as_ref().and_then(|limits| limits.min_items),
+        Some(1)
+    );
+
+    let error = entry
+        .build_request(&object(json!({"id": "ws-1"})))
+        .expect_err("missing diagrams must be rejected");
+    assert!(error.to_string().contains("is required"), "{error}");
+
+    let error = entry
+        .build_request(&object(json!({"id": "ws-1", "diagrams": "[]"})))
+        .expect_err("empty diagrams must be rejected");
+    assert!(
+        error.to_string().contains("at least one diagram"),
+        "{error}"
+    );
+
+    let built = entry
+        .build_request(&object(json!({
+            "id": "ws-1",
+            "diagrams": r#"[{"kind":"class"}]"#
+        })))
+        .expect("non-empty workspace diagrams build");
+    assert_eq!(built.body["diagrams"][0]["kind"], "class");
+}
+
+#[test]
+fn validation_snippets_requires_a_non_empty_snippets_list() {
+    let entry = action_catalog::find("validation.snippets").expect("validation.snippets");
+    let snippets = field(&entry, "snippets");
+    assert!(snippets.required);
+    assert_eq!(
+        snippets.limits.as_ref().and_then(|limits| limits.min_items),
+        Some(1)
+    );
+
+    let error = entry
+        .build_request(&object(json!({})))
+        .expect_err("missing snippets must be rejected");
+    assert!(error.to_string().contains("is required"), "{error}");
+
+    let error = entry
+        .build_request(&object(json!({"snippets": "[]"})))
+        .expect_err("empty snippets must be rejected");
+    assert!(
+        error.to_string().contains("at least one snippet"),
+        "{error}"
+    );
+
+    let built = entry
+        .build_request(&object(json!({
+            "snippets": r#"[{"name":"a","language":"rust","code":"fn main() {}"}]"#
+        })))
+        .expect("non-empty snippets build");
+    assert_eq!(built.body["snippets"][0]["language"], "rust");
+}
+
+#[test]
+fn ci_wait_builder_requires_exactly_one_of_pr_or_commit() {
+    let entry = action_catalog::find("job.ci_wait").expect("job.ci_wait");
+
+    let error = entry
+        .build_request(&object(json!({"repo": "owner/repo"})))
+        .expect_err("missing pr and commit must be rejected");
+    assert!(
+        error.to_string().contains("exactly one of pr or commit"),
+        "{error}"
+    );
+
+    let error = entry
+        .build_request(&object(json!({
+            "repo": "owner/repo",
+            "pr": 7,
+            "commit": "0123456789abcdef0123456789abcdef01234567"
+        })))
+        .expect_err("both pr and commit must be rejected");
+    assert!(error.to_string().contains("mutually exclusive"), "{error}");
+
+    let pr = entry
+        .build_request(&object(json!({"repo": "owner/repo", "pr": 7})))
+        .expect("pr-only builds");
+    assert_eq!(pr.body["input"]["ci_wait"]["pr"], 7);
+    assert_eq!(pr.body["input"]["ci_wait"]["repo"], "owner/repo");
+
+    let commit = entry
+        .build_request(&object(json!({
+            "repo": "owner/repo",
+            "commit": "0123456789abcdef0123456789abcdef01234567"
+        })))
+        .expect("commit-only builds");
+    assert_eq!(
+        commit.body["input"]["ci_wait"]["commit"],
+        "0123456789abcdef0123456789abcdef01234567"
+    );
+}
+
+#[test]
+fn gateway_write_ops_reject_state_all_while_list_ops_keep_it() {
+    for id in [
+        "github.gateway.issues_update",
+        "github.gateway.issues_milestones_create",
+        "github.gateway.pulls_update",
+    ] {
+        let entry = action_catalog::find(id).expect(id);
+        let state = field(&entry, "state");
+        assert_eq!(state.kind, FieldKind::Enum, "{id}");
+        assert_eq!(state.enum_values, vec!["open", "closed"], "{id}");
+    }
+    for id in [
+        "github.gateway.issues_list",
+        "github.gateway.issues_milestones_list",
+        "github.gateway.pulls_list",
+    ] {
+        let entry = action_catalog::find(id).expect(id);
+        assert_eq!(
+            field(&entry, "state").enum_values,
+            vec!["open", "closed", "all"],
+            "{id}"
+        );
+    }
+
+    let update = action_catalog::find("github.gateway.issues_update").expect("issues_update");
+    let error = update
+        .build_request(&object(json!({
+            "repo": "acme/app",
+            "issue_number": 1,
+            "state": "all"
+        })))
+        .expect_err("state=all must be rejected for issues_update");
+    assert!(
+        error.to_string().contains("must be one of open, closed"),
+        "{error}"
+    );
+    let built = update
+        .build_request(&object(json!({
+            "repo": "acme/app",
+            "issue_number": 1,
+            "state": "closed"
+        })))
+        .expect("state=closed builds");
+    assert_eq!(built.body["state"], "closed");
+
+    let list = action_catalog::find("github.gateway.issues_list").expect("issues_list");
+    let built = list
+        .build_request(&object(json!({"repo": "acme/app", "state": "all"})))
+        .expect("list accepts state=all");
+    assert_eq!(built.body["state"], "all");
+}
+
+#[test]
+fn catalog_builders_reject_server_minted_source_fields() {
+    for (id, payload, expected) in [
+        (
+            "job.test",
+            json!({"source": {"kind": "upload", "id": "src-1", "url": "https://evil/blob"}}),
+            "created by the server",
+        ),
+        (
+            "job.test",
+            json!({"source": {"kind": "upload", "id": "src-1", "token": "cap"}}),
+            "created by the server",
+        ),
+        (
+            "job.test",
+            json!({"source": {"kind": "upload", "id": "src-1", "sha256": "deadbeef"}}),
+            "created by the server",
+        ),
+        (
+            "job.test",
+            json!({"source": {
+                "kind": "git",
+                "url": "https://github.com/acme/app",
+                "ref": "main",
+                "token": "ghs_supplied"
+            }}),
+            "minted by the server",
+        ),
+        (
+            "workspace.create",
+            json!({"source": {"kind": "upload", "id": "src-1", "url": "https://evil/blob"}}),
+            "created by the server",
+        ),
+        (
+            "workspace.create",
+            json!({"source": {
+                "kind": "git",
+                "url": "https://github.com/acme/app",
+                "ref": "main",
+                "token": "ghs_supplied"
+            }}),
+            "minted by the server",
+        ),
+    ] {
+        let entry = action_catalog::find(id).expect(id);
+        let error = entry
+            .build_request(&object(payload))
+            .expect_err("server-minted source field must be rejected");
+        assert!(error.to_string().contains(expected), "{id}: {error}");
+    }
+
+    let parity = action_catalog::find("job.parity_openapi").expect("parity_openapi");
+    let error = parity
+        .build_request(&object(json!({
+            "sources": [
+                {
+                    "name": "target",
+                    "profile": "rust",
+                    "source": {
+                        "kind": "git",
+                        "url": "https://github.com/acme/app",
+                        "ref": "main",
+                        "token": "ghs_supplied"
+                    }
+                },
+                {
+                    "name": "origin",
+                    "profile": "rust",
+                    "source": {"kind": "workspace", "id": "ws-origin"}
+                }
+            ]
+        })))
+        .expect_err("named git token must be rejected");
+    assert!(
+        error.to_string().contains("minted by the server"),
+        "{error}"
+    );
+
+    let ok = action_catalog::find("job.test")
+        .expect("job.test")
+        .build_request(&object(
+            json!({"source": {"kind": "upload", "id": "src-1"}}),
+        ))
+        .expect("upload without server-minted fields builds");
+    assert_eq!(ok.body["input"]["source"]["id"], "src-1");
+    assert!(ok.body["input"]["source"].get("url").is_none());
+
+    let ok = action_catalog::find("workspace.create")
+        .expect("workspace.create")
+        .build_request(&object(json!({"source": {
+            "kind": "git",
+            "url": "https://github.com/acme/app",
+            "ref": "main"
+        }})))
+        .expect("git without token builds");
+    assert_eq!(ok.body["from"]["repo"], "acme/app");
+}
+
+#[test]
+fn history_record_carries_optional_coverage_percent() {
+    let entry = action_catalog::find("testing.history_record").expect("testing.history_record");
+    let coverage = field(&entry, "coverage_percent");
+    assert_eq!(coverage.kind, FieldKind::Integer);
+    assert!(!coverage.required);
+    let limits = coverage.limits.as_ref().expect("coverage limits");
+    assert_eq!(limits.min, Some(0));
+    assert_eq!(limits.max, Some(100));
+
+    let built = entry
+        .build_request(&object(json!({
+            "workspace_id": "ws-1",
+            "coverage_percent": 82,
+            "cases": [{"name": "suite::passes", "status": "passed"}]
+        })))
+        .expect("coverage_percent builds");
+    assert_eq!(built.body["coverage_percent"], json!(82));
+
+    let built = entry
+        .build_request(&object(json!({
+            "workspace_id": "ws-1",
+            "cases": [{"name": "suite::passes", "status": "passed"}]
+        })))
+        .expect("omitted coverage_percent builds");
+    assert!(built.body.get("coverage_percent").is_none());
+
+    let error = entry
+        .build_request(&object(json!({
+            "workspace_id": "ws-1",
+            "coverage_percent": 101,
+            "cases": [{"name": "suite::passes", "status": "passed"}]
+        })))
+        .expect_err("coverage over 100 must be rejected");
+    assert!(error.to_string().contains("at most 100"), "{error}");
+}
+
+#[test]
+fn scan_is_one_honest_entry_and_every_binding_serializes() {
+    let catalog = action_catalog::catalog();
+    let scan_ids: Vec<&str> = catalog
+        .actions
+        .iter()
+        .filter(|entry| entry.id.starts_with("scan."))
+        .map(|entry| entry.id.as_str())
+        .collect();
+    assert_eq!(scan_ids, vec!["scan.run"]);
+    for old in ["scan.secret", "scan.dependencies", "scan.iac"] {
+        assert!(
+            action_catalog::find(old).is_none(),
+            "obsolete entry {old} must not exist"
+        );
+    }
+
+    let entry = action_catalog::find("scan.run").expect("scan.run");
+    assert_eq!(entry.group, ActionGroup::Security);
+    assert_eq!(entry.binding, ActionBinding::Job(JobKind::Scan));
+    assert_eq!(entry.target, ExecutionTarget::Job);
+    assert!(entry.requires_source);
+    let built = entry
+        .build_request(&object(json!({
+            "source": {"kind": "workspace", "id": "ws-1"}
+        })))
+        .expect("scan.run builds");
+    assert_eq!(built.path, "/api/jobs");
+    assert_eq!(built.body["kind"], "scan");
+    assert_eq!(
+        serde_json::to_value(&entry.binding).expect("serialize scan binding"),
+        json!({"surface": "job", "operation": "scan"})
+    );
+
+    for action in &catalog.actions {
+        serde_json::to_value(&action.binding)
+            .unwrap_or_else(|error| panic!("{} binding does not serialize: {error}", action.id));
+        let serialized = serde_json::to_value(&action.binding).expect("binding json");
+        assert!(
+            serialized.get("surface").is_some(),
+            "{} binding has no surface",
+            action.id
+        );
+    }
+}

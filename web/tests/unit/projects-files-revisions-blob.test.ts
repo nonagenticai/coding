@@ -9,22 +9,33 @@ const api = vi.hoisted(() => ({
 	workspaceRevisions: vi.fn(),
 	workspaceRevisionDiff: vi.fn(),
 	workspaceBlob: vi.fn(),
+	workspaceCheckpoint: vi.fn(),
+	workspaceDiff: vi.fn(),
+	workspaceRestore: vi.fn(),
 }));
 
 vi.mock('$lib/projects/files-api', () => ({
 	workspaceRevisions: api.workspaceRevisions,
 	workspaceRevisionDiff: api.workspaceRevisionDiff,
 	workspaceBlob: api.workspaceBlob,
+	workspaceCheckpoint: api.workspaceCheckpoint,
+	workspaceDiff: api.workspaceDiff,
+	workspaceRestore: api.workspaceRestore,
 }));
 
 import FilesRevisionDiff from '../../src/lib/projects/files-revision-diff.svelte';
 import FilesBlob from '../../src/lib/projects/files-blob.svelte';
+import FilesHistory from '../../src/lib/projects/files-history.svelte';
+import RevisionDiffHarness from './fixtures/revision-diff-harness.svelte';
 
 afterEach(cleanup);
 beforeEach(() => {
 	api.workspaceRevisions.mockReset();
 	api.workspaceRevisionDiff.mockReset();
 	api.workspaceBlob.mockReset();
+	api.workspaceCheckpoint.mockReset();
+	api.workspaceDiff.mockReset();
+	api.workspaceRestore.mockReset();
 });
 
 async function settle() {
@@ -32,6 +43,16 @@ async function settle() {
 		await Promise.resolve();
 		await tick();
 	}
+}
+
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	let reject!: (reason?: unknown) => void;
+	const promise = new Promise<T>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
 }
 
 const revisions: WorkspaceRevision[] = [
@@ -262,6 +283,212 @@ describe('FilesRevisionDiff component', () => {
 		await settle();
 		expect(api.workspaceRevisionDiff).not.toHaveBeenCalled();
 		expect(document.body.textContent ?? '').toContain('Path filter');
+	});
+
+	it('defers the default pair until currentRevision and the anchored revision list are known', async () => {
+		const first = deferred<{ revisions: WorkspaceRevision[] }>();
+		const second = deferred<{ revisions: WorkspaceRevision[] }>();
+		api.workspaceRevisions.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		const { component } = render(RevisionDiffHarness, {
+			workspaceId: 'ws-1',
+			initialCurrent: null,
+			initialRefresh: 0,
+		});
+		const harness = component as unknown as {
+			setRevision: (next: number | null, nextRefresh?: number) => void;
+		};
+		await tick();
+		expect(api.workspaceRevisions).toHaveBeenCalledTimes(1);
+		expect(api.workspaceRevisions).toHaveBeenNthCalledWith(1, { id: 'ws-1', limit: 200 });
+
+		const from = screen.getByLabelText('From revision (base side)') as HTMLInputElement;
+		const to = screen.getByLabelText('To revision (head side)') as HTMLInputElement;
+		expect(from.value).toBe('');
+		expect(to.value).toBe('');
+
+		// currentRevision arrives while the first (null-current) load is still pending.
+		harness.setRevision(450, 450);
+		await tick();
+		expect(api.workspaceRevisions).toHaveBeenCalledTimes(2);
+		expect(api.workspaceRevisions).toHaveBeenNthCalledWith(2, { id: 'ws-1', limit: 200, after: 250 });
+		expect(from.value).toBe('');
+		expect(to.value).toBe('');
+
+		// The stale null-current response resolves first and must be ignored (not r0 -> r450).
+		first.resolve({
+			revisions: Array.from({ length: 200 }, (_, index) => ({
+				revision: index,
+				cause: 'base',
+				files: 1,
+				bytes: 10,
+				created_at: '2026-12-01T00:00:00Z',
+			})),
+		});
+		await settle();
+		expect(from.value).toBe('');
+		expect(to.value).toBe('');
+
+		second.resolve({
+			revisions: Array.from({ length: 200 }, (_, index) => ({
+				revision: 251 + index,
+				cause: 'apply',
+				files: 1,
+				bytes: 10,
+				created_at: '2026-12-01T00:01:00Z',
+			})),
+		});
+		await settle();
+		expect(from.value).toBe('449');
+		expect(to.value).toBe('450');
+	});
+
+	it('reloads revisions and updates defaults when currentRevision advances', async () => {
+		api.workspaceRevisions.mockResolvedValueOnce({ revisions }).mockResolvedValueOnce({
+			revisions: [
+				...revisions,
+				{
+					revision: 6,
+					cause: 'apply',
+					files: 1,
+					bytes: 10,
+					created_at: '2026-12-01T00:03:00Z',
+				},
+			],
+		});
+		const { component } = render(RevisionDiffHarness, {
+			workspaceId: 'ws-1',
+			initialCurrent: 5,
+			initialRefresh: 5,
+		});
+		const harness = component as unknown as {
+			setRevision: (next: number | null, nextRefresh?: number) => void;
+		};
+		await settle();
+		const from = screen.getByLabelText('From revision (base side)') as HTMLInputElement;
+		const to = screen.getByLabelText('To revision (head side)') as HTMLInputElement;
+		expect(from.value).toBe('2');
+		expect(to.value).toBe('5');
+		expect(api.workspaceRevisions).toHaveBeenCalledTimes(1);
+
+		harness.setRevision(6, 6);
+		await settle();
+		expect(api.workspaceRevisions).toHaveBeenCalledTimes(2);
+		expect(from.value).toBe('5');
+		expect(to.value).toBe('6');
+		const optionValues = [...document.querySelectorAll('datalist option')].map(
+			(option) => (option as HTMLOptionElement).value,
+		);
+		expect(optionValues).toContain('6');
+	});
+
+	it('reloads revisions and clears results on refreshKey change even with the same current revision', async () => {
+		const refreshed = [
+			...revisions.slice(0, 2),
+			{
+				revision: 5,
+				label: 'after restore',
+				cause: 'restore',
+				files: 1,
+				bytes: 12,
+				created_at: '2026-12-01T00:02:00Z',
+			},
+		];
+		api.workspaceRevisions
+			.mockResolvedValueOnce({ revisions })
+			.mockResolvedValueOnce({ revisions: refreshed });
+		api.workspaceRevisionDiff.mockResolvedValue({
+			workspace_id: 'ws-1',
+			branch: 'main',
+			mode: 'revisions',
+			from_revision: 2,
+			to_revision: 5,
+			summary: summary({ files_changed: 1, modified: ['src/a.ts'] }),
+		});
+		const { component } = render(RevisionDiffHarness, {
+			workspaceId: 'ws-1',
+			initialCurrent: 5,
+			initialRefresh: 5,
+		});
+		const harness = component as unknown as { setRefresh: (next: number) => void };
+		await settle();
+		await fireEvent.click(screen.getByRole('button', { name: 'Compare revisions' }));
+		await settle();
+		expect(screen.getByTestId('files-revision-diff')).toBeTruthy();
+		expect(document.body.textContent ?? '').not.toContain('after restore');
+
+		harness.setRefresh(6);
+		await settle();
+		expect(api.workspaceRevisions).toHaveBeenCalledTimes(2);
+		expect(screen.queryByTestId('files-revision-diff')).toBeNull();
+		expect(document.body.textContent ?? '').toContain('after restore');
+	});
+});
+
+describe('FilesHistory component', () => {
+	const historyRevisions = (start: number, count: number): WorkspaceRevision[] =>
+		Array.from({ length: count }, (_, index) => ({
+			revision: start + index,
+			cause: 'apply',
+			files: 1,
+			bytes: 10,
+			created_at: '2026-12-01T00:00:00Z',
+		}));
+
+	it('anchors the initial revision list at the current revision instead of the oldest page', async () => {
+		api.workspaceRevisions
+			.mockResolvedValueOnce({ revisions: historyRevisions(401, 50) })
+			.mockResolvedValueOnce({ revisions: historyRevisions(351, 50) });
+		render(FilesHistory, {
+			workspaceId: 'ws-1',
+			workspaceLabel: 'api',
+			currentRevision: 450,
+			refreshKey: 450,
+			onRestored: vi.fn(),
+		});
+		await settle();
+		expect(api.workspaceRevisions).toHaveBeenNthCalledWith(1, { id: 'ws-1', limit: 50, after: 400 });
+		const text = document.body.textContent ?? '';
+		expect(text).toContain('r450');
+		expect(text).toContain('r401');
+		expect(text).not.toContain('r400');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Load older revisions' }));
+		await settle();
+		expect(api.workspaceRevisions).toHaveBeenNthCalledWith(2, { id: 'ws-1', limit: 50, after: 350 });
+		const merged = document.body.textContent ?? '';
+		expect(merged).toContain('r400');
+		expect(merged).toContain('r351');
+		expect(screen.getByRole('button', { name: 'Load older revisions' })).toBeTruthy();
+	});
+
+	it('waits for the current revision before loading revisions', async () => {
+		render(FilesHistory, {
+			workspaceId: 'ws-1',
+			workspaceLabel: 'api',
+			currentRevision: null,
+			refreshKey: 0,
+			onRestored: vi.fn(),
+		});
+		await settle();
+		expect(api.workspaceRevisions).not.toHaveBeenCalled();
+		expect(document.body.textContent ?? '').toContain('Waiting for the current workspace revision');
+	});
+
+	it('loads from the base page when all revisions fit in one page', async () => {
+		api.workspaceRevisions.mockResolvedValueOnce({
+			revisions: historyRevisions(0, 5),
+		});
+		render(FilesHistory, {
+			workspaceId: 'ws-1',
+			workspaceLabel: 'api',
+			currentRevision: 4,
+			refreshKey: 4,
+			onRestored: vi.fn(),
+		});
+		await settle();
+		expect(api.workspaceRevisions).toHaveBeenCalledWith({ id: 'ws-1', limit: 50 });
+		expect(document.body.textContent ?? '').toContain('r4');
+		expect(screen.queryByRole('button', { name: 'Load older revisions' })).toBeNull();
 	});
 });
 

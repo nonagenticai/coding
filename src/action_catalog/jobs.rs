@@ -367,6 +367,12 @@ fn build_intelligence(
                 .map_err(|error| ActionError::field("diagrams", error.to_string()))?,
             None => Vec::new(),
         };
+        if kind == JobKind::Diagram && diagrams.is_empty() {
+            return Err(ActionError::field(
+                "diagrams",
+                "must name at least one diagram",
+            ));
+        }
         let anchors: Vec<crate::intelligence::traceability::AnchorInput> =
             match build::string(values, "anchors") {
                 Some(raw) => serde_json::from_str(&raw)
@@ -408,11 +414,17 @@ fn build_impact(values: &Map<String, Value>) -> Result<ActionRequest, ActionErro
     build_intelligence(JobKind::Impact, values)
 }
 
+/// A parity job compares a target source against at least one origin source.
+const MIN_PARITY_SOURCES: usize = 2;
+
 fn build_parity(kind: JobKind, values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
     build::job_request(kind, values, |input| {
         let sources: Vec<NamedSource> = build::typed_list(values, "sources")?;
-        if sources.is_empty() {
-            return Err(ActionError::field("sources", "is required"));
+        if sources.len() < MIN_PARITY_SOURCES {
+            return Err(ActionError::field(
+                "sources",
+                format!("must carry at least {MIN_PARITY_SOURCES} named sources"),
+            ));
         }
         input.sources = sources;
         if let Some(profile) = build::string(values, "profile")
@@ -421,6 +433,24 @@ fn build_parity(kind: JobKind, values: &Map<String, Value>) -> Result<ActionRequ
             return Err(ActionError::field(
                 "profile",
                 "must be omitted when sources are named; each named source carries its profile",
+            ));
+        }
+        if kind != JobKind::ParitySchema && values.contains_key("schema") {
+            return Err(ActionError::field(
+                "schema",
+                format!(
+                    "unknown field for {}: only parity_schema reads schema",
+                    kind.as_str()
+                ),
+            ));
+        }
+        if kind != JobKind::ParityBehaviour && values.contains_key("behaviour") {
+            return Err(ActionError::field(
+                "behaviour",
+                format!(
+                    "unknown field for {}: only parity_behaviour reads behaviour",
+                    kind.as_str()
+                ),
             ));
         }
         let schema: Option<ParitySchemaSpec> = match build::string(values, "schema") {
@@ -479,7 +509,7 @@ fn parse_enum<T: serde::de::DeserializeOwned>(
         .map_err(|error| ActionError::field(key, format!("invalid {label}: {error}")))
 }
 
-fn parity_fields(require_behaviour: bool) -> Vec<FieldDescriptor> {
+fn parity_fields(kind: JobKind) -> Vec<FieldDescriptor> {
     let mut fields = vec![
         FieldDescriptor::new(
             "sources",
@@ -495,21 +525,25 @@ fn parity_fields(require_behaviour: bool) -> Vec<FieldDescriptor> {
             "Name of the source whose contract is compared (default target).",
         )
         .default_value(json!("target")),
-        FieldDescriptor::text(
+    ];
+    // The domain validator closes each kind's contract fields: parity_openapi rejects both,
+    // parity_schema rejects behaviour, and parity_behaviour rejects schema.
+    if kind == JobKind::ParitySchema {
+        fields.push(FieldDescriptor::text(
             "schema",
             "Schema contract",
             "JSON object matching the typed parity schema contract (parity_schema).",
-        ),
-        FieldDescriptor::text(
-            "behaviour",
-            "Behaviour contract",
-            "JSON object matching the typed parity behaviour contract (parity_behaviour).",
-        ),
-    ];
-    if require_behaviour
-        && let Some(field) = fields.iter_mut().find(|field| field.name == "behaviour")
-    {
-        field.required = true;
+        ));
+    }
+    if kind == JobKind::ParityBehaviour {
+        fields.push(
+            FieldDescriptor::text(
+                "behaviour",
+                "Behaviour contract",
+                "JSON object matching the typed parity behaviour contract (parity_behaviour).",
+            )
+            .required(),
+        );
     }
     fields
 }
@@ -763,21 +797,21 @@ pub fn entries() -> Vec<ActionEntry> {
             JobKind::ParityOpenapi,
             "Parity: OpenAPI diff",
             "Compare the OpenAPI contracts of named sources.",
-            parity_fields(false),
+            parity_fields(JobKind::ParityOpenapi),
             build_parity_openapi,
         ),
         entry(
             JobKind::ParitySchema,
             "Parity: schema diff",
             "Compare database schemas of named sources.",
-            parity_fields(false),
+            parity_fields(JobKind::ParitySchema),
             build_parity_schema,
         ),
         entry(
             JobKind::ParityBehaviour,
             "Parity: behaviour diff",
             "Replay recorded requests against named sources and compare responses.",
-            parity_fields(true),
+            parity_fields(JobKind::ParityBehaviour),
             build_parity_behaviour,
         ),
         entry(
@@ -902,11 +936,19 @@ fn intelligence_fields(include_diagrams: bool, include_anchors: bool) -> Vec<Fie
         ),
     ];
     if include_diagrams {
-        fields.push(FieldDescriptor::string(
-            "diagrams",
-            "Diagrams",
-            "JSON list of {kind, formats?} entries; kind is class, package, component, sequence, er or use_case.",
-        ));
+        fields.push(
+            FieldDescriptor::text(
+                "diagrams",
+                "Diagrams",
+                "JSON list of {kind, formats?} entries (at least one); kind is class, package, \
+                 component, sequence, er or use_case.",
+            )
+            .required()
+            .limits(FieldLimits {
+                min_items: Some(1),
+                ..FieldLimits::default()
+            }),
+        );
     }
     if include_anchors {
         fields.push(FieldDescriptor::string(

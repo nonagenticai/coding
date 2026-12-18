@@ -53,6 +53,7 @@ pub enum Ecosystem {
     /// Python (`pyproject.toml`, requirements, `uv.lock`, `poetry.lock`).
     Python,
     /// JavaScript/TypeScript (`package.json` and lockfiles).
+    #[serde(rename = "javascript", alias = "java_script")]
     JavaScript,
 }
 
@@ -1949,6 +1950,33 @@ mod tests {
         .expect("poetry update");
         assert_eq!(matched, vec!["requests".to_owned()]);
         assert!(poetry_out.expect("changed").contains("requests = \"^3.0\""));
+    }
+
+    #[test]
+    fn ecosystem_wire_spelling_is_javascript_and_accepts_legacy_alias() {
+        assert_eq!(Ecosystem::JavaScript.as_str(), "javascript");
+        assert_eq!(
+            serde_json::to_value(Ecosystem::JavaScript).expect("serialize javascript"),
+            serde_json::json!("javascript")
+        );
+        assert_eq!(
+            serde_json::from_value::<Ecosystem>(serde_json::json!("javascript"))
+                .expect("deserialize javascript"),
+            Ecosystem::JavaScript
+        );
+        assert_eq!(
+            serde_json::from_value::<Ecosystem>(serde_json::json!("java_script"))
+                .expect("deserialize legacy java_script alias"),
+            Ecosystem::JavaScript
+        );
+        assert_eq!(
+            serde_json::to_value(Ecosystem::Rust).expect("serialize rust"),
+            serde_json::json!("rust")
+        );
+        assert_eq!(
+            serde_json::to_value(Ecosystem::Python).expect("serialize python"),
+            serde_json::json!("python")
+        );
     }
 
     #[test]

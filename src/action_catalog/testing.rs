@@ -470,6 +470,7 @@ fn build_history_record(values: &Map<String, Value>) -> Result<ActionRequest, Ac
         insert_opt_str(&mut body, values, key);
     }
     insert_opt_i64(&mut body, values, "duration_ms")?;
+    insert_opt_i64(&mut body, values, "coverage_percent")?;
     // The cases field is a typed list of {name, status, duration_ms?, message?} objects.
     let cases = validate_history_cases(values)?;
     body.insert("cases".to_owned(), Value::Array(cases));
@@ -929,6 +930,13 @@ pub fn entries() -> Vec<ActionEntry> {
                     0,
                     604_800_000,
                 ),
+                FieldDescriptor::integer(
+                    "coverage_percent",
+                    "Coverage percent",
+                    "Optional coverage percentage 0..=100.",
+                    0,
+                    100,
+                ),
                 FieldDescriptor::new(
                     "cases",
                     "Cases",
@@ -1152,6 +1160,12 @@ mod tests {
             label.limits.as_ref().and_then(|limits| limits.max_length),
             Some(200)
         );
+        let coverage = field(&record, "coverage_percent");
+        assert_eq!(coverage.kind, FieldKind::Integer);
+        assert!(!coverage.required);
+        let limits = coverage.limits.as_ref().expect("coverage limits");
+        assert_eq!(limits.min, Some(0));
+        assert_eq!(limits.max, Some(100));
 
         for id in ["testing.suites_create", "testing.suites_update"] {
             let entry = crate::action_catalog::find(id).expect("suite entry");

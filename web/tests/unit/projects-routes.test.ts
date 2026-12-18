@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { cleanup, render, screen } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import ProjectsPage from '../../src/routes/projects/+page.svelte';
 import ProjectOverviewPage from '../../src/routes/projects/[id]/+page.svelte';
@@ -10,9 +11,34 @@ vi.mock('$app/navigation', () => ({
 	invalidateAll: vi.fn(async () => {}),
 }));
 
+const clientApi = vi.hoisted(() => ({
+	addProjectRepo: vi.fn(),
+	createWorkspace: vi.fn(),
+	removeProjectRepo: vi.fn(),
+	uploadSourceArchive: vi.fn(),
+	createProject: vi.fn(),
+	deleteProject: vi.fn(),
+}));
+
+vi.mock('$lib/api/client', () => ({
+	addProjectRepo: clientApi.addProjectRepo,
+	createWorkspace: clientApi.createWorkspace,
+	removeProjectRepo: clientApi.removeProjectRepo,
+	uploadSourceArchive: clientApi.uploadSourceArchive,
+	createProject: clientApi.createProject,
+	deleteProject: clientApi.deleteProject,
+}));
+
 afterEach(cleanup);
 
 const read = (path: string) => readFileSync(path, 'utf8');
+
+async function settle() {
+	for (let i = 0; i < 30; i += 1) {
+		await Promise.resolve();
+		await tick();
+	}
+}
 
 describe('console navigation and root routing', () => {
 	it('puts Projects first in the main navigation, followed by Jobs and Access', () => {
@@ -36,6 +62,8 @@ describe('console navigation and root routing', () => {
 		expect(root).toMatch(/requireSession/);
 		expect(root).toMatch(/from '\$lib\/server\/session'/);
 		expect(root).toMatch(/redirect\(\s*303\s*,\s*'\/projects'\s*\)/);
+		// The old overview component is gone: / is a pure redirect.
+		expect(existsSync('src/routes/+page.svelte')).toBe(false);
 	});
 });
 
@@ -242,5 +270,41 @@ describe('project overview and repositories pages', () => {
 		gitTab.click();
 		await Promise.resolve();
 		expect(document.body.textContent).toContain('Cloned shallow');
+	});
+
+	it('resets the file input value after a successful archive upload so the same file can be re-selected', async () => {
+		clientApi.uploadSourceArchive.mockResolvedValue({ id: 'src-1', files: 1, bytes: 8 });
+		clientApi.createWorkspace.mockResolvedValue({ id: 'ws-new', name: 'api2' });
+		clientApi.addProjectRepo.mockResolvedValue(project);
+		render(RepositoriesPage, {
+			data: {
+				project,
+				capabilities: { sources: { git: { enabled: true, host: 'github.com' } } },
+				capabilitiesMessage: null,
+			},
+		});
+		await settle();
+		const nameInput = screen.getByLabelText('Repository name') as HTMLInputElement;
+		await fireEvent.input(nameInput, { target: { value: 'api2' } });
+		const fileInput = document.querySelector('#repo-archive') as HTMLInputElement;
+		expect(fileInput).toBeTruthy();
+		const file = new File([new Uint8Array([0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0])], 'repo.tar.gz', {
+			type: 'application/gzip',
+		});
+		Object.defineProperty(fileInput, 'files', { value: [file], configurable: true });
+		Object.defineProperty(fileInput, 'value', {
+			value: 'C:\\fakepath\\repo.tar.gz',
+			writable: true,
+			configurable: true,
+		});
+		await fireEvent.change(fileInput);
+		await settle();
+		const uploadButton = screen.getByRole('button', { name: 'Upload archive and add repository' });
+		await fireEvent.click(uploadButton);
+		await settle();
+		expect(clientApi.uploadSourceArchive).toHaveBeenCalledTimes(1);
+		expect(clientApi.createWorkspace).toHaveBeenCalledTimes(1);
+		expect(clientApi.addProjectRepo).toHaveBeenCalledTimes(1);
+		expect(fileInput.value).toBe('');
 	});
 });

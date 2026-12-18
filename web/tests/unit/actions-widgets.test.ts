@@ -224,9 +224,46 @@ describe('ActionField renders a typed widget for every field kind', () => {
 	});
 });
 
+describe('source field defaults and allowed source modes', () => {
+	it('offers only the source modes workspace.create accepts and defaults it to omitted', () => {
+		const { container } = render(ActionForm, {
+			action: action('workspace.create'),
+			project,
+			capabilities: null,
+		});
+		const select = container.querySelector('[data-testid="field-source"] select') as HTMLSelectElement | null;
+		expect(select).not.toBeNull();
+		expect(Array.from(select?.options ?? []).map((option) => option.value)).toEqual([
+			'none',
+			'upload',
+			'git',
+		]);
+		expect(select?.value).toBe('none');
+	});
+
+	it('defaults image_scan source to omitted so the image request does not send both', () => {
+		const { container } = render(ActionForm, {
+			action: action('job.image_scan'),
+			project,
+			capabilities: null,
+		});
+		const select = container.querySelector('[data-testid="field-source"] select') as HTMLSelectElement | null;
+		expect(select).not.toBeNull();
+		expect(select?.value).toBe('none');
+		// image_scan accepts any source tree when image is omitted, so all modes stay offered.
+		expect(Array.from(select?.options ?? []).map((option) => option.value)).toEqual([
+			'none',
+			'workspace',
+			'upload',
+			'git',
+			'inline',
+		]);
+	});
+});
+
 describe('ActionForm renders a typed form for every catalog entry', () => {
-	it('renders the target badge, typed field widgets and submit label for all 241 entries', () => {
-		expect(actions).toHaveLength(241);
+	it('renders the target badge, typed field widgets and submit label for all 239 entries', () => {
+		expect(actions).toHaveLength(239);
 		for (const entry of actions) {
 			const { container } = render(ActionForm, {
 				action: entry,
