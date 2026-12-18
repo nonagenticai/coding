@@ -207,29 +207,205 @@ export interface DependencyInventory {
 	items?: DependencyItem[];
 }
 
+export interface DuplicationEngine {
+	name?: string;
+	version?: string;
+	contract?: string;
+}
+
 export interface DuplicationLocation {
 	path: string;
 	start_line?: number;
 	end_line?: number;
 	symbol?: string;
+	/** Path role (`production`, `test` or `generated`); contract `/5`. */
+	role?: string;
 }
 
 export interface DuplicationCluster {
+	cluster_id?: string;
 	kind?: string;
 	language?: string;
 	tokens?: number;
 	lines?: number;
 	/** Similarity in basis points (0..10000; 10000 is identical). */
 	similarity?: number;
+	/** Metric behind `similarity` (`content_identity`, `token_sequence_identity`, …). */
+	similarity_metric?: string;
+	granularity?: string;
+	locations_total?: number;
+	locations_omitted?: number;
+	/** Minimum pairwise similarity inside the cluster in basis points; contract `/5` near. */
+	min_pairwise_similarity_bp?: number;
+	/** True when every location of the cluster is in one file; contract `/5`. */
+	same_file?: boolean;
+	/** Lines shared between same-file cluster members; contract `/5`. */
+	overlap_lines?: number;
+	/** Whether the cluster is actionable (cross-file production etc.); contract `/5`. */
+	actionable?: boolean;
 	locations?: DuplicationLocation[];
 }
 
+export interface DuplicationKindSummary {
+	kind: string;
+	clusters?: number;
+	locations?: number;
+	files?: number;
+	duplicated_lines?: number;
+	removable_lines?: number;
+	ratio_bp?: number;
+}
+
+export interface DuplicationKindDetail {
+	kind: string;
+	granularity?: string;
+	role?: string;
+	clusters?: number;
+	locations?: number;
+	files?: number;
+	duplicated_lines?: number;
+	removable_lines?: number;
+	ratio_bp?: number;
+}
+
+export interface DuplicationGateMetric {
+	id?: string;
+	kinds?: string[];
+	value_bp?: number;
+	passed?: boolean;
+	verdict?: string;
+	advisory?: boolean;
+}
+
+export interface DuplicationGate {
+	metric?: string;
+	basis?: string;
+	kinds?: string[];
+	threshold_bp?: number;
+	threshold_origin?: string;
+	value_bp?: number;
+	/** Legacy `/4` all-kinds union pass flag; `/5` carries `verdict` + `metrics[]`. */
+	passed?: boolean;
+	exact_normalized_value_bp?: number;
+	exact_normalized_passed?: boolean;
+	comparable_to_jscpd?: boolean;
+	enforced?: boolean;
+	verdict?: string;
+	indeterminate_reason?: string;
+	metrics?: DuplicationGateMetric[];
+}
+
+export interface DuplicationSkippedCounts {
+	// contract `/5`
+	excluded_scope?: number;
+	excluded_config?: number;
+	excluded_default?: number;
+	// legacy `/4` (`outside_scope` was inside files_skipped)
+	excluded_path?: number;
+	outside_scope?: number;
+	unsupported_language?: number;
+	too_large?: number;
+	unreadable?: number;
+	cap?: number;
+}
+
+export interface DuplicationUnsupportedExtension {
+	extension?: string;
+	files?: number;
+}
+
+export interface DuplicationCoverage {
+	files_walked?: number;
+	/** Contract `/5`: `files_walked = files_eligible + files_outside_scope`. */
+	files_eligible?: number;
+	files_outside_scope?: number;
+	/** Legacy `/4` name for files eligible (in scope). */
+	files_in_scope?: number;
+	files_analyzed?: number;
+	files_skipped?: DuplicationSkippedCounts;
+	unsupported_extensions?: DuplicationUnsupportedExtension[];
+	complete?: boolean;
+}
+
+export interface DuplicationSampling {
+	exhaustive?: boolean;
+	seeds_total?: number;
+	seeds_attempted?: number;
+	seeds_unattempted?: number;
+}
+
+export interface DuplicationUnitStats {
+	cap?: number;
+	collected?: number;
+	block_cap?: number;
+	block_collected?: number;
+	files_parsed?: number;
+	files_unit_skipped?: number;
+	loc_parsed?: number;
+	loc_unit_skipped?: number;
+	seeds_total?: number;
+	seeds_unattempted?: number;
+}
+
+export interface DuplicationTruncationDetail {
+	reason?: string;
+	cap?: number;
+	retained?: number;
+	omitted?: number;
+	files?: number;
+	seeds?: number;
+	shingles_dropped?: number;
+	/** Legacy `/4` overloaded count; `/5` uses distinct fields. */
+	affected?: number;
+	[key: string]: unknown;
+}
+
+export interface DuplicationOptionsReport {
+	near_metric?: string;
+	min_similarity_bp_lowered?: boolean;
+	min_similarity_bp?: number;
+	[k: string]: unknown;
+}
+
+export interface DuplicationArtifactManifest {
+	format?: string;
+	encoding?: string;
+	sha256?: string;
+	compressed_bytes?: number;
+	uncompressed_bytes?: number;
+	clusters?: number;
+	locations?: number;
+	complete?: boolean;
+}
+
 export interface DuplicationReport {
+	engine?: DuplicationEngine;
 	files?: number;
 	loc?: number;
 	clusters?: number;
+	clusters_retained?: number;
+	clusters_omitted?: number;
+	items_returned?: number;
+	items_omitted?: number;
 	duplicated_lines?: number;
+	ratio_bp?: number;
+	removable_lines?: number;
+	removable_ratio_bp?: number;
+	exact_normalized_duplicated_lines?: number;
+	exact_normalized_ratio_bp?: number;
+	files_with_duplicates?: number;
+	units?: DuplicationUnitStats;
+	by_kind?: DuplicationKindSummary[];
+	by_kind_detail?: DuplicationKindDetail[];
+	truncation_details?: DuplicationTruncationDetail[];
 	truncated?: boolean;
+	complete?: boolean;
+	truncation_reasons?: string[];
+	coverage?: DuplicationCoverage;
+	sampling?: DuplicationSampling;
+	options?: DuplicationOptionsReport;
+	gate?: DuplicationGate | null;
+	artifact?: DuplicationArtifactManifest | null;
 	items?: DuplicationCluster[];
 }
 
