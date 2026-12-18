@@ -523,10 +523,10 @@ fn kind_rank_name(kind: &str) -> u8 {
 /// Inline ranking bucket: cross-file production exact/normalized first, then actionable near,
 /// then test / same-file / non-actionable clusters.
 fn inline_bucket(actionable: bool, kind: &str) -> u8 {
-    if !actionable {
-        2
-    } else {
+    if actionable {
         u8::from(kind != "near")
+    } else {
+        2
     }
 }
 
