@@ -6127,10 +6127,10 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
         .as_ref()
         .expect("duplication report");
     let manifest = report.artifact.as_ref().expect("artifact manifest");
-    assert_eq!(manifest.format, "coding.duplication/5");
+    assert_eq!(manifest.format, "coding.duplication/6");
     assert_eq!(manifest.engine.name, "coding-duplication");
-    assert_eq!(manifest.engine.version, "5.0.0");
-    assert_eq!(manifest.engine.contract, "coding.duplication/5");
+    assert_eq!(manifest.engine.version, "6.0.0");
+    assert_eq!(manifest.engine.contract, "coding.duplication/6");
     assert_eq!(manifest.encoding, "gzip+json");
     assert_eq!(manifest.sha256.len(), 64);
     assert_eq!(manifest.clusters, 1);
@@ -6144,7 +6144,7 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
     assert_eq!(captured[0].0, token);
     let body = &captured[0].1;
     assert_eq!(body["kind"], "duplication_report");
-    assert_eq!(body["format"], "coding.duplication/5");
+    assert_eq!(body["format"], "coding.duplication/6");
     assert_eq!(body["encoding"], "gzip+json");
     assert!(body.get("source").is_none());
     let payload_bytes = decode_gzip_bytes(body["data"].as_str().expect("data"));
@@ -6153,8 +6153,13 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
         manifest.sha256
     );
     let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).expect("json payload");
-    assert_eq!(payload["format"], "coding.duplication/5");
+    assert_eq!(payload["format"], "coding.duplication/6");
+    assert_eq!(payload["mode"], "bounded");
+    assert_eq!(payload["engine"]["version"], "6.0.0");
+    assert_eq!(payload["engine"]["contract"], "coding.duplication/6");
     assert_eq!(payload["complete"], true);
+    assert_eq!(payload["discovery"]["complete"], true);
+    assert_eq!(payload["delivery"]["complete"], true);
     assert_eq!(payload["coverage"]["complete"], true);
     assert_eq!(payload["clusters"].as_array().expect("clusters").len(), 1);
     assert!(payload["units"]["per_file"].is_array());
@@ -6162,7 +6167,7 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
     assert_eq!(result.provenance.as_ref().map(|p| p.engines.len()), Some(1));
     assert_eq!(
         result.provenance.as_ref().expect("provenance").engines[0].family_version,
-        "coding-duplication 5.0.0"
+        "coding-duplication 6.0.0"
     );
 }
 
@@ -6277,4 +6282,268 @@ async fn analyze_duplication_gate_failure_is_visible_on_the_check() {
     let findings = check.findings.as_ref().expect("check findings count");
     assert_eq!(findings.count, report.clusters);
     assert_eq!(findings.truncated, report.truncated);
+}
+
+#[tokio::test]
+async fn duplication_v6_bounded_default_result_contract() {
+    let work = WorkDir::new("duplication-v6-bounded");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let source = inline_source(&[
+        ("pyproject.toml", "[project]\nname=\"x\"\n"),
+        (
+            "a.py",
+            "def add(left, right):\n    total = left + right\n    return total\n",
+        ),
+        (
+            "b.py",
+            "def add(left, right):\n    total = left + right\n    return total\n",
+        ),
+    ]);
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(
+        &tools,
+        &analyze_spec(source, vec![AnalyzeFamily::Duplication]),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.analysis[0].families[0]
+        .duplication
+        .as_ref()
+        .expect("duplication report");
+    assert_eq!(report.engine.name, "coding-duplication");
+    assert_eq!(report.engine.version, "6.0.0");
+    assert_eq!(report.engine.contract, "coding.duplication/6");
+    assert_eq!(report.mode, coding::domain::DuplicationMode::Bounded);
+    assert!(report.discovery.complete, "{report:?}");
+    assert!(!report.discovery.budget_exhausted);
+    assert!(report.discovery.cursor.is_none());
+    assert!(report.delivery.complete);
+    assert!(
+        !report.sampling.exhaustive,
+        "bounded mode never claims exhaustive sampling"
+    );
+    let value = serde_json::to_value(report).expect("serialises");
+    assert_eq!(value["mode"], "bounded");
+    assert_eq!(value["discovery"]["complete"], true);
+    assert!(value["discovery"]["cursor"].is_null());
+    assert!(value["delivery"].is_object());
+}
+
+#[tokio::test]
+async fn duplication_v6_exhaustive_mode_reports_complete_discovery() {
+    let work = WorkDir::new("duplication-v6-exhaustive");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let duplicate = "def add(left, right):\n    total = left + right\n    return total\n";
+    let source = inline_source(&[
+        ("pyproject.toml", "[project]\nname=\"x\"\n"),
+        ("a.py", duplicate),
+        ("b.py", duplicate),
+    ]);
+    let mut request = spec(JobKind::Analyze, Some(source));
+    request.input.analyze = Some(AnalyzeSpec {
+        families: vec![AnalyzeFamily::Duplication],
+        duplication: coding::domain::DuplicationOptions {
+            mode: coding::domain::DuplicationMode::Exhaustive,
+            threshold_bp: Some(100),
+            ..coding::domain::DuplicationOptions::default()
+        },
+        ..AnalyzeSpec::default()
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.analysis[0].families[0]
+        .duplication
+        .as_ref()
+        .expect("duplication report");
+    assert_eq!(report.mode, coding::domain::DuplicationMode::Exhaustive);
+    assert_eq!(report.engine.contract, "coding.duplication/6");
+    assert!(report.discovery.complete, "{report:?}");
+    assert!(!report.discovery.budget_exhausted);
+    assert!(report.discovery.enumeration.complete);
+    assert!(report.discovery.representation.complete);
+    assert!(report.discovery.candidates.complete);
+    assert!(report.discovery.verification.complete);
+    assert!(report.discovery.clustering.complete);
+    assert!(report.discovery.enumeration.units_total >= 2);
+    assert_eq!(
+        report.sampling.seeds_total, report.discovery.enumeration.units_total,
+        "exhaustive seeds_total is the full enumerated universe"
+    );
+    assert_eq!(report.sampling.seeds_attempted, report.sampling.seeds_total);
+    assert!(report.sampling.exhaustive);
+    let gate = report.gate.as_ref().expect("gate");
+    assert_eq!(gate.verdict, "fail");
+    assert!(gate.indeterminate_reason.is_none());
+}
+
+#[tokio::test]
+async fn duplication_v6_budget_returns_resumable_partial_and_cursor_resumes() {
+    let work = WorkDir::new("duplication-v6-budget");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let duplicate = "def add(left, right):\n    total = left + right\n    return total\n";
+    let source = inline_source(&[
+        ("pyproject.toml", "[project]\nname=\"x\"\n"),
+        ("a.py", duplicate),
+        ("b.py", duplicate),
+        ("c.py", duplicate),
+        ("d.py", duplicate),
+    ]);
+    let base = |duplication: coding::domain::DuplicationOptions| {
+        let mut request = spec(JobKind::Analyze, Some(source.clone()));
+        request.input.analyze = Some(AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            duplication,
+            ..AnalyzeSpec::default()
+        });
+        request
+    };
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let partial = exec::run_in_with(
+        &tools,
+        &base(coding::domain::DuplicationOptions {
+            mode: coding::domain::DuplicationMode::Exhaustive,
+            budget: Some(coding::domain::DuplicationBudget {
+                max_pairs_verified: 1,
+            }),
+            threshold_bp: Some(100),
+            ..coding::domain::DuplicationOptions::default()
+        }),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(partial.status, Status::Succeeded, "{partial:?}");
+    let report = partial.analysis[0].families[0]
+        .duplication
+        .as_ref()
+        .expect("partial report");
+    assert_eq!(report.mode, coding::domain::DuplicationMode::Exhaustive);
+    assert!(
+        report.discovery.budget_exhausted,
+        "budget 1 must exhaust on 6 pairs: {:?}",
+        report.discovery
+    );
+    assert!(!report.discovery.complete);
+    assert!(!report.sampling.exhaustive);
+    let cursor = report
+        .discovery
+        .cursor
+        .as_deref()
+        .expect("resumable cursor");
+    assert!(
+        coding::domain::parse_duplication_cursor(cursor).is_some(),
+        "cursor {cursor:?} must be pairs:<ordinal>"
+    );
+    let detail = report
+        .truncation_details
+        .iter()
+        .find(|detail| {
+            detail.reason == coding::runner::result::DuplicationTruncationReason::BudgetExhausted
+        })
+        .expect("budget exhausted detail");
+    assert_eq!(
+        detail.scope,
+        coding::runner::result::DuplicationTruncationScope::Discovery
+    );
+    let gate = report.gate.as_ref().expect("gate");
+    assert_eq!(gate.verdict, "indeterminate");
+    assert_eq!(
+        gate.indeterminate_reason.as_deref(),
+        Some("clustering_truncated")
+    );
+
+    // Resubmitting with the returned cursor continues to a complete discovery.
+    let resumed = exec::run_in_with(
+        &tools,
+        &base(coding::domain::DuplicationOptions {
+            mode: coding::domain::DuplicationMode::Exhaustive,
+            cursor: Some(cursor.to_owned()),
+            threshold_bp: Some(100),
+            ..coding::domain::DuplicationOptions::default()
+        }),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(resumed.status, Status::Succeeded, "{resumed:?}");
+    let resumed_report = resumed.analysis[0].families[0]
+        .duplication
+        .as_ref()
+        .expect("resumed report");
+    assert!(resumed_report.discovery.complete, "{resumed_report:?}");
+    assert!(!resumed_report.discovery.budget_exhausted);
+    assert!(resumed_report.discovery.cursor.is_none());
+    assert!(resumed_report.sampling.exhaustive);
+}
+
+#[tokio::test]
+async fn duplication_v6_delivery_retention_does_not_make_gate_indeterminate() {
+    let work = WorkDir::new("duplication-v6-delivery-gate");
+    let tools = tools_with(
+        work.source(),
+        "echo '[]'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '{}'; exit 0",
+        "echo '[]'; exit 0",
+    );
+    let duplicate = "def add(left, right):\n    total = left + right\n    return total\n";
+    let mut files: Vec<(String, String)> = vec![(
+        "pyproject.toml".to_owned(),
+        "[project]\nname=\"x\"\n".to_owned(),
+    )];
+    for index in 0..12 {
+        files.push((format!("f{index}.py"), duplicate.to_owned()));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let source = inline_source(&refs);
+    let mut request = spec(JobKind::Analyze, Some(source));
+    request.input.analyze = Some(AnalyzeSpec {
+        families: vec![AnalyzeFamily::Duplication],
+        duplication: coding::domain::DuplicationOptions {
+            min_tokens: Some(10),
+            min_lines: Some(1),
+            threshold_bp: Some(100),
+            ..coding::domain::DuplicationOptions::default()
+        },
+        ..AnalyzeSpec::default()
+    });
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in_with(&tools, &request, &mut cancel, work.source()).await;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = result.analysis[0].families[0]
+        .duplication
+        .as_ref()
+        .expect("duplication report");
+    assert!(report.discovery.complete, "{report:?}");
+    assert!(!report.delivery.complete, "{report:?}");
+    let gate = report.gate.as_ref().expect("gate");
+    assert_ne!(
+        gate.verdict, "indeterminate",
+        "delivery retention must not make the gate indeterminate: {gate:?}"
+    );
+    assert_eq!(gate.verdict, "fail");
 }
