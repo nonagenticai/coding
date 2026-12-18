@@ -5588,6 +5588,7 @@ mod exhaustive_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // reason: one cursor shard table plus slice-partition audit.
     fn exhaustive_budget_cursor_partitions_and_resumes_exactly() {
         let files = vec![input("variants.py", &near_dense_corpus(8))];
         let unbudgeted_options = DetectOptions {

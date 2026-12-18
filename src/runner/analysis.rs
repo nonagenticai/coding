@@ -29,17 +29,20 @@ use tokio::time::Instant;
 
 use crate::domain::{
     AnalyzeFamily, AnalyzeScope, AnalyzeSpec, DuplicationConfigMode, DuplicationGranularity,
-    DuplicationKind, DuplicationReportMode, canonical_analyze_language,
+    DuplicationKind, DuplicationMode, DuplicationReportMode, canonical_analyze_language,
 };
 use crate::runner::duplication::{self, DetectOptions, GranularitySelection, KindSelection};
 use crate::runner::duplication_config::{self, ConfigKeyKind, ConfigLoad, ExclusionRules};
 use crate::runner::exec::{Cancellation, Stop};
 use crate::runner::result::{
     Check, CheckStatus, ComplexityReport, DependencyInventory, DependencyItem, DuplicationCluster,
-    DuplicationConfigKey, DuplicationConfigReport, DuplicationCoverage, DuplicationEngine,
-    DuplicationExclusion, DuplicationFileSeeds, DuplicationGate, DuplicationGateMetric,
-    DuplicationKindDetail, DuplicationKindSummary, DuplicationLocation, DuplicationOptionsReport,
-    DuplicationReport, DuplicationSampling, DuplicationScopeReport, DuplicationTruncationDetail,
+    DuplicationConfigKey, DuplicationConfigReport, DuplicationCoverage, DuplicationDelivery,
+    DuplicationDiscovery, DuplicationDiscoveryCandidates, DuplicationDiscoveryClustering,
+    DuplicationDiscoveryEnumeration, DuplicationDiscoveryRepresentation,
+    DuplicationDiscoveryVerification, DuplicationEngine, DuplicationExclusion,
+    DuplicationFileSeeds, DuplicationGate, DuplicationGateMetric, DuplicationKindDetail,
+    DuplicationKindSummary, DuplicationLocation, DuplicationOptionsReport, DuplicationReport,
+    DuplicationSampling, DuplicationScopeReport, DuplicationTruncationDetail,
     DuplicationTruncationReason, DuplicationUnitStats, DuplicationUnsupportedExtension,
     FamilyReport, FamilyStatus, Finding, Findings, FunctionComplexity, MAX_COMPLEXITY_TOP,
     MAX_DEPENDENCY_ITEMS, MAX_DUPLICATION_CLUSTERS, MAX_DUPLICATION_LOCATIONS, MAX_FINDING_ITEMS,
@@ -1163,6 +1166,8 @@ struct ResolvedDuplication {
     exclusions: ExclusionRules,
     detect: DetectOptions,
     report_mode: DuplicationReportMode,
+    /// Requested discovery mode (`bounded` default or `exhaustive`).
+    mode: DuplicationMode,
     threshold_bp: Option<u32>,
     threshold_source: String,
 }
@@ -1362,6 +1367,12 @@ fn resolve_duplication(dir: &Path, spec: &AnalyzeSpec) -> Result<ResolvedDuplica
         },
         block_min_tokens,
         block_min_lines,
+        mode: requested_options.mode,
+        max_pairs_verified: requested_options
+            .budget
+            .as_ref()
+            .map(|budget| budget.max_pairs_verified),
+        cursor: requested_options.cursor.clone(),
     };
     Ok(ResolvedDuplication {
         effective_scope,
@@ -1371,6 +1382,7 @@ fn resolve_duplication(dir: &Path, spec: &AnalyzeSpec) -> Result<ResolvedDuplica
         exclusions,
         detect,
         report_mode,
+        mode: requested_options.mode,
         threshold_bp,
         threshold_source: threshold_origin,
     })
@@ -1380,11 +1392,16 @@ fn resolve_duplication(dir: &Path, spec: &AnalyzeSpec) -> Result<ResolvedDuplica
 struct DuplicationArtifactPayload<'a> {
     format: &'a str,
     engine: &'a DuplicationEngine,
+    mode: DuplicationMode,
     /// Artifact-level completeness: no engine/coverage cap cut the retained list
     /// (inline `item_cap`, `location_cap` and `result_line_budget` do not make it incomplete).
     complete: bool,
     /// Report-level truncated flag (`!report.complete`).
     truncated: bool,
+    /// Discovery-stage completeness and counters (the census guarantee).
+    discovery: &'a DuplicationDiscovery,
+    /// Delivery (retention/transport) accounting, separate from discovery completeness.
+    delivery: &'a DuplicationDelivery,
     files: u64,
     loc: u64,
     clusters_total: usize,
@@ -1496,64 +1513,36 @@ fn union_span_count(intervals: &mut BTreeMap<String, Vec<(u32, u32)>>) -> u64 {
     total
 }
 
-/// Union of retained member spans whose cluster kind matches `include_kind`, skipping each
-/// cluster's first canonical location when `skip_canonical` is true.
-fn union_lines_for(
-    clusters: &[DuplicationCluster],
-    include_kind: impl Fn(&str) -> bool,
-    skip_canonical: bool,
-) -> u64 {
-    let mut intervals: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
-    for cluster in clusters {
-        if !include_kind(&cluster.kind) {
-            continue;
-        }
-        let locations = if skip_canonical {
-            cluster.locations.get(1..).unwrap_or(&[])
-        } else {
-            cluster.locations.as_slice()
-        };
-        for location in locations {
-            intervals
-                .entry(location.path.clone())
-                .or_default()
-                .push((location.start_line, location.end_line));
-        }
-    }
-    union_span_count(&mut intervals)
-}
-
-fn kind_summaries_from_retained(
-    retained: &[DuplicationCluster],
+/// Per-kind summaries from the engine's pre-retention totals (metrics are computed over the
+/// complete discovered cluster set, before delivery retention).
+fn kind_summaries_from_totals(
+    totals: &[duplication::KindTotals],
     denominator: u64,
 ) -> Vec<DuplicationKindSummary> {
     ["exact", "normalized", "near"]
         .into_iter()
-        .map(|kind| {
-            let matching: Vec<&DuplicationCluster> = retained
-                .iter()
-                .filter(|cluster| cluster.kind.as_str() == kind)
-                .collect();
-            let mut files: BTreeSet<&str> = BTreeSet::new();
-            let mut locations = 0usize;
-            for cluster in &matching {
-                locations = locations.saturating_add(cluster.locations.len());
-                for location in &cluster.locations {
-                    files.insert(location.path.as_str());
-                }
-            }
-            let duplicated_lines = union_lines_for(retained, |candidate| candidate == kind, false);
-            let removable_lines = union_lines_for(retained, |candidate| candidate == kind, true);
-            DuplicationKindSummary {
-                kind: kind.to_owned(),
-                clusters: matching.len(),
-                locations,
-                files: files.len(),
-                duplicated_lines,
-                removable_lines,
-                ratio_bp: duplication::ratio_bp(duplicated_lines, denominator),
-            }
-        })
+        .map(
+            |kind| match totals.iter().find(|total| total.kind == kind) {
+                Some(total) => DuplicationKindSummary {
+                    kind: kind.to_owned(),
+                    clusters: total.clusters,
+                    locations: total.locations,
+                    files: total.files,
+                    duplicated_lines: total.duplicated_lines,
+                    removable_lines: total.removable_lines,
+                    ratio_bp: duplication::ratio_bp(total.duplicated_lines, denominator),
+                },
+                None => DuplicationKindSummary {
+                    kind: kind.to_owned(),
+                    clusters: 0,
+                    locations: 0,
+                    files: 0,
+                    duplicated_lines: 0,
+                    removable_lines: 0,
+                    ratio_bp: 0,
+                },
+            },
+        )
         .collect()
 }
 
@@ -1662,24 +1651,8 @@ fn kind_details_from_retained(
     details
 }
 
-fn clustering_reason(reason: DuplicationTruncationReason) -> bool {
-    matches!(
-        reason,
-        DuplicationTruncationReason::WalkCap
-            | DuplicationTruncationReason::FileCap
-            | DuplicationTruncationReason::FileTooLarge
-            | DuplicationTruncationReason::Unreadable
-            | DuplicationTruncationReason::SymbolsCap
-            | DuplicationTruncationReason::UnitCap
-            | DuplicationTruncationReason::BlockCap
-            | DuplicationTruncationReason::ShingleCap
-            | DuplicationTruncationReason::NearCandidateCap
-            | DuplicationTruncationReason::ClusterCap
-    )
-}
-
-fn metric_verdict(passed: bool, clustering_truncated: bool) -> String {
-    if clustering_truncated {
+fn metric_verdict(passed: bool, discovery_incomplete: bool) -> String {
+    if discovery_incomplete {
         "indeterminate".to_owned()
     } else if passed {
         "pass".to_owned()
@@ -1688,24 +1661,50 @@ fn metric_verdict(passed: bool, clustering_truncated: bool) -> String {
     }
 }
 
+/// Pre-retention `duplicated-lines-union/v1` totals over the complete discovered cluster set,
+/// per kind (exact, normalized, near) plus the exact+normalized union. The engine computes
+/// these before delivery retention; the gate is evaluated over them so retention never changes
+/// the verdict.
+struct GateTotals {
+    exact: u64,
+    normalized: u64,
+    near: u64,
+    exact_normalized: u64,
+}
+
+impl GateTotals {
+    fn from_outcome(outcome: &duplication::DetectOutcome) -> Self {
+        let kind_lines = |kind: &str| {
+            outcome
+                .by_kind
+                .iter()
+                .find(|total| total.kind == kind)
+                .map_or(0, |total| total.duplicated_lines)
+        };
+        Self {
+            exact: kind_lines("exact"),
+            normalized: kind_lines("normalized"),
+            near: kind_lines("near"),
+            exact_normalized: outcome.exact_normalized_duplicated_lines,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // reason: one verdict over pre-retention totals and discovery state.
 fn build_gate(
     requested_kinds: &[String],
-    retained: &[DuplicationCluster],
+    totals: &GateTotals,
     denominator: u64,
     threshold_bp: u32,
     threshold_origin: &str,
-    clustering_truncated: bool,
+    discovery_incomplete: bool,
 ) -> DuplicationGate {
     let primary_kinds: Vec<String> = requested_kinds
         .iter()
         .filter(|kind| matches!(kind.as_str(), "exact" | "normalized"))
         .cloned()
         .collect();
-    let exact_normalized_lines = union_lines_for(
-        retained,
-        |kind| matches!(kind, "exact" | "normalized"),
-        false,
-    );
+    let exact_normalized_lines = totals.exact_normalized;
     let exact_normalized_value_bp = duplication::ratio_bp(exact_normalized_lines, denominator);
     let exact_normalized_passed =
         duplication::gate_passes(exact_normalized_lines, denominator, threshold_bp);
@@ -1719,18 +1718,17 @@ fn build_gate(
                 Some("no_primary_metric".to_owned()),
             )
         } else {
-            let lines = union_lines_for(
-                retained,
-                |kind| {
-                    primary_kinds
-                        .iter()
-                        .any(|requested| requested.as_str() == kind)
-                },
-                false,
-            );
+            let wants_exact = primary_kinds.iter().any(|kind| kind == "exact");
+            let wants_normalized = primary_kinds.iter().any(|kind| kind == "normalized");
+            let lines = match (wants_exact, wants_normalized) {
+                (true, true) => totals.exact_normalized,
+                (true, false) => totals.exact,
+                (false, true) => totals.normalized,
+                (false, false) => 0,
+            };
             let value_bp = duplication::ratio_bp(lines, denominator);
             let passed = duplication::gate_passes(lines, denominator, threshold_bp);
-            let verdict = metric_verdict(passed, clustering_truncated);
+            let verdict = metric_verdict(passed, discovery_incomplete);
             metrics.push(DuplicationGateMetric {
                 id: "exact-normalized-duplicated-lines/v1".to_owned(),
                 kinds: primary_kinds.clone(),
@@ -1739,7 +1737,7 @@ fn build_gate(
                 verdict: verdict.clone(),
                 advisory: false,
             });
-            let reason = if clustering_truncated {
+            let reason = if discovery_incomplete {
                 Some("clustering_truncated".to_owned())
             } else {
                 None
@@ -1747,15 +1745,14 @@ fn build_gate(
             (value_bp, passed, verdict, reason)
         };
     if requested_kinds.iter().any(|kind| kind == "near") {
-        let lines = union_lines_for(retained, |kind| kind == "near", false);
-        let value_bp = duplication::ratio_bp(lines, denominator);
-        let passed = duplication::gate_passes(lines, denominator, threshold_bp);
+        let value_bp = duplication::ratio_bp(totals.near, denominator);
+        let passed = duplication::gate_passes(totals.near, denominator, threshold_bp);
         metrics.push(DuplicationGateMetric {
             id: "near-duplicated-lines/v1".to_owned(),
             kinds: vec!["near".to_owned()],
             value_bp,
             passed,
-            verdict: metric_verdict(passed, clustering_truncated),
+            verdict: metric_verdict(passed, discovery_incomplete),
             advisory: true,
         });
     }
@@ -1766,9 +1763,9 @@ fn build_gate(
     };
     DuplicationGate {
         metric: metric.to_owned(),
-        basis: "union of inclusive member line spans across retained clusters of the requested \
-                exact/normalized kinds divided by units.loc_parsed; near is advisory; not \
-                comparable to jscpd"
+        basis: "union of inclusive member line spans across the complete discovered cluster set \
+                of the requested exact/normalized kinds divided by units.loc_parsed (computed \
+                before delivery retention); near is advisory; not comparable to jscpd"
             .to_owned(),
         kinds: requested_kinds.to_vec(),
         threshold_bp,
@@ -1816,8 +1813,15 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         })
         .collect();
     let outcome = duplication::detect_with_options(&inputs, &resolved.detect, false);
+    let mode = resolved.mode;
     let mut reasons = walk.reasons.clone();
     reasons.extend(outcome.reasons.iter().copied());
+    let mut discovery = discovery_from_engine(&outcome.discovery);
+    if discovery.budget_exhausted {
+        reasons.insert(DuplicationTruncationReason::BudgetExhausted);
+        discovery.complete = false;
+    }
+    discovery.complete &= !reasons.iter().any(|reason| reason.is_discovery());
     let mut coverage = walk.coverage.clone();
     debug_assert_eq!(
         coverage.files_analyzed, outcome.files_analyzed,
@@ -1850,12 +1854,26 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         seeds_total: outcome.units.seeds_total,
         seeds_unattempted: outcome.units.seeds_unattempted,
     };
-    let sampling = DuplicationSampling {
-        exhaustive: outcome.sampling.exhaustive,
+    let mut sampling = DuplicationSampling {
+        exhaustive: mode == DuplicationMode::Exhaustive && discovery.complete,
         seeds_total: outcome.sampling.seeds_total,
         seeds_attempted: outcome.sampling.seeds_attempted,
         seeds_unattempted: outcome.sampling.seeds_unattempted,
     };
+    if mode == DuplicationMode::Exhaustive {
+        // For exhaustive mode, seeds_total is the full enumerated universe and
+        // seeds_attempted == seeds_total when discovery is complete.
+        sampling.seeds_total = discovery.enumeration.units_total;
+        if discovery.complete {
+            sampling.seeds_attempted = sampling.seeds_total;
+            sampling.seeds_unattempted = 0;
+        } else {
+            sampling.seeds_attempted = sampling.seeds_attempted.min(sampling.seeds_total);
+            sampling.seeds_unattempted = sampling
+                .seeds_total
+                .saturating_sub(sampling.seeds_attempted);
+        }
+    }
     let denominator = if units.loc_parsed > 0 {
         units.loc_parsed
     } else {
@@ -1866,18 +1884,21 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
     let removable_lines = outcome.removable_lines;
     let exact_normalized = outcome.exact_normalized_duplicated_lines;
     let exact_normalized_ratio = duplication::ratio_bp(exact_normalized, denominator);
-    let by_kind = kind_summaries_from_retained(&retained, denominator);
+    // Metrics are computed from the engine's pre-retention totals over the complete discovered
+    // cluster set, so delivery retention never changes them.
+    let by_kind = kind_summaries_from_totals(&outcome.by_kind, denominator);
     let by_kind_detail = kind_details_from_retained(&retained, denominator);
     let requested_kinds = resolved.options.kinds.clone();
-    let clustering_truncated = reasons.iter().any(|reason| clustering_reason(*reason));
+    let discovery_incomplete = !discovery.complete;
+    let gate_totals = GateTotals::from_outcome(&outcome);
     let gate = resolved.threshold_bp.map(|threshold_bp| {
         build_gate(
             &requested_kinds,
-            &retained,
+            &gate_totals,
             denominator,
             threshold_bp,
             &resolved.threshold_source,
-            clustering_truncated,
+            discovery_incomplete,
         )
     });
     let scope_is_empty = spec.scope.is_empty();
@@ -1902,6 +1923,7 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         &outcome.units,
         &outcome.counters,
         &coverage,
+        &discovery,
         clusters_retained,
         clusters_omitted,
         items_returned,
@@ -1914,6 +1936,9 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
     options.min_similarity_bp_lowered = outcome.min_similarity_bp_lowered;
     let mut report = DuplicationReport {
         engine: DuplicationEngine::default(),
+        mode,
+        discovery,
+        delivery: DuplicationDelivery::default(),
         files: outcome.files_analyzed,
         loc: outcome.loc,
         clusters: clusters_true,
@@ -1963,8 +1988,11 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         let payload = DuplicationArtifactPayload {
             format: crate::runner::result::DUPLICATION_CONTRACT,
             engine: &report.engine,
+            mode: report.mode,
             complete: duplication_artifact_complete(&report.truncation_reasons),
             truncated: report.truncated,
+            discovery: &report.discovery,
+            delivery: &report.delivery,
             files: report.files,
             loc: report.loc,
             clusters_total: report.clusters,
@@ -2028,11 +2056,47 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
 }
 
 #[allow(clippy::too_many_arguments)] // reason: one linear truncation-detail mapping.
+/// Map the engine's discovery outcome onto the `/6` report discovery block.
+fn discovery_from_engine(discovery: &duplication::DiscoveryOutcome) -> DuplicationDiscovery {
+    DuplicationDiscovery {
+        complete: discovery.complete,
+        budget_exhausted: discovery.budget_exhausted,
+        cursor: discovery.cursor.clone(),
+        enumeration: DuplicationDiscoveryEnumeration {
+            complete: discovery.enumeration.complete,
+            units_total: discovery.enumeration.units_total,
+            units_eligible: discovery.enumeration.units_eligible,
+            units_represented: discovery.enumeration.units_represented,
+            units_unrepresentable: discovery.enumeration.units_unrepresentable,
+        },
+        representation: DuplicationDiscoveryRepresentation {
+            complete: discovery.representation.complete,
+            units_with_complete_shingles: discovery.representation.units_with_complete_shingles,
+            shingles_total: discovery.representation.shingles_total,
+        },
+        candidates: DuplicationDiscoveryCandidates {
+            complete: discovery.candidates.complete,
+            candidate_pairs: discovery.candidates.candidate_pairs,
+        },
+        verification: DuplicationDiscoveryVerification {
+            complete: discovery.verification.complete,
+            pairs_verified: discovery.verification.pairs_verified,
+            pairs_remaining: discovery.verification.pairs_remaining,
+        },
+        clustering: DuplicationDiscoveryClustering {
+            complete: discovery.clustering.complete,
+            clusters_derived: discovery.clustering.clusters_derived,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // reason: one linear truncation-detail mapping.
 fn truncation_details(
     reasons: &[DuplicationTruncationReason],
     units: &duplication::UnitAccounting,
     counters: &duplication::EngineCounters,
     coverage: &DuplicationCoverage,
+    discovery: &DuplicationDiscovery,
     clusters_retained: usize,
     clusters_omitted: usize,
     items_returned: usize,
@@ -2109,6 +2173,10 @@ fn truncation_details(
                 }
                 DuplicationTruncationReason::Unreadable => {
                     detail.files = Some(coverage.files_skipped.unreadable);
+                }
+                DuplicationTruncationReason::BudgetExhausted => {
+                    detail.retained = Some(discovery.verification.pairs_verified);
+                    detail.omitted = Some(discovery.verification.pairs_remaining);
                 }
                 DuplicationTruncationReason::ResultLineBudget
                 | DuplicationTruncationReason::ArtifactCap => {}
@@ -4855,8 +4923,13 @@ mod tests {
         let artifact = family.artifact.expect("artifact");
         let payload: serde_json::Value =
             serde_json::from_slice(&artifact.bytes).expect("artifact json");
-        assert_eq!(payload["format"], "coding.duplication/5");
+        assert_eq!(payload["format"], "coding.duplication/6");
         assert_eq!(payload["complete"], true);
+        assert_eq!(payload["mode"], "bounded");
+        assert_eq!(payload["engine"]["version"], "6.0.0");
+        assert_eq!(payload["engine"]["contract"], "coding.duplication/6");
+        assert_eq!(payload["discovery"]["complete"], true);
+        assert_eq!(payload["delivery"]["complete"], true);
         assert_eq!(payload["coverage"]["complete"], true);
         assert_eq!(payload["clusters"].as_array().expect("clusters").len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4964,8 +5037,12 @@ mod tests {
         let report = family.duplication.as_ref().expect("report");
         let artifact = family.artifact.expect("artifact");
         let payload: Value = serde_json::from_slice(&artifact.bytes).expect("payload");
-        assert_eq!(payload["format"], "coding.duplication/5");
-        assert_eq!(payload["engine"]["version"], "5.0.0");
+        assert_eq!(payload["format"], "coding.duplication/6");
+        assert_eq!(payload["engine"]["version"], "6.0.0");
+        assert_eq!(payload["engine"]["contract"], "coding.duplication/6");
+        assert_eq!(payload["mode"], "bounded");
+        assert_eq!(payload["discovery"]["complete"], true);
+        assert_eq!(payload["delivery"]["complete"], true);
         assert_eq!(payload["complete"], true);
         assert_eq!(payload["truncated"], false);
         assert_eq!(payload["duplicated_lines"], report.duplicated_lines);
@@ -5282,6 +5359,191 @@ mod tests {
         assert_eq!(detail.omitted, Some(2));
         assert_eq!(report.units.files_parsed, 12);
         assert_eq!(report.units.files_unit_skipped, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_mode_reports_six_contract_without_claiming_exhaustive_sampling() {
+        let dir = temp_tree("v6-bounded");
+        std::fs::write(dir.join("a.py"), DUPLICATE_FUNCTION).expect("a");
+        std::fs::write(dir.join("b.py"), DUPLICATE_FUNCTION).expect("b");
+        let report = run_duplication(&dir, &AnalyzeSpec::default())
+            .duplication
+            .expect("report");
+        assert_eq!(report.mode, crate::domain::DuplicationMode::Bounded);
+        assert_eq!(report.engine.version, "6.0.0");
+        assert_eq!(report.engine.contract, "coding.duplication/6");
+        assert!(report.discovery.complete, "{report:?}");
+        assert!(!report.discovery.budget_exhausted);
+        assert!(report.discovery.cursor.is_none());
+        assert!(report.discovery.enumeration.complete);
+        assert!(report.discovery.representation.complete);
+        assert!(report.discovery.candidates.complete);
+        assert!(report.discovery.verification.complete);
+        assert!(report.discovery.clustering.complete);
+        assert!(
+            !report.sampling.exhaustive,
+            "bounded mode never claims exhaustive sampling"
+        );
+        assert!(report.delivery.complete, "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_is_not_indeterminate_when_only_delivery_retention_truncates() {
+        let dir = temp_tree("v6-delivery-gate");
+        for index in 0..12 {
+            std::fs::write(dir.join(format!("f{index}.py")), DUPLICATE_FUNCTION).expect("source");
+        }
+        let spec = AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            duplication: crate::domain::DuplicationOptions {
+                min_tokens: Some(10),
+                min_lines: Some(1),
+                threshold_bp: Some(100),
+                ..crate::domain::DuplicationOptions::default()
+            },
+            ..AnalyzeSpec::default()
+        };
+        let report = run_duplication(&dir, &spec).duplication.expect("report");
+        assert!(report.discovery.complete, "{report:?}");
+        assert!(!report.delivery.complete, "{report:?}");
+        let detail = report
+            .truncation_details
+            .iter()
+            .find(|detail| detail.reason == DuplicationTruncationReason::LocationCap)
+            .expect("location cap detail");
+        assert_eq!(
+            detail.scope,
+            crate::runner::result::DuplicationTruncationScope::Delivery
+        );
+        let gate = report.gate.as_ref().expect("gate");
+        assert_ne!(
+            gate.verdict, "indeterminate",
+            "delivery retention must not make the gate indeterminate: {gate:?}"
+        );
+        assert_eq!(gate.verdict, "fail", "12 duplicated files exceed 100 bp");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exhaustive_mode_reports_complete_discovery_and_exhaustive_sampling() {
+        let dir = temp_tree("v6-exhaustive-complete");
+        std::fs::write(dir.join("a.py"), DUPLICATE_FUNCTION).expect("a");
+        std::fs::write(dir.join("b.py"), DUPLICATE_FUNCTION).expect("b");
+        let spec = AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            duplication: crate::domain::DuplicationOptions {
+                mode: crate::domain::DuplicationMode::Exhaustive,
+                threshold_bp: Some(100),
+                ..crate::domain::DuplicationOptions::default()
+            },
+            ..AnalyzeSpec::default()
+        };
+        let report = run_duplication(&dir, &spec).duplication.expect("report");
+        assert_eq!(report.mode, crate::domain::DuplicationMode::Exhaustive);
+        assert!(report.discovery.complete, "{report:?}");
+        assert!(!report.discovery.budget_exhausted);
+        assert!(report.discovery.cursor.is_none());
+        assert!(report.discovery.enumeration.units_total >= 2);
+        assert_eq!(
+            report.sampling.seeds_total, report.discovery.enumeration.units_total,
+            "exhaustive seeds_total is the full enumerated universe"
+        );
+        assert_eq!(report.sampling.seeds_attempted, report.sampling.seeds_total);
+        assert_eq!(report.sampling.seeds_unattempted, 0);
+        assert!(
+            report.sampling.exhaustive,
+            "exhaustive + complete discovery"
+        );
+        assert!(report.discovery.enumeration.complete);
+        assert!(report.discovery.representation.complete);
+        assert!(report.discovery.candidates.complete);
+        assert!(report.discovery.verification.complete);
+        assert!(report.discovery.clustering.complete);
+        let gate = report.gate.as_ref().expect("gate");
+        assert_eq!(gate.verdict, "fail", "100% duplicated vs 100 bp threshold");
+        assert!(gate.indeterminate_reason.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exhaustive_budget_exhaustion_reports_resumable_partial() {
+        let dir = temp_tree("v6-budget-partial");
+        for index in 0..4 {
+            std::fs::write(dir.join(format!("f{index}.py")), DUPLICATE_FUNCTION).expect("source");
+        }
+        let spec = AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            duplication: crate::domain::DuplicationOptions {
+                mode: crate::domain::DuplicationMode::Exhaustive,
+                budget: Some(crate::domain::DuplicationBudget {
+                    max_pairs_verified: 1,
+                }),
+                threshold_bp: Some(100),
+                ..crate::domain::DuplicationOptions::default()
+            },
+            ..AnalyzeSpec::default()
+        };
+        let report = run_duplication(&dir, &spec).duplication.expect("report");
+        assert_eq!(report.mode, crate::domain::DuplicationMode::Exhaustive);
+        assert!(
+            report.discovery.budget_exhausted,
+            "4 identical files have 6 candidate/verification pairs; budget 1 must stop: {:?}",
+            report.discovery
+        );
+        assert!(!report.discovery.complete);
+        assert!(!report.sampling.exhaustive);
+        let cursor = report
+            .discovery
+            .cursor
+            .as_deref()
+            .expect("resumable cursor");
+        assert!(
+            crate::domain::parse_duplication_cursor(cursor).is_some(),
+            "cursor {cursor:?} must be pairs:<ordinal>"
+        );
+        let detail = report
+            .truncation_details
+            .iter()
+            .find(|detail| detail.reason == DuplicationTruncationReason::BudgetExhausted)
+            .expect("budget exhausted detail");
+        assert_eq!(
+            detail.scope,
+            crate::runner::result::DuplicationTruncationScope::Discovery
+        );
+        assert!(
+            report
+                .truncation_reasons
+                .contains(&DuplicationTruncationReason::BudgetExhausted)
+        );
+        let gate = report.gate.as_ref().expect("gate");
+        assert_eq!(gate.verdict, "indeterminate");
+        assert_eq!(
+            gate.indeterminate_reason.as_deref(),
+            Some("clustering_truncated")
+        );
+
+        // Resuming the same request with the returned cursor advances and completes.
+        let resumed_spec = AnalyzeSpec {
+            families: vec![AnalyzeFamily::Duplication],
+            duplication: crate::domain::DuplicationOptions {
+                mode: crate::domain::DuplicationMode::Exhaustive,
+                cursor: Some(cursor.to_owned()),
+                threshold_bp: Some(100),
+                ..crate::domain::DuplicationOptions::default()
+            },
+            ..AnalyzeSpec::default()
+        };
+        let resumed = run_duplication(&dir, &resumed_spec)
+            .duplication
+            .expect("resumed report");
+        assert!(
+            resumed.discovery.complete,
+            "an unbudgeted resume must complete discovery: {:?}",
+            resumed.discovery
+        );
+        assert!(resumed.sampling.exhaustive);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
