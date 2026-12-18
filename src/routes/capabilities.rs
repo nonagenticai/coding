@@ -46,6 +46,10 @@ pub struct RunnerCapabilities {
     /// Whether the runner understands AST statement-block duplication
     /// (`input.analyze.duplication.granularity` and block thresholds).
     pub analyze_blocks: bool,
+    /// Whether the runner implements exhaustive duplication discovery
+    /// (`input.analyze.duplication.mode: "exhaustive"`, `budget` and `cursor`; contract
+    /// `coding.duplication/6`).
+    pub analyze_exhaustive: bool,
     pub crate_map: bool,
     pub dependency_upgrade: bool,
     pub sbom: bool,
@@ -187,6 +191,8 @@ pub struct Capabilities {
     pub unsupported_kinds: &'static [&'static str],
     pub runner_capabilities: RunnerCapabilities,
     pub schemas: &'static [&'static str],
+    /// Duplication discovery modes this service advertises (`bounded`, `exhaustive`).
+    pub duplication_modes: &'static [&'static str],
     pub analyze_families: &'static [AnalyzeFamilyCapability],
     pub scan_checks: &'static [ScanCheckCapability],
     /// Additive contract-kind modes (`contract` job) and their output schema.
@@ -415,6 +421,7 @@ const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
     analyze: true,
     analyze_options: true,
     analyze_blocks: true,
+    analyze_exhaustive: true,
     crate_map: true,
     dependency_upgrade: true,
     sbom: true,
@@ -447,8 +454,12 @@ const SCHEMAS: &[&str] = &[
     "coding.duplication/3",
     "coding.duplication/4",
     "coding.duplication/5",
+    "coding.duplication/6",
     "coding.contracts/1",
 ];
+
+/// Duplication discovery modes supported by this runner/engine build.
+const DUPLICATION_MODES: &[&str] = &["bounded", "exhaustive"];
 
 /// Ecosystems with tree-sitter parsing for structure, complexity and duplication.
 const PARSED_ECOSYSTEMS: &[&str] = &[
@@ -562,7 +573,7 @@ const DUPLICATION_THRESHOLDS: &[LimitCapability] = &[
         name: "near_similarity_bp",
         value: 6_500,
         unit: "basis_points",
-        description: "Minimum sequence-aware shingle similarity for a near cluster (65%; metric token_sequence_shingle_jaccard_v2 in contract coding.duplication/5).",
+        description: "Minimum sequence-aware shingle similarity for a near cluster (65%; metric token_sequence_shingle_jaccard_v2 in contract coding.duplication/6). Bounded mode keeps every /5 cap; exhaustive mode removes the unit/seed/shingle/near-candidate caps and reports discovery-stage counters.",
     },
     LimitCapability {
         name: "block_min_tokens",
@@ -858,6 +869,7 @@ fn capabilities_doc(source_repos: &[String]) -> Capabilities {
         unsupported_kinds: UNSUPPORTED_KINDS,
         runner_capabilities: RUNNER_CAPABILITIES,
         schemas: SCHEMAS,
+        duplication_modes: DUPLICATION_MODES,
         analyze_families: ANALYZE_FAMILIES,
         scan_checks: SCAN_CHECKS,
         contract_modes: CONTRACT_MODES,
@@ -958,8 +970,13 @@ mod tests {
                 .any(|kind| kind.name == "parity_behaviour" && kind.execution == "pod")
         );
         assert!(doc.schemas.contains(&"coding.graph/1"));
+        assert!(doc.schemas.contains(&"coding.duplication/6"));
         assert!(doc.schemas.contains(&"coding.duplication/5"));
         assert!(doc.schemas.contains(&"coding.duplication/4"));
+        assert!(doc.schemas.contains(&"coding.duplication/3"));
+        assert!(doc.schemas.contains(&"coding.duplication/2"));
+        assert_eq!(doc.duplication_modes, &["bounded", "exhaustive"]);
+        assert!(doc.runner_capabilities.analyze_exhaustive);
         assert!(rust.coverage && rust.test_discovery);
         assert!(rust.coverage_formats.contains(&"lcov"));
         let js = doc

@@ -277,11 +277,65 @@ export interface NormalizedTruncationField {
 
 export interface NormalizedTruncationDetail {
 	reason: string;
+	/** `discovery` or `delivery` for contract `/6`; null on `/5` and older payloads. */
+	scope: string | null;
 	fields: NormalizedTruncationField[];
+}
+
+export interface NormalizedDiscoveryEnumeration {
+	complete: boolean | null;
+	units_total: number | null;
+	units_eligible: number | null;
+	units_represented: number | null;
+	units_unrepresentable: number | null;
+}
+
+export interface NormalizedDiscoveryRepresentation {
+	complete: boolean | null;
+	units_with_complete_shingles: number | null;
+	shingles_total: number | null;
+}
+
+export interface NormalizedDiscoveryCandidates {
+	complete: boolean | null;
+	candidate_pairs: number | null;
+}
+
+export interface NormalizedDiscoveryVerification {
+	complete: boolean | null;
+	pairs_verified: number | null;
+	pairs_remaining: number | null;
+}
+
+export interface NormalizedDiscoveryClustering {
+	complete: boolean | null;
+	clusters_derived: number | null;
+}
+
+export interface NormalizedDiscovery {
+	complete: boolean | null;
+	budget_exhausted: boolean | null;
+	cursor: string | null;
+	enumeration: NormalizedDiscoveryEnumeration;
+	representation: NormalizedDiscoveryRepresentation;
+	candidates: NormalizedDiscoveryCandidates;
+	verification: NormalizedDiscoveryVerification;
+	clustering: NormalizedDiscoveryClustering;
+}
+
+export interface NormalizedDelivery {
+	clusters_retained: number | null;
+	clusters_omitted: number | null;
+	items_returned: number | null;
+	items_omitted: number | null;
+	complete: boolean | null;
 }
 
 export interface NormalizedDuplicationReport {
 	engine: NormalizedEngine | null;
+	mode: string | null;
+	discovery: NormalizedDiscovery | null;
+	delivery: NormalizedDelivery | null;
 	files: number;
 	loc: number;
 	clusters: number;
@@ -648,6 +702,7 @@ function normaliseTruncationDetails(raw: unknown): NormalizedTruncationDetail[] 
 		];
 		details.push({
 			reason: strOrNull(record.reason) ?? 'unknown',
+			scope: strOrNull(record.scope)?.toLowerCase() ?? null,
 			fields: ordered.map((key) => ({
 				key,
 				label: TRUNCATION_FIELD_LABELS[key] ?? key.replaceAll('_', ' '),
@@ -656,6 +711,66 @@ function normaliseTruncationDetails(raw: unknown): NormalizedTruncationDetail[] 
 		});
 	}
 	return details;
+}
+
+function normaliseDiscovery(raw: unknown): NormalizedDiscovery | null {
+	const record = asRecord(raw);
+	if (!record) return null;
+	const enumeration = asRecord(record.enumeration) ?? {};
+	const representation = asRecord(record.representation) ?? {};
+	const candidates = asRecord(record.candidates) ?? {};
+	const verification = asRecord(record.verification) ?? {};
+	const clustering = asRecord(record.clustering) ?? {};
+	return {
+		complete: boolOrNull(record.complete),
+		budget_exhausted: boolOrNull(record.budget_exhausted),
+		cursor: strOrNull(record.cursor),
+		enumeration: {
+			complete: boolOrNull(enumeration.complete),
+			units_total: numOrNull(enumeration.units_total),
+			units_eligible: numOrNull(enumeration.units_eligible),
+			units_represented: numOrNull(enumeration.units_represented),
+			units_unrepresentable: numOrNull(enumeration.units_unrepresentable),
+		},
+		representation: {
+			complete: boolOrNull(representation.complete),
+			units_with_complete_shingles: numOrNull(representation.units_with_complete_shingles),
+			shingles_total: numOrNull(representation.shingles_total),
+		},
+		candidates: {
+			complete: boolOrNull(candidates.complete),
+			candidate_pairs: numOrNull(candidates.candidate_pairs),
+		},
+		verification: {
+			complete: boolOrNull(verification.complete),
+			pairs_verified: numOrNull(verification.pairs_verified),
+			pairs_remaining: numOrNull(verification.pairs_remaining),
+		},
+		clustering: {
+			complete: boolOrNull(clustering.complete),
+			clusters_derived: numOrNull(clustering.clusters_derived),
+		},
+	};
+}
+
+function normaliseDelivery(raw: unknown, report: Record<string, unknown> | null): NormalizedDelivery | null {
+	const record = asRecord(raw);
+	if (!record) return null;
+	return {
+		clusters_retained: numOrNull(record.clusters_retained) ?? numOrNull(report?.clusters_retained),
+		clusters_omitted: numOrNull(record.clusters_omitted) ?? numOrNull(report?.clusters_omitted),
+		items_returned: numOrNull(record.items_returned) ?? numOrNull(report?.items_returned),
+		items_omitted: numOrNull(record.items_omitted) ?? numOrNull(report?.items_omitted),
+		complete: boolOrNull(record.complete),
+	};
+}
+
+/** Modern `/5`+ contracts: `/6` is additive, so legacy fallbacks must not trigger on it. */
+function isModernDuplicationContract(contract: string | null): boolean {
+	if (!contract) return false;
+	const match = /^coding\.duplication\/(\d+)$/.exec(contract);
+	if (match) return Number(match[1]) >= 5;
+	return contract.endsWith('/5') || contract.endsWith('/6');
 }
 
 /** Defensive normalisation of the duplication report (missing fields become zero/empty/null). */
@@ -680,11 +795,14 @@ export function normalizeDuplicationReport(
 		: null;
 	const coverage = normaliseCoverage(record?.coverage);
 	const sampling = normaliseSampling(record?.sampling, record?.units);
+	const discovery = normaliseDiscovery(record?.discovery);
+	const delivery = normaliseDelivery(record?.delivery, record);
 	const truncationDetails = normaliseTruncationDetails(record?.truncation_details);
 	const rawReasons = stringList(record?.truncation_reasons);
-	const truncationReasons = rawReasons.length
-		? rawReasons
-		: truncationDetails.map((detail) => detail.reason).filter((reason) => reason !== 'unknown');
+	const detailReasons = [
+		...new Set(truncationDetails.map((detail) => detail.reason).filter((reason) => reason !== 'unknown')),
+	];
+	const truncationReasons = rawReasons.length ? rawReasons : detailReasons;
 	const optionsRecord = asRecord(record?.options);
 	const artifactRecord = asRecord(record?.artifact);
 	const sameFileClusters = items.filter((item) => item.same_file === true).length;
@@ -698,18 +816,23 @@ export function normalizeDuplicationReport(
 			item.min_pairwise_similarity_bp !== null,
 	);
 	const legacy =
-		(!engine || !engine.contract || !engine.contract.endsWith('/5')) &&
+		!isModernDuplicationContract(engine?.contract ?? null) &&
 		!record?.sampling &&
+		!record?.discovery &&
+		!record?.delivery &&
 		(!coverage.reported || coverage.legacy);
 	return {
 		engine,
+		mode: strOrNull(record?.mode),
+		discovery,
+		delivery,
 		files: safeCount(record?.files),
 		loc: safeCount(record?.loc),
 		clusters,
-		clusters_retained: numOrNull(record?.clusters_retained),
-		clusters_omitted: numOrNull(record?.clusters_omitted),
-		items_returned: numOrNull(record?.items_returned),
-		items_omitted: numOrNull(record?.items_omitted),
+		clusters_retained: numOrNull(record?.clusters_retained) ?? delivery?.clusters_retained ?? null,
+		clusters_omitted: numOrNull(record?.clusters_omitted) ?? delivery?.clusters_omitted ?? null,
+		items_returned: numOrNull(record?.items_returned) ?? delivery?.items_returned ?? null,
+		items_omitted: numOrNull(record?.items_omitted) ?? delivery?.items_omitted ?? null,
 		duplicated_lines: safeCount(record?.duplicated_lines),
 		ratio_bp: numOrNull(record?.ratio_bp),
 		removable_lines: numOrNull(record?.removable_lines),

@@ -198,6 +198,10 @@ cancellation within one 200 ms cancel poll.
   `title`, `description`, `kind`, `families`, `profiles`). `contract_modes[]` lists the
   supported contract modes (`name`, `description`, `output_schema` = `coding.contracts/1`), and
   `runner_capabilities.contract` is the static flag for `contract` job support in this build.
+  Duplication discovery advertises `coding.duplication/6` in `schemas` (keeping `/2`–`/5`),
+  `runner_capabilities.analyze_exhaustive: true` and top-level `duplication_modes:
+  ["bounded","exhaustive"]`; `runner_capabilities.analyze_options` and `analyze_blocks` remain
+  true for their additive request fields.
   Job-kind entries for `analyze` and
   `scan` additionally carry `title`, `description`, `source_kinds` (`inline`, `upload`,
   `workspace`, `git`) and `requires_source`; other kinds omit these keys.
@@ -207,11 +211,15 @@ cancellation within one 200 ms cancel poll.
   detected ecosystem. `scope` (`path_prefix`, `include`, `exclude`, `languages`; ≤64 relative
   globs per list, ≤256 bytes each, ≤32 languages) applies to `structure`, `complexity` and
   `duplication`; escaping or malformed globs are rejected. `duplication` (`config: off|repo`,
-  `min_tokens` 1..=100000, `min_lines` 1..=10000, `min_similarity_bp`/`threshold_bp` 0..=10000,
+  `mode` bounded|exhaustive (default bounded), `budget.max_pairs_verified` positive integer
+  (exhaustive only), `cursor` `pairs:<next_pair_ordinal>` (exhaustive only; malformed or bounded
+  is rejected), `min_tokens` 1..=100000, `min_lines` 1..=10000,
+  `min_similarity_bp`/`threshold_bp` 0..=10000,
   `kinds` exact|normalized|near, `report` inline|artifact, `granularity` symbol|block|both,
   `block_min_tokens` 1..=10000 (default 30), `block_min_lines` 1..=1000 (default 3),
   `use_default_excludes` optional bool)
-  is accepted only when `families` is empty or includes `duplication`. When unset,
+  is accepted only when `families` is empty or includes `duplication`. Default `mode: bounded`
+  and unset `budget`/`cursor` are omitted on the wire for mixed-rollout safety. When unset,
   `use_default_excludes` applies for `config: "off"` and is disabled when a `.jscpd.json` is
   read so the repo's own `ignore` list is authoritative. Only `analyze` may set it; unknown,
   repeated, out-of-range or non-`analyze` use is `400 invalid_job_input`.
@@ -407,16 +415,27 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     Tree-sitter parses Rust, Python, JS/TS/TSX, Go, C/C++, Java and C#.
   - `complexity` — per-function cyclomatic complexity and line span from the same tree-sitter
     parse, bounded top-N (`complexity`).
-  - `duplication` — deterministic, bounded exact/normalized/near clone clusters over
+  - `duplication` — deterministic exact/normalized/near clone clusters over
     function/container units from the tree-sitter outline plus normalized-token shingles for
     symbol-less files, plus (with `granularity: block|both`) AST statement-block units from
     tree-sitter function bodies, class/container bodies and module top level. Engine
-    `coding-duplication` 5.0.0, contract `coding.duplication/5` (request `input.analyze` is
-    unchanged from `/4`; artifact upload still accepts `/2`–`/4` for legacy runners). Symbol
-    units are allocated round-robin across files (fair: no alphabetical starvation) within a
+    `coding-duplication` 6.0.0, contract `coding.duplication/6`. Request
+    `input.analyze.duplication` is additive over `/5`: **bounded** (default; exact `/5` behavior:
+    caps, quotas and defaults unchanged) or **exhaustive** (`mode: "exhaustive"`, removing the
+    5,000 unit/block caps, 256 block-seeds/file cap, 1,000 symbols/file cap, 8,000-token shingle
+    cutoff, global shingle budget and LSH/winnow/`MAX_NEAR_CANDIDATES` truncation). Exhaustive
+    accepts an optional `budget.max_pairs_verified` (positive integer) and an optional opaque
+    resumable `cursor` (`pairs:<next_pair_ordinal>`, decimal without leading zeros) from
+    `discovery.cursor`; both are rejected in `bounded` mode and a malformed cursor is rejected.
+    A verification budget returns a deterministic resumable partial: `discovery.complete=false`,
+    `discovery.budget_exhausted=true` and `discovery.cursor` for the next pair ordinal;
+    resubmitting the same request with `cursor` continues so all shards together equal an
+    unbudgeted exhaustive run. Artifact upload accepts `/6` and legacy `/2`–`/5`. Symbol units
+    are allocated round-robin across files (fair: no alphabetical starvation) within a
     5,000-unit budget; block units have their own 5,000-unit budget and a separate per-file
     256-seed cap (`block_cap` detail carries `cap`, `retained`, `omitted`, `files`, `seeds`,
-    `per_file_seed_cap`, `per_file_seed_cap_files`), and clusters never mix granularities.
+    `per_file_seed_cap`, `per_file_seed_cap_files`), and clusters never mix granularities. All
+    `/5` caps apply only in `bounded` mode.
     Symbol and block units have separate shingle budgets; a unit records
     `shingles_truncated` and `shingle_cap` reports `shingles_dropped` rather than clearing the
     whole shingle set silently. Block windows only span adjacent AST sibling statements
@@ -434,13 +453,24 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     `loc`, `clusters` (true count), `clusters_retained`, `clusters_omitted`, `items_returned`,
     `items_omitted`, `duplicated_lines`, `ratio_bp`, `removable_lines`,
     `removable_ratio_bp`, `exact_normalized_duplicated_lines`, `exact_normalized_ratio_bp`,
-    `files_with_duplicates`, `units` (`cap`, `collected`, `files_parsed`,
-    `files_unit_skipped`, `loc_parsed`, `loc_unit_skipped`, `seeds_total`,
-    `seeds_unattempted`), `sampling` (`exhaustive`, `seeds_total`, `seeds_attempted`,
-    `seeds_unattempted`), `by_kind[]` (per-kind clusters/locations/files/duplicated_lines/
-    removable_lines/ratio), `by_kind_detail[]` (kind × granularity × role),
-    `truncated`, `complete`, closed `truncation_reasons` plus typed `truncation_details[]`
-    (one per reason; distinct `cap`, `retained`, `omitted`, `files`, `seeds`,
+    `files_with_duplicates`, `mode` (`bounded`/`exhaustive`), `discovery` (the census
+    guarantee: `complete`, `budget_exhausted`, `cursor` (`null` when idle) and stage objects
+    `enumeration {complete, units_total, units_eligible, units_represented,
+    units_unrepresentable}`, `representation {complete, units_with_complete_shingles,
+    shingles_total}`, `candidates {complete, candidate_pairs}`, `verification {complete,
+    pairs_verified, pairs_remaining}`, `clustering {complete, clusters_derived}`), `delivery`
+    (`clusters_retained`, `clusters_omitted`, `items_returned`, `items_omitted`, `complete`),
+    `units` (`cap`, `collected`, `files_parsed`, `files_unit_skipped`, `loc_parsed`,
+    `loc_unit_skipped`, `seeds_total`, `seeds_unattempted`), `sampling` (`exhaustive`,
+    `seeds_total`, `seeds_attempted`, `seeds_unattempted`; `exhaustive` is true only when
+    `mode == exhaustive` and `discovery.complete`, never inferred from seeds alone; in
+    exhaustive mode `seeds_total` is the full enumerated universe and `seeds_attempted ==
+    seeds_total` when complete), `by_kind[]` (per-kind clusters/locations/files/
+    duplicated_lines/removable_lines/ratio), `by_kind_detail[]` (kind × granularity × role),
+    `truncated`, `complete` (inline report completeness; `discovery.complete` is the census
+    guarantee and delivery retention stays separate), closed `truncation_reasons` plus typed
+    `truncation_details[]` (one per reason, each carrying `scope: "discovery" |
+    "delivery"`; distinct `cap`, `retained`, `omitted`, `files`, `seeds`,
     `per_file_seed_cap`, `per_file_seed_cap_files`, `shingles_dropped` fields — no overloaded
     `affected`), `coverage` (file-coverage completeness only; `complete` is NOT cluster-list
     completeness), `scope`, `exclusions`, `config` (`.jscpd.json` path/sha256, per-key
@@ -470,22 +500,29 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     `threshold_bp`, `threshold_origin` (`request`/`repo_config`), primary `value_bp`/`passed`,
     `exact_normalized_value_bp`/`exact_normalized_passed`, `comparable_to_jscpd: false`,
     `enforced: false`, `verdict` (`pass`/`fail`/`indeterminate`), `indeterminate_reason`
-    (`clustering_truncated`/`no_primary_metric`) and `metrics[]`
+    (`clustering_truncated` — retained wire value meaning discovery incomplete — or
+    `no_primary_metric`) and `metrics[]`
     (`exact-normalized-duplicated-lines/v1` primary over the requested exact/normalized kinds
-    plus advisory `near-duplicated-lines/v1` when near was requested). `verdict` is
-    `indeterminate` when clustering/coverage truncation makes the cluster set incomplete
-    (`walk_cap`, `file_cap`, `file_too_large`, `unreadable`, `symbols_cap`, `unit_cap`,
-    `block_cap`, `shingle_cap`, `near_candidate_cap`, `cluster_cap`). A gate verdict never
+    plus advisory `near-duplicated-lines/v1` when near was requested). Metrics and gate are
+    computed from the complete discovered pair/cluster set before delivery retention; `verdict`
+    is `indeterminate` only while `discovery.complete == false` (discovery-scoped truncation:
+    `walk_cap`, `file_cap`, `file_too_large`, `unreadable`, `symbols_cap`, `unit_cap`,
+    `block_cap`, `shingle_cap`, `near_candidate_cap`, `budget_exhausted`). Delivery retention
+    (`cluster_cap`, `location_cap`, `item_cap`, `result_line_budget`, `artifact_cap`) never
+    makes the verdict indeterminate. A gate verdict never
     marks the `analysis:duplication` check `failed` while `enforced: false`: the check passes
     and its reason records the advisory verdict; the check carries the cluster count as
     findings. Default exclusions (generated/snapshot/locale/minified/declaration) apply unless
     disabled or a repo config is present; repo `.jscpd.json` `path`/`ignore` entries are
     normalized (`./app`, `app/`, `.`), `path` is intersected with the request scope and `ignore`
     is additive. In `report: "artifact"` mode the self-contained payload
-    (`coding.duplication/5`; `/2`–`/4` still accepted on upload for legacy runners) carries the
-    full report metadata, every retained cluster/location/flag, `by_kind_detail`, `sampling`,
+    (`coding.duplication/6`; `/2`–`/5` still accepted on upload for legacy runners) carries the
+    full report metadata, `mode`, `discovery`, `delivery` (with the discovery-stage counts),
+    every retained cluster/location/flag, `by_kind_detail`, `sampling`,
     typed truncation details and `units.per_file` seed accounting, and does not copy inline
-    `items_returned`/`items_omitted`; the manifest records engine + contract. It is gzip+json
+    `items_returned`/`items_omitted`; the manifest records engine + contract. `complete` keeps
+    its `/5` meaning for the artifact payload (no engine/coverage cap cut the retained list);
+    `discovery.complete` is the census guarantee. It is gzip+json
     uploaded and fetched as the exact uploaded bytes (no JSON re-serialisation), so
     `sha256(response) == artifact.sha256`. An artifact over the transport cap degrades the
     result (`artifact_cap` truncation reason, report truncated/incomplete) rather than failing
@@ -494,7 +531,7 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     `locations_omitted`), then items dropped (`result_line_budget`) while counts, gate,
     coverage and the artifact manifest survive. Job-level `result.provenance` records
     `engines[]` (`family`, `name`, `version`, `contract`, `family_version`, e.g.
-    `coding-duplication 5.0.0`), `resolved_commit` and `commit_provenance`: git sources record
+    `coding-duplication 6.0.0`), `resolved_commit` and `commit_provenance`: git sources record
     the checkout commit with `commit_provenance: "job_result"`; uploaded sources keep
     `resolved_commit: null` with `commit_provenance: "client_head"`.
   - `dependency` — bounded recursive lockfile/manifest inventory (`dependencies`, `items[]` with

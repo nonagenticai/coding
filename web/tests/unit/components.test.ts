@@ -802,3 +802,293 @@ describe('duplication report contract /5 sections', () => {
 		);
 	});
 });
+
+describe('duplication report contract /6 sections', () => {
+	const completeDiscovery = {
+		complete: true,
+		budget_exhausted: false,
+		cursor: null,
+		enumeration: {
+			complete: true,
+			units_total: 12_000,
+			units_eligible: 11_500,
+			units_represented: 11_400,
+			units_unrepresentable: 100,
+		},
+		representation: {
+			complete: true,
+			units_with_complete_shingles: 11_400,
+			shingles_total: 900_000,
+		},
+		candidates: { complete: true, candidate_pairs: 6_000 },
+		verification: { complete: true, pairs_verified: 6_000, pairs_remaining: 0 },
+		clustering: { complete: true, clusters_derived: 12 },
+	};
+
+	it('renders exhaustive mode, all discovery stages and delivery truncation separately from discovery', () => {
+		render(DuplicationReport, {
+			report: {
+				engine: { name: 'coding-duplication', version: '6.0.0', contract: 'coding.duplication/6' },
+				mode: 'exhaustive',
+				files: 20,
+				loc: 2000,
+				clusters: 12,
+				duplicated_lines: 200,
+				ratio_bp: 1000,
+				discovery: completeDiscovery,
+				delivery: {
+					clusters_retained: 12,
+					clusters_omitted: 5,
+					items_returned: 2,
+					items_omitted: 10,
+					complete: false,
+				},
+				sampling: {
+					exhaustive: true,
+					seeds_total: 11_500,
+					seeds_attempted: 11_500,
+					seeds_unattempted: 0,
+				},
+				truncation_reasons: ['delivery_item_cap'],
+				truncation_details: [
+					{ reason: 'delivery_item_cap', scope: 'delivery', cap: 2, retained: 2, omitted: 10 },
+				],
+				gate: {
+					metric: 'duplicated-lines-union/v1',
+					kinds: ['exact', 'normalized'],
+					threshold_bp: 1000,
+					threshold_origin: 'repo_config',
+					value_bp: 800,
+					verdict: 'pass',
+					indeterminate_reason: null,
+					comparable_to_jscpd: false,
+					enforced: false,
+					metrics: [
+						{
+							id: 'exact-normalized-duplicated-lines/v1',
+							kinds: ['exact', 'normalized'],
+							value_bp: 800,
+							passed: true,
+							verdict: 'pass',
+							advisory: false,
+						},
+					],
+				},
+				coverage: {
+					files_walked: 20,
+					files_eligible: 20,
+					files_outside_scope: 0,
+					files_analyzed: 20,
+					complete: true,
+				},
+				artifact: {
+					format: 'coding.duplication/6',
+					complete: true,
+					clusters: 12,
+					locations: 30,
+					sha256: 'abcdef0123456789abcdef0123456789',
+				},
+				items: [
+					{
+						cluster_id: 'c1',
+						kind: 'exact',
+						language: 'Rust',
+						tokens: 48,
+						lines: 22,
+						similarity: 10_000,
+						similarity_metric: 'content_identity',
+						locations: [{ path: 'src/a.rs', start_line: 1, end_line: 22, role: 'production' }],
+					},
+				],
+			},
+		});
+
+		const root = screen.getByTestId('duplication-report');
+		expect(screen.getByTestId('duplication-engine').textContent).toContain('coding.duplication/6');
+		expect(screen.getByTestId('duplication-mode').textContent).toContain('exhaustive');
+
+		// Complete discovery: every stage is reported with its counters.
+		expect(screen.getByTestId('duplication-discovery-status').textContent).toContain('discovery complete');
+		expect(screen.queryByTestId('duplication-discovery-budget')).toBeNull();
+		expect(screen.queryByTestId('duplication-discovery-cursor')).toBeNull();
+		const stages = screen.getByTestId('duplication-discovery-stages').textContent ?? '';
+		for (const stage of ['Enumeration', 'Representation', 'Candidates', 'Verification', 'Clustering']) {
+			expect(stages).toContain(stage);
+		}
+		const enumeration = screen.getByTestId('duplication-discovery-enumeration').textContent ?? '';
+		expect(enumeration).toContain('complete');
+		expect(enumeration).toContain('12,000');
+		expect(enumeration).toContain('11,500');
+		expect(enumeration).toContain('11,400');
+		expect(enumeration).toContain('unrepresentable');
+		expect(enumeration).toContain('100');
+		const representation = screen.getByTestId('duplication-discovery-representation').textContent ?? '';
+		expect(representation).toContain('units with complete shingles');
+		expect(representation).toContain('900,000');
+		expect(screen.getByTestId('duplication-discovery-candidates').textContent).toContain('6,000');
+		const verification = screen.getByTestId('duplication-discovery-verification').textContent ?? '';
+		expect(verification).toContain('pairs remaining');
+		expect(verification).toContain('0');
+		expect(screen.getByTestId('duplication-discovery-clustering').textContent).toContain('12');
+		expect(root.textContent).not.toContain('Duplication discovery incomplete');
+		expect(root.textContent).not.toContain('Gate verdict is indeterminate');
+
+		// Delivery retention is shown separately and does not claim discovery is incomplete.
+		const delivery = screen.getByTestId('duplication-delivery');
+		expect(delivery.textContent).toContain('delivery truncated');
+		expect(delivery.textContent).toContain('Clusters retained');
+		expect(delivery.textContent).toContain('Clusters omitted');
+		expect(delivery.textContent).toContain('Delivery truncated (discovery separate)');
+		expect(delivery.textContent).toMatch(/Discovery completeness is\s+unaffected/);
+		expect(root.textContent).toContain('Delivery truncated (discovery complete)');
+		expect(root.textContent).not.toContain('Duplication report truncated');
+
+		// Truncation details are split: only the delivery table is present here.
+		expect(screen.queryByTestId('duplication-truncation-details')).toBeNull();
+		expect(screen.queryByTestId('duplication-truncation-discovery')).toBeNull();
+		const deliveryTruncation = screen.getByTestId('duplication-truncation-delivery');
+		expect(deliveryTruncation.textContent).toContain('Delivery truncation');
+		expect(deliveryTruncation.textContent).toContain('delivery_item_cap');
+		expect(screen.getByTestId('duplication-truncation-delivery-details').textContent).toContain('10');
+
+		expect(screen.getByTestId('duplication-sampling').textContent).toContain('sampling exhaustive');
+		expect(screen.getByTestId('duplication-gate').textContent).toContain('pass');
+		expect(screen.getByTestId('duplication-artifact').textContent).toContain('coding.duplication/6');
+	});
+
+	it('renders a budget-exhausted partial with cursor, incomplete stages and discovery truncation', () => {
+		render(DuplicationReport, {
+			report: {
+				engine: { name: 'coding-duplication', version: '6.0.0', contract: 'coding.duplication/6' },
+				mode: 'exhaustive',
+				files: 10,
+				loc: 1000,
+				clusters: 4,
+				duplicated_lines: 100,
+				ratio_bp: 1000,
+				discovery: {
+					complete: false,
+					budget_exhausted: true,
+					cursor: 'eyJwYWlyIjoyNTAwfQ==',
+					enumeration: {
+						complete: true,
+						units_total: 9_000,
+						units_eligible: 8_900,
+						units_represented: 8_800,
+						units_unrepresentable: 100,
+					},
+					representation: {
+						complete: true,
+						units_with_complete_shingles: 8_800,
+						shingles_total: 700_000,
+					},
+					candidates: { complete: true, candidate_pairs: 2_500 },
+					verification: { complete: false, pairs_verified: 1_000, pairs_remaining: 1_500 },
+					clustering: { complete: false, clusters_derived: 4 },
+				},
+				delivery: {
+					clusters_retained: 4,
+					clusters_omitted: 0,
+					items_returned: 1,
+					items_omitted: 0,
+					complete: true,
+				},
+				sampling: {
+					exhaustive: false,
+					seeds_total: 8_900,
+					seeds_attempted: 8_800,
+					seeds_unattempted: 100,
+				},
+				truncation_reasons: ['budget_exhausted'],
+				truncation_details: [
+					{ reason: 'budget_exhausted', scope: 'discovery', cap: 1_000, retained: 1_000, omitted: 1_500 },
+				],
+				gate: {
+					metric: 'duplicated-lines-union/v1',
+					kinds: ['exact', 'normalized'],
+					threshold_bp: 1000,
+					threshold_origin: 'repo_config',
+					value_bp: 900,
+					verdict: 'indeterminate',
+					indeterminate_reason: 'budget_exhausted',
+					comparable_to_jscpd: false,
+					enforced: false,
+					metrics: [
+						{
+							id: 'exact-normalized-duplicated-lines/v1',
+							kinds: ['exact', 'normalized'],
+							value_bp: 900,
+							passed: true,
+							verdict: 'pass',
+							advisory: false,
+						},
+					],
+				},
+				items: [],
+			},
+		});
+
+		const root = screen.getByTestId('duplication-report');
+		expect(screen.getByTestId('duplication-mode').textContent).toContain('exhaustive');
+		expect(screen.getByTestId('duplication-discovery-status').textContent).toContain('discovery incomplete');
+		expect(screen.getByTestId('duplication-discovery-budget').textContent).toContain('budget exhausted');
+		expect(screen.getByTestId('duplication-discovery-cursor').textContent).toContain('eyJwYWlyIjoyNTAwfQ==');
+		expect(root.textContent).toContain('Duplication discovery incomplete');
+		expect(root.textContent).toContain('Discovery stopped at a budget');
+		expect(root.textContent).toContain('re-submit');
+		expect(root.textContent).not.toContain('Delivery truncated (discovery complete)');
+
+		// Stage completeness is granular: enumeration/representation/candidates complete, last two not.
+		expect(screen.getByTestId('duplication-discovery-enumeration').textContent).toContain('complete');
+		expect(screen.getByTestId('duplication-discovery-representation').textContent).toContain('complete');
+		expect(screen.getByTestId('duplication-discovery-candidates').textContent).toContain('complete');
+		const verification = screen.getByTestId('duplication-discovery-verification').textContent ?? '';
+		expect(verification).toContain('incomplete');
+		expect(verification).toContain('1,000');
+		expect(verification).toContain('1,500');
+		const clustering = screen.getByTestId('duplication-discovery-clustering').textContent ?? '';
+		expect(clustering).toContain('incomplete');
+		expect(clustering).toContain('4');
+
+		// Gate is indeterminate because discovery is incomplete.
+		const gate = screen.getByTestId('duplication-gate').textContent ?? '';
+		expect(gate).toContain('indeterminate');
+		expect(gate).toContain('explicit budget stopped discovery');
+		expect(gate).toContain('cannot support a gate verdict');
+
+		// Discovery truncation is separated from delivery; delivery itself is complete.
+		expect(screen.queryByTestId('duplication-truncation-details')).toBeNull();
+		expect(screen.queryByTestId('duplication-truncation-delivery')).toBeNull();
+		const discoveryTruncation = screen.getByTestId('duplication-truncation-discovery');
+		expect(discoveryTruncation.textContent).toContain('Discovery truncation');
+		expect(discoveryTruncation.textContent).toContain('budget_exhausted');
+		expect(screen.getByTestId('duplication-truncation-discovery-details').textContent).toContain('1,500');
+		const delivery = screen.getByTestId('duplication-delivery');
+		expect(delivery.textContent).toContain('delivery complete');
+		expect(delivery.textContent).not.toContain('Output retention omitted');
+
+		expect(screen.getByTestId('duplication-sampling').textContent).toContain('sampling not exhaustive');
+	});
+
+	it('renders bounded /6 mode and unknown missing stages defensively', () => {
+		render(DuplicationReport, {
+			report: {
+				engine: { name: 'coding-duplication', version: '6.0.0', contract: 'coding.duplication/6' },
+				mode: 'bounded',
+				discovery: { complete: true },
+				delivery: { complete: true },
+				files: 2,
+				loc: 20,
+				clusters: 0,
+				duplicated_lines: 0,
+				items: [],
+			},
+		});
+		expect(screen.getByTestId('duplication-mode').textContent).toContain('bounded');
+		expect(screen.getByTestId('duplication-discovery-status').textContent).toContain('discovery complete');
+		const stages = screen.getByTestId('duplication-discovery-stages').textContent ?? '';
+		expect(stages).toContain('unknown');
+		expect(stages).toContain('—');
+		expect(screen.getByTestId('duplication-delivery-status').textContent).toContain('delivery complete');
+	});
+});
