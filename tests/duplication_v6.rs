@@ -119,6 +119,7 @@ fn coding_duplication_v6_cursor_format_is_canonical() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // reason: one assertion table covering every validation rule.
 fn coding_duplication_v6_validation_rules_match_the_interface() {
     // Exhaustive accepts an optional positive budget and a well-formed cursor.
     for duplication in [
@@ -268,6 +269,7 @@ fn coding_duplication_v6_validation_rules_match_the_interface() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // reason: one assertion table covering the full /6 contract shape.
 fn coding_duplication_v6_result_contract_carries_mode_discovery_and_delivery() {
     assert_eq!(DUPLICATION_ENGINE_NAME, "coding-duplication");
     assert_eq!(DUPLICATION_ENGINE_VERSION, "6.0.0");
