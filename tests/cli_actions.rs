@@ -2,6 +2,8 @@
 //! list`, `coding actions show`, `coding action` invocation (including a job-target action
 //! polled to completion with `--wait`), destructive confirmation and build-error propagation.
 
+#![allow(clippy::too_many_lines)] // reason: declarative mock catalog and route-table fixtures read as one linear table.
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -27,7 +29,7 @@ struct Mock {
 #[derive(Default)]
 struct Inner {
     requests: Vec<Recorded>,
-    job_polls: usize,
+    job_polls: BTreeMap<String, usize>,
 }
 
 #[derive(Clone)]
@@ -48,6 +50,10 @@ impl Mock {
             .filter(|request| request.method == method && request.path == path)
             .cloned()
             .collect()
+    }
+
+    fn all_requests(&self) -> Vec<Recorded> {
+        self.inner.lock().expect("mock lock").requests.clone()
     }
 }
 
@@ -98,6 +104,118 @@ fn catalog() -> Value {
                         "required": false,
                         "default": 900,
                         "limits": {"min": 1, "max": 86400}
+                    }
+                ]
+            },
+            {
+                "id": "testing.batch",
+                "group": "testing",
+                "title": "Batch test runs",
+                "description": "Create one test job per filter.",
+                "target": "job",
+                "binding": {"surface": "job", "operation": "test_batch"},
+                "requires_repo": false,
+                "requires_source": true,
+                "destructive": false,
+                "endpoint": {"method": "POST", "path": "/api/testing/tests/batch"},
+                "fields": [
+                    {
+                        "name": "source",
+                        "title": "Source",
+                        "description": "Where the code comes from.",
+                        "kind": "source",
+                        "required": true
+                    },
+                    {
+                        "name": "filters",
+                        "title": "Filters",
+                        "description": "One test filter per job.",
+                        "kind": "list",
+                        "required": true,
+                        "item_kind": "string"
+                    },
+                    {
+                        "name": "profile",
+                        "title": "Profile",
+                        "description": "Toolchain profile.",
+                        "kind": "enum",
+                        "enum_values": ["rust", "python"],
+                        "required": false,
+                        "default": "rust"
+                    }
+                ]
+            },
+            {
+                "id": "packages.install",
+                "group": "packages",
+                "title": "Install dependencies",
+                "description": "Submit a bounded allowlisted install command job.",
+                "target": "job",
+                "binding": {"surface": "job", "operation": "package_install"},
+                "requires_repo": false,
+                "requires_source": false,
+                "destructive": true,
+                "endpoint": {"method": "POST", "path": "/api/packages/install"},
+                "fields": [
+                    {
+                        "name": "workspace_id",
+                        "title": "Workspace id",
+                        "description": "Workspace UUID.",
+                        "kind": "string",
+                        "required": true
+                    },
+                    {
+                        "name": "manager",
+                        "title": "Manager",
+                        "description": "Package manager.",
+                        "kind": "enum",
+                        "enum_values": ["cargo", "uv"],
+                        "required": false
+                    },
+                    {
+                        "name": "timeout_seconds",
+                        "title": "Timeout",
+                        "description": "Job timeout in seconds.",
+                        "kind": "integer",
+                        "required": false,
+                        "default": 900,
+                        "limits": {"min": 10, "max": 1800}
+                    }
+                ]
+            },
+            {
+                "id": "packages.upgrade_in_range",
+                "group": "packages",
+                "title": "Upgrade dependencies in range",
+                "description": "Submit the dependency_upgrade job.",
+                "target": "job",
+                "binding": {"surface": "job", "operation": "dependency_upgrade"},
+                "requires_repo": false,
+                "requires_source": false,
+                "destructive": true,
+                "endpoint": {"method": "POST", "path": "/api/packages/upgrade/in-range"},
+                "fields": [
+                    {
+                        "name": "workspace_id",
+                        "title": "Workspace id",
+                        "description": "Workspace UUID.",
+                        "kind": "string",
+                        "required": true
+                    },
+                    {
+                        "name": "expected_revision",
+                        "title": "Revision",
+                        "description": "Pinned workspace revision.",
+                        "kind": "integer",
+                        "required": true
+                    },
+                    {
+                        "name": "timeout_seconds",
+                        "title": "Timeout",
+                        "description": "Job timeout in seconds.",
+                        "kind": "integer",
+                        "required": false,
+                        "default": 900
                     }
                 ]
             },
@@ -183,6 +301,56 @@ fn build_response(body: &Value) -> (StatusCode, Value) {
                 }),
             )
         }
+        "testing.batch" => (
+            StatusCode::OK,
+            json!({
+                "method": "POST",
+                "path": "/api/testing/tests/batch",
+                "body": {
+                    "source": fields.get("source").cloned().unwrap_or(Value::Null),
+                    "filters": fields.get("filters").cloned().unwrap_or_else(|| json!([])),
+                    "profile": fields.get("profile").cloned().unwrap_or_else(|| json!("rust"))
+                }
+            }),
+        ),
+        "packages.install" => {
+            let mut body = json!({
+                "workspace_id": fields.get("workspace_id").cloned().unwrap_or(Value::Null),
+                "timeout_seconds": fields
+                    .get("timeout_seconds")
+                    .cloned()
+                    .unwrap_or_else(|| json!(900))
+            });
+            if let Some(manager) = fields.get("manager") {
+                body["manager"] = manager.clone();
+            }
+            (
+                StatusCode::OK,
+                json!({
+                    "method": "POST",
+                    "path": "/api/packages/install",
+                    "body": body
+                }),
+            )
+        }
+        "packages.upgrade_in_range" => (
+            StatusCode::OK,
+            json!({
+                "method": "POST",
+                "path": "/api/packages/upgrade/in-range",
+                "body": {
+                    "workspace_id": fields.get("workspace_id").cloned().unwrap_or(Value::Null),
+                    "expected_revision": fields
+                        .get("expected_revision")
+                        .cloned()
+                        .unwrap_or_else(|| json!(1)),
+                    "timeout_seconds": fields
+                        .get("timeout_seconds")
+                        .cloned()
+                        .unwrap_or_else(|| json!(900))
+                }
+            }),
+        ),
         "workspace.delete" => (
             StatusCode::OK,
             json!({
@@ -246,18 +414,58 @@ async fn handle(State(mock): State<Mock>, request: Request) -> Response {
                 StatusCode::ACCEPTED,
                 json!({"id": "job-1", "kind": "test", "status": "queued", "timings": {}}),
             )
-        } else if method == "GET" && path == "/api/jobs/job-1" {
-            inner.job_polls += 1;
-            if inner.job_polls == 1 {
+        } else if method == "POST" && path == "/api/testing/tests/batch" {
+            (
+                StatusCode::ACCEPTED,
+                json!({"jobs": [
+                    {"id": "job-a", "kind": "test", "status": "queued", "timings": {}},
+                    {"id": "job-b", "kind": "test", "status": "queued", "timings": {}}
+                ]}),
+            )
+        } else if method == "POST" && path == "/api/packages/install" {
+            (
+                StatusCode::ACCEPTED,
+                json!({
+                    "workspace_id": body.get("workspace_id").cloned().unwrap_or(Value::Null),
+                    "revision": 1,
+                    "state": "submitted",
+                    "manager": "cargo",
+                    "argv": ["cargo", "fetch"],
+                    "mutates": true,
+                    "job": {"id": "job-9", "kind": "command", "status": "queued", "timings": {}},
+                    "note": "submission does not prove packages installed"
+                }),
+            )
+        } else if method == "POST" && path == "/api/packages/upgrade/in-range" {
+            (
+                StatusCode::OK,
+                json!({
+                    "workspace_id": body.get("workspace_id").cloned().unwrap_or(Value::Null),
+                    "revision": 1,
+                    "state": "unavailable",
+                    "reason": "no package manager detected",
+                    "packages": [],
+                    "apply": true,
+                    "note": "nothing was submitted"
+                }),
+            )
+        } else if method == "GET" && path.starts_with("/api/jobs/") {
+            let id = path.trim_start_matches("/api/jobs/").to_owned();
+            let polls = {
+                let count = inner.job_polls.entry(id.clone()).or_insert(0);
+                *count += 1;
+                *count
+            };
+            if polls == 1 {
                 (
                     StatusCode::OK,
-                    json!({"id": "job-1", "kind": "test", "status": "running", "timings": {}}),
+                    json!({"id": id, "kind": "test", "status": "running", "timings": {}}),
                 )
             } else {
                 (
                     StatusCode::OK,
                     json!({
-                        "id": "job-1",
+                        "id": id,
                         "kind": "test",
                         "status": "succeeded",
                         "result": {
@@ -747,4 +955,233 @@ async fn input_dash_reads_the_field_object_from_stdin() {
     let builds = mock.requests("POST", "/api/actions/build");
     assert_eq!(builds.len(), 1);
     assert_eq!(builds[0].body["fields"]["id"], "ws-from-stdin");
+}
+
+#[tokio::test]
+async fn nested_job_response_is_unwrapped_and_waited_on() {
+    let (mock, url) = spawn_mock().await;
+    let refused = run_cli(&[
+        "action",
+        "packages.install",
+        "--workspace_id",
+        "ws-1",
+        "--timeout_seconds",
+        "30",
+        "--url",
+        url.as_str(),
+        "--tenant",
+        "t1",
+        "--token",
+        "tok",
+    ])
+    .await;
+    assert_eq!(refused.code, 2, "stderr: {}", refused.stderr);
+    assert!(refused.stderr.contains("--confirm"), "{}", refused.stderr);
+    assert!(mock.requests("POST", "/api/packages/install").is_empty());
+
+    let out = run_cli(&[
+        "action",
+        "packages.install",
+        "--workspace_id",
+        "ws-1",
+        "--timeout_seconds",
+        "30",
+        "--confirm",
+        "--url",
+        url.as_str(),
+        "--tenant",
+        "t1",
+        "--token",
+        "tok",
+    ])
+    .await;
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+    assert!(out.stdout.contains("job job-9 queued"), "{}", out.stdout);
+    assert!(
+        mock.all_requests()
+            .iter()
+            .all(|request| !request.path.starts_with("/api/jobs/")),
+        "no job should be polled without --wait"
+    );
+    let installs = mock.requests("POST", "/api/packages/install");
+    assert_eq!(installs.len(), 1);
+    assert_eq!(installs[0].body["workspace_id"], "ws-1");
+    assert_eq!(installs[0].body["timeout_seconds"], json!(30));
+
+    let out = run_cli(&[
+        "action",
+        "packages.install",
+        "--workspace_id",
+        "ws-1",
+        "--timeout_seconds",
+        "30",
+        "--confirm",
+        "--wait",
+        "--json",
+        "--url",
+        url.as_str(),
+        "--tenant",
+        "t1",
+        "--token",
+        "tok",
+    ])
+    .await;
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let job: Value = serde_json::from_str(out.stdout.trim()).expect("pure JSON stdout");
+    assert_eq!(job["id"], "job-9");
+    assert_eq!(job["status"], "succeeded");
+    assert_eq!(job["result"]["checks"][0]["name"], "cargo test");
+    assert_eq!(mock.requests("GET", "/api/jobs/job-9").len(), 2);
+}
+
+#[tokio::test]
+async fn batch_jobs_response_lists_jobs_and_refuses_wait() {
+    let (mock, url) = spawn_mock().await;
+    let input = temp_input(
+        "batch",
+        r#"{"source":{"kind":"workspace","id":"ws-1"},"filters":["test_a","test_b"],"profile":"rust"}"#,
+    );
+    let path = input.to_str().expect("utf8 path").to_owned();
+
+    let out = run_cli(&[
+        "action",
+        "testing.batch",
+        "--input",
+        path.as_str(),
+        "--url",
+        url.as_str(),
+        "--tenant",
+        "t1",
+        "--token",
+        "tok",
+    ])
+    .await;
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(out.stdout.contains("job job-a queued"), "{}", out.stdout);
+    assert!(out.stdout.contains("job job-b queued"), "{}", out.stdout);
+    assert!(
+        mock.all_requests()
+            .iter()
+            .all(|request| !request.path.starts_with("/api/jobs/")),
+        "batch text output must not poll jobs"
+    );
+
+    let out = run_cli(&[
+        "action",
+        "testing.batch",
+        "--input",
+        path.as_str(),
+        "--json",
+        "--url",
+        url.as_str(),
+        "--tenant",
+        "t1",
+        "--token",
+        "tok",
+    ])
+    .await;
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let doc: Value = serde_json::from_str(out.stdout.trim()).expect("pure JSON stdout");
+    assert_eq!(doc["jobs"][0]["id"], "job-a");
+    assert_eq!(doc["jobs"][1]["id"], "job-b");
+
+    let out = run_cli(&[
+        "action",
+        "testing.batch",
+        "--input",
+        path.as_str(),
+        "--wait",
+        "--url",
+        url.as_str(),
+        "--tenant",
+        "t1",
+        "--token",
+        "tok",
+    ])
+    .await;
+    assert_eq!(out.code, 2, "stdout: {}", out.stdout);
+    assert!(out.stderr.contains("--wait"), "{}", out.stderr);
+    assert!(out.stderr.contains("batch"), "{}", out.stderr);
+    assert!(
+        mock.all_requests()
+            .iter()
+            .all(|request| !request.path.starts_with("/api/jobs/")),
+        "refused batch --wait must not poll jobs"
+    );
+    let batches = mock.requests("POST", "/api/testing/tests/batch");
+    assert_eq!(batches.len(), 3);
+    assert_eq!(batches[0].body["filters"], json!(["test_a", "test_b"]));
+    assert_eq!(batches[0].body["source"]["id"], "ws-1");
+    let _ = std::fs::remove_file(&input);
+}
+
+#[tokio::test]
+async fn degraded_state_response_prints_state_and_reason_without_waiting() {
+    let (mock, url) = spawn_mock().await;
+    let out = run_cli(&[
+        "action",
+        "packages.upgrade_in_range",
+        "--workspace_id",
+        "ws-1",
+        "--expected_revision",
+        "1",
+        "--confirm",
+        "--url",
+        url.as_str(),
+        "--tenant",
+        "t1",
+        "--token",
+        "tok",
+    ])
+    .await;
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+    assert!(out.stdout.contains("state: unavailable"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("reason: no package manager detected"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("job "), "{}", out.stdout);
+    assert!(
+        mock.all_requests()
+            .iter()
+            .all(|request| !request.path.starts_with("/api/jobs/")),
+        "a degraded result must never poll a job"
+    );
+
+    let out = run_cli(&[
+        "action",
+        "packages.upgrade_in_range",
+        "--workspace_id",
+        "ws-1",
+        "--expected_revision",
+        "1",
+        "--confirm",
+        "--wait",
+        "--json",
+        "--url",
+        url.as_str(),
+        "--tenant",
+        "t1",
+        "--token",
+        "tok",
+    ])
+    .await;
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let doc: Value = serde_json::from_str(out.stdout.trim()).expect("pure JSON stdout");
+    assert_eq!(doc["state"], "unavailable");
+    assert_eq!(doc["reason"], "no package manager detected");
+    assert!(doc.get("job").is_none(), "{doc}");
+    assert!(
+        mock.all_requests()
+            .iter()
+            .all(|request| !request.path.starts_with("/api/jobs/")),
+        "a degraded result must never poll a job even with --wait"
+    );
+    let upgrades = mock.requests("POST", "/api/packages/upgrade/in-range");
+    assert_eq!(upgrades.len(), 2);
+    assert_eq!(upgrades[0].body["workspace_id"], "ws-1");
+    assert_eq!(upgrades[0].body["expected_revision"], json!(1));
 }

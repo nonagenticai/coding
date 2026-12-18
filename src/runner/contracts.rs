@@ -34,13 +34,17 @@ pub fn execute(
     let mut summaries: Vec<String> = Vec::new();
     let mut reports: Vec<Report> = Vec::with_capacity(units.len());
     for (name, dir) in units {
-        let report = scan::run(dir, spec);
+        let raw = scan::run(dir, spec);
+        // Bound the report before deriving the verdict: a report trimmed to fit the result line
+        // is incomplete and must never read as a passed check.
+        let report = raw.clone().bounded(MAX_CHECK_OUTPUT_BYTES);
         let duration_ms = elapsed_ms(started);
         let passed = report.is_passed();
         all_passed &= passed;
         summaries.push(summary_line(&report));
         result.checks.push(check_from_report(
             name.clone(),
+            &raw,
             &report,
             duration_ms,
             passed,
@@ -56,7 +60,7 @@ pub fn execute(
     if reports.len() == 1
         && let Some(report) = reports.into_iter().next()
     {
-        result = result.with_contracts(Some(report.bounded(MAX_CHECK_OUTPUT_BYTES)));
+        result = result.with_contracts(Some(report));
     }
     result
 }
@@ -68,6 +72,7 @@ fn elapsed_ms(started: tokio::time::Instant) -> u64 {
 fn check_from_report(
     source: Option<String>,
     report: &Report,
+    bounded: &Report,
     duration_ms: u64,
     passed: bool,
 ) -> Check {
@@ -92,7 +97,7 @@ fn check_from_report(
         // Keep the bounded report JSON in the check output for consumers written before the
         // typed `contracts` field, and for multi-source jobs where each source has its own
         // check. It is bounded to the documented 32 KiB check output window.
-        output_tail: Some(report.bounded_json(MAX_CHECK_OUTPUT_BYTES)),
+        output_tail: Some(bounded.bounded_json(MAX_CHECK_OUTPUT_BYTES)),
         findings: Some(findings),
         reason: None,
     }

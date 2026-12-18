@@ -5,7 +5,11 @@
 //! the rest of the client uses. `coding action` maps `--<field> value` flags for primitive
 //! catalog fields (or takes a JSON object with `--input <file|->` for complex ones), validates
 //! and builds the typed request through `POST /api/actions/build`, then submits the built
-//! request to its endpoint. Job-target actions can wait for the terminal verdict with `--wait`.
+//! request to its endpoint. Job-target responses are classified like the web console: a returned
+//! job may be top-level (`{id}`) or nested (`{job:{id}}`), a batch endpoint returns
+//! `{jobs:[{id}, ...]}` (where `--wait` is refused), an evidence bundle has no job id, and a
+//! degraded/unavailable submission returns `{state, reason}` without a job. `--wait` polls one
+//! returned job to its terminal verdict; non-job results print and exit 0.
 //! Destructive catalog actions refuse to execute without an explicit `--confirm`.
 //!
 //! Exit codes follow the client contract in [`super`]: 0 success, 1 a check failed, 2 usage or
@@ -503,9 +507,16 @@ fn render_show(action: &CatalogAction) -> String {
             "usage: coding action {} [--input <file|->] [--<field> <value> ...] [--json] [--wait] [--confirm]",
             action.id
         ),
-        String::new(),
-        "Fields:".to_owned(),
     ];
+    if action.target == "job" {
+        lines.push(
+            "job responses: --wait polls one returned job (top-level id or nested job.id) to its \
+             terminal verdict; batch responses ({jobs: [...]}) refuse --wait; degraded results \
+             ({state, reason}) print without waiting"
+                .to_owned(),
+        );
+    }
+    lines.extend([String::new(), "Fields:".to_owned()]);
     if action.fields.is_empty() {
         lines.push("  (none)".to_owned());
     }
@@ -937,23 +948,108 @@ fn print_job_result(job: &Value) {
     }
 }
 
-async fn finish_job(
+/// Classification of a `target: "job"` action response, mirroring the web console's
+/// `classifyJobTargetResponse`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JobTargetResponse {
+    /// One job id, from a top-level `id` or a nested `job.id`.
+    Job(String),
+    /// A batch response `{jobs: [{id}, ...]}` in request order.
+    Jobs(Vec<String>),
+    /// An evidence bundle with no job id.
+    Bundle { schema: String, bundle: String },
+    /// A non-job result carrying a `state` string (degraded/unavailable submission).
+    Result,
+    /// A response matching none of the recognized job-target shapes.
+    Unknown,
+}
+
+fn trimmed_value(value: Option<&Value>) -> Option<String> {
+    value.and_then(Value::as_str).and_then(non_empty_trimmed)
+}
+
+fn classify_job_target_response(response: &Value) -> JobTargetResponse {
+    let Some(object) = response.as_object() else {
+        return JobTargetResponse::Unknown;
+    };
+    if let Some(id) = trimmed_value(object.get("id")) {
+        return JobTargetResponse::Job(id);
+    }
+    if let Some(job) = object.get("job").and_then(Value::as_object)
+        && let Some(id) = trimmed_value(job.get("id"))
+    {
+        return JobTargetResponse::Job(id);
+    }
+    if let Some(jobs) = object.get("jobs").and_then(Value::as_array) {
+        if jobs.is_empty() {
+            return JobTargetResponse::Jobs(Vec::new());
+        }
+        let mut ids = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let id = job.as_object().and_then(|job| trimmed_value(job.get("id")));
+            let Some(id) = id else {
+                return JobTargetResponse::Unknown;
+            };
+            ids.push(id);
+        }
+        return JobTargetResponse::Jobs(ids);
+    }
+    let schema = trimmed_value(object.get("schema")).unwrap_or_default();
+    let bundle = trimmed_value(object.get("bundle")).unwrap_or_default();
+    if !bundle.is_empty() || schema.starts_with("coding.evidence/") {
+        return JobTargetResponse::Bundle { schema, bundle };
+    }
+    if object.get("state").and_then(Value::as_str).is_some() {
+        return JobTargetResponse::Result;
+    }
+    JobTargetResponse::Unknown
+}
+
+fn created_job_status(created: &Value) -> String {
+    created
+        .get("status")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            created
+                .get("job")
+                .and_then(|job| job.get("status"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("unknown")
+        .to_owned()
+}
+
+fn print_batch_jobs(created: &Value) {
+    let Some(jobs) = created.get("jobs").and_then(Value::as_array) else {
+        return;
+    };
+    if jobs.is_empty() {
+        println!("jobs: none");
+        return;
+    }
+    for job in jobs {
+        let id = job.get("id").and_then(Value::as_str).unwrap_or("unknown");
+        let status = job
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        println!("job {id} {status}");
+    }
+}
+
+async fn finish_single_job(
     conn: &Connection,
-    created: Value,
+    created: &Value,
+    job_id: &str,
     timeout_seconds: u32,
     wait: bool,
     json_output: bool,
 ) -> Result<u8, ClientError> {
-    let job_id = created
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ClientError::Infra(format!("the job response has no id: {created}")))?
-        .to_owned();
     if !wait {
         if json_output {
-            print_json(&created);
+            print_json(created);
         } else {
-            println!("job {job_id} {}", super::created_status(&created));
+            println!("job {job_id} {}", created_job_status(created));
         }
         return Ok(EXIT_OK);
     }
@@ -961,7 +1057,7 @@ async fn finish_job(
         &conn.client,
         &conn.base,
         &conn.tenant,
-        &job_id,
+        job_id,
         timeout_seconds,
         conn.token.as_deref(),
         !json_output,
@@ -977,6 +1073,42 @@ async fn finish_job(
             }
             Ok(super::verdict_code(&job))
         }
+    }
+}
+
+async fn finish_job(
+    conn: &Connection,
+    created: Value,
+    timeout_seconds: u32,
+    wait: bool,
+    json_output: bool,
+) -> Result<u8, ClientError> {
+    match classify_job_target_response(&created) {
+        JobTargetResponse::Job(job_id) => {
+            finish_single_job(conn, &created, &job_id, timeout_seconds, wait, json_output).await
+        }
+        JobTargetResponse::Jobs(ids) => {
+            if wait {
+                return Err(ClientError::Usage(format!(
+                    "--wait is not supported for a batch job response ({} jobs); rerun without \
+                     --wait and follow each job id",
+                    ids.len()
+                )));
+            }
+            if json_output {
+                print_json(&created);
+            } else {
+                print_batch_jobs(&created);
+            }
+            Ok(EXIT_OK)
+        }
+        JobTargetResponse::Bundle { .. } | JobTargetResponse::Result => {
+            render_response(&created, json_output);
+            Ok(EXIT_OK)
+        }
+        JobTargetResponse::Unknown => Err(ClientError::Infra(format!(
+            "the job response has no recognizable job id or state: {created}"
+        ))),
     }
 }
 
@@ -1319,6 +1451,90 @@ mod tests {
         assert!(error.to_string().contains("--confirm"), "{error}");
         require_confirmation(&destructive, true).unwrap();
         require_confirmation(&safe, false).unwrap();
+    }
+
+    #[test]
+    fn job_target_responses_classify_like_the_web_console() {
+        assert_eq!(
+            classify_job_target_response(&json!({"id": "job-1", "status": "queued"})),
+            JobTargetResponse::Job("job-1".to_owned())
+        );
+        assert_eq!(
+            classify_job_target_response(&json!({"id": " job-2 "})),
+            JobTargetResponse::Job("job-2".to_owned())
+        );
+        assert_eq!(
+            classify_job_target_response(&json!({
+                "workspace_id": "ws-1",
+                "state": "submitted",
+                "job": {"id": "job-9", "status": "queued"}
+            })),
+            JobTargetResponse::Job("job-9".to_owned())
+        );
+        assert_eq!(
+            classify_job_target_response(&json!({
+                "jobs": [{"id": "job-a"}, {"id": "job-b"}]
+            })),
+            JobTargetResponse::Jobs(vec!["job-a".to_owned(), "job-b".to_owned()])
+        );
+        assert_eq!(
+            classify_job_target_response(&json!({"jobs": []})),
+            JobTargetResponse::Jobs(Vec::new())
+        );
+        assert_eq!(
+            classify_job_target_response(&json!({
+                "schema": "coding.evidence/1",
+                "bundle": "bug_hunt",
+                "findings": []
+            })),
+            JobTargetResponse::Bundle {
+                schema: "coding.evidence/1".to_owned(),
+                bundle: "bug_hunt".to_owned(),
+            }
+        );
+        assert_eq!(
+            classify_job_target_response(&json!({"schema": "coding.evidence/1"})),
+            JobTargetResponse::Bundle {
+                schema: "coding.evidence/1".to_owned(),
+                bundle: String::new(),
+            }
+        );
+        assert_eq!(
+            classify_job_target_response(&json!({
+                "workspace_id": "ws-1",
+                "state": "unavailable",
+                "reason": "no manager detected"
+            })),
+            JobTargetResponse::Result
+        );
+        assert_eq!(
+            classify_job_target_response(&json!({"jobs": [{"id": "job-a"}, {}]})),
+            JobTargetResponse::Unknown
+        );
+        assert_eq!(
+            classify_job_target_response(&json!({})),
+            JobTargetResponse::Unknown
+        );
+        assert_eq!(
+            classify_job_target_response(&json!(null)),
+            JobTargetResponse::Unknown
+        );
+        assert_eq!(
+            classify_job_target_response(&json!({"job": {"status": "queued"}})),
+            JobTargetResponse::Unknown
+        );
+    }
+
+    #[test]
+    fn show_help_documents_job_response_and_wait_rules() {
+        let entry = action("job.test", "job", false, Vec::new());
+        let show = render_show(&entry);
+        assert!(show.contains("job responses:"), "{show}");
+        assert!(show.contains("--wait polls one returned job"), "{show}");
+        assert!(show.contains("batch responses"), "{show}");
+        assert!(show.contains("degraded results"), "{show}");
+        let workspace = action("workspace.status", "workspace", false, Vec::new());
+        assert!(!render_show(&workspace).contains("job responses:"));
     }
 
     #[test]

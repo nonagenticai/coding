@@ -117,6 +117,20 @@ async fn post_ok(state: &AppState, path: &str, body: Value) -> Value {
     value
 }
 
+async fn get_json(state: &AppState, tenant: &str, path: &str) -> (StatusCode, Value) {
+    let resp = app(state.clone())
+        .oneshot(
+            Request::get(path)
+                .header("x-tenant-id", tenant)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    (status, body_json(resp).await)
+}
+
 async fn create_workspace(state: &AppState, files: &[(&str, &str)]) -> String {
     let resp = post_json(
         state,
@@ -1066,6 +1080,112 @@ async fn quality_check_combines_signals_and_persists_trends() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn testing_execution_job_context_round_trips_and_invalid_context_is_refused() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let workspace = create_workspace(&state, &[("src/lib.rs", "pub fn v() -> i32 { 1 }\n")]).await;
+
+    let routes = [
+        ("/api/testing/tests/run", "testing.run"),
+        ("/api/testing/coverage/run", "testing.coverage"),
+        ("/api/testing/tests/list", "testing.list_tests"),
+    ];
+    let mut created_ids = Vec::new();
+    for (path, action_id) in routes {
+        let context = json!({
+            "project_id": "project-ctx",
+            "project_name": "Billing",
+            "repo": "acme/billing",
+            "action_id": action_id,
+            "workspace_id": workspace,
+        });
+        let job = post_ok(
+            &state,
+            path,
+            json!({
+                "kind": "test",
+                "input": {"source": {"kind": "workspace", "id": workspace}},
+                "timeout_seconds": 900,
+                "context": context,
+            }),
+        )
+        .await;
+        assert_eq!(job["context"], context, "{path}: {job}");
+        let id = job["id"].as_str().expect("job id").to_owned();
+        let (status, detail) = get_json(&state, TENANT, &format!("/api/jobs/{id}")).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {detail}");
+        assert_eq!(detail["context"], context, "{path} detail: {detail}");
+        created_ids.push(id);
+    }
+
+    // The list endpoint echoes the persisted context and filters by project/action.
+    let listed = post_ok(
+        &state,
+        "/api/jobs/list",
+        json!({"project_id": "project-ctx"}),
+    )
+    .await;
+    let jobs = listed["jobs"].as_array().expect("jobs array");
+    assert_eq!(jobs.len(), 3, "{listed}");
+    for job in jobs {
+        let id = job["id"].as_str().expect("listed id");
+        assert!(created_ids.iter().any(|created| created == id), "{listed}");
+        assert_eq!(job["context"]["project_id"], "project-ctx", "{listed}");
+        assert_eq!(job["context"]["repo"], "acme/billing", "{listed}");
+        assert_eq!(job["context"]["workspace_id"], workspace, "{listed}");
+    }
+    let filtered = post_ok(
+        &state,
+        "/api/jobs/list",
+        json!({"action_id": "testing.coverage"}),
+    )
+    .await;
+    let filtered_jobs = filtered["jobs"].as_array().expect("filtered jobs");
+    assert_eq!(filtered_jobs.len(), 1, "{filtered}");
+    assert_eq!(filtered_jobs[0]["context"]["action_id"], "testing.coverage");
+
+    // Invalid and oversized context is refused with the same 400 code as POST /api/jobs.
+    let bad_contexts = [
+        (
+            json!({"project_name": "bad\nname"}),
+            "context.project_name",
+            "control",
+        ),
+        (json!({"repo": "a".repeat(201)}), "context.repo", "200"),
+    ];
+    for (path, _) in routes {
+        for (context, field, needle) in &bad_contexts {
+            let resp = post_json(
+                &state,
+                TENANT,
+                path,
+                json!({
+                    "kind": "test",
+                    "input": {"source": {"kind": "workspace", "id": workspace}},
+                    "timeout_seconds": 900,
+                    "context": context,
+                }),
+            )
+            .await;
+            let status = resp.status();
+            let body = body_json(resp).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+            assert_eq!(body["error"]["code"], "invalid_job_input", "{path}: {body}");
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains(*field), "{path}: {message}");
+            assert!(message.contains(*needle), "{path}: {message}");
+        }
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs")
+        .fetch_one(&db.pool)
+        .await
+        .expect("job count");
+    assert_eq!(count, 3, "refused requests must not create jobs");
 
     db.finish().await;
 }

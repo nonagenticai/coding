@@ -6,15 +6,16 @@
 //! pass, allowlist entry without a reason rejected, ratchet non-mutating).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use coding::contracts::graphql::{parse_document_for_test, validate_documents};
 use coding::contracts::paths::{normalize_path, normalize_surface_path};
-use coding::contracts::report::Report;
+use coding::contracts::report::{MAX_CONTRACT_ITEMS, Report};
 use coding::contracts::scan::LoadedTree;
 use coding::contracts::ts;
 use coding::contracts::{ContractMode, ContractSpec, scan, validate_spec};
 use coding::domain::{JobInput, JobKind};
-use coding::runner::result::{RunnerResult, Status};
+use coding::runner::result::{CheckStatus, MAX_CHECK_OUTPUT_BYTES, RunnerResult, Status};
 use coding::runner::spec::{RunnerSpec, SpecError};
 
 const DIRECT_FETCH: &str = include_str!("fixtures/contracts/direct_fetch.ts");
@@ -1342,4 +1343,290 @@ fn contract_job_input_round_trips_from_inline_spec() {
         input.contract.as_ref().map(|c| c.mode),
         Some(ContractMode::Graphql)
     );
+}
+
+const SIMPLE_ROUTES: &str = r#"
+from fastapi import APIRouter
+router = APIRouter(prefix="/api")
+@router.get("/known")
+async def known(): pass
+"#;
+
+fn fresh_temp_tree(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "coding-contract-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+#[test]
+fn hundreds_of_parse_errors_are_capped_and_bounded() {
+    let mut texts = BTreeMap::new();
+    for index in 0..700 {
+        texts.insert(
+            format!("broken_{index:0>4}.py"),
+            "def broken(:\n    pass\n".to_owned(),
+        );
+    }
+    let loaded = LoadedTree::from_texts(texts);
+    let report = scan::run_loaded(&loaded, ContractMode::Check);
+    assert_eq!(report.summary.parse_errors, 700, "{report:#?}");
+    assert_eq!(report.parse_errors.len(), MAX_CONTRACT_ITEMS);
+    assert_eq!(report.status, "failed");
+    assert!(!report.is_passed());
+    assert!(!report.complete);
+    assert!(report.summary.truncated);
+
+    let bounded = report.clone().bounded(MAX_CHECK_OUTPUT_BYTES);
+    let serialized = serde_json::to_string(&bounded).expect("serializes");
+    assert!(
+        serialized.len() <= MAX_CHECK_OUTPUT_BYTES,
+        "bounded report is {} bytes, over {MAX_CHECK_OUTPUT_BYTES}",
+        serialized.len()
+    );
+    assert_eq!(bounded.summary.parse_errors, 700);
+    assert_eq!(bounded.status, "failed");
+    assert!(!bounded.is_passed());
+    assert!(!bounded.complete);
+    assert!(bounded.summary.truncated);
+
+    let json = report.bounded_json(MAX_CHECK_OUTPUT_BYTES);
+    assert!(json.len() <= MAX_CHECK_OUTPUT_BYTES);
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("parses");
+    assert_eq!(parsed["summary"]["parse_errors"], 700);
+    assert_eq!(parsed["complete"], false);
+    assert_ne!(parsed["status"], "passed");
+}
+
+#[test]
+fn huge_allowlist_and_ratchet_detail_are_capped_and_bounded() {
+    let entries: Vec<serde_json::Value> = (0..600)
+        .map(|index| {
+            serde_json::json!({
+                "service": "specra-core",
+                "method": "GET",
+                "path": format!("/api/unknown-{index}"),
+                "reason": ""
+            })
+        })
+        .collect();
+    let allowlist = serde_json::json!({ "entries": entries }).to_string();
+    let mut per_service = serde_json::Map::new();
+    for index in 0..600 {
+        per_service.insert(format!("service-{index}"), serde_json::json!(0));
+    }
+    let baseline = serde_json::json!({
+        "total_dead": 0,
+        "per_service": per_service,
+        "services": ["specra-core"]
+    })
+    .to_string();
+    let mut texts = BTreeMap::new();
+    texts.insert("contracts/routes.json".to_owned(), DS_ROUTES.to_owned());
+    texts.insert(
+        "contracts/dead_surface_allowlist.json".to_owned(),
+        allowlist,
+    );
+    texts.insert("contracts/dead_surface_baseline.json".to_owned(), baseline);
+    let loaded = LoadedTree::from_texts(texts);
+    let report = scan::run_loaded(&loaded, ContractMode::DeadSurface);
+
+    assert_eq!(report.status, "failed");
+    assert!(!report.is_passed());
+    assert!(report.summary.truncated);
+    assert!(report.summary.violations >= 600);
+    let allowlist = report.allowlist.as_ref().expect("allowlist report");
+    assert!(!allowlist.valid);
+    assert_eq!(allowlist.issues.len(), MAX_CONTRACT_ITEMS);
+    let ratchet = report.ratchet.as_ref().expect("ratchet report");
+    assert!(!ratchet.passed);
+    assert_eq!(ratchet.per_service.len(), MAX_CONTRACT_ITEMS);
+    assert!(report.violations.len() <= MAX_CONTRACT_ITEMS);
+
+    let bounded = report.clone().bounded(MAX_CHECK_OUTPUT_BYTES);
+    let serialized = serde_json::to_string(&bounded).expect("serializes");
+    assert!(
+        serialized.len() <= MAX_CHECK_OUTPUT_BYTES,
+        "bounded report is {} bytes, over {MAX_CHECK_OUTPUT_BYTES}",
+        serialized.len()
+    );
+    assert!(!bounded.is_passed());
+    assert!(!bounded.complete);
+    assert!(bounded.summary.truncated);
+    assert_eq!(bounded.summary.violations, report.summary.violations);
+    assert!(
+        bounded
+            .allowlist
+            .as_ref()
+            .is_some_and(|allowlist| allowlist.issues.len() <= MAX_CONTRACT_ITEMS)
+    );
+    let json = report.bounded_json(MAX_CHECK_OUTPUT_BYTES);
+    assert!(json.len() <= MAX_CHECK_OUTPUT_BYTES);
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("parses");
+    assert_ne!(parsed["status"], "passed");
+    assert_eq!(parsed["complete"], false);
+    assert_eq!(parsed["summary"]["truncated"], true);
+}
+
+#[tokio::test]
+async fn runner_truncated_report_is_never_reported_passed() {
+    let dir = fresh_temp_tree("runner-truncated-warnings");
+    std::fs::write(dir.join("routes.py"), SIMPLE_ROUTES).expect("routes");
+    let mut client = String::new();
+    for index in 0..=MAX_CONTRACT_ITEMS {
+        writeln!(
+            client,
+            "export async function f{index}(id: string) {{ return fetch(`/api/dynamic/${{id}}/thing{index}`, {{ method: 'GET' }}); }}"
+        )
+        .expect("write client");
+    }
+    std::fs::write(dir.join("app.ts"), client).expect("client");
+    let result = coding::runner::contracts::execute(
+        &spec(ContractMode::Check),
+        &[(None, dir.clone())],
+        RunnerResult::new(Status::Succeeded, ""),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(result.status, Status::Failed);
+    let check = result.checks.first().expect("contract check");
+    assert_eq!(check.status, CheckStatus::Failed);
+    let contracts = result.contracts.as_ref().expect("contract report");
+    assert_eq!(contracts.summary.warnings, MAX_CONTRACT_ITEMS + 1);
+    assert!(contracts.summary.truncated);
+    assert!(!contracts.complete);
+    assert_eq!(contracts.status, "incomplete");
+    assert!(!contracts.is_passed());
+    assert!(contracts.warnings.len() <= MAX_CONTRACT_ITEMS);
+    let tail = check.output_tail.as_deref().expect("output tail");
+    assert!(tail.len() <= MAX_CHECK_OUTPUT_BYTES);
+    let serialized = serde_json::to_string(&result).expect("serializes");
+    assert!(
+        serialized.len() < 256 * 1024,
+        "result is {} bytes, over the worker's log read",
+        serialized.len()
+    );
+}
+
+#[tokio::test]
+async fn runner_bounds_a_large_passed_report_and_does_not_report_it_passed() {
+    let dir = fresh_temp_tree("runner-bounded-pass");
+    std::fs::write(dir.join("routes.py"), SIMPLE_ROUTES).expect("routes");
+    let long = "a".repeat(400);
+    let mut client = String::new();
+    for index in 0..150 {
+        writeln!(
+            client,
+            "export async function g{index}(id: string) {{ return fetch(`/api/dynamic/${{id}}/{long}{index}`, {{ method: 'GET' }}); }}"
+        )
+        .expect("write client");
+    }
+    std::fs::write(dir.join("app.ts"), client).expect("client");
+
+    let raw = scan::run(&dir, &spec(ContractMode::Check));
+    assert!(
+        raw.is_passed(),
+        "precondition: the untrimmed report passes ({} warnings, {:?})",
+        raw.warnings.len(),
+        raw.violations
+    );
+    assert!(raw.summary.warnings <= MAX_CONTRACT_ITEMS);
+    let raw_json = serde_json::to_string(&raw).expect("raw serializes");
+    assert!(
+        raw_json.len() > MAX_CHECK_OUTPUT_BYTES,
+        "precondition: untrimmed report is {} bytes",
+        raw_json.len()
+    );
+
+    let result = coding::runner::contracts::execute(
+        &spec(ContractMode::Check),
+        &[(None, dir.clone())],
+        RunnerResult::new(Status::Succeeded, ""),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(result.status, Status::Failed);
+    let check = result.checks.first().expect("contract check");
+    assert_eq!(check.status, CheckStatus::Failed);
+    let contracts = result.contracts.as_ref().expect("contract report");
+    assert!(!contracts.is_passed());
+    assert_eq!(contracts.status, "incomplete");
+    assert!(!contracts.complete);
+    assert!(contracts.summary.truncated);
+    assert_eq!(contracts.summary.warnings, raw.summary.warnings);
+    let serialized = serde_json::to_string(contracts).expect("contract report serializes");
+    assert!(
+        serialized.len() <= MAX_CHECK_OUTPUT_BYTES,
+        "typed report is {} bytes, over {MAX_CHECK_OUTPUT_BYTES}",
+        serialized.len()
+    );
+    let tail = check.output_tail.as_deref().expect("output tail");
+    assert!(tail.len() <= MAX_CHECK_OUTPUT_BYTES);
+    let parsed: serde_json::Value = serde_json::from_str(tail).expect("tail parses");
+    assert_ne!(parsed["status"], "passed");
+    assert_eq!(parsed["complete"], false);
+}
+
+#[tokio::test]
+async fn runner_bounds_a_huge_allowlist_report_and_keeps_the_counts() {
+    let dir = fresh_temp_tree("runner-huge-allowlist");
+    std::fs::create_dir_all(dir.join("contracts")).expect("contracts dir");
+    std::fs::write(dir.join("contracts/routes.json"), DS_ROUTES).expect("routes");
+    let entries: Vec<serde_json::Value> = (0..600)
+        .map(|index| {
+            serde_json::json!({
+                "service": "specra-core",
+                "method": "GET",
+                "path": format!("/api/unknown-{index}"),
+                "reason": ""
+            })
+        })
+        .collect();
+    let allowlist = serde_json::json!({ "entries": entries }).to_string();
+    let baseline = serde_json::json!({
+        "total_dead": 0,
+        "per_service": { "specra-core": 0 },
+        "services": ["specra-core"]
+    })
+    .to_string();
+    std::fs::write(dir.join("contracts/dead_surface_allowlist.json"), allowlist)
+        .expect("allowlist");
+    std::fs::write(dir.join("contracts/dead_surface_baseline.json"), baseline).expect("baseline");
+
+    let result = coding::runner::contracts::execute(
+        &spec(ContractMode::DeadSurface),
+        &[(None, dir.clone())],
+        RunnerResult::new(Status::Succeeded, ""),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(result.status, Status::Failed);
+    let check = result.checks.first().expect("contract check");
+    assert_eq!(check.status, CheckStatus::Failed);
+    let contracts = result.contracts.as_ref().expect("contract report");
+    assert_eq!(contracts.status, "failed");
+    assert!(!contracts.is_passed());
+    assert!(!contracts.complete);
+    assert!(contracts.summary.truncated);
+    assert!(contracts.summary.violations >= 600);
+    let serialized = serde_json::to_string(contracts).expect("contract report serializes");
+    assert!(
+        serialized.len() <= MAX_CHECK_OUTPUT_BYTES,
+        "typed report is {} bytes, over {MAX_CHECK_OUTPUT_BYTES}",
+        serialized.len()
+    );
+    let tail = check.output_tail.as_deref().expect("output tail");
+    assert!(tail.len() <= MAX_CHECK_OUTPUT_BYTES);
+    let parsed: serde_json::Value = serde_json::from_str(tail).expect("tail parses");
+    assert_eq!(
+        parsed["summary"]["violations"],
+        contracts.summary.violations
+    );
+    assert_eq!(parsed["complete"], false);
+    assert_ne!(parsed["status"], "passed");
 }

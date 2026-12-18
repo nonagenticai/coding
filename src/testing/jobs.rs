@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::AppState;
-use crate::domain::{CreateJobRequest, Job, JobInput, JobKind, JobOptions, Profile, Source};
+use crate::domain::{
+    CreateJobRequest, Job, JobContext, JobInput, JobKind, JobOptions, Profile, Source,
+};
 use crate::error::AppError;
 use crate::store;
 use crate::tenant::TenantId;
@@ -25,8 +27,8 @@ pub(crate) const EXECUTION_KINDS: [JobKind; 4] =
 ///
 /// # Errors
 ///
-/// `AppError::BadRequest` for an invalid timeout, kind or input, `AppError::NotFound` for a
-/// foreign or missing upload source, `workspace_not_found` (404) for a foreign or missing
+/// `invalid_job_input` (400) for an invalid timeout, kind, input or context, `AppError::NotFound`
+/// for a foreign or missing upload source, `workspace_not_found` (404) for a foreign or missing
 /// workspace, and `AppError::Database` when persistence fails.
 pub(crate) async fn create_execution_job(
     state: &AppState,
@@ -47,6 +49,18 @@ pub(crate) async fn create_execution_job(
     req.input
         .validate(req.kind)
         .map_err(|error| AppError::BadRequest(error.message))?;
+    // Context is display metadata only; it is still bounded and control-character free so a job
+    // response can never carry an unbounded or broken string. Same validation and error code as
+    // `POST /api/jobs`.
+    if let Some(context) = &req.context
+        && let Err(error) = context.validate()
+    {
+        return Err(AppError::coded(
+            axum::http::StatusCode::BAD_REQUEST,
+            error.code,
+            error.message,
+        ));
+    }
     for id in req.input.upload_source_ids() {
         if !store::owns_source(&state.pool, tenant.as_str(), id).await? {
             return Err(AppError::NotFound(format!("source {id}")));
@@ -83,12 +97,14 @@ pub(crate) async fn create_execution_job(
     };
     let request_hash =
         sha256_hex(format!("{}\n{}\n{}", req.kind.as_str(), input, req.timeout_seconds).as_bytes());
-    store::create_job(
+    let context: JobContext = req.context.clone().unwrap_or_default();
+    store::create_job_with_context(
         &state.pool,
         tenant.as_str(),
         req.kind,
         workspace_id.as_deref(),
         &input,
+        &context,
         req.idempotency_key.as_deref(),
         req.timeout_seconds,
         &request_hash,

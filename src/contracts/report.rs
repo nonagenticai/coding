@@ -11,8 +11,9 @@ use utoipa::ToSchema;
 /// Schema identifier carried on every contract report.
 pub const CONTRACT_SCHEMA: &str = "coding.contracts/1";
 
-/// The most items reported in one list (violations, warnings, routes, ...). The true count stays
-/// in `summary` and `summary.truncated` marks the trim.
+/// The most items reported in one list (violations, warnings, parse errors, routes, issues,
+/// failures, flows, orphans, notes, ...). The true count stays in `summary` and
+/// `summary.truncated` marks the trim.
 pub const MAX_CONTRACT_ITEMS: usize = 500;
 
 /// One source location attached to a finding.
@@ -491,18 +492,41 @@ impl Report {
     /// finding always makes `status` `failed`; a FAIL-also-when-incomplete rule keeps a partial
     /// scan from reading as green.
     pub fn finish(&mut self) {
-        self.summary.violations = self.violations.len();
-        self.summary.warnings = self.warnings.len();
-        self.summary.parse_errors = self.parse_errors.len();
-        if self.violations.len() > MAX_CONTRACT_ITEMS
+        self.summary.violations = self.violations.len().max(self.summary.violations);
+        self.summary.warnings = self.warnings.len().max(self.summary.warnings);
+        self.summary.parse_errors = self.parse_errors.len().max(self.summary.parse_errors);
+        let over_cap = self.violations.len() > MAX_CONTRACT_ITEMS
             || self.warnings.len() > MAX_CONTRACT_ITEMS
+            || self.parse_errors.len() > MAX_CONTRACT_ITEMS
             || self.routes.len() > MAX_CONTRACT_ITEMS
-        {
+            || self.orphans.len() > MAX_CONTRACT_ITEMS
+            || self.flows.len() > MAX_CONTRACT_ITEMS
+            || self.notes.len() > MAX_CONTRACT_ITEMS
+            || self
+                .allowlist
+                .as_ref()
+                .is_some_and(|allowlist| allowlist.issues.len() > MAX_CONTRACT_ITEMS)
+            || self.ratchet.as_ref().is_some_and(|ratchet| {
+                ratchet.failures.len() > MAX_CONTRACT_ITEMS
+                    || ratchet.per_service.len() > MAX_CONTRACT_ITEMS
+            });
+        if over_cap {
             self.summary.truncated = true;
             self.complete = false;
             self.violations.truncate(MAX_CONTRACT_ITEMS);
             self.warnings.truncate(MAX_CONTRACT_ITEMS);
+            self.parse_errors.truncate(MAX_CONTRACT_ITEMS);
             self.routes.truncate(MAX_CONTRACT_ITEMS);
+            self.orphans.truncate(MAX_CONTRACT_ITEMS);
+            self.flows.truncate(MAX_CONTRACT_ITEMS);
+            self.notes.truncate(MAX_CONTRACT_ITEMS);
+            if let Some(allowlist) = self.allowlist.as_mut() {
+                allowlist.issues.truncate(MAX_CONTRACT_ITEMS);
+            }
+            if let Some(ratchet) = self.ratchet.as_mut() {
+                ratchet.failures.truncate(MAX_CONTRACT_ITEMS);
+                ratchet.per_service.truncate(MAX_CONTRACT_ITEMS);
+            }
         }
         if !self.parse_errors.is_empty() || !self.violations.is_empty() {
             "failed".clone_into(&mut self.status);
@@ -521,6 +545,15 @@ impl Report {
         }
     }
 
+    /// Mark the report as trimmed: a truncated report is never a clean pass.
+    fn mark_truncated(&mut self) {
+        self.summary.truncated = true;
+        self.complete = false;
+        if self.status == "passed" {
+            "incomplete".clone_into(&mut self.status);
+        }
+    }
+
     /// Compact JSON form, trimmed to stay inside `max_bytes` for the runner result line.
     #[must_use]
     pub fn bounded_json(&self, max_bytes: usize) -> String {
@@ -529,66 +562,304 @@ impl Report {
     }
 
     /// Trim the detail lists until the compact JSON fits inside `max_bytes`, keeping the schema,
-    /// mode, status, summary counts and the `summary.truncated` flag. Used to bound the typed
-    /// report embedded in the runner result line.
+    /// mode, summary counts and the `summary.truncated` flag. Used to bound the typed report
+    /// embedded in the runner result line. Any trim marks the report incomplete and downgrades a
+    /// `passed` status to `incomplete` so a bounded pass can never read as a clean pass.
     #[must_use]
     pub fn bounded(mut self, max_bytes: usize) -> Self {
-        let mut line = serde_json::to_string(&self).unwrap_or_else(|_| "{}".to_owned());
+        let mut line = serialise_report(&self);
         while line.len() > max_bytes {
-            let mut trimmed = false;
-            if !self.violations.is_empty() {
-                self.violations.truncate(self.violations.len() / 2);
-                trimmed = true;
+            let mut trimmed = halve(&mut self.violations);
+            trimmed |= halve(&mut self.warnings);
+            trimmed |= halve(&mut self.parse_errors);
+            trimmed |= halve(&mut self.routes);
+            trimmed |= halve(&mut self.orphans);
+            trimmed |= halve(&mut self.flows);
+            trimmed |= halve(&mut self.notes);
+            if let Some(allowlist) = self.allowlist.as_mut() {
+                trimmed |= halve(&mut allowlist.issues);
             }
-            if !self.warnings.is_empty() {
-                self.warnings.truncate(self.warnings.len() / 2);
-                trimmed = true;
-            }
-            if !self.routes.is_empty() {
-                self.routes.truncate(self.routes.len() / 2);
-                trimmed = true;
-            }
-            if !self.orphans.is_empty() {
-                self.orphans.truncate(self.orphans.len() / 2);
-                trimmed = true;
-            }
-            if self.notes.len() > 1 {
-                self.notes.truncate(1);
-                trimmed = true;
-            }
-            if self.schema != CONTRACT_SCHEMA || self.mode.is_empty() {
-                trimmed = false;
+            if let Some(ratchet) = self.ratchet.as_mut() {
+                trimmed |= halve(&mut ratchet.failures);
+                trimmed |= halve(&mut ratchet.per_service);
             }
             if !trimmed {
-                // Drop everything but the schema, status and summary as a last resort.
+                // Drop every detail list as a last resort, then drop the optional allowlist and
+                // ratchet documents if their file paths alone still overflow the budget.
                 self.drop_entries();
+                if serialise_report(&self).len() > max_bytes {
+                    self.allowlist = None;
+                    self.ratchet = None;
+                }
                 break;
             }
-            self.summary.truncated = true;
-            line = serde_json::to_string(&self).unwrap_or_else(|_| "{}".to_owned());
-            if line.len() <= max_bytes {
-                break;
-            }
+            self.mark_truncated();
+            line = serialise_report(&self);
         }
         self
     }
 
     /// Drop every per-item detail list, keeping the schema, mode, status, summary counts and
-    /// truncation flags. Last-resort trim when a result line is over its byte budget.
+    /// truncation flags. Last-resort trim when a result line is over its byte budget. Marks the
+    /// report incomplete and never leaves a trimmed report reading as `passed`.
     pub fn drop_entries(&mut self) {
         self.violations.clear();
         self.warnings.clear();
+        self.parse_errors.clear();
         self.routes.clear();
         self.orphans.clear();
-        self.notes.clear();
         self.flows.clear();
-        self.summary.truncated = true;
-        self.complete = false;
+        self.notes.clear();
+        if let Some(allowlist) = self.allowlist.as_mut() {
+            allowlist.issues.clear();
+        }
+        if let Some(ratchet) = self.ratchet.as_mut() {
+            ratchet.failures.clear();
+            ratchet.per_service.clear();
+        }
+        self.mark_truncated();
     }
+}
+
+fn serialise_report(report: &Report) -> String {
+    serde_json::to_string(report).unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// Halve a detail list, removing a single-item list entirely. Returns whether it changed.
+fn halve<T>(list: &mut Vec<T>) -> bool {
+    if list.is_empty() {
+        return false;
+    }
+    list.truncate(list.len() / 2);
+    true
 }
 
 /// Transform a report into a single JSON object with the schema header first.
 #[must_use]
 pub fn report_value(report: &Report) -> Value {
     serde_json::to_value(report).unwrap_or_else(|_| json!({ "schema": CONTRACT_SCHEMA }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_orphan(index: usize) -> OrphanConsumer {
+        OrphanConsumer {
+            axis: "python".to_owned(),
+            target_service: None,
+            method: "GET".to_owned(),
+            path: format!("/api/orphan/{index}"),
+            normalized: format!("/api/orphan/{index}"),
+            caller: "caller".to_owned(),
+            file: format!("client_{index}.py"),
+            line: 1,
+        }
+    }
+
+    fn sample_route(index: usize) -> RouteOutcome {
+        RouteOutcome {
+            service: "svc".to_owned(),
+            method: "GET".to_owned(),
+            path: format!("/api/route/{index}"),
+            normalized: format!("/api/route/{index}"),
+            name: "handler".to_owned(),
+            tags: Vec::new(),
+            consumers: Vec::new(),
+            consumer_axes: Vec::new(),
+            attributing_axes: Vec::new(),
+            supergraph_only: false,
+            allowlist_reason: None,
+            classification: "dead".to_owned(),
+        }
+    }
+
+    fn sample_flow(index: usize) -> FlowOutcome {
+        FlowOutcome {
+            name: format!("flow-{index}"),
+            producer: "producer".to_owned(),
+            consumer: "consumer".to_owned(),
+            edges: 1,
+            findings: 0,
+        }
+    }
+
+    #[test]
+    fn finish_caps_every_detail_list_and_keeps_the_true_counts() {
+        let total = MAX_CONTRACT_ITEMS * 2;
+        let mut report = Report::new("dead_surface");
+        for index in 0..total {
+            let file = format!("file_{index}.py");
+            report.parse_error("python", &file, Some(1), "unparseable");
+            report.warn(Violation::new("WARN", "warn", format!("warning {index}")));
+            report.fail(Violation::new("FAIL", "fail", format!("failure {index}")));
+            report.note(format!("note {index}"));
+            report.routes.push(sample_route(index));
+            report.orphans.push(sample_orphan(index));
+            report.flows.push(sample_flow(index));
+        }
+        report.allowlist = Some(AllowlistReport {
+            file: Some("contracts/dead_surface_allowlist.json".to_owned()),
+            entries: 0,
+            issues: (0..total).map(|index| format!("issue {index}")).collect(),
+            valid: false,
+        });
+        report.ratchet = Some(RatchetReport {
+            file: Some("contracts/dead_surface_baseline.json".to_owned()),
+            present: true,
+            baseline_total_dead: Some(0),
+            current_total_dead: total,
+            total_delta: Some(0),
+            improved: false,
+            per_service: (0..total)
+                .map(|index| ServiceRatchetDiff {
+                    service: format!("svc-{index}"),
+                    baseline: 0,
+                    current: 1,
+                    delta: 1,
+                })
+                .collect(),
+            failures: (0..total).map(|index| format!("failure {index}")).collect(),
+            passed: false,
+        });
+        report.finish();
+
+        assert_eq!(report.summary.violations, total);
+        assert_eq!(report.summary.warnings, total);
+        assert_eq!(report.summary.parse_errors, total);
+        assert_eq!(report.violations.len(), MAX_CONTRACT_ITEMS);
+        assert_eq!(report.warnings.len(), MAX_CONTRACT_ITEMS);
+        assert_eq!(report.parse_errors.len(), MAX_CONTRACT_ITEMS);
+        assert_eq!(report.routes.len(), MAX_CONTRACT_ITEMS);
+        assert_eq!(report.orphans.len(), MAX_CONTRACT_ITEMS);
+        assert_eq!(report.flows.len(), MAX_CONTRACT_ITEMS);
+        assert_eq!(report.notes.len(), MAX_CONTRACT_ITEMS);
+        assert_eq!(
+            report
+                .allowlist
+                .as_ref()
+                .map(|allowlist| allowlist.issues.len()),
+            Some(MAX_CONTRACT_ITEMS)
+        );
+        let ratchet = report.ratchet.as_ref().expect("ratchet");
+        assert_eq!(ratchet.failures.len(), MAX_CONTRACT_ITEMS);
+        assert_eq!(ratchet.per_service.len(), MAX_CONTRACT_ITEMS);
+        assert!(report.summary.truncated);
+        assert!(!report.complete);
+        assert_eq!(report.status, "failed");
+        assert!(!report.is_passed());
+    }
+
+    #[test]
+    fn bounded_keeps_huge_parse_errors_and_allowlists_inside_max_bytes() {
+        let mut report = Report::new("dead_surface");
+        for index in 0..800 {
+            let file = format!("unparseable_{index:0>4}.py");
+            report.parse_error(
+                "python",
+                &file,
+                Some(1),
+                &"syntax error detail ".repeat(120),
+            );
+            report.fail(
+                Violation::new("FAIL", "parse_error", format!("could not parse {file}"))
+                    .evidence("e".repeat(400)),
+            );
+        }
+        report.allowlist = Some(AllowlistReport {
+            file: Some("contracts/dead_surface_allowlist.json".to_owned()),
+            entries: 0,
+            issues: (0..800)
+                .map(|index| format!("entry #{index} {}", "missing reason ".repeat(80)))
+                .collect(),
+            valid: false,
+        });
+        report.ratchet = Some(RatchetReport {
+            file: Some("contracts/dead_surface_baseline.json".to_owned()),
+            present: true,
+            baseline_total_dead: Some(0),
+            current_total_dead: 800,
+            total_delta: Some(800),
+            improved: false,
+            per_service: (0..800)
+                .map(|index| ServiceRatchetDiff {
+                    service: format!("service-{index}"),
+                    baseline: 0,
+                    current: 1,
+                    delta: 1,
+                })
+                .collect(),
+            failures: (0..800)
+                .map(|index| format!("service-{index}: dead surface ROSE {}", "x".repeat(300)))
+                .collect(),
+            passed: false,
+        });
+        report.finish();
+        assert_eq!(report.summary.parse_errors, 800);
+        assert!(report.summary.truncated);
+
+        for max_bytes in [4 * 1024, 32 * 1024] {
+            let bounded = report.clone().bounded(max_bytes);
+            let serialized = serde_json::to_string(&bounded).expect("serializes");
+            assert!(
+                serialized.len() <= max_bytes,
+                "bounded report is {} bytes, over {max_bytes}",
+                serialized.len()
+            );
+            assert!(bounded.summary.truncated);
+            assert!(!bounded.complete);
+            assert!(!bounded.is_passed());
+            assert_eq!(bounded.status, "failed");
+            assert_eq!(bounded.summary.parse_errors, 800);
+            assert_eq!(bounded.summary.violations, 800);
+            assert!(bounded.parse_errors.len() <= MAX_CONTRACT_ITEMS);
+            let json = report.bounded_json(max_bytes);
+            assert!(
+                json.len() <= max_bytes,
+                "bounded_json is {} bytes, over {max_bytes}",
+                json.len()
+            );
+        }
+    }
+
+    #[test]
+    fn bounding_a_passed_report_downgrades_it_to_incomplete() {
+        let mut report = Report::new("check");
+        report.note("x".repeat(8 * 1024));
+        report.finish();
+        assert!(
+            report.is_passed(),
+            "precondition: the untrimmed report passes"
+        );
+
+        let bounded = report.clone().bounded(512);
+        assert!(!bounded.is_passed());
+        assert_eq!(bounded.status, "incomplete");
+        assert!(!bounded.complete);
+        assert!(bounded.summary.truncated);
+        assert!(bounded.notes.is_empty());
+
+        let mut dropped = report;
+        dropped.drop_entries();
+        assert!(!dropped.is_passed());
+        assert_eq!(dropped.status, "incomplete");
+        assert!(!dropped.complete);
+        assert!(dropped.summary.truncated);
+    }
+
+    #[test]
+    fn bounding_a_failed_report_never_promotes_it_to_passed() {
+        let mut report = Report::new("check");
+        report.fail(Violation::new("FAIL", "route_path", "no matching route"));
+        report.note("x".repeat(8 * 1024));
+        report.finish();
+        assert_eq!(report.status, "failed");
+
+        let bounded = report.bounded(512);
+        assert!(!bounded.is_passed());
+        assert_eq!(bounded.status, "failed");
+        assert!(!bounded.complete);
+        assert!(bounded.summary.truncated);
+        assert_eq!(bounded.summary.violations, 1);
+    }
 }
