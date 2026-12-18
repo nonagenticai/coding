@@ -238,11 +238,11 @@ async fn mcpt_1_negotiation_advertises_tasks_only_when_enabled_and_declared() {
         assert_eq!(init["result"]["protocolVersion"], TASK_PROTOCOL_VERSION);
         assert_eq!(
             init["result"]["capabilities"],
-            json!({"tools": {"listChanged": false}})
+            json!({"resources": {"listChanged": false, "subscribe": false}, "tools": {"listChanged": false}})
         );
         assert_eq!(
             serde_json::to_string(&init["result"]["capabilities"]).expect("serialize"),
-            r#"{"tools":{"listChanged":false}}"#
+            r#"{"resources":{"listChanged":false,"subscribe":false},"tools":{"listChanged":false}}"#
         );
         assert!(init["result"]["capabilities"].get("extensions").is_none());
     }
@@ -254,7 +254,7 @@ async fn mcpt_1_negotiation_advertises_tasks_only_when_enabled_and_declared() {
         assert_eq!(init["result"]["protocolVersion"], TASK_PROTOCOL_VERSION);
         assert_eq!(
             init["result"]["capabilities"],
-            json!({"tools": {"listChanged": false}})
+            json!({"resources": {"listChanged": false, "subscribe": false}, "tools": {"listChanged": false}})
         );
         assert!(init["result"]["capabilities"].get("extensions").is_none());
     }
@@ -271,7 +271,7 @@ async fn mcpt_1_older_protocol_has_no_task_capability() {
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(
         init["result"]["capabilities"],
-        json!({"tools": {"listChanged": false}})
+        json!({"resources": {"listChanged": false, "subscribe": false}, "tools": {"listChanged": false}})
     );
     assert!(init["result"]["capabilities"].get("extensions").is_none());
 
@@ -424,7 +424,12 @@ async fn mcpt_2_tools_list_marks_only_the_sixteen_task_augmentable_tools() {
     }
     assert_eq!(marked.len(), 16);
     assert_eq!(marked, augmentable);
-    assert_eq!(tools.len(), 50);
+    // 50 hand-written helper tools plus one generated `coding_action_<id>` tool per action
+    // catalog entry (241 at the time of writing); none of the generated tools is task-augmentable.
+    assert_eq!(
+        tools.len(),
+        50 + coding::action_catalog::catalog().actions.len()
+    );
     let _ = std::fs::remove_file(&journal);
 }
 

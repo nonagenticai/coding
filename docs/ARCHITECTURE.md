@@ -7,6 +7,7 @@ One Rust crate, three faces:
 | `coding` | `coding serve` | the HTTP API (2 replicas); also `POST /mcp` when `CODING_MCP_HTTP` is enabled |
 | `coding` | `coding worker` | the queue consumer that runs one kata Pod per job (1 replica) |
 | `coding` | `coding check` / `coding hook install` | the developer client and its git hooks |
+| `coding` | `coding actions list\|show`, `coding action <id>` | catalog-driven CLI: browses `GET /api/actions`, builds through `POST /api/actions/build`, invokes the built endpoint (`src/client/actions.rs`; see `docs/MCP.md`) |
 | `coding` | `coding mcp-hook` | fail-closed Claude Code PreToolUse hook: allows only `mcp__coding__*` |
 | `coding-mcp` | stdio MCP server | local adapter over the coding HTTP API; journal only, no content/tokens |
 | `coding-runner` | Pod ENTRYPOINT | the in-Pod executor; never talks to the cluster |
@@ -68,8 +69,14 @@ never exposed to browser code.
    succeeded job and stores a request hash (reuse for a different request is `409
    idempotency_conflict`); once a job ends non-succeeded the key may create a fresh job, and
    keys on terminal jobs are cleared after 7 days by the reaper. `POST /api/jobs/list` lists the
-   tenant's jobs with a keyset cursor and optional `kind`/`status` filters. The 52 KiB input
-   cap applies only to inputs serialized into a Pod spec: worker-side kinds (`github_op`,
+   tenant's jobs with a keyset cursor and optional `kind`/`status` filters plus `project_id`/
+   `action_id` context filters (matching `context->>'project_id'` / `context->>'action_id'`; a
+   job without context never matches a context filter). `POST /api/jobs` also accepts an optional
+   `context` object (`project_id`, `project_name`, `repo`, `action_id`, `workspace_id`; each a
+   control-character-free string of at most 200 characters): bounded display metadata only, never
+   consulted for authorization or execution, echoed on every job read and omitted from the
+   response when empty (migration `0023_jobs_context.sql`, `JobContext` in `src/domain.rs`). The
+   52 KiB input cap applies only to inputs serialized into a Pod spec: worker-side kinds (`github_op`,
    `repo_create`, repository reads) are exempt, and `evaluate.changes` is applied in the worker
    and bounded separately (8 MiB).
 2. The worker claims the row, prepares every source (an uploaded archive gets a capability URL,
@@ -118,8 +125,11 @@ cancellation within one 200 ms cancel poll.
   GitHub check runs/Actions runs; missing checks are never success), `hunt` (worker-side
   deterministic line-based bug-hunter detectors and `recheck` against a baseline job's
   fingerprints; `input.hunt` closed spec), and `contract` (in-Pod pure-Rust contract scanner,
-  `input.contract {mode: check|dead_surface|flow|graphql, paths?}`, output schema
-  `coding.contracts/1`). `parity_perf` remains refused at create.
+  `input.contract {mode: check|dead_surface|flow|graphql, paths?}` (paths ≤ 100 safe relative
+  paths), output schema `coding.contracts/1`). A single-source `contract` job carries the typed
+  report in `result.contracts` (bounded 32 KiB); violations and warnings also become check
+  findings. A multi-source `contract` job omits top-level `contracts` and keeps each source's
+  bounded report on its own check's `output_tail`. `parity_perf` remains refused at create.
 - `github`: worker-side (no Pod) PR feedback loop. `input.github {operation, repo, number?, ref?, base?, body?, page?, per_page?}`: reads `pr_state`, `pr_checks`, `pr_files`, `pr_comments`, `issue`, `issue_comments`, `branch`, `compare` (repo on `CODING_SOURCE_REPOS`) and comments `pr_comment`, `issue_comment` (repo on `CODING_OUTPUT_REPOS`). Lists are capped at 100 items with `next`. A comment carries a hidden `<!-- coding-job:<id> -->` marker so a lease retry returns the existing comment instead of posting twice. No merge/fork/branch write exists.
 - `input.options.test_filter`: restrict a `test`/`check` run to matching tests where the
   compiled-in argv can honour it — Rust nextest/llvm-cov `-E`, Python pytest `-k`, Go `go test
@@ -184,7 +194,10 @@ cancellation within one 200 ms cancel poll.
   `scan_checks[]` (`{name, description}` for `secret`, `dependencies`, `iac`), `sources`
   (`kinds`, `upload` limits, `inline.max_bytes`, `git {enabled, host, allowlist_only}` where
   `enabled` reflects whether `CODING_SOURCE_REPOS` is configured), and `presets[]` (`id`,
-  `title`, `description`, `kind`, `families`, `profiles`). Job-kind entries for `analyze` and
+  `title`, `description`, `kind`, `families`, `profiles`). `contract_modes[]` lists the
+  supported contract modes (`name`, `description`, `output_schema` = `coding.contracts/1`), and
+  `runner_capabilities.contract` is the static flag for `contract` job support in this build.
+  Job-kind entries for `analyze` and
   `scan` additionally carry `title`, `description`, `source_kinds` (`inline`, `upload`,
   `workspace`, `git`) and `requires_source`; other kinds omit these keys.
 - `input.analyze`: closed analyze request (`families`, optional `scope`, optional
@@ -496,7 +509,7 @@ forgotten:
 | snippet validate / sandbox-config | not ported | this service runs repository trees under one compiled-in plan and never executes caller-supplied snippets or container config. |
 | patterns catalogue | not ported | rules are the pinned tool rulesets (semgrep community rules, betterleaks); a database-backed catalogue would make a verdict depend on mutable state. |
 | async scan/poll/report model | not ported | a job already is the async unit — POST, `POST /api/jobs/status`, events; a nested scan lifecycle would duplicate it. |
-| system-dependency file generation | not ported | the runner toolchain is fixed at image build time; generating OS package manifests belongs to the image build, not to a job. |
+| system-dependency file generation | ported as deterministic text | `/api/packages/system/{known,detect,dockerfile,ci,script}` generate Dockerfile, CI and shell install text from the bounded known mapping and workspace evidence; nothing is executed, the runner toolchain stays fixed at image build time, and script generation supports `apt-get`, `apk`, `dnf`, `yum`, `brew`, `pacman` and `zypper` with honest `unavailable`/`no_known_matches`/`degraded` states. |
 | HTML/shell SAST | not ported | the pinned ruleset has no dependable rules for them; `analyze` answers `unsupported` naming the tree instead of a misleading pass. |
 | grype dependency scanning | adopted | `sbom_vulns` runs syft + grype; trivy remains for OS image CVEs, IaC and fallback lockfiles. |
 
@@ -518,7 +531,9 @@ flag, off by default. AST block duplication (`granularity: block|both` or block 
 `CODING_RUNNER_JS`, `CODING_RUNNER_GO`, `CODING_RUNNER_C`, `CODING_RUNNER_JAVA` and
 `CODING_RUNNER_CSHARP` — and the profile must also appear in `CODING_RUNNER_PROFILES`; with a
 flag off a job naming that profile is refused before a Pod exists. `CODING_RUNNER_MUTATE` gates
-`format`/`lock` for every profile, including `js`, `go` and `c`.
+`format`/`lock` for every profile, including `js`, `go` and `c`. `CODING_RUNNER_CONTRACT`
+gates the `contract` kind the same way: when off, a `contract` job is refused before any Pod
+exists with `sandbox_not_configured` (non-retryable).
 
 A Pod waiting on an image or config reason, or one the scheduler calls `Unschedulable`, is
 `Stuck`: retryable infrastructure reported before the job timeout, never a verdict about the
@@ -536,7 +551,7 @@ query is tenant-scoped, including the HTTP MCP state tables from migration
 include `tenant_id` so replicas share state without session affinity and cross-tenant tasks are
 indistinguishable from unknown ones.
 
-### Migrations (0001–0022; 0019 and 0021 unused)
+### Migrations (0001–0023; 0019 and 0021 unused)
 
 | migration | contents |
 |---|---|
@@ -560,6 +575,7 @@ indistinguishable from unknown ones.
 | `0018_sessions.sql` | interactive workspace sessions |
 | `0020_github.sql` | workspace git state/branches/commits and stored GitHub webhook events |
 | `0022_annotations.sql` | append-only annotations |
+| `0023_jobs_context.sql` | `jobs.context jsonb NOT NULL DEFAULT '{}'` display metadata (project, repo, action, workspace) |
 
 `0019` and `0021` have no migration file (numbering gaps).
 
@@ -579,16 +595,17 @@ the JSON body):
   document, unauthenticated).
 - **actions**: `GET /api/actions` (static action catalog), `POST /api/actions/build`
   (server-side typed request builder).
-- **jobs**: `POST /api/jobs`, `/api/jobs/status`, `/api/jobs/list`, `/api/jobs/cancel`,
-  `/api/jobs/events`, `/api/jobs/files`, `/api/jobs/files/upload`, `/api/jobs/artifacts`,
-  `/api/jobs/artifacts/upload`; `GET /api/jobs/{id}`, `/api/jobs/{id}/events`;
-  `POST /api/jobs/{id}/cancel`.
+- **jobs**: `POST /api/jobs` (accepts optional display-only `context`), `/api/jobs/status`,
+  `/api/jobs/list` (keyset cursor; optional `kind`, `status`, `project_id`, `action_id`),
+  `/api/jobs/cancel`, `/api/jobs/events`, `/api/jobs/files`, `/api/jobs/files/upload`,
+  `/api/jobs/artifacts`, `/api/jobs/artifacts/upload`; `GET /api/jobs/{id}`,
+  `/api/jobs/{id}/events`; `POST /api/jobs/{id}/cancel`.
 - **sources**: `POST /api/sources`, `GET /api/sources/{id}/blob`.
 - **github**: `POST /api/github` (typed gateway, 47 closed operations).
 - **workspaces**: `POST /api/workspaces` (create), `/api/workspaces/status`, `/tree`, `/read`,
-  `/blob`, `/search`, `/apply`, `/import`, `/diff`, `/symbols`, `/list`, `/delete`, `/restore`,
-  `/revisions`, `/checkpoint`, `/graph`, `/architecture`, `/diagrams`, `/traceability`,
-  `/impact`.
+  `/blob` (`read`/`blob` accept optional `revision` for historical file bytes), `/search`,
+  `/apply`, `/import`, `/diff`, `/symbols`, `/list`, `/delete`, `/restore`, `/revisions`,
+  `/checkpoint`, `/graph`, `/architecture`, `/diagrams`, `/traceability`, `/impact`.
 - **projects**: `POST /api/projects` (create), `/api/projects/list`, `/get`, `/delete`,
   `/add_repo`, `/remove_repo`, `/graph`, `/stats`, `/architecture`.
 - **git / PR validation**: `POST /api/git/status`, `/api/git/diff`, `/api/git/commit`,
@@ -610,21 +627,32 @@ the JSON body):
   `/services/list`, `/services/stop`, `/services/probe`, `/sync`, `/reap`.
 - **packages**: `POST /api/packages/status`, `/install`, `/upgrade/in-range`, `/upgrade/major`,
   `/upgrade/cve`, `/add`, `/remove`, `/replace`, `/system/known`, `/system/detect`,
-  `/system/dockerfile`, `/system/ci`.
+  `/system/dockerfile`, `/system/ci`, `/system/script` (deterministic shell install script for
+  `apt-get`, `apk`, `dnf`, `yum`, `brew`, `pacman` or `zypper` from explicit safe package names
+  or workspace detection; nothing is executed).
 - **annotations / evidence**: `POST /api/evidence/insights`, `/api/evidence/bug_hunt`,
   `/test_failure`, `/architecture_classification`, `/similarity`; `POST /api/annotations/create`,
   `/list`, `/get`, `/delete`, `/supersede`.
 - **webhooks**: `POST /api/webhooks/github` (GitHub App delivery intake, HMAC-verified and
   idempotent by delivery id), `POST /api/webhooks/list` (tenant-scoped stored deliveries).
-- **contracts**: the route module (`src/routes/contracts.rs`) is mounted but currently registers
-  no routes; contract scanning is the `contract` job kind.
+- **contracts**: `POST /api/contracts/scan` (body `{source?, sources?, mode, paths?, profile?,
+  idempotency_key?, timeout_seconds?}`; `mode` is `check|dead_surface|flow|graphql`; exactly one
+  of `source`/`sources`; timeout default 900, 1..=86400; paths ≤ 100 relative paths of ≤512
+  bytes; builds the same closed `contract` job and delegates to the shared job submission path,
+  returning **202** `Job`), and `POST /api/contracts/capabilities` (empty `{}` body; returns
+  supported modes with descriptions/output schema `coding.contracts/1` and the scan route's
+  input expectations).
 - **MCP**: `POST /mcp` (raw JSON-RPC; 404 unless `CODING_MCP_HTTP` is enabled).
 
 ### Action catalog
 
 `GET /api/actions` serves the static, compiled-in action catalog (`src/action_catalog/`,
-contract version `1`): every runnable capability grouped as `execution`, `analysis`, `security`,
-`github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages` and `annotations`.
+contract version `1`): 241 actions grouped as `execution` (29), `analysis` (21), `security`
+(16), `github` (66), `workspace` (27), `contracts` (6), `testing` (31), `quality` (3),
+`sessions` (10), `packages` (13), `annotations` (10) and `projects` (9). Field kinds include
+`edits` (typed `EditOp` objects) and `test_cases` (record-case objects) beside the scalar, list,
+`source` and `named_sources` kinds. `POST /api/webhooks/github` is a GitHub-to-server signed
+callback and is deliberately not catalogued (`webhooks.list` is).
 An entry carries its stable dotted `id` (for example `job.test`, `workspace.apply`,
 `contract.graphql`, `github.gateway.issues_create`), description, execution target
 (`job|github|workspace|session`), typed binding, `requires_repo`/`requires_source`/`destructive`
@@ -697,6 +725,11 @@ and apply/import/restore record the resulting revision with cause `apply`/`impor
 No-op restores write no manifest and do not move the revision. Blob garbage collection retains
 blobs referenced by revision manifests as well as by the current tree and base snapshot.
 
+- `POST /api/workspaces/read` and `POST /api/workspaces/blob` accept an optional `revision` to
+  read the files as recorded in the immutable revision manifest (`workspace_store::list_revision_files`);
+  omitted reads the current tree, an unknown revision is `404 revision_not_found`, a negative
+  revision is `400 workspace_invalid`. The `workspace.read`/`workspace.blob` catalog descriptors
+  expose the optional `revision` field, and the MCP `read_file`/`workspace_blob` tools accept it.
 - `POST /api/workspaces/apply` takes 1–200 operations (`write`, `edit`, `patch`, `delete`,
   `move`, `mkdir`; `move`/`delete` operate on a directory prefix when the path is not a file) in
   one transaction under the workspace row lock. `expected_revision` turns a lost
@@ -984,7 +1017,7 @@ storage.
 |---|---|
 | `domain.rs` | the closed contract and its validation |
 | `routes/` | route modules mounted from `routes/mod.rs`: `actions`, `annotations`, `artifacts`, `capabilities`, `contracts`, `git`, `github`, `health`, `jobs`, `mcp`, `packages`, `projects`, `security`, `sessions`, `sources`, `testing`, `validation`, `webhooks`, `workspaces` |
-| `action_catalog/` | static action catalog: 13 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders |
+| `action_catalog/` | static action catalog: 14 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `projects`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders; 241 actions incl. `contract.scan`/`contract.capabilities`, `packages.system_script` and the 9 `projects.*` routes |
 | `store.rs` | tenant-scoped PostgreSQL access; the source reaper |
 | `worker.rs` | claim → prepare → create → reap → record; concurrency, lease, reapers |
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |
@@ -1013,7 +1046,7 @@ storage.
 | `security/` | in-process regex pattern catalog and validation, workspace redacted scan/grading/hotspots, dependency inventory with explicit degraded outdated/vulnerable responses, advisory sandbox recommendations, async scan store |
 | `testing/` | static test discovery, job-backed test/coverage requests, durable suite DAGs, run history/metrics/trends/flaky/selection/impact/recommendations, report parsers, quality scoring and history |
 | `sessions/` | opt-in TTL-bounded workspace session Pods: model/validation, Kubernetes REST + WebSocket exec client, runtime lifecycle, services, sync/reap and Postgres store |
-| `packages/` | manifest and lockfile inventory/deterministic edits (Cargo, Python, JS/TS), runtime binding to jobs and workspaces, system-dependency detection and Dockerfile/CI text generation |
+| `packages/` | manifest and lockfile inventory/deterministic edits (Cargo, Python, JS/TS), runtime binding to jobs and workspaces, system-dependency detection and Dockerfile/CI/install-script text generation (`apt-get`/`apk`/`dnf`/`yum`/`brew`/`pacman`/`zypper`; safe package-name validation; honest unavailable states) |
 | `annotations.rs`, `annotations/*` | deterministic `coding.evidence/1` bundles, append-only annotation store, ArchiMate validation and evidence collectors; no LLM calls |
 | `symbols.rs` | tree-sitter outline (Rust/Python/JS/TS/Go/C/C++/Java/C# definitions and imports) for `/symbols` |
 | `intelligence/` | pure code intelligence: graph, analyses, architecture bundle, diagrams, traceability/anchors, impact; `analysis_ext.rs` (API surface, data models, entrypoints, service graph, call graph, docs); `validation.rs` (syntax, references, consistency); `stats.rs` (graph stats/centrality); `rules.rs` (architecture rules) |
@@ -1024,7 +1057,7 @@ storage.
 | `routes/workspaces.rs` | the workspace HTTP handlers |
 | `deliver.rs` | the worker-side `github_op` delivery (branch + PR, no Pod) |
 | `source_archive.rs` | the gzip-tar packer, per-entry reader and hostile-input validator |
-| `client/` | `coding check` and the generated git hooks |
+| `client/` | `coding check`, the catalog CLI (`actions.rs`: `coding actions list\|show`, `coding action <id>`) and the generated git hooks |
 | `mcp/` | shared MCP protocol/tools, catalog-generated tools/resources (`actions.rs`), local stdio adapter (`coding-mcp`), HTTP transport (`http.rs`) and the fail-closed `coding mcp-hook` |
 | `github_app.rs` | App JWT → installation token for github.com clones |
 | `tenant.rs` | the trusted-header extractor |

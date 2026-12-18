@@ -99,7 +99,7 @@ library.
 |---|---|---|
 | Workspace lifecycle: list/create/get/status/delete, mkdir/touch/write-file/files/search/move/delete (`/api/workspaces/*`) | **ported** — `/api/workspaces/*` routes (`src/routes/workspaces.rs`) create, read, search, apply, import, diff and delete workspaces; `apply` includes `mkdir` and directory-prefix `move`/`delete`; a job consumes `source: {kind: "workspace", id}` and runs in one ephemeral Pod | **ported** |
 | Workspace git: status/diff/commit/restore/branch/fetch/push | **ported** — `POST /api/git/{status,diff,commit,restore,branch,push,fetch}` (`src/routes/git.rs`, `src/workspace_git.rs` via `src/git/{state,remote}.rs`). Git state is metadata over durable workspace revisions in Postgres (branches → commits → revision, remote base/last push), no local checkout; `push` is explicit, requires the output allowlist and a private repo, refuses protected/default branches and a moved remote head; `fetch` requires the source allowlist | **ported** |
-| `install-dependencies`, `dependency-status`, `package-upgrade`, `package-modify` | **ported** — `/api/packages/*` (`src/routes/packages.rs`, `src/packages/`) exposes deterministic status/inventory and manifest add/remove/replace edits (Cargo, Python, JS/TS), install via a bounded `command` job, in-range upgrade via `dependency_upgrade`; `/api/packages/upgrade/{major,cve}` accept explicit edits but registry/advisory lookups return `unavailable` with a reason (no registry/advisory source); `/api/packages/system/*` offers known/detect/dockerfile/ci system-dependency generation | **ported** (workspace package routes) |
+| `install-dependencies`, `dependency-status`, `package-upgrade`, `package-modify` | **ported** — `/api/packages/*` (`src/routes/packages.rs`, `src/packages/`) exposes deterministic status/inventory and manifest add/remove/replace edits (Cargo, Python, JS/TS), install via a bounded `command` job, in-range upgrade via `dependency_upgrade`; `/api/packages/upgrade/{major,cve}` accept explicit edits but registry/advisory lookups return `unavailable` with a reason (no registry/advisory source); `/api/packages/system/{known,detect,dockerfile,ci,script}` generate deterministic system-dependency text (Dockerfile, CI, shell install script for `apt-get`/`apk`/`dnf`/`yum`/`brew`/`pacman`/`zypper` from explicit safe package names or workspace detection; nothing is executed) with honest `unavailable`/`no_known_matches`/`degraded` states | **ported** (workspace package routes) |
 | `exec`, `exec/async`, `exec/jobs/{id}` (arbitrary allowlisted command) | **partial** — the runner runs compiled-in plans (`src/runner/mod.rs`) plus the bounded `command` job kind; interactive execution exists only inside opt-in, TTL-bounded session Pods (`POST /api/sessions/exec`, allowlisted argv, no shell) | **ported as sessions / command kind** |
 | `execute-agent` (Claude Code / Codex), `agent-capabilities` | **absent** | **drop** — conveyor runs agents itself |
 | `repos` (secondary read-only repo) | **ported** — multi-source jobs, 1–8 named sources | **ported** |
@@ -125,7 +125,7 @@ library.
 | `scan/{container}` (sync/async/quick/report), `analyze-vulnerabilities`, `sbom/*`, `scan/{container}/image` | **ported** as job kinds `scan`, `analyze`, `sbom`, `sbom_vulns` (syft+grype) and `image_scan` (image or Dockerfile base-image tree); workspace routes `/api/security/{scan,scan/quick,scan/async,scan/results,scan/stored,report}` run the in-process regex engine and async task store, while the runner job kinds `scan`/`analyze` carry the real toolchain (betterleaks, cargo-audit/pip-audit/trivy, semgrep, syft/grype) | **ported** |
 | `dependencies/*` read (inventory, outdated, vulnerable, report) | **ported with explicit degradation** — job kinds `scan` dependency check, recursive multi-ecosystem inventory (uv/poetry/Pipenv/conda, npm/yarn/pnpm/bun, Cargo, Go, Maven/Gradle, NuGet, composer, Bundler), `analyze` dependency inventory, `dependency_upgrade` lookup; workspace routes `/api/dependencies/{inventory,outdated,vulnerable,report}` give a deterministic in-process inventory, and `outdated`/`vulnerable` always return an explicit `degraded` record with a reason (no registry/advisory source is configured — never "up to date" or "clean") | **ported** |
 | `dependencies/*` write (`upgrade`, `upgrade-major`, `upgrade-cves`, `add`, `remove`, `replace`) | **partial** — `/api/packages/*` (`src/routes/packages.rs`, `src/packages/`) implements deterministic manifest add/remove/replace and status, installs through a bounded `command` job, in-range lockfile upgrade through `dependency_upgrade` apply; `upgrade/major` and `upgrade/cve` apply only caller-supplied `new_constraint`/`target_version` edits and otherwise return `unavailable` (no registry/advisory source); manifest edits are validated and advance the workspace revision | **ported with explicit unavailable lookups** |
-| `validate` snippet, `sandbox-config/*`, `patterns`, `system/*` (detect/generate-script/dockerfile/ci-config/list-known) | **ported (deterministic rule engine)** — `/api/security/patterns`, `/api/security/validate` (snippet or workspace tree), `/api/security/sandbox-config`, `/api/packages/system/{known,detect,dockerfile,ci}` (`src/security/{rules,sandbox,scan}.rs`, `src/packages/system_deps.rs`). Validation is an in-process compiled-in regex catalog (no execution, data-flow, type or exploitability analysis); degraded/truncated validation is never `is_safe`; sandbox config is an advisory recommendation only (never enforced); system dependency detection/generation is deterministic over manifest names/imports/includes, not an OS package scan | **ported (documented limits)** |
+| `validate` snippet, `sandbox-config/*`, `patterns`, `system/*` (detect/generate-script/dockerfile/ci-config/list-known) | **ported (deterministic rule engine)** — `/api/security/patterns`, `/api/security/validate` (snippet or workspace tree), `/api/security/sandbox-config`, `/api/packages/system/{known,detect,dockerfile,ci,script}` (`src/security/{rules,sandbox,scan}.rs`, `src/packages/system_deps.rs`). Validation is an in-process compiled-in regex catalog (no execution, data-flow, type or exploitability analysis); degraded/truncated validation is never `is_safe`; sandbox config is an advisory recommendation only (never enforced); system dependency detection/generation is deterministic over manifest names/imports/includes, not an OS package scan. `system/script` generates an install script for `apt-get`/`apk`/`dnf`/`yum`/`brew`/`pacman`/`zypper` (apt alias accepted; pacman/zypper require explicit packages because the mapping table has no names for them), validates package names to safe forms, and reports `unavailable`/`no_known_matches`/`degraded` honestly; it never executes anything | **ported (documented limits)** |
 
 ### coding-repo-jobs (port 8695)
 
@@ -375,10 +375,13 @@ The workspace-facing families from the retired fleet now exist in Rust, all tena
 - **Packages** — `/api/packages/*` (`src/packages/`): deterministic manifest inventory and
   add/remove/replace edits for Cargo, Python and JS/TS, bounded install via the `command` job,
   in-range lockfile upgrade via `dependency_upgrade`, and system-dependency detection/generation
-  (`/api/packages/system/*`). `upgrade/major` and `upgrade/cve` apply only caller-supplied
-  `new_constraint`/`target_version` edits; registry freshness and advisory lookups return explicit
-  `unavailable`/degraded responses. Generated system text is a recommendation, not an executed
-  install.
+  (`/api/packages/system/{known,detect,dockerfile,ci,script}`). `system/script` generates a
+  deterministic shell install script for `apt-get`/`apk`/`dnf`/`yum`/`brew`/`pacman`/`zypper`
+  from explicit validated package names or workspace detection, with honest
+  `unavailable`/`no_known_matches`/`degraded` states. `upgrade/major` and `upgrade/cve` apply
+  only caller-supplied `new_constraint`/`target_version` edits; registry freshness and advisory
+  lookups return explicit `unavailable`/degraded responses. Generated system text is a
+  recommendation, not an executed install.
 - **Testing and quality** — `/api/testing/*` and `/api/quality/*` (`src/testing/`): static
   discovery, job-backed test/coverage/list/batch execution, durable suite DAGs advanced by polls,
   run history/metrics/trends/selection/impact/flaky detection/recommendations, report parsers,
@@ -399,8 +402,12 @@ The workspace-facing families from the retired fleet now exist in Rust, all tena
 - **Contracts** — `contract` job kind (`src/contracts/`, `src/runner/contracts.rs`): a pure-Rust
   scanner running inside the runner Pod with modes `check`, `dead_surface`, `flow` and `graphql`
   returning `coding.contracts/1`. No subprocess, network or LLM; parse errors/truncation can
-  never read as a clean pass. The `src/routes/contracts.rs` route module is mounted but
-  currently has no HTTP routes.
+  never read as a clean pass. A single-source job carries the typed bounded report in
+  `result.contracts`; multi-source jobs keep each source's report on its check `output_tail`.
+  `src/routes/contracts.rs` serves `POST /api/contracts/scan` (202 `Job`, built on the shared job
+  submission path) and `POST /api/contracts/capabilities`; `/api/capabilities` advertises
+  additive `contract_modes` and `runner_capabilities.contract`; `CODING_RUNNER_CONTRACT` is the
+  pre-Pod sandbox gate (off -> refused `sandbox_not_configured`).
 - **Hunt** — `hunt` job kind (`src/hunt/`): a new deterministic, line-based bug-hunter
   implementation for Rust/Python/JS/Go/C/Java/C# with normalized findings, stable fingerprints
   and `recheck` against a baseline job (new/fixed/unchanged). No model, network or process
@@ -420,7 +427,21 @@ The workspace-facing families from the retired fleet now exist in Rust, all tena
   (`coding.project_graph/1`), statistics (`coding.project_stats/1`) and architecture collection
   (`coding.project_architecture/1`); cross-repository edges come only from declared manifest
   package dependencies, never similarity or filename guessing. Deleting a project never deletes
-  its workspaces.
+  its workspaces. All nine routes are catalogued (`projects.create`/`list`/`get`/`delete`/
+  `add_repo`/`remove_repo`/`graph`/`stats`/`architecture`).
+- **Catalog, CLI and job context** — the action catalog now holds 241 entries (groups: `github`
+  66, `contracts` 6 incl. `contract.scan`/`contract.capabilities`, `packages` 13 incl.
+  `packages.system_script`, `projects` 9, etc.) with `edits` and `test_cases` field kinds;
+  `POST /api/webhooks/github` stays deliberately not catalogued. The CLI reaches the catalog
+  (`coding actions list|show`, `coding action <id>`, built through `POST /api/actions/build`;
+  primitive flags, complex fields via `--input`, destructive `--confirm`, job `--wait`, exit
+  codes 0/1/2/3/130, token chain `--token`/`CODING_TOKEN`/`CODING_GATE_TOKEN`/`git config
+  coding.token`). Jobs carry optional display-only `context` (`project_id`, `project_name`,
+  `repo`, `action_id`, `workspace_id`; migration `0023_jobs_context.sql`), never used for
+  authorization or execution, and `/api/jobs/list` filters by `project_id`/`action_id`.
+  Workspace `read`/`blob` (and MCP `read_file`/`workspace_blob`) accept an optional historical
+  `revision`. Workspace dependency `outdated`/`vulnerable` remain explicit degraded (no registry
+  or advisory source).
 
 Intentionally dropped remains: `fork`, arbitrary shell/long-lived implicit workspace containers,
 the graph DB/cache/grammars/visualization/WebSocket product surfaces, LLM-backed AI routes
