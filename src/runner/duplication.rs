@@ -3777,6 +3777,12 @@ mod tests {
                 .iter()
                 .all(|entry| entry.seeds_total == 1 && entry.seeds_attempted == 1)
         );
+
+        let truncated = detect_with_options(&files, &DetectOptions::default(), true);
+        assert!(
+            !truncated.sampling.exhaustive,
+            "a walk cap makes sampling non-exhaustive"
+        );
     }
 
     #[test]
