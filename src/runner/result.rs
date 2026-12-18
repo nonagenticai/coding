@@ -2510,7 +2510,7 @@ mod tests {
         let provenance = git.provenance.as_ref().expect("provenance");
         assert_eq!(provenance.resolved_commit, Some("a".repeat(40)));
         assert_eq!(provenance.commit_provenance.as_deref(), Some("job_result"));
-        assert!(provenance.engines.is_empty());
+        assert_eq!(provenance.engines, Vec::<ProvenanceEngine>::new());
         let value = serde_json::to_value(provenance).expect("serialises");
         assert!(value.get("engines").is_none(), "empty engines omitted");
         assert_eq!(value["resolved_commit"], "a".repeat(40));

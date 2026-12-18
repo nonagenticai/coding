@@ -562,11 +562,14 @@ pub(crate) fn default_excluded(path: &str) -> bool {
 
 /// A pattern that matches no relative source path; used when request `include` and repo config
 /// `path` are disjoint so an empty include list is never mistaken for "no filter".
+// /5 config-scope merge helpers: exercised by unit tests; the analysis runner intersects
+// config path through ScopeFilter::with_config_path.
+#[cfg(test)]
 pub(crate) const NO_MATCH_INCLUDE_PATTERN: &str = "/**";
 
 /// Result of intersecting request `scope.include` patterns with repo config `path` patterns.
+#[cfg(test)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(dead_code)] // reason: /5 config scope helper consumed by the analysis slice.
 pub(crate) struct ScopeIncludeMerge {
     /// Effective include globs. When disjoint this is `[NO_MATCH_INCLUDE_PATTERN]`.
     pub patterns: Vec<String>,
@@ -581,6 +584,7 @@ pub(crate) struct ScopeIncludeMerge {
 /// applies unchanged. When both are present every pair is intersected where the glob structure
 /// determines a sound intersection; an empty result is represented as a non-matching include
 /// plus `disjoint = true`.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn merge_scope_include(
     request_include: &[String],
@@ -619,13 +623,15 @@ pub(crate) fn merge_scope_include(
     }
 }
 
+#[cfg(test)]
 fn static_glob_prefix(pattern: &str) -> &str {
     let end = pattern
-        .find(|character| matches!(character, '*' | '?' | '[' | ']' | '{' | '}'))
+        .find(['*', '?', '[', ']', '{', '}'])
         .unwrap_or(pattern.len());
     pattern[..end].trim_end_matches('/')
 }
 
+#[cfg(test)]
 fn prefix_contains(parent: &str, child: &str) -> bool {
     if parent.is_empty() || has_glob_meta(parent) {
         return false;
@@ -636,6 +642,7 @@ fn prefix_contains(parent: &str, child: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+#[cfg(test)]
 fn intersect_dir_with_pattern(dir: &str, pattern: &str) -> Option<String> {
     if !has_glob_meta(pattern) {
         return prefix_contains(dir, pattern).then(|| pattern.to_owned());
@@ -660,6 +667,7 @@ fn intersect_dir_with_pattern(dir: &str, pattern: &str) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn intersect_globs(left: &str, right: &str) -> Option<String> {
     if left == right {
         return Some(left.to_owned());

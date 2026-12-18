@@ -910,6 +910,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // reason: one capability document assertion table.
     fn document_lists_profiles_kinds_and_schemas() {
         let doc = capabilities_doc(&[]);
         let names: Vec<&str> = doc.profiles.iter().map(|profile| profile.name).collect();

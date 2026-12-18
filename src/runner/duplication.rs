@@ -54,6 +54,7 @@ pub(crate) const MAX_BLOCK_SHINGLES: usize = 200_000;
 /// Total shingle budget: sum of the independent symbol and block budgets. Raised modestly
 /// (from 500,000 to 600,000, +20%) so the two scopes have bounded independent budgets; the
 /// measured duplication family ran in ~6 s, so this stays well inside the time/memory bound.
+#[cfg(test)]
 pub(crate) const MAX_DUPLICATION_SHINGLES: usize = MAX_SYMBOL_SHINGLES + MAX_BLOCK_SHINGLES;
 pub(crate) const MAX_NEAR_CANDIDATES: usize = 256;
 pub(crate) const MAX_NEAR_CANDIDATE_SCAN: usize = 4_096;
@@ -524,10 +525,8 @@ fn kind_rank_name(kind: &str) -> u8 {
 fn inline_bucket(actionable: bool, kind: &str) -> u8 {
     if !actionable {
         2
-    } else if kind == "near" {
-        1
     } else {
-        0
+        u8::from(kind != "near")
     }
 }
 
@@ -564,6 +563,7 @@ fn compare_inline_clusters(left: &DuplicationCluster, right: &DuplicationCluster
         .then_with(|| left.cluster_id.cmp(&right.cluster_id))
 }
 
+#[cfg(test)]
 fn compare_engine_clusters(left: &EngineCluster, right: &EngineCluster) -> Ordering {
     let left_bucket = inline_bucket(left.actionable, left.kind);
     let right_bucket = inline_bucket(right.actionable, right.kind);
@@ -616,6 +616,7 @@ pub(crate) fn project_inline_items(
 
 /// `/5` variant of [`project_inline_items`] over engine metadata, preserving roles and overlap
 /// fields on each inline item.
+#[cfg(test)]
 pub(crate) fn project_engine_inline_items(
     retained: &[EngineCluster],
     reasons: &mut BTreeSet<DuplicationTruncationReason>,
@@ -2783,13 +2784,13 @@ fn near_clusters(
                 if member == seed_index {
                     continue;
                 }
-                match pair_similarity_bp(&units[member], &units[candidate], min_similarity_bp) {
-                    Some(pair) => candidate_min = candidate_min.min(pair),
-                    None => {
-                        accepted = false;
-                        break;
-                    }
-                }
+                let Some(pair) =
+                    pair_similarity_bp(&units[member], &units[candidate], min_similarity_bp)
+                else {
+                    accepted = false;
+                    break;
+                };
+                candidate_min = candidate_min.min(pair);
             }
             if !accepted {
                 continue;

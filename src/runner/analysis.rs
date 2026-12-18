@@ -822,13 +822,11 @@ fn compile_config_exclusion_matchers(
         let mut matchers = Vec::new();
         let mut ok = true;
         for expanded in expand_config_entry(&pattern) {
-            match GlobBuilder::new(&expanded).literal_separator(true).build() {
-                Ok(glob) => matchers.push(glob.compile_matcher()),
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
-            }
+            let Ok(glob) = GlobBuilder::new(&expanded).literal_separator(true).build() else {
+                ok = false;
+                break;
+            };
+            matchers.push(glob.compile_matcher());
         }
         if ok {
             out.push((pattern, matchers));
@@ -903,6 +901,7 @@ fn path_extension(path: &str) -> String {
 /// unsupported_language → too_large → unreadable → cap → analyzed`, and apply the analysis cap
 /// after scope/language/policy filtering. Every matching exclusion rule is counted in
 /// `matched_exclusions`, not just the first.
+#[allow(clippy::too_many_lines)] // reason: one linear walk with labelled partition counters.
 fn walk_scoped(
     dir: &Path,
     scope: &ScopeFilter,
@@ -954,10 +953,10 @@ fn walk_scoped(
             }
         }
         if exclusions.is_excluded(&relative) {
-            if !config_hits.is_empty() {
-                coverage.files_skipped.excluded_config += 1;
-            } else {
+            if config_hits.is_empty() {
                 coverage.files_skipped.excluded_default += 1;
+            } else {
+                coverage.files_skipped.excluded_config += 1;
             }
             continue;
         }
@@ -1219,7 +1218,7 @@ fn resolve_duplication(dir: &Path, spec: &AnalyzeSpec) -> Result<ResolvedDuplica
     }
     config_report.keys = config_keys;
     if let Some(load) = &load {
-        config_path_patterns = load.path_patterns.clone();
+        config_path_patterns.clone_from(&load.path_patterns);
     }
     let (min_tokens, min_tokens_source) = if let Some(value) = requested_options.min_tokens {
         (value, "request")
@@ -1911,7 +1910,7 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         inline_omitted_locations,
     );
     let mut options = resolved.options;
-    options.near_metric = outcome.near_metric.to_owned();
+    outcome.near_metric.clone_into(&mut options.near_metric);
     options.min_similarity_bp_lowered = outcome.min_similarity_bp_lowered;
     let mut report = DuplicationReport {
         engine: DuplicationEngine::default(),
@@ -5219,7 +5218,7 @@ mod tests {
         assert_eq!(gate.metrics.len(), 1);
         assert_eq!(gate.metrics[0].kinds, vec!["near".to_owned()]);
         assert!(gate.metrics[0].advisory);
-        assert_eq!(report.options.min_similarity_bp_lowered, true);
+        assert!(report.options.min_similarity_bp_lowered);
 
         // A file over the size cap truncates the cluster set: even a passing ratio is
         // indeterminate until the cluster set is complete.

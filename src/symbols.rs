@@ -178,10 +178,7 @@ pub fn is_supported_extension(extension: &str) -> bool {
 /// Lowercase file extension of a path (`None` when the file name has no extension).
 #[must_use]
 pub fn file_extension(path: &str) -> Option<String> {
-    let name = path
-        .rsplit(|character| character == '/' || character == '\\')
-        .next()
-        .unwrap_or(path);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let (_, extension) = name.rsplit_once('.')?;
     if extension.is_empty() {
         return None;

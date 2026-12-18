@@ -3997,8 +3997,7 @@ mod tests {
         };
         let error = upload_report_artifact(Some(&upload), &artifact, true)
             .await
-            .err()
-            .expect("over cap");
+            .expect_err("over cap");
         assert!(
             matches!(error, ArtifactUploadError::Cap(_)),
             "a transport-cap overrun must degrade the report, not fail the family"
