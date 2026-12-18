@@ -4359,7 +4359,7 @@ mod tests {
         let artifact = family.artifact.expect("artifact");
         let payload: Value = serde_json::from_slice(&artifact.bytes).expect("payload");
         assert_eq!(payload["format"], "coding.duplication/4");
-        assert_eq!(payload["engine"]["version"], "4.0.0");
+        assert_eq!(payload["engine"]["version"], "4.1.0");
         assert_eq!(payload["complete"], true);
         assert_eq!(payload["truncated"], false);
         assert_eq!(payload["duplicated_lines"], report.duplicated_lines);

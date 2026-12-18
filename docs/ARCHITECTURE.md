@@ -410,13 +410,19 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     function/container units from the tree-sitter outline plus normalized-token shingles for
     symbol-less files, plus (with `granularity: block|both`) AST statement-block units from
     tree-sitter function bodies, class/container bodies and module top level. Engine
-    `coding-duplication` 4.0.0, contract `coding.duplication/4`. Symbol units are allocated
+    `coding-duplication` 4.1.0, contract `coding.duplication/4`. Symbol units are allocated
     round-robin across files (fair: no alphabetical starvation) within a 5,000-unit budget;
     block units have their own 5,000-unit budget and per-file 256-seed cap (`block_cap`
-    truncation detail), and clusters never mix granularities. Near candidates are ranked by
-    shared index-key count across all keys before the 256 cap. Block clusters fully contained in
-    a retained symbol/file or higher-priority block cluster are pruned. Each cluster carries
-    `granularity` (`symbol`/`file`/`block`). The
+    truncation detail), and clusters never mix granularities. Block windows only span adjacent
+    AST sibling statements (functions, containers, decorated definitions and imports break a
+    run), comments/`pass` do not join a run, and shifted windows therefore cannot swallow
+    intervening definitions. Near candidates are ranked by shared index-key count across all
+    keys before the 256 cap; every near member must be similar to every accepted member
+    (pairwise clique, not a seed star). Clusters whose members overlap on the same file's line
+    span are rejected before assignment (a block window and its shifted window are the same
+    code, not a clone), and block clusters fully contained in a retained symbol/file or
+    higher-priority block cluster are pruned. Each cluster carries `granularity`
+    (`symbol`/`file`/`block`). The
     report (`duplication`) carries `engine`, `files`, `loc`, `clusters` (true count),
     `clusters_retained`, `clusters_omitted`, `items_returned`, `items_omitted`,
     `duplicated_lines`, `ratio_bp`, `removable_lines`, `removable_ratio_bp`,

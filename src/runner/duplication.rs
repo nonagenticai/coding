@@ -10,7 +10,12 @@
 //! * `normalized` — identical normalised token streams with identifier names, literals, comments
 //!   and whitespace ignored (Type-2);
 //! * `near` — winnowed shingle-fingerprint candidate pairs whose full shingle-set Jaccard
-//!   similarity is at least 50% (Type-3).
+//!   similarity is at least 50% (Type-3); members of one cluster are pairwise similar and
+//!   never overlap on the same file's lines.
+//!
+//! Block windows only span adjacent AST sibling statements inside a run; a definition,
+//! container, decorated definition or import breaks the run, and overlapping same-file member
+//! spans are rejected before clustering so a shifted window is not reported as a clone.
 //!
 //! Generated, snapshot and locale directories plus minified, generated and declaration
 //! bundles are excluded by the default rules unless `use_default_excludes` is false, and
@@ -1839,6 +1844,30 @@ fn is_keyword(language: CodeLanguage, word: &str) -> bool {
     }
 }
 
+fn units_overlap(left: &Unit, right: &Unit) -> bool {
+    left.path == right.path
+        && left.start_line <= right.end_line
+        && right.start_line <= left.end_line
+}
+
+/// Drop members whose line span overlaps an already-kept member in the same file. A block
+/// window and a shifted window over the same statements are the same code, not a clone.
+fn filter_overlapping_members(units: &[Unit], mut members: Vec<usize>) -> Vec<usize> {
+    members
+        .sort_by(|&left, &right| location_order(&units[left]).cmp(&location_order(&units[right])));
+    let mut kept: Vec<usize> = Vec::with_capacity(members.len());
+    for index in members {
+        if kept
+            .iter()
+            .any(|&kept_index| units_overlap(&units[kept_index], &units[index]))
+        {
+            continue;
+        }
+        kept.push(index);
+    }
+    kept
+}
+
 fn cluster_units(
     units: &[Unit],
     options: &DetectOptions,
@@ -1876,6 +1905,7 @@ fn exact_clusters(units: &[Unit], assigned: &mut [bool]) -> Vec<Cluster> {
     }
     let mut clusters = Vec::new();
     for ((scope, language, _), members) in groups {
+        let members = filter_overlapping_members(units, members);
         if members.len() < 2 {
             continue;
         }
@@ -1907,6 +1937,7 @@ fn normalized_clusters(units: &[Unit], assigned: &mut [bool]) -> Vec<Cluster> {
     }
     let mut clusters = Vec::new();
     for ((scope, language, _, _), members) in groups {
+        let members = filter_overlapping_members(units, members);
         if members.len() < 2 {
             continue;
         }
@@ -1969,10 +2000,26 @@ fn near_clusters(
         let mut members = vec![seed_index];
         let mut minimum_similarity = 10_000u16;
         for (candidate, similarity) in matches {
+            if members
+                .iter()
+                .any(|&member| units_overlap(&units[member], &units[candidate]))
+            {
+                continue;
+            }
+            // Every member must be similar to every accepted member, not only to the seed: a
+            // seed star can otherwise join pairs that are below the threshold to each other.
+            if members.iter().any(|&member| {
+                pair_similarity_bp(&units[member], &units[candidate], min_similarity_bp).is_none()
+            }) {
+                continue;
+            }
             members.push(candidate);
             if similarity < minimum_similarity {
                 minimum_similarity = similarity;
             }
+        }
+        if members.len() < 2 {
+            continue;
         }
         for &index in &members {
             assigned[index] = true;
@@ -2031,32 +2078,41 @@ fn near_candidates(
     }
     let mut matches = Vec::new();
     for (candidate, _) in ranked.into_iter().take(MAX_NEAR_CANDIDATES) {
-        let other = &units[candidate];
-        if other.language != seed.language || other.scope != seed.scope {
+        if units_overlap(seed, &units[candidate]) {
             continue;
         }
-        let shared = intersection_size(&seed.shingles, &other.shingles);
-        // Require at least half of the smaller shingle set (and the absolute floor) so a
-        // small unit contained in a large one is not reported as a 50%-similar clone.
-        let smaller = seed.shingles.len().min(other.shingles.len());
-        let required_shared = MIN_NEAR_SHARED.max(smaller.div_ceil(2));
-        if shared < required_shared {
-            continue;
-        }
-        let union = seed
-            .shingles
-            .len()
-            .saturating_add(other.shingles.len())
-            .saturating_sub(shared);
-        if union == 0 {
-            continue;
-        }
-        let similarity = similarity_basis_points(shared, union);
-        if similarity >= min_similarity_bp {
+        if let Some(similarity) = pair_similarity_bp(seed, &units[candidate], min_similarity_bp) {
             matches.push((candidate, similarity));
         }
     }
     matches
+}
+
+fn pair_similarity_bp(left: &Unit, right: &Unit, min_similarity_bp: u16) -> Option<u16> {
+    if left.language != right.language || left.scope != right.scope {
+        return None;
+    }
+    if left.shingles.is_empty() || right.shingles.is_empty() {
+        return None;
+    }
+    let shared = intersection_size(&left.shingles, &right.shingles);
+    // Require at least half of the smaller shingle set (and the absolute floor) so a
+    // small unit contained in a large one is not reported as a 50%-similar clone.
+    let smaller = left.shingles.len().min(right.shingles.len());
+    let required_shared = MIN_NEAR_SHARED.max(smaller.div_ceil(2));
+    if shared < required_shared {
+        return None;
+    }
+    let union = left
+        .shingles
+        .len()
+        .saturating_add(right.shingles.len())
+        .saturating_sub(shared);
+    if union == 0 {
+        return None;
+    }
+    let similarity = similarity_basis_points(shared, union);
+    (similarity >= min_similarity_bp).then_some(similarity)
 }
 
 fn intersection_size(left: &[u64], right: &[u64]) -> usize {
@@ -2711,5 +2767,23 @@ mod tests {
         assert_eq!(outcome.retained.len(), 1, "{outcome:?}");
         assert_eq!(outcome.retained[0].granularity, "symbol");
         assert_eq!(outcome.retained[0].kind, "exact");
+    }
+
+    #[test]
+    fn overlapping_same_file_block_windows_are_not_clustered() {
+        let source = "def alpha():\n    total = 0\n    count = 1\n    flag = True\n    total = 0\n    count = 1\n    flag = True\n    total = 0\n    count = 1\n    flag = True\n    return total\n";
+        let files = vec![input("a.py", source)];
+        let outcome = detect_with_options(&files, &block_options(), false);
+        assert!(!outcome.retained.is_empty(), "{outcome:?}");
+        for cluster in &outcome.retained {
+            for (left_index, left) in cluster.locations.iter().enumerate() {
+                for right in cluster.locations.iter().skip(left_index + 1) {
+                    let overlaps = left.path == right.path
+                        && left.start_line <= right.end_line
+                        && right.start_line <= left.end_line;
+                    assert!(!overlaps, "overlapping members in {cluster:?}");
+                }
+            }
+        }
     }
 }

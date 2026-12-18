@@ -1250,6 +1250,7 @@ fn block_statement(lang: Lang, node: Node<'_>) -> bool {
         "comment"
             | "line_comment"
             | "block_comment"
+            | "decorated_definition"
             | "pass_statement"
             | "import_statement"
             | "import_from_statement"
@@ -1271,15 +1272,32 @@ fn emit_block_windows(
     truncated: &mut bool,
     seen: &mut std::collections::BTreeSet<(u32, u32)>,
 ) {
-    let mut statements: Vec<Node<'_>> = Vec::new();
+    // A block window may only span statements that are adjacent siblings in the tree. Functions,
+    // containers and imports break a run; otherwise a window from the first to the last
+    // statement would swallow whole definitions in between (the module docstring-to-last-
+    // declaration span case). Comments and `pass` stay inside a run without joining it.
+    let mut runs: Vec<Vec<Node<'_>>> = Vec::new();
+    let mut current: Vec<Node<'_>> = Vec::new();
     for index in 0..scope.named_child_count() {
-        if let Some(child) = scope.named_child(index)
-            && block_statement(lang, child)
-        {
-            statements.push(child);
+        let Some(child) = scope.named_child(index) else {
+            continue;
+        };
+        if block_statement(lang, child) {
+            current.push(child);
+            continue;
+        }
+        let transparent = matches!(
+            child.kind(),
+            "comment" | "line_comment" | "block_comment" | "pass_statement"
+        );
+        if !transparent && !current.is_empty() {
+            runs.push(std::mem::take(&mut current));
         }
     }
-    if statements.is_empty() {
+    if !current.is_empty() {
+        runs.push(current);
+    }
+    if runs.iter().all(Vec::is_empty) {
         return;
     }
     let span = |node: Node<'_>| -> (u32, u32) {
@@ -1302,20 +1320,23 @@ fn emit_block_windows(
             enclosing_symbol: enclosing.map(str::to_owned),
         });
     };
-    // Long single statements (mapping declarations, loops, with-bodies) are blocks on their own.
-    for statement in &statements {
-        let (start, end) = span(*statement);
-        if end.saturating_sub(start).saturating_add(1) >= 3 {
-            push(start, end);
+    for statements in &runs {
+        // Long single statements (mapping declarations, loops, with-bodies) are blocks on
+        // their own.
+        for statement in statements {
+            let (start, end) = span(*statement);
+            if end.saturating_sub(start).saturating_add(1) >= 3 {
+                push(start, end);
+            }
         }
-    }
-    // Windows of up to MAX_BLOCK_STATEMENTS consecutive statements cover small blocks
-    // (setup sequences, field runs, short top-level blocks).
-    if statements.len() > 1 {
-        for window in statements.windows(MAX_BLOCK_STATEMENTS) {
-            let start = span(window[0]).0;
-            let end = span(*window.last().expect("non-empty window")).1;
-            push(start, end);
+        // Windows of up to MAX_BLOCK_STATEMENTS consecutive statements cover small blocks
+        // (setup sequences, field runs, short top-level blocks).
+        if statements.len() > 1 {
+            for window in statements.windows(MAX_BLOCK_STATEMENTS) {
+                let start = span(window[0]).0;
+                let end = span(*window.last().expect("non-empty window")).1;
+                push(start, end);
+            }
         }
     }
 }
@@ -1779,5 +1800,28 @@ mod tests {
                 "{path}: {metrics:?}"
             );
         }
+    }
+
+    #[test]
+    fn statement_block_windows_never_span_skipped_definitions() {
+        // Docstring, one assignment, a class, a function, another assignment: a window over
+        // the two assignments must not run from line 1 to the last line through the class and
+        // function definitions.
+        let source = "\"\"\"doc\nline two\nline three\n\"\"\"\n\nX = 1\n\n\nclass Big:\n    def method(self):\n        return 1\n\n\ndef helper():\n    return 2\n\n\nY = 2\n";
+        let (blocks, truncated) = statement_blocks("app.py", source, 100);
+        assert!(!truncated);
+        assert!(!blocks.is_empty(), "{blocks:?}");
+        for block in &blocks {
+            let spans_definition = block.start_line <= 9 && block.end_line >= 15;
+            assert!(!spans_definition, "window swallows definitions: {block:?}");
+        }
+        // A decorated definition is a barrier, not a statement block.
+        let decorated =
+            "@decorator\ndef target():\n    a = 1\n    b = 2\n    c = 3\n    return a + b + c\n";
+        let (blocks, _) = statement_blocks("app.py", decorated, 100);
+        assert!(
+            blocks.iter().all(|block| block.start_line >= 2),
+            "decorator leaked into a block: {blocks:?}"
+        );
     }
 }

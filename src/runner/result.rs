@@ -345,7 +345,7 @@ pub struct DuplicationCluster {
 /// The duplication engine's stable identity.
 pub const DUPLICATION_ENGINE_NAME: &str = "coding-duplication";
 /// The engine implementation version.
-pub const DUPLICATION_ENGINE_VERSION: &str = "4.0.0";
+pub const DUPLICATION_ENGINE_VERSION: &str = "4.1.0";
 /// The report/artifact contract version.
 pub const DUPLICATION_CONTRACT: &str = "coding.duplication/4";
 
