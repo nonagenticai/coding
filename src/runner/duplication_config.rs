@@ -85,14 +85,6 @@ pub(crate) struct ConfigLoad {
     pub threshold_bp: Option<u32>,
 }
 
-impl ConfigLoad {
-    /// Intersect request `scope.include` with this config's `path` patterns.
-    #[must_use]
-    pub(crate) fn merge_include(&self, request_include: &[String]) -> ScopeIncludeMerge {
-        merge_scope_include(request_include, &self.path_patterns)
-    }
-}
-
 /// Read and parse the tree-root `.jscpd.json` when present.
 ///
 /// # Errors
@@ -574,6 +566,7 @@ pub(crate) const NO_MATCH_INCLUDE_PATTERN: &str = "/**";
 
 /// Result of intersecting request `scope.include` patterns with repo config `path` patterns.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // reason: /5 config scope helper consumed by the analysis slice.
 pub(crate) struct ScopeIncludeMerge {
     /// Effective include globs. When disjoint this is `[NO_MATCH_INCLUDE_PATTERN]`.
     pub patterns: Vec<String>,
@@ -684,15 +677,11 @@ fn intersect_globs(left: &str, right: &str) -> Option<String> {
             } else if prefix_contains(left_dir, right_dir) {
                 Some(format!("{right_dir}/**"))
             } else if right_dir.starts_with("**/") && !has_glob_meta(left_dir) {
-                Some(format!(
-                    "{left_dir}/**/{}",
-                    right_dir.trim_start_matches("**/")
-                ))
+                let tail = right_dir.trim_start_matches("**/");
+                Some(format!("{left_dir}/**/{tail}"))
             } else if left_dir.starts_with("**/") && !has_glob_meta(right_dir) {
-                Some(format!(
-                    "{right_dir}/**/{}",
-                    left_dir.trim_start_matches("**/")
-                ))
+                let tail = left_dir.trim_start_matches("**/");
+                Some(format!("{right_dir}/**/{tail}"))
             } else {
                 None
             }

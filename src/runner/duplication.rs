@@ -9,7 +9,7 @@
 //!   indentation removed);
 //! * `normalized` — identical normalised token streams with identifier names, literals, comments
 //!   and whitespace ignored (Type-2);
-//! * `near` — LSH/winnowed candidates whose sequence-aware ordered 4-token + 8-token shingle
+//! * `near` — `LSH`/winnowed candidates whose sequence-aware ordered 4-token + 8-token shingle
 //!   Jaccard (`token_sequence_shingle_jaccard_v2`) is at least `min_similarity_bp` (default
 //!   6500; Type-3); members of one cluster are pairwise similar and never overlap on the same
 //!   file's lines.
@@ -68,9 +68,9 @@ pub(crate) const MIN_NEAR_SHARED: usize = 2;
 pub(crate) const NEAR_THRESHOLD_BP: u16 = 6_500;
 /// Similarity metric id for sequence-aware near clusters (`/5`).
 pub(crate) const NEAR_METRIC_ID: &str = "token_sequence_shingle_jaccard_v2";
-/// MinHash rows used for LSH candidate generation (bands * rows).
+/// `MinHash` rows used for `LSH` candidate generation (bands * rows).
 pub(crate) const MINHASH_FUNCTIONS: usize = 32;
-/// LSH bands over the MinHash signature (16 bands x 2 rows).
+/// `LSH` bands over the `MinHash` signature (16 bands x 2 rows).
 pub(crate) const LSH_BANDS: usize = 16;
 const LSH_ROWS: usize = MINHASH_FUNCTIONS / LSH_BANDS;
 /// Largest LSH/inverted bucket examined for one seed before the candidate set is truncated.
@@ -212,6 +212,7 @@ pub(crate) fn path_role(path: &str) -> &'static str {
 
 /// One cluster location with its path role.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // reason: /5 report boundary metadata mapped by the analysis slice.
 pub(crate) struct EngineLocation {
     pub(crate) path: String,
     pub(crate) start_line: u32,
@@ -222,6 +223,7 @@ pub(crate) struct EngineLocation {
 
 /// Engine-side `/5` cluster metadata. The report slice maps this into `DuplicationCluster`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // reason: /5 report boundary metadata mapped by the analysis slice.
 pub(crate) struct EngineCluster {
     pub(crate) cluster_id: String,
     pub(crate) kind: &'static str,
@@ -242,6 +244,7 @@ pub(crate) struct EngineCluster {
 
 /// Per-file seed accounting for `sampling` and `units.per_file`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // reason: /5 report boundary metadata mapped by the analysis slice.
 pub(crate) struct FileSeedAccounting {
     pub(crate) path: String,
     pub(crate) seeds_total: u64,
@@ -253,6 +256,7 @@ pub(crate) struct FileSeedAccounting {
 
 /// Per-unit shingle budget accounting.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // reason: /5 report boundary metadata mapped by the analysis slice.
 pub(crate) struct UnitShingleAccounting {
     pub(crate) path: String,
     pub(crate) start_line: u32,
@@ -264,6 +268,7 @@ pub(crate) struct UnitShingleAccounting {
 
 /// Report-level seed sampling accounting (`/5` `sampling` block).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // reason: /5 report boundary metadata mapped by the analysis slice.
 pub(crate) struct Sampling {
     /// `seeds_unattempted == 0` and no cap/truncation reason applied.
     pub(crate) exhaustive: bool,
@@ -294,6 +299,7 @@ pub(crate) struct EngineCounters {
 
 /// Unit extraction accounting.
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)] // reason: /5 unit/counter accounting mapped by the analysis slice.
 pub(crate) struct UnitAccounting {
     pub(crate) cap: usize,
     pub(crate) collected: usize,
@@ -347,6 +353,7 @@ pub(crate) struct DetectOutcome {
     /// stable `cluster_id`.
     pub(crate) retained: Vec<DuplicationCluster>,
     /// `/5` engine metadata aligned one-to-one with `retained`.
+    #[allow(dead_code)] // reason: /5 report boundary metadata mapped by the analysis slice.
     pub(crate) engine_clusters: Vec<EngineCluster>,
     /// Total retained locations (full membership).
     pub(crate) locations: usize,
@@ -355,10 +362,13 @@ pub(crate) struct DetectOutcome {
     pub(crate) counters: EngineCounters,
     pub(crate) reasons: BTreeSet<DuplicationTruncationReason>,
     /// Report-level sampling (`exhaustive`, `seeds_total`, `seeds_attempted`, `seeds_unattempted`).
+    #[allow(dead_code)] // reason: /5 report boundary metadata mapped by the analysis slice.
     pub(crate) sampling: Sampling,
     /// Near metric id used for near clusters.
+    #[allow(dead_code)] // reason: /5 report boundary metadata mapped by the analysis slice.
     pub(crate) near_metric: &'static str,
     /// True when `options.min_similarity_bp` was lowered below the 6500 bp default.
+    #[allow(dead_code)] // reason: /5 report boundary metadata mapped by the analysis slice.
     pub(crate) min_similarity_bp_lowered: bool,
 }
 
@@ -1428,7 +1438,7 @@ impl DuplicationKind {
         match self {
             Self::Exact => "content_identity",
             Self::Normalized => "token_sequence_identity",
-            Self::Near => NEAR_METRIC_ID,
+            Self::Near => near_metric_id(),
         }
     }
 }
@@ -1450,10 +1460,8 @@ fn cluster_fingerprint(
         .map(|&index| {
             let unit = &units[index];
             let symbol = unit.symbol.as_deref().unwrap_or("");
-            (
-                unit.path.as_str(),
-                format!("{symbol}:{:016x}", unit.normalized_hash),
-            )
+            let normalized = unit.normalized_hash;
+            (unit.path.as_str(), format!("{symbol}:{normalized:016x}"))
         })
         .collect();
     identities.sort();
@@ -1850,7 +1858,7 @@ fn window_hash(window: &VecDeque<u64>, start: usize, end: usize) -> u64 {
     hash
 }
 
-/// splitmix64 finalizer used to mix tagged shingles and MinHash rows.
+/// `splitmix64` finalizer used to mix tagged shingles and `MinHash` rows.
 fn mix64(mut value: u64) -> u64 {
     value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -1858,7 +1866,7 @@ fn mix64(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
-/// MinHash signature over the retained shingle set (`MINHASH_FUNCTIONS` rows).
+/// `MinHash` signature over the retained shingle set (`MINHASH_FUNCTIONS` rows).
 fn compute_minhash(shingles: &[u64]) -> Vec<u64> {
     let mut signature = vec![u64::MAX; MINHASH_FUNCTIONS];
     if shingles.is_empty() {
@@ -3967,6 +3975,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // reason: one ranking fixture table exercises every bucket.
     fn inline_ranking_includes_actionable_near_before_non_actionable_exact() {
         let prod = vec![
             engine_location("src/a.py", ROLE_PRODUCTION),
@@ -3979,14 +3988,9 @@ mod tests {
         let exact_prod =
             engine_cluster_fixture("c-exact-prod", "exact", true, 10_000, prod.clone());
         let near_low = engine_cluster_fixture("c-near-low", "near", true, 6_600, prod.clone());
-        let near_high = engine_cluster_fixture("c-near-high", "near", true, 9_000, prod.clone());
+        let near_high = engine_cluster_fixture("c-near-high", "near", true, 9_000, prod);
         let exact_test = engine_cluster_fixture("c-exact-test", "exact", false, 10_000, test);
-        let retained = vec![
-            exact_test.clone(),
-            near_low.clone(),
-            exact_prod.clone(),
-            near_high.clone(),
-        ];
+        let retained = vec![exact_test, near_low, exact_prod, near_high.clone()];
         let mut reasons = BTreeSet::new();
         let items = project_engine_inline_items(&retained, &mut reasons);
         let ids: Vec<&str> = items.iter().map(|item| item.cluster_id.as_str()).collect();
