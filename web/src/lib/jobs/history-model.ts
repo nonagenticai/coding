@@ -1,10 +1,11 @@
 // Job-history presentation helpers: the optional project/repo/action context a job may carry,
 // filter option lists and links into a project's Actions page (where new runs are created).
 //
-// The service's Job response has no context fields today (see src/domain.rs Job: id, kind,
-// status, cancel_requested, workspace_id, result, error, timings). Every reader here is lenient:
-// nested `context` / `metadata` objects and top-level snake_case or camelCase fields all work, so
-// the history page displays project/repo/action context as soon as the backend returns it.
+// The service echoes `job.context` (`JobContext` in src/domain.rs: project_id, project_name,
+// repo, action_id, workspace_id — each optional, omitted when absent) on job detail, status and
+// list responses. Every reader here is lenient: nested `context` / `metadata` objects and
+// top-level snake_case or camelCase fields all work, and the existing top-level `workspace_id`
+// is used as a fallback when the context omits it.
 
 import { JOB_STATUSES } from '$lib/helpers';
 
@@ -78,6 +79,39 @@ export function jobContextSummary(context: JobContext | null | undefined): strin
 /** The project Actions page — the console's one place to start a new run. */
 export function projectActionsHref(projectId: string): string {
 	return `/projects/${encodeURIComponent(projectId.trim())}/actions`;
+}
+
+export interface JobHistoryFilters {
+	kind: string;
+	status: string;
+	project_id: string;
+	action_id: string;
+}
+
+/** Parse the /jobs URL query into the filters POST /api/jobs/list accepts. */
+export function parseJobHistoryFilters(params: URLSearchParams): JobHistoryFilters {
+	const pick = (name: string) => params.get(name)?.trim() ?? '';
+	return {
+		kind: pick('kind'),
+		status: pick('status'),
+		project_id: pick('project_id'),
+		action_id: pick('action_id'),
+	};
+}
+
+/** The POST /api/jobs/list request body for the current filters and cursor. */
+export function jobListRequestBody(
+	filters: JobHistoryFilters,
+	after = '',
+	limit = 50,
+): Record<string, unknown> {
+	const body: Record<string, unknown> = { limit };
+	if (after) body.after = after;
+	if (filters.kind) body.kind = filters.kind;
+	if (filters.status) body.status = filters.status;
+	if (filters.project_id) body.project_id = filters.project_id;
+	if (filters.action_id) body.action_id = filters.action_id;
+	return body;
 }
 
 /** Kind filter choices: capabilities kinds first, then any kinds seen on jobs and the current filter. */

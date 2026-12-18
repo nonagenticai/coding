@@ -1,11 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../../src/lib/api/errors';
 import type { ActionEntry } from '../../src/lib/actions/catalog';
+import type { ActionFormState, SourceFormState } from '../../src/lib/actions/form';
 import {
+	attachJobContext,
 	buildActionRequest,
+	buildJobContext,
+	jobContextFromProject,
 	runAction,
 	sendBuiltRequest,
 	type BuiltRequest,
+	type JobContextPayload,
 } from '../../src/lib/actions/run';
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -219,5 +224,170 @@ describe('action submission sequencing and destructive confirmation gating', () 
 		if (outcome.status === 'done') {
 			expect(outcome.result).toEqual({ deleted: true });
 		}
+	});
+});
+
+const CONTEXT: JobContextPayload = {
+	project_id: 'p-1',
+	project_name: 'Console',
+	repo: 'nonagenticai/coding',
+	action_id: 'job.test',
+	workspace_id: 'ws-1',
+};
+
+describe('job context on project action submissions', () => {
+	it('attaches context to a POST /api/jobs submission without changing the endpoint', async () => {
+		const { calls } = installFetch((url) => {
+			if (url === '/api/actions/build') return jsonResponse(200, BUILT_JOB);
+			if (url === '/api/jobs') return jsonResponse(202, { id: 'job-8', status: 'queued' });
+			throw new Error(`unexpected url ${url}`);
+		});
+		const outcome = await runAction(
+			entry(),
+			{ source: { kind: 'workspace', id: 'ws-1' } },
+			undefined,
+			CONTEXT,
+		);
+		expect(calls.map((call) => call.url)).toEqual(['/api/actions/build', '/api/jobs']);
+		expect(JSON.parse(String(calls[0]?.init.body))).toEqual({
+			action_id: 'job.test',
+			fields: { source: { kind: 'workspace', id: 'ws-1' } },
+		});
+		expect(JSON.parse(String(calls[1]?.init.body))).toEqual({
+			...(BUILT_JOB.body as Record<string, unknown>),
+			context: CONTEXT,
+		});
+		expect(outcome.status).toBe('done');
+		if (outcome.status === 'done') {
+			expect(outcome.built.path).toBe('/api/jobs');
+			expect(outcome.built.body).toMatchObject({ context: CONTEXT });
+		}
+	});
+
+	it('includes context in the destructive confirmation gate payload', async () => {
+		const builtJob = { ...BUILT_JOB };
+		const { calls } = installFetch((url) => {
+			if (url === '/api/actions/build') return jsonResponse(200, builtJob);
+			if (url === '/api/jobs') return jsonResponse(202, { id: 'job-9', status: 'queued' });
+			throw new Error(`unexpected url ${url}`);
+		});
+		const gate = vi.fn(async (_built: BuiltRequest, _action: ActionEntry) => true);
+		await runAction(entry({ destructive: true }), {}, gate, CONTEXT);
+		expect(gate).toHaveBeenCalledTimes(1);
+		expect(gate.mock.calls[0]?.[0]).toMatchObject({
+			method: 'POST',
+			path: '/api/jobs',
+			body: { context: CONTEXT },
+		});
+		expect(calls.map((call) => call.url)).toEqual(['/api/actions/build', '/api/jobs']);
+	});
+
+	it('never attaches context to non-job targets or endpoints that reject it', async () => {
+		expect(attachJobContext({ target: 'workspace' }, BUILT_JOB, CONTEXT)).toEqual(BUILT_JOB);
+		expect(
+			attachJobContext({ target: 'job' }, { ...BUILT_JOB, path: '/api/contracts/scan' }, CONTEXT),
+		).toEqual({ ...BUILT_JOB, path: '/api/contracts/scan' });
+		expect(
+			attachJobContext({ target: 'job' }, { ...BUILT_JOB, path: '/api/packages/install' }, CONTEXT),
+		).toEqual({ ...BUILT_JOB, path: '/api/packages/install' });
+		expect(attachJobContext({ target: 'job' }, BUILT_JOB, null)).toEqual(BUILT_JOB);
+		expect(attachJobContext({ target: 'job' }, BUILT_JOB, {})).toEqual(BUILT_JOB);
+		// A non-object body is never rewritten.
+		const stringBody: BuiltRequest = { method: 'POST', path: '/api/jobs', body: 'raw' };
+		expect(attachJobContext({ target: 'job' }, stringBody, CONTEXT)).toBe(stringBody);
+
+		const { calls } = installFetch((url) => {
+			if (url === '/api/actions/build') return jsonResponse(200, BUILT_DELETE);
+			if (url === '/api/workspaces/delete') return jsonResponse(200, { deleted: true });
+			throw new Error(`unexpected url ${url}`);
+		});
+		await runAction(
+			entry({
+				id: 'workspace.delete',
+				target: 'workspace',
+				endpoint: { method: 'POST', path: '/api/workspaces/delete' },
+			}),
+			{ id: 'ws-1' },
+			undefined,
+			CONTEXT,
+		);
+		expect(JSON.parse(String(calls[1]?.init.body))).toEqual({ id: 'ws-1' });
+	});
+
+	it('builds bounded context from the project, selected workspace and action', () => {
+		const project = {
+			id: 'p-1',
+			name: 'Console',
+			repos: [
+				{
+					workspace_id: 'ws-1',
+					name: 'web',
+					position: 0,
+					revision: 1,
+					files: 4,
+					bytes: 100,
+					base_kind: 'git',
+					base_repo: 'nonagenticai/coding',
+					base_ref: 'main',
+				},
+			],
+		};
+		const action = {
+			id: 'job.test',
+			target: 'job',
+			fields: [{ name: 'source', title: 'Source', description: '', kind: 'source', required: true }],
+		};
+		const sourceState: SourceFormState = {
+			mode: 'workspace',
+			workspaceId: 'ws-1',
+			uploadId: '',
+			gitUrl: '',
+			gitRef: 'main',
+			inlineFiles: [],
+		};
+		const formState: ActionFormState = { source: sourceState };
+		expect(jobContextFromProject(project, action, formState)).toEqual(CONTEXT);
+
+		// Non-job targets never receive context.
+		expect(jobContextFromProject(project, { ...action, target: 'workspace' }, formState)).toBeNull();
+
+		// Unknown workspace: project and action are kept, repo/workspace are omitted.
+		expect(
+			jobContextFromProject(project, action, { source: { ...sourceState, workspaceId: 'ws-other' } }),
+		).toEqual({
+			project_id: 'p-1',
+			project_name: 'Console',
+			action_id: 'job.test',
+			workspace_id: 'ws-other',
+		});
+
+		// Git source derives owner/repo from the URL; upload leaves the workspace empty.
+		expect(
+			jobContextFromProject(project, action, {
+				source: { ...sourceState, mode: 'git', workspaceId: '', gitUrl: 'https://github.com/acme/demo.git' },
+			}),
+		).toEqual({
+			project_id: 'p-1',
+			project_name: 'Console',
+			repo: 'acme/demo',
+			action_id: 'job.test',
+		});
+		expect(
+			jobContextFromProject(project, action, {
+				source: { ...sourceState, mode: 'upload', workspaceId: '', uploadId: 'up-1' },
+			}),
+		).toEqual({ project_id: 'p-1', project_name: 'Console', action_id: 'job.test' });
+
+		// Values over 200 characters or with control characters are dropped, not sent to fail validation.
+		expect(
+			buildJobContext({
+				projectId: 'p-1',
+				projectName: 'x'.repeat(201),
+				repo: 'acme/\ndemo',
+				actionId: 'job.scan',
+				workspaceId: '   ',
+			}),
+		).toEqual({ project_id: 'p-1', action_id: 'job.scan' });
+		expect(buildJobContext({})).toBeNull();
 	});
 });

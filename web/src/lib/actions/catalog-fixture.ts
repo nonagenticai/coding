@@ -77,6 +77,8 @@ const COVERAGE_FORMATS = [
 ];
 const PACKAGE_MANAGERS = ['cargo', 'uv', 'pip', 'poetry', 'npm', 'pnpm', 'yarn', 'bun'];
 const ECOSYSTEMS = ['rust', 'python', 'javascript'];
+const SYSTEM_MANAGERS = ['apt-get', 'apk', 'dnf', 'yum', 'brew', 'pacman', 'zypper'];
+const SCRIPT_FORMATS = ['shell'];
 const SEVERITIES = ['info', 'low', 'medium', 'high', 'critical'];
 const SECURITY_LEVELS = ['strict', 'standard', 'relaxed'];
 const SCAN_TYPES = ['full', 'quick', 'targeted'];
@@ -2887,39 +2889,86 @@ function contractFields(mode: string): Record<string, unknown>[] {
 }
 
 const contractEntries: Record<string, unknown>[] = [
-	[
-		'check',
-		'API contract check',
-		'Compares Python and TS/JS/Svelte client calls against FastAPI routes, Pydantic models and OpenAPI specs: route path, method, request fields, response fields, query parameters and status codes. Dynamic paths and parse errors are reported honestly, never read as a clean pass. Output schema coding.contracts/1.',
-	],
-	[
-		'dead_surface',
-		'Dead surface scan',
-		'Reconciles declared routes (manifests, OpenAPI specs or FastAPI markers) against Python, frontend and GraphQL-resolver consumers and the provenance-only supergraph. Reports consumed, allowlisted, dead and supergraph-only routes, enforces allowlist reasons and compares a non-mutating ratchet against the committed baseline.',
-	],
-	[
-		'flow',
-		'Data-flow contract check',
-		'Checks declared producer/consumer model edges (contracts/flow.json) for missing fields, dropped required fields and incompatible type annotations. Output schema coding.contracts/1.',
-	],
-	[
-		'graphql',
-		'GraphQL contract check',
-		'Parses GraphQL operation documents (gql tagged templates and .graphql files) and validates them against the SDL schema or federated supergraph: unknown fields and arguments, missing required arguments, variable type positions and parse errors. Output schema coding.contracts/1.',
-	],
-].map(([mode, title, description]) =>
+	...[
+		[
+			'check',
+			'API contract check',
+			'Compares Python and TS/JS/Svelte client calls against FastAPI routes, Pydantic models and OpenAPI specs: route path, method, request fields, response fields, query parameters and status codes. Dynamic paths and parse errors are reported honestly, never read as a clean pass. Output schema coding.contracts/1.',
+		],
+		[
+			'dead_surface',
+			'Dead surface scan',
+			'Reconciles declared routes (manifests, OpenAPI specs or FastAPI markers) against Python, frontend and GraphQL-resolver consumers and the provenance-only supergraph. Reports consumed, allowlisted, dead and supergraph-only routes, enforces allowlist reasons and compares a non-mutating ratchet against the committed baseline.',
+		],
+		[
+			'flow',
+			'Data-flow contract check',
+			'Checks declared producer/consumer model edges (contracts/flow.json) for missing fields, dropped required fields and incompatible type annotations. Output schema coding.contracts/1.',
+		],
+		[
+			'graphql',
+			'GraphQL contract check',
+			'Parses GraphQL operation documents (gql tagged templates and .graphql files) and validates them against the SDL schema or federated supergraph: unknown fields and arguments, missing required arguments, variable type positions and parse errors. Output schema coding.contracts/1.',
+		],
+	].map(([mode, title, description]) =>
+		entry(
+			`contract.${mode}`,
+			'contracts',
+			title!,
+			description!,
+			'job',
+			{ surface: 'job', operation: 'contract' },
+			'/api/jobs',
+			contractFields(mode!),
+			{ requires_source: true },
+		),
+	),
 	entry(
-		`contract.${mode}`,
+		'contract.scan',
 		'contracts',
-		title!,
-		description!,
+		'Contract scan job',
+		'Submit a contract job through POST /api/contracts/scan with the mode, source, paths, timeout and optional idempotency key; returns the queued job id and status. The job result carries the coding.contracts/1 report.',
 		'job',
-		{ surface: 'job', operation: 'contract' },
-		'/api/jobs',
-		contractFields(mode!),
+		routeBinding('/api/contracts/scan'),
+		'/api/contracts/scan',
+		[
+			sourceField(
+				'source',
+				'Source',
+				'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+				{ required: true },
+			),
+			choice(
+				'mode',
+				'Mode',
+				'Which contract family to evaluate: check, dead_surface, flow or graphql.',
+				CONTRACT_MODES,
+				{ required: true },
+			),
+			list(
+				'paths',
+				'Paths',
+				'Relative source paths the contract covers; empty means the whole tree (at most 100).',
+				{ item_kind: 'path', limits: { max_items: 100, max_length: 512 } },
+			),
+			integer('timeout_seconds', 'Timeout (seconds)', 'Job timeout in seconds, 1..=86400.', 1, 86_400, {
+				default: 900,
+			}),
+			jobIdempotency(),
+		],
 		{ requires_source: true },
 	),
-);
+	entry(
+		'contract.capabilities',
+		'contracts',
+		'Contract scan capabilities',
+		'Report the supported contract modes (check, dead_surface, flow, graphql), the coding.contracts/1 output schema and the input expectations of POST /api/contracts/scan.',
+		'workspace',
+		routeBinding('/api/contracts/capabilities'),
+		'/api/contracts/capabilities',
+		[],
+	),
+];
 
 // ── testing: discovery, test jobs, suites, history, selection, parsers (testing.rs) ───────
 
@@ -3885,6 +3934,28 @@ const packageEntries: Record<string, unknown>[] = [
 				'Apt packages',
 				'Explicit apt package names; when present, workspace detection is skipped.',
 			),
+		],
+	),
+	pkgEntry(
+		'packages.system_script',
+		'System deps install script',
+		'Generate a deterministic shell install script for explicit packages or workspace detection with a chosen package manager; nothing is executed.',
+		'workspace',
+		'/api/packages/system/script',
+		[
+			str('workspace_id', 'Workspace', 'Workspace id for detection; required when packages is omitted.', {
+				limits: { max_length: 64 },
+			}),
+			pkgRevision(),
+			list(
+				'packages',
+				'Packages',
+				'Explicit package names for the target manager; when present, workspace detection is skipped.',
+			),
+			choice('manager', 'Manager', 'Target package manager; defaults to apt-get.', SYSTEM_MANAGERS),
+			choice('format', 'Format', 'Script format; only shell is supported.', SCRIPT_FORMATS, {
+				default: 'shell',
+			}),
 		],
 	),
 ];

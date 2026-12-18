@@ -2,20 +2,17 @@ import { requireSession } from '$lib/server/session';
 import { pageUpstream } from '$lib/server/proxy';
 import { apiErrorFrom } from '$lib/api/errors';
 import { parseTrail } from '$lib/helpers';
+import { jobListRequestBody, parseJobHistoryFilters } from '$lib/jobs/history-model';
 import type { Capabilities, Job, JobsListResponse, ProjectListResponse, ProjectMeta } from '$lib/api/types';
 import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ cookies, url }) => {
 	await requireSession(cookies, url);
-	const kind = url.searchParams.get('kind')?.trim() ?? '';
-	const status = url.searchParams.get('status')?.trim() ?? '';
+	const filters = parseJobHistoryFilters(url.searchParams);
 	const after = url.searchParams.get('after')?.trim() ?? '';
 	const trail = parseTrail(url.searchParams.get('trail'));
 
-	const body: Record<string, unknown> = { limit: 50 };
-	if (after) body.after = after;
-	if (kind) body.kind = kind;
-	if (status) body.status = status;
+	const body = jobListRequestBody(filters, after, 50);
 
 	const [capabilities, list, projectsRes] = await Promise.all([
 		pageUpstream<Capabilities>(cookies, url, '/api/capabilities', {}),
@@ -39,7 +36,7 @@ export const load: PageServerLoad = async ({ cookies, url }) => {
 		next,
 		after: after || null,
 		trail,
-		filters: { kind, status },
+		filters,
 		listError: list.ok ? null : apiErrorFrom(list.status, list.data).message,
 		projects,
 		projectsMessage: projectsRes.ok ? null : apiErrorFrom(projectsRes.status, projectsRes.data).message,

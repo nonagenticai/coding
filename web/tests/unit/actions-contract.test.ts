@@ -17,7 +17,10 @@ import {
 } from '../../src/lib/actions/form';
 import {
 	actionSubmitBlocker,
+	attachJobContext,
+	buildJobContext,
 	classifyJobTargetResponse,
+	isJobSubmission,
 	runAction,
 	type BuiltRequest,
 } from '../../src/lib/actions/run';
@@ -321,7 +324,7 @@ function payloadErrors(entry: ActionEntry, fields: Record<string, unknown>): str
 
 describe('every catalog entry builds a valid typed field payload', () => {
 	it('accepts the required fields plus defaults and conforms to every descriptor', () => {
-		expect(actions).toHaveLength(238);
+		expect(actions).toHaveLength(241);
 		for (const entry of actions) {
 			const state = requiredSampleState(entry);
 			const built = buildActionFields(entry, state);
@@ -800,5 +803,77 @@ describe('test case outcomes validate like the Rust RecordCase contract', () => 
 		expect(tooMany.errors.filters).toContain('at most 16 items');
 		const valid = buildActionFields(batch!, { source, filters: ['a'] });
 		expect(valid.valid, valid.reasons.join('; ')).toBe(true);
+	});
+});
+
+const BUILT_JOB_BODY: BuiltRequest = {
+	method: 'POST',
+	path: '/api/jobs',
+	body: { kind: 'test', input: { source: { kind: 'workspace', id: 'ws-1' } }, timeout_seconds: 900 },
+};
+
+describe('job context attachment contract', () => {
+	const context = buildJobContext({
+		projectId: 'p-1',
+		projectName: 'Console',
+		repo: 'nonagenticai/coding',
+		actionId: 'contract.scan',
+		workspaceId: 'ws-1',
+	});
+
+	it('attaches context only to CreateJobRequest job submissions', () => {
+		expect(context).toEqual({
+			project_id: 'p-1',
+			project_name: 'Console',
+			repo: 'nonagenticai/coding',
+			action_id: 'contract.scan',
+			workspace_id: 'ws-1',
+		});
+		const bodies: Record<string, BuiltRequest> = {
+			'contract.scan': {
+				method: 'POST',
+				path: '/api/contracts/scan',
+				body: { mode: 'check' },
+			},
+			'contract.capabilities': {
+				method: 'POST',
+				path: '/api/contracts/capabilities',
+				body: {},
+			},
+			'packages.system_script': {
+				method: 'POST',
+				path: '/api/packages/system/script',
+				body: { format: 'shell' },
+			},
+			'job.test': BUILT_JOB_BODY,
+			'testing.run': {
+				method: 'POST',
+				path: '/api/testing/tests/run',
+				body: { kind: 'test', index: {} },
+			},
+		};
+		for (const [id, built] of Object.entries(bodies)) {
+			const entryAction = actions.find((item) => item.id === id);
+			expect(entryAction, id).toBeDefined();
+			const submitsJob = isJobSubmission(entryAction!, built);
+			const attached = attachJobContext(entryAction!, built, context);
+			// The method and path are never changed by context attachment.
+			expect(attached.method, id).toBe(built.method);
+			expect(attached.path, id).toBe(built.path);
+			if (submitsJob) {
+				expect(attached.body, id).toMatchObject({ context });
+				expect(built.body, id).not.toHaveProperty('context');
+			} else {
+				expect(attached, id).toBe(built);
+				expect(attached.body, id).not.toHaveProperty('context');
+			}
+		}
+		// Every job-target action that only changes the endpoint away from /api/jobs stays untouched.
+		const contractScan = actions.find((item) => item.id === 'contract.scan')!;
+		expect(isJobSubmission(contractScan, bodies['contract.scan']!)).toBe(false);
+		// Non-job targets are never job submissions even on /api/jobs.
+		expect(isJobSubmission({ target: 'workspace' }, { method: 'POST', path: '/api/jobs', body: {} })).toBe(
+			false,
+		);
 	});
 });

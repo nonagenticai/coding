@@ -199,6 +199,18 @@ describe('project Actions page submission', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Submit action' }));
 		await waitFor(() => expect(goto).toHaveBeenCalledWith('/jobs/job-1'));
 		expect(calls.map((call) => call.url)).toEqual(['/api/actions/build', '/api/jobs']);
+		expect(JSON.parse(String(calls[1]?.init.body))).toEqual({
+			kind: 'test',
+			input: { source: { kind: 'workspace', id: 'ws-1' } },
+			timeout_seconds: 900,
+			context: {
+				project_id: 'p-1',
+				project_name: 'Console',
+				repo: 'nonagenticai/coding',
+				action_id: 'job.test',
+				workspace_id: 'ws-1',
+			},
+		});
 	});
 
 	it('gates a destructive action behind confirmation naming action, endpoint and targets', async () => {
@@ -243,6 +255,8 @@ describe('project Actions page submission', () => {
 		expect(calls[1]?.url).toBe('/api/workspaces/delete');
 		expect(calls[1]?.init.method).toBe('POST');
 		expect(JSON.parse(String(calls[1]?.init.body))).toEqual({ id: 'ws-42' });
+		// Non-job targets never attach job context.
+		expect(JSON.parse(String(calls[1]?.init.body))).not.toHaveProperty('context');
 		expect(screen.getByTestId('action-result').textContent).toContain('deleted');
 	});
 

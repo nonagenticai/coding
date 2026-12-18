@@ -767,7 +767,10 @@ export function buildActionFields(entry: ActionEntry, state: ActionFormState): A
 }
 
 /** The workspace id selected as the source for an action, for workspace-scoped path hints. */
-export function selectedWorkspaceId(entry: ActionEntry, state: ActionFormState): string | null {
+export function selectedWorkspaceId(
+	entry: Pick<ActionEntry, 'fields'>,
+	state: ActionFormState,
+): string | null {
 	for (const field of entry.fields) {
 		if (field.kind !== 'source') continue;
 		const raw = state[field.name];

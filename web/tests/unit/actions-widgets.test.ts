@@ -225,8 +225,8 @@ describe('ActionField renders a typed widget for every field kind', () => {
 });
 
 describe('ActionForm renders a typed form for every catalog entry', () => {
-	it('renders the target badge, typed field widgets and submit label for all 238 entries', () => {
-		expect(actions).toHaveLength(238);
+	it('renders the target badge, typed field widgets and submit label for all 241 entries', () => {
+		expect(actions).toHaveLength(241);
 		for (const entry of actions) {
 			const { container } = render(ActionForm, {
 				action: entry,

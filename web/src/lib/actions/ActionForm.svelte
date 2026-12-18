@@ -24,6 +24,7 @@
 		actionSubmitBlocker,
 		classifyJobTargetResponse,
 		describeConfirmation,
+		jobContextFromProject,
 		runAction,
 		type BuiltRequest,
 	} from './run';
@@ -125,6 +126,7 @@
 				action,
 				built.fields,
 				action.destructive ? waitForConfirmation : undefined,
+				jobContextFromProject(project, action, formState),
 			);
 			if (outcome.status === 'cancelled') return;
 			if (outcome.status === 'needs_confirmation') {

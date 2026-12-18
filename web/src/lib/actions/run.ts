@@ -3,12 +3,156 @@
 // BFF client, and assemble the confirmation details shown before sending.
 
 import { apiPost, apiRequest } from '$lib/api/client';
+import type { ProjectMeta, ProjectRepo } from '$lib/api/types';
 import type { ActionEntry } from './catalog';
+import {
+	githubRepoNameFromProjectRepo,
+	isSourceFormState,
+	selectedWorkspaceId,
+	type ActionFormState,
+} from './form';
 
 export interface BuiltRequest {
 	method: string;
 	path: string;
 	body: unknown;
+}
+
+/** Display-only job provenance echoed back by the coding service (`JobContext` in src/domain.rs). */
+export interface JobContextPayload {
+	project_id?: string;
+	project_name?: string;
+	repo?: string;
+	action_id?: string;
+	workspace_id?: string;
+}
+
+/** Longest value the backend accepts in one `JobContext` field (characters). */
+const MAX_JOB_CONTEXT_CHARS = 200;
+
+/**
+ * Endpoints whose request body is a `CreateJobRequest` and therefore accepts the optional
+ * `context` object. Other job-target routes (`/api/contracts/scan`, `/api/packages/*`) deny
+ * unknown body fields, so context is never attached to them.
+ */
+const JOB_SUBMISSION_PATHS: ReadonlySet<string> = new Set([
+	'/api/jobs',
+	'/api/testing/tests/run',
+	'/api/testing/coverage/run',
+	'/api/testing/tests/list',
+]);
+
+/** Whether the built request is a job submission that accepts the `context` field. */
+export function isJobSubmission(action: Pick<ActionEntry, 'target'>, built: BuiltRequest): boolean {
+	return (
+		action.target.trim().toLowerCase() === 'job' &&
+		built.method.toUpperCase() === 'POST' &&
+		JOB_SUBMISSION_PATHS.has(built.path)
+	);
+}
+
+function boundedContextValue(raw: unknown): string | null {
+	if (typeof raw !== 'string') return null;
+	const value = raw.trim();
+	if (value.length === 0) return null;
+	if ([...value].length > MAX_JOB_CONTEXT_CHARS) return null;
+	// Rust rejects control characters outright; drop such a value instead of failing the submit.
+	if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) return null;
+	return value;
+}
+
+export interface JobContextSource {
+	projectId?: string | null;
+	projectName?: string | null;
+	repo?: string | null;
+	actionId?: string | null;
+	workspaceId?: string | null;
+}
+
+/** Build the bounded wire context from whatever fields are known; null when nothing is known. */
+export function buildJobContext(source: JobContextSource): JobContextPayload | null {
+	const context: JobContextPayload = {};
+	const entries: [keyof JobContextPayload, string | null | undefined][] = [
+		['project_id', source.projectId],
+		['project_name', source.projectName],
+		['repo', source.repo],
+		['action_id', source.actionId],
+		['workspace_id', source.workspaceId],
+	];
+	for (const [key, raw] of entries) {
+		const value = boundedContextValue(raw);
+		if (value) context[key] = value;
+	}
+	return Object.keys(context).length > 0 ? context : null;
+}
+
+function stringStateValue(raw: unknown): string | null {
+	if (typeof raw !== 'string') return null;
+	const value = raw.trim();
+	return value.length > 0 ? value : null;
+}
+
+function repoFromGitUrl(raw: string): string | null {
+	const url = raw.trim();
+	if (!url) return null;
+	const match = url.match(/github\.com[/:]([^/\s]+\/[^/\s#?]+?)(?:\.git)?(?:\/|$)/i);
+	if (match?.[1]) return match[1].replace(/\.git$/i, '');
+	const cleaned = url.replace(/\.git$/i, '');
+	return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleaned) ? cleaned : null;
+}
+
+/**
+ * Context for a project Actions submission: project id/name, the selected repo/workspace when
+ * it maps to a project repository or an explicit repository field, and the action id.
+ * Non-job targets never receive context.
+ */
+export function jobContextFromProject(
+	project: (Pick<ProjectMeta, 'id' | 'name'> & { repos?: ProjectRepo[] }) | null | undefined,
+	action: Pick<ActionEntry, 'id' | 'target' | 'fields'>,
+	formState: ActionFormState,
+): JobContextPayload | null {
+	if (!project || action.target.trim().toLowerCase() !== 'job') return null;
+	const workspaceId = selectedWorkspaceId(action, formState) ?? stringStateValue(formState.workspace_id);
+	const repos = Array.isArray(project.repos) ? project.repos : [];
+	const matchedRepo = workspaceId ? repos.find((repo) => repo.workspace_id === workspaceId) : undefined;
+	let repo = stringStateValue(formState.repo);
+	if (!repo && matchedRepo) repo = githubRepoNameFromProjectRepo(matchedRepo);
+	if (!repo) {
+		for (const field of action.fields) {
+			if (field.kind !== 'source') continue;
+			const state = formState[field.name];
+			if (isSourceFormState(state) && state.mode === 'git') {
+				repo = repoFromGitUrl(state.gitUrl);
+				if (repo) break;
+			}
+		}
+	}
+	return buildJobContext({
+		projectId: project.id,
+		projectName: project.name,
+		repo,
+		actionId: action.id,
+		workspaceId,
+	});
+}
+
+/**
+ * Attach the job context to a built job submission. The method and path are never changed, and
+ * non-job targets or endpoints that reject unknown fields are returned untouched.
+ */
+export function attachJobContext(
+	action: Pick<ActionEntry, 'target'>,
+	built: BuiltRequest,
+	context: JobContextPayload | null | undefined,
+): BuiltRequest {
+	if (!context || !isJobSubmission(action, built)) return built;
+	const values = Object.keys(context).length;
+	if (values === 0 || !isRecord(built.body)) return built;
+	const existing = isRecord(built.body.context) ? built.body.context : {};
+	return {
+		...built,
+		body: { ...built.body, context: { ...existing, ...context } },
+	};
 }
 
 export function isBuiltRequest(value: unknown): value is BuiltRequest {
@@ -118,8 +262,9 @@ export async function runAction(
 	action: ActionEntry,
 	fields: Record<string, unknown>,
 	gate?: ConfirmationGate,
+	context?: JobContextPayload | null,
 ): Promise<RunActionResult> {
-	const built = await buildActionRequest(action.id, fields);
+	const built = attachJobContext(action, await buildActionRequest(action.id, fields), context);
 	if (action.destructive) {
 		if (!gate) return { status: 'needs_confirmation', built };
 		const allowed = await gate(built, action);

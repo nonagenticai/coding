@@ -4,7 +4,9 @@ import {
 	extractJobContext,
 	jobContextSummary,
 	jobKindChoices,
+	jobListRequestBody,
 	jobStatusChoices,
+	parseJobHistoryFilters,
 	projectActionsHref,
 } from '../../src/lib/jobs/history-model';
 import { artifactDownloadHref, artifactFileName, jobArtifacts } from '../../src/lib/jobs/history-artifacts';
@@ -70,6 +72,76 @@ describe('job history context', () => {
 			projectId: 'p-m',
 			actionId: 'job.scan',
 		});
+	});
+
+	it('reads the real backend Job.context shape with optional omitted fields', () => {
+		// JobContext serialises snake_case fields and omits absent ones (src/domain.rs).
+		const withContext = extractJobContext({
+			id: 'job-real-1',
+			kind: 'test',
+			status: 'succeeded',
+			cancel_requested: false,
+			workspace_id: 'ws-top',
+			context: {
+				project_id: 'p-1',
+				project_name: 'Console',
+				repo: 'nonagenticai/coding',
+				action_id: 'job.test',
+				workspace_id: 'ws-1',
+			},
+			timings: { queued_at: '2026-12-18T00:00:00Z' },
+		});
+		expect(withContext).toEqual({
+			projectId: 'p-1',
+			projectName: 'Console',
+			repo: 'nonagenticai/coding',
+			actionId: 'job.test',
+			action: null,
+			workspaceId: 'ws-1',
+		});
+		expect(jobContextSummary(withContext)).toBe(
+			'project Console · repo nonagenticai/coding · action job.test · workspace ws-1',
+		);
+		// Context that omits workspace_id falls back to the existing top-level Job field.
+		expect(
+			extractJobContext({
+				id: 'job-real-2',
+				workspace_id: 'ws-top',
+				context: { project_id: 'p-1', action_id: 'job.lint' },
+			}),
+		).toEqual({
+			projectId: 'p-1',
+			projectName: null,
+			repo: null,
+			actionId: 'job.lint',
+			action: null,
+			workspaceId: 'ws-top',
+		});
+		// An empty context object is not context.
+		expect(extractJobContext({ id: 'job-real-3', context: {} })).toBeNull();
+	});
+
+	it('parses project_id/action_id history filters into the list request body', () => {
+		const filters = parseJobHistoryFilters(
+			new URLSearchParams('kind=contract&status=failed&project_id=p-1&action_id=contract.scan'),
+		);
+		expect(filters).toEqual({
+			kind: 'contract',
+			status: 'failed',
+			project_id: 'p-1',
+			action_id: 'contract.scan',
+		});
+		expect(jobListRequestBody(filters, 'cursor-1', 50)).toEqual({
+			limit: 50,
+			after: 'cursor-1',
+			kind: 'contract',
+			status: 'failed',
+			project_id: 'p-1',
+			action_id: 'contract.scan',
+		});
+		const empty = parseJobHistoryFilters(new URLSearchParams(''));
+		expect(empty).toEqual({ kind: '', status: '', project_id: '', action_id: '' });
+		expect(jobListRequestBody(empty, '')).toEqual({ limit: 50 });
 	});
 
 	it('summarises context for table rows and links to project Actions', () => {
