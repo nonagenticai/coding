@@ -599,9 +599,9 @@ const DUPLICATION_CAPS: &[LimitCapability] = &[
     },
     LimitCapability {
         name: "max_shingles",
-        value: 500_000,
+        value: 600_000,
         unit: "shingles",
-        description: "Maximum fingerprint shingles built across the tree.",
+        description: "Maximum fingerprint shingles built across the tree (400,000 symbol + 200,000 block budgets).",
     },
     LimitCapability {
         name: "max_near_candidates",
