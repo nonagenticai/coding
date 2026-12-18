@@ -236,6 +236,7 @@ pub(crate) struct EngineCluster {
     pub(crate) overlap_lines: u64,
     pub(crate) actionable: bool,
     pub(crate) locations_total: usize,
+    pub(crate) locations_omitted: usize,
     pub(crate) locations: Vec<EngineLocation>,
 }
 
@@ -496,15 +497,120 @@ fn kind_summaries(totals: &[KindTotals], denominator: u64) -> Vec<DuplicationKin
         .collect()
 }
 
-/// Project the inline top-N cluster list from the retained full clusters: kind priority
-/// order is preserved, locations are bounded at [`MAX_DUPLICATION_LOCATIONS`] and the omitted
-/// count is recorded per item.
+fn kind_rank_name(kind: &str) -> u8 {
+    match kind {
+        "exact" => 0,
+        "normalized" => 1,
+        "near" => 2,
+        _ => 3,
+    }
+}
+
+/// Inline ranking bucket: cross-file production exact/normalized first, then actionable near,
+/// then test / same-file / non-actionable clusters.
+fn inline_bucket(actionable: bool, kind: &str) -> u8 {
+    if !actionable {
+        2
+    } else if kind == "near" {
+        1
+    } else {
+        0
+    }
+}
+
+fn locations_actionable<'a>(paths: impl Iterator<Item = &'a str>) -> bool {
+    let mut distinct: BTreeSet<&str> = BTreeSet::new();
+    let mut production = false;
+    for path in paths {
+        distinct.insert(path);
+        if path_role(path) == ROLE_PRODUCTION {
+            production = true;
+        }
+    }
+    distinct.len() > 1 && production
+}
+
+fn compare_inline_clusters(left: &DuplicationCluster, right: &DuplicationCluster) -> Ordering {
+    let left_actionable = locations_actionable(left.locations.iter().map(|loc| loc.path.as_str()));
+    let right_actionable =
+        locations_actionable(right.locations.iter().map(|loc| loc.path.as_str()));
+    let left_bucket = inline_bucket(left_actionable, &left.kind);
+    let right_bucket = inline_bucket(right_actionable, &right.kind);
+    left_bucket
+        .cmp(&right_bucket)
+        .then_with(|| {
+            if left_bucket == 1 {
+                right.similarity.cmp(&left.similarity)
+            } else {
+                kind_rank_name(&left.kind).cmp(&kind_rank_name(&right.kind))
+            }
+        })
+        .then_with(|| right.lines.cmp(&left.lines))
+        .then_with(|| right.tokens.cmp(&left.tokens))
+        .then_with(|| right.locations_total.cmp(&left.locations_total))
+        .then_with(|| left.cluster_id.cmp(&right.cluster_id))
+}
+
+fn compare_engine_clusters(left: &EngineCluster, right: &EngineCluster) -> Ordering {
+    let left_bucket = inline_bucket(left.actionable, left.kind);
+    let right_bucket = inline_bucket(right.actionable, right.kind);
+    left_bucket
+        .cmp(&right_bucket)
+        .then_with(|| {
+            if left_bucket == 1 {
+                right.similarity.cmp(&left.similarity)
+            } else {
+                kind_rank_name(left.kind).cmp(&kind_rank_name(right.kind))
+            }
+        })
+        .then_with(|| {
+            right
+                .min_pairwise_similarity_bp
+                .cmp(&left.min_pairwise_similarity_bp)
+        })
+        .then_with(|| right.lines.cmp(&left.lines))
+        .then_with(|| right.tokens.cmp(&left.tokens))
+        .then_with(|| right.locations_total.cmp(&left.locations_total))
+        .then_with(|| left.cluster_id.cmp(&right.cluster_id))
+}
+
+/// Project the inline top-N cluster list from the retained full clusters: cross-file production
+/// exact/normalized first, then actionable near by similarity desc, then test/same-file/
+/// non-actionable; locations are bounded at [`MAX_DUPLICATION_LOCATIONS`] and the omitted count
+/// is recorded per item.
 pub(crate) fn project_inline_items(
     retained: &[DuplicationCluster],
     reasons: &mut BTreeSet<DuplicationTruncationReason>,
 ) -> Vec<DuplicationCluster> {
-    let mut items: Vec<DuplicationCluster> = retained
-        .iter()
+    let mut ranked: Vec<&DuplicationCluster> = retained.iter().collect();
+    ranked.sort_by(|left, right| compare_inline_clusters(left, right));
+    let mut items: Vec<DuplicationCluster> = ranked
+        .into_iter()
+        .take(MAX_DUPLICATION_CLUSTERS)
+        .cloned()
+        .collect();
+    for item in &mut items {
+        if item.locations.len() > MAX_DUPLICATION_LOCATIONS {
+            item.locations.truncate(MAX_DUPLICATION_LOCATIONS);
+            item.locations_omitted = item.locations_total.saturating_sub(item.locations.len());
+            reasons.insert(DuplicationTruncationReason::LocationCap);
+        } else {
+            item.locations_omitted = item.locations_total.saturating_sub(item.locations.len());
+        }
+    }
+    items
+}
+
+/// `/5` variant of [`project_inline_items`] over engine metadata, preserving roles and overlap
+/// fields on each inline item.
+pub(crate) fn project_engine_inline_items(
+    retained: &[EngineCluster],
+    reasons: &mut BTreeSet<DuplicationTruncationReason>,
+) -> Vec<EngineCluster> {
+    let mut ranked: Vec<&EngineCluster> = retained.iter().collect();
+    ranked.sort_by(|left, right| compare_engine_clusters(left, right));
+    let mut items: Vec<EngineCluster> = ranked
+        .into_iter()
         .take(MAX_DUPLICATION_CLUSTERS)
         .cloned()
         .collect();
@@ -541,9 +647,13 @@ impl ShingleBudgets {
     /// Retain as many of `total` shingles as the scope's remaining budget allows; returns
     /// `(retained, dropped)`.
     fn retain(&mut self, scope: UnitScope, total: usize) -> (usize, usize) {
-        let (used, cap) = match scope {
-            UnitScope::Block => (&mut self.block_used, self.block_cap),
-            UnitScope::Symbol | UnitScope::File => (&mut self.symbol_used, self.symbol_cap),
+        let cap = match scope {
+            UnitScope::Block => self.block_cap,
+            UnitScope::Symbol | UnitScope::File => self.symbol_cap,
+        };
+        let used = match scope {
+            UnitScope::Block => &mut self.block_used,
+            UnitScope::Symbol | UnitScope::File => &mut self.symbol_used,
         };
         let remaining = cap.saturating_sub(*used);
         let retained = total.min(remaining);
@@ -1090,6 +1200,7 @@ pub(crate) fn detect_with_options(
             overlap_lines,
             actionable,
             locations_total: locations_len,
+            locations_omitted: 0,
             locations: engine_locations,
         });
     }
@@ -1182,10 +1293,11 @@ fn cluster_overlap_lines(locations: &[EngineLocation]) -> u64 {
     overlap
 }
 
-/// Drop block clusters whose every member span is contained in any symbol/file unit span (all
-/// collected symbol units, not only clustered ones) or in an earlier (higher-priority, larger)
-/// block cluster's spans. Removes sliding-window duplicates and blocks already covered by a
-/// whole-function unit.
+/// Drop block clusters whose every member span is contained in a retained symbol/file cluster
+/// or in an earlier (higher-priority, larger) block cluster's spans. Near block clusters are
+/// additionally pruned when contained in any symbol/file unit span (all collected symbol
+/// units, not only clustered ones). Removes sliding-window duplicates and blocks already
+/// covered by a whole-function unit.
 fn prune_contained_block_clusters(clusters: Vec<Cluster>, units: &[Unit]) -> Vec<Cluster> {
     let member_spans = |cluster: &Cluster| -> Vec<(&str, u32, u32)> {
         cluster
@@ -1206,23 +1318,30 @@ fn prune_contained_block_clusters(clusters: Vec<Cluster>, units: &[Unit]) -> Vec
     };
     let mut kept: Vec<Cluster> = Vec::new();
     let mut blocks: Vec<Cluster> = Vec::new();
-    // Every symbol/file unit span, clustered or not, prunes contained block clusters.
-    let symbol_spans: Vec<(&str, u32, u32)> = units
-        .iter()
-        .filter(|unit| unit.scope != UnitScope::Block)
-        .map(|unit| (unit.path.as_str(), unit.start_line, unit.end_line))
-        .collect();
+    let mut clustered_symbol_spans: Vec<(&str, u32, u32)> = Vec::new();
     for cluster in clusters {
         if cluster.scope == UnitScope::Block {
             blocks.push(cluster);
         } else {
+            clustered_symbol_spans.extend(member_spans(&cluster));
             kept.push(cluster);
         }
     }
+    // Every collected symbol/file unit span (clustered or not) is used to prune near block spans.
+    let all_symbol_spans: Vec<(&str, u32, u32)> = units
+        .iter()
+        .filter(|unit| unit.scope != UnitScope::Block)
+        .map(|unit| (unit.path.as_str(), unit.start_line, unit.end_line))
+        .collect();
     let mut kept_block_spans: Vec<(&str, u32, u32)> = Vec::new();
     for block in blocks {
         let spans = member_spans(&block);
-        if covers(&spans, &symbol_spans) || covers(&spans, &kept_block_spans) {
+        let near_inside_symbol =
+            block.kind == DuplicationKind::Near && covers(&spans, &all_symbol_spans);
+        if near_inside_symbol
+            || covers(&spans, &clustered_symbol_spans)
+            || covers(&spans, &kept_block_spans)
+        {
             continue;
         }
         kept_block_spans.extend(spans);
@@ -1314,7 +1433,9 @@ impl DuplicationKind {
     }
 }
 
-/// Stable cluster fingerprint over kind, language and canonical full member locations.
+/// Stable cluster fingerprint over kind, language, granularity and sorted member identities
+/// `(path, symbol + normalised content fingerprint)` — never line numbers, so a cluster keeps
+/// the same id across line moves.
 fn cluster_fingerprint(
     kind: DuplicationKind,
     language: CodeLanguage,
@@ -1324,17 +1445,25 @@ fn cluster_fingerprint(
     let scope = units
         .get(members.first().copied().unwrap_or(0))
         .map_or("symbol", |unit| unit.scope.name());
+    let mut identities: Vec<(&str, String)> = members
+        .iter()
+        .map(|&index| {
+            let unit = &units[index];
+            let symbol = unit.symbol.as_deref().unwrap_or("");
+            (
+                unit.path.as_str(),
+                format!("{symbol}:{:016x}", unit.normalized_hash),
+            )
+        })
+        .collect();
+    identities.sort();
+    identities.dedup();
     let mut canonical = format!("{}|{}|{}", kind.as_str(), language.name(), scope);
-    for &index in members {
-        let unit = &units[index];
+    for (path, fingerprint) in identities {
         canonical.push('|');
-        canonical.push_str(&unit.path);
+        canonical.push_str(path);
         canonical.push(':');
-        canonical.push_str(&unit.start_line.to_string());
-        canonical.push('-');
-        canonical.push_str(&unit.end_line.to_string());
-        canonical.push(':');
-        canonical.push_str(unit.symbol.as_deref().unwrap_or(""));
+        canonical.push_str(&fingerprint);
     }
     let hash = crate::workspace::sha256_hex(canonical.as_bytes());
     hash.chars().take(16).collect()
@@ -3450,5 +3579,522 @@ mod tests {
                 }
             }
         }
+    }
+
+    const NEAR_LEFT: &str = "def compute(rows):\n    total = 0\n    for row in rows:\n        if row.active:\n            total = total + row.value\n        else:\n            total = total - row.value\n    return total\n";
+    const NEAR_RIGHT: &str = "def compute(rows):\n    total = 0\n    for row in rows:\n        if row.active:\n            total = total * row.value\n        else:\n            total = total - row.value\n    return total\n";
+
+    #[test]
+    fn near_metric_is_sequence_aware_and_records_min_pairwise() {
+        let outcome = detect_with_options(
+            &[input("a.py", NEAR_LEFT), input("b.py", NEAR_RIGHT)],
+            &DetectOptions::default(),
+            false,
+        );
+        assert_eq!(outcome.retained.len(), 1, "{outcome:?}");
+        assert_eq!(outcome.engine_clusters.len(), outcome.retained.len());
+        let cluster = &outcome.engine_clusters[0];
+        assert_eq!(cluster.kind, "near");
+        assert_eq!(cluster.similarity_metric, NEAR_METRIC_ID);
+        assert_eq!(cluster.min_pairwise_similarity_bp, cluster.similarity);
+        assert!(
+            cluster.similarity >= NEAR_THRESHOLD_BP,
+            "{}",
+            cluster.similarity
+        );
+        assert_eq!(outcome.near_metric, NEAR_METRIC_ID);
+        assert!(!outcome.min_similarity_bp_lowered);
+        assert!(!DetectOptions::default().min_similarity_bp_lowered());
+
+        let lowered = DetectOptions {
+            min_similarity_bp: 5_000,
+            ..DetectOptions::default()
+        };
+        assert!(lowered.min_similarity_bp_lowered());
+        let lowered_outcome = detect_with_options(
+            &[input("a.py", NEAR_LEFT), input("b.py", NEAR_RIGHT)],
+            &lowered,
+            false,
+        );
+        assert!(lowered_outcome.min_similarity_bp_lowered);
+        assert_eq!(lowered_outcome.retained.len(), 1);
+
+        // Reordered statements keep the token bag but destroy the ordered shingle n-grams.
+        let reordered_left = "def alpha(flag):\n    if flag:\n        return 1\n    while flag:\n        flag = False\n    return 0\n";
+        let reordered_right = "def alpha(flag):\n    while flag:\n        flag = False\n    if flag:\n        return 1\n    return 0\n";
+        let reordered = detect_with_options(
+            &[
+                input("a.py", reordered_left),
+                input("b.py", reordered_right),
+            ],
+            &DetectOptions::default(),
+            false,
+        );
+        assert_eq!(reordered.clusters, 0, "{reordered:?}");
+    }
+
+    #[test]
+    fn lsh_candidates_find_a_near_pair_among_many_units() {
+        let mut files = vec![
+            input("src/near_a.py", NEAR_LEFT),
+            input("src/near_b.py", NEAR_RIGHT),
+        ];
+        for index in 0..40 {
+            let body = format!(
+                "def filler_{index}(items):\n    result = []\n    for item in items:\n        if item > {index}:\n            result.append(item)\n        else:\n            result.append(item - {index})\n    return result\n"
+            );
+            files.push(input(&format!("src/filler_{index}.py"), &body));
+        }
+        let outcome = detect_with_options(&files, &DetectOptions::default(), false);
+        let found = outcome.retained.iter().any(|cluster| {
+            cluster.kind == "near"
+                && cluster
+                    .locations
+                    .iter()
+                    .any(|location| location.path == "src/near_a.py")
+                && cluster
+                    .locations
+                    .iter()
+                    .any(|location| location.path == "src/near_b.py")
+        });
+        assert!(found, "{outcome:?}");
+    }
+
+    #[test]
+    fn engine_clusters_expose_roles_same_file_overlap_and_actionable() {
+        let dup = "def add(a, b):\n    total = a + b\n    return total\n";
+        let same_file_source = format!("{dup}\n{dup}");
+        let same_file = detect_with_options(
+            &[input("src/a.py", &same_file_source)],
+            &DetectOptions::default(),
+            false,
+        );
+        assert_eq!(same_file.engine_clusters.len(), 1, "{same_file:?}");
+        let cluster = &same_file.engine_clusters[0];
+        assert_eq!(cluster.kind, "exact");
+        assert!(cluster.same_file);
+        assert!(!cluster.actionable);
+        assert_eq!(cluster.overlap_lines, 0);
+        assert!(
+            cluster
+                .locations
+                .iter()
+                .all(|location| location.role == ROLE_PRODUCTION)
+        );
+
+        let across = detect_with_options(
+            &[input("src/a.py", dup), input("tests/test_a.py", dup)],
+            &DetectOptions::default(),
+            false,
+        );
+        assert_eq!(across.engine_clusters.len(), 1, "{across:?}");
+        let cluster = &across.engine_clusters[0];
+        assert!(!cluster.same_file);
+        assert!(cluster.actionable);
+        assert_eq!(cluster.overlap_lines, 0);
+        let roles: Vec<&str> = cluster
+            .locations
+            .iter()
+            .map(|location| location.role)
+            .collect();
+        assert!(
+            roles.contains(&ROLE_PRODUCTION) && roles.contains(&ROLE_TEST),
+            "{roles:?}"
+        );
+
+        assert_eq!(
+            cluster_overlap_lines(&[
+                EngineLocation {
+                    path: "a.py".to_owned(),
+                    start_line: 1,
+                    end_line: 5,
+                    symbol: None,
+                    role: ROLE_PRODUCTION,
+                },
+                EngineLocation {
+                    path: "a.py".to_owned(),
+                    start_line: 3,
+                    end_line: 8,
+                    symbol: None,
+                    role: ROLE_PRODUCTION,
+                },
+            ]),
+            3
+        );
+        assert_eq!(path_role("src/lib.rs"), ROLE_PRODUCTION);
+        assert_eq!(path_role("tests/test_x.py"), ROLE_TEST);
+        assert_eq!(path_role("web/app.spec.ts"), ROLE_TEST);
+        assert_eq!(path_role("src/generated/x.py"), ROLE_GENERATED);
+    }
+
+    #[test]
+    fn per_file_seed_accounting_and_sampling_are_consistent() {
+        let dup = "def add(a, b):\n    total = a + b\n    return total\n";
+        let files = vec![input("a.py", dup), input("b.py", dup)];
+        let outcome = detect_with_options(&files, &DetectOptions::default(), false);
+        assert!(outcome.sampling.exhaustive);
+        assert_eq!(
+            outcome.sampling.seeds_total, 2,
+            "unused fallbacks are not counted as seeds"
+        );
+        assert_eq!(outcome.sampling.seeds_attempted, 2);
+        assert_eq!(outcome.sampling.seeds_unattempted, 0);
+        assert_eq!(outcome.units.seeds_attempted, 2);
+        assert_eq!(outcome.units.per_file.len(), 2);
+        assert!(
+            outcome
+                .units
+                .per_file
+                .iter()
+                .all(|entry| entry.seeds_total == 1
+                    && entry.seeds_attempted == 1
+                    && entry.seeds_omitted == 0),
+            "{:?}",
+            outcome.units.per_file
+        );
+        assert_eq!(outcome.engine_clusters.len(), outcome.retained.len());
+
+        // A script with no symbols uses its whole-file fallback seed.
+        let script = "value = 1\nother = value + 2\nresult = other * 3\n";
+        let scripts = vec![input("s1.py", script), input("s2.py", script)];
+        let outcome = detect_with_options(&scripts, &DetectOptions::default(), false);
+        assert_eq!(outcome.sampling.seeds_total, 2);
+        assert_eq!(outcome.sampling.seeds_attempted, 2);
+        assert_eq!(outcome.clusters, 1, "{outcome:?}");
+        assert_eq!(outcome.retained[0].granularity, "file");
+        assert!(
+            outcome
+                .units
+                .per_file
+                .iter()
+                .all(|entry| entry.seeds_total == 1 && entry.seeds_attempted == 1)
+        );
+    }
+
+    #[test]
+    fn shingle_budgets_are_separate_and_partial_retention_keeps_units() {
+        let source = "def long_function(items):\n    total = 0\n    for item in items:\n        if item > 0:\n            total = total + item\n        else:\n            total = total - item\n    return total\n";
+        let seed = Seed {
+            start_line: 1,
+            end_line: 8,
+            symbol: Some("long_function".to_owned()),
+            scope: UnitScope::Symbol,
+        };
+        let lines: Vec<&str> = source.lines().collect();
+        let mut reasons = BTreeSet::new();
+        let mut counters = EngineCounters::default();
+        let mut budgets = ShingleBudgets::new();
+        let full = build_unit(
+            "a.py",
+            &lines,
+            CodeLanguage::Python,
+            &seed,
+            &DetectOptions::default(),
+            &mut reasons,
+            &mut counters,
+            &mut budgets,
+        )
+        .expect("unit");
+        assert!(full.shingles.len() > 3, "{}", full.shingles.len());
+
+        let mut budgets = ShingleBudgets {
+            symbol_used: MAX_SYMBOL_SHINGLES - 3,
+            symbol_cap: MAX_SYMBOL_SHINGLES,
+            block_used: 0,
+            block_cap: MAX_BLOCK_SHINGLES,
+        };
+        let mut reasons = BTreeSet::new();
+        let mut counters = EngineCounters::default();
+        let partial = build_unit(
+            "a.py",
+            &lines,
+            CodeLanguage::Python,
+            &seed,
+            &DetectOptions::default(),
+            &mut reasons,
+            &mut counters,
+            &mut budgets,
+        )
+        .expect("partial unit");
+        assert_eq!(partial.shingles.len(), 3);
+        assert_eq!(
+            partial.shingles_truncated,
+            u64::try_from(full.shingles.len() - 3).unwrap_or(u64::MAX)
+        );
+        assert!(reasons.contains(&DuplicationTruncationReason::ShingleCap));
+        assert_eq!(counters.shingles_dropped, partial.shingles_truncated);
+        assert_eq!(partial.minhash.len(), MINHASH_FUNCTIONS);
+        // The block budget is independent of the exhausted symbol budget.
+        assert_eq!(budgets.retain(UnitScope::Block, 5), (5, 0));
+
+        let mut fresh = ShingleBudgets::new();
+        assert_eq!(
+            fresh.retain(UnitScope::Symbol, MAX_SYMBOL_SHINGLES + 5),
+            (MAX_SYMBOL_SHINGLES, 5)
+        );
+        assert_eq!(fresh.retain(UnitScope::Block, 10), (10, 0));
+    }
+
+    #[test]
+    fn seed_priority_prefers_production_then_larger_spans() {
+        let big_prod = Seed {
+            start_line: 1,
+            end_line: 50,
+            symbol: Some("big".to_owned()),
+            scope: UnitScope::Symbol,
+        };
+        let small_prod = Seed {
+            start_line: 1,
+            end_line: 10,
+            symbol: Some("small".to_owned()),
+            scope: UnitScope::Symbol,
+        };
+        let big_test = Seed {
+            start_line: 1,
+            end_line: 100,
+            symbol: Some("test".to_owned()),
+            scope: UnitScope::Symbol,
+        };
+        assert_eq!(
+            compare_seed_priority("src/a.py", &big_prod, "tests/a.py", &big_test),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_seed_priority("src/a.py", &big_prod, "src/a.py", &small_prod),
+            Ordering::Less
+        );
+        let seeds = vec![small_prod, big_prod];
+        assert_eq!(ordered_seed_indices(&seeds), vec![1, 0]);
+    }
+
+    #[test]
+    fn cluster_id_is_stable_across_line_moves() {
+        let source = "def add(a, b):\n    total = a + b\n    return total\n";
+        let moved = format!("\n\n\n{source}");
+        let base = detect_with_options(
+            &[input("a.py", source), input("b.py", source)],
+            &DetectOptions::default(),
+            false,
+        );
+        let shifted = detect_with_options(
+            &[input("a.py", &moved), input("b.py", source)],
+            &DetectOptions::default(),
+            false,
+        );
+        assert_eq!(base.retained.len(), 1, "{base:?}");
+        assert_eq!(shifted.retained.len(), 1, "{shifted:?}");
+        assert_eq!(base.retained[0].cluster_id, shifted.retained[0].cluster_id);
+        assert_ne!(
+            base.retained[0].locations[0].start_line,
+            shifted.retained[0].locations[0].start_line
+        );
+    }
+
+    fn engine_cluster_fixture(
+        id: &str,
+        kind: &'static str,
+        actionable: bool,
+        similarity: u16,
+        locations: Vec<EngineLocation>,
+    ) -> EngineCluster {
+        let locations_total = locations.len();
+        EngineCluster {
+            cluster_id: id.to_owned(),
+            kind,
+            language: "Python",
+            tokens: 10,
+            lines: 5,
+            similarity,
+            similarity_metric: if kind == "near" {
+                NEAR_METRIC_ID
+            } else {
+                "content_identity"
+            },
+            min_pairwise_similarity_bp: similarity,
+            granularity: "symbol",
+            same_file: !actionable,
+            overlap_lines: 0,
+            actionable,
+            locations_total,
+            locations_omitted: 0,
+            locations,
+        }
+    }
+
+    fn report_cluster_fixture(
+        id: &str,
+        kind: &str,
+        similarity: u16,
+        locations: Vec<DuplicationLocation>,
+    ) -> DuplicationCluster {
+        let locations_total = locations.len();
+        DuplicationCluster {
+            cluster_id: id.to_owned(),
+            kind: kind.to_owned(),
+            language: "Python".to_owned(),
+            tokens: 10,
+            lines: 5,
+            similarity,
+            similarity_metric: if kind == "near" {
+                NEAR_METRIC_ID.to_owned()
+            } else {
+                "content_identity".to_owned()
+            },
+            granularity: "symbol".to_owned(),
+            locations_total,
+            locations_omitted: 0,
+            locations,
+        }
+    }
+
+    fn engine_location(path: &str, role: &'static str) -> EngineLocation {
+        EngineLocation {
+            path: path.to_owned(),
+            start_line: 1,
+            end_line: 5,
+            symbol: Some("f".to_owned()),
+            role,
+        }
+    }
+
+    fn report_location(path: &str) -> DuplicationLocation {
+        DuplicationLocation {
+            path: path.to_owned(),
+            start_line: 1,
+            end_line: 5,
+            symbol: Some("f".to_owned()),
+        }
+    }
+
+    #[test]
+    fn inline_ranking_includes_actionable_near_before_non_actionable_exact() {
+        let prod = vec![
+            engine_location("src/a.py", ROLE_PRODUCTION),
+            engine_location("src/b.py", ROLE_PRODUCTION),
+        ];
+        let test = vec![
+            engine_location("tests/test_a.py", ROLE_TEST),
+            engine_location("tests/test_b.py", ROLE_TEST),
+        ];
+        let exact_prod =
+            engine_cluster_fixture("c-exact-prod", "exact", true, 10_000, prod.clone());
+        let near_low = engine_cluster_fixture("c-near-low", "near", true, 6_600, prod.clone());
+        let near_high = engine_cluster_fixture("c-near-high", "near", true, 9_000, prod.clone());
+        let exact_test = engine_cluster_fixture("c-exact-test", "exact", false, 10_000, test);
+        let retained = vec![
+            exact_test.clone(),
+            near_low.clone(),
+            exact_prod.clone(),
+            near_high.clone(),
+        ];
+        let mut reasons = BTreeSet::new();
+        let items = project_engine_inline_items(&retained, &mut reasons);
+        let ids: Vec<&str> = items.iter().map(|item| item.cluster_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["c-exact-prod", "c-near-high", "c-near-low", "c-exact-test"]
+        );
+        assert!(reasons.is_empty());
+
+        // Actionable near outranks 30 non-actionable exact clusters for the top-30 inline list.
+        let mut many: Vec<EngineCluster> = (0..30)
+            .map(|index| {
+                engine_cluster_fixture(
+                    &format!("c-nonactionable-{index}"),
+                    "exact",
+                    false,
+                    10_000,
+                    vec![
+                        engine_location("tests/test_a.py", ROLE_TEST),
+                        engine_location("tests/test_b.py", ROLE_TEST),
+                    ],
+                )
+            })
+            .collect();
+        many.push(near_high);
+        let items = project_engine_inline_items(&many, &mut reasons);
+        assert_eq!(items.len(), MAX_DUPLICATION_CLUSTERS);
+        assert_eq!(items[0].cluster_id, "c-near-high");
+
+        // The legacy projection ranks DuplicationCluster values the same way.
+        let report = vec![
+            report_cluster_fixture(
+                "r-exact-test",
+                "exact",
+                10_000,
+                vec![
+                    report_location("tests/test_a.py"),
+                    report_location("tests/test_b.py"),
+                ],
+            ),
+            report_cluster_fixture(
+                "r-near-prod",
+                "near",
+                8_000,
+                vec![report_location("src/a.py"), report_location("src/b.py")],
+            ),
+            report_cluster_fixture(
+                "r-exact-prod",
+                "exact",
+                10_000,
+                vec![report_location("src/a.py"), report_location("src/b.py")],
+            ),
+        ];
+        let mut reasons = BTreeSet::new();
+        let items = project_inline_items(&report, &mut reasons);
+        let ids: Vec<&str> = items.iter().map(|item| item.cluster_id.as_str()).collect();
+        assert_eq!(ids, vec!["r-exact-prod", "r-near-prod", "r-exact-test"]);
+    }
+
+    fn test_unit(
+        scope: UnitScope,
+        path: &str,
+        start_line: u32,
+        end_line: u32,
+        symbol: &str,
+    ) -> Unit {
+        Unit {
+            scope,
+            path: path.to_owned(),
+            start_line,
+            end_line,
+            symbol: Some(symbol.to_owned()),
+            language: CodeLanguage::Python,
+            lines: end_line.saturating_sub(start_line).saturating_add(1),
+            tokens: 20,
+            exact_hash: 1,
+            normalized_hash: 1,
+            shingles: vec![1, 2],
+            index_keys: Vec::new(),
+            minhash: vec![0; MINHASH_FUNCTIONS],
+            shingles_truncated: 0,
+        }
+    }
+
+    #[test]
+    fn near_block_spans_inside_any_symbol_unit_are_pruned() {
+        let units = vec![
+            test_unit(UnitScope::Symbol, "a.py", 1, 20, "f"),
+            test_unit(UnitScope::Symbol, "b.py", 1, 20, "g"),
+            test_unit(UnitScope::Block, "a.py", 5, 10, "f"),
+            test_unit(UnitScope::Block, "b.py", 5, 10, "g"),
+        ];
+        let cluster = |kind: DuplicationKind| Cluster {
+            kind,
+            scope: UnitScope::Block,
+            language: CodeLanguage::Python,
+            tokens: 20,
+            lines: 6,
+            similarity: 7_000,
+            min_pairwise_similarity_bp: 7_000,
+            members: vec![2, 3],
+        };
+        let near = prune_contained_block_clusters(vec![cluster(DuplicationKind::Near)], &units);
+        assert!(
+            near.is_empty(),
+            "near block inside unclustered symbol span: {near:?}"
+        );
+        let exact = prune_contained_block_clusters(vec![cluster(DuplicationKind::Exact)], &units);
+        assert_eq!(exact.len(), 1, "exact block clone is kept: {exact:?}");
     }
 }
