@@ -524,7 +524,7 @@ fn kind_rank_name(kind: &str) -> u8 {
 /// then test / same-file / non-actionable clusters.
 fn inline_bucket(actionable: bool, kind: &str) -> u8 {
     if actionable {
-        u8::from(kind != "near")
+        u8::from(kind == "near")
     } else {
         2
     }
