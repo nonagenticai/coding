@@ -8,13 +8,17 @@
 	import { workspaceRevisionDiff, workspaceRevisions } from './files-api';
 	import FilesDiff from './files-diff.svelte';
 	import {
+		MAX_REVISION_LIST_PAGES,
+		REVISION_PAGE_LIMIT,
 		buildRevisionDiffRequest,
 		buildRevisionsRequest,
 		defaultRevisionPair,
 		describeRevisionDiffError,
+		latestRevisionsAfter,
 		splitPathList,
 		type RevisionDiffResponse,
 		type WorkspaceRevision,
+		type WorkspaceRevisionsPage,
 	} from './files-model';
 
 	let {
@@ -90,7 +94,7 @@
 				compareToken += 1;
 			}
 			if (id && !edited && current !== null) {
-				const pair = defaultRevisionPair(revisions, current);
+				const pair = defaultRevisionPair(revisions, current, { truncated: revisionsTruncated });
 				fromInput = String(pair.from);
 				toInput = String(pair.to);
 			}
@@ -99,9 +103,47 @@
 
 	function applyDefaults(id: string, current: number | null) {
 		if (workspaceId !== id || edited || current === null) return;
-		const pair = defaultRevisionPair(revisions, current);
+		const pair = defaultRevisionPair(revisions, current, { truncated: revisionsTruncated });
 		fromInput = String(pair.from);
 		toInput = String(pair.to);
+	}
+
+	/**
+	 * Load the newest revisions the service can return within a bounded number of pages. The
+	 * revisions route lists ascending, so the first request anchors just below `current` (when
+	 * known) and any `next` cursor is followed from there; without a current revision it follows
+	 * `next` from the base. A cap that is still followed by `next` is reported as truncated.
+	 */
+	async function loadRevisionPages(
+		id: string,
+		current: number | null,
+	): Promise<{ revisions: WorkspaceRevision[]; truncated: boolean; requested: number }> {
+		const byRevision = new Map<number, WorkspaceRevision>();
+		let after = latestRevisionsAfter(current, REVISION_PAGE_LIMIT);
+		let pages = 0;
+		let truncated = false;
+		for (let page = 0; page < MAX_REVISION_LIST_PAGES; page += 1) {
+			const opts: { limit: number; after?: number } = { limit: REVISION_PAGE_LIMIT };
+			if (after !== undefined) opts.after = after;
+			const response: WorkspaceRevisionsPage = await workspaceRevisions(buildRevisionsRequest(id, opts));
+			pages += 1;
+			if (Array.isArray(response.revisions)) {
+				for (const entry of response.revisions) byRevision.set(entry.revision, entry);
+			}
+			const next = typeof response.next === 'number' ? response.next : null;
+			if (next === null) break;
+			if (after !== undefined && next <= after) {
+				truncated = true;
+				break;
+			}
+			if (page === MAX_REVISION_LIST_PAGES - 1) {
+				truncated = true;
+				break;
+			}
+			after = next;
+		}
+		const loaded = [...byRevision.values()].sort((left, right) => left.revision - right.revision);
+		return { revisions: loaded, truncated, requested: pages };
 	}
 
 	async function loadRevisions(id: string, current: number | null) {
@@ -109,12 +151,15 @@
 		revisionsLoading = true;
 		revisionsNotice = null;
 		try {
-			const page = await workspaceRevisions(buildRevisionsRequest(id, { limit: 200 }));
+			const result = await loadRevisionPages(id, current);
 			if (token !== revisionsToken || workspaceId !== id) return;
-			revisions = Array.isArray(page.revisions) ? page.revisions : [];
-			revisionsTruncated = page.next !== undefined && page.next !== null;
+			revisions = result.revisions;
+			revisionsTruncated = result.truncated;
 			if (revisionsTruncated) {
-				revisionsNotice = `The first 200 revisions are listed; type a larger revision number directly to compare it.`;
+				const pair = defaultRevisionPair(revisions, current, { truncated: true });
+				revisionsNotice =
+					`Revision history was not fully loaded after ${result.requested} page${result.requested === 1 ? '' : 's'} of the oldest-first list (cap ${MAX_REVISION_LIST_PAGES} pages); newer revisions may be missing from the list. ` +
+					`The default comparison uses r${pair.from} → r${pair.to}; type any revision number directly to compare it.`;
 			}
 			applyDefaults(id, current);
 		} catch (err) {

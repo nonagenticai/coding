@@ -40,6 +40,7 @@ import {
 	findBlockingFileAncestor,
 	isProbablyBinary,
 	joinTextLines,
+	latestRevisionsAfter,
 	lineRangeSegment,
 	parseNonNegativeInt,
 	pathKind,
@@ -703,6 +704,23 @@ describe('revision comparison, blob and directory op support', () => {
 		expect(defaultRevisionPair(revisions, 0)).toEqual({ from: 0, to: 0 });
 		expect(defaultRevisionPair(revisions, null)).toEqual({ from: 2, to: 5 });
 		expect(defaultRevisionPair([], 0)).toEqual({ from: 0, to: 0 });
+	});
+
+	it('anchors the revision tail window and avoids a stale predecessor when truncated', () => {
+		expect(latestRevisionsAfter(450, 200)).toBe(250);
+		expect(latestRevisionsAfter(200, 200)).toBeUndefined();
+		expect(latestRevisionsAfter(5, 200)).toBeUndefined();
+		expect(latestRevisionsAfter(null, 200)).toBeUndefined();
+		expect(latestRevisionsAfter(-1, 200)).toBeUndefined();
+
+		const oldestSlice = Array.from({ length: 200 }, (_, index) => rev(index));
+		// Truncated list stops at r199 while the workspace is at r450: compare r449 -> r450, not r199 -> r450.
+		expect(defaultRevisionPair(oldestSlice, 450, { truncated: true })).toEqual({ from: 449, to: 450 });
+		expect(defaultRevisionPair(oldestSlice, 450)).toEqual({ from: 199, to: 450 });
+		expect(defaultRevisionPair([rev(0), rev(1), rev(2)], 5, { truncated: true })).toEqual({
+			from: 4,
+			to: 5,
+		});
 	});
 
 	it('builds blob requests and validates path, offset and chunk length', () => {

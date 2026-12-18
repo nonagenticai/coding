@@ -478,16 +478,43 @@ export interface RevisionPair {
 	to: number;
 }
 
-/** Default comparison pair: the revision before `currentRevision` (or 0) against current. */
+/** Page size and hard page cap when loading a workspace's revision history (oldest-first API). */
+export const REVISION_PAGE_LIMIT = 200;
+export const MAX_REVISION_LIST_PAGES = 10;
+
+/**
+ * First `after` cursor for the tail window ending at `currentRevision`. The service lists
+ * revisions ascending (strictly greater than `after`), so anchoring near the current revision
+ * fetches the latest page directly instead of the oldest one.
+ */
+export function latestRevisionsAfter(
+	currentRevision: number | null,
+	limit = REVISION_PAGE_LIMIT,
+): number | undefined {
+	if (currentRevision === null || !Number.isSafeInteger(currentRevision) || currentRevision < 0) {
+		return undefined;
+	}
+	if (currentRevision <= limit) return undefined;
+	return currentRevision - limit;
+}
+
+/**
+ * Default comparison pair: the revision before `currentRevision` (or 0) against current. When the
+ * loaded revision list was truncated before the newest revisions, the listed predecessor can be
+ * far below `to` (for example 199 when the workspace is at 450); the real previous revision is
+ * `to - 1` (recorded revisions are contiguous), so compare that instead of skipping the gap.
+ */
 export function defaultRevisionPair(
 	revisions: readonly WorkspaceRevision[],
 	currentRevision: number | null,
+	opts: { truncated?: boolean } = {},
 ): RevisionPair {
 	const sorted = revisions.map((entry) => entry.revision).sort((a, b) => a - b);
 	const to =
 		currentRevision !== null && currentRevision >= 0 ? currentRevision : (sorted[sorted.length - 1] ?? 0);
 	const lower = sorted.filter((revision) => revision < to);
-	const from = lower.length > 0 ? (lower[lower.length - 1] ?? 0) : 0;
+	let from = lower.length > 0 ? (lower[lower.length - 1] ?? 0) : 0;
+	if (opts.truncated && to > 0 && from < to - 1) from = to - 1;
 	return { from, to };
 }
 

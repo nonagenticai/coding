@@ -18,6 +18,16 @@ export interface ProjectInsightsData {
 	rows: RepoInsights[];
 }
 
+/** Honesty metadata for the contract job scan: cap state and workspace-less contract jobs. */
+export interface ContractScanInfo {
+	truncated: boolean;
+	pages: number;
+	scanned: number;
+	max_pages: number;
+	unattached: ContractJobView[];
+	unattached_total: number;
+}
+
 export interface RepoInsights {
 	repo: string;
 	workspace_id: string;
@@ -39,6 +49,8 @@ export interface RepoInsights {
 		dependencies: InsightResult<DependencyReportData>;
 	};
 	contracts: InsightResult<ContractJobView[]>;
+	/** Loader-provided scan metadata shared by every row; absent in hand-built fixtures. */
+	contractsInfo?: ContractScanInfo;
 	testing: {
 		discover: InsightResult<DiscoverData>;
 		metrics: InsightResult<TestingMetricsData>;

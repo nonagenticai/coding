@@ -28,7 +28,7 @@ beforeEach(() => {
 });
 
 async function settle() {
-	for (let i = 0; i < 6; i += 1) {
+	for (let i = 0; i < 40; i += 1) {
 		await Promise.resolve();
 		await tick();
 	}
@@ -147,6 +147,107 @@ describe('FilesRevisionDiff component', () => {
 		expect(document.body.textContent ?? '').toContain('Revision not found');
 		expect(document.body.textContent ?? '').toContain('revision 0');
 		expect(screen.queryByTestId('files-revision-diff')).toBeNull();
+	});
+
+	it('fetches the latest revisions (tail window) when a workspace has more than 200 revisions', async () => {
+		const recent: WorkspaceRevision[] = Array.from({ length: 200 }, (_, index) => ({
+			revision: 251 + index,
+			cause: 'apply',
+			files: 1,
+			bytes: 10,
+			created_at: '2026-12-01T00:01:00Z',
+		}));
+		api.workspaceRevisions.mockImplementation(
+			async (request: { id: string; limit?: number; after?: number }) => {
+				expect(request).toEqual({ id: 'ws-1', limit: 200, after: 250 });
+				return { revisions: recent };
+			},
+		);
+		render(FilesRevisionDiff, { workspaceId: 'ws-1', currentRevision: 450, refreshKey: 450 });
+		await settle();
+
+		const from = screen.getByLabelText('From revision (base side)') as HTMLInputElement;
+		const to = screen.getByLabelText('To revision (head side)') as HTMLInputElement;
+		expect(api.workspaceRevisions).toHaveBeenCalledTimes(1);
+		expect(from.value).toBe('449');
+		expect(to.value).toBe('450');
+		expect(document.body.textContent ?? '').not.toContain('not fully loaded');
+	});
+
+	it('follows the next cursor from the tail window until the newest revision is read', async () => {
+		const firstPage: WorkspaceRevision[] = Array.from({ length: 199 }, (_, index) => ({
+			revision: 251 + index,
+			cause: 'apply',
+			files: 1,
+			bytes: 10,
+			created_at: '2026-12-01T00:01:00Z',
+		}));
+		const last = {
+			revision: 450,
+			label: 'latest',
+			cause: 'apply',
+			files: 1,
+			bytes: 10,
+			created_at: '2026-12-01T00:02:00Z',
+		};
+		api.workspaceRevisions
+			.mockResolvedValueOnce({ revisions: firstPage, next: 449 })
+			.mockResolvedValueOnce({ revisions: [last] });
+		render(FilesRevisionDiff, { workspaceId: 'ws-1', currentRevision: 450, refreshKey: 450 });
+		await settle();
+
+		expect(api.workspaceRevisions).toHaveBeenNthCalledWith(1, { id: 'ws-1', limit: 200, after: 250 });
+		expect(api.workspaceRevisions).toHaveBeenNthCalledWith(2, { id: 'ws-1', limit: 200, after: 449 });
+		const from = screen.getByLabelText('From revision (base side)') as HTMLInputElement;
+		const to = screen.getByLabelText('To revision (head side)') as HTMLInputElement;
+		expect(from.value).toBe('449');
+		expect(to.value).toBe('450');
+		expect(document.body.textContent ?? '').toContain('latest');
+	});
+
+	it('reports a truncated history and compares to-1 against to instead of a stale listed revision', async () => {
+		const oldest: WorkspaceRevision[] = Array.from({ length: 200 }, (_, index) => ({
+			revision: index,
+			cause: 'base',
+			files: 1,
+			bytes: 10,
+			created_at: '2026-12-01T00:00:00Z',
+		}));
+		// Simulate a server that keeps returning the oldest page even when a tail cursor was asked:
+		// the newest revisions 200..4499 were never loaded.
+		api.workspaceRevisions.mockResolvedValue({ revisions: oldest, next: 199 });
+		render(FilesRevisionDiff, { workspaceId: 'ws-1', currentRevision: 4500, refreshKey: 4500 });
+		await settle();
+
+		const from = screen.getByLabelText('From revision (base side)') as HTMLInputElement;
+		const to = screen.getByLabelText('To revision (head side)') as HTMLInputElement;
+		expect(from.value).toBe('4499');
+		expect(to.value).toBe('4500');
+		const text = document.body.textContent ?? '';
+		expect(text).toContain('Revision history was not fully loaded');
+		expect(text).toContain('newer revisions may be missing');
+		expect(text).toContain('r4499 → r4500');
+	});
+
+	it('bounds revision paging at the page cap and shows the truncation notice', async () => {
+		api.workspaceRevisions.mockImplementation(async (request: { after?: number }) => {
+			const start = request.after === undefined ? 0 : request.after + 1;
+			const revisions: WorkspaceRevision[] = Array.from({ length: 200 }, (_, index) => ({
+				revision: start + index,
+				cause: 'apply',
+				files: 1,
+				bytes: 10,
+				created_at: '2026-12-01T00:00:00Z',
+			}));
+			return { revisions, next: start + 199 };
+		});
+		render(FilesRevisionDiff, { workspaceId: 'ws-1', currentRevision: null, refreshKey: 0 });
+		await settle();
+
+		expect(api.workspaceRevisions).toHaveBeenCalledTimes(10);
+		const text = document.body.textContent ?? '';
+		expect(text).toContain('Revision history was not fully loaded after 10 pages');
+		expect(text).toContain('r1998 → r1999');
 	});
 
 	it('blocks malformed revision or path input before calling the service', async () => {

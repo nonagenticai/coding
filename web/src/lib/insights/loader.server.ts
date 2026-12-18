@@ -5,29 +5,38 @@
 import { apiErrorFrom } from '$lib/api/errors';
 import { pageUpstream } from '$lib/server/proxy';
 import type { CookieJar } from '$lib/server/session';
-import { selectContractJobs, type ContractJobView } from './contracts';
-import type {
-	AnnotationsData,
-	ApiSurfaceData,
-	CallGraphData,
-	ConsistencyData,
-	DataModelsData,
-	DependencyReportData,
-	DiscoverData,
-	EntrypointsData,
-	FlakyData,
-	HistoryListData,
-	InsightResult,
-	ProjectInsightsData,
-	QualityHistoryData,
-	ReferenceData,
-	RepoInsights,
-	RepoRef,
-	RulesData,
-	SecurityReportData,
-	ServiceGraphData,
-	TestingMetricsData,
-	ValidationStatsData,
+import {
+	CONTRACT_JOB_PAGE_LIMIT,
+	MAX_CONTRACT_JOB_PAGES,
+	countUnattachedContractJobs,
+	selectContractJobs,
+	selectUnattachedContractJobs,
+	type ContractJobView,
+} from './contracts';
+import {
+	isRecord,
+	type AnnotationsData,
+	type ApiSurfaceData,
+	type CallGraphData,
+	type ConsistencyData,
+	type ContractScanInfo,
+	type DataModelsData,
+	type DependencyReportData,
+	type DiscoverData,
+	type EntrypointsData,
+	type FlakyData,
+	type HistoryListData,
+	type InsightResult,
+	type ProjectInsightsData,
+	type QualityHistoryData,
+	type ReferenceData,
+	type RepoInsights,
+	type RepoRef,
+	type RulesData,
+	type SecurityReportData,
+	type ServiceGraphData,
+	type TestingMetricsData,
+	type ValidationStatsData,
 } from './model';
 
 type Gate = <T>(fn: () => Promise<T>) => Promise<T>;
@@ -35,9 +44,12 @@ type Gate = <T>(fn: () => Promise<T>) => Promise<T>;
 interface ContractJobsResult {
 	jobs: unknown[];
 	error: string | null;
+	truncated: boolean;
+	pages: number;
+	scanned: number;
 }
 
-type RepoInsightsCore = Omit<RepoInsights, 'contracts'>;
+type RepoInsightsCore = Omit<RepoInsights, 'contracts' | 'contractsInfo'>;
 
 function createGate(limit: number): Gate {
 	let active = 0;
@@ -74,29 +86,69 @@ async function callInsight<T>(
 	return { data: res.data as T, error: null };
 }
 
-/** Walk the tenant's contract jobs (bounded) so the latest per repository are found. */
-async function loadContractJobs(gate: Gate, cookies: CookieJar, url: URL): Promise<ContractJobsResult> {
+/**
+ * Keep only jobs this project can use: those bound to one of its workspaces and unattached
+ * contract jobs (no workspace_id), so a large tenant history does not retain unrelated payloads.
+ */
+function keepContractJob(job: unknown, workspaceIds: ReadonlySet<string>): boolean {
+	if (!isRecord(job)) return false;
+	const workspaceId = typeof job.workspace_id === 'string' ? job.workspace_id.trim() : '';
+	return workspaceId === '' || workspaceIds.has(workspaceId);
+}
+
+/**
+ * Walk the tenant's contract jobs (oldest-first keyset cursor) to the tail so the latest jobs
+ * per workspace are seen. The cursor cannot be reversed and the list has no workspace filter, so
+ * the walk is bounded by MAX_CONTRACT_JOB_PAGES; hitting the cap with a `next` cursor still
+ * pending is reported as `truncated` rather than silently presenting the loaded slice as latest.
+ */
+async function loadContractJobs(
+	gate: Gate,
+	cookies: CookieJar,
+	url: URL,
+	workspaceIds: ReadonlySet<string>,
+): Promise<ContractJobsResult> {
 	const jobs: unknown[] = [];
+	const seenCursors = new Set<string>();
 	let after: string | undefined;
-	for (let page = 0; page < 10; page += 1) {
-		const body: Record<string, unknown> = { kind: 'contract', limit: 200 };
+	let pages = 0;
+	let scanned = 0;
+	for (let page = 0; page < MAX_CONTRACT_JOB_PAGES; page += 1) {
+		const body: Record<string, unknown> = { kind: 'contract', limit: CONTRACT_JOB_PAGE_LIMIT };
 		if (after) body.after = after;
 		const res = await gate(() =>
 			pageUpstream<{ jobs?: unknown[]; next?: unknown }>(cookies, url, '/api/jobs/list', {
 				json: body,
 			}),
 		);
-		if (!res.ok) return { jobs, error: apiErrorFrom(res.status, res.data).message };
+		if (!res.ok) {
+			return { jobs, error: apiErrorFrom(res.status, res.data).message, truncated: false, pages, scanned };
+		}
 		const data = res.data;
 		if (data === null || data === undefined) {
-			return { jobs, error: 'The service returned an empty response.' };
+			return {
+				jobs,
+				error: 'The service returned an empty response.',
+				truncated: false,
+				pages,
+				scanned,
+			};
 		}
-		if (Array.isArray(data.jobs)) jobs.push(...data.jobs);
-		const next = data && typeof data.next === 'string' && data.next.length > 0 ? data.next : null;
-		if (!next) return { jobs, error: null };
+		pages += 1;
+		if (Array.isArray(data.jobs)) {
+			scanned += data.jobs.length;
+			for (const job of data.jobs) if (keepContractJob(job, workspaceIds)) jobs.push(job);
+		}
+		const next = typeof data.next === 'string' && data.next.length > 0 ? data.next : null;
+		if (!next) return { jobs, error: null, truncated: false, pages, scanned };
+		if (seenCursors.has(next)) {
+			// The server repeated a cursor: stop instead of spinning and report the gap honestly.
+			return { jobs, error: null, truncated: true, pages, scanned };
+		}
+		seenCursors.add(next);
 		after = next;
 	}
-	return { jobs, error: null };
+	return { jobs, error: null, truncated: true, pages, scanned };
 }
 
 async function loadRepoInsights(
@@ -174,8 +226,19 @@ export async function loadProjectInsights(
 ): Promise<ProjectInsightsData> {
 	if (repos.length === 0) return { rows: [] };
 	const gate = createGate(Math.max(1, concurrency));
-	const contract = await loadContractJobs(gate, cookies, url);
+	const workspaceIds = new Set(repos.map((repo) => repo.workspace_id.trim()));
+	const contract = await loadContractJobs(gate, cookies, url, workspaceIds);
 	const cores = await Promise.all(repos.map((repo) => loadRepoInsights(gate, cookies, url, repo)));
+	const contractsInfo: ContractScanInfo | null = contract.error
+		? null
+		: {
+				truncated: contract.truncated,
+				pages: contract.pages,
+				scanned: contract.scanned,
+				max_pages: MAX_CONTRACT_JOB_PAGES,
+				unattached: selectUnattachedContractJobs(contract.jobs, 3),
+				unattached_total: countUnattachedContractJobs(contract.jobs),
+			};
 	return {
 		rows: cores.map((core) => {
 			let contracts: InsightResult<ContractJobView[]>;
@@ -187,7 +250,7 @@ export async function loadProjectInsights(
 					error: null,
 				};
 			}
-			return { ...core, contracts };
+			return contractsInfo ? { ...core, contracts, contractsInfo } : { ...core, contracts };
 		}),
 	};
 }

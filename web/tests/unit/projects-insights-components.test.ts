@@ -523,6 +523,59 @@ describe('ContractsSection', () => {
 		expect(text()).toContain('Contract jobs unavailable');
 		expect(text()).toContain('api: tenant_mismatch: forbidden');
 	});
+
+	it('states truncation explicitly and never claims an empty repo has no contract jobs when the scan was capped', () => {
+		const row = makeRow();
+		row.contracts = { data: [], error: null };
+		row.contractsInfo = {
+			truncated: true,
+			pages: 50,
+			scanned: 10000,
+			max_pages: 50,
+			unattached: [],
+			unattached_total: 0,
+		};
+		render(ContractsSection, { rows: [row], actionsHref });
+		const body = text();
+		expect(body).toContain('Contract job scan truncated');
+		expect(body).toContain('oldest-first');
+		expect(body).toContain('10000');
+		expect(body).toContain('may not be the newest contract jobs');
+		expect(body).toContain('No matching contract job in the loaded slice');
+		expect(body).not.toContain('No contract job has been run for this repository');
+		expect(document.body.querySelector('[data-testid="insights-contracts-truncation"]')).not.toBeNull();
+	});
+
+	it('surfaces unattached contract jobs (no workspace_id) instead of dropping them', () => {
+		const row = makeRow();
+		row.contracts = { data: [], error: null };
+		row.contractsInfo = {
+			truncated: false,
+			pages: 1,
+			scanned: 2,
+			max_pages: 50,
+			unattached: [
+				{
+					id: 'upload-job-1',
+					status: 'succeeded',
+					queued_at: '2026-12-17T10:00:00Z',
+					finished_at: '2026-12-17T10:01:00Z',
+					error: null,
+					error_code: null,
+					summary: 'uploaded tree contract check',
+					reports: [],
+				},
+			],
+			unattached_total: 2,
+		};
+		render(ContractsSection, { rows: [row], actionsHref });
+		const body = text();
+		expect(body).toContain('Unattached contract jobs');
+		expect(body).toContain('no workspace_id');
+		expect(body).toContain('Showing the latest 1 of 2 unattached contract jobs');
+		expect(body).toContain('uploaded tree contract check');
+		expect(document.body.querySelector('a[href="/jobs/upload-job-1"]')).not.toBeNull();
+	});
 });
 
 describe('TestingSection', () => {

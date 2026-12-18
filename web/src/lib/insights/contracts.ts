@@ -470,36 +470,68 @@ function jobSortKey(job: Record<string, unknown>): string {
 	return asString(timings.finished_at) || asString(timings.queued_at) || asString(job.id);
 }
 
+/** Contract job list page size and the hard page cap when walking the oldest-first cursor. */
+export const CONTRACT_JOB_PAGE_LIMIT = 200;
+export const MAX_CONTRACT_JOB_PAGES = 50;
+
+function isContractJob(job: Record<string, unknown>): boolean {
+	return typeof job.kind !== 'string' || job.kind === 'contract';
+}
+
+function jobWorkspaceId(job: Record<string, unknown>): string {
+	return typeof job.workspace_id === 'string' ? job.workspace_id.trim() : '';
+}
+
+function newestFirst(left: Record<string, unknown>, right: Record<string, unknown>): number {
+	return (
+		jobSortKey(right).localeCompare(jobSortKey(left)) || asString(right.id).localeCompare(asString(left.id))
+	);
+}
+
+function contractJobView(job: Record<string, unknown>): ContractJobView {
+	const timings = isRecord(job.timings) ? job.timings : {};
+	const error = isRecord(job.error) ? job.error : null;
+	const errorMessage = error ? asString(error.message) : '';
+	const result = job.result;
+	return {
+		id: asString(job.id),
+		status: asString(job.status, 'unknown') || 'unknown',
+		queued_at: asNullableString(timings.queued_at),
+		finished_at: asNullableString(timings.finished_at),
+		error: errorMessage || (error ? 'The contract job failed.' : null),
+		error_code: error ? asNullableString(error.code) : null,
+		summary:
+			isRecord(result) && typeof result.summary === 'string' && result.summary.trim().length > 0
+				? result.summary
+				: null,
+		reports: extractContractReports(result),
+	};
+}
+
 /** The most recent contract jobs for one workspace, newest first (at most `limit`). */
 export function selectContractJobs(jobsRaw: unknown, workspaceId: string, limit = 3): ContractJobView[] {
 	const jobs = (Array.isArray(jobsRaw) ? jobsRaw : []).filter(isRecord);
-	const matching = jobs.filter(
-		(job) => job.workspace_id === workspaceId && (typeof job.kind !== 'string' || job.kind === 'contract'),
-	);
-	matching.sort(
-		(left, right) =>
-			jobSortKey(right).localeCompare(jobSortKey(left)) ||
-			asString(right.id).localeCompare(asString(left.id)),
-	);
-	return matching.slice(0, Math.max(0, limit)).map((job) => {
-		const timings = isRecord(job.timings) ? job.timings : {};
-		const error = isRecord(job.error) ? job.error : null;
-		const errorMessage = error ? asString(error.message) : '';
-		const result = job.result;
-		return {
-			id: asString(job.id),
-			status: asString(job.status, 'unknown') || 'unknown',
-			queued_at: asNullableString(timings.queued_at),
-			finished_at: asNullableString(timings.finished_at),
-			error: errorMessage || (error ? 'The contract job failed.' : null),
-			error_code: error ? asNullableString(error.code) : null,
-			summary:
-				isRecord(result) && typeof result.summary === 'string' && result.summary.trim().length > 0
-					? result.summary
-					: null,
-			reports: extractContractReports(result),
-		};
-	});
+	const matching = jobs.filter((job) => isContractJob(job) && jobWorkspaceId(job) === workspaceId.trim());
+	matching.sort(newestFirst);
+	return matching.slice(0, Math.max(0, limit)).map(contractJobView);
+}
+
+/**
+ * Contract jobs with no `workspace_id` (submitted from upload, git or multi-source inputs). They
+ * never belong to a repository workspace, so they are surfaced separately instead of dropped.
+ */
+export function selectUnattachedContractJobs(jobsRaw: unknown, limit = 3): ContractJobView[] {
+	const jobs = (Array.isArray(jobsRaw) ? jobsRaw : []).filter(isRecord);
+	const unattached = jobs.filter((job) => isContractJob(job) && jobWorkspaceId(job) === '');
+	unattached.sort(newestFirst);
+	return unattached.slice(0, Math.max(0, limit)).map(contractJobView);
+}
+
+/** Count every unattached contract job in a loaded slice (not capped by the display limit). */
+export function countUnattachedContractJobs(jobsRaw: unknown): number {
+	return (Array.isArray(jobsRaw) ? jobsRaw : [])
+		.filter(isRecord)
+		.filter((job) => isContractJob(job) && jobWorkspaceId(job) === '').length;
 }
 
 /** A compact human label for a contract report location (file:line plus symbol/route/model). */

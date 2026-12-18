@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
 	contractOutcome,
+	countUnattachedContractJobs,
 	extractContractReports,
 	normalizeContractReport,
 	selectContractJobs,
+	selectUnattachedContractJobs,
 } from '../../src/lib/insights/contracts';
 import {
 	dependencyDegradedReasons,
@@ -277,6 +279,30 @@ describe('contract job selection', () => {
 
 	it('honours the result limit', () => {
 		expect(selectContractJobs(jobs, 'ws-1', 1).map((job) => job.id)).toEqual(['newer']);
+	});
+
+	it('selects workspace-less contract jobs separately and counts them all', () => {
+		const mixed = [
+			...jobs,
+			{
+				id: 'upload-old',
+				kind: 'contract',
+				status: 'succeeded',
+				timings: { finished_at: '2026-12-17T09:00:00Z' },
+			},
+			{
+				id: 'upload-new',
+				kind: 'contract',
+				workspace_id: '',
+				status: 'failed',
+				timings: { finished_at: '2026-12-17T12:00:00Z' },
+			},
+			{ id: 'upload-non-contract', kind: 'scan', status: 'succeeded' },
+		];
+		expect(selectContractJobs(mixed, 'ws-1').map((job) => job.id)).toEqual(['newer', 'older']);
+		expect(selectUnattachedContractJobs(mixed).map((job) => job.id)).toEqual(['upload-new', 'upload-old']);
+		expect(selectUnattachedContractJobs(mixed, 1).map((job) => job.id)).toEqual(['upload-new']);
+		expect(countUnattachedContractJobs(mixed)).toBe(2);
 	});
 });
 
