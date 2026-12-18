@@ -334,12 +334,6 @@ function strOrNull(value: unknown): string | null {
 	return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
-function stringList(value: unknown): string[] {
-	return Array.isArray(value)
-		? value.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
-		: [];
-}
-
 function normaliseLocation(raw: unknown): NormalizedLocation {
 	const record = asRecord(raw);
 	const path = typeof record?.path === 'string' ? record.path : '—';
