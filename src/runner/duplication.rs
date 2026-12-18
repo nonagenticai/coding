@@ -9,9 +9,10 @@
 //!   indentation removed);
 //! * `normalized` — identical normalised token streams with identifier names, literals, comments
 //!   and whitespace ignored (Type-2);
-//! * `near` — winnowed shingle-fingerprint candidate pairs whose full shingle-set Jaccard
-//!   similarity is at least 50% (Type-3); members of one cluster are pairwise similar and
-//!   never overlap on the same file's lines.
+//! * `near` — LSH/winnowed candidates whose sequence-aware ordered 4-token + 8-token shingle
+//!   Jaccard (`token_sequence_shingle_jaccard_v2`) is at least `min_similarity_bp` (default
+//!   6500; Type-3); members of one cluster are pairwise similar and never overlap on the same
+//!   file's lines.
 //!
 //! Block windows only span adjacent AST sibling statements inside a run; a definition,
 //! container, decorated definition or import breaks the run, and overlapping same-file member
@@ -49,12 +50,28 @@ pub(crate) const MAX_NEAR_CANDIDATES: usize = 256;
 pub(crate) const MAX_NEAR_CANDIDATE_SCAN: usize = 4_096;
 pub(crate) const MAX_UNIT_TOKENS_FOR_SHINGLES: usize = 8_000;
 pub(crate) const SHINGLE_TOKENS: usize = 4;
+/// Longer ordered shingle length combined with [`SHINGLE_TOKENS`] for the sequence-aware near
+/// similarity (captures longer ordered runs and penalises reordering).
+pub(crate) const SEQUENCE_SHINGLE_TOKENS: usize = 8;
 pub(crate) const WINNOW_WINDOW: usize = 4;
 pub(crate) const MIN_UNIT_TOKENS: u32 = 10;
 pub(crate) const MIN_NEAR_SHARED: usize = 2;
 pub(crate) const NEAR_THRESHOLD_BP: u16 = 6_500;
 /// Similarity metric id for sequence-aware near clusters (`/5`).
 pub(crate) const NEAR_METRIC_ID: &str = "token_sequence_shingle_jaccard_v2";
+/// MinHash rows used for LSH candidate generation (bands * rows).
+pub(crate) const MINHASH_FUNCTIONS: usize = 32;
+/// LSH bands over the MinHash signature (16 bands x 2 rows).
+pub(crate) const LSH_BANDS: usize = 16;
+const LSH_ROWS: usize = MINHASH_FUNCTIONS / LSH_BANDS;
+/// Largest LSH/inverted bucket examined for one seed before the candidate set is truncated.
+pub(crate) const MAX_LSH_BUCKET: usize = 64;
+/// Largest inverted winnow bucket examined for one seed before the bucket is skipped.
+pub(crate) const MAX_WINNOW_BUCKET: usize = 32;
+const SHINGLE_TAG_FOUR: u64 = 0x9e37_79b9_7f4a_7c15;
+const SHINGLE_TAG_EIGHT: u64 = 0xc2b2_ae3d_27d4_eb4f;
+const MINHASH_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+const LSH_BAND_HIT: u32 = 16;
 
 /// The sequence-aware near-similarity metric id recorded on `/5` near clusters.
 #[must_use]
@@ -969,9 +986,10 @@ fn cluster_overlap_lines(locations: &[EngineLocation]) -> u64 {
     overlap
 }
 
-/// Drop block clusters whose every member span is contained in a retained symbol/file cluster or
-/// in an earlier (higher-priority, larger) block cluster's spans. Removes sliding-window
-/// duplicates and blocks already covered by a whole-function clone.
+/// Drop block clusters whose every member span is contained in any symbol/file unit span (all
+/// collected symbol units, not only clustered ones) or in an earlier (higher-priority, larger)
+/// block cluster's spans. Removes sliding-window duplicates and blocks already covered by a
+/// whole-function unit.
 fn prune_contained_block_clusters(clusters: Vec<Cluster>, units: &[Unit]) -> Vec<Cluster> {
     let member_spans = |cluster: &Cluster| -> Vec<(&str, u32, u32)> {
         cluster
@@ -992,12 +1010,16 @@ fn prune_contained_block_clusters(clusters: Vec<Cluster>, units: &[Unit]) -> Vec
     };
     let mut kept: Vec<Cluster> = Vec::new();
     let mut blocks: Vec<Cluster> = Vec::new();
-    let mut symbol_spans: Vec<(&str, u32, u32)> = Vec::new();
+    // Every symbol/file unit span, clustered or not, prunes contained block clusters.
+    let symbol_spans: Vec<(&str, u32, u32)> = units
+        .iter()
+        .filter(|unit| unit.scope != UnitScope::Block)
+        .map(|unit| (unit.path.as_str(), unit.start_line, unit.end_line))
+        .collect();
     for cluster in clusters {
         if cluster.scope == UnitScope::Block {
             blocks.push(cluster);
         } else {
-            symbol_spans.extend(member_spans(&cluster));
             kept.push(cluster);
         }
     }
@@ -1161,6 +1183,7 @@ struct Unit {
     normalized_hash: u64,
     shingles: Vec<u64>,
     index_keys: Vec<u64>,
+    minhash: Vec<u64>,
     shingles_truncated: u64,
 }
 
@@ -1320,6 +1343,7 @@ fn build_unit(
         tokens,
         meaningful,
         shingles: raw_shingles,
+        ordered_four,
     } = tokenize(&unit_text, language);
     // Both thresholds must hold: token count and line count are an explicit conjunction.
     // Block units use their own thresholds so a repo's symbol minLines does not hide short blocks.
@@ -1331,21 +1355,23 @@ fn build_unit(
         return None;
     }
     let exact_hash = exact_content_hash(&unit_text);
-    let mut index_keys = winnow(&raw_shingles);
     let mut shingles = raw_shingles;
     shingles.sort_unstable();
     shingles.dedup();
     let remaining = MAX_DUPLICATION_SHINGLES.saturating_sub(*shingle_budget);
     let mut shingles_truncated = 0u64;
+    let mut index_keys = Vec::new();
+    let mut minhash = Vec::new();
     if shingles.len() > remaining {
         let dropped = shingles.len().saturating_sub(remaining);
         shingles_truncated = u64::try_from(dropped).unwrap_or(u64::MAX);
         reasons.insert(DuplicationTruncationReason::ShingleCap);
         counters.shingles_dropped = counters.shingles_dropped.saturating_add(shingles_truncated);
         shingles.clear();
-        index_keys.clear();
     } else {
         *shingle_budget += shingles.len();
+        index_keys = winnow(&ordered_four);
+        minhash = compute_minhash(&shingles);
     }
     Some(Unit {
         scope: seed.scope,
@@ -1360,6 +1386,7 @@ fn build_unit(
         normalized_hash,
         shingles,
         index_keys,
+        minhash,
         shingles_truncated,
     })
 }
@@ -1439,7 +1466,10 @@ struct TokenizedUnit {
     normalized_hash: u64,
     tokens: u32,
     meaningful: bool,
+    /// Tagged ordered 4-gram and 8-gram shingle hashes (raw, in sequence order).
     shingles: Vec<u64>,
+    /// Tagged ordered 4-gram hashes in sequence order (for winnowing index keys).
+    ordered_four: Vec<u64>,
 }
 
 struct TokenSink {
@@ -1447,6 +1477,7 @@ struct TokenSink {
     token_count: usize,
     window: VecDeque<u64>,
     shingles: Vec<u64>,
+    ordered_four: Vec<u64>,
 }
 
 impl TokenSink {
@@ -1454,8 +1485,9 @@ impl TokenSink {
         Self {
             normalized_hash: FNV_OFFSET_BASIS,
             token_count: 0,
-            window: VecDeque::with_capacity(SHINGLE_TOKENS),
+            window: VecDeque::with_capacity(SEQUENCE_SHINGLE_TOKENS),
             shingles: Vec::new(),
+            ordered_four: Vec::new(),
         }
     }
 
@@ -1468,18 +1500,77 @@ impl TokenSink {
         }
         let mut token_hash = FNV_OFFSET_BASIS;
         fnv_update(&mut token_hash, token.as_bytes());
-        if self.window.len() == SHINGLE_TOKENS {
+        if self.window.len() == SEQUENCE_SHINGLE_TOKENS {
             let _ = self.window.pop_front();
         }
         self.window.push_back(token_hash);
-        if self.window.len() == SHINGLE_TOKENS {
-            let mut shingle_hash = FNV_OFFSET_BASIS;
-            for hash in &self.window {
-                fnv_update(&mut shingle_hash, &hash.to_le_bytes());
-            }
-            self.shingles.push(shingle_hash);
+        let window_len = self.window.len();
+        if window_len >= SHINGLE_TOKENS {
+            let four = window_hash(&self.window, window_len - SHINGLE_TOKENS, window_len);
+            let four = mix64(four ^ SHINGLE_TAG_FOUR);
+            self.ordered_four.push(four);
+            self.shingles.push(four);
+        }
+        if window_len >= SEQUENCE_SHINGLE_TOKENS {
+            let eight = window_hash(&self.window, 0, window_len);
+            self.shingles.push(mix64(eight ^ SHINGLE_TAG_EIGHT));
         }
     }
+}
+
+fn window_hash(window: &VecDeque<u64>, start: usize, end: usize) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    for hash_value in window.iter().skip(start).take(end.saturating_sub(start)) {
+        fnv_update(&mut hash, &hash_value.to_le_bytes());
+    }
+    hash
+}
+
+/// splitmix64 finalizer used to mix tagged shingles and MinHash rows.
+fn mix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+/// MinHash signature over the retained shingle set (`MINHASH_FUNCTIONS` rows).
+fn compute_minhash(shingles: &[u64]) -> Vec<u64> {
+    let mut signature = vec![u64::MAX; MINHASH_FUNCTIONS];
+    if shingles.is_empty() {
+        return vec![0; MINHASH_FUNCTIONS];
+    }
+    for (row, slot) in signature.iter_mut().enumerate() {
+        let seed = mix64(u64::try_from(row).unwrap_or(0) ^ MINHASH_SEED);
+        let mut minimum = u64::MAX;
+        for &shingle in shingles {
+            let hashed = mix64(shingle ^ seed);
+            if hashed < minimum {
+                minimum = hashed;
+            }
+        }
+        *slot = minimum;
+    }
+    signature
+}
+
+fn lsh_band_keys(minhash: &[u64]) -> [u64; LSH_BANDS] {
+    let mut keys = [0u64; LSH_BANDS];
+    if minhash.len() < MINHASH_FUNCTIONS {
+        return keys;
+    }
+    for (band, slot) in keys.iter_mut().enumerate() {
+        let mut hash = FNV_OFFSET_BASIS;
+        let start = band.saturating_mul(LSH_ROWS);
+        for row in 0..LSH_ROWS {
+            if let Some(value) = minhash.get(start + row) {
+                fnv_update(&mut hash, &value.to_le_bytes());
+            }
+        }
+        let band_salt = u64::try_from(band).unwrap_or(0).wrapping_add(1);
+        *slot = mix64(hash ^ band_salt);
+    }
+    keys
 }
 
 #[allow(clippy::too_many_lines)] // reason: one lexer dispatch over every supported language.
@@ -1623,6 +1714,7 @@ fn tokenize(text: &str, language: CodeLanguage) -> TokenizedUnit {
         tokens: u32::try_from(sink.token_count).unwrap_or(u32::MAX),
         meaningful,
         shingles: sink.shingles,
+        ordered_four: sink.ordered_four,
     }
 }
 
@@ -2288,10 +2380,20 @@ fn near_clusters(
     reasons: &mut BTreeSet<DuplicationTruncationReason>,
     counters: &mut EngineCounters,
 ) -> Vec<Cluster> {
+    // LSH band index over MinHash signatures (bounded: 16 bands per unit) plus a winnowed
+    // ordered-shingle index for recall. No candidate is dropped by hash order: candidates are
+    // ranked by shared LSH bands and winnow keys before the per-seed verification cap.
+    let mut band_index: BTreeMap<(UnitScope, CodeLanguage, u64), Vec<usize>> = BTreeMap::new();
     let mut index_map: BTreeMap<(UnitScope, CodeLanguage, u64), Vec<usize>> = BTreeMap::new();
     for (unit_index, unit) in units.iter().enumerate() {
-        if assigned[unit_index] || unit.index_keys.is_empty() || unit.shingles.is_empty() {
+        if assigned[unit_index] || unit.shingles.is_empty() {
             continue;
+        }
+        for key in lsh_band_keys(&unit.minhash) {
+            band_index
+                .entry((unit.scope, unit.language, key))
+                .or_default()
+                .push(unit_index);
         }
         for &key in &unit.index_keys {
             index_map
@@ -2306,12 +2408,13 @@ fn near_clusters(
             continue;
         }
         let seed = &units[seed_index];
-        if seed.index_keys.is_empty() || seed.shingles.is_empty() {
+        if seed.shingles.is_empty() || seed.minhash.is_empty() {
             continue;
         }
         let matches = near_candidates(
             seed_index,
             seed,
+            &band_index,
             &index_map,
             units,
             assigned,
@@ -2333,15 +2436,25 @@ fn near_clusters(
             }
             // Every member must be similar to every accepted member, not only to the seed: a
             // seed star can otherwise join pairs that are below the threshold to each other.
-            if members.iter().any(|&member| {
-                pair_similarity_bp(&units[member], &units[candidate], min_similarity_bp).is_none()
-            }) {
+            let mut candidate_min = similarity;
+            let mut accepted = true;
+            for &member in &members {
+                if member == seed_index {
+                    continue;
+                }
+                match pair_similarity_bp(&units[member], &units[candidate], min_similarity_bp) {
+                    Some(pair) => candidate_min = candidate_min.min(pair),
+                    None => {
+                        accepted = false;
+                        break;
+                    }
+                }
+            }
+            if !accepted {
                 continue;
             }
             members.push(candidate);
-            if similarity < minimum_similarity {
-                minimum_similarity = similarity;
-            }
+            minimum_similarity = minimum_similarity.min(candidate_min);
         }
         if members.len() < 2 {
             continue;
@@ -2361,10 +2474,11 @@ fn near_clusters(
     clusters
 }
 
-#[allow(clippy::too_many_arguments)] // reason: one candidate scan carries the index, options and counters.
+#[allow(clippy::too_many_arguments)] // reason: one candidate scan carries the indexes, options and counters.
 fn near_candidates(
     seed_index: usize,
     seed: &Unit,
+    band_index: &BTreeMap<(UnitScope, CodeLanguage, u64), Vec<usize>>,
     index_map: &BTreeMap<(UnitScope, CodeLanguage, u64), Vec<usize>>,
     units: &[Unit],
     assigned: &[bool],
@@ -2372,26 +2486,54 @@ fn near_candidates(
     reasons: &mut BTreeSet<DuplicationTruncationReason>,
     counters: &mut EngineCounters,
 ) -> Vec<(usize, u16)> {
-    // Rank candidates by how many index keys they share with the seed across all keys, so a
-    // common boilerplate shingle cannot fill the 256 cap before the true partner is seen.
-    let mut candidate_hits: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut candidate_hits: BTreeMap<usize, u32> = BTreeMap::new();
     let mut saturated = false;
-    'collect: for &key in &seed.index_keys {
-        let Some(bucket) = index_map.get(&(seed.scope, seed.language, key)) else {
+    for key in lsh_band_keys(&seed.minhash) {
+        let Some(bucket) = band_index.get(&(seed.scope, seed.language, key)) else {
             continue;
         };
-        for &candidate in bucket {
+        if bucket.len() > MAX_LSH_BUCKET {
+            saturated = true;
+        }
+        for &candidate in bucket.iter().take(MAX_LSH_BUCKET) {
             if candidate == seed_index || assigned[candidate] {
                 continue;
             }
-            *candidate_hits.entry(candidate).or_insert(0) += 1;
-            if candidate_hits.len() >= MAX_NEAR_CANDIDATE_SCAN {
-                saturated = true;
-                break 'collect;
-            }
+            *candidate_hits.entry(candidate).or_insert(0) += LSH_BAND_HIT;
         }
     }
-    let mut ranked: Vec<(usize, usize)> = candidate_hits.into_iter().collect();
+    // Rarest winnow buckets first so a common boilerplate shingle cannot crowd out a true
+    // partner before the per-seed scan bound is reached.
+    let mut keys: Vec<(usize, u64)> = seed
+        .index_keys
+        .iter()
+        .map(|&key| {
+            let len = index_map
+                .get(&(seed.scope, seed.language, key))
+                .map_or(0, Vec::len);
+            (len, key)
+        })
+        .filter(|(len, _)| *len > 0 && *len <= MAX_WINNOW_BUCKET)
+        .collect();
+    keys.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    let mut scanned = 0usize;
+    'keys: for (len, key) in keys {
+        let Some(bucket) = index_map.get(&(seed.scope, seed.language, key)) else {
+            continue;
+        };
+        for &candidate in bucket.iter().take(len.min(MAX_WINNOW_BUCKET)) {
+            if candidate == seed_index || assigned[candidate] {
+                continue;
+            }
+            if scanned >= MAX_NEAR_CANDIDATE_SCAN {
+                saturated = true;
+                break 'keys;
+            }
+            scanned += 1;
+            *candidate_hits.entry(candidate).or_insert(0) += 1;
+        }
+    }
+    let mut ranked: Vec<(usize, u32)> = candidate_hits.into_iter().collect();
     ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
     if ranked.len() > MAX_NEAR_CANDIDATES {
         saturated = true;
@@ -2413,6 +2555,8 @@ fn near_candidates(
     matches
 }
 
+/// Sequence-aware near similarity: Jaccard over the combined set of tagged ordered 4-token and
+/// 8-token shingles (local token order and longer ordered runs both contribute).
 fn pair_similarity_bp(left: &Unit, right: &Unit, min_similarity_bp: u16) -> Option<u16> {
     if left.language != right.language || left.scope != right.scope {
         return None;
