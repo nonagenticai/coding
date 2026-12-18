@@ -287,12 +287,12 @@
 			</div>
 		</div>
 		<p class="note">
-			POST /api/workspaces/blob fields: <code class="mono">id</code>, <code class="mono">path</code>,
-			optional <code class="mono">revision</code>, <code class="mono">offset</code> and
+			POST /api/workspaces/blob fields: <code class="mono">id</code>, <code class="mono">path</code>, optional
+			<code class="mono">revision</code>, <code class="mono">offset</code> and
 			<code class="mono">length</code>. The service returns base64 for bytes
 			<code class="mono">offset..offset+length</code>
-			and <code class="mono">next_offset</code> when more bytes follow. With a revision below the current
-			one the recorded revision's bytes are returned; the current revision reads the working tree.
+			and <code class="mono">next_offset</code> when more bytes follow. With a revision below the current one the
+			recorded revision's bytes are returned; the current revision reads the working tree.
 		</p>
 		<div class="row actions">
 			<button class="btn primary" type="submit" disabled={!workspaceId || loading}>

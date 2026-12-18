@@ -145,8 +145,7 @@ function makeTarGz(files: Record<string, string>): Buffer {
 }
 
 const PY_REPO_FILES: Record<string, string> = {
-	'src/main.py':
-		'def greet(name):\n    return f"hello {name}"\n\ndef main():\n    print(greet("world"))\n',
+	'src/main.py': 'def greet(name):\n    return f"hello {name}"\n\ndef main():\n    print(greet("world"))\n',
 	'src/util.py': 'def add(a, b):\n    return a + b\n',
 };
 
@@ -428,9 +427,7 @@ test('402 and 403 licence denials show actionable messages and keep the session'
 	await waitForHydration(page);
 	await expect(page).toHaveURL(`${WEB}/jobs`);
 	await expect(
-		page
-			.getByText('Your Keycloak account has no active coding licence (tenant/app not entitled).')
-			.first(),
+		page.getByText('Your Keycloak account has no active coding licence (tenant/app not entitled).').first(),
 	).toBeVisible();
 	expect(hasSessionCookie(await context.cookies())).toBe(true);
 	await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
@@ -439,9 +436,7 @@ test('402 and 403 licence denials show actionable messages and keep the session'
 	await page.reload();
 	await waitForHydration(page);
 	await expect(page).toHaveURL(`${WEB}/jobs`);
-	await expect(
-		page.getByText('Your account is not authorized for the coding app.').first(),
-	).toBeVisible();
+	await expect(page.getByText('Your account is not authorized for the coding app.').first()).toBeVisible();
 	expect(hasSessionCookie(await context.cookies())).toBe(true);
 });
 
@@ -827,11 +822,11 @@ test('Files page opens a file, selects a symbol, previews a diff, applies with e
 	await symbol.click();
 	await expect(page.locator('#files-start-line')).toHaveValue('1');
 	await expect(page.locator('#files-end-line')).toHaveValue('2');
-	await expect(page.locator('#files-replacement')).toHaveValue('def greet(name):\n    return f"hello {name}"');
+	await expect(page.locator('#files-replacement')).toHaveValue(
+		'def greet(name):\n    return f"hello {name}"',
+	);
 
-	await page
-		.locator('#files-replacement')
-		.fill('def greet(who):\n    return f"hi {who}"');
+	await page.locator('#files-replacement').fill('def greet(who):\n    return f"hi {who}"');
 	const diff = page.getByTestId('unified-diff');
 	await expect(diff).toBeVisible();
 	await expect(diff).toContainText('-def greet(name):');

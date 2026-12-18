@@ -441,7 +441,8 @@ function buildContractResult(input) {
 	const result = clone(CONTRACT_RESULT);
 	const mode = typeof input?.mode === 'string' && input.mode ? input.mode : 'check';
 	result.contracts[0].mode = mode;
-	result.contracts[0].source = Array.isArray(input?.paths) && input.paths.length > 0 ? input.paths[0] : 'mock-repo';
+	result.contracts[0].source =
+		Array.isArray(input?.paths) && input.paths.length > 0 ? input.paths[0] : 'mock-repo';
 	result.checks[0].name = `contract.${mode}`;
 	return result;
 }
@@ -827,8 +828,7 @@ function createWorkspace(body) {
 			symlink: false,
 		});
 	}
-	const name =
-		typeof body?.name === 'string' && body.name.trim().length > 0 ? body.name.trim() : id;
+	const name = typeof body?.name === 'string' && body.name.trim().length > 0 ? body.name.trim() : id;
 	const ws = {
 		id,
 		name,
@@ -990,9 +990,7 @@ function applyOpsToWorkspace(ws, ops) {
 			const to = typeof op.to === 'string' ? op.to : '';
 			if (!from || !to) fail(400, 'path_invalid', 'from and to are required');
 			if (from === to) fail(400, 'path_invalid', 'source and destination are the same');
-			const entries = [...ws.files.entries()].filter(
-				([key]) => key === from || key.startsWith(`${from}/`),
-			);
+			const entries = [...ws.files.entries()].filter(([key]) => key === from || key.startsWith(`${from}/`));
 			if (entries.length === 0) fail(404, 'file_not_found', `${from} is not in the workspace`);
 			const planned = [];
 			for (const [key, file] of entries) {
@@ -1376,21 +1374,25 @@ function catalogField(name, title, description, kind, extra = {}) {
 	if (extra.item_kind) out.item_kind = extra.item_kind;
 	return out;
 }
-const cStr = (name, title, description, extra = {}) => catalogField(name, title, description, 'string', extra);
+const cStr = (name, title, description, extra = {}) =>
+	catalogField(name, title, description, 'string', extra);
 const cText = (name, title, description, extra = {}) => catalogField(name, title, description, 'text', extra);
 const cChoice = (name, title, description, values, extra = {}) =>
 	catalogField(name, title, description, 'enum', { ...extra, enum_values: values });
 const cInt = (name, title, description, min, max, extra = {}) =>
 	catalogField(name, title, description, 'integer', { ...extra, limits: { min, max } });
-const cBool = (name, title, description, extra = {}) => catalogField(name, title, description, 'boolean', extra);
+const cBool = (name, title, description, extra = {}) =>
+	catalogField(name, title, description, 'boolean', extra);
 const cList = (name, title, description, extra = {}) =>
 	catalogField(name, title, description, 'list', { item_kind: 'string', ...extra });
 const cPath = (name, title, description, extra = {}) => catalogField(name, title, description, 'path', extra);
 const cFile = (name, title, description, extra = {}) => catalogField(name, title, description, 'file', extra);
 const cRepo = (name, title, description, extra = {}) => catalogField(name, title, description, 'repo', extra);
 const cRef = (name, title, description, extra = {}) => catalogField(name, title, description, 'ref', extra);
-const cSource = (name, title, description, extra = {}) => catalogField(name, title, description, 'source', extra);
-const cEdits = (name, title, description, extra = {}) => catalogField(name, title, description, 'edits', extra);
+const cSource = (name, title, description, extra = {}) =>
+	catalogField(name, title, description, 'source', extra);
+const cEdits = (name, title, description, extra = {}) =>
+	catalogField(name, title, description, 'edits', extra);
 
 function catalogEntry(id, group, title, description, target, binding, path, fields, flags = {}) {
 	return {
@@ -1435,19 +1437,31 @@ const catalogJobProfile = () =>
 	});
 const catalogContractFields = (mode) => [
 	catalogJobSource(),
-	cChoice('mode', 'Mode', 'Which contract family to evaluate: check, dead_surface, flow or graphql.', CATALOG_CONTRACT_MODES, {
-		default: mode,
-	}),
-	cList('paths', 'Paths', 'Relative source paths the contract covers; empty means the whole tree (at most 100).', {
-		item_kind: 'path',
-		limits: { max_items: 100, max_length: 512 },
-	}),
+	cChoice(
+		'mode',
+		'Mode',
+		'Which contract family to evaluate: check, dead_surface, flow or graphql.',
+		CATALOG_CONTRACT_MODES,
+		{
+			default: mode,
+		},
+	),
+	cList(
+		'paths',
+		'Paths',
+		'Relative source paths the contract covers; empty means the whole tree (at most 100).',
+		{
+			item_kind: 'path',
+			limits: { max_items: 100, max_length: 512 },
+		},
+	),
 	catalogJobTimeout(),
 	catalogJobIdempotency(),
 ];
 
 const CONTRACT_MODE_DESCRIPTIONS = {
-	check: 'Compares Python and TS/JS/Svelte client calls against FastAPI routes, Pydantic models and OpenAPI specs: route path, method, request fields, response fields, query parameters and status codes. Dynamic paths and parse errors are reported honestly, never read as a clean pass. Output schema coding.contracts/1.',
+	check:
+		'Compares Python and TS/JS/Svelte client calls against FastAPI routes, Pydantic models and OpenAPI specs: route path, method, request fields, response fields, query parameters and status codes. Dynamic paths and parse errors are reported honestly, never read as a clean pass. Output schema coding.contracts/1.',
 	dead_surface:
 		'Reconciles declared routes (manifests, OpenAPI specs or FastAPI markers) against Python, frontend and GraphQL-resolver consumers and the provenance-only supergraph. Reports consumed, allowlisted, dead and supergraph-only routes, enforces allowlist reasons and compares a non-mutating ratchet against the committed baseline.',
 	flow: 'Checks declared producer/consumer model edges (contracts/flow.json) for missing fields, dropped required fields and incompatible type annotations. Output schema coding.contracts/1.',
@@ -1476,11 +1490,21 @@ const ACTIONS = [
 			catalogJobTimeout(),
 			catalogJobIdempotency(),
 			cBool('skip_doc_tests', 'Skip doc tests', 'Rust check/test only: omit the doctest step.'),
-			cStr('test_filter', 'Test filter', 'Restrict test/check to matching tests.', { limits: { max_length: 512 } }),
-			cBool('integration', 'Integration tests', 'test/check on java, go or csharp: run the integration-test plan.'),
+			cStr('test_filter', 'Test filter', 'Restrict test/check to matching tests.', {
+				limits: { max_length: 512 },
+			}),
+			cBool(
+				'integration',
+				'Integration tests',
+				'test/check on java, go or csharp: run the integration-test plan.',
+			),
 			cList('build_args', 'Build args', 'Extra allowlisted build-tool arguments.'),
 			cBool('coverage', 'Coverage', 'test only: compute a coverage report into result.coverage.'),
-			cBool('list_tests', 'List tests', 'test only: list test names into result.list_tests instead of running them.'),
+			cBool(
+				'list_tests',
+				'List tests',
+				'test only: list test names into result.list_tests instead of running them.',
+			),
 			cBool('race', 'Race detector', 'Go test only: run go test with -race.'),
 		],
 	),
@@ -1543,61 +1567,188 @@ const ACTIONS = [
 		'/api/contracts/scan',
 		[
 			catalogJobSource(),
-			cChoice('mode', 'Mode', 'Which contract family to evaluate: check, dead_surface, flow or graphql.', CATALOG_CONTRACT_MODES, {
-				required: true,
-			}),
-			cList('paths', 'Paths', 'Relative source paths the contract covers; empty means the whole tree (at most 100).', {
-				item_kind: 'path',
-				limits: { max_items: 100, max_length: 512 },
-			}),
+			cChoice(
+				'mode',
+				'Mode',
+				'Which contract family to evaluate: check, dead_surface, flow or graphql.',
+				CATALOG_CONTRACT_MODES,
+				{
+					required: true,
+				},
+			),
+			cList(
+				'paths',
+				'Paths',
+				'Relative source paths the contract covers; empty means the whole tree (at most 100).',
+				{
+					item_kind: 'path',
+					limits: { max_items: 100, max_length: 512 },
+				},
+			),
 			catalogJobTimeout(),
 			catalogJobIdempotency(),
 		],
 		{ requires_source: true },
 	),
-	catalogEntry('workspace.status', 'workspace', 'Workspace status', "Reads a workspace's metadata, revision and protected roots.", 'workspace', { surface: 'workspace', operation: 'status' }, '/api/workspaces/status', [
-		cStr('id', 'Workspace', 'Workspace id returned by workspace creation or list; tenant-scoped.', { required: true }),
-	]),
-	catalogEntry('workspace.read', 'workspace', 'Read workspace files', 'Reads one file (optionally a line range) or up to 16 files from a workspace.', 'workspace', { surface: 'workspace', operation: 'read' }, '/api/workspaces/read', [
-		cStr('id', 'Workspace', 'Workspace id returned by workspace creation or list; tenant-scoped.', { required: true }),
-		cFile('path', 'Path', 'One file to read.', { limits: { max_length: 512 } }),
-		cList('paths', 'Paths', 'Several files to read in one response (at most 16); mutually exclusive with path.', {
-			item_kind: 'file',
-			limits: { max_items: 16 },
-		}),
-		cInt('start_line', 'Start line', 'First line to return, 1-based (single-file form only).', 1, 9_223_372_036_854_775_807),
-		cInt('end_line', 'End line', 'Last line to return, 1-based inclusive (single-file form only).', 1, 9_223_372_036_854_775_807),
-		cInt('revision', 'Revision', 'Historical revision number to read instead of the current tree; omit for the current tree', 0, 9_223_372_036_854_775_807),
-	]),
-	catalogEntry('workspace.apply', 'workspace', 'Apply edit operations', 'Applies a batch of edit operations atomically and advances the workspace revision.', 'workspace', { surface: 'workspace', operation: 'apply' }, '/api/workspaces/apply', [
-		cStr('id', 'Workspace', 'Workspace id returned by workspace creation or list; tenant-scoped.', { required: true }),
-		cInt('expected_revision', 'Expected revision', 'Refuse a stale workspace with revision_conflict when the current revision differs.', 0, 9_223_372_036_854_775_807),
-		cEdits('ops', 'Edit operations', 'Edit operations tagged by op: write, edit, patch, mkdir, delete, move or copy (at most 200).', {
-			required: true,
-			limits: { max_items: 200 },
-		}),
-	], { destructive: true }),
-	catalogEntry('projects.list', 'projects', 'List projects', "List the tenant's projects newest first, each with its attached repositories.", 'workspace', routeBinding('/api/projects/list'), '/api/projects/list', [
-		cInt('limit', 'Limit', 'Maximum projects returned, 1..=200 (default 50).', 1, 200, { default: 50 }),
-	]),
-	catalogEntry('projects.get', 'projects', 'Get project', 'Read one project and its attached repositories.', 'workspace', routeBinding('/api/projects/get'), '/api/projects/get', [
-		cStr('id', 'Project id', 'Tenant-owned project UUID.', { required: true, limits: { max_length: 64 } }),
-	]),
-	catalogEntry('projects.add_repo', 'projects', 'Add repository to project', 'Attach an existing tenant workspace to a project as a named repository. Duplicate workspaces or names answer 409.', 'workspace', routeBinding('/api/projects/add_repo'), '/api/projects/add_repo', [
-		cStr('id', 'Project id', 'Tenant-owned project UUID.', { required: true, limits: { max_length: 64 } }),
-		cStr('workspace_id', 'Workspace id', 'Tenant-owned workspace UUID to attach to or detach from the project.', {
-			required: true,
-			limits: { max_length: 64 },
-		}),
-		cStr('name', 'Name', 'Project or repository name, 1..=200 bytes after trimming.', { limits: { max_length: 200 } }),
-	], { destructive: true }),
-	catalogEntry('github.pr_state', 'github', 'Pull request state', 'Reads a pull request state through the worker-side GitHub job using the read allowlist.', 'job', { surface: 'gateway', operation: 'pulls_state' }, '/api/github', [
-		cRepo('repo', 'Repository', "Target repository owner/name on github.com; the operation's allowlist must include it.", {
-			required: true,
-			limits: { max_length: 140 },
-		}),
-		cInt('pull_number', 'Pull request number', 'Pull request number (1-based).', 1, 4_294_967_295, { required: true }),
-	], { requires_repo: true }),
+	catalogEntry(
+		'workspace.status',
+		'workspace',
+		'Workspace status',
+		"Reads a workspace's metadata, revision and protected roots.",
+		'workspace',
+		{ surface: 'workspace', operation: 'status' },
+		'/api/workspaces/status',
+		[
+			cStr('id', 'Workspace', 'Workspace id returned by workspace creation or list; tenant-scoped.', {
+				required: true,
+			}),
+		],
+	),
+	catalogEntry(
+		'workspace.read',
+		'workspace',
+		'Read workspace files',
+		'Reads one file (optionally a line range) or up to 16 files from a workspace.',
+		'workspace',
+		{ surface: 'workspace', operation: 'read' },
+		'/api/workspaces/read',
+		[
+			cStr('id', 'Workspace', 'Workspace id returned by workspace creation or list; tenant-scoped.', {
+				required: true,
+			}),
+			cFile('path', 'Path', 'One file to read.', { limits: { max_length: 512 } }),
+			cList(
+				'paths',
+				'Paths',
+				'Several files to read in one response (at most 16); mutually exclusive with path.',
+				{
+					item_kind: 'file',
+					limits: { max_items: 16 },
+				},
+			),
+			cInt(
+				'start_line',
+				'Start line',
+				'First line to return, 1-based (single-file form only).',
+				1,
+				9_223_372_036_854_775_807,
+			),
+			cInt(
+				'end_line',
+				'End line',
+				'Last line to return, 1-based inclusive (single-file form only).',
+				1,
+				9_223_372_036_854_775_807,
+			),
+			cInt(
+				'revision',
+				'Revision',
+				'Historical revision number to read instead of the current tree; omit for the current tree',
+				0,
+				9_223_372_036_854_775_807,
+			),
+		],
+	),
+	catalogEntry(
+		'workspace.apply',
+		'workspace',
+		'Apply edit operations',
+		'Applies a batch of edit operations atomically and advances the workspace revision.',
+		'workspace',
+		{ surface: 'workspace', operation: 'apply' },
+		'/api/workspaces/apply',
+		[
+			cStr('id', 'Workspace', 'Workspace id returned by workspace creation or list; tenant-scoped.', {
+				required: true,
+			}),
+			cInt(
+				'expected_revision',
+				'Expected revision',
+				'Refuse a stale workspace with revision_conflict when the current revision differs.',
+				0,
+				9_223_372_036_854_775_807,
+			),
+			cEdits(
+				'ops',
+				'Edit operations',
+				'Edit operations tagged by op: write, edit, patch, mkdir, delete, move or copy (at most 200).',
+				{
+					required: true,
+					limits: { max_items: 200 },
+				},
+			),
+		],
+		{ destructive: true },
+	),
+	catalogEntry(
+		'projects.list',
+		'projects',
+		'List projects',
+		"List the tenant's projects newest first, each with its attached repositories.",
+		'workspace',
+		routeBinding('/api/projects/list'),
+		'/api/projects/list',
+		[cInt('limit', 'Limit', 'Maximum projects returned, 1..=200 (default 50).', 1, 200, { default: 50 })],
+	),
+	catalogEntry(
+		'projects.get',
+		'projects',
+		'Get project',
+		'Read one project and its attached repositories.',
+		'workspace',
+		routeBinding('/api/projects/get'),
+		'/api/projects/get',
+		[cStr('id', 'Project id', 'Tenant-owned project UUID.', { required: true, limits: { max_length: 64 } })],
+	),
+	catalogEntry(
+		'projects.add_repo',
+		'projects',
+		'Add repository to project',
+		'Attach an existing tenant workspace to a project as a named repository. Duplicate workspaces or names answer 409.',
+		'workspace',
+		routeBinding('/api/projects/add_repo'),
+		'/api/projects/add_repo',
+		[
+			cStr('id', 'Project id', 'Tenant-owned project UUID.', { required: true, limits: { max_length: 64 } }),
+			cStr(
+				'workspace_id',
+				'Workspace id',
+				'Tenant-owned workspace UUID to attach to or detach from the project.',
+				{
+					required: true,
+					limits: { max_length: 64 },
+				},
+			),
+			cStr('name', 'Name', 'Project or repository name, 1..=200 bytes after trimming.', {
+				limits: { max_length: 200 },
+			}),
+		],
+		{ destructive: true },
+	),
+	catalogEntry(
+		'github.pr_state',
+		'github',
+		'Pull request state',
+		'Reads a pull request state through the worker-side GitHub job using the read allowlist.',
+		'job',
+		{ surface: 'gateway', operation: 'pulls_state' },
+		'/api/github',
+		[
+			cRepo(
+				'repo',
+				'Repository',
+				"Target repository owner/name on github.com; the operation's allowlist must include it.",
+				{
+					required: true,
+					limits: { max_length: 140 },
+				},
+			),
+			cInt('pull_number', 'Pull request number', 'Pull request number (1-based).', 1, 4_294_967_295, {
+				required: true,
+			}),
+		],
+		{ requires_repo: true },
+	),
 ];
 
 function buildActionRequest(actionId, fields) {
@@ -1647,14 +1798,28 @@ function buildActionRequest(actionId, fields) {
 		return { method: 'POST', path: '/api/workspaces/apply', body };
 	}
 	if (action.endpoint.path === '/api/projects/list') {
-		return { method: 'POST', path: '/api/projects/list', body: typeof f.limit === 'number' ? { limit: f.limit } : {} };
+		return {
+			method: 'POST',
+			path: '/api/projects/list',
+			body: typeof f.limit === 'number' ? { limit: f.limit } : {},
+		};
 	}
 	return { method: action.endpoint.method || 'POST', path: action.endpoint.path, body: { ...f } };
 }
 
 const INSIGHT_RESPONSES = {
-	'/api/analysis/api-surface': { schema: 'coding.api_surface/1', routes: [], routes_total: 0, truncated: false },
-	'/api/analysis/entrypoints': { schema: 'coding.entrypoints/1', entrypoints: [], total: 0, truncated: false },
+	'/api/analysis/api-surface': {
+		schema: 'coding.api_surface/1',
+		routes: [],
+		routes_total: 0,
+		truncated: false,
+	},
+	'/api/analysis/entrypoints': {
+		schema: 'coding.entrypoints/1',
+		entrypoints: [],
+		total: 0,
+		truncated: false,
+	},
 	'/api/validation/architecture-rules': {
 		schema: 'coding.architecture_rules/1',
 		rules: [],
@@ -1677,8 +1842,20 @@ const INSIGHT_RESPONSES = {
 		not_computed: 0,
 		truncated: false,
 	},
-	'/api/validation/references': { schema: 'coding.references/1', references: [], broken: [], total: 0, truncated: false },
-	'/api/validation/stats': { schema: 'coding.validation_stats/1', files: 0, nodes: 0, edges: 0, truncated: false },
+	'/api/validation/references': {
+		schema: 'coding.references/1',
+		references: [],
+		broken: [],
+		total: 0,
+		truncated: false,
+	},
+	'/api/validation/stats': {
+		schema: 'coding.validation_stats/1',
+		files: 0,
+		nodes: 0,
+		edges: 0,
+		truncated: false,
+	},
 	'/api/security/report': {
 		status: 'ok',
 		coverage_complete: true,
@@ -2164,9 +2341,7 @@ const server = http.createServer(async (req, res) => {
 			const project = findProject(body.id);
 			const ws = findWorkspace(body.workspace_id);
 			const name =
-				typeof body.name === 'string' && body.name.trim().length > 0
-					? body.name.trim()
-					: ws.name || ws.id;
+				typeof body.name === 'string' && body.name.trim().length > 0 ? body.name.trim() : ws.name || ws.id;
 			if (project.repoRefs.some((ref) => ref.workspace_id === ws.id)) {
 				fail(409, 'project_conflict', `workspace ${ws.id} is already attached to this project`);
 			}
@@ -2246,7 +2421,9 @@ const server = http.createServer(async (req, res) => {
 			send(
 				res,
 				200,
-				truncated ? { entries: page, truncated: true, next: page[page.length - 1]?.path } : { entries: page, truncated: false },
+				truncated
+					? { entries: page, truncated: true, next: page[page.length - 1]?.path }
+					: { entries: page, truncated: false },
 			);
 			return;
 		}
@@ -2452,8 +2629,7 @@ const server = http.createServer(async (req, res) => {
 					current_revision: ws.revision,
 				});
 			}
-			const targetRevision =
-				body.revision === undefined || body.revision === null ? 0 : body.revision;
+			const targetRevision = body.revision === undefined || body.revision === null ? 0 : body.revision;
 			const target = workspaceSnapshot(ws, targetRevision);
 			let restored = 0;
 			let deleted = 0;
@@ -2564,7 +2740,12 @@ const server = http.createServer(async (req, res) => {
 		if (pathname === '/api/github' && method === 'POST') {
 			if (!(await requireAuth(req, res))) return;
 			const body = (await readJson(req)) ?? {};
-			send(res, 200, { repo: body.repo ?? null, number: body.pull_number ?? null, state: 'open', checks: [] });
+			send(res, 200, {
+				repo: body.repo ?? null,
+				number: body.pull_number ?? null,
+				state: 'open',
+				checks: [],
+			});
 			return;
 		}
 		if (pathname === '/api/jobs/artifacts' && method === 'POST') {

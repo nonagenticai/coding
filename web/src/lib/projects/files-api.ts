@@ -45,11 +45,7 @@ export function workspaceRead(request: ReadRequest): Promise<ReadResponse> {
 	return apiPost<ReadResponse>('/api/workspaces/read', request);
 }
 
-export function workspaceReadFile(
-	id: string,
-	path: string,
-	revision?: number,
-): Promise<ReadResponse> {
+export function workspaceReadFile(id: string, path: string, revision?: number): Promise<ReadResponse> {
 	return workspaceRead(buildReadRequest(id, path, revision));
 }
 
