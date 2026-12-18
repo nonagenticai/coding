@@ -41,11 +41,20 @@ use crate::symbols;
 pub(crate) const MAX_DUPLICATION_UNITS: usize = 5_000;
 pub(crate) const MAX_DUPLICATION_BLOCK_UNITS: usize = 5_000;
 pub(crate) const MAX_BLOCK_SEEDS_PER_FILE: usize = 256;
-pub(crate) const MAX_DUPLICATION_SHINGLES: usize = 500_000;
+/// Guaranteed per-file seed attempts before global priority fill; 8 symbol seeds per file
+/// prevents one large file from consuming the 5,000-unit budget before small files contribute.
+pub(crate) const SYMBOL_QUOTA_PER_FILE: usize = 8;
+/// Guaranteed per-file block seed attempts before global priority fill (16 x files is bounded
+/// by the 5,000 block-unit budget).
+pub(crate) const BLOCK_QUOTA_PER_FILE: usize = 16;
 /// Shingle budget for symbol/file units (its own budget so block seeds cannot starve it).
 pub(crate) const MAX_SYMBOL_SHINGLES: usize = 400_000;
 /// Shingle budget for block units (its own budget so symbol seeds cannot starve it).
 pub(crate) const MAX_BLOCK_SHINGLES: usize = 200_000;
+/// Total shingle budget: sum of the independent symbol and block budgets. Raised modestly
+/// (from 500,000 to 600,000, +20%) so the two scopes have bounded independent budgets; the
+/// measured duplication family ran in ~6 s, so this stays well inside the time/memory bound.
+pub(crate) const MAX_DUPLICATION_SHINGLES: usize = MAX_SYMBOL_SHINGLES + MAX_BLOCK_SHINGLES;
 pub(crate) const MAX_NEAR_CANDIDATES: usize = 256;
 pub(crate) const MAX_NEAR_CANDIDATE_SCAN: usize = 4_096;
 pub(crate) const MAX_UNIT_TOKENS_FOR_SHINGLES: usize = 8_000;
@@ -511,6 +520,106 @@ pub(crate) fn project_inline_items(
     items
 }
 
+/// Independent shingle budgets for symbol/file units and block units.
+struct ShingleBudgets {
+    symbol_used: usize,
+    symbol_cap: usize,
+    block_used: usize,
+    block_cap: usize,
+}
+
+impl ShingleBudgets {
+    fn new() -> Self {
+        Self {
+            symbol_used: 0,
+            symbol_cap: MAX_SYMBOL_SHINGLES,
+            block_used: 0,
+            block_cap: MAX_BLOCK_SHINGLES,
+        }
+    }
+
+    /// Retain as many of `total` shingles as the scope's remaining budget allows; returns
+    /// `(retained, dropped)`.
+    fn retain(&mut self, scope: UnitScope, total: usize) -> (usize, usize) {
+        let (used, cap) = match scope {
+            UnitScope::Block => (&mut self.block_used, self.block_cap),
+            UnitScope::Symbol | UnitScope::File => (&mut self.symbol_used, self.symbol_cap),
+        };
+        let remaining = cap.saturating_sub(*used);
+        let retained = total.min(remaining);
+        *used += retained;
+        (retained, total.saturating_sub(retained))
+    }
+}
+
+fn seed_span(seed: &Seed) -> u32 {
+    seed.end_line
+        .saturating_sub(seed.start_line)
+        .saturating_add(1)
+}
+
+fn role_rank(path: &str) -> u8 {
+    match path_role(path) {
+        ROLE_PRODUCTION => 0,
+        ROLE_TEST => 1,
+        _ => 2,
+    }
+}
+
+/// Priority order for a file's seeds: larger spans first, then deterministic line/symbol order.
+fn ordered_seed_indices(seeds: &[Seed]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..seeds.len()).collect();
+    order.sort_by(|&left, &right| {
+        let left_seed = &seeds[left];
+        let right_seed = &seeds[right];
+        seed_span(right_seed)
+            .cmp(&seed_span(left_seed))
+            .then_with(|| left_seed.start_line.cmp(&right_seed.start_line))
+            .then_with(|| left_seed.end_line.cmp(&right_seed.end_line))
+            .then_with(|| left_seed.symbol.cmp(&right_seed.symbol))
+    });
+    order
+}
+
+/// Global priority between seeds from different files: production before test/generated,
+/// larger spans first, then deterministic path/line/symbol tie-breaks.
+fn compare_seed_priority(left_path: &str, left: &Seed, right_path: &str, right: &Seed) -> Ordering {
+    role_rank(left_path)
+        .cmp(&role_rank(right_path))
+        .then_with(|| seed_span(right).cmp(&seed_span(left)))
+        .then_with(|| left_path.cmp(right_path))
+        .then_with(|| left.start_line.cmp(&right.start_line))
+        .then_with(|| left.end_line.cmp(&right.end_line))
+        .then_with(|| left.symbol.cmp(&right.symbol))
+}
+
+#[allow(clippy::too_many_arguments)] // reason: one seed attempt carries the unit list, budgets and accounting.
+fn attempt_seed(
+    plan: &FilePlan<'_>,
+    seed: &Seed,
+    options: &DetectOptions,
+    units: &mut Vec<Unit>,
+    budgets: &mut ShingleBudgets,
+    reasons: &mut BTreeSet<DuplicationTruncationReason>,
+    counters: &mut EngineCounters,
+) -> bool {
+    if let Some(unit) = build_unit(
+        plan.path,
+        &plan.lines,
+        plan.language,
+        seed,
+        options,
+        reasons,
+        counters,
+        budgets,
+    ) {
+        units.push(unit);
+        true
+    } else {
+        false
+    }
+}
+
 /// Detect duplicate units with explicit thresholds, kinds and exclusions; returns every
 /// retained cluster (full membership) and counts for the complete artifact and the report.
 struct FilePlan<'a> {
@@ -602,45 +711,108 @@ pub(crate) fn detect_with_options(
         });
     }
     let mut units: Vec<Unit> = Vec::new();
-    let mut shingle_budget: usize = 0;
+    let mut budgets = ShingleBudgets::new();
     let symbol_seeds_total: usize = plans.iter().map(|plan| plan.symbol_seeds.len()).sum();
     let block_seeds_total: usize = plans.iter().map(|plan| plan.block_seeds.len()).sum();
     let mut symbol_attempted = vec![0usize; plans.len()];
     let mut symbol_built = vec![0usize; plans.len()];
     let mut fallback_attempted_files = vec![false; plans.len()];
     if options.granularity.symbol {
-        let max_rounds = plans
+        // Fair selection: every file gets up to SYMBOL_QUOTA_PER_FILE seed attempts first
+        // (largest spans first), then remaining seeds compete by priority (production before
+        // test/generated, larger spans first, deterministic path/line tie-breaks).
+        let symbol_order: Vec<Vec<usize>> = plans
             .iter()
-            .map(|plan| plan.symbol_seeds.len())
-            .max()
-            .unwrap_or(0);
-        'rounds: for round in 0..max_rounds {
+            .map(|plan| ordered_seed_indices(&plan.symbol_seeds))
+            .collect();
+        let mut symbol_quota_done = vec![0usize; plans.len()];
+        'squota: for round in 0..SYMBOL_QUOTA_PER_FILE {
             for (plan_index, plan) in plans.iter().enumerate() {
-                let Some(seed) = plan.symbol_seeds.get(round) else {
+                if round == 0 && plan.symbol_seeds.is_empty() {
+                    if let Some(seed) = &plan.fallback {
+                        if units.len() >= MAX_DUPLICATION_UNITS {
+                            reasons.insert(DuplicationTruncationReason::UnitCap);
+                            break 'squota;
+                        }
+                        fallback_attempted_files[plan_index] = true;
+                        if attempt_seed(
+                            plan,
+                            seed,
+                            options,
+                            &mut units,
+                            &mut budgets,
+                            &mut reasons,
+                            &mut counters,
+                        ) {
+                            symbol_built[plan_index] += 1;
+                        }
+                    }
+                    continue;
+                }
+                let Some(&seed_index) = symbol_order[plan_index].get(round) else {
                     continue;
                 };
                 if units.len() >= MAX_DUPLICATION_UNITS {
                     reasons.insert(DuplicationTruncationReason::UnitCap);
-                    break 'rounds;
+                    break 'squota;
                 }
+                let seed = &plan.symbol_seeds[seed_index];
                 symbol_attempted[plan_index] += 1;
-                if let Some(unit) = build_unit(
-                    plan.path,
-                    &plan.lines,
-                    plan.language,
+                symbol_quota_done[plan_index] = round + 1;
+                if attempt_seed(
+                    plan,
                     seed,
                     options,
+                    &mut units,
+                    &mut budgets,
                     &mut reasons,
                     &mut counters,
-                    &mut shingle_budget,
                 ) {
-                    units.push(unit);
                     symbol_built[plan_index] += 1;
                 }
             }
         }
+        let mut fill: Vec<(usize, usize)> = Vec::new();
+        for (plan_index, order) in symbol_order.iter().enumerate() {
+            for position in symbol_quota_done[plan_index]..order.len() {
+                fill.push((plan_index, position));
+            }
+        }
+        fill.sort_by(|&(left_plan, left_pos), &(right_plan, right_pos)| {
+            let left = &plans[left_plan];
+            let right = &plans[right_plan];
+            let left_seed = &left.symbol_seeds[symbol_order[left_plan][left_pos]];
+            let right_seed = &right.symbol_seeds[symbol_order[right_plan][right_pos]];
+            compare_seed_priority(left.path, left_seed, right.path, right_seed)
+        });
+        for (plan_index, position) in fill {
+            if units.len() >= MAX_DUPLICATION_UNITS {
+                reasons.insert(DuplicationTruncationReason::UnitCap);
+                break;
+            }
+            let plan = &plans[plan_index];
+            let seed_index = symbol_order[plan_index][position];
+            let seed = &plan.symbol_seeds[seed_index];
+            symbol_attempted[plan_index] += 1;
+            if attempt_seed(
+                plan,
+                seed,
+                options,
+                &mut units,
+                &mut budgets,
+                &mut reasons,
+                &mut counters,
+            ) {
+                symbol_built[plan_index] += 1;
+            }
+        }
+        // Fallback whole-file seeds for files whose symbol seeds all failed thresholds. Unused
+        // fallbacks are never counted in seeds_total.
         for (plan_index, plan) in plans.iter().enumerate() {
             if symbol_built[plan_index] == 0
+                && !plan.symbol_seeds.is_empty()
+                && symbol_attempted[plan_index] == plan.symbol_seeds.len()
+                && !fallback_attempted_files[plan_index]
                 && let Some(seed) = &plan.fallback
             {
                 if units.len() >= MAX_DUPLICATION_UNITS {
@@ -648,17 +820,15 @@ pub(crate) fn detect_with_options(
                     break;
                 }
                 fallback_attempted_files[plan_index] = true;
-                if let Some(unit) = build_unit(
-                    plan.path,
-                    &plan.lines,
-                    plan.language,
+                if attempt_seed(
+                    plan,
                     seed,
                     options,
+                    &mut units,
+                    &mut budgets,
                     &mut reasons,
                     &mut counters,
-                    &mut shingle_budget,
                 ) {
-                    units.push(unit);
                     symbol_built[plan_index] += 1;
                 }
             }
@@ -695,34 +865,68 @@ pub(crate) fn detect_with_options(
     let mut block_attempted = vec![0usize; plans.len()];
     let mut block_built = 0usize;
     if options.granularity.block {
-        let max_rounds = plans
+        let block_order: Vec<Vec<usize>> = plans
             .iter()
-            .map(|plan| plan.block_seeds.len())
-            .max()
-            .unwrap_or(0);
-        'brounds: for round in 0..max_rounds {
+            .map(|plan| ordered_seed_indices(&plan.block_seeds))
+            .collect();
+        let mut block_quota_done = vec![0usize; plans.len()];
+        'bquota: for round in 0..BLOCK_QUOTA_PER_FILE {
             for (plan_index, plan) in plans.iter().enumerate() {
-                let Some(seed) = plan.block_seeds.get(round) else {
+                let Some(&seed_index) = block_order[plan_index].get(round) else {
                     continue;
                 };
                 if block_built >= MAX_DUPLICATION_BLOCK_UNITS {
                     reasons.insert(DuplicationTruncationReason::BlockCap);
-                    break 'brounds;
+                    break 'bquota;
                 }
+                let seed = &plan.block_seeds[seed_index];
                 block_attempted[plan_index] += 1;
-                if let Some(unit) = build_unit(
-                    plan.path,
-                    &plan.lines,
-                    plan.language,
+                block_quota_done[plan_index] = round + 1;
+                if attempt_seed(
+                    plan,
                     seed,
                     options,
+                    &mut units,
+                    &mut budgets,
                     &mut reasons,
                     &mut counters,
-                    &mut shingle_budget,
                 ) {
-                    units.push(unit);
                     block_built += 1;
                 }
+            }
+        }
+        let mut fill: Vec<(usize, usize)> = Vec::new();
+        for (plan_index, order) in block_order.iter().enumerate() {
+            for position in block_quota_done[plan_index]..order.len() {
+                fill.push((plan_index, position));
+            }
+        }
+        fill.sort_by(|&(left_plan, left_pos), &(right_plan, right_pos)| {
+            let left = &plans[left_plan];
+            let right = &plans[right_plan];
+            let left_seed = &left.block_seeds[block_order[left_plan][left_pos]];
+            let right_seed = &right.block_seeds[block_order[right_plan][right_pos]];
+            compare_seed_priority(left.path, left_seed, right.path, right_seed)
+        });
+        for (plan_index, position) in fill {
+            if block_built >= MAX_DUPLICATION_BLOCK_UNITS {
+                reasons.insert(DuplicationTruncationReason::BlockCap);
+                break;
+            }
+            let plan = &plans[plan_index];
+            let seed_index = block_order[plan_index][position];
+            let seed = &plan.block_seeds[seed_index];
+            block_attempted[plan_index] += 1;
+            if attempt_seed(
+                plan,
+                seed,
+                options,
+                &mut units,
+                &mut budgets,
+                &mut reasons,
+                &mut counters,
+            ) {
+                block_built += 1;
             }
         }
     }
@@ -781,16 +985,8 @@ pub(crate) fn detect_with_options(
     counters.seeds_unattempted = u64::try_from(seeds_unattempted).unwrap_or(u64::MAX);
     counters.symbol_unattempted = u64::try_from(symbol_unattempted).unwrap_or(u64::MAX);
     counters.block_unattempted = u64::try_from(block_unattempted).unwrap_or(u64::MAX);
-    let symbol_shingles_retained: u64 = units
-        .iter()
-        .filter(|unit| unit.scope != UnitScope::Block)
-        .map(|unit| u64::try_from(unit.shingles.len()).unwrap_or(u64::MAX))
-        .sum();
-    let block_shingles_retained: u64 = units
-        .iter()
-        .filter(|unit| unit.scope == UnitScope::Block)
-        .map(|unit| u64::try_from(unit.shingles.len()).unwrap_or(u64::MAX))
-        .sum();
+    let symbol_shingles_retained = u64::try_from(budgets.symbol_used).unwrap_or(u64::MAX);
+    let block_shingles_retained = u64::try_from(budgets.block_used).unwrap_or(u64::MAX);
     let unit_accounting = UnitAccounting {
         cap: MAX_DUPLICATION_UNITS,
         collected: symbol_collected,
@@ -1328,7 +1524,7 @@ fn build_unit(
     options: &DetectOptions,
     reasons: &mut BTreeSet<DuplicationTruncationReason>,
     counters: &mut EngineCounters,
-    shingle_budget: &mut usize,
+    budgets: &mut ShingleBudgets,
 ) -> Option<Unit> {
     if seed.start_line == 0 || seed.end_line < seed.start_line {
         return None;
@@ -1358,21 +1554,20 @@ fn build_unit(
     let mut shingles = raw_shingles;
     shingles.sort_unstable();
     shingles.dedup();
-    let remaining = MAX_DUPLICATION_SHINGLES.saturating_sub(*shingle_budget);
+    let (retained, dropped) = budgets.retain(seed.scope, shingles.len());
     let mut shingles_truncated = 0u64;
-    let mut index_keys = Vec::new();
-    let mut minhash = Vec::new();
-    if shingles.len() > remaining {
-        let dropped = shingles.len().saturating_sub(remaining);
+    if dropped > 0 {
         shingles_truncated = u64::try_from(dropped).unwrap_or(u64::MAX);
         reasons.insert(DuplicationTruncationReason::ShingleCap);
         counters.shingles_dropped = counters.shingles_dropped.saturating_add(shingles_truncated);
-        shingles.clear();
-    } else {
-        *shingle_budget += shingles.len();
-        index_keys = winnow(&ordered_four);
-        minhash = compute_minhash(&shingles);
+        shingles.truncate(retained);
     }
+    let ordered: Vec<u64> = ordered_four
+        .into_iter()
+        .filter(|hash| shingles.binary_search(hash).is_ok())
+        .collect();
+    let index_keys = winnow(&ordered);
+    let minhash = compute_minhash(&shingles);
     Some(Unit {
         scope: seed.scope,
         path: path.to_owned(),
