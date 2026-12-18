@@ -837,7 +837,7 @@ mod tests {
         assert_eq!(bounded.status, "incomplete");
         assert!(!bounded.complete);
         assert!(bounded.summary.truncated);
-        assert!(bounded.notes.is_empty());
+        assert_eq!(bounded.notes.len(), 0);
 
         let mut dropped = report;
         dropped.drop_entries();

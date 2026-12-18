@@ -2251,24 +2251,21 @@ mod tests {
         assert_eq!(contracts["summary"]["truncated"], true);
         assert_eq!(contracts["complete"], false);
         assert_ne!(contracts["status"], "passed");
-        assert!(contracts["parse_errors"].as_array().unwrap().is_empty());
-        assert!(
-            contracts["allowlist"]["issues"]
-                .as_array()
-                .unwrap()
-                .is_empty()
+        assert_eq!(contracts["parse_errors"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            contracts["allowlist"]["issues"].as_array().unwrap().len(),
+            0
         );
-        assert!(
-            contracts["ratchet"]["failures"]
-                .as_array()
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            contracts["ratchet"]["failures"].as_array().unwrap().len(),
+            0
         );
-        assert!(
+        assert_eq!(
             contracts["ratchet"]["per_service"]
                 .as_array()
                 .unwrap()
-                .is_empty()
+                .len(),
+            0
         );
     }
 
