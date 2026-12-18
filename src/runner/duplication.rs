@@ -333,6 +333,7 @@ pub(crate) struct KindTotals {
     pub(crate) locations: usize,
     pub(crate) files: usize,
     pub(crate) duplicated_lines: u64,
+    pub(crate) removable_lines: u64,
 }
 
 /// The full detector outcome: every retained cluster (with full member locations, before the
@@ -458,7 +459,8 @@ pub(crate) fn detect(files: &[InputFile], walk_truncated: bool) -> DuplicationRe
         truncation_reasons: reasons.into_iter().collect(),
         coverage: DuplicationCoverage {
             files_walked: files_analyzed,
-            files_in_scope: files_analyzed,
+            files_eligible: files_analyzed,
+            files_outside_scope: 0,
             files_analyzed: outcome.files_analyzed,
             complete: !walk_truncated,
             ..DuplicationCoverage::default()
@@ -502,6 +504,7 @@ fn kind_summaries(totals: &[KindTotals], denominator: u64) -> Vec<DuplicationKin
             locations: totals.locations,
             files: totals.files,
             duplicated_lines: totals.duplicated_lines,
+            removable_lines: totals.removable_lines,
             ratio_bp: ratio_bp(totals.duplicated_lines, denominator),
         })
         .collect()
@@ -1164,6 +1167,7 @@ pub(crate) fn detect_with_options(
                 start_line: unit.start_line,
                 end_line: unit.end_line,
                 symbol: unit.symbol.clone(),
+                role: role.to_owned(),
             });
             engine_locations.push(EngineLocation {
                 path: unit.path.clone(),
@@ -1192,6 +1196,10 @@ pub(crate) fn detect_with_options(
             similarity: cluster.similarity,
             similarity_metric: cluster.kind.similarity_metric().to_owned(),
             granularity: cluster.scope.name().to_owned(),
+            same_file,
+            overlap_lines,
+            min_pairwise_similarity_bp: cluster.min_pairwise_similarity_bp,
+            actionable,
             locations_total: locations_len,
             locations_omitted: 0,
             locations,
@@ -1520,6 +1528,7 @@ struct Unit {
     shingles_truncated: u64,
 }
 
+#[derive(Debug)]
 struct Cluster {
     kind: DuplicationKind,
     scope: UnitScope,
@@ -3065,6 +3074,7 @@ fn kind_totals(clusters: &[Cluster], units: &[Unit]) -> Vec<KindTotals> {
             .filter(|cluster| cluster.kind == kind)
             .collect();
         let duplicated_lines = estimate_duplicated_lines(clusters, units, |k| k == kind, false);
+        let removable_lines = estimate_duplicated_lines(clusters, units, |k| k == kind, true);
         let mut files: BTreeSet<&str> = BTreeSet::new();
         let mut locations = 0usize;
         for cluster in &matching {
@@ -3079,6 +3089,7 @@ fn kind_totals(clusters: &[Cluster], units: &[Unit]) -> Vec<KindTotals> {
             locations,
             files: files.len(),
             duplicated_lines,
+            removable_lines,
         });
     }
     totals
@@ -3955,6 +3966,12 @@ mod tests {
                 "content_identity".to_owned()
             },
             granularity: "symbol".to_owned(),
+            same_file: false,
+            overlap_lines: 0,
+            min_pairwise_similarity_bp: similarity,
+            actionable: locations
+                .iter()
+                .any(|location| location.role == ROLE_PRODUCTION),
             locations_total,
             locations_omitted: 0,
             locations,
@@ -3977,6 +3994,7 @@ mod tests {
             start_line: 1,
             end_line: 5,
             symbol: Some("f".to_owned()),
+            role: path_role(path).to_owned(),
         }
     }
 
