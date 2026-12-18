@@ -2213,21 +2213,21 @@ async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
     assert_eq!(coding::workspace::sha256_hex(&fetched), raw_sha);
 
     // `/5` (current contract) is accepted alongside legacy `/2`–`/4`.
-    let raw5: &[u8] = br#"{"format":"coding.duplication/5","engine":{"name":"coding-duplication","version":"5.0.0","contract":"coding.duplication/5"}}"#;
-    let raw5_sha = coding::workspace::sha256_hex(raw5);
-    let raw5_upload = serde_json::json!({
+    let v5_payload: &[u8] = br#"{"format":"coding.duplication/5","engine":{"name":"coding-duplication","version":"5.0.0","contract":"coding.duplication/5"}}"#;
+    let v5_digest = coding::workspace::sha256_hex(v5_payload);
+    let v5_upload = serde_json::json!({
         "kind": "duplication_report",
         "format": "coding.duplication/5",
         "encoding": "gzip+json",
-        "sha256": raw5_sha,
-        "data": coding::runner::mutate::encode_gzip_base64(raw5),
+        "sha256": v5_digest,
+        "data": coding::runner::mutate::encode_gzip_base64(v5_payload),
     });
     let resp = post_artifact(
         state.clone(),
         "/api/jobs/artifacts/upload",
         None,
         Some(&token),
-        &raw5_upload,
+        &v5_upload,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2241,8 +2241,8 @@ async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let fetched = resp.into_body().collect().await.expect("body").to_bytes();
-    assert_eq!(fetched.as_ref(), raw5);
-    assert_eq!(coding::workspace::sha256_hex(&fetched), raw5_sha);
+    assert_eq!(fetched.as_ref(), v5_payload);
+    assert_eq!(coding::workspace::sha256_hex(&fetched), v5_digest);
 
     sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
         .bind(&tenant)
