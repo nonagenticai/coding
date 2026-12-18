@@ -444,7 +444,8 @@ pub struct ListJobsRequest {
     pub action_id: Option<String>,
 }
 
-/// One page of jobs.
+/// One page of job summaries. Rows omit the full `result` payload; read it with
+/// `POST /api/jobs/status` or `GET /api/jobs/{id}`.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct JobListPage {
     pub jobs: Vec<Job>,
@@ -453,7 +454,8 @@ pub struct JobListPage {
     pub next: Option<String>,
 }
 
-/// List jobs for the tenant with a keyset cursor and optional kind/status filters.
+/// List jobs for the tenant with a keyset cursor and optional kind/status filters. Each row is
+/// a summary without the full `result`; read the full result by id.
 ///
 /// # Errors
 ///

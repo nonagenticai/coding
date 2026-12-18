@@ -84,6 +84,29 @@ const JOB_COLUMNS: &str = r#"
     END AS duration_ms
 "#;
 
+/// The select list the jobs list route uses: the same columns as `JOB_COLUMNS` with the result
+/// payload replaced by `NULL::jsonb`. List rows are summaries and never read or serialize the
+/// full result; full results stay available through [`get_job`] (`POST /api/jobs/status`,
+/// `GET /api/jobs/{id}`) and the artifact routes. `NULL::jsonb` keeps [`JobRow`] unchanged, and
+/// `Job.result` skips `None` on the wire, so list rows omit the field entirely.
+const JOB_SUMMARY_COLUMNS: &str = r#"
+    id::text AS id,
+    kind,
+    status,
+    cancel_requested,
+    workspace_id::text AS workspace_id,
+    NULL::jsonb AS result,
+    error,
+    context,
+    to_char(queued_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS queued_at,
+    to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS started_at,
+    to_char(finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS finished_at,
+    CASE
+        WHEN started_at IS NOT NULL AND finished_at IS NOT NULL
+        THEN (EXTRACT(EPOCH FROM (finished_at - started_at)) * 1000)::bigint
+    END AS duration_ms
+"#;
+
 /// Create a job. A repeated `idempotency_key` for the same tenant returns the original job.
 ///
 /// # Errors
@@ -270,6 +293,10 @@ pub async fn get_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, AppEr
 /// `project_id` and `action_id` match `context->>'project_id'` / `context->>'action_id'`; jobs
 /// without context never match a context filter.
 ///
+/// Rows are summaries: each returned [`Job`] carries `result: None`, which is omitted on the
+/// wire. The result column is not read, so a page stays small even when individual results are
+/// large; use [`get_job`] for the full result.
+///
 /// # Errors
 ///
 /// `AppError::BadRequest` for a malformed `after` id, `AppError::Unavailable` when a stored row
@@ -287,7 +314,7 @@ pub async fn list_jobs(
 ) -> Result<(Vec<Job>, bool), AppError> {
     let sql = format!(
         r"
-        SELECT {JOB_COLUMNS} FROM jobs
+        SELECT {JOB_SUMMARY_COLUMNS} FROM jobs
         WHERE tenant_id = $1
           AND ($3::uuid IS NULL OR id > $3::uuid)
           AND ($4::text IS NULL OR kind = $4)
