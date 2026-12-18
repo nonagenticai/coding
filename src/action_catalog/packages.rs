@@ -662,7 +662,7 @@ mod tests {
 
     use super::*;
 
-    fn object(value: Value) -> Map<String, Value> {
+    fn object(value: &Value) -> Map<String, Value> {
         value.as_object().expect("object").clone()
     }
 
@@ -697,7 +697,7 @@ mod tests {
         let entry =
             crate::action_catalog::find("packages.system_script").expect("packages.system_script");
         let built = entry
-            .build_request(&object(json!({
+            .build_request(&object(&json!({
                 "workspace_id": "ws-1",
                 "revision": 3,
                 "manager": "apk"
@@ -712,7 +712,7 @@ mod tests {
         assert!(built.body.get("packages").is_none());
 
         let explicit = entry
-            .build_request(&object(json!({
+            .build_request(&object(&json!({
                 "packages": ["libssl-dev", "pkg-config"],
                 "manager": "brew",
                 "format": "shell"
@@ -726,11 +726,11 @@ mod tests {
         assert!(explicit.body.get("workspace_id").is_none());
 
         let bad_manager = entry
-            .build_request(&object(json!({"manager": "choco"})))
+            .build_request(&object(&json!({"manager": "choco"})))
             .expect_err("unsupported manager must fail field validation");
         assert!(bad_manager.to_string().contains("manager"));
         let bad_format = entry
-            .build_request(&object(json!({"format": "powershell"})))
+            .build_request(&object(&json!({"format": "powershell"})))
             .expect_err("unsupported format must fail field validation");
         assert!(bad_format.to_string().contains("format"));
     }

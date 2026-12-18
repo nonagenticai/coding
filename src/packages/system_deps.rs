@@ -1401,7 +1401,13 @@ mod tests {
         let yum = packages_for_manager(&result, "yum");
         assert!(yum.contains(&"libxml2-devel".to_owned()));
         assert_eq!(packages_for_manager(&result, "dnf"), yum);
-        assert!(packages_for_manager(&result, "pacman").is_empty());
-        assert!(packages_for_manager(&result, "zypper").is_empty());
+        assert_eq!(
+            packages_for_manager(&result, "pacman"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            packages_for_manager(&result, "zypper"),
+            Vec::<String>::new()
+        );
     }
 }

@@ -2016,14 +2016,11 @@ mod tests {
         let mut pairs = base_pairs();
         pairs.push((CONTRACT_ENV, "1"));
         let sandbox = Sandbox::new(config_with(&pairs)).expect("client");
-        match sandbox
+        if let Err(SandboxError::ContractNotEnabled) = sandbox
             .create_run("job-2", "tenant", JobKind::Contract, &spec)
             .await
         {
-            Err(SandboxError::ContractNotEnabled) => {
-                panic!("the gate must pass when {CONTRACT_ENV}=1")
-            }
-            _ => {}
+            panic!("the gate must pass when {CONTRACT_ENV}=1");
         }
     }
 
