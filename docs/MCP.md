@@ -22,6 +22,51 @@ gates only the browser console at `https://coding.nonagentic.ai`. The same licen
 the credential for the REST API, the CLI, CI (`CODING_GATE_TOKEN`), Claude Code/claude-fleet
 skills and the git hooks.
 
+## CLI catalog client (`coding actions` / `coding action`)
+
+The `coding` binary also reaches the whole action catalog from the command line
+(`src/client/actions.rs`, `src/main.rs`):
+
+```bash
+coding actions list [--group <g>] [--target <t>] [--json]
+coding actions show <id> [--json]
+coding action <id> [--input <file|-> | --<field> <value> ...] [--json] [--wait] [--confirm]
+coding action <id> --help
+```
+
+- **Catalog browsing** — `coding actions list` fetches `GET /api/actions` and prints a table
+  (`ID`, `GROUP`, `TARGET`, `DESTRUCTIVE`, `TITLE`), optionally filtered by `--group` and/or
+  `--target` (case-insensitive; an unknown group or target is a usage error). `--json` prints
+  the filtered catalog document. `coding actions show <id>` (or `coding action <id> --help`)
+  prints one entry's metadata and typed fields; `--json` renders the entry JSON.
+- **Invocation** — `coding action <id>` parses everything after the id:
+  `--<field> <value>` flags map primitive catalog fields (`string`/`text`/`enum`/`path`/`ref`/
+  `repo`/`file`/`symbol`/`snippet`, `integer`, `boolean` — a bare flag means true — and `list`
+  whose item kind is `string`/`enum`/`integer`); complex fields (`source`, `edits`,
+  `named_sources`, `test_cases`, object lists) are passed as a JSON object with
+  `--input <file>` or `--input -` (stdin). The same field cannot be given both ways.
+- **Build and submit** — the collected fields are validated and built server-side through
+  `POST /api/actions/build` (`{action_id, fields}` -> `{method, path, body}`); the client checks
+  that `path` is a relative `/api/…` path and sends the built request to its endpoint with the
+  same tenant header and bearer. Destructive catalog entries refuse to execute without
+  `--confirm` (usage exit 2, nothing built or sent).
+- **Waiting** — `--wait` applies to `job`-target actions only (other targets are a usage
+  error): after the job is created the client polls it to a terminal state (Ctrl-C asks the
+  service to cancel it) and maps the verdict to the exit code. Without `--wait`, a job action
+  prints the job id and created status (or the created job JSON with `--json`) and returns 0;
+  non-job responses print as text or pretty JSON with `--json`.
+- **Connection and auth** — every command accepts `--url` (falls back to `CODING_URL`),
+  `--tenant` (falls back to `CODING_TENANT`, then `local`) and `--token` (falls back in order to
+  `CODING_TOKEN`, `CODING_GATE_TOKEN`, then `git config coding.token`). The token is sent as
+  `Authorization: Bearer …`.
+- **Exit codes** — the client contract: `0` success, `1` a check failed, `2` usage, unknown
+  action id, invalid/missing action fields, a build refusal or an unsupported job,
+  `3` infrastructure, `130` interrupted.
+
+`tests/cli_actions.rs` drives the CLI against a local fake HTTP server (list/show/help, build
+and submit, job `--wait` polling, destructive confirmation, env-token auth, build/usage errors
+and `--input -` stdin).
+
 ## Remote HTTP MCP (`https://api.nonagentic.ai/coding/mcp`)
 
 The `coding` server mounts `POST /mcp` beside `/api/openapi.json` (raw JSON-RPC, not part of the
@@ -155,7 +200,65 @@ It never writes repository file content, tool arguments with file text, or `CODI
 ## Tool surface
 
 All tool names are exposed under the MCP server name `coding`, so Claude Code sees them as
-`mcp__coding__<tool>`.
+`mcp__coding__<tool>`. `tools/list` returns the fixed tools documented below plus one generated
+tool per action in `GET /api/actions`; both transports serve the same list.
+
+### Catalog-generated tools
+
+Every action in the static action catalog (`src/action_catalog/`) becomes an MCP tool
+(`src/mcp/actions.rs`, appended to `tools::definitions()`):
+
+- **Name** — `coding_action_<id>` where dots in the action id become underscores, so `job.test`
+  is `coding_action_job_test` and `github.gateway.issues_create` is
+  `coding_action_github_gateway_issues_create`. The tool `title` is the catalog title; the
+  description names the action id, its execution target (`job`, `github`, `workspace` or
+  `session`) and adds a destructive-confirmation note when the entry is marked destructive.
+- **Input schema** — generated from the entry's typed field descriptors: `string`, `text`,
+  `path`, `ref`, `repo`, `file`, `symbol` and `snippet` fields are strings (`maxLength`/`pattern`
+  when set), `enum` is a string enum, `integer` carries `minimum`/`maximum`, `boolean` is a
+  boolean, `list` is an array (`items` typed; `maxItems` when set), `edits` is an array of typed
+  `EditOp` objects, `test_cases` is an array of record-case objects
+  (`{name, status, duration_ms?, message?}`), `named_sources` is an array of objects, and
+  `source` is an object. Declared defaults are included; `required` lists required fields;
+  `additionalProperties` is `false`.
+- **Execution** — a call validates arguments through the entry's typed request builder (the same
+  builder as `POST /api/actions/build`; unknown, missing, mistyped or out-of-range values fail
+  with class `invalid_argument`), then executes the produced request against the coding API via
+  the transport's `Context.post`. Only `POST` requests are supported. Auth and tenancy are the
+  transport's own: stdio uses `CODING_URL`, `CODING_TENANT` and optional `CODING_TOKEN`; HTTP
+  loops back to the service's own listener with only the inbound `x-tenant-id`.
+- **Synchronous** — catalog-generated tools are not task-augmentable; they carry no
+  `execution.taskSupport` and always return the normal `CallToolResult` (the SEP-2663 task
+  helpers apply to the fixed job-backed tools only). The tool covers the catalog's action groups:
+  job kinds (`job.<kind>`), analyze families, security/dependencies, GitHub legacy and gateway
+  operations, workspace routes and edit ops, git, contracts (`contract.<mode>`, `contract.scan`,
+  `contract.capabilities`), testing, quality, sessions, packages, annotations/evidence,
+  validation/analysis, projects and `webhooks.list`. `POST /api/webhooks/github` is a
+  GitHub-to-server signed callback and is deliberately not catalogued (no `webhooks.github.receive`
+  tool).
+- **Local filesystem** — no catalog tool reads the server's local filesystem. Only the
+  stdio-only fixed tools `source_upload` and `workspace_open` with `from.kind: "local"` do (see
+  [Local source upload](#local-source-upload)); over HTTP they fail with class `unsupported`.
+
+### Resources
+
+`initialize` advertises `resources: {"listChanged": false, "subscribe": false}`. The server
+exposes no static resources: `resources/list` returns `resources: []` together with the four
+bounded templates, and `resources/templates/list` returns the same four templates. All are
+read-only projections of bounded coding API routes and use the transport's normal auth and
+tenant path:
+
+| URI template | reads | backing route |
+|---|---|---|
+| `coding://jobs/{id}/result` | job status, timings and typed result JSON | `POST /api/jobs/status` |
+| `coding://workspaces/{workspace_id}/file/{+path}` | one workspace file's text, optional `?start_line=&end_line=` | `POST /api/workspaces/read` |
+| `coding://workspaces/{workspace_id}/graph` | deterministic code graph (`coding.graph/1`) | `POST /api/workspaces/graph` |
+| `coding://projects/{project_id}/graph` | combined multi-repo project graph | `POST /api/projects/graph` |
+
+`{+path}` is percent-decoded before the read request; only `start_line` and `end_line` query
+parameters are accepted. `resources/read` returns
+`contents: [{uri, mimeType: "application/json", text: <serialized JSON>}]`; an unknown or
+malformed URI is `-32602` with class `invalid_argument`. Resources read no local filesystem.
 
 ### Workspaces
 
@@ -172,7 +275,7 @@ All tool names are exposed under the MCP server name `coding`, so Claude Code se
 | `workspace_diff` | `POST /api/workspaces/diff` |
 | `workspace_revisions` | `POST /api/workspaces/revisions` |
 | `workspace_checkpoint` | `POST /api/workspaces/checkpoint` |
-| `workspace_blob` | `POST /api/workspaces/blob` (base64 byte range) |
+| `workspace_blob` | `POST /api/workspaces/blob` (base64 byte range; optional `revision` for historical bytes) |
 | `github_call` | `POST /api/github` (typed gateway op + fields; bounded diff ops `commits_files`, `pulls_files`, `pulls_commits_list`, `commits_compare`) |
 | `workspace_graph` | `POST /api/workspaces/graph` (code graph + optional analyses) |
 | `workspace_architecture` | `POST /api/workspaces/architecture` (architecture bundle) |
@@ -241,13 +344,16 @@ entries, and commit messages at 4 KiB; anything clipped sets `patch_truncated` a
 |---|---|
 | `list_files` | `POST /api/workspaces/tree` |
 | `grep` | `POST /api/workspaces/search` |
-| `read_file` | `POST /api/workspaces/read` |
+| `read_file` | `POST /api/workspaces/read` (optional `revision` for historical bytes) |
 | `symbols` | `POST /api/workspaces/symbols` |
 | `write`, `edit`, `apply`, `patch`, `move`, `delete` | `POST /api/workspaces/apply` (one atomic ops batch) |
 
-Every mutation pins `expected_revision`: the argument if given, else the journal's known
-revision for that workspace, else the workspace's current revision fetched once from
-`/api/workspaces/status`. The successful response revision is recorded. Each mutation also gets
+`read_file` and `workspace_blob` accept an optional `revision` to read the workspace's files as
+recorded at that historical revision (omitted reads the current tree; an unknown revision is
+`not_found`, a negative revision `invalid_argument`). Every mutation pins `expected_revision`:
+the argument if given, else the journal's known revision for that workspace, else the
+workspace's current revision fetched once from `/api/workspaces/status`. The successful
+response revision is recorded. Each mutation also gets
 a deterministic `Idempotency-Key` (unless the caller supplies one) recorded in the journal.
 
 ### Jobs

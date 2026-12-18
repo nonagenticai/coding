@@ -1,0 +1,11 @@
+{
+  "_comment": "Attribution: shape translated from nonagenticai/contract_scanner_service dead_surface_allowlist.json. Every entry needs a non-empty reason.",
+  "entries": [
+    {
+      "service": "specra-core",
+      "method": "GET",
+      "path": "/api/invoices/webhook/{provider}",
+      "reason": "Inbound payment-provider webhook: the caller is an external system no in-repo axis can see."
+    }
+  ]
+}

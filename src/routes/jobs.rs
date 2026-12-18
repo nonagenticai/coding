@@ -16,7 +16,7 @@ use utoipa::ToSchema;
 
 use crate::AppState;
 use crate::domain::{
-    CreateJobRequest, ErrorBody, ErrorDetail, InputError, Job, JobKind, JobStatus,
+    CreateJobRequest, ErrorBody, ErrorDetail, InputError, Job, JobContext, JobKind, JobStatus,
     JobStatusRequest, Source,
 };
 use crate::error::AppError;
@@ -67,6 +67,13 @@ pub async fn create_job(
         .into_response();
     }
     if let Err(error) = req.input.validate(req.kind) {
+        return invalid_input(error);
+    }
+    // Context is display metadata only; it is still bounded and control-character free so a job
+    // response can never carry an unbounded or broken string.
+    if let Some(context) = &req.context
+        && let Err(error) = context.validate()
+    {
         return invalid_input(error);
     }
     // Repository creation is allowlisted by organisation, separately from the delivery/read
@@ -183,12 +190,16 @@ pub async fn create_job(
     let request_hash = crate::workspace::sha256_hex(
         format!("{}\n{}\n{}", req.kind.as_str(), input, req.timeout_seconds).as_bytes(),
     );
-    match store::create_job(
+    // Context is display metadata, so it is not part of the idempotency request hash: a replay
+    // with the same key returns the original job and its original context.
+    let context = req.context.unwrap_or_default();
+    match store::create_job_with_context(
         &state.pool,
         tenant.as_str(),
         req.kind,
         workspace_id.as_deref(),
         &input,
+        &context,
         req.idempotency_key.as_deref(),
         req.timeout_seconds,
         &request_hash,
@@ -409,7 +420,7 @@ const DEFAULT_LIST_LIMIT: u32 = 50;
 /// Largest jobs list page.
 const MAX_LIST_LIMIT: u32 = 200;
 
-/// List the tenant's jobs in id order, optionally filtered by kind or status.
+/// List the tenant's jobs in id order, optionally filtered by kind, status or context.
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListJobsRequest {
@@ -425,6 +436,12 @@ pub struct ListJobsRequest {
     /// Only jobs in this status.
     #[serde(default)]
     pub status: Option<JobStatus>,
+    /// Only jobs whose `context.project_id` matches this value.
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// Only jobs whose `context.action_id` matches this value.
+    #[serde(default)]
+    pub action_id: Option<String>,
 }
 
 /// One page of jobs.
@@ -471,6 +488,17 @@ pub async fn list_jobs(
         )
         .into_response();
     }
+    for (field, value) in [
+        ("project_id", req.project_id.as_deref()),
+        ("action_id", req.action_id.as_deref()),
+    ] {
+        if let Some(value) = value
+            && let Err(error) = JobContext::validate_field(field, value)
+        {
+            return AppError::coded(StatusCode::BAD_REQUEST, error.code, error.message)
+                .into_response();
+        }
+    }
     match store::list_jobs(
         &state.pool,
         tenant.as_str(),
@@ -478,6 +506,8 @@ pub async fn list_jobs(
         req.after.as_deref(),
         req.kind,
         req.status,
+        req.project_id.as_deref(),
+        req.action_id.as_deref(),
     )
     .await
     {

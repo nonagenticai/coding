@@ -67,6 +67,9 @@ pub struct RunnerCapabilities {
     /// Whether `repo_file` accepts a branch or tag ref as well as a full commit, resolving it to
     /// its commit before reading the file.
     pub repo_file_refs: bool,
+    /// Whether the runner implements the pure-Rust `contract` kind (`coding.contracts/1`).
+    /// Deployment gate: worker env `CODING_RUNNER_CONTRACT`.
+    pub contract: bool,
 }
 
 /// One accepted job kind and where it executes.
@@ -118,6 +121,15 @@ pub struct AnalyzeFamilyCapability {
 pub struct ScanCheckCapability {
     pub name: &'static str,
     pub description: &'static str,
+}
+
+/// One contract mode a `contract` job evaluates; reports use `output_schema`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContractModeCapability {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// Schema identifier of the typed report attached to the job result.
+    pub output_schema: &'static str,
 }
 
 /// Upload limits enforced by `POST /api/sources`.
@@ -177,6 +189,8 @@ pub struct Capabilities {
     pub schemas: &'static [&'static str],
     pub analyze_families: &'static [AnalyzeFamilyCapability],
     pub scan_checks: &'static [ScanCheckCapability],
+    /// Additive contract-kind modes (`contract` job) and their output schema.
+    pub contract_modes: &'static [ContractModeCapability],
     pub sources: SourcesCapability,
     pub presets: &'static [PresetCapability],
 }
@@ -358,6 +372,38 @@ const JOB_KINDS: &[JobKindCapability] = &[
     job_kind("architecture", "worker"),
     job_kind("traceability", "worker"),
     job_kind("impact", "worker"),
+    JobKindCapability {
+        name: "contract",
+        execution: "pod",
+        title: Some("Contract check"),
+        description: Some(
+            "Check a source tree's implemented HTTP, GraphQL, CLI and UI surfaces against \
+             declared contracts in the runner Pod.",
+        ),
+        source_kinds: Some(SOURCE_KINDS),
+        requires_source: Some(true),
+    },
+    JobKindCapability {
+        name: "hunt",
+        execution: "worker",
+        title: Some("Bug hunt"),
+        description: Some(
+            "Hunt a source tree for bug-hunter findings in the worker process, with no Pod.",
+        ),
+        source_kinds: Some(SOURCE_KINDS),
+        requires_source: Some(true),
+    },
+    JobKindCapability {
+        name: "ci_wait",
+        execution: "worker",
+        title: Some("Wait for CI"),
+        description: Some(
+            "Poll GitHub check runs and Actions runs for a pull request or commit until they \
+             reach a terminal state, in the worker process.",
+        ),
+        source_kinds: None,
+        requires_source: Some(false),
+    },
 ];
 
 const UNSUPPORTED_KINDS: &[&str] = &["parity_perf"];
@@ -388,6 +434,7 @@ const RUNNER_CAPABILITIES: RunnerCapabilities = RunnerCapabilities {
     list_tests: true,
     race: true,
     repo_file_refs: true,
+    contract: true,
 };
 const SCHEMAS: &[&str] = &[
     "coding.graph/1",
@@ -399,6 +446,7 @@ const SCHEMAS: &[&str] = &[
     "coding.duplication/2",
     "coding.duplication/3",
     "coding.duplication/4",
+    "coding.contracts/1",
 ];
 
 /// Ecosystems with tree-sitter parsing for structure, complexity and duplication.
@@ -684,6 +732,35 @@ const SCAN_CHECKS: &[ScanCheckCapability] = &[
     },
 ];
 
+const CONTRACT_MODES: &[ContractModeCapability] = &[
+    ContractModeCapability {
+        name: "check",
+        description: "Compares client calls against declared FastAPI routes, Pydantic models \
+                      and OpenAPI specs: route path, method, request/response fields, query \
+                      parameters and status codes. Output schema coding.contracts/1.",
+        output_schema: crate::contracts::CONTRACT_SCHEMA,
+    },
+    ContractModeCapability {
+        name: "dead_surface",
+        description: "Reconciles declared routes and GraphQL surface against attributed \
+                      consumers, the allowlist and the committed ratchet baseline.",
+        output_schema: crate::contracts::CONTRACT_SCHEMA,
+    },
+    ContractModeCapability {
+        name: "flow",
+        description: "Checks declared producer/consumer model edges (contracts/flow.json) for \
+                      missing fields, dropped required fields and incompatible type annotations.",
+        output_schema: crate::contracts::CONTRACT_SCHEMA,
+    },
+    ContractModeCapability {
+        name: "graphql",
+        description: "Validates GraphQL operation documents against the SDL schema or federated \
+                      supergraph: unknown fields and arguments, missing required arguments, \
+                      variable type positions and parse errors.",
+        output_schema: crate::contracts::CONTRACT_SCHEMA,
+    },
+];
+
 const ALL_PROFILES: &[&str] = &["rust", "python", "js", "go", "c", "java", "csharp"];
 const BUILD_PROFILES: &[&str] = &["rust", "js", "go", "c", "java", "csharp"];
 const NO_FAMILIES: &[&str] = &[];
@@ -782,6 +859,7 @@ fn capabilities_doc(source_repos: &[String]) -> Capabilities {
         schemas: SCHEMAS,
         analyze_families: ANALYZE_FAMILIES,
         scan_checks: SCAN_CHECKS,
+        contract_modes: CONTRACT_MODES,
         sources: sources_capability(source_repos),
         presets: PRESETS,
     }
@@ -1100,6 +1178,36 @@ mod tests {
         assert!(value.get("description").is_none());
         assert!(value.get("source_kinds").is_none());
         assert!(value.get("requires_source").is_none());
+    }
+
+    #[test]
+    fn document_lists_contract_modes_and_schema() {
+        let doc = capabilities_doc(&[]);
+        let names: Vec<&str> = doc.contract_modes.iter().map(|mode| mode.name).collect();
+        assert_eq!(names, vec!["check", "dead_surface", "flow", "graphql"]);
+        assert!(
+            doc.contract_modes
+                .iter()
+                .all(|mode| !mode.description.is_empty())
+        );
+        assert!(
+            doc.contract_modes
+                .iter()
+                .all(|mode| mode.output_schema == crate::contracts::CONTRACT_SCHEMA)
+        );
+        assert!(doc.schemas.contains(&crate::contracts::CONTRACT_SCHEMA));
+        assert!(doc.runner_capabilities.contract);
+        let contract = doc
+            .job_kinds
+            .iter()
+            .find(|kind| kind.name == "contract")
+            .expect("contract kind");
+        assert_eq!(contract.execution, "pod");
+        assert_eq!(
+            contract.source_kinds,
+            Some(&["inline", "upload", "workspace", "git"][..])
+        );
+        assert_eq!(contract.requires_source, Some(true));
     }
 
     #[test]

@@ -539,6 +539,9 @@ pub struct ReadRequest {
     /// Last line to return, 1-based inclusive (single-file form only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_line: Option<u64>,
+    /// Read the file(s) as recorded at this revision; omitted reads the current tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
 }
 
 #[allow(clippy::struct_excessive_bools)] // reason: the read payload carries independent file flags.
@@ -572,12 +575,13 @@ pub struct ReadResponse {
     pub files: Vec<ReadFile>,
 }
 
-/// Read one or more files as UTF-8 text, optionally a line range.
+/// Read one or more files as UTF-8 text, optionally a line range or a recorded revision.
 ///
 /// # Errors
 ///
-/// `workspace_not_found`, `file_not_found` (404), `invalid_request` for a bad range or an
-/// oversized batch response.
+/// `workspace_not_found`, `revision_not_found` or `file_not_found` (404), `workspace_invalid`
+/// (400) for a negative revision, `invalid_request` for a bad range or an oversized batch
+/// response.
 #[utoipa::path(
     post,
     path = "/api/workspaces/read",
@@ -586,7 +590,8 @@ pub struct ReadResponse {
     request_body = ReadRequest,
     responses(
         (status = 200, description = "File contents", body = ReadResponse),
-        (status = 404, description = "Workspace or file not found"),
+        (status = 400, description = "Invalid revision or line range"),
+        (status = 404, description = "Workspace, revision or file not found"),
         (status = 413, description = "Batch response over the read cap"),
     )
 )]
@@ -624,8 +629,15 @@ pub async fn workspace_read(
     for path in &wanted {
         validate_path(path).map_err(|error| ws_error(&error))?;
     }
+    validate_requested_revision(req.revision)?;
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
-    let all_meta = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
+    let all_meta = match req.revision {
+        Some(revision) => {
+            workspace_store::list_revision_files(&state.pool, tenant.as_str(), &req.id, revision)
+                .await?
+        }
+        None => workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?,
+    };
     let by_path: BTreeMap<&str, &FileMeta> = all_meta
         .iter()
         .map(|meta| (meta.path.as_str(), meta))
@@ -737,6 +749,22 @@ pub struct BlobRequest {
     /// Bytes to return; default and inline chunk cap 512 KiB, at most the 8 MiB file cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<u64>,
+    /// Read the file as recorded at this revision; omitted reads the current tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+}
+
+/// Reject a negative requested revision with the same `workspace_invalid` code the restore and
+/// checkpoint routes use.
+fn validate_requested_revision(revision: Option<i64>) -> Result<(), AppError> {
+    if matches!(revision, Some(value) if value < 0) {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            "revision must be >= 0".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -756,12 +784,13 @@ pub struct BlobResponse {
 }
 
 /// Read a byte range of one workspace file as base64, for binaries larger than the inline read
-/// cap. Static-path `POST` with the id in the body, like every workspace route.
+/// cap, optionally as recorded at a historical revision. Static-path `POST` with the id in the
+/// body, like every workspace route.
 ///
 /// # Errors
 ///
-/// `workspace_not_found` (404), `file_not_found` (404), `path_invalid` or `workspace_invalid`
-/// (400) for an invalid path, offset or length.
+/// `workspace_not_found`, `revision_not_found` or `file_not_found` (404), `path_invalid` or
+/// `workspace_invalid` (400) for an invalid path, revision, offset or length.
 #[utoipa::path(
     post,
     path = "/api/workspaces/blob",
@@ -770,8 +799,8 @@ pub struct BlobResponse {
     request_body = BlobRequest,
     responses(
         (status = 200, description = "Base64 byte chunk", body = BlobResponse),
-        (status = 400, description = "Invalid path, offset or length"),
-        (status = 404, description = "Workspace or file not found"),
+        (status = 400, description = "Invalid path, revision, offset or length"),
+        (status = 404, description = "Workspace, revision or file not found"),
     )
 )]
 pub async fn workspace_blob(
@@ -794,8 +823,15 @@ pub async fn workspace_blob(
             format!("length must be 1..={max_length}"),
         ));
     }
+    validate_requested_revision(req.revision)?;
     let _ = workspace_store::get(&state.pool, tenant.as_str(), &req.id).await?;
-    let metas = workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?;
+    let metas = match req.revision {
+        Some(revision) => {
+            workspace_store::list_revision_files(&state.pool, tenant.as_str(), &req.id, revision)
+                .await?
+        }
+        None => workspace_store::list_files(&state.pool, tenant.as_str(), &req.id).await?,
+    };
     let meta = metas
         .into_iter()
         .find(|meta| meta.path == path)

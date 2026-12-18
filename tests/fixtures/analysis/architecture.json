@@ -1,0 +1,18 @@
+{
+  "rules": [
+    {
+      "name": "no-b-to-a",
+      "kind": "no_import",
+      "from": ["b"],
+      "forbid": ["a"]
+    },
+    {
+      "name": "layer-order",
+      "kind": "layers",
+      "layers": [
+        {"name": "app", "patterns": ["app"]},
+        {"name": "core", "patterns": ["core"]}
+      ]
+    }
+  ]
+}

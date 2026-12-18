@@ -1,0 +1,22 @@
+# Attribution: translated from nonagenticai/contract_scanner_service
+# tests/unit/fixtures/supergraph_min.graphql — minimal supergraph-style schema.
+
+type Query {
+  rooms(projectId: ID!): [Room!]!
+  room(id: ID!): Room
+}
+
+type Mutation {
+  createRoom(roomId: ID!, input: RoomInput!): Room!
+}
+
+type Room {
+  id: ID!
+  name: String!
+  floor_id: ID!
+}
+
+input RoomInput {
+  name: String!
+  type: String
+}

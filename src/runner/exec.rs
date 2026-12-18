@@ -575,6 +575,7 @@ pub async fn run_in_with(
                 | JobKind::Format
                 | JobKind::Lock
                 | JobKind::Command
+                | JobKind::Contract
         ) && plan(unit.profile, spec.kind).is_none()
         {
             return RunnerResult::new(
@@ -664,6 +665,21 @@ pub async fn run_in_with(
         }
     }
     attach_sources(&mut result, multi, &mut infos);
+
+    // `contract` runs its pure-Rust evaluator over the materialised tree(s) in-process.
+    if spec.kind == JobKind::Contract {
+        let Some(contract) = spec.input.contract.as_ref() else {
+            result.status = Status::InvalidSpec;
+            "kind contract requires input.contract {mode, paths?}".clone_into(&mut result.summary);
+            return result;
+        };
+        let targets: Vec<(Option<String>, PathBuf)> = units
+            .iter()
+            .filter(|unit| unit.source.is_some())
+            .map(|unit| (unit.name.map(str::to_owned), unit_plan_dir(unit)))
+            .collect();
+        return crate::runner::contracts::execute(contract, &targets, result);
+    }
 
     // `parity_openapi` binds two or more materialised trees and compares their OpenAPI documents
     // in-process: no command plan, no database, no Redis. Its marker is the document itself, so

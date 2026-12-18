@@ -405,7 +405,10 @@ async fn tools_list_matches_stdio_and_marks_the_sixteen_task_tools() {
     let value = body_json(response).await;
     let result = assert_rpc_result(&value);
     let tools = result["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 50);
+    assert_eq!(
+        tools.len(),
+        50 + coding::action_catalog::catalog().actions.len()
+    );
     let mut marked = BTreeSet::new();
     for tool in tools {
         let name = tool["name"].as_str().expect("tool name");
@@ -1201,12 +1204,7 @@ async fn unknown_methods_and_bad_tool_calls_are_jsonrpc_errors_with_200() {
     let pool = test_pool().await;
     let replica = spawn_replica(&pool, true).await;
     let tenant = unique_tenant("methods-rpc");
-    for method in [
-        "resources/list",
-        "resources/read",
-        "tasks/list",
-        "tasks/result",
-    ] {
+    for method in ["tasks/list", "tasks/result"] {
         let body = task_call(5, method, json!({}));
         let response = replica.mcp_task(&tenant, &body).await;
         assert_eq!(response.status().as_u16(), 200, "{method}");

@@ -470,6 +470,10 @@ pub enum EditOp {
     /// Rename a file, or every file beneath a directory when `from` is a directory prefix.
     /// The destination must not already exist.
     Move { from: String, to: String },
+    /// Copy a file, or every file beneath a directory when `from` is a directory prefix.
+    /// File bytes, executable bit and symlink target are preserved; the source is untouched.
+    /// The destination must not already exist.
+    Copy { from: String, to: String },
 }
 
 /// What one operation did.
@@ -494,7 +498,9 @@ pub fn op_paths(op: &EditOp) -> Vec<&str> {
         | EditOp::Patch { path, .. }
         | EditOp::Mkdir { path }
         | EditOp::Delete { path } => vec![path.as_str()],
-        EditOp::Move { from, to } => vec![from.as_str(), to.as_str()],
+        EditOp::Move { from, to } | EditOp::Copy { from, to } => {
+            vec![from.as_str(), to.as_str()]
+        }
     }
 }
 
@@ -840,6 +846,81 @@ pub fn apply_ops(
                     }
                     outcomes.push(OpOutcome {
                         op: "move".to_owned(),
+                        path: to.clone(),
+                        from: Some(from.clone()),
+                        sha256: None,
+                        bytes: None,
+                    });
+                }
+            }
+            EditOp::Copy { from, to } => {
+                if from == to {
+                    return Err(WorkspaceError::Invalid(format!(
+                        "copy {from}: source and destination are the same path"
+                    )));
+                }
+                if file_at(&state, from) {
+                    if file_at(&state, to)
+                        || !children_under(&state, to).is_empty()
+                        || blocking_file_ancestor(&state, to).is_some()
+                    {
+                        return Err(WorkspaceError::EditConflict(format!(
+                            "copy {from} -> {to}: destination already exists"
+                        )));
+                    }
+                    let file = existing_file(&state, from)?;
+                    let sha = sha256_hex(&file.data);
+                    let bytes = u64::try_from(file.data.len()).unwrap_or(u64::MAX);
+                    state.insert(to.clone(), Some(file));
+                    outcomes.push(OpOutcome {
+                        op: "copy".to_owned(),
+                        path: to.clone(),
+                        from: Some(from.clone()),
+                        sha256: Some(sha),
+                        bytes: Some(bytes),
+                    });
+                } else {
+                    let children = children_under(&state, from);
+                    if children.is_empty() {
+                        return Err(WorkspaceError::EditConflict(format!(
+                            "path {from:?} does not exist in the workspace"
+                        )));
+                    }
+                    if path_under(from, to) {
+                        return Err(WorkspaceError::Invalid(format!(
+                            "copy {from} -> {to}: a directory cannot be copied into itself or its \
+                             descendant"
+                        )));
+                    }
+                    if path_under(to, from) {
+                        return Err(WorkspaceError::Invalid(format!(
+                            "copy {from} -> {to}: a directory cannot be copied into its ancestor"
+                        )));
+                    }
+                    if file_at(&state, to)
+                        || !children_under(&state, to).is_empty()
+                        || blocking_file_ancestor(&state, to).is_some()
+                    {
+                        return Err(WorkspaceError::EditConflict(format!(
+                            "copy {from} -> {to}: destination already exists"
+                        )));
+                    }
+                    let mut copied = Vec::with_capacity(children.len());
+                    for child in children {
+                        let suffix = &child[from.len() + 1..];
+                        let target = format!("{to}/{suffix}");
+                        if file_at(&state, &target) {
+                            return Err(WorkspaceError::EditConflict(format!(
+                                "copy {from} -> {to}: destination {target:?} already exists"
+                            )));
+                        }
+                        copied.push((target, existing_file(&state, &child)?));
+                    }
+                    for (target, file) in copied {
+                        state.insert(target, Some(file));
+                    }
+                    outcomes.push(OpOutcome {
+                        op: "copy".to_owned(),
                         path: to.clone(),
                         from: Some(from.clone()),
                         sha256: None,
@@ -2002,6 +2083,83 @@ mod tests {
                 }]
             ),
             Err(WorkspaceError::PathInvalid(_))
+        ));
+    }
+    #[test]
+    fn copy_preserves_bytes_mode_and_symlinks_and_keeps_source() {
+        let mut initial = tree(&[("a.txt", "hello\n")]);
+        let mut exec = initial["a.txt"].clone();
+        exec.executable = true;
+        initial.insert("run.sh".to_owned(), exec);
+        initial.insert("link".to_owned(), TreeFile::link("a.txt"));
+        let outcome = apply_ops(
+            &initial,
+            3,
+            11,
+            &[
+                EditOp::Copy {
+                    from: "a.txt".to_owned(),
+                    to: "copy.txt".to_owned(),
+                },
+                EditOp::Copy {
+                    from: "run.sh".to_owned(),
+                    to: "bin/run.sh".to_owned(),
+                },
+                EditOp::Copy {
+                    from: "link".to_owned(),
+                    to: "copy-link".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(outcome.writes["copy.txt"].data, b"hello\n");
+        assert!(!outcome.writes["copy.txt"].executable);
+        assert!(outcome.writes["bin/run.sh"].executable);
+        assert!(outcome.writes["copy-link"].symlink);
+        assert_eq!(outcome.writes["copy-link"].data, b"a.txt");
+        assert_eq!(initial["a.txt"].data, b"hello\n");
+        assert_eq!(outcome.deletes.len(), 0);
+        assert_eq!(outcome.file_count, 6);
+    }
+
+    #[test]
+    fn copy_directory_and_conflicts_are_checked() {
+        let initial = tree(&[("src/a.rs", "fn a() {}\n"), ("src/sub/b.rs", "fn b() {}\n")]);
+        let outcome = apply_ops(
+            &initial,
+            2,
+            22,
+            &[EditOp::Copy {
+                from: "src".to_owned(),
+                to: "dst".to_owned(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(outcome.writes["dst/a.rs"].data, b"fn a() {}\n");
+        assert_eq!(outcome.writes["dst/sub/b.rs"].data, b"fn b() {}\n");
+        assert!(matches!(
+            apply_ops(
+                &initial,
+                2,
+                22,
+                &[EditOp::Copy {
+                    from: "src".to_owned(),
+                    to: "src/inner".to_owned(),
+                }]
+            ),
+            Err(WorkspaceError::Invalid(_))
+        ));
+        assert!(matches!(
+            apply_ops(
+                &initial,
+                2,
+                22,
+                &[EditOp::Copy {
+                    from: "src/a.rs".to_owned(),
+                    to: "src/sub/b.rs".to_owned(),
+                }]
+            ),
+            Err(WorkspaceError::EditConflict(_))
         ));
     }
 }

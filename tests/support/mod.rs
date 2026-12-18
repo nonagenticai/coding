@@ -165,6 +165,7 @@ pub fn config(api_url: &str) -> SandboxConfig {
         nextest: true,
         scan: true,
         analyze: true,
+        contract: true,
         analyze_options: true,
         analyze_blocks: true,
         crate_map: true,

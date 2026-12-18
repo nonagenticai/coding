@@ -1,0 +1,1810 @@
+//! Gateway operations against a local fake GitHub HTTP API.
+//!
+//! Verifies every `POST /api/github` operation not already covered by the unit tests in
+//! `src/github_gateway.rs` and `tests/github_feedback.rs`: the exact HTTP method, path/query,
+//! headers and JSON body the gateway sends, response parsing and projections, and the mapping of
+//! GitHub error statuses into the service envelope.
+
+#![allow(clippy::too_many_lines, clippy::similar_names)] // reason: flat operation tables over a mock HTTP API.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+
+use coding::error::AppError;
+use coding::github_app::GitHubApp;
+use coding::github_gateway::{self, GithubAllowlists, GithubRequest};
+use coding::workspace::base64_encode;
+
+const REPO: &str = "acme/app";
+const TOKEN: &str = "ghs_gateway";
+const SHA40: &str = "0123456789abcdef0123456789abcdef01234567";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Fake GitHub API
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    query: Option<String>,
+    headers: HashMap<String, String>,
+    body: Option<Value>,
+    raw_body: Vec<u8>,
+}
+
+impl RecordedRequest {
+    fn target(&self) -> String {
+        match &self.query {
+            Some(query) => format!("{}?{query}", self.path),
+            None => self.path.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    #[allow(clippy::needless_pass_by_value)] // reason: callers pass json! literals for readability
+    fn json(status: u16, value: Value) -> Self {
+        Self {
+            status,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: value.to_string().into_bytes(),
+        }
+    }
+
+    fn bytes(status: u16, content_type: &str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            headers: vec![("content-type".to_owned(), content_type.to_owned())],
+            body,
+        }
+    }
+
+    fn empty(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+}
+
+#[derive(Clone)]
+struct Mock {
+    inner: Arc<Mutex<Inner>>,
+}
+
+struct Inner {
+    routes: HashMap<(String, String), Reply>,
+    requests: Vec<RecordedRequest>,
+    unexpected: usize,
+}
+
+impl Mock {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                routes: HashMap::new(),
+                requests: Vec::new(),
+                unexpected: 0,
+            })),
+        }
+    }
+
+    fn route(&self, method: &str, path: &str, reply: Reply) {
+        self.inner
+            .lock()
+            .expect("mock lock")
+            .routes
+            .insert((method.to_owned(), path.to_owned()), reply);
+    }
+
+    fn unexpected(&self) -> usize {
+        self.inner.lock().expect("mock lock").unexpected
+    }
+
+    fn take_requests(&self) -> Vec<RecordedRequest> {
+        std::mem::take(&mut self.inner.lock().expect("mock lock").requests)
+    }
+
+    fn take_api_requests(&self) -> Vec<RecordedRequest> {
+        self.take_requests()
+            .into_iter()
+            .filter(|request| !request.path.starts_with("/app/installations/"))
+            .collect()
+    }
+}
+
+async fn handler(State(mock): State<Mock>, request: Request) -> Response {
+    let method = request.method().as_str().to_owned();
+    let uri = request.uri().clone();
+    let mut headers = HashMap::new();
+    for (name, value) in request.headers() {
+        if let Ok(text) = value.to_str() {
+            headers.insert(name.as_str().to_ascii_lowercase(), text.to_owned());
+        }
+    }
+    let raw_body = to_bytes(request.into_body(), 4 * 1024 * 1024)
+        .await
+        .map_or_default(|bytes| bytes.to_vec());
+    let body = if raw_body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<Value>(&raw_body).ok()
+    };
+    let path = uri.path().to_owned();
+    let query = uri.query().map(str::to_owned);
+    let reply = {
+        let mut inner = mock.inner.lock().expect("mock lock");
+        inner.requests.push(RecordedRequest {
+            method: method.clone(),
+            path: path.clone(),
+            query,
+            headers,
+            body,
+            raw_body,
+        });
+        if let Some(reply) = inner.routes.get(&(method.clone(), path.clone())) {
+            reply.clone()
+        } else if method == "POST" && path.starts_with("/app/installations/") {
+            Reply::json(200, json!({"token": TOKEN}))
+        } else {
+            inner.unexpected += 1;
+            Reply::json(
+                500,
+                json!({"message": format!("unexpected {method} {path}")}),
+            )
+        }
+    };
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builder = Response::builder().status(status);
+    for (name, value) in &reply.headers {
+        builder = builder.header(name, value);
+    }
+    builder
+        .body(Body::from(reply.body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn serve(mock: Mock) -> String {
+    let app = Router::new().fallback(handler).with_state(mock);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock github");
+    let address = listener.local_addr().expect("mock github address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{address}")
+}
+
+async fn invoke(_mock: &Mock, base: &str, body: Value) -> Result<Value, AppError> {
+    let app = GitHubApp::with_signer("1", "2", base, |_| Ok(vec![1u8; 256]));
+    let source = vec![REPO.to_owned()];
+    let output = vec![REPO.to_owned()];
+    let admin = vec![REPO.to_owned()];
+    let lists = GithubAllowlists {
+        source: &source,
+        output: &output,
+        admin: &admin,
+    };
+    let request: GithubRequest = serde_json::from_value(body).expect("gateway request parses");
+    github_gateway::execute(Some(&app), &lists, &request).await
+}
+
+async fn run_ok(mock: &Mock, base: &str, body: Value) -> (Value, Vec<RecordedRequest>) {
+    let result = invoke(mock, base, body).await;
+    let requests = mock.take_api_requests();
+    let value = result.unwrap_or_else(|error| panic!("gateway op failed: {error:?}"));
+    (value, requests)
+}
+
+fn assert_common_headers(request: &RecordedRequest) {
+    let target = request.target();
+    assert_eq!(
+        request.headers.get("authorization").map(String::as_str),
+        Some("Bearer ghs_gateway"),
+        "authorization for {} {target}",
+        request.method
+    );
+    assert_eq!(
+        request.headers.get("accept").map(String::as_str),
+        Some("application/vnd.github+json"),
+        "accept for {target}"
+    );
+    assert_eq!(
+        request
+            .headers
+            .get("x-github-api-version")
+            .map(String::as_str),
+        Some("2022-11-28"),
+        "api version for {target}"
+    );
+    assert_eq!(
+        request.headers.get("user-agent").map(String::as_str),
+        Some("coding-github-gateway"),
+        "user agent for {target}"
+    );
+    if !request.raw_body.is_empty() {
+        assert_eq!(
+            request.headers.get("content-type").map(String::as_str),
+            Some("application/json"),
+            "content type for {target}"
+        );
+    }
+}
+
+fn assert_request(request: &RecordedRequest, method: &str, target: &str) {
+    assert_eq!(request.method, method, "method for {target}");
+    assert_eq!(request.target(), target, "target");
+    assert_common_headers(request);
+}
+
+fn assert_no_body(request: &RecordedRequest) {
+    assert!(
+        request.body.is_none() && request.raw_body.is_empty(),
+        "unexpected body on {} {}",
+        request.method,
+        request.target()
+    );
+}
+
+#[allow(clippy::needless_pass_by_value)] // reason: callers pass json! literals for readability
+fn assert_body(request: &RecordedRequest, expected: Value) {
+    assert_eq!(
+        request.body.as_ref().expect("json body"),
+        &expected,
+        "body for {} {}",
+        request.method,
+        request.target()
+    );
+}
+
+fn assert_coded(error: AppError, status: StatusCode, code: &str, retryable: bool) {
+    match error {
+        AppError::Coded {
+            status: actual,
+            code: actual_code,
+            retryable: actual_retryable,
+            ..
+        } => {
+            assert_eq!(actual, status, "status");
+            assert_eq!(actual_code, code, "code");
+            assert_eq!(actual_retryable, retryable, "retryable");
+        }
+        other => panic!("expected coded error, got {other:?}"),
+    }
+}
+
+fn repo_meta() -> Value {
+    json!({"full_name": REPO, "private": true, "default_branch": "main"})
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn token_mint_and_common_headers_are_exact() {
+    let mock = Mock::new();
+    mock.route(
+        "GET",
+        "/repos/acme/app/issues/1",
+        Reply::json(200, json!({"number": 1, "title": "hello"})),
+    );
+    let base = serve(mock.clone()).await;
+    let value = invoke(
+        &mock,
+        &base,
+        json!({"op": "issues_get", "repo": REPO, "issue_number": 1}),
+    )
+    .await
+    .expect("issue read");
+    assert_eq!(value["number"], 1);
+    assert_eq!(mock.unexpected(), 0);
+    let requests = mock.take_requests();
+    assert_eq!(requests.len(), 2);
+    let mint = &requests[0];
+    assert_eq!(mint.method, "POST");
+    assert_eq!(mint.path, "/app/installations/2/access_tokens");
+    assert_eq!(
+        mint.headers.get("user-agent").map(String::as_str),
+        Some("coding-worker")
+    );
+    assert_eq!(
+        mint.headers.get("accept").map(String::as_str),
+        Some("application/vnd.github+json")
+    );
+    assert_eq!(
+        mint.headers.get("x-github-api-version").map(String::as_str),
+        Some("2022-11-28")
+    );
+    let jwt = mint
+        .headers
+        .get("authorization")
+        .expect("jwt")
+        .strip_prefix("Bearer ")
+        .expect("bearer jwt");
+    assert_eq!(jwt.split('.').count(), 3, "RS256 JWT shape");
+    assert_eq!(mint.raw_body.as_slice(), b"");
+    let api = &requests[1];
+    assert_request(api, "GET", "/repos/acme/app/issues/1");
+    assert_no_body(api);
+}
+
+#[tokio::test]
+async fn issue_operations_build_and_parse_requests() {
+    let mock = Mock::new();
+    mock.route("GET", "/repos/acme/app", Reply::json(200, repo_meta()));
+    mock.route(
+        "POST",
+        "/repos/acme/app/issues",
+        Reply::json(201, json!({"number": 5, "title": "Bug", "state": "open"})),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/issues",
+        Reply::json(
+            200,
+            json!([
+                {"number": 1, "title": "issue"},
+                {"number": 2, "title": "pr", "pull_request": {"url": "u"}}
+            ]),
+        ),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/issues/9",
+        Reply::json(
+            200,
+            json!({"number": 9, "title": "PR", "pull_request": {"url": "u"}}),
+        ),
+    );
+    mock.route(
+        "PATCH",
+        "/repos/acme/app/issues/5",
+        Reply::json(
+            200,
+            json!({"number": 5, "state": "closed", "title": "Fixed"}),
+        ),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/issues/5/comments",
+        Reply::json(201, json!({"id": 100, "body": "hello"})),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/issues/5/labels",
+        Reply::json(200, json!([{"name": "bug"}])),
+    );
+    mock.route(
+        "DELETE",
+        "/repos/acme/app/issues/5/labels/bug",
+        Reply::json(200, json!([])),
+    );
+    mock.route(
+        "DELETE",
+        "/repos/acme/app/issues/5/labels/docs",
+        Reply::json(200, json!([])),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/issues/5",
+        Reply::json(
+            200,
+            json!({
+                "number": 5,
+                "title": "Issue",
+                "labels": [{"name": "bug"}],
+                "assignees": [{"login": "octo"}]
+            }),
+        ),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/issues/5/assignees",
+        Reply::json(201, json!({"number": 5})),
+    );
+    mock.route(
+        "DELETE",
+        "/repos/acme/app/issues/5/assignees",
+        Reply::json(200, json!({"number": 5})),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/milestones",
+        Reply::json(200, json!([{"number": 3, "title": "v1"}])),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/milestones",
+        Reply::json(201, json!({"number": 4, "title": "v2"})),
+    );
+    let base = serve(mock.clone()).await;
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "issues_create",
+            "repo": REPO,
+            "title": "Bug",
+            "body": "details",
+            "labels": ["bug", "docs"],
+            "assignees": ["octo"],
+            "milestone_number": 3
+        }),
+    )
+    .await;
+    assert_eq!(value["number"], 5);
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_no_body(&requests[0]);
+    assert_request(&requests[1], "POST", "/repos/acme/app/issues");
+    assert_body(
+        &requests[1],
+        json!({
+            "title": "Bug",
+            "body": "details",
+            "labels": ["bug", "docs"],
+            "assignees": ["octo"],
+            "milestone": 3
+        }),
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "issues_list",
+            "repo": REPO,
+            "state": "open",
+            "labels": ["bug", "urgent"],
+            "assignee": "octo",
+            "milestone_number": 3,
+            "page": 2,
+            "per_page": 50
+        }),
+    )
+    .await;
+    let items = value.as_array().expect("issues array");
+    assert_eq!(items.len(), 1, "pull requests stripped: {value}");
+    assert_eq!(items[0]["number"], 1);
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        "GET",
+        "/repos/acme/app/issues?state=open&labels=bug%2Curgent&assignee=octo\
+         &milestone=3&page=2&per_page=50",
+    );
+
+    let error = invoke(
+        &mock,
+        &base,
+        json!({"op": "issues_get", "repo": REPO, "issue_number": 9}),
+    )
+    .await
+    .expect_err("a pull request number is refused by issues_get");
+    match error {
+        AppError::BadRequest(message) => assert!(message.contains("pull request"), "{message}"),
+        other => panic!("expected BadRequest, got {other:?}"),
+    }
+    let requests = mock.take_api_requests();
+    assert_eq!(requests.len(), 1);
+    assert_request(&requests[0], "GET", "/repos/acme/app/issues/9");
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "issues_update",
+            "repo": REPO,
+            "issue_number": 5,
+            "title": "Fixed",
+            "body": "done",
+            "state": "closed",
+            "labels": ["done"],
+            "assignees": ["octo"],
+            "clear_milestone": true
+        }),
+    )
+    .await;
+    assert_eq!(value["state"], "closed");
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "PATCH", "/repos/acme/app/issues/5");
+    assert_body(
+        &requests[1],
+        json!({
+            "title": "Fixed",
+            "body": "done",
+            "state": "closed",
+            "labels": ["done"],
+            "assignees": ["octo"],
+            "milestone": null
+        }),
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "issues_comment", "repo": REPO, "issue_number": 5, "body": "hello"}),
+    )
+    .await;
+    assert_eq!(value["id"], 100);
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "POST", "/repos/acme/app/issues/5/comments");
+    assert_body(&requests[1], json!({"body": "hello"}));
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "issues_close",
+            "repo": REPO,
+            "issue_number": 5,
+            "body": "closing"
+        }),
+    )
+    .await;
+    assert_eq!(value["state"], "closed");
+    assert_eq!(requests.len(), 3);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "POST", "/repos/acme/app/issues/5/comments");
+    assert_body(&requests[1], json!({"body": "closing"}));
+    assert_request(&requests[2], "PATCH", "/repos/acme/app/issues/5");
+    assert_body(&requests[2], json!({"state": "closed"}));
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "issues_labels_add",
+            "repo": REPO,
+            "issue_number": 5,
+            "labels": ["bug"]
+        }),
+    )
+    .await;
+    assert_eq!(value["number"], 5);
+    assert_eq!(requests.len(), 3);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "POST", "/repos/acme/app/issues/5/labels");
+    assert_body(&requests[1], json!({"labels": ["bug"]}));
+    assert_request(&requests[2], "GET", "/repos/acme/app/issues/5");
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "issues_labels_remove",
+            "repo": REPO,
+            "issue_number": 5,
+            "labels": ["bug", "docs"]
+        }),
+    )
+    .await;
+    assert_eq!(value["number"], 5);
+    assert_eq!(requests.len(), 4);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(
+        &requests[1],
+        "DELETE",
+        "/repos/acme/app/issues/5/labels/bug",
+    );
+    assert_no_body(&requests[1]);
+    assert_request(
+        &requests[2],
+        "DELETE",
+        "/repos/acme/app/issues/5/labels/docs",
+    );
+    assert_request(&requests[3], "GET", "/repos/acme/app/issues/5");
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "issues_assignees_add",
+            "repo": REPO,
+            "issue_number": 5,
+            "assignees": ["octo"]
+        }),
+    )
+    .await;
+    assert_eq!(value["number"], 5);
+    assert_eq!(requests.len(), 3);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "POST", "/repos/acme/app/issues/5/assignees");
+    assert_body(&requests[1], json!({"assignees": ["octo"]}));
+    assert_request(&requests[2], "GET", "/repos/acme/app/issues/5");
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "issues_assignees_remove",
+            "repo": REPO,
+            "issue_number": 5,
+            "assignees": ["octo"]
+        }),
+    )
+    .await;
+    assert_eq!(value["number"], 5);
+    assert_eq!(requests.len(), 3);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "DELETE", "/repos/acme/app/issues/5/assignees");
+    assert_body(&requests[1], json!({"assignees": ["octo"]}));
+    assert_request(&requests[2], "GET", "/repos/acme/app/issues/5");
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "issues_milestones_list",
+            "repo": REPO,
+            "state": "open",
+            "page": 2,
+            "per_page": 10
+        }),
+    )
+    .await;
+    assert_eq!(value[0]["number"], 3);
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        "GET",
+        "/repos/acme/app/milestones?state=open&page=2&per_page=10",
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "issues_milestones_create",
+            "repo": REPO,
+            "title": "v2",
+            "state": "open",
+            "description": "second",
+            "due_on": "2026-12-31T00:00:00Z"
+        }),
+    )
+    .await;
+    assert_eq!(value["number"], 4);
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "POST", "/repos/acme/app/milestones");
+    assert_body(
+        &requests[1],
+        json!({
+            "title": "v2",
+            "state": "open",
+            "description": "second",
+            "due_on": "2026-12-31T00:00:00Z"
+        }),
+    );
+    assert_eq!(mock.unexpected(), 0);
+}
+
+#[tokio::test]
+async fn branch_and_commit_operations_build_and_parse_requests() {
+    let mock = Mock::new();
+    mock.route("GET", "/repos/acme/app", Reply::json(200, repo_meta()));
+    mock.route(
+        "GET",
+        "/repos/acme/app/branches",
+        Reply::json(200, json!([{"name": "main"}])),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/branches/feature/x",
+        Reply::json(
+            200,
+            json!({"name": "feature/x", "commit": {"sha": "abc123"}}),
+        ),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/git/ref/heads/main",
+        Reply::json(
+            200,
+            json!({"ref": "refs/heads/main", "object": {"sha": "base-sha"}}),
+        ),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/git/refs",
+        Reply::json(
+            201,
+            json!({"ref": "refs/heads/feature/new", "object": {"sha": "base-sha"}}),
+        ),
+    );
+    mock.route(
+        "DELETE",
+        "/repos/acme/app/git/refs/heads/feature/new",
+        Reply::empty(204),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/commits/abc123",
+        Reply::json(200, json!({"sha": "abc123", "commit": {"message": "m"}})),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/git/ref/heads/feature/x",
+        Reply::json(200, json!({"object": {"sha": "head1"}})),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/git/commits/head1",
+        Reply::json(200, json!({"tree": {"sha": "tree0"}})),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/git/blobs",
+        Reply::json(201, json!({"sha": "blob1"})),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/git/trees",
+        Reply::json(201, json!({"sha": "tree1"})),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/git/commits",
+        Reply::json(
+            201,
+            json!({"sha": "newcommit", "message": "Create new.txt"}),
+        ),
+    );
+    mock.route(
+        "PATCH",
+        "/repos/acme/app/git/refs/heads/feature/x",
+        Reply::json(
+            200,
+            json!({"ref": "refs/heads/feature/x", "object": {"sha": "newcommit"}}),
+        ),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/commits/abc123/check-runs",
+        Reply::json(
+            200,
+            json!({
+                "total_count": 1,
+                "check_runs": [{
+                    "id": 1,
+                    "name": "ci",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-12-15T00:00:00Z",
+                    "completed_at": "2026-12-15T00:01:00Z",
+                    "html_url": "https://example.test/check/1"
+                }]
+            }),
+        ),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/commits/abc123/status",
+        Reply::json(
+            200,
+            json!({"state": "success", "statuses": [{"state": "success"}]}),
+        ),
+    );
+    let base = serve(mock.clone()).await;
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "branches_list", "repo": REPO, "page": 2, "per_page": 15}),
+    )
+    .await;
+    assert_eq!(value[0]["name"], "main");
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        "GET",
+        "/repos/acme/app/branches?page=2&per_page=15",
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "branches_get",
+            "repo": REPO,
+            "branch": "refs/heads/feature/x"
+        }),
+    )
+    .await;
+    assert_eq!(value["name"], "feature/x");
+    assert_eq!(requests.len(), 1);
+    assert_request(&requests[0], "GET", "/repos/acme/app/branches/feature/x");
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "branches_create",
+            "repo": REPO,
+            "branch": "feature/new",
+            "base": "main"
+        }),
+    )
+    .await;
+    assert_eq!(value["ref"], "refs/heads/feature/new");
+    assert_eq!(requests.len(), 3);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "GET", "/repos/acme/app/git/ref/heads/main");
+    assert_request(&requests[2], "POST", "/repos/acme/app/git/refs");
+    assert_body(
+        &requests[2],
+        json!({"ref": "refs/heads/feature/new", "sha": "base-sha"}),
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "branches_delete", "repo": REPO, "branch": "feature/new"}),
+    )
+    .await;
+    assert_eq!(
+        value,
+        json!({"deleted": true, "repo": REPO, "branch": "feature/new"})
+    );
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(
+        &requests[1],
+        "DELETE",
+        "/repos/acme/app/git/refs/heads/feature/new",
+    );
+    assert_no_body(&requests[1]);
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "commits_get", "repo": REPO, "sha": "abc123"}),
+    )
+    .await;
+    assert_eq!(value["sha"], "abc123");
+    assert_eq!(requests.len(), 1);
+    assert_request(&requests[0], "GET", "/repos/acme/app/commits/abc123");
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "commits_create_file_changes",
+            "repo": REPO,
+            "branch": "refs/heads/feature/x",
+            "message": "Create new.txt",
+            "changes": [
+                {"path": "new.txt", "content": "hello\n"},
+                {"path": "old.txt", "delete": true}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(value["branch"], "feature/x");
+    assert_eq!(value["commit"]["sha"], "newcommit");
+    assert_eq!(value["ref"]["object"]["sha"], "newcommit");
+    assert_eq!(requests.len(), 7);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "POST", "/repos/acme/app/git/blobs");
+    assert_body(
+        &requests[1],
+        json!({"content": "hello\n", "encoding": "utf-8"}),
+    );
+    assert_request(
+        &requests[2],
+        "GET",
+        "/repos/acme/app/git/ref/heads/feature/x",
+    );
+    assert_request(&requests[3], "GET", "/repos/acme/app/git/commits/head1");
+    assert_request(&requests[4], "POST", "/repos/acme/app/git/trees");
+    assert_body(
+        &requests[4],
+        json!({
+            "base_tree": "tree0",
+            "tree": [
+                {"path": "new.txt", "mode": "100644", "type": "blob", "sha": "blob1"},
+                {"path": "old.txt", "mode": "100644", "type": "blob", "sha": null}
+            ]
+        }),
+    );
+    assert_request(&requests[5], "POST", "/repos/acme/app/git/commits");
+    assert_body(
+        &requests[5],
+        json!({"message": "Create new.txt", "tree": "tree1", "parents": ["head1"]}),
+    );
+    assert_request(
+        &requests[6],
+        "PATCH",
+        "/repos/acme/app/git/refs/heads/feature/x",
+    );
+    assert_body(&requests[6], json!({"sha": "newcommit", "force": false}));
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "commits_checks",
+            "repo": REPO,
+            "sha": "abc123",
+            "expected_checks": 1,
+            "required_checks": ["ci"]
+        }),
+    )
+    .await;
+    assert_eq!(value["verdict"], "passed");
+    assert_eq!(value["repo"], REPO);
+    assert_eq!(value["sha"], "abc123");
+    assert_eq!(value["checks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(value["checks"][0]["name"], "ci");
+    assert_eq!(value["combined_status"]["state"], "success");
+    assert_eq!(requests.len(), 2);
+    assert_request(
+        &requests[0],
+        "GET",
+        "/repos/acme/app/commits/abc123/check-runs?per_page=100&page=1",
+    );
+    assert_request(&requests[1], "GET", "/repos/acme/app/commits/abc123/status");
+    assert_eq!(mock.unexpected(), 0);
+}
+
+#[tokio::test]
+async fn pull_request_operations_build_and_parse_requests() {
+    let mock = Mock::new();
+    mock.route("GET", "/repos/acme/app", Reply::json(200, repo_meta()));
+    mock.route(
+        "POST",
+        "/repos/acme/app/pulls",
+        Reply::json(201, json!({"number": 7, "title": "New PR", "draft": true})),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/pulls",
+        Reply::json(200, json!([{"number": 7}])),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/pulls/7",
+        Reply::json(
+            200,
+            json!({
+                "number": 7,
+                "state": "open",
+                "draft": true,
+                "merged": false,
+                "mergeable": true,
+                "title": "PR",
+                "head": {"ref": "feature/x", "sha": "abc123"},
+                "base": {"ref": "main"}
+            }),
+        ),
+    );
+    mock.route(
+        "PATCH",
+        "/repos/acme/app/pulls/7",
+        Reply::json(200, json!({"number": 7, "state": "closed", "draft": false})),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/pulls/7/reviews",
+        Reply::json(200, json!({"id": 55, "state": "CHANGES_REQUESTED"})),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/issues/7/comments",
+        Reply::json(201, json!({"id": 66, "body": "note"})),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/commits/abc123/check-runs",
+        Reply::json(
+            200,
+            json!({
+                "total_count": 1,
+                "check_runs": [{
+                    "id": 1,
+                    "name": "ci",
+                    "status": "completed",
+                    "conclusion": "success"
+                }]
+            }),
+        ),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/commits/abc123/status",
+        Reply::json(200, json!({"state": "success", "statuses": []})),
+    );
+    mock.route(
+        "PUT",
+        "/repos/acme/app/pulls/7/merge",
+        Reply::json(200, json!({"merged": true, "sha": "merge-sha"})),
+    );
+    let base = serve(mock.clone()).await;
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "pulls_create",
+            "repo": REPO,
+            "title": "New PR",
+            "head": "feature/x",
+            "body": "Body",
+            "draft": true
+        }),
+    )
+    .await;
+    assert_eq!(value["number"], 7);
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "POST", "/repos/acme/app/pulls");
+    assert_body(
+        &requests[1],
+        json!({
+            "title": "New PR",
+            "head": "feature/x",
+            "base": "main",
+            "body": "Body",
+            "draft": true
+        }),
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "pulls_get", "repo": REPO, "pull_number": 7}),
+    )
+    .await;
+    assert_eq!(value["number"], 7);
+    assert_eq!(requests.len(), 1);
+    assert_request(&requests[0], "GET", "/repos/acme/app/pulls/7");
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "pulls_list",
+            "repo": REPO,
+            "state": "open",
+            "head": "acme:feature",
+            "base": "refs/heads/main",
+            "page": 1,
+            "per_page": 5
+        }),
+    )
+    .await;
+    assert_eq!(value[0]["number"], 7);
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        "GET",
+        "/repos/acme/app/pulls?state=open&head=acme%3Afeature&base=main&page=1&per_page=5",
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "pulls_update",
+            "repo": REPO,
+            "pull_number": 7,
+            "title": "Updated",
+            "body": "new",
+            "state": "closed",
+            "base": "feature/x"
+        }),
+    )
+    .await;
+    assert_eq!(value["state"], "closed");
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "PATCH", "/repos/acme/app/pulls/7");
+    assert_body(
+        &requests[1],
+        json!({
+            "title": "Updated",
+            "body": "new",
+            "state": "closed",
+            "base": "feature/x"
+        }),
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "pulls_review",
+            "repo": REPO,
+            "pull_number": 7,
+            "review_event": "request_changes",
+            "body": "fix",
+            "sha": SHA40
+        }),
+    )
+    .await;
+    assert_eq!(value["id"], 55);
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "POST", "/repos/acme/app/pulls/7/reviews");
+    assert_body(
+        &requests[1],
+        json!({
+            "event": "REQUEST_CHANGES",
+            "body": "fix",
+            "commit_id": SHA40
+        }),
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "pulls_comment",
+            "repo": REPO,
+            "pull_number": 7,
+            "body": "note"
+        }),
+    )
+    .await;
+    assert_eq!(value["id"], 66);
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "POST", "/repos/acme/app/issues/7/comments");
+    assert_body(&requests[1], json!({"body": "note"}));
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "pulls_checks",
+            "repo": REPO,
+            "pull_number": 7,
+            "expected_checks": 1,
+            "required_checks": ["ci"]
+        }),
+    )
+    .await;
+    assert_eq!(value["verdict"], "passed");
+    assert_eq!(value["pr_number"], 7);
+    assert_eq!(value["head_sha"], "abc123");
+    assert_eq!(value["checks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(value["combined_status"]["state"], "success");
+    assert_eq!(requests.len(), 3);
+    assert_request(&requests[0], "GET", "/repos/acme/app/pulls/7");
+    assert_request(
+        &requests[1],
+        "GET",
+        "/repos/acme/app/commits/abc123/check-runs?per_page=100&page=1",
+    );
+    assert_request(&requests[2], "GET", "/repos/acme/app/commits/abc123/status");
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "pulls_merge",
+            "repo": REPO,
+            "pull_number": 7,
+            "merge_method": "squash",
+            "commit_title": "t",
+            "commit_message": "m",
+            "sha": "abc123"
+        }),
+    )
+    .await;
+    assert_eq!(value["merged"], true);
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "PUT", "/repos/acme/app/pulls/7/merge");
+    assert_body(
+        &requests[1],
+        json!({
+            "merge_method": "squash",
+            "commit_title": "t",
+            "commit_message": "m",
+            "sha": "abc123"
+        }),
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "pulls_mark_ready", "repo": REPO, "pull_number": 7}),
+    )
+    .await;
+    assert_eq!(value["draft"], false);
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(&requests[1], "PATCH", "/repos/acme/app/pulls/7");
+    assert_body(&requests[1], json!({"draft": false}));
+    assert_eq!(mock.unexpected(), 0);
+}
+
+#[tokio::test]
+async fn actions_workflow_and_repo_reads_build_and_parse_requests() {
+    let mock = Mock::new();
+    mock.route("GET", "/repos/acme/app", Reply::json(200, repo_meta()));
+    mock.route(
+        "GET",
+        "/repos/acme/app/actions/runs",
+        Reply::json(
+            200,
+            json!({"total_count": 1, "workflow_runs": [{"id": 99}]}),
+        ),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/actions/runs/99",
+        Reply::json(
+            200,
+            json!({"id": 99, "status": "completed", "conclusion": "success"}),
+        ),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/actions/runs/99/jobs",
+        Reply::json(
+            200,
+            json!({"total_count": 1, "jobs": [{"id": 1, "name": "build"}]}),
+        ),
+    );
+    let log_bytes = b"PK\x03\x04log".to_vec();
+    mock.route(
+        "GET",
+        "/repos/acme/app/actions/runs/99/logs",
+        Reply::bytes(200, "application/zip", log_bytes.clone()),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/actions/runs/99/rerun",
+        Reply::empty(204),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/actions/runs/99/cancel",
+        Reply::empty(202),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/actions/workflows",
+        Reply::json(
+            200,
+            json!({"total_count": 1, "workflows": [{"id": 1, "name": "CI"}]}),
+        ),
+    );
+    mock.route(
+        "POST",
+        "/repos/acme/app/actions/workflows/ci.yml/dispatches",
+        Reply::empty(204),
+    );
+    mock.route(
+        "PUT",
+        "/repos/acme/app/actions/workflows/ci.yml/enable",
+        Reply::empty(204),
+    );
+    mock.route(
+        "PUT",
+        "/repos/acme/app/actions/workflows/ci.yml/disable",
+        Reply::empty(204),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/git/trees/feature/x",
+        Reply::json(
+            200,
+            json!({
+                "sha": "tree-sha",
+                "tree": [
+                    {"path": "src/lib.rs", "mode": "100644", "type": "blob", "size": 10, "sha": "abc"},
+                    {"path": "README.md", "mode": "100644", "type": "blob", "size": 5, "sha": "def"}
+                ],
+                "truncated": false
+            }),
+        ),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/contents",
+        Reply::json(
+            200,
+            json!([{"name": "src", "path": "src", "type": "dir", "size": 0, "sha": "root"}]),
+        ),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/contents/src",
+        Reply::json(
+            200,
+            json!([{"name": "lib.rs", "path": "src/lib.rs", "type": "file", "size": 10, "sha": "abc"}]),
+        ),
+    );
+    mock.route(
+        "GET",
+        "/repos/acme/app/contents/src/lib.rs",
+        Reply::json(
+            200,
+            json!({
+                "name": "lib.rs",
+                "path": "src/lib.rs",
+                "type": "file",
+                "size": 5,
+                "sha": "abc",
+                "encoding": "base64",
+                "content": "aGVs\nbG8=\n"
+            }),
+        ),
+    );
+    mock.route(
+        "GET",
+        "/search/code",
+        Reply::json(
+            200,
+            json!({
+                "total_count": 2,
+                "items": [
+                    {
+                        "path": "src/lib.rs",
+                        "name": "lib.rs",
+                        "sha": "abc",
+                        "repository": {"full_name": "acme/app"},
+                        "html_url": "https://example/1",
+                        "text_matches": [{"fragment": "fn main"}]
+                    },
+                    {
+                        "path": "other.rs",
+                        "name": "other.rs",
+                        "sha": "def",
+                        "repository": {"full_name": "other/repo"},
+                        "html_url": "https://example/2"
+                    }
+                ]
+            }),
+        ),
+    );
+    let base = serve(mock.clone()).await;
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "actions_runs_list",
+            "repo": REPO,
+            "branch": "feature/x",
+            "status": "completed",
+            "event": "push",
+            "head_sha": "abc123",
+            "page": 2,
+            "per_page": 20
+        }),
+    )
+    .await;
+    assert_eq!(value["total_count"], 1);
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        "GET",
+        "/repos/acme/app/actions/runs?branch=feature%2Fx&status=completed&event=push\
+         &head_sha=abc123&page=2&per_page=20",
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "actions_runs_get", "repo": REPO, "run_id": 99}),
+    )
+    .await;
+    assert_eq!(value["id"], 99);
+    assert_eq!(value["status"], "completed");
+    assert_eq!(value["jobs_total_count"], 1);
+    assert_eq!(value["jobs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(value["jobs"][0]["name"], "build");
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app/actions/runs/99");
+    assert_request(
+        &requests[1],
+        "GET",
+        "/repos/acme/app/actions/runs/99/jobs?per_page=100&page=1",
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "actions_runs_logs", "repo": REPO, "run_id": 99}),
+    )
+    .await;
+    assert_eq!(value["encoding"], "base64");
+    assert_eq!(value["content_type"], "application/zip");
+    assert_eq!(value["bytes"], log_bytes.len());
+    assert_eq!(value["content"], base64_encode(&log_bytes));
+    assert_eq!(requests.len(), 1);
+    assert_request(&requests[0], "GET", "/repos/acme/app/actions/runs/99/logs");
+    assert_no_body(&requests[0]);
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "actions_runs_rerun",
+            "repo": REPO,
+            "run_id": 99,
+            "enable_debug_logging": true
+        }),
+    )
+    .await;
+    assert_eq!(value, json!({"rerun": true, "repo": REPO, "run_id": 99}));
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(
+        &requests[1],
+        "POST",
+        "/repos/acme/app/actions/runs/99/rerun",
+    );
+    assert_body(&requests[1], json!({"enable_debug_logging": true}));
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "actions_runs_rerun", "repo": REPO, "run_id": 99}),
+    )
+    .await;
+    assert_eq!(value["rerun"], true);
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(
+        &requests[1],
+        "POST",
+        "/repos/acme/app/actions/runs/99/rerun",
+    );
+    assert_no_body(&requests[1]);
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "actions_runs_cancel", "repo": REPO, "run_id": 99}),
+    )
+    .await;
+    assert_eq!(
+        value,
+        json!({"cancelled": true, "repo": REPO, "run_id": 99})
+    );
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(
+        &requests[1],
+        "POST",
+        "/repos/acme/app/actions/runs/99/cancel",
+    );
+    assert_no_body(&requests[1]);
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "workflows_list", "repo": REPO, "page": 2, "per_page": 5}),
+    )
+    .await;
+    assert_eq!(value["workflows"][0]["name"], "CI");
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        "GET",
+        "/repos/acme/app/actions/workflows?page=2&per_page=5",
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "workflows_dispatch",
+            "repo": REPO,
+            "workflow_id": "ci.yml",
+            "ref": "main",
+            "inputs": {"target": "x"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        value,
+        json!({"dispatched": true, "repo": REPO, "workflow_id": "ci.yml", "ref": "main"})
+    );
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(
+        &requests[1],
+        "POST",
+        "/repos/acme/app/actions/workflows/ci.yml/dispatches",
+    );
+    assert_body(
+        &requests[1],
+        json!({"ref": "main", "inputs": {"target": "x"}}),
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "workflows_enable", "repo": REPO, "workflow_id": "ci.yml"}),
+    )
+    .await;
+    assert_eq!(
+        value,
+        json!({"enabled": true, "repo": REPO, "workflow_id": "ci.yml"})
+    );
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(
+        &requests[1],
+        "PUT",
+        "/repos/acme/app/actions/workflows/ci.yml/enable",
+    );
+    assert_no_body(&requests[1]);
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "workflows_disable", "repo": REPO, "workflow_id": "ci.yml"}),
+    )
+    .await;
+    assert_eq!(
+        value,
+        json!({"disabled": true, "repo": REPO, "workflow_id": "ci.yml"})
+    );
+    assert_eq!(requests.len(), 2);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+    assert_request(
+        &requests[1],
+        "PUT",
+        "/repos/acme/app/actions/workflows/ci.yml/disable",
+    );
+    assert_no_body(&requests[1]);
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "repo_tree", "repo": REPO, "ref": "feature/x"}),
+    )
+    .await;
+    assert_eq!(value["repo"], REPO);
+    assert_eq!(value["target"], "feature/x");
+    assert_eq!(value["tree_sha"], "tree-sha");
+    assert_eq!(value["total_entries"], 2);
+    assert_eq!(value["entries"].as_array().map(Vec::len), Some(2));
+    assert_eq!(value["entries"][0]["path"], "src/lib.rs");
+    assert_eq!(value["entries"][1]["sha"], "def");
+    assert_eq!(value["truncated"], false);
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        "GET",
+        "/repos/acme/app/git/trees/feature/x?recursive=1",
+    );
+
+    let (value, requests) =
+        run_ok(&mock, &base, json!({"op": "repo_contents", "repo": REPO})).await;
+    assert_eq!(value["kind"], "directory");
+    assert_eq!(value["path"], "");
+    assert_eq!(value["entries"][0]["name"], "src");
+    assert_eq!(requests.len(), 1);
+    assert_request(&requests[0], "GET", "/repos/acme/app/contents");
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({"op": "repo_contents", "repo": REPO, "path": "src", "ref": "main"}),
+    )
+    .await;
+    assert_eq!(value["kind"], "directory");
+    assert_eq!(value["path"], "src");
+    assert_eq!(value["total_entries"], 1);
+    assert_eq!(value["entries"][0]["name"], "lib.rs");
+    assert_eq!(value["truncated"], false);
+    assert_eq!(requests.len(), 1);
+    assert_request(&requests[0], "GET", "/repos/acme/app/contents/src?ref=main");
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "repo_contents",
+            "repo": REPO,
+            "path": "src/lib.rs",
+            "ref": "main"
+        }),
+    )
+    .await;
+    assert_eq!(value["kind"], "file");
+    assert_eq!(value["name"], "lib.rs");
+    assert_eq!(value["path"], "src/lib.rs");
+    assert_eq!(value["encoding"], "base64");
+    assert_eq!(value["content"], "aGVsbG8=");
+    assert_eq!(value["size"], 5);
+    assert_eq!(value["truncated"], false);
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        "GET",
+        "/repos/acme/app/contents/src/lib.rs?ref=main",
+    );
+
+    let (value, requests) = run_ok(
+        &mock,
+        &base,
+        json!({
+            "op": "code_search",
+            "repo": REPO,
+            "query": "fn main",
+            "per_page": 50,
+            "page": 2
+        }),
+    )
+    .await;
+    assert_eq!(value["repo"], REPO);
+    assert_eq!(value["query"], "fn main");
+    assert_eq!(value["total_count"], 2);
+    assert_eq!(value["page"], 2);
+    assert_eq!(value["per_page"], 50);
+    let items = value["items"].as_array().expect("search items");
+    assert_eq!(items.len(), 1, "foreign repository filtered: {value}");
+    assert_eq!(items[0]["path"], "src/lib.rs");
+    assert_eq!(items[0]["text_matches"][0]["fragment"], "fn main");
+    assert_eq!(value["truncated"], true);
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        "GET",
+        "/search/code?q=fn%20main%20repo%3Aacme%2Fapp&per_page=50&page=2",
+    );
+    assert_eq!(mock.unexpected(), 0);
+}
+
+type ErrorCase = (
+    u16,
+    &'static str,
+    StatusCode,
+    bool,
+    Option<(&'static str, &'static str)>,
+);
+
+#[tokio::test]
+async fn github_error_statuses_map_to_service_envelopes() {
+    let cases: [ErrorCase; 7] = [
+        (401, "Unauthorized", StatusCode::FORBIDDEN, false, None),
+        (403, "Forbidden", StatusCode::FORBIDDEN, false, None),
+        (
+            403,
+            "rate limited",
+            StatusCode::SERVICE_UNAVAILABLE,
+            true,
+            Some(("x-ratelimit-remaining", "0")),
+        ),
+        (404, "Not Found", StatusCode::NOT_FOUND, false, None),
+        (
+            429,
+            "Too Many Requests",
+            StatusCode::TOO_MANY_REQUESTS,
+            true,
+            None,
+        ),
+        (
+            500,
+            "Internal Server Error",
+            StatusCode::BAD_GATEWAY,
+            true,
+            None,
+        ),
+        (
+            422,
+            "Unprocessable Entity",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            false,
+            None,
+        ),
+    ];
+    for (status, message, expected_status, retryable, header) in cases {
+        let mock = Mock::new();
+        let mut reply = Reply::json(
+            status,
+            json!({"message": message, "documentation_url": "https://docs.example"}),
+        );
+        if let Some((name, value)) = header {
+            reply = reply.header(name, value);
+        }
+        mock.route("GET", "/repos/acme/app/issues", reply);
+        let base = serve(mock.clone()).await;
+        let error = invoke(&mock, &base, json!({"op": "issues_list", "repo": REPO}))
+            .await
+            .expect_err("error status must fail");
+        let expected_code = match status {
+            404 => "github_not_found",
+            401 | 403 if !retryable => "github_permission_denied",
+            _ => "github_api_error",
+        };
+        assert_coded(error, expected_status, expected_code, retryable);
+        let requests = mock.take_api_requests();
+        assert_eq!(requests.len(), 1);
+        assert_request(&requests[0], "GET", "/repos/acme/app/issues");
+        assert_eq!(mock.unexpected(), 0);
+    }
+
+    // A token mint failure is a retryable 502 naming the installation-token failure.
+    let mock = Mock::new();
+    mock.route(
+        "POST",
+        "/app/installations/2/access_tokens",
+        Reply::json(500, json!({"message": "app down"})),
+    );
+    let base = serve(mock.clone()).await;
+    let error = invoke(&mock, &base, json!({"op": "issues_list", "repo": REPO}))
+        .await
+        .expect_err("token failure must fail");
+    assert_coded(error, StatusCode::BAD_GATEWAY, "github_api_error", true);
+    let requests = mock.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/app/installations/2/access_tokens");
+
+    // A write refused at the metadata read never reaches a mutation.
+    let mock = Mock::new();
+    mock.route(
+        "GET",
+        "/repos/acme/app",
+        Reply::json(404, json!({"message": "Not Found"})),
+    );
+    let base = serve(mock.clone()).await;
+    let error = invoke(
+        &mock,
+        &base,
+        json!({"op": "issues_create", "repo": REPO, "title": "hello"}),
+    )
+    .await
+    .expect_err("missing repo metadata must fail");
+    assert_coded(error, StatusCode::NOT_FOUND, "github_not_found", false);
+    let requests = mock.take_api_requests();
+    assert_eq!(requests.len(), 1);
+    assert_request(&requests[0], "GET", "/repos/acme/app");
+
+    // A log download error maps through the same status table.
+    let mock = Mock::new();
+    mock.route(
+        "GET",
+        "/repos/acme/app/actions/runs/99/logs",
+        Reply::json(404, json!({"message": "Not Found"})),
+    );
+    let base = serve(mock.clone()).await;
+    let error = invoke(
+        &mock,
+        &base,
+        json!({"op": "actions_runs_logs", "repo": REPO, "run_id": 99}),
+    )
+    .await
+    .expect_err("missing log archive must fail");
+    assert_coded(error, StatusCode::NOT_FOUND, "github_not_found", false);
+    let requests = mock.take_api_requests();
+    assert_eq!(requests.len(), 1);
+    assert_request(&requests[0], "GET", "/repos/acme/app/actions/runs/99/logs");
+}

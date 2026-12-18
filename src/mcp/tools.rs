@@ -50,6 +50,9 @@ const JOB_KINDS: &[&str] = &[
     "architecture",
     "traceability",
     "impact",
+    "contract",
+    "ci_wait",
+    "hunt",
 ];
 /// Kinds refused by the service at create time; the adapter names them unsupported early.
 const UNSUPPORTED_KINDS: &[&str] = &["parity_perf"];
@@ -140,6 +143,13 @@ impl Context {
             tasks_enabled: config.tasks_enabled,
             task_ttl_ms: config.task_ttl_ms,
         }
+    }
+}
+
+impl Context {
+    /// POST a typed action request body to a service route with this transport's auth.
+    pub(crate) async fn post(&self, path: &str, body: &Value) -> Result<Value, AdapterError> {
+        self.http.post(path, body, None).await
     }
 }
 
@@ -334,7 +344,8 @@ pub(crate) fn definitions() -> Vec<Value> {
                     "workspace": workspace,
                     "path": {"type": "string"},
                     "offset": {"type": "integer"},
-                    "length": {"type": "integer"}
+                    "length": {"type": "integer"},
+                    "revision": {"type": "integer"}
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -386,7 +397,8 @@ pub(crate) fn definitions() -> Vec<Value> {
                     "path": {"type": "string"},
                     "paths": {"type": "array", "items": {"type": "string"}},
                     "start_line": {"type": "integer"},
-                    "end_line": {"type": "integer"}
+                    "end_line": {"type": "integer"},
+                    "revision": {"type": "integer"}
                 },
                 "additionalProperties": false
             }
@@ -870,6 +882,7 @@ pub(crate) fn definitions() -> Vec<Value> {
             object.insert("execution".to_owned(), json!({"taskSupport": "optional"}));
         }
     }
+    tools.extend(super::actions::definitions());
     tools
 }
 
@@ -978,6 +991,9 @@ pub(crate) async fn call(ctx: &Context, name: &str, args: &Value) -> Result<Valu
         "job_apply_files" => job_apply_files(ctx, map).await,
         "deliver" => deliver(ctx, map).await,
         "create_repo" => create_repo(ctx, map).await,
+        other if other.starts_with(super::actions::TOOL_PREFIX) => {
+            super::actions::call(ctx, other, args).await
+        }
         other => Err(AdapterError::unsupported(format!("unknown tool {other:?}"))),
     }
 }
@@ -2172,7 +2188,7 @@ async fn workspace_checkpoint(
 }
 
 async fn workspace_blob(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
-    check_keys(map, &["workspace", "path", "offset", "length"])?;
+    check_keys(map, &["workspace", "path", "offset", "length", "revision"])?;
     let id = resolve_workspace_id(ctx, map).await?;
     let path = req_nonempty(map, "path")?;
     let mut body = Map::new();
@@ -2187,6 +2203,11 @@ async fn workspace_blob(ctx: &Context, map: &Map<String, Value>) -> Result<Value
         &mut body,
         "length",
         opt_u64(map, "length")?.map(Value::from),
+    );
+    insert_opt(
+        &mut body,
+        "revision",
+        opt_i64(map, "revision")?.map(Value::from),
     );
     ctx.http
         .post("/api/workspaces/blob", &Value::Object(body), None)
@@ -2263,7 +2284,14 @@ async fn grep(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterE
 async fn read_file(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     check_keys(
         map,
-        &["workspace", "path", "paths", "start_line", "end_line"],
+        &[
+            "workspace",
+            "path",
+            "paths",
+            "start_line",
+            "end_line",
+            "revision",
+        ],
     )?;
     let id = resolve_workspace_id(ctx, map).await?;
     let path = opt_str(map, "path")?;
@@ -2284,6 +2312,11 @@ async fn read_file(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ada
     for key in ["start_line", "end_line"] {
         insert_opt(&mut body, key, opt_u64(map, key)?.map(Value::from));
     }
+    insert_opt(
+        &mut body,
+        "revision",
+        opt_i64(map, "revision")?.map(Value::from),
+    );
     ctx.http
         .post("/api/workspaces/read", &Value::Object(body), None)
         .await
@@ -3859,7 +3892,10 @@ mod tests {
     #[test]
     fn definitions_mark_only_augmentable_tools_with_optional_task_support() {
         let tools = definitions();
-        assert_eq!(tools.len(), 50);
+        assert_eq!(
+            tools.len(),
+            50 + crate::action_catalog::catalog().actions.len()
+        );
         let mut marked = 0usize;
         for tool in &tools {
             let name = tool["name"].as_str().expect("tool name");
@@ -3880,6 +3916,32 @@ mod tests {
             assert_eq!(tool["inputSchema"]["type"], "object", "{name}");
         }
         assert_eq!(marked, TASK_AUGMENTABLE_TOOLS.len());
+    }
+
+    #[test]
+    fn read_and_blob_tools_advertise_optional_historical_revision() {
+        let tools = definitions();
+        for name in ["read_file", "workspace_blob"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("{name} tool missing"));
+            let schema = &tool["inputSchema"];
+            assert_eq!(
+                schema["properties"]["revision"],
+                json!({"type": "integer"}),
+                "{name}"
+            );
+            let required = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !required.iter().any(|field| field == "revision"),
+                "{name} revision must be optional"
+            );
+        }
     }
 
     #[test]

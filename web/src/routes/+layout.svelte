@@ -25,8 +25,8 @@
 	});
 
 	const pathname = $derived(page.url.pathname);
+	const onProjects = $derived(pathname === '/projects' || pathname.startsWith('/projects/'));
 	const onJobs = $derived(pathname === '/jobs' || pathname.startsWith('/jobs/'));
-	const onOverview = $derived(pathname === '/');
 	const onAccess = $derived(pathname === '/access');
 </script>
 
@@ -43,7 +43,7 @@
 			<nav class="nav" aria-label="Main navigation">
 				<div class="nav-group">
 					<span>Workspace</span>
-					<a href="/" class:on={onOverview}>Overview</a>
+					<a href="/projects" class:on={onProjects}>Projects</a>
 					<a href="/jobs" class:on={onJobs}>Jobs</a>
 					<a href="/access" class:on={onAccess}>Access</a>
 				</div>

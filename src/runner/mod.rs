@@ -16,6 +16,7 @@
 
 pub mod analysis;
 pub mod command;
+pub mod contracts;
 pub mod coverage;
 pub mod crate_map;
 pub mod discovery;

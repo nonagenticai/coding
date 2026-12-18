@@ -155,6 +155,19 @@ impl RunnerSpec {
                 self.kind.as_str()
             )));
         }
+        if self.kind == JobKind::Contract {
+            let Some(contract) = &self.input.contract else {
+                return Err(SpecError::Invalid(
+                    "kind contract requires input.contract {mode, paths?}".to_owned(),
+                ));
+            };
+            crate::contracts::validate_spec(contract).map_err(SpecError::Invalid)?;
+        } else if self.input.contract.is_some() {
+            return Err(SpecError::Invalid(format!(
+                "kind {} must not set input.contract; only contract checks contracts",
+                self.kind.as_str()
+            )));
+        }
         let profiles: Vec<crate::domain::Profile> = if self.input.sources.is_empty() {
             vec![self.input.profile]
         } else {
@@ -298,6 +311,8 @@ impl RunnerSpec {
                 | JobKind::Check
                 | JobKind::Command
                 | JobKind::Analyze
+                | JobKind::Contract
+                | JobKind::Hunt
         )
     }
 }

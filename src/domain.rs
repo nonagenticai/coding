@@ -81,6 +81,14 @@ pub enum JobKind {
     /// Change impact (`coding.impact/1`) for changed paths over a source tree
     /// (worker-side; no Pod).
     Impact,
+    /// Check a source tree against declared contracts (`coding.contracts/1`); runs in the
+    /// runner Pod because it parses untrusted source.
+    Contract,
+    /// Poll GitHub checks/Actions runs for a commit or pull request to terminal state
+    /// (worker-side; no Pod).
+    CiWait,
+    /// Bug-hunter findings over a source tree (worker-side; no Pod).
+    Hunt,
 }
 
 impl JobKind {
@@ -117,6 +125,9 @@ impl JobKind {
             Self::Architecture => "architecture",
             Self::Traceability => "traceability",
             Self::Impact => "impact",
+            Self::Contract => "contract",
+            Self::CiWait => "ci_wait",
+            Self::Hunt => "hunt",
         }
     }
 
@@ -154,6 +165,9 @@ impl JobKind {
             "architecture" => Self::Architecture,
             "traceability" => Self::Traceability,
             "impact" => Self::Impact,
+            "contract" => Self::Contract,
+            "ci_wait" => Self::CiWait,
+            "hunt" => Self::Hunt,
             _ => return None,
         })
     }
@@ -568,6 +582,15 @@ pub struct JobInput {
     /// `impact`. Only those worker-side kinds may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intelligence: Option<IntelligenceSpec>,
+    /// The contract settings for `contract`. Only `contract` may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<crate::contracts::ContractSpec>,
+    /// The CI-wait settings for `ci_wait`. Only `ci_wait` may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_wait: Option<crate::ci_wait::CiWaitSpec>,
+    /// The hunt settings for `hunt`. Only `hunt` may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hunt: Option<crate::hunt::HuntSpec>,
 }
 
 /// The `repo_create` settings: a new repository in an allowlisted organisation.
@@ -2494,6 +2517,8 @@ fn needs_source(kind: JobKind) -> bool {
             | JobKind::Architecture
             | JobKind::Traceability
             | JobKind::Impact
+            | JobKind::Contract
+            | JobKind::Hunt
     )
 }
 
@@ -2683,6 +2708,9 @@ impl JobInput {
         }
         self.validate_upgrade(kind)?;
         self.validate_analyze(kind)?;
+        self.validate_contract(kind)?;
+        self.validate_ci_wait(kind)?;
+        self.validate_hunt(kind)?;
         if kind == JobKind::Github {
             let Some(spec) = &self.github else {
                 return Err(InputError::new(
@@ -3127,6 +3155,73 @@ impl JobInput {
             ));
         }
         crate::runner::command::validate_spec(command).map_err(InputError::new)?;
+        Ok(())
+    }
+
+    /// `input.contract` is only for `contract`, which requires its spec and a source tree.
+    fn validate_contract(&self, kind: JobKind) -> Result<(), InputError> {
+        if kind != JobKind::Contract {
+            if self.contract.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.contract; only contract checks contracts",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        let Some(spec) = &self.contract else {
+            return Err(InputError::new(
+                "kind contract requires input.contract {mode, paths?}: there is nothing to check \
+                 without it",
+            ));
+        };
+        crate::contracts::validate_spec(spec).map_err(InputError::new)?;
+        Ok(())
+    }
+
+    /// `input.ci_wait` is only for `ci_wait`, which polls GitHub without a source tree.
+    fn validate_ci_wait(&self, kind: JobKind) -> Result<(), InputError> {
+        if kind != JobKind::CiWait {
+            if self.ci_wait.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.ci_wait; only ci_wait polls GitHub CI state",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        if self.ci_wait.is_none() {
+            return Err(InputError::new(
+                "kind ci_wait requires input.ci_wait {repo, pr? or commit?}: there is nothing to \
+                 watch without it",
+            ));
+        }
+        if self.source.is_some() || !self.sources.is_empty() {
+            return Err(InputError::new(
+                "kind ci_wait polls GitHub without code: input.source and input.sources must be \
+                 omitted",
+            ));
+        }
+        Ok(())
+    }
+
+    /// `input.hunt` is only for `hunt`, which requires its spec and a source tree.
+    fn validate_hunt(&self, kind: JobKind) -> Result<(), InputError> {
+        if kind != JobKind::Hunt {
+            if self.hunt.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.hunt; only hunt runs bug-hunter findings",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        if self.hunt.is_none() {
+            return Err(InputError::new(
+                "kind hunt requires input.hunt {profile?, include?, exclude?}: there is nothing \
+                 to hunt without it",
+            ));
+        }
         Ok(())
     }
 
@@ -3823,6 +3918,86 @@ pub struct Timings {
     pub duration_ms: Option<i64>,
 }
 
+/// Longest accepted value of one [`JobContext`] field, in characters.
+pub const MAX_JOB_CONTEXT_FIELD_CHARS: usize = 200;
+
+/// Bounded, display-only provenance attached to a job: which project, repository and action
+/// submitted it. Never consulted for authorization or execution.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+}
+
+impl JobContext {
+    /// Check every present field is a bounded, control-character-free string.
+    ///
+    /// # Errors
+    ///
+    /// `InputError` naming the first field that is too long or contains a control character.
+    pub fn validate(&self) -> Result<(), InputError> {
+        for (name, value) in [
+            ("project_id", &self.project_id),
+            ("project_name", &self.project_name),
+            ("repo", &self.repo),
+            ("action_id", &self.action_id),
+            ("workspace_id", &self.workspace_id),
+        ] {
+            if let Some(value) = value {
+                Self::validate_field(&format!("context.{name}"), value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate one bounded context string (also used by the list `project_id`/`action_id`
+    /// filters).
+    ///
+    /// # Errors
+    ///
+    /// `InputError` when `value` exceeds [`MAX_JOB_CONTEXT_FIELD_CHARS`] characters or contains a
+    /// control character.
+    pub fn validate_field(field: &str, value: &str) -> Result<(), InputError> {
+        if value.chars().count() > MAX_JOB_CONTEXT_FIELD_CHARS {
+            return Err(InputError::new(format!(
+                "{field} must be at most {MAX_JOB_CONTEXT_FIELD_CHARS} characters"
+            )));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(InputError::new(format!(
+                "{field} must not contain control characters"
+            )));
+        }
+        Ok(())
+    }
+
+    /// True when no field carries a value, so the job response omits `context` entirely.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        [
+            &self.project_id,
+            &self.project_name,
+            &self.repo,
+            &self.action_id,
+            &self.workspace_id,
+        ]
+        .into_iter()
+        .all(|value| match value {
+            None => true,
+            Some(text) => text.is_empty(),
+        })
+    }
+}
+
 /// A job as returned by every read endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Job {
@@ -3839,6 +4014,10 @@ pub struct Job {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<JobError>,
+    /// Optional bounded display metadata (project, repository, action) supplied at submit time;
+    /// omitted when the job carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<JobContext>,
     pub timings: Timings,
 }
 
@@ -3856,6 +4035,10 @@ pub struct CreateJobRequest {
     pub idempotency_key: Option<String>,
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u32,
+    /// Optional bounded display metadata (project, repository, action), echoed on every read;
+    /// never consulted for authorization or execution.
+    #[serde(default)]
+    pub context: Option<JobContext>,
 }
 
 fn default_timeout() -> u32 {
@@ -4439,6 +4622,9 @@ mod tests {
             command: None,
             analyze: None,
             intelligence: None,
+            contract: None,
+            ci_wait: None,
+            hunt: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -4468,6 +4654,9 @@ mod tests {
             command: None,
             analyze: None,
             intelligence: None,
+            contract: None,
+            ci_wait: None,
+            hunt: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -4706,6 +4895,9 @@ mod tests {
                 command: None,
                 analyze: None,
                 intelligence: None,
+                contract: None,
+                ci_wait: None,
+                hunt: None,
                 profile: Profile::Rust,
                 output: None,
                 outputs: Vec::new(),
@@ -4736,6 +4928,9 @@ mod tests {
             command: None,
             analyze: None,
             intelligence: None,
+            contract: None,
+            ci_wait: None,
+            hunt: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -4780,6 +4975,9 @@ mod tests {
             command: None,
             analyze: None,
             intelligence: None,
+            contract: None,
+            ci_wait: None,
+            hunt: None,
             profile: Profile::Rust,
             output: output_spec,
             outputs: Vec::new(),
@@ -4951,6 +5149,9 @@ mod tests {
             command: None,
             analyze: None,
             intelligence: None,
+            contract: None,
+            ci_wait: None,
+            hunt: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -5127,6 +5328,9 @@ mod tests {
             command: None,
             analyze: None,
             intelligence: None,
+            contract: None,
+            ci_wait: None,
+            hunt: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -5213,6 +5417,9 @@ mod tests {
             command: None,
             analyze: None,
             intelligence: None,
+            contract: None,
+            ci_wait: None,
+            hunt: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -5997,6 +6204,7 @@ mod tests {
             workspace_id: None,
             result: None,
             error: None,
+            context: None,
             timings: Timings {
                 queued_at: "2026-12-17T10:00:00Z".to_owned(),
                 started_at: None,

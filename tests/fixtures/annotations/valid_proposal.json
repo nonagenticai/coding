@@ -1,0 +1,25 @@
+{
+  "archimate_version": "archimate-3.2",
+  "elements": [
+    {
+      "id": "svc",
+      "name": "Coding API",
+      "archimate_type": "application_service",
+      "layer": "application",
+      "description": "Deterministic code-check service",
+      "source_refs": [
+        {"path": "src/routes/mod.rs", "start_line": 1, "end_line": 5}
+      ]
+    },
+    {
+      "id": "db",
+      "name": "Postgres",
+      "archimate_type": "node",
+      "layer": "technology"
+    }
+  ],
+  "relationships": [
+    {"type": "serving", "from": "svc", "to": "db"}
+  ],
+  "notes": "Recorded by an external reviewer"
+}

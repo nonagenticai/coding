@@ -1,0 +1,13 @@
+{
+  "_comment": "Attribution: shape translated from nonagenticai/contract_scanner_service specra/manifests/*-baseline.json and dead_surface tests.",
+  "service": "specra-core",
+  "routes": [
+    {"method": "GET", "path": "/api/projects", "name": "list_projects", "tags": ["projects"]},
+    {"method": "POST", "path": "/api/projects", "name": "create_project", "tags": ["projects"]},
+    {"method": "GET", "path": "/api/graphql-only", "name": "graphs", "tags": []},
+    {"method": "GET", "path": "/api/invoices/webhook/{provider}", "name": "webhook", "tags": []},
+    {"method": "GET", "path": "/api/orphan", "name": "orphan", "tags": []},
+    {"method": "GET", "path": "/ws/stats", "name": "ws_stats", "tags": []},
+    {"method": "GET", "path": "/health", "name": "health", "tags": []}
+  ]
+}

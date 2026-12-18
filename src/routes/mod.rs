@@ -1,10 +1,21 @@
+pub mod actions;
+pub mod annotations;
 pub mod artifacts;
 pub mod capabilities;
+pub mod contracts;
+pub mod git;
 pub mod github;
 pub mod health;
 pub mod jobs;
 pub mod mcp;
+pub mod packages;
+pub mod projects;
+pub mod security;
+pub mod sessions;
 pub mod sources;
+pub mod testing;
+pub mod validation;
+pub mod webhooks;
 pub mod workspaces;
 
 use axum::Json;

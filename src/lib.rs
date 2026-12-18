@@ -3,9 +3,12 @@
 //! trusted-header tenant extractor. `main.rs` is a thin wrapper so integration tests can
 //! build the exact router the binary serves.
 
+pub mod action_catalog;
 pub mod allowlist;
+pub mod ci_wait;
 pub mod client;
 pub mod config;
+pub mod contracts;
 pub mod db;
 pub mod deliver;
 pub mod domain;
@@ -13,6 +16,7 @@ pub mod error;
 pub mod github;
 pub mod github_app;
 pub mod github_gateway;
+pub mod hunt;
 pub mod intelligence;
 pub mod intelligence_jobs;
 pub mod limits;
@@ -20,6 +24,8 @@ pub mod mcp;
 pub mod parity;
 pub mod parity_behaviour;
 pub mod parity_schema;
+pub mod project_store;
+pub mod projects;
 pub mod read;
 pub mod repo_create;
 pub mod routes;
@@ -78,11 +84,14 @@ pub struct AppState {
 #[openapi(
     tags(
         (name = "health", description = "Liveness and readiness"),
+        (name = "actions", description = "Machine-readable action catalog and typed request builder"),
         (name = "jobs", description = "Asynchronous work: create, poll, cancel, follow"),
         (name = "sources", description = "Upload a working tree a job can run against"),
         (name = "workspaces", description = "Editable working trees: read, search, apply, diff"),
+        (name = "projects", description = "Groups of repositories with combined graph, statistics and architecture"),
         (name = "github", description = "Typed server-side GitHub gateway for issues, branches, commits, PRs, Actions and workflows")
-    )
+    ),
+    components(schemas(crate::contracts::report::Report))
 )]
 struct ApiDoc;
 
@@ -108,6 +117,24 @@ fn api_router() -> OpenApiRouter<AppState> {
         .merge(job_files_router())
         .merge(job_artifacts_router())
         .merge(workspace_router())
+        .merge(project_router())
+        .merge(actions_router())
+        .merge(routes::contracts::router())
+        .merge(routes::git::router())
+        .merge(routes::validation::router())
+        .merge(routes::security::router())
+        .merge(routes::testing::router())
+        .merge(routes::sessions::router())
+        .merge(routes::annotations::router())
+        .merge(routes::webhooks::router())
+        .merge(routes::packages::router())
+}
+
+/// The action catalog and its typed request builder.
+fn actions_router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(routes::actions::actions))
+        .routes(routes!(routes::actions::build_action))
 }
 
 /// The complete report artifact routes, wrapped with a larger body limit for a runner's upload
@@ -159,6 +186,20 @@ fn workspace_router() -> OpenApiRouter<AppState> {
         .layer(axum::extract::DefaultBodyLimit::max(
             limits::MAX_WORKSPACE_REQUEST_BYTES,
         ))
+}
+
+/// The project routes: static-path POSTs with the project id in the body.
+fn project_router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(routes::projects::create_project))
+        .routes(routes!(routes::projects::list_projects))
+        .routes(routes!(routes::projects::get_project))
+        .routes(routes!(routes::projects::delete_project))
+        .routes(routes!(routes::projects::add_repo))
+        .routes(routes!(routes::projects::remove_repo))
+        .routes(routes!(routes::projects::project_graph))
+        .routes(routes!(routes::projects::project_stats))
+        .routes(routes!(routes::projects::project_architecture))
 }
 
 /// The `OpenAPI` document of this service (what `--print-openapi` writes). Needs no env and no DB.

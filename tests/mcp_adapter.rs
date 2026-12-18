@@ -218,8 +218,12 @@ async fn stdio_jsonrpc_and_tools_list() {
     .into_iter()
     .map(str::to_owned)
     .collect();
-    assert_eq!(names, expected);
-    assert_eq!(tools.len(), expected.len());
+    assert!(expected.is_subset(&names));
+    assert_eq!(
+        tools.len(),
+        expected.len() + coding::action_catalog::catalog().actions.len()
+    );
+    assert!(names.contains("coding_action_job_test"));
     let github_call = tools
         .iter()
         .find(|tool| tool["name"] == "github_call")

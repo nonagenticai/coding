@@ -1192,6 +1192,56 @@ pub async fn list_files(pool: &PgPool, tenant: &str, id: &str) -> Result<Vec<Fil
     list_meta_table(pool, tenant, id, "workspace_files").await
 }
 
+/// List one recorded revision's metadata, sorted by path.
+///
+/// Revision numbers are the workspace revision ids (`0` is the creation/base snapshot, the
+/// initial manifest is `1`, and each mutation records the next integer), matching
+/// `/api/workspaces/revisions`, `/api/workspaces/restore` and `/api/git/diff`.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404) for a missing or foreign workspace, `revision_not_found` (404)
+/// when the workspace has no recorded revision with that number, `AppError::BadRequest` for a
+/// malformed id, and `AppError::Database` when the query fails.
+pub async fn list_revision_files(
+    pool: &PgPool,
+    tenant: &str,
+    id: &str,
+    revision: i64,
+) -> Result<Vec<FileMeta>, AppError> {
+    if !exists(pool, tenant, id).await? {
+        return Err(workspace_not_found(id));
+    }
+    let recorded: Option<(i64,)> = sqlx::query_as(
+        "SELECT revision FROM workspace_revisions \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(revision)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| map_uuid(error, "workspace", id))?;
+    if recorded.is_none() {
+        return Err(AppError::coded(
+            StatusCode::NOT_FOUND,
+            "revision_not_found",
+            format!("workspace {id} has no revision {revision}"),
+        ));
+    }
+    let rows: Vec<FileMeta> = sqlx::query_as(
+        r#"SELECT path, sha256, size, mode, is_binary AS "binary" FROM workspace_revision_files
+           WHERE tenant_id = $1 AND workspace_id = $2::uuid AND revision = $3 ORDER BY path"#,
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(revision)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| map_uuid(error, "workspace", id))?;
+    Ok(rows)
+}
+
 /// List the immutable base snapshot's metadata, sorted by path.
 ///
 /// # Errors

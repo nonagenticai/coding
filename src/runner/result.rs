@@ -1094,6 +1094,11 @@ pub struct RunnerResult {
     /// while keeping every case entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parity_behaviour: Option<crate::parity_behaviour::Report>,
+    /// The `coding.contracts/1` report document, for `contract` only. Present for a single-source
+    /// contract job; absent for every other kind and for multi-source jobs (whose per-source
+    /// reports stay on each check's `output_tail`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contracts: Option<crate::contracts::Report>,
     /// The computed `PyPI`→crate map, for `crate_map` only. Each report is bounded at construction
     /// ([`CrateMapReport::bounded`]); [`bounded_line`] still halves the entry lists if a job
     /// carries several reports and overflows.
@@ -1162,6 +1167,7 @@ impl RunnerResult {
             parity: None,
             parity_schema: None,
             parity_behaviour: None,
+            contracts: None,
             crate_maps: Vec::new(),
             sboms: Vec::new(),
             analysis: Vec::new(),
@@ -1189,6 +1195,13 @@ impl RunnerResult {
     #[must_use]
     pub fn with_sources(mut self, sources: Vec<SourceInfo>) -> Self {
         self.sources = sources;
+        self
+    }
+
+    /// Attach the `coding.contracts/1` report of a `contract` job.
+    #[must_use]
+    pub fn with_contracts(mut self, contracts: Option<crate::contracts::Report>) -> Self {
+        self.contracts = contracts;
         self
     }
 
@@ -1258,8 +1271,8 @@ pub fn emit(result: &RunnerResult) -> bool {
 /// [`MAX_CHECK_OUTPUT_BYTES`]-sized tails. The worker reads at most 256 KiB of log and keeps the END; a line larger than
 /// that is cut at its head and can no longer be parsed, which the worker must never read as a
 /// pass. So the producer bounds its own line: output tails are replaced by a marker, newest
-/// first, until the line fits; then the parity report, findings, crate maps and SBOMs are halved.
-/// Checks, names and the verdict always survive.
+/// first, until the line fits; then the parity and contract reports drop entries, and findings,
+/// crate maps and SBOMs are halved. Checks, names and the verdict always survive.
 #[allow(clippy::too_many_lines)] // reason: one bounded trim sequence; order is the budget contract.
 fn bounded_line(result: &RunnerResult) -> Option<String> {
     let mut result = result.clone();
@@ -1292,6 +1305,30 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
     {
         report.drop_entries();
         line = serialise(&result)?;
+    }
+    // The contract report is bounded at construction; if a job still overflows, drop its per-item
+    // detail lists (including parse errors and allowlist/ratchet detail) while keeping the schema,
+    // mode, status and summary counts. The trim downgrades a passed report to incomplete.
+    if line.len() > RESULT_LINE_BUDGET && result.contracts.is_some() {
+        if let Some(report) = result.contracts.as_mut() {
+            report.drop_entries();
+        }
+        for check in &mut result.checks {
+            if check.name.starts_with("contract.") && check.status == CheckStatus::Passed {
+                check.status = CheckStatus::Failed;
+            }
+        }
+        if result.status == Status::Succeeded {
+            result.status = Status::Failed;
+        }
+        line = serialise(&result)?;
+        if line.len() > RESULT_LINE_BUDGET {
+            if let Some(report) = result.contracts.as_mut() {
+                report.allowlist = None;
+                report.ratchet = None;
+            }
+            line = serialise(&result)?;
+        }
     }
     // Findings are capped per check when built; a job with many checks can still overflow. Halve
     // the item lists (keeping the true counts and `truncated`) until the line fits. The summary
@@ -2079,5 +2116,189 @@ mod tests {
         assert!(!duplication_artifact_complete(&[
             DuplicationTruncationReason::UnitCap
         ]));
+    }
+
+    #[test]
+    fn a_contract_result_carries_the_typed_report_and_other_kinds_do_not() {
+        let mut report = crate::contracts::Report::new("check");
+        report.fail(crate::contracts::report::Violation::new(
+            "FAIL",
+            "route_path",
+            "client calls a route that does not exist",
+        ));
+        report.finish();
+        let result = RunnerResult::new(Status::Failed, "contract check: failed")
+            .with_contracts(Some(report));
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["contracts"]["schema"], "coding.contracts/1");
+        assert_eq!(value["contracts"]["mode"], "check");
+        assert_eq!(value["contracts"]["status"], "failed");
+        assert_eq!(value["contracts"]["summary"]["violations"], 1);
+        assert_eq!(value["contracts"]["violations"][0]["kind"], "route_path");
+
+        // A non-contract job never carries the field.
+        let plain = RunnerResult::new(Status::Succeeded, "ok");
+        let plain_value = serde_json::to_value(&plain).unwrap();
+        assert!(plain_value.get("contracts").is_none());
+        let line = bounded_line(&plain).expect("serialises");
+        let line_value: Value = serde_json::from_str(&line).expect("parses");
+        assert!(line_value["coding_result"].get("contracts").is_none());
+    }
+
+    #[test]
+    fn a_contract_report_line_stays_inside_the_budget() {
+        let mut report = crate::contracts::Report::new("check");
+        for index in 0..400 {
+            let violation = crate::contracts::report::Violation::new(
+                "FAIL",
+                "route_path",
+                format!("finding {index}"),
+            );
+            report.fail(violation.evidence("x".repeat(600)));
+        }
+        report.finish();
+        let result = RunnerResult::new(Status::Failed, "contract check: failed")
+            .with_contracts(Some(report));
+        let line = bounded_line(&result).expect("serialises");
+        assert!(
+            line.len() <= RESULT_LINE_BUDGET,
+            "line is {} bytes, over {RESULT_LINE_BUDGET}",
+            line.len()
+        );
+        let value: Value = serde_json::from_str(&line).expect("parses");
+        let contracts = &value["coding_result"]["contracts"];
+        assert_eq!(contracts["schema"], "coding.contracts/1");
+        assert_eq!(contracts["mode"], "check");
+        assert_eq!(contracts["status"], "failed");
+        assert_eq!(contracts["summary"]["violations"], 400);
+        assert_eq!(contracts["summary"]["truncated"], true);
+        assert_eq!(contracts["complete"], false);
+        assert_eq!(
+            contracts["violations"].as_array().unwrap().as_slice(),
+            [] as [Value; 0]
+        );
+    }
+
+    #[test]
+    fn a_contract_report_with_many_parse_errors_and_a_huge_allowlist_stays_inside_the_budget() {
+        use crate::contracts::report::{AllowlistReport, RatchetReport, ServiceRatchetDiff};
+
+        let mut report = crate::contracts::Report::new("dead_surface");
+        for index in 0..800 {
+            report.parse_error(
+                "python",
+                &format!("broken_{index}.py"),
+                Some(1),
+                &"syntax error detail ".repeat(80),
+            );
+            report.fail(
+                crate::contracts::report::Violation::new(
+                    "FAIL",
+                    "parse_error",
+                    format!("could not parse broken_{index}.py"),
+                )
+                .evidence("e".repeat(300)),
+            );
+        }
+        report.allowlist = Some(AllowlistReport {
+            file: Some("contracts/dead_surface_allowlist.json".to_owned()),
+            entries: 0,
+            issues: (0..800)
+                .map(|index| format!("entry #{index} {}", "missing reason ".repeat(60)))
+                .collect(),
+            valid: false,
+        });
+        report.ratchet = Some(RatchetReport {
+            file: Some("contracts/dead_surface_baseline.json".to_owned()),
+            present: true,
+            baseline_total_dead: Some(0),
+            current_total_dead: 800,
+            total_delta: Some(800),
+            improved: false,
+            per_service: (0..800)
+                .map(|index| ServiceRatchetDiff {
+                    service: format!("svc-{index}"),
+                    baseline: 0,
+                    current: 1,
+                    delta: 1,
+                })
+                .collect(),
+            failures: (0..800)
+                .map(|index| format!("svc-{index}: dead surface ROSE {}", "x".repeat(200)))
+                .collect(),
+            passed: false,
+        });
+        report.finish();
+        assert_eq!(report.summary.parse_errors, 800);
+        let result = RunnerResult::new(Status::Failed, "contract dead_surface: failed")
+            .with_contracts(Some(report));
+        let raw_len = serde_json::to_string(&result).unwrap().len();
+        assert!(
+            raw_len > RESULT_LINE_BUDGET,
+            "precondition: raw line {raw_len} bytes must overflow the budget"
+        );
+        let line = bounded_line(&result).expect("serialises");
+        assert!(
+            line.len() <= RESULT_LINE_BUDGET,
+            "line is {} bytes, over {RESULT_LINE_BUDGET}",
+            line.len()
+        );
+        let value: Value = serde_json::from_str(&line).expect("parses");
+        let contracts = &value["coding_result"]["contracts"];
+        assert_eq!(contracts["schema"], "coding.contracts/1");
+        assert_eq!(contracts["summary"]["parse_errors"], 800);
+        assert_eq!(contracts["summary"]["violations"], 800);
+        assert_eq!(contracts["summary"]["truncated"], true);
+        assert_eq!(contracts["complete"], false);
+        assert_ne!(contracts["status"], "passed");
+        assert_eq!(contracts["parse_errors"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            contracts["allowlist"]["issues"].as_array().unwrap().len(),
+            0
+        );
+        assert_eq!(
+            contracts["ratchet"]["failures"].as_array().unwrap().len(),
+            0
+        );
+        assert_eq!(
+            contracts["ratchet"]["per_service"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_passed_contract_report_trimmed_for_the_line_is_never_a_pass() {
+        let mut report = crate::contracts::Report::new("check");
+        report.note("x".repeat(RESULT_LINE_BUDGET + 1024));
+        report.finish();
+        assert!(report.is_passed());
+        let mut result = RunnerResult::new(Status::Succeeded, "contract check: passed")
+            .with_contracts(Some(report));
+        result.checks.push(Check {
+            source: None,
+            name: "contract.check".to_owned(),
+            status: CheckStatus::Passed,
+            exit_code: None,
+            duration_ms: 1,
+            output_tail: None,
+            findings: None,
+            reason: None,
+        });
+        let line = bounded_line(&result).expect("serialises");
+        assert!(
+            line.len() <= RESULT_LINE_BUDGET,
+            "line is {} bytes, over {RESULT_LINE_BUDGET}",
+            line.len()
+        );
+        let value: Value = serde_json::from_str(&line).expect("parses");
+        let coding = &value["coding_result"];
+        assert_eq!(coding["contracts"]["status"], "incomplete");
+        assert_eq!(coding["contracts"]["complete"], false);
+        assert_eq!(coding["contracts"]["summary"]["truncated"], true);
+        assert_eq!(coding["checks"][0]["status"], "failed");
+        assert_eq!(coding["status"], "failed");
     }
 }

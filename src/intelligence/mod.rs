@@ -12,11 +12,15 @@
 //! `truncated`, and files whose language has no parser are named in `unsupported`.
 
 pub mod analyses;
+pub mod analysis_ext;
 pub mod architecture;
 pub mod diagrams;
 pub mod graph;
 pub mod impact;
+pub mod rules;
+pub mod stats;
 pub mod traceability;
+pub mod validation;
 
 use std::collections::{BTreeMap, BTreeSet};
 
