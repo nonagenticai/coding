@@ -305,13 +305,16 @@ pub struct DuplicationLocation {
     /// Enclosing symbol name when the unit came from the tree-sitter outline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
+    /// Path role: `production`, `test` or `generated`.
+    pub role: String,
 }
 
 /// One cluster of duplicated code units.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DuplicationCluster {
-    /// Stable fingerprint of the cluster (kind, language and canonical full member locations):
-    /// identical across re-scans of the same tree and shared by the inline item and artifact entry.
+    /// Stable fingerprint of the cluster (kind, language, granularity and canonical full member
+    /// locations): identical across re-scans of the same tree and shared by the inline item and
+    /// artifact entry.
     pub cluster_id: String,
     /// `exact`, `normalized` or `near`. Ordered by kind priority exact -> normalized -> near for
     /// inline items; the artifact keeps the same deterministic order.
@@ -324,14 +327,23 @@ pub struct DuplicationCluster {
     /// Individual locations carry their own start/end spans.
     pub lines: u32,
     /// Similarity in basis points (`0..=10_000`). The metric is named by `similarity_metric`:
-    /// `content_identity` (exact), `token_sequence_identity` (normalized) or
-    /// `token_set_jaccard` (near).
+    /// `content_identity` (exact), `token_sequence_identity` (normalized) or the sequence-aware
+    /// near metric id (`token_sequence_shingle_jaccard_v2` for `/5`).
     pub similarity: u16,
     /// Name of the similarity metric used.
     pub similarity_metric: String,
     /// Unit granularity of the cluster: `symbol` (function/container/whole-file unit) or
     /// `block` (AST statement window). Clusters never mix granularities.
     pub granularity: String,
+    /// Whether every member location is in one file.
+    pub same_file: bool,
+    /// Lines covered by more than one member span on the same path (`0` when disjoint).
+    pub overlap_lines: u64,
+    /// Minimum pairwise similarity in basis points across the cluster's member pairs.
+    pub min_pairwise_similarity_bp: u16,
+    /// Whether the cluster is actionable duplication (cross-file with at least one production
+    /// location and no same-file overlap).
+    pub actionable: bool,
     /// Total member locations the engine clustered (`locations.len() + locations_omitted`).
     pub locations_total: usize,
     /// Member locations omitted from this projection (0 in the artifact; inline items truncate
@@ -345,9 +357,9 @@ pub struct DuplicationCluster {
 /// The duplication engine's stable identity.
 pub const DUPLICATION_ENGINE_NAME: &str = "coding-duplication";
 /// The engine implementation version.
-pub const DUPLICATION_ENGINE_VERSION: &str = "4.0.0";
+pub const DUPLICATION_ENGINE_VERSION: &str = "5.0.0";
 /// The report/artifact contract version.
-pub const DUPLICATION_CONTRACT: &str = "coding.duplication/4";
+pub const DUPLICATION_CONTRACT: &str = "coding.duplication/5";
 
 /// Identity of the duplication engine that produced a report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -402,21 +414,52 @@ pub enum DuplicationTruncationReason {
     ArtifactCap,
 }
 
-/// Per-reason file skip counts for the duplication family's coverage block. All six keys are
-/// always serialized so consumers see a stable schema.
+/// Per-reason file skip counts for the duplication family's coverage block. All seven keys are
+/// always serialized so consumers see a stable schema. `outside_scope` lives beside
+/// `files_eligible`, never inside this block.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct DuplicationSkipCounts {
-    pub outside_scope: u64,
-    pub excluded_path: u64,
+    /// Files excluded by the repo config's `path` scope (intersected with the request scope).
+    pub excluded_scope: u64,
+    /// Files excluded by `.jscpd.json` `ignore` rules.
+    pub excluded_config: u64,
+    /// Files excluded by the built-in generated/snapshot/locale/minified rules.
+    pub excluded_default: u64,
     pub unsupported_language: u64,
     pub too_large: u64,
     pub unreadable: u64,
     pub cap: u64,
 }
 
+impl DuplicationSkipCounts {
+    /// Sum of every skip bucket.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.excluded_scope
+            .saturating_add(self.excluded_config)
+            .saturating_add(self.excluded_default)
+            .saturating_add(self.unsupported_language)
+            .saturating_add(self.too_large)
+            .saturating_add(self.unreadable)
+            .saturating_add(self.cap)
+    }
+}
+
+/// One extension counted among `unsupported_language` skips.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationUnsupportedExtension {
+    /// Lowercased extension without the leading dot (empty when the path has none).
+    pub extension: String,
+    pub files: u64,
+}
+
 /// File coverage of one duplication analysis.
 ///
-/// `complete` here is **file-coverage completeness only**: it says every in-scope file was
+/// Partition invariant (asserted in code and tests):
+/// `files_walked == files_eligible + files_outside_scope` and
+/// `files_eligible == files_analyzed + files_skipped.total()`.
+///
+/// `complete` here is **file-coverage completeness only**: it says every eligible file was
 /// walked, read and analyzed without a file-coverage gap. It is NOT cluster-list completeness:
 /// it stays `true` when the cluster, location or item caps or the result-line budget truncate
 /// the reported cluster list (`unit_cap`, `near_candidate_cap`, `location_cap`, `item_cap`, …).
@@ -426,14 +469,18 @@ pub struct DuplicationSkipCounts {
 pub struct DuplicationCoverage {
     /// Files seen by the raw walk (bounded by the walk cap).
     pub files_walked: u64,
-    /// Files inside the request scope and language filter.
-    pub files_in_scope: u64,
+    /// Files inside the request scope and config path scope (before exclusions and language).
+    pub files_eligible: u64,
+    /// Files outside the request scope (prefix/include/exclude/languages).
+    pub files_outside_scope: u64,
     /// Files the detector actually analyzed.
     pub files_analyzed: u64,
-    /// Mutually exclusive skip counts; their sum (`outside_scope` excluded) plus
-    /// `files_analyzed` equals `files_in_scope`.
+    /// Mutually exclusive skip counts over eligible files.
     pub files_skipped: DuplicationSkipCounts,
-    /// Whether every in-scope file was walked, read and analyzed without a file-coverage gap
+    /// Extensions of eligible files skipped as `unsupported_language`, sorted by count desc then
+    /// extension asc.
+    pub unsupported_extensions: Vec<DuplicationUnsupportedExtension>,
+    /// Whether every eligible file was walked, read and analyzed without a file-coverage gap
     /// (`walk_cap`, `file_cap`, `file_too_large` or `unreadable`). Only the file walk/read phase:
     /// `true` does not mean the reported cluster list is complete — use
     /// [`DuplicationReport::complete`] for that.
@@ -444,11 +491,27 @@ impl Default for DuplicationCoverage {
     fn default() -> Self {
         Self {
             files_walked: 0,
-            files_in_scope: 0,
+            files_eligible: 0,
+            files_outside_scope: 0,
             files_analyzed: 0,
             files_skipped: DuplicationSkipCounts::default(),
+            unsupported_extensions: Vec::new(),
             complete: true,
         }
+    }
+}
+
+impl DuplicationCoverage {
+    /// Whether the coverage partition invariants hold:
+    /// `files_walked == files_eligible + files_outside_scope` and
+    /// `files_eligible == files_analyzed + files_skipped.total()`.
+    #[must_use]
+    pub fn partition_valid(&self) -> bool {
+        self.files_walked == self.files_eligible.saturating_add(self.files_outside_scope)
+            && self.files_eligible
+                == self
+                    .files_analyzed
+                    .saturating_add(self.files_skipped.total())
     }
 }
 
@@ -519,6 +582,10 @@ pub struct DuplicationOptionsReport {
     pub threshold_bp: Option<u32>,
     pub kinds: Vec<String>,
     pub use_default_excludes: bool,
+    /// Similarity metric id used for `near` clusters (`/5`).
+    pub near_metric: String,
+    /// True when the request lowered `min_similarity_bp` below the 6500 bp default.
+    pub min_similarity_bp_lowered: bool,
     /// `field -> request | repo_config | default`.
     pub sources: BTreeMap<String, String>,
 }
@@ -555,31 +622,54 @@ impl Default for DuplicationOptionsReport {
                 "near".to_owned(),
             ],
             use_default_excludes: true,
+            near_metric: crate::runner::duplication::NEAR_METRIC_ID.to_owned(),
+            min_similarity_bp_lowered: false,
             sources,
         }
     }
 }
 
+/// One metric inside [`DuplicationGate::metrics`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationGateMetric {
+    /// Metric id: `exact-normalized-duplicated-lines/v1` or `near-duplicated-lines/v1`.
+    pub id: String,
+    /// Kinds counted by this metric.
+    pub kinds: Vec<String>,
+    /// Rounded ratio in basis points (`0..=10_000`).
+    pub value_bp: u16,
+    /// Exact (unrounded) pass verdict against the threshold.
+    pub passed: bool,
+    /// `pass`, `fail` or `indeterminate`.
+    pub verdict: String,
+    /// True when the metric is advisory (near is advisory; the primary metric is not).
+    pub advisory: bool,
+}
+
 /// The duplication-ratio gate verdict; present only when a threshold was configured.
 ///
-/// `metric` is `duplicated-lines-union/v1`: the deduplicated union of unit line spans across
-/// all clusters, not the sum of cluster `lines`. The gate is a reported verdict even when the
-/// analyze job succeeds; `passed: false` does not make the job fail.
+/// The primary verdict is `exact-normalized-duplicated-lines/v1` over the requested
+/// exact/normalized kinds. `near-duplicated-lines/v1` is advisory and never drives the primary
+/// verdict. `verdict` is `indeterminate` when clustering/coverage truncation makes the cluster
+/// set incomplete (`indeterminate_reason: "clustering_truncated"`) or when only `near` was
+/// requested (`indeterminate_reason: "no_primary_metric"`). The gate is reported; with
+/// `enforced: false` a failing verdict never marks the `analysis:duplication` check failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[allow(clippy::struct_excessive_bools)] // reason: independent verdict flags (passed, exact_normalized_passed, comparable, enforced).
 pub struct DuplicationGate {
-    /// Metric id: `duplicated-lines-union/v1`.
+    /// Primary metric id (`exact-normalized-duplicated-lines/v1`, or `none` when only `near` was
+    /// requested).
     pub metric: String,
     /// Explicit metric basis so the verdict is never mistaken for jscpd's own percentage.
     pub basis: String,
-    /// Kinds counted by the gated metric (`exact`, `normalized`, `near`).
+    /// Kinds as requested (`exact`, `normalized`, `near`).
     pub kinds: Vec<String>,
     pub threshold_bp: u32,
     /// Where the threshold came from (`request` or `repo_config`).
     pub threshold_origin: String,
-    /// Rounded `duplicated_lines / units.loc_parsed` in basis points (display).
+    /// Primary metric's rounded ratio in basis points (display).
     pub value_bp: u16,
-    /// Exact (unrounded) pass verdict: `duplicated_lines * 10000 <= threshold_bp * loc`.
+    /// Primary metric's exact (unrounded) pass verdict.
     pub passed: bool,
     /// The same threshold evaluated over exact+normalized clusters only.
     pub exact_normalized_value_bp: u16,
@@ -588,6 +678,14 @@ pub struct DuplicationGate {
     pub comparable_to_jscpd: bool,
     /// Always false: the gate is reported, the analyze job still succeeds when the family ran.
     pub enforced: bool,
+    /// `pass`, `fail` or `indeterminate`.
+    pub verdict: String,
+    /// `clustering_truncated` or `no_primary_metric` when `verdict == "indeterminate"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indeterminate_reason: Option<String>,
+    /// Per-metric verdicts: the primary exact/normalized metric and, when requested, the advisory
+    /// near metric.
+    pub metrics: Vec<DuplicationGateMetric>,
 }
 
 /// Unit extraction accounting for the duplication family.
@@ -624,10 +722,59 @@ pub struct DuplicationKindSummary {
     pub locations: usize,
     pub files: usize,
     pub duplicated_lines: u64,
+    /// Lines in this kind's retained clusters excluding the first canonical member of each.
+    pub removable_lines: u64,
     pub ratio_bp: u16,
 }
 
-/// Numeric detail for one truncation reason.
+/// Per-kind × granularity × role totals computed from the retained clusters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationKindDetail {
+    pub kind: String,
+    pub granularity: String,
+    pub role: String,
+    pub clusters: usize,
+    pub locations: usize,
+    pub files: usize,
+    pub duplicated_lines: u64,
+    pub removable_lines: u64,
+    pub ratio_bp: u16,
+}
+
+/// Report-level seed sampling accounting (`/5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationSampling {
+    /// `seeds_unattempted == 0` and no data-collection cap/truncation reason applied.
+    pub exhaustive: bool,
+    pub seeds_total: u64,
+    pub seeds_attempted: u64,
+    pub seeds_unattempted: u64,
+}
+
+impl Default for DuplicationSampling {
+    fn default() -> Self {
+        Self {
+            exhaustive: true,
+            seeds_total: 0,
+            seeds_attempted: 0,
+            seeds_unattempted: 0,
+        }
+    }
+}
+
+/// Per-file seed accounting carried in the artifact payload's `units.per_file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationFileSeeds {
+    pub path: String,
+    pub seeds_total: u64,
+    pub seeds_attempted: u64,
+    pub seeds_omitted: u64,
+    /// Shingles dropped from this file's units by a shingle budget.
+    pub shingles_truncated: u64,
+}
+
+/// Numeric detail for one truncation reason. Every reason gets distinct typed fields rather than
+/// an overloaded `affected` counter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DuplicationTruncationDetail {
     pub reason: DuplicationTruncationReason,
@@ -637,10 +784,39 @@ pub struct DuplicationTruncationDetail {
     pub retained: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub omitted: Option<u64>,
-    /// Reason-specific count: files for unit/symbol caps, seeds for near-candidate cap,
-    /// dropped shingles for the shingle cap.
+    /// Files affected by a symbol/unit/file cap or a shingle-budget truncation.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub affected: Option<u64>,
+    pub files: Option<u64>,
+    /// Seeds affected (unattempted or saturated) by a seed/unit/candidate cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seeds: Option<u64>,
+    /// The separate per-file block seed cap (`256`) when it applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_file_seed_cap: Option<u64>,
+    /// Files whose block seed list hit the per-file seed cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_file_seed_cap_files: Option<u64>,
+    /// Shingles dropped by the shingle budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shingles_dropped: Option<u64>,
+}
+
+impl DuplicationTruncationDetail {
+    /// A detail carrying only the reason.
+    #[must_use]
+    pub fn bare(reason: DuplicationTruncationReason) -> Self {
+        Self {
+            reason,
+            cap: None,
+            retained: None,
+            omitted: None,
+            files: None,
+            seeds: None,
+            per_file_seed_cap: None,
+            per_file_seed_cap_files: None,
+            shingles_dropped: None,
+        }
+    }
 }
 
 /// Manifest of a complete duplication report uploaded to the job artifact transport.
@@ -653,6 +829,8 @@ pub struct DuplicationArtifactManifest {
     pub uncompressed_bytes: u64,
     pub clusters: usize,
     pub locations: usize,
+    /// Identity of the duplication engine that produced the artifact.
+    pub engine: DuplicationEngine,
     /// Whether the artifact holds the full retained cluster/location list the engine produced:
     /// engine/coverage truncation only, per [`duplication_artifact_complete`]. Inline-only
     /// truncation (`item_cap`, `result_line_budget`) does not make the artifact incomplete.
@@ -704,9 +882,13 @@ pub struct DuplicationReport {
     pub files_with_duplicates: u64,
     /// Unit extraction accounting (cap, collected, parsed/skipped LOC, block budget, seeds).
     pub units: DuplicationUnitStats,
+    /// Report-level seed sampling accounting (`exhaustive`, seed totals).
+    pub sampling: DuplicationSampling,
     /// Per-kind totals over retained clusters (always three entries: exact, normalized, near).
     pub by_kind: Vec<DuplicationKindSummary>,
-    /// Numeric detail for each truncation reason present.
+    /// Per-kind × granularity × role totals over retained clusters.
+    pub by_kind_detail: Vec<DuplicationKindDetail>,
+    /// Numeric detail for each truncation reason present (one entry per reason).
     pub truncation_details: Vec<DuplicationTruncationDetail>,
     /// Whether any truncation reason applies or inline items were omitted (`complete == !truncated`).
     pub truncated: bool,
@@ -757,7 +939,9 @@ impl Default for DuplicationReport {
             exact_normalized_ratio_bp: 0,
             files_with_duplicates: 0,
             units: DuplicationUnitStats::default(),
+            sampling: DuplicationSampling::default(),
             by_kind: Vec::new(),
+            by_kind_detail: Vec::new(),
             truncation_details: Vec::new(),
             truncated: false,
             complete: true,
@@ -775,11 +959,21 @@ impl Default for DuplicationReport {
 }
 
 impl DuplicationReport {
-    /// Add a truncation reason once, keeping the closed enum's order.
+    /// Add a truncation reason once, keeping the closed enum's order, and ensure exactly one
+    /// typed detail entry exists for it.
     pub fn add_truncation_reason(&mut self, reason: DuplicationTruncationReason) {
         if !self.truncation_reasons.contains(&reason) {
             self.truncation_reasons.push(reason);
             self.truncation_reasons.sort();
+        }
+        if !self
+            .truncation_details
+            .iter()
+            .any(|detail| detail.reason == reason)
+        {
+            self.truncation_details
+                .push(DuplicationTruncationDetail::bare(reason));
+            self.truncation_details.sort_by_key(|detail| detail.reason);
         }
     }
 
@@ -791,6 +985,30 @@ impl DuplicationReport {
         self.items_omitted = self.clusters.saturating_sub(self.items_returned);
         self.truncated = !self.truncation_reasons.is_empty() || self.items_omitted > 0;
         self.complete = !self.truncated;
+    }
+
+    /// Whether clustering/coverage truncation makes the engine cluster set incomplete: any
+    /// reason in the `/5` indeterminate set (`walk_cap`, `file_cap`, `file_too_large`,
+    /// `unreadable`, `symbols_cap`, `unit_cap`, `block_cap`, `shingle_cap`,
+    /// `near_candidate_cap`, `cluster_cap`). Inline-only truncation
+    /// (`location_cap`, `item_cap`, `result_line_budget`, `artifact_cap`) does not.
+    #[must_use]
+    pub fn clustering_truncated(&self) -> bool {
+        self.truncation_reasons.iter().any(|reason| {
+            matches!(
+                reason,
+                DuplicationTruncationReason::WalkCap
+                    | DuplicationTruncationReason::FileCap
+                    | DuplicationTruncationReason::FileTooLarge
+                    | DuplicationTruncationReason::Unreadable
+                    | DuplicationTruncationReason::SymbolsCap
+                    | DuplicationTruncationReason::UnitCap
+                    | DuplicationTruncationReason::BlockCap
+                    | DuplicationTruncationReason::ShingleCap
+                    | DuplicationTruncationReason::NearCandidateCap
+                    | DuplicationTruncationReason::ClusterCap
+            )
+        })
     }
 }
 
@@ -815,8 +1033,10 @@ pub fn duplication_artifact_complete(reasons: &[DuplicationTruncationReason]) ->
 pub struct ReportArtifact {
     /// Artifact kind (`duplication_report`).
     pub kind: &'static str,
-    /// Payload format (`coding.duplication/4`).
+    /// Payload format (`coding.duplication/5`).
     pub format: &'static str,
+    /// Engine identity recorded in the artifact manifest.
+    pub engine: DuplicationEngine,
     /// Named source key; empty for a single-source job.
     pub source_key: String,
     /// Uncompressed UTF-8 JSON bytes.
@@ -978,6 +1198,37 @@ pub struct SourceInfo {
     pub commit: Option<String>,
 }
 
+/// One analysis engine/scanner that produced a structured report in this job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProvenanceEngine {
+    /// Family that ran (`duplication`).
+    pub family: String,
+    /// Engine name (`coding-duplication`).
+    pub name: String,
+    /// Engine version (`5.0.0`).
+    pub version: String,
+    /// Report/artifact contract (`coding.duplication/5`).
+    pub contract: String,
+    /// Human-readable identity (`coding-duplication 5.0.0`), so a consumer never has to compose
+    /// it or invent one.
+    pub family_version: String,
+}
+
+/// Job-level provenance: which engines ran and where the scanned commit came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JobProvenance {
+    /// Engines that produced structured analysis reports in this job (deduplicated, sorted).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub engines: Vec<ProvenanceEngine>,
+    /// Authoritative checked-out commit for a git source; `null` for an uploaded, inline or
+    /// workspace source (the service never invents a commit for an upload).
+    pub resolved_commit: Option<String>,
+    /// `job_result` when `resolved_commit` came from the checkout; `client_head` for an uploaded
+    /// source (the client asserts HEAD; the service proves only the archive sha256 binding);
+    /// `null` when no commit applies.
+    pub commit_provenance: Option<String>,
+}
+
 /// Whether the Pod log was truncated when the worker read it.
 #[derive(Debug, Clone, Serialize)]
 pub struct LogInfo {
@@ -1075,6 +1326,9 @@ pub struct RunnerResult {
     /// job reports `source` instead, so its result keeps the shape callers already parse.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<SourceInfo>,
+    /// Job-level scanner/family identity and resolved commit provenance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<JobProvenance>,
     /// Why the spec or the source setup failed, when that is the outcome.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -1162,6 +1416,7 @@ impl RunnerResult {
             checks: Vec::new(),
             source: None,
             sources: Vec::new(),
+            provenance: None,
             error: None,
             cache: None,
             parity: None,
@@ -1196,6 +1451,64 @@ impl RunnerResult {
     pub fn with_sources(mut self, sources: Vec<SourceInfo>) -> Self {
         self.sources = sources;
         self
+    }
+
+    /// Attach job-level engine and commit provenance.
+    #[must_use]
+    pub fn with_provenance(mut self, provenance: Option<JobProvenance>) -> Self {
+        self.provenance = provenance;
+        self
+    }
+
+    /// Build and attach job-level provenance from the attached sources and analysis reports.
+    /// Git sources record the resolved checkout commit with `commit_provenance: "job_result"`;
+    /// uploaded sources keep `resolved_commit: null` with `commit_provenance: "client_head"`;
+    /// inline/workspace sources record no commit provenance.
+    pub fn record_provenance(&mut self) {
+        let source = if let Some(source) = &self.source {
+            Some((source.kind.as_str(), source.commit.clone()))
+        } else if self.sources.len() == 1 {
+            self.sources
+                .first()
+                .map(|source| (source.kind.as_str(), source.commit.clone()))
+        } else {
+            None
+        };
+        let (resolved_commit, commit_provenance) = match source {
+            Some(("git", commit)) => (commit, Some("job_result".to_owned())),
+            Some(("upload", _)) => (None, Some("client_head".to_owned())),
+            _ => (None, None),
+        };
+        let mut engines: Vec<ProvenanceEngine> = Vec::new();
+        for report in &self.analysis {
+            for family in &report.families {
+                if let Some(duplication) = &family.duplication {
+                    let engine = &duplication.engine;
+                    let entry = ProvenanceEngine {
+                        family: "duplication".to_owned(),
+                        name: engine.name.to_owned(),
+                        version: engine.version.to_owned(),
+                        contract: engine.contract.to_owned(),
+                        family_version: format!("{} {}", engine.name, engine.version),
+                    };
+                    if !engines.contains(&entry) {
+                        engines.push(entry);
+                    }
+                }
+            }
+        }
+        engines.sort_by(|left, right| {
+            left.family
+                .cmp(&right.family)
+                .then_with(|| left.name.cmp(&right.name))
+                .then_with(|| left.version.cmp(&right.version))
+                .then_with(|| left.contract.cmp(&right.contract))
+        });
+        self.provenance = Some(JobProvenance {
+            engines,
+            resolved_commit,
+            commit_provenance,
+        });
     }
 
     /// Attach the `coding.contracts/1` report of a `contract` job.
@@ -1495,6 +1808,9 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
                             cluster
                                 .locations
                                 .truncate((cluster.locations.len() / 2).max(1));
+                            cluster.locations_omitted = cluster
+                                .locations_total
+                                .saturating_sub(cluster.locations.len());
                             cut = true;
                         }
                     }
@@ -1859,6 +2175,10 @@ mod tests {
                 similarity: 10_000,
                 similarity_metric: "content_identity".to_owned(),
                 granularity: "symbol".to_owned(),
+                same_file: false,
+                overlap_lines: 0,
+                min_pairwise_similarity_bp: 10_000,
+                actionable: true,
                 locations_total: locations,
                 locations_omitted: 0,
                 locations: (0..locations)
@@ -1870,6 +2190,7 @@ mod tests {
                         start_line: 1,
                         end_line: 12,
                         symbol: Some("duplicated_function_name".to_owned()),
+                        role: "production".to_owned(),
                     })
                     .collect(),
             })
@@ -1959,18 +2280,39 @@ mod tests {
                 "over-budget duplication detail must be clipped: {} items",
                 items.len()
             );
+            for cluster in items {
+                let locations = cluster["locations"].as_array().expect("locations");
+                let omitted = usize::try_from(
+                    cluster["locations_omitted"]
+                        .as_u64()
+                        .expect("locations_omitted"),
+                )
+                .expect("fits");
+                let total = usize::try_from(
+                    cluster["locations_total"]
+                        .as_u64()
+                        .expect("locations_total"),
+                )
+                .expect("fits");
+                assert_eq!(
+                    omitted,
+                    total - locations.len(),
+                    "locations_omitted must stay in step after bounded_line trims locations"
+                );
+            }
         }
     }
 
     fn artifact_manifest(clusters: usize, locations: usize) -> DuplicationArtifactManifest {
         DuplicationArtifactManifest {
-            format: "coding.duplication/4".to_owned(),
+            format: "coding.duplication/5".to_owned(),
             encoding: "gzip+json".to_owned(),
             sha256: "a".repeat(64),
             compressed_bytes: 10,
             uncompressed_bytes: 20,
             clusters,
             locations,
+            engine: DuplicationEngine::default(),
             complete: true,
         }
     }
@@ -1980,7 +2322,7 @@ mod tests {
         let mut report =
             duplication_report(MAX_DUPLICATION_CLUSTERS, MAX_DUPLICATION_LOCATIONS, 600);
         report.gate = Some(DuplicationGate {
-            metric: "duplicated-lines-union/v1".to_owned(),
+            metric: "exact-normalized-duplicated-lines/v1".to_owned(),
             basis: "u".to_owned(),
             kinds: vec!["exact".to_owned()],
             threshold_bp: 100,
@@ -1991,6 +2333,16 @@ mod tests {
             exact_normalized_passed: false,
             comparable_to_jscpd: false,
             enforced: false,
+            verdict: "fail".to_owned(),
+            indeterminate_reason: None,
+            metrics: vec![DuplicationGateMetric {
+                id: "exact-normalized-duplicated-lines/v1".to_owned(),
+                kinds: vec!["exact".to_owned()],
+                value_bp: 1_200,
+                passed: false,
+                verdict: "fail".to_owned(),
+                advisory: false,
+            }],
         });
         report.artifact = Some(artifact_manifest(
             MAX_DUPLICATION_CLUSTERS,
@@ -2116,6 +2468,52 @@ mod tests {
         assert!(!duplication_artifact_complete(&[
             DuplicationTruncationReason::UnitCap
         ]));
+    }
+
+    #[test]
+    fn record_provenance_reports_engine_version_and_commit_source() {
+        let mut upload = RunnerResult::new(Status::Succeeded, "ok")
+            .with_source(Some(SourceInfo {
+                name: None,
+                kind: "upload".to_owned(),
+                files: 2,
+                commit: None,
+            }))
+            .with_analysis(vec![analysis_with_duplication(
+                duplication_report(1, 2, 5),
+                "source-0",
+            )]);
+        upload.record_provenance();
+        let provenance = upload.provenance.as_ref().expect("provenance");
+        assert_eq!(provenance.engines.len(), 1);
+        assert_eq!(provenance.engines[0].name, "coding-duplication");
+        assert_eq!(provenance.engines[0].version, "5.0.0");
+        assert_eq!(provenance.engines[0].contract, "coding.duplication/5");
+        assert_eq!(
+            provenance.engines[0].family_version,
+            "coding-duplication 5.0.0"
+        );
+        assert!(provenance.resolved_commit.is_none());
+        assert_eq!(
+            provenance.commit_provenance.as_deref(),
+            Some("client_head"),
+            "an uploaded source records no server-verified commit"
+        );
+
+        let mut git = RunnerResult::new(Status::Succeeded, "ok").with_source(Some(SourceInfo {
+            name: None,
+            kind: "git".to_owned(),
+            files: 0,
+            commit: Some("a".repeat(40)),
+        }));
+        git.record_provenance();
+        let provenance = git.provenance.as_ref().expect("provenance");
+        assert_eq!(provenance.resolved_commit, Some("a".repeat(40)));
+        assert_eq!(provenance.commit_provenance.as_deref(), Some("job_result"));
+        assert_eq!(provenance.engines, Vec::<ProvenanceEngine>::new());
+        let value = serde_json::to_value(provenance).expect("serialises");
+        assert!(value.get("engines").is_none(), "empty engines omitted");
+        assert_eq!(value["resolved_commit"], "a".repeat(40));
     }
 
     #[test]

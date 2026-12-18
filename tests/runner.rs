@@ -6127,7 +6127,10 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
         .as_ref()
         .expect("duplication report");
     let manifest = report.artifact.as_ref().expect("artifact manifest");
-    assert_eq!(manifest.format, "coding.duplication/4");
+    assert_eq!(manifest.format, "coding.duplication/5");
+    assert_eq!(manifest.engine.name, "coding-duplication");
+    assert_eq!(manifest.engine.version, "5.0.0");
+    assert_eq!(manifest.engine.contract, "coding.duplication/5");
     assert_eq!(manifest.encoding, "gzip+json");
     assert_eq!(manifest.sha256.len(), 64);
     assert_eq!(manifest.clusters, 1);
@@ -6141,7 +6144,7 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
     assert_eq!(captured[0].0, token);
     let body = &captured[0].1;
     assert_eq!(body["kind"], "duplication_report");
-    assert_eq!(body["format"], "coding.duplication/4");
+    assert_eq!(body["format"], "coding.duplication/5");
     assert_eq!(body["encoding"], "gzip+json");
     assert!(body.get("source").is_none());
     let payload_bytes = decode_gzip_bytes(body["data"].as_str().expect("data"));
@@ -6150,10 +6153,17 @@ async fn analyze_duplication_uploads_complete_artifact_and_attaches_manifest() {
         manifest.sha256
     );
     let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).expect("json payload");
-    assert_eq!(payload["format"], "coding.duplication/4");
+    assert_eq!(payload["format"], "coding.duplication/5");
     assert_eq!(payload["complete"], true);
     assert_eq!(payload["coverage"]["complete"], true);
     assert_eq!(payload["clusters"].as_array().expect("clusters").len(), 1);
+    assert!(payload["units"]["per_file"].is_array());
+    assert!(payload.get("items_returned").is_none());
+    assert_eq!(result.provenance.as_ref().map(|p| p.engines.len()), Some(1));
+    assert_eq!(
+        result.provenance.as_ref().expect("provenance").engines[0].family_version,
+        "coding-duplication 5.0.0"
+    );
 }
 
 #[tokio::test]
@@ -6247,6 +6257,7 @@ async fn analyze_duplication_gate_failure_is_visible_on_the_check() {
         .expect("duplication report");
     let gate = report.gate.as_ref().expect("gate verdict");
     assert!(!gate.passed, "{gate:?}");
+    assert_eq!(gate.verdict, "fail");
     assert_eq!(gate.threshold_origin, "request");
     assert!(!gate.comparable_to_jscpd);
     assert!(!gate.enforced);
@@ -6255,9 +6266,14 @@ async fn analyze_duplication_gate_failure_is_visible_on_the_check() {
         .iter()
         .find(|check| check.name == "analysis:duplication")
         .expect("duplication check");
-    assert_eq!(check.status, coding::runner::result::CheckStatus::Failed);
+    assert_eq!(
+        check.status,
+        coding::runner::result::CheckStatus::Passed,
+        "an unenforced gate verdict never fails the check"
+    );
     let reason = check.reason.as_deref().expect("gate reason");
-    assert!(reason.contains("duplication gate failed"), "{reason}");
+    assert!(reason.contains("advisory"), "{reason}");
+    assert!(reason.contains("fail"), "{reason}");
     let findings = check.findings.as_ref().expect("check findings count");
     assert_eq!(findings.count, report.clusters);
     assert_eq!(findings.truncated, report.truncated);

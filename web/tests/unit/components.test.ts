@@ -488,3 +488,317 @@ describe('duplication report and analysis results', () => {
 		expect(cancel.disabled).toBe(true);
 	});
 });
+
+describe('duplication report contract /5 sections', () => {
+	const v5Report = {
+		engine: { name: 'coding-duplication', version: '5.0.0', contract: 'coding.duplication/5' },
+		files: 10,
+		loc: 1000,
+		clusters: 4,
+		clusters_retained: 4,
+		clusters_omitted: 0,
+		items_returned: 2,
+		items_omitted: 2,
+		duplicated_lines: 200,
+		ratio_bp: 2000,
+		exact_normalized_duplicated_lines: 80,
+		exact_normalized_ratio_bp: 800,
+		files_with_duplicates: 3,
+		by_kind: [
+			{
+				kind: 'exact',
+				clusters: 1,
+				locations: 2,
+				files: 2,
+				duplicated_lines: 50,
+				removable_lines: 25,
+				ratio_bp: 500,
+			},
+			{
+				kind: 'normalized',
+				clusters: 1,
+				locations: 2,
+				files: 2,
+				duplicated_lines: 30,
+				removable_lines: 15,
+				ratio_bp: 300,
+			},
+			{
+				kind: 'near',
+				clusters: 2,
+				locations: 4,
+				files: 3,
+				duplicated_lines: 120,
+				removable_lines: 80,
+				ratio_bp: 1200,
+			},
+		],
+		by_kind_detail: [
+			{
+				kind: 'exact',
+				granularity: 'symbol',
+				role: 'production',
+				clusters: 1,
+				locations: 2,
+				files: 2,
+				duplicated_lines: 50,
+				removable_lines: 25,
+				ratio_bp: 500,
+			},
+		],
+		gate: {
+			metric: 'duplicated-lines-union/v1',
+			basis: 'union over requested kinds',
+			kinds: ['exact', 'normalized', 'near'],
+			threshold_bp: 1000,
+			threshold_origin: 'repo_config',
+			value_bp: 2000,
+			passed: false,
+			exact_normalized_value_bp: 800,
+			exact_normalized_passed: true,
+			comparable_to_jscpd: false,
+			enforced: false,
+			verdict: 'indeterminate',
+			indeterminate_reason: 'clustering_truncated',
+			metrics: [
+				{
+					id: 'exact-normalized-duplicated-lines/v1',
+					kinds: ['exact', 'normalized'],
+					value_bp: 800,
+					passed: true,
+					verdict: 'pass',
+					advisory: false,
+				},
+				{
+					id: 'near-duplicated-lines/v1',
+					kinds: ['near'],
+					value_bp: 1200,
+					passed: false,
+					verdict: 'fail',
+					advisory: true,
+				},
+			],
+		},
+		coverage: {
+			files_walked: 20,
+			files_eligible: 15,
+			files_outside_scope: 5,
+			files_analyzed: 12,
+			files_skipped: {
+				excluded_scope: 1,
+				excluded_config: 2,
+				excluded_default: 0,
+				unsupported_language: 1,
+				too_large: 0,
+				unreadable: 0,
+				cap: 0,
+			},
+			unsupported_extensions: [{ extension: '.html', files: 166 }],
+			complete: false,
+		},
+		sampling: { exhaustive: false, seeds_total: 100, seeds_attempted: 70, seeds_unattempted: 30 },
+		truncation_reasons: ['near_candidate_cap', 'shingle_cap'],
+		truncation_details: [
+			{ reason: 'near_candidate_cap', cap: 5000, retained: 4096, omitted: 904, seeds: 904 },
+			{ reason: 'shingle_cap', cap: 10000, retained: 6000, shingles_dropped: 4000 },
+		],
+		truncated: true,
+		complete: false,
+		options: { near_metric: 'ordered-shingle/v2', min_similarity_bp_lowered: true },
+		artifact: {
+			format: 'coding.duplication/5',
+			complete: true,
+			clusters: 4,
+			locations: 8,
+			sha256: 'abcdef0123456789abcdef0123456789',
+		},
+		items: [
+			{
+				cluster_id: 'c1',
+				kind: 'exact',
+				language: 'Rust',
+				tokens: 48,
+				lines: 22,
+				similarity: 10_000,
+				similarity_metric: 'content_identity',
+				granularity: 'symbol',
+				locations_total: 3,
+				locations_omitted: 1,
+				min_pairwise_similarity_bp: 9500,
+				same_file: false,
+				overlap_lines: 0,
+				actionable: true,
+				locations: [
+					{ path: 'src/a.rs', start_line: 1, end_line: 22, role: 'production' },
+					{ path: 'src/b.rs', start_line: 2, end_line: 23, role: 'production' },
+				],
+			},
+			{
+				cluster_id: 'c2',
+				kind: 'near',
+				language: 'Rust',
+				tokens: 30,
+				lines: 16,
+				similarity: 7000,
+				similarity_metric: 'ordered_shingle_jaccard',
+				granularity: 'block',
+				min_pairwise_similarity_bp: 7000,
+				same_file: true,
+				overlap_lines: 12,
+				actionable: false,
+				locations: [{ path: 'src/c.rs', start_line: 5, end_line: 20, role: 'test' }],
+			},
+		],
+	};
+
+	it('renders by-kind, exact+normalized ratio, near-inclusive bound, gate, coverage, truncation and flags', () => {
+		render(DuplicationReport, { report: v5Report });
+		const root = screen.getByTestId('duplication-report');
+
+		// KPI labels: no single "Duplicated lines" KPI; exact+normalized and upper bound are distinct.
+		const kpiLabels = [...root.querySelectorAll('.kpi .label')].map((el) => el.textContent?.trim());
+		expect(kpiLabels).toContain('Exact + normalized ratio');
+		expect(kpiLabels).toContain('All-kinds line union (near-inclusive upper bound)');
+		expect(kpiLabels).not.toContain('Duplicated lines');
+		const kpis = root.textContent ?? '';
+		expect(kpis).toContain('8%');
+		expect(kpis).toContain('80 lines');
+		expect(kpis).toContain('jscpd-adjacent');
+		expect(kpis).toContain('near-inclusive upper bound, not a single KPI');
+
+		// By-kind table and non-additivity note.
+		const byKind = screen.getByTestId('duplication-by-kind');
+		expect(byKind.textContent).toContain('exact');
+		expect(byKind.textContent).toContain('normalized');
+		expect(byKind.textContent).toContain('near');
+		const rows = [...byKind.querySelectorAll('tbody tr')].map((row) => row.textContent ?? '');
+		expect(rows).toHaveLength(3);
+		expect(rows[0]).toContain('5%');
+		expect(rows[0]).toContain('25');
+		expect(rows[2]).toContain('120');
+		expect(screen.getByTestId('duplication-by-kind-note').textContent).toContain('NOT additive across kinds');
+
+		// Gate.
+		const gateText = screen.getByTestId('duplication-gate').textContent ?? '';
+		expect(gateText).toContain('indeterminate');
+		expect(gateText).toContain('repo config');
+		expect(gateText).toContain('exact, normalized, near');
+		expect(gateText).toContain("no — not jscpd's metric");
+		expect(gateText).toContain('no — reported only, does not fail the job');
+		expect(gateText).toContain('Clustering or coverage was truncated, so the cluster set is incomplete.');
+		const metricRows = [...screen.getByTestId('duplication-gate-metrics').querySelectorAll('tbody tr')].map(
+			(row) => row.textContent ?? '',
+		);
+		expect(metricRows).toHaveLength(2);
+		expect(metricRows[0]).toContain('exact-normalized-duplicated-lines/v1');
+		expect(metricRows[0]).toContain('primary');
+		expect(metricRows[1]).toContain('near-duplicated-lines/v1');
+		expect(metricRows[1]).toContain('advisory');
+		expect(metricRows[1]).toContain('fail');
+
+		// Coverage partition.
+		const coverage = screen.getByTestId('duplication-coverage');
+		const coverageText = coverage.textContent ?? '';
+		expect(coverageText).toContain('file coverage incomplete');
+		expect(coverageText).toContain('20');
+		expect(coverageText).toContain('15');
+		expect(coverageText).toContain('12');
+		expect(screen.getByTestId('duplication-coverage-skipped').textContent).toContain('excluded_scope');
+		expect(screen.getByTestId('duplication-coverage-skipped').textContent).toContain('excluded_config');
+		expect(screen.getByTestId('duplication-unsupported-extensions').textContent).toContain('.html');
+		expect(screen.getByTestId('duplication-unsupported-extensions').textContent).toContain('166');
+
+		// Truncation, typed detail and sampling.
+		const truncation = screen.getByTestId('duplication-truncation');
+		expect(truncation.textContent).toContain('near_candidate_cap');
+		expect(truncation.textContent).toContain('shingle_cap');
+		const detailRows = [
+			...screen.getByTestId('duplication-truncation-details').querySelectorAll('tbody tr'),
+		].map((row) => row.textContent ?? '');
+		expect(detailRows).toHaveLength(2);
+		expect(detailRows[0]).toContain('5,000');
+		expect(detailRows[0]).toContain('4,096');
+		expect(detailRows[0]).toContain('904');
+		expect(detailRows[1]).toContain('shingles dropped');
+		expect(detailRows[1]).toContain('4,000');
+		const sampling = screen.getByTestId('duplication-sampling').textContent ?? '';
+		expect(sampling).toContain('sampling not exhaustive');
+		expect(sampling).toContain('70');
+		expect(sampling).toContain('100');
+		expect(sampling).toContain('30');
+		expect(truncation.textContent).toContain('ordered-shingle/v2');
+		expect(truncation.textContent).toContain('lowered the near-similarity threshold');
+		expect(screen.getByTestId('duplication-artifact').textContent).toContain('coding.duplication/5');
+
+		// Self-overlap summary, by_kind_detail and per-cluster flags.
+		const overlap = screen.getByTestId('duplication-self-overlap');
+		expect(overlap.textContent).toContain('same-file clusters');
+		expect(overlap.textContent).toContain('clusters with overlapping lines');
+		expect(overlap.textContent).toContain('actionable clusters');
+		const detail = screen.getByTestId('duplication-by-kind-detail');
+		expect(detail.textContent).toContain('production');
+		expect(detail.textContent).toContain('symbol');
+		const clusters = screen.getAllByTestId('duplication-cluster').map((el) => el.textContent ?? '');
+		expect(clusters).toHaveLength(2);
+		expect(clusters[0]).toContain('actionable');
+		expect(clusters[0]).toContain('cross-file');
+		expect(clusters[0]).toContain('content_identity');
+		expect(clusters[0]).toContain('min pairwise');
+		expect(clusters[0]).toContain('95%');
+		expect(clusters[0]).toContain('production');
+		expect(clusters[0]).toMatch(/1 more location\s+not shown/);
+		expect(clusters[1]).toContain('same file');
+		expect(clusters[1]).toContain('12 overlap lines');
+		expect(clusters[1]).toContain('non-actionable');
+		expect(clusters[1]).toContain('test');
+	});
+
+	it('renders legacy /4 gate and coverage fallbacks with explicit legacy markers', () => {
+		render(DuplicationReport, {
+			report: {
+				files: 8,
+				loc: 400,
+				clusters: 1,
+				duplicated_lines: 40,
+				truncated: false,
+				gate: {
+					metric: 'duplicated-lines-union/v1',
+					kinds: ['exact', 'normalized', 'near'],
+					threshold_bp: 100,
+					threshold_origin: 'request',
+					value_bp: 500,
+					passed: false,
+					exact_normalized_value_bp: 100,
+					exact_normalized_passed: true,
+					comparable_to_jscpd: false,
+					enforced: false,
+				},
+				coverage: {
+					files_walked: 10,
+					files_in_scope: 8,
+					files_analyzed: 6,
+					files_skipped: { outside_scope: 2, excluded_path: 2 },
+					complete: true,
+				},
+				items: [],
+			},
+		});
+		const gateText = screen.getByTestId('duplication-gate').textContent ?? '';
+		expect(gateText).toContain('legacy gate');
+		expect(gateText).toContain('all-kinds union metric');
+		expect(gateText).toContain('duplicated-lines-union/v1');
+		expect(gateText).toContain('exact-normalized-duplicated-lines/v1');
+		const coverageText = screen.getByTestId('duplication-coverage').textContent ?? '';
+		expect(coverageText).toContain('legacy coverage keys');
+		expect(coverageText).toContain('files_in_scope');
+		expect(screen.getByTestId('duplication-coverage-skipped').textContent).toContain('excluded (path)');
+		expect(screen.queryByTestId('duplication-gate-absent')).toBeNull();
+	});
+
+	it('shows an explicit absent-gate message', () => {
+		render(DuplicationReport, { report: { files: 1, loc: 10, clusters: 0, duplicated_lines: 0, items: [] } });
+		expect(screen.getByTestId('duplication-gate-absent').textContent).toContain(
+			'No threshold gate was configured',
+		);
+	});
+});

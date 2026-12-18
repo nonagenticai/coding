@@ -24,8 +24,9 @@ use crate::runner::plan_with_tree;
 use crate::runner::postgres;
 use crate::runner::redis;
 use crate::runner::result::{
-    CacheStats, Check, CheckStatus, DuplicationArtifactManifest, FamilyStatus,
-    MAX_CHECK_OUTPUT_BYTES, RunnerResult, SourceInfo, Status, duplication_artifact_complete,
+    CacheStats, Check, CheckStatus, DuplicationArtifactManifest, DuplicationTruncationReason,
+    FamilyStatus, MAX_CHECK_OUTPUT_BYTES, RunnerResult, SourceInfo, Status,
+    duplication_artifact_complete,
 };
 use crate::runner::spec::{ArtifactUpload, RunnerSpec};
 
@@ -240,6 +241,10 @@ fn attach_sources(result: &mut RunnerResult, multi: bool, infos: &mut [Option<So
     } else {
         result.source = infos.first_mut().and_then(Option::take);
     }
+    // Record commit provenance as soon as the sources are known: git sources carry their
+    // resolved checkout commit (`job_result`); uploaded sources record `resolved_commit: null`
+    // with `commit_provenance: "client_head"`.
+    result.record_provenance();
 }
 
 /// Wall-clock milliseconds since `started`, as the result's `duration_ms` type. A step short of
@@ -1041,7 +1046,35 @@ pub async fn run_in_with(
                                     }
                                 }
                             }
-                            Err(reason) => {
+                            Err(ArtifactUploadError::Cap(reason)) => {
+                                // The artifact exceeded the transport cap: degrade the report
+                                // (record `artifact_cap`, mark it truncated/incomplete) instead
+                                // of failing the family or its check.
+                                let message = format!(
+                                    "duplication artifact not uploaded (transport cap): {reason}"
+                                );
+                                for family in &mut families {
+                                    if let Some(duplication) = family.duplication.as_mut() {
+                                        duplication.add_truncation_reason(
+                                            DuplicationTruncationReason::ArtifactCap,
+                                        );
+                                        duplication.refresh_counts();
+                                    }
+                                }
+                                for check in &mut checks {
+                                    if check.name == "analysis:duplication" {
+                                        let note = message.clone();
+                                        let existing = check.reason.take();
+                                        check.reason = Some(match existing {
+                                            Some(existing) if !existing.is_empty() => {
+                                                format!("{existing}; {note}")
+                                            }
+                                            _ => note,
+                                        });
+                                    }
+                                }
+                            }
+                            Err(ArtifactUploadError::Other(reason)) => {
                                 let message = format!("report artifact upload failed: {reason}");
                                 for family in &mut families {
                                     if family.family == "duplication" {
@@ -1064,6 +1097,7 @@ pub async fn run_in_with(
                         ecosystem,
                         families,
                     });
+                    result.record_provenance();
                 }
                 crate::runner::security::Verdict::Unsupported(summary) => {
                     if result.checks.is_empty() {
@@ -2362,33 +2396,49 @@ fn artifact_sha256_hex(bytes: &[u8]) -> String {
         })
 }
 
+/// Why a report artifact was not uploaded. A transport-cap overrun degrades the report
+/// (`ArtifactCap`); every other failure keeps the family/check failure semantics.
+enum ArtifactUploadError {
+    Cap(String),
+    Other(String),
+}
+
+impl From<String> for ArtifactUploadError {
+    fn from(reason: String) -> Self {
+        Self::Other(reason)
+    }
+}
+
 /// Upload a complete report artifact to `POST /api/jobs/artifacts/upload` and build its manifest.
 ///
 /// # Errors
 ///
-/// A reason string when no upload capability is configured, the payload exceeds the transport
-/// caps, compression fails, or the upload answers a non-success status.
+/// `ArtifactUploadError::Cap` when the payload exceeds the transport caps (degraded result), and
+/// `ArtifactUploadError::Other` when no upload capability is configured, compression fails, or
+/// the upload answers a non-success status.
 async fn upload_report_artifact(
     upload: Option<&ArtifactUpload>,
     artifact: &crate::runner::result::ReportArtifact,
     complete: bool,
-) -> Result<DuplicationArtifactManifest, String> {
+) -> Result<DuplicationArtifactManifest, ArtifactUploadError> {
     let Some(upload) = upload else {
-        return Err("this job has no report artifact upload configured".to_owned());
+        return Err(ArtifactUploadError::Other(
+            "this job has no report artifact upload configured".to_owned(),
+        ));
     };
     if artifact.bytes.len() > MAX_REPORT_ARTIFACT_UNCOMPRESSED_BYTES {
-        return Err(format!(
+        return Err(ArtifactUploadError::Cap(format!(
             "uncompressed report artifact is {} bytes, over the {}-byte cap",
             artifact.bytes.len(),
             MAX_REPORT_ARTIFACT_UNCOMPRESSED_BYTES
-        ));
+        )));
     }
     let (data, compressed_bytes) = encode_report_artifact(&artifact.bytes)?;
     if compressed_bytes > MAX_REPORT_ARTIFACT_COMPRESSED_BYTES {
-        return Err(format!(
+        return Err(ArtifactUploadError::Cap(format!(
             "compressed report artifact is {compressed_bytes} bytes, over the \
              {MAX_REPORT_ARTIFACT_COMPRESSED_BYTES}-byte cap"
-        ));
+        )));
     }
     let sha256 = artifact_sha256_hex(&artifact.bytes);
     let client = reqwest::Client::builder()
@@ -2425,9 +2475,9 @@ async fn upload_report_artifact(
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
         let tail: String = body.chars().take(512).collect();
-        return Err(format!(
+        return Err(ArtifactUploadError::Other(format!(
             "the report artifact upload answered {status}: {tail}"
-        ));
+        )));
     }
     Ok(DuplicationArtifactManifest {
         format: artifact.format.to_owned(),
@@ -2437,6 +2487,7 @@ async fn upload_report_artifact(
         uncompressed_bytes: u64::try_from(artifact.bytes.len()).unwrap_or(u64::MAX),
         clusters: artifact.clusters,
         locations: artifact.locations,
+        engine: artifact.engine.clone(),
         complete,
     })
 }
@@ -3926,6 +3977,30 @@ mod tests {
             truncated.summary.contains("(31 findings, list truncated)"),
             "a bounded duplication report must surface its truncation: {}",
             truncated.summary
+        );
+    }
+
+    #[tokio::test]
+    async fn artifact_over_transport_cap_is_a_cap_not_an_upload_failure() {
+        let upload = ArtifactUpload {
+            url: "http://127.0.0.1:9".to_owned(),
+            token: "token".to_owned(),
+        };
+        let artifact = crate::runner::result::ReportArtifact {
+            kind: "duplication_report",
+            format: crate::runner::result::DUPLICATION_CONTRACT,
+            engine: crate::runner::result::DuplicationEngine::default(),
+            source_key: String::new(),
+            bytes: vec![b' '; MAX_REPORT_ARTIFACT_UNCOMPRESSED_BYTES + 1],
+            clusters: 0,
+            locations: 0,
+        };
+        let error = upload_report_artifact(Some(&upload), &artifact, true)
+            .await
+            .expect_err("over cap");
+        assert!(
+            matches!(error, ArtifactUploadError::Cap(_)),
+            "a transport-cap overrun must degrade the report, not fail the family"
         );
     }
 }

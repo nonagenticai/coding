@@ -446,6 +446,7 @@ const SCHEMAS: &[&str] = &[
     "coding.duplication/2",
     "coding.duplication/3",
     "coding.duplication/4",
+    "coding.duplication/5",
     "coding.contracts/1",
 ];
 
@@ -561,7 +562,7 @@ const DUPLICATION_THRESHOLDS: &[LimitCapability] = &[
         name: "near_similarity_bp",
         value: 6_500,
         unit: "basis_points",
-        description: "Minimum full shingle-set Jaccard similarity for a near cluster (65%; at least half the smaller shingle set must be shared).",
+        description: "Minimum sequence-aware shingle similarity for a near cluster (65%; metric token_sequence_shingle_jaccard_v2 in contract coding.duplication/5).",
     },
     LimitCapability {
         name: "block_min_tokens",
@@ -598,9 +599,9 @@ const DUPLICATION_CAPS: &[LimitCapability] = &[
     },
     LimitCapability {
         name: "max_shingles",
-        value: 500_000,
+        value: 600_000,
         unit: "shingles",
-        description: "Maximum fingerprint shingles built across the tree.",
+        description: "Maximum fingerprint shingles built across the tree (400,000 symbol + 200,000 block budgets).",
     },
     LimitCapability {
         name: "max_near_candidates",
@@ -909,6 +910,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // reason: one capability document assertion table.
     fn document_lists_profiles_kinds_and_schemas() {
         let doc = capabilities_doc(&[]);
         let names: Vec<&str> = doc.profiles.iter().map(|profile| profile.name).collect();
@@ -956,6 +958,8 @@ mod tests {
                 .any(|kind| kind.name == "parity_behaviour" && kind.execution == "pod")
         );
         assert!(doc.schemas.contains(&"coding.graph/1"));
+        assert!(doc.schemas.contains(&"coding.duplication/5"));
+        assert!(doc.schemas.contains(&"coding.duplication/4"));
         assert!(rust.coverage && rust.test_discovery);
         assert!(rust.coverage_formats.contains(&"lcov"));
         let js = doc

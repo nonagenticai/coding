@@ -411,52 +411,92 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     function/container units from the tree-sitter outline plus normalized-token shingles for
     symbol-less files, plus (with `granularity: block|both`) AST statement-block units from
     tree-sitter function bodies, class/container bodies and module top level. Engine
-    `coding-duplication` 4.0.0, contract `coding.duplication/4`. Symbol units are allocated
-    round-robin across files (fair: no alphabetical starvation) within a 5,000-unit budget;
-    block units have their own 5,000-unit budget and per-file 256-seed cap (`block_cap`
-    truncation detail), and clusters never mix granularities. Near candidates are ranked by
-    shared index-key count across all keys before the 256 cap. Block clusters fully contained in
-    a retained symbol/file or higher-priority block cluster are pruned. Each cluster carries
-    `granularity` (`symbol`/`file`/`block`). The
-    report (`duplication`) carries `engine`, `files`, `loc`, `clusters` (true count),
-    `clusters_retained`, `clusters_omitted`, `items_returned`, `items_omitted`,
-    `duplicated_lines`, `ratio_bp`, `removable_lines`, `removable_ratio_bp`,
-    `exact_normalized_duplicated_lines`, `exact_normalized_ratio_bp`, `files_with_duplicates`,
-    `units` (`cap`, `collected`, `files_parsed`, `files_unit_skipped`, `loc_parsed`,
-    `loc_unit_skipped`), `by_kind[]` (per-kind clusters/locations/files/duplicated_lines/ratio),
-    `truncated`, `complete`, closed `truncation_reasons` plus numeric `truncation_details[]`
-    (`reason`, `cap`, `retained`, `omitted`, `affected`), `coverage` (file-coverage completeness
-    only; `complete` is NOT cluster-list completeness), `scope`, `exclusions`, `config`
-    (`.jscpd.json` path/sha256, per-key `applied`/`superseded`/`ignored`, and `unimplemented`
-    recognized keys such as `gitignore`), `options` with per-field `sources`, optional `gate`
-    and optional `artifact` manifest. Each cluster carries `cluster_id` (stable fingerprint over
-    kind, language, granularity and full member locations), `similarity_metric` (`content_identity`,
-    `token_sequence_identity`, `token_set_jaccard`), `locations_total`, `locations_omitted` and
-    `locations[]`; `tokens` is the largest member token count and `lines` the largest member
-    line span. Inline `items` are ordered by kind priority exact -> normalized -> near, then
-    size, bounded at 30 clusters / 10 locations per cluster; the artifact carries every retained
-    cluster and location (the inline location cap is recorded per item as `locations_omitted`
-    and does not make the artifact incomplete). `duplicated_lines`
-    (`duplicated-lines-union/v1`) is the deduplicated union of inclusive member line spans
-    across retained clusters, merged per path; `ratio_bp` is half-up
+    `coding-duplication` 5.0.0, contract `coding.duplication/5` (request `input.analyze` is
+    unchanged from `/4`; artifact upload still accepts `/2`–`/4` for legacy runners). Symbol
+    units are allocated round-robin across files (fair: no alphabetical starvation) within a
+    5,000-unit budget; block units have their own 5,000-unit budget and a separate per-file
+    256-seed cap (`block_cap` detail carries `cap`, `retained`, `omitted`, `files`, `seeds`,
+    `per_file_seed_cap`, `per_file_seed_cap_files`), and clusters never mix granularities.
+    Symbol and block units have separate shingle budgets; a unit records
+    `shingles_truncated` and `shingle_cap` reports `shingles_dropped` rather than clearing the
+    whole shingle set silently. Block windows only span adjacent AST sibling statements
+    (functions, containers, decorated definitions and imports break a run), comments/`pass` do
+    not join a run, and shifted windows therefore cannot swallow intervening definitions. Near
+    similarity uses the sequence-aware `token_sequence_shingle_jaccard_v2` metric (default
+    `min_similarity_bp` 6500; `options.min_similarity_bp_lowered` records when a request lowers
+    it); near candidates are ranked before the 256 cap and every near member must be similar to
+    every accepted member (pairwise clique, not a seed star). Clusters whose members overlap on
+    the same file's line span are rejected before assignment, and block clusters fully contained
+    in a retained symbol/file or higher-priority block cluster are pruned. Each cluster carries
+    `granularity` (`symbol`/`file`/`block`), `same_file`, `overlap_lines`,
+    `min_pairwise_similarity_bp` and `actionable`; each location carries `role`
+    (`production`/`test`/`generated`). The report (`duplication`) carries `engine`, `files`,
+    `loc`, `clusters` (true count), `clusters_retained`, `clusters_omitted`, `items_returned`,
+    `items_omitted`, `duplicated_lines`, `ratio_bp`, `removable_lines`,
+    `removable_ratio_bp`, `exact_normalized_duplicated_lines`, `exact_normalized_ratio_bp`,
+    `files_with_duplicates`, `units` (`cap`, `collected`, `files_parsed`,
+    `files_unit_skipped`, `loc_parsed`, `loc_unit_skipped`, `seeds_total`,
+    `seeds_unattempted`), `sampling` (`exhaustive`, `seeds_total`, `seeds_attempted`,
+    `seeds_unattempted`), `by_kind[]` (per-kind clusters/locations/files/duplicated_lines/
+    removable_lines/ratio), `by_kind_detail[]` (kind × granularity × role),
+    `truncated`, `complete`, closed `truncation_reasons` plus typed `truncation_details[]`
+    (one per reason; distinct `cap`, `retained`, `omitted`, `files`, `seeds`,
+    `per_file_seed_cap`, `per_file_seed_cap_files`, `shingles_dropped` fields — no overloaded
+    `affected`), `coverage` (file-coverage completeness only; `complete` is NOT cluster-list
+    completeness), `scope`, `exclusions`, `config` (`.jscpd.json` path/sha256, per-key
+    `applied`/`superseded`/`ignored`, and `unimplemented` recognized keys such as `gitignore`),
+    `options` (including `near_metric`, `min_similarity_bp_lowered` and per-field `sources`),
+    optional `gate` and optional `artifact` manifest. Each cluster carries `cluster_id` (stable
+    fingerprint over kind, language, granularity and full member locations, independent of
+    line moves), `similarity_metric` (`content_identity`, `token_sequence_identity` or the near
+    metric id), `locations_total`, `locations_omitted` and `locations[]`; `tokens` is the
+    largest member token count and `lines` the largest member line span. Inline `items` are
+    ranked cross-file production exact/normalized first, then actionable near by similarity
+    desc, then test/same-file/non-actionable; bounded at 30 clusters / 10 locations per cluster.
+    The artifact carries every retained cluster and location (the inline location cap is
+    recorded per item as `locations_omitted` and does not make the artifact incomplete).
+    `duplicated_lines` (`duplicated-lines-union/v1`) is the deduplicated union of inclusive
+    member line spans across retained clusters, merged per path; `ratio_bp` is half-up
     `duplicated_lines / units.loc_parsed` (falling back to `loc` when `loc_parsed` is 0), and
-    `removable_lines` counts members after the first canonical member per cluster. Near clusters
-    require token-set Jaccard `>= min_similarity_bp` (default 6500) and at least half of the
-    smaller shingle set shared. `gate` carries `metric`, explicit `basis`, `kinds`,
-    `threshold_bp`, `threshold_origin` (`request`/`repo_config`), rounded `value_bp`, exact
-    unrounded `passed`, `exact_normalized_value_bp`, `exact_normalized_passed`,
-    `comparable_to_jscpd: false` and `enforced: false`; a failing gate marks the
-    `analysis:duplication` check `failed` with the reason (the family stays `ran` and the job
-    still succeeds), and the check carries the cluster count as findings. Default exclusions
-    (generated/snapshot/locale/minified/declaration) apply unless disabled or a repo config is
-    present; repo `.jscpd.json` `path`/`ignore` entries are normalized (`./app`, `app/`, `.`)
-    and `ignore` is additive. In `report: "artifact"` mode the self-contained payload
-    (`coding.duplication/4`; `/2`/`/3` still accepted on upload for legacy runners) carries the full report metadata plus every retained cluster and
-    its full member locations; it is gzip+json uploaded and fetched as the exact uploaded bytes
-    (no JSON re-serialisation), so `sha256(response) == artifact.sha256`. Upload failure marks
-    the family and its check failed. If the result line exceeds its 192 KiB budget, inline items
-    are halved, locations trimmed, then items dropped (`result_line_budget`) while counts, gate,
-    coverage and the artifact manifest survive.
+    `removable_lines` counts members after the first canonical member per cluster. `coverage`
+    partitions every walked file: `files_walked = files_eligible + files_outside_scope` and
+    `files_eligible = files_analyzed + sum(files_skipped.*)` where `files_skipped` splits
+    `excluded_scope` (config `path` scope), `excluded_config` (repo `ignore`),
+    `excluded_default`, `unsupported_language`, `too_large`, `unreadable` and `cap`;
+    `unsupported_extensions[]` lists `{extension, files}` against `unsupported_language`, and
+    every matching exclusion rule is counted (not first-match). `coverage.complete` means all
+    eligible files were read (it is not cluster-list completeness). `gate` (present when a
+    threshold is configured) carries `metric`, explicit `basis`, requested `kinds`,
+    `threshold_bp`, `threshold_origin` (`request`/`repo_config`), primary `value_bp`/`passed`,
+    `exact_normalized_value_bp`/`exact_normalized_passed`, `comparable_to_jscpd: false`,
+    `enforced: false`, `verdict` (`pass`/`fail`/`indeterminate`), `indeterminate_reason`
+    (`clustering_truncated`/`no_primary_metric`) and `metrics[]`
+    (`exact-normalized-duplicated-lines/v1` primary over the requested exact/normalized kinds
+    plus advisory `near-duplicated-lines/v1` when near was requested). `verdict` is
+    `indeterminate` when clustering/coverage truncation makes the cluster set incomplete
+    (`walk_cap`, `file_cap`, `file_too_large`, `unreadable`, `symbols_cap`, `unit_cap`,
+    `block_cap`, `shingle_cap`, `near_candidate_cap`, `cluster_cap`). A gate verdict never
+    marks the `analysis:duplication` check `failed` while `enforced: false`: the check passes
+    and its reason records the advisory verdict; the check carries the cluster count as
+    findings. Default exclusions (generated/snapshot/locale/minified/declaration) apply unless
+    disabled or a repo config is present; repo `.jscpd.json` `path`/`ignore` entries are
+    normalized (`./app`, `app/`, `.`), `path` is intersected with the request scope and `ignore`
+    is additive. In `report: "artifact"` mode the self-contained payload
+    (`coding.duplication/5`; `/2`–`/4` still accepted on upload for legacy runners) carries the
+    full report metadata, every retained cluster/location/flag, `by_kind_detail`, `sampling`,
+    typed truncation details and `units.per_file` seed accounting, and does not copy inline
+    `items_returned`/`items_omitted`; the manifest records engine + contract. It is gzip+json
+    uploaded and fetched as the exact uploaded bytes (no JSON re-serialisation), so
+    `sha256(response) == artifact.sha256`. An artifact over the transport cap degrades the
+    result (`artifact_cap` truncation reason, report truncated/incomplete) rather than failing
+    the family; any other upload failure marks the family and its check failed. If the result
+    line exceeds its 192 KiB budget, inline items are halved, locations trimmed (updating
+    `locations_omitted`), then items dropped (`result_line_budget`) while counts, gate,
+    coverage and the artifact manifest survive. Job-level `result.provenance` records
+    `engines[]` (`family`, `name`, `version`, `contract`, `family_version`, e.g.
+    `coding-duplication 5.0.0`), `resolved_commit` and `commit_provenance`: git sources record
+    the checkout commit with `commit_provenance: "job_result"`; uploaded sources keep
+    `resolved_commit: null` with `commit_provenance: "client_head"`.
   - `dependency` — bounded recursive lockfile/manifest inventory (`dependencies`, `items[]` with
     `{name, version?, kind, path}`) covering uv/poetry/Pipenv/conda, npm/yarn/pnpm/bun, Cargo,
     Go, Maven/Gradle, NuGet, composer and Bundler, with per-manifest paths.

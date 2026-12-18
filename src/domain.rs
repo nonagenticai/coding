@@ -792,7 +792,7 @@ pub enum DuplicationReportMode {
 #[serde(rename_all = "snake_case")]
 pub enum DuplicationGranularity {
     /// Whole symbols only: functions/methods, function-less containers and whole-file fallback
-    /// units (the default; identical to contract `coding.duplication/3`).
+    /// units (the default; unchanged since contract `coding.duplication/3`).
     #[default]
     Symbol,
     /// AST statement blocks only: statement windows inside functions, class/container bodies
@@ -865,8 +865,9 @@ pub struct DuplicationOptions {
     /// Minimum line count for a unit (1..=10000; default 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_lines: Option<u32>,
-    /// Minimum token-set Jaccard similarity in basis points for `near` clusters
-    /// (0..=10000; default 6500).
+    /// Minimum sequence-aware near-similarity in basis points for `near` clusters
+    /// (0..=10000; default 6500). Lowering it is recorded as
+    /// `options.min_similarity_bp_lowered` in the `/5` report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_similarity_bp: Option<u16>,
     /// Selected clone kinds; empty means all three.
