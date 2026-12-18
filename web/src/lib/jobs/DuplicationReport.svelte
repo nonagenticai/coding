@@ -5,18 +5,47 @@
 	import { fmt } from '$lib/format';
 	import type { DuplicationReport } from '$lib/api/types';
 	import { clusterKindVariant, formatSimilarity, locationLabel, normalizeDuplicationReport } from './results';
+	import type { NormalizedTruncationDetail } from './results';
 
 	let { report }: { report: DuplicationReport | null | undefined } = $props();
 	const summary = $derived(normalizeDuplicationReport(report));
 	const shown = $derived(summary.items.length);
 	const hiddenCount = $derived(Math.max(0, summary.clusters - shown));
 	const gate = $derived(summary.gate);
+	const mode = $derived(summary.mode);
+	const discovery = $derived(summary.discovery);
+	const delivery = $derived(summary.delivery);
+	/** Contract `/6` payloads carry mode/discovery/delivery; `/5` has none of them. */
+	const hasDiscoveryContract = $derived(mode !== null || discovery !== null || delivery !== null);
+	const discoveryIncomplete = $derived(discovery?.complete === false);
+	const budgetExhausted = $derived(discovery?.budget_exhausted === true);
+	const discoveryDetails = $derived(
+		summary.truncation_details.filter((detail) => detail.scope === 'discovery'),
+	);
+	const deliveryDetails = $derived(
+		summary.truncation_details.filter((detail) => detail.scope === 'delivery'),
+	);
+	const unscopedDetails = $derived(
+		summary.truncation_details.filter(
+			(detail) => detail.scope !== 'discovery' && detail.scope !== 'delivery',
+		),
+	);
+	const deliveryTruncated = $derived(
+		delivery !== null &&
+			(delivery.complete === false ||
+				(delivery.clusters_omitted ?? 0) > 0 ||
+				(delivery.items_omitted ?? 0) > 0 ||
+				deliveryDetails.length > 0),
+	);
 	const showTruncation = $derived(
 		summary.truncated ||
 			summary.truncation_reasons.length > 0 ||
 			summary.truncation_details.length > 0 ||
 			summary.items_omitted !== null ||
-			summary.sampling.reported,
+			summary.sampling.reported ||
+			discoveryIncomplete ||
+			budgetExhausted ||
+			deliveryTruncated,
 	);
 
 	function pct(bp: number | null | undefined): string {
@@ -36,24 +65,117 @@
 		return origin ?? '—';
 	}
 
-	function indeterminateLabel(reason: string | null): string {
+	function discoveryIncompleteLabel(budget: boolean): string {
+		return budget
+			? 'An explicit budget stopped discovery, so the duplication census is a resumable partial and cannot support a gate verdict.'
+			: 'Discovery is incomplete, so the duplication census cannot support a gate verdict.';
+	}
+
+	function indeterminateLabel(
+		reason: string | null,
+		discoveryComplete: boolean | null = null,
+		budget: boolean = false,
+	): string {
 		if (reason === 'clustering_truncated')
 			return 'Clustering or coverage was truncated, so the cluster set is incomplete.';
 		if (reason === 'no_primary_metric') return 'No primary (exact + normalized) metric could be evaluated.';
-		return reason ?? '';
+		if (
+			reason === 'discovery_incomplete' ||
+			reason === 'discovery_truncated' ||
+			reason === 'discovery_budget_exhausted' ||
+			reason === 'budget_exhausted'
+		) {
+			return discoveryIncompleteLabel(budget);
+		}
+		if (reason) return reason;
+		if (discoveryComplete === false) return discoveryIncompleteLabel(budget);
+		return '';
 	}
 
 	function boolLabel(value: boolean | null, yes: string, no: string): string {
 		if (value === null) return '—';
 		return value ? yes : no;
 	}
+
+	function stageLabel(complete: boolean | null): string {
+		if (complete === null) return 'unknown';
+		return complete ? 'complete' : 'incomplete';
+	}
+
+	function stageVariant(complete: boolean | null): 'ok' | 'warn' | 'muted' {
+		if (complete === null) return 'muted';
+		return complete ? 'ok' : 'warn';
+	}
+
+	function deliveryLabel(complete: boolean | null): string {
+		if (complete === null) return 'delivery: unknown';
+		return complete ? 'delivery complete' : 'delivery truncated';
+	}
+
+	function deliveryVariant(complete: boolean | null): 'ok' | 'warn' | 'muted' {
+		if (complete === null) return 'muted';
+		return complete ? 'ok' : 'warn';
+	}
 </script>
+
+{#snippet truncationTable(details: NormalizedTruncationDetail[], testId: string)}
+	<div class="table-wrap">
+		<table data-testid={testId}>
+			<thead>
+				<tr>
+					<th>Reason</th>
+					<th>Detail</th>
+				</tr>
+			</thead>
+			<tbody>
+				{#each details as detail, index (index)}
+					<tr>
+						<td><code>{detail.reason}</code></td>
+						<td>
+							{#each detail.fields as field, fieldIndex (field.key)}
+								<span class="field">
+									<span class="muted">{field.label}</span> <b>{fmt.n(field.value)}</b>
+								</span>{#if fieldIndex < detail.fields.length - 1}<span class="muted"> · </span>{/if}
+							{/each}
+							{#if detail.fields.length === 0}<span class="muted">—</span>{/if}
+						</td>
+					</tr>
+				{/each}
+			</tbody>
+		</table>
+	</div>
+{/snippet}
 
 {#if !report}
 	<p class="muted empty">No duplication report was returned for this family.</p>
 {:else}
 	<div class="dup" data-testid="duplication-report">
-		{#if summary.truncated}
+		{#if hasDiscoveryContract}
+			{#if discoveryIncomplete}
+				<Callout kind="gap" title="Duplication discovery incomplete">
+					Discovery did not complete{budgetExhausted ? ' (budget exhausted)' : ''}: showing {fmt.n(shown)} of
+					{fmt.n(summary.clusters)} clusters
+					{#if summary.truncation_reasons.length > 0}
+						({summary.truncation_reasons.join(', ')})
+					{/if}. The census guarantee does not hold and any threshold gate is indeterminate.
+				</Callout>
+			{:else if deliveryTruncated || (summary.truncated && discovery?.complete === true)}
+				<Callout kind="gap" title="Delivery truncated (discovery complete)">
+					Discovery is complete and metrics are computed over the full discovered set; delivery retention
+					reduced the returned output to {fmt.n(shown)} of {fmt.n(summary.clusters)} clusters
+					{#if summary.truncation_reasons.length > 0}
+						({summary.truncation_reasons.join(', ')})
+					{/if}. Use the raw JSON or artifact below for the retained data.
+				</Callout>
+			{:else if summary.truncated}
+				<Callout kind="gap" title="Duplication report truncated">
+					Showing {fmt.n(shown)} of {fmt.n(summary.clusters)} clusters
+					{#if summary.truncation_reasons.length > 0}
+						({summary.truncation_reasons.join(', ')})
+					{/if}. Use the raw JSON below for the bounded data.
+				</Callout>
+			{/if}
+		{:else if summary.truncated}
 			<Callout kind="gap" title="Duplication report truncated">
 				The report hit an output or analysis cap and is incomplete: showing {fmt.n(shown)} of {fmt.n(
 					summary.clusters,
@@ -64,12 +186,22 @@
 			</Callout>
 		{/if}
 
-		{#if summary.engine}
+		{#if summary.engine || mode}
 			<p class="meta muted" data-testid="duplication-engine">
-				Engine:
-				<code>{summary.engine.name ?? '—'} {summary.engine.version ?? ''}</code>
-				{#if summary.engine.contract}
-					· contract <code>{summary.engine.contract}</code>{/if}
+				{#if summary.engine}
+					Engine:
+					<code>{summary.engine.name ?? '—'} {summary.engine.version ?? ''}</code>
+					{#if summary.engine.contract}
+						· contract <code>{summary.engine.contract}</code>
+					{/if}
+				{/if}
+				{#if mode}
+					{#if summary.engine}·
+					{/if}
+					<span data-testid="duplication-mode">
+						mode <Chip text={mode} variant={mode === 'exhaustive' ? 'accent' : 'muted'} />
+					</span>
+				{/if}
 			</p>
 		{/if}
 
@@ -98,6 +230,211 @@
 				note={`${pct(summary.ratio_bp)} of lines · near-inclusive upper bound, not a single KPI`}
 			/>
 		</div>
+
+		{#if discovery}
+			<section class="section" data-testid="duplication-discovery">
+				<h3>Discovery completeness</h3>
+				<header class="section-head">
+					<span data-testid="duplication-discovery-status">
+						<Chip
+							text={discovery.complete === null
+								? 'discovery: unknown'
+								: discovery.complete
+									? 'discovery complete'
+									: 'discovery incomplete'}
+							variant={discovery.complete === null ? 'muted' : discovery.complete ? 'ok' : 'warn'}
+						/>
+					</span>
+					{#if discovery.budget_exhausted === true}
+						<span data-testid="duplication-discovery-budget">
+							<Chip text="budget exhausted" variant="warn" />
+						</span>
+					{/if}
+					{#if mode}
+						<Chip text={`mode: ${mode}`} variant={mode === 'exhaustive' ? 'accent' : 'muted'} />
+					{/if}
+				</header>
+				{#if discovery.complete === false}
+					<Callout
+						kind="gap"
+						title={budgetExhausted ? 'Discovery stopped at a budget' : 'Discovery incomplete'}
+					>
+						{#if budgetExhausted}
+							An explicit verification budget stopped discovery. The result is a deterministic partial;
+							re-submit the same request with the cursor below to continue without omitted or duplicate pairs.
+						{:else}
+							Discovery did not finish, so the duplication census is incomplete and any threshold gate is
+							indeterminate.
+						{/if}
+					</Callout>
+				{/if}
+				{#if discovery.cursor}
+					<p class="cursor" data-testid="duplication-discovery-cursor">
+						<span class="muted">Resume cursor</span> <code>{discovery.cursor}</code>
+					</p>
+				{/if}
+				<div class="table-wrap">
+					<table data-testid="duplication-discovery-stages">
+						<thead>
+							<tr>
+								<th>Stage</th>
+								<th>Status</th>
+								<th>Counts</th>
+							</tr>
+						</thead>
+						<tbody>
+							<tr data-testid="duplication-discovery-enumeration">
+								<td>Enumeration</td>
+								<td>
+									<Chip
+										text={stageLabel(discovery.enumeration.complete)}
+										variant={stageVariant(discovery.enumeration.complete)}
+									/>
+								</td>
+								<td>
+									<div class="stage-counts">
+										<span class="metric">
+											<b>{fmt.n(discovery.enumeration.units_total)}</b>
+											<span class="muted">units total</span>
+										</span>
+										<span class="metric">
+											<b>{fmt.n(discovery.enumeration.units_eligible)}</b>
+											<span class="muted">eligible</span>
+										</span>
+										<span class="metric">
+											<b>{fmt.n(discovery.enumeration.units_represented)}</b>
+											<span class="muted">represented</span>
+										</span>
+										<span class="metric">
+											<b>{fmt.n(discovery.enumeration.units_unrepresentable)}</b>
+											<span class="muted">unrepresentable</span>
+										</span>
+									</div>
+								</td>
+							</tr>
+							<tr data-testid="duplication-discovery-representation">
+								<td>Representation</td>
+								<td>
+									<Chip
+										text={stageLabel(discovery.representation.complete)}
+										variant={stageVariant(discovery.representation.complete)}
+									/>
+								</td>
+								<td>
+									<div class="stage-counts">
+										<span class="metric">
+											<b>{fmt.n(discovery.representation.units_with_complete_shingles)}</b>
+											<span class="muted">units with complete shingles</span>
+										</span>
+										<span class="metric">
+											<b>{fmt.n(discovery.representation.shingles_total)}</b>
+											<span class="muted">shingles total</span>
+										</span>
+									</div>
+								</td>
+							</tr>
+							<tr data-testid="duplication-discovery-candidates">
+								<td>Candidates</td>
+								<td>
+									<Chip
+										text={stageLabel(discovery.candidates.complete)}
+										variant={stageVariant(discovery.candidates.complete)}
+									/>
+								</td>
+								<td>
+									<div class="stage-counts">
+										<span class="metric">
+											<b>{fmt.n(discovery.candidates.candidate_pairs)}</b>
+											<span class="muted">candidate pairs</span>
+										</span>
+									</div>
+								</td>
+							</tr>
+							<tr data-testid="duplication-discovery-verification">
+								<td>Verification</td>
+								<td>
+									<Chip
+										text={stageLabel(discovery.verification.complete)}
+										variant={stageVariant(discovery.verification.complete)}
+									/>
+								</td>
+								<td>
+									<div class="stage-counts">
+										<span class="metric">
+											<b>{fmt.n(discovery.verification.pairs_verified)}</b>
+											<span class="muted">pairs verified</span>
+										</span>
+										<span class="metric">
+											<b>{fmt.n(discovery.verification.pairs_remaining)}</b>
+											<span class="muted">pairs remaining</span>
+										</span>
+									</div>
+								</td>
+							</tr>
+							<tr data-testid="duplication-discovery-clustering">
+								<td>Clustering</td>
+								<td>
+									<Chip
+										text={stageLabel(discovery.clustering.complete)}
+										variant={stageVariant(discovery.clustering.complete)}
+									/>
+								</td>
+								<td>
+									<div class="stage-counts">
+										<span class="metric">
+											<b>{fmt.n(discovery.clustering.clusters_derived)}</b>
+											<span class="muted">clusters derived</span>
+										</span>
+									</div>
+								</td>
+							</tr>
+						</tbody>
+					</table>
+				</div>
+			</section>
+		{/if}
+
+		{#if delivery}
+			<section class="section" data-testid="duplication-delivery">
+				<h3>Delivery retention</h3>
+				<header class="section-head">
+					<span data-testid="duplication-delivery-status">
+						<Chip text={deliveryLabel(delivery.complete)} variant={deliveryVariant(delivery.complete)} />
+					</span>
+					{#if deliveryTruncated && delivery.complete !== false}
+						<Chip text="delivery truncated" variant="warn" />
+					{/if}
+				</header>
+				<dl class="facts">
+					<div>
+						<dt>Clusters retained</dt>
+						<dd>{fmt.n(delivery.clusters_retained)}</dd>
+					</div>
+					<div>
+						<dt>Clusters omitted</dt>
+						<dd>{fmt.n(delivery.clusters_omitted)}</dd>
+					</div>
+					<div>
+						<dt>Items returned</dt>
+						<dd>{fmt.n(delivery.items_returned)}</dd>
+					</div>
+					<div>
+						<dt>Items omitted</dt>
+						<dd>{fmt.n(delivery.items_omitted)}</dd>
+					</div>
+				</dl>
+				{#if deliveryTruncated}
+					<Callout kind="gap" title="Delivery truncated (discovery separate)">
+						Output retention omitted clusters or items from the returned list. Discovery completeness is
+						unaffected and the gate is computed over the complete discovered set.
+					</Callout>
+				{/if}
+				<p class="muted note">
+					Delivery retention is separate from discovery: omitted clusters or items never make discovery
+					incomplete.
+				</p>
+			</section>
+		{/if}
 
 		<section class="section" data-testid="duplication-by-kind">
 			<h3>By kind</h3>
@@ -155,7 +492,7 @@
 				{/if}
 				{#if gate.verdict === 'indeterminate'}
 					<Callout kind="gap" title="Gate verdict is indeterminate">
-						{indeterminateLabel(gate.indeterminate_reason)}
+						{indeterminateLabel(gate.indeterminate_reason, discovery?.complete ?? null, budgetExhausted)}
 					</Callout>
 				{/if}
 				<dl class="facts">
@@ -323,31 +660,23 @@
 				{:else if summary.truncated}
 					<p class="muted note">Truncation reasons were not reported in this legacy payload.</p>
 				{/if}
-				{#if summary.truncation_details.length > 0}
-					<div class="table-wrap">
-						<table data-testid="duplication-truncation-details">
-							<thead>
-								<tr>
-									<th>Reason</th>
-									<th>Detail</th>
-								</tr>
-							</thead>
-							<tbody>
-								{#each summary.truncation_details as detail, index (index)}
-									<tr>
-										<td><code>{detail.reason}</code></td>
-										<td>
-											{#each detail.fields as field, fieldIndex (field.key)}
-												<span class="field">
-													<span class="muted">{field.label}</span> <b>{fmt.n(field.value)}</b>
-												</span>{#if fieldIndex < detail.fields.length - 1}<span class="muted"> · </span>{/if}
-											{/each}
-											{#if detail.fields.length === 0}<span class="muted">—</span>{/if}
-										</td>
-									</tr>
-								{/each}
-							</tbody>
-						</table>
+				{#if unscopedDetails.length > 0}
+					{@render truncationTable(unscopedDetails, 'duplication-truncation-details')}
+				{/if}
+				{#if discoveryDetails.length > 0}
+					<div class="detail-group" data-testid="duplication-truncation-discovery">
+						<h4>Discovery truncation</h4>
+						<p class="muted note">Caps or budgets that limit the census; these make discovery incomplete.</p>
+						{@render truncationTable(discoveryDetails, 'duplication-truncation-discovery-details')}
+					</div>
+				{/if}
+				{#if deliveryDetails.length > 0}
+					<div class="detail-group" data-testid="duplication-truncation-delivery">
+						<h4>Delivery truncation</h4>
+						<p class="muted note">
+							Output retention limits only; discovery stays complete and metrics/gate are unaffected.
+						</p>
+						{@render truncationTable(deliveryDetails, 'duplication-truncation-delivery-details')}
 					</div>
 				{/if}
 				{#if summary.sampling.reported}
@@ -645,6 +974,31 @@
 	}
 	.field {
 		font-size: 12.5px;
+	}
+	.cursor {
+		margin: 0;
+		font-size: 12.5px;
+		overflow-wrap: anywhere;
+	}
+	.cursor code {
+		font-family: var(--mono);
+	}
+	.stage-counts {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 4px 12px;
+		align-items: baseline;
+		white-space: normal;
+	}
+	.detail-group {
+		display: grid;
+		gap: 6px;
+		min-width: 0;
+	}
+	.detail-group h4 {
+		margin: 0;
+		font-size: 12.5px;
+		font-weight: 600;
 	}
 	.clusters {
 		list-style: none;

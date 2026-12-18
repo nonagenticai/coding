@@ -291,7 +291,7 @@ export interface DuplicationGate {
 	comparable_to_jscpd?: boolean;
 	enforced?: boolean;
 	verdict?: string;
-	indeterminate_reason?: string;
+	indeterminate_reason?: string | null;
 	metrics?: DuplicationGateMetric[];
 }
 
@@ -349,6 +349,8 @@ export interface DuplicationUnitStats {
 
 export interface DuplicationTruncationDetail {
 	reason?: string;
+	/** Contract `/6`: `discovery` truncation affects completeness; `delivery` is retention only. */
+	scope?: 'discovery' | 'delivery' | string;
 	cap?: number;
 	retained?: number;
 	omitted?: number;
@@ -358,6 +360,58 @@ export interface DuplicationTruncationDetail {
 	/** Legacy `/4` overloaded count; `/5` uses distinct fields. */
 	affected?: number;
 	[key: string]: unknown;
+}
+
+/** Contract `/6` discovery-stage counters. */
+export interface DuplicationDiscoveryEnumeration {
+	complete?: boolean;
+	units_total?: number;
+	units_eligible?: number;
+	units_represented?: number;
+	units_unrepresentable?: number;
+}
+
+export interface DuplicationDiscoveryRepresentation {
+	complete?: boolean;
+	units_with_complete_shingles?: number;
+	shingles_total?: number;
+}
+
+export interface DuplicationDiscoveryCandidates {
+	complete?: boolean;
+	candidate_pairs?: number;
+}
+
+export interface DuplicationDiscoveryVerification {
+	complete?: boolean;
+	pairs_verified?: number;
+	pairs_remaining?: number;
+}
+
+export interface DuplicationDiscoveryClustering {
+	complete?: boolean;
+	clusters_derived?: number;
+}
+
+/** Contract `/6`: census guarantee for exhaustive discovery, independent of delivery retention. */
+export interface DuplicationDiscovery {
+	complete?: boolean;
+	budget_exhausted?: boolean;
+	cursor?: string | null;
+	enumeration?: DuplicationDiscoveryEnumeration;
+	representation?: DuplicationDiscoveryRepresentation;
+	candidates?: DuplicationDiscoveryCandidates;
+	verification?: DuplicationDiscoveryVerification;
+	clustering?: DuplicationDiscoveryClustering;
+}
+
+/** Contract `/6`: output retention after a complete (or partial) discovery. */
+export interface DuplicationDelivery {
+	clusters_retained?: number;
+	clusters_omitted?: number;
+	items_returned?: number;
+	items_omitted?: number;
+	complete?: boolean;
 }
 
 export interface DuplicationOptionsReport {
@@ -380,6 +434,12 @@ export interface DuplicationArtifactManifest {
 
 export interface DuplicationReport {
 	engine?: DuplicationEngine;
+	/** Contract `/6`: `bounded` (default, `/5` behavior) or `exhaustive`. */
+	mode?: 'bounded' | 'exhaustive' | string;
+	/** Contract `/6`: discovery completeness and per-stage counters. */
+	discovery?: DuplicationDiscovery;
+	/** Contract `/6`: output/list retention; separate from discovery completeness. */
+	delivery?: DuplicationDelivery;
 	files?: number;
 	loc?: number;
 	clusters?: number;
