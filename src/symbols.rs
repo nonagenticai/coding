@@ -227,8 +227,35 @@ pub fn language_name(path: &str) -> String {
 ///
 /// `truncated` is set when a cap is reached. A file whose language is unsupported is counted in
 /// `files_skipped` and named in `outline.unsupported`.
-#[allow(clippy::too_many_lines)] // reason: per-language node tables read clearer together.
 pub fn parse_file(path: &str, text: &str, outline: &mut Outline) {
+    parse_file_with_caps(
+        path,
+        text,
+        outline,
+        MAX_SYMBOLS,
+        MAX_SYMBOLS_PER_FILE,
+        MAX_IMPORTS,
+    );
+}
+
+/// Parse one file and append every symbol and import to `outline`, applying no aggregate or
+/// per-file caps.
+///
+/// Exhaustive duplication discovery uses this so no symbol in a file is cut by
+/// [`MAX_SYMBOLS`]/[`MAX_SYMBOLS_PER_FILE`]/[`MAX_IMPORTS`].
+pub fn parse_file_complete(path: &str, text: &str, outline: &mut Outline) {
+    parse_file_with_caps(path, text, outline, usize::MAX, usize::MAX, usize::MAX);
+}
+
+#[allow(clippy::too_many_lines)] // reason: per-language node tables read clearer together.
+fn parse_file_with_caps(
+    path: &str,
+    text: &str,
+    outline: &mut Outline,
+    symbol_cap: usize,
+    per_file_symbol_cap: usize,
+    import_cap: usize,
+) {
     let Some(lang) = language_for(path) else {
         outline.files_skipped += 1;
         note_unsupported(outline, path);
@@ -245,10 +272,10 @@ pub fn parse_file(path: &str, text: &str, outline: &mut Outline) {
         return;
     };
     outline.files_parsed += 1;
-    let max_symbols = MAX_SYMBOLS
+    let max_symbols = symbol_cap
         .saturating_sub(outline.symbols.len())
-        .min(MAX_SYMBOLS_PER_FILE);
-    let max_imports = MAX_IMPORTS.saturating_sub(import_count(outline));
+        .min(per_file_symbol_cap);
+    let max_imports = import_cap.saturating_sub(import_count(outline));
     let mut ctx = Walk {
         source: text.as_bytes(),
         path,

@@ -28,8 +28,9 @@
 //! returns every retained cluster so the caller can upload a complete report artifact.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use crate::domain::{DuplicationMode, duplication_cursor, parse_duplication_cursor};
 use crate::runner::duplication_config::{self, ExclusionRules};
 use crate::runner::result::{
     DuplicationCluster, DuplicationCoverage, DuplicationEngine, DuplicationKindSummary,
@@ -147,6 +148,12 @@ pub(crate) struct DetectOptions {
     pub(crate) granularity: GranularitySelection,
     pub(crate) block_min_tokens: u32,
     pub(crate) block_min_lines: u32,
+    /// Discovery mode; defaults to `Bounded` (`/5` behavior unchanged).
+    pub(crate) mode: DuplicationMode,
+    /// Exhaustive-only verification pair budget.
+    pub(crate) max_pairs_verified: Option<u64>,
+    /// Exhaustive-only opaque verification cursor returned by a previous budgeted run.
+    pub(crate) cursor: Option<String>,
 }
 
 impl Default for DetectOptions {
@@ -160,6 +167,9 @@ impl Default for DetectOptions {
             granularity: GranularitySelection::default(),
             block_min_tokens: 30,
             block_min_lines: 3,
+            mode: DuplicationMode::Bounded,
+            max_pairs_verified: None,
+            cursor: None,
         }
     }
 }
@@ -170,6 +180,96 @@ impl DetectOptions {
     pub(crate) fn min_similarity_bp_lowered(&self) -> bool {
         self.min_similarity_bp < NEAR_THRESHOLD_BP
     }
+}
+
+/// Validate mode-dependent detect options before running discovery.
+///
+/// `cursor` is rejected when malformed or when `mode` is bounded; `max_pairs_verified` is
+/// exhaustive-only and must be at least 1.
+pub(crate) fn validate_detect_options(options: &DetectOptions) -> Result<(), String> {
+    match options.mode {
+        DuplicationMode::Bounded => {
+            if options.cursor.is_some() {
+                return Err("duplication cursor is only valid when mode is exhaustive".to_owned());
+            }
+            if options.max_pairs_verified.is_some() {
+                return Err("duplication budget is only valid when mode is exhaustive".to_owned());
+            }
+            Ok(())
+        }
+        DuplicationMode::Exhaustive => {
+            if options.max_pairs_verified == Some(0) {
+                return Err("duplication budget.max_pairs_verified must be at least 1".to_owned());
+            }
+            if let Some(cursor) = &options.cursor
+                && parse_duplication_cursor(cursor).is_none()
+            {
+                return Err(format!(
+                    "malformed duplication cursor {cursor:?}: expected pairs:<ordinal> (non-negative decimal, no leading zeros)"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Stage counters for an exhaustive `/6` discovery run (and a bounded `/5` run's coverage).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // reason: /6 report boundary metadata mapped by the analysis slice.
+pub(crate) struct DiscoveryEnumeration {
+    pub(crate) complete: bool,
+    pub(crate) units_total: u64,
+    pub(crate) units_eligible: u64,
+    pub(crate) units_represented: u64,
+    pub(crate) units_unrepresentable: u64,
+}
+
+/// Shingle representation stage counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // reason: /6 report boundary metadata mapped by the analysis slice.
+pub(crate) struct DiscoveryRepresentation {
+    pub(crate) complete: bool,
+    pub(crate) units_with_complete_shingles: u64,
+    pub(crate) shingles_total: u64,
+}
+
+/// Candidate generation stage counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // reason: /6 report boundary metadata mapped by the analysis slice.
+pub(crate) struct DiscoveryCandidates {
+    pub(crate) complete: bool,
+    pub(crate) candidate_pairs: u64,
+}
+
+/// Near verification stage counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // reason: /6 report boundary metadata mapped by the analysis slice.
+pub(crate) struct DiscoveryVerification {
+    pub(crate) complete: bool,
+    pub(crate) pairs_verified: u64,
+    pub(crate) pairs_remaining: u64,
+}
+
+/// Clustering stage counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // reason: /6 report boundary metadata mapped by the analysis slice.
+pub(crate) struct DiscoveryClustering {
+    pub(crate) complete: bool,
+    pub(crate) clusters_derived: u64,
+}
+
+/// `/6` discovery census: stage counters, completeness and resumable cursor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // reason: /6 report boundary metadata mapped by the analysis slice.
+pub(crate) struct DiscoveryOutcome {
+    pub(crate) complete: bool,
+    pub(crate) budget_exhausted: bool,
+    pub(crate) cursor: Option<String>,
+    pub(crate) enumeration: DiscoveryEnumeration,
+    pub(crate) representation: DiscoveryRepresentation,
+    pub(crate) candidates: DiscoveryCandidates,
+    pub(crate) verification: DiscoveryVerification,
+    pub(crate) clustering: DiscoveryClustering,
 }
 
 /// Path role used by `/5` ranking, per-kind detail and inline prioritisation.
@@ -296,6 +396,11 @@ pub(crate) struct EngineCounters {
     pub(crate) symbol_unattempted: u64,
     /// Block seeds not attempted because the block budget was exhausted.
     pub(crate) block_unattempted: u64,
+    /// Near candidate pairs offered to verification (bounded: ranked cap-applied list;
+    /// exhaustive: exact prefix-join candidate pairs).
+    pub(crate) candidate_pairs: u64,
+    /// Near candidate pairs whose similarity was verified in this run.
+    pub(crate) pairs_verified: u64,
 }
 
 /// Unit extraction accounting.
@@ -372,6 +477,16 @@ pub(crate) struct DetectOutcome {
     /// True when `options.min_similarity_bp` was lowered below the 6500 bp default.
     #[allow(dead_code)] // reason: /5 report boundary metadata mapped by the analysis slice.
     pub(crate) min_similarity_bp_lowered: bool,
+    /// Discovery mode this outcome was produced under.
+    #[allow(dead_code)] // reason: /6 report boundary metadata mapped by the analysis slice.
+    pub(crate) mode: DuplicationMode,
+    /// `/6` discovery stage counters, completeness and cursor.
+    #[allow(dead_code)] // reason: /6 report boundary metadata mapped by the analysis slice.
+    pub(crate) discovery: DiscoveryOutcome,
+    /// Set when options were rejected (`try_detect_with_options` returns the error instead;
+    /// `detect_with_options` records it here and reports incomplete discovery).
+    #[allow(dead_code)] // reason: /6 report boundary metadata mapped by the analysis slice.
+    pub(crate) option_error: Option<String>,
 }
 
 /// Whether a path is excluded by the default duplication rules.
@@ -755,11 +870,83 @@ struct FilePlan<'a> {
     fallback: Option<Seed>,
 }
 
+/// Detect duplicate units with explicit thresholds, kinds, granularity and exclusions.
+///
+/// Validates mode-dependent options: exhaustive mode may set `budget` and a well-formed `cursor`,
+/// bounded mode rejects both. A malformed or out-of-range cursor is returned as an error.
+pub(crate) fn try_detect_with_options(
+    files: &[InputFile],
+    options: &DetectOptions,
+    walk_truncated: bool,
+) -> Result<DetectOutcome, String> {
+    validate_detect_options(options)?;
+    match options.mode {
+        DuplicationMode::Bounded => Ok(detect_bounded(files, options, walk_truncated)),
+        DuplicationMode::Exhaustive => detect_exhaustive(files, options, walk_truncated),
+    }
+}
+
 /// Detect duplicate units with explicit thresholds, kinds, granularity and exclusions; returns
 /// every retained cluster (full membership) and counts for the complete artifact and the report.
+///
+/// Invalid mode-dependent options are reported in [`DetectOutcome::option_error`] with
+/// incomplete discovery; callers that need a hard rejection call [`try_detect_with_options`] or
+/// [`validate_detect_options`] first.
+#[must_use]
+pub(crate) fn detect_with_options(
+    files: &[InputFile],
+    options: &DetectOptions,
+    walk_truncated: bool,
+) -> DetectOutcome {
+    match try_detect_with_options(files, options, walk_truncated) {
+        Ok(outcome) => outcome,
+        Err(error) => invalid_options_outcome(files.len(), options, error),
+    }
+}
+
+fn invalid_options_outcome(
+    files_len: usize,
+    options: &DetectOptions,
+    error: String,
+) -> DetectOutcome {
+    DetectOutcome {
+        files_analyzed: 0,
+        loc: 0,
+        clusters: 0,
+        clusters_retained: 0,
+        clusters_omitted: 0,
+        duplicated_lines: 0,
+        removable_lines: 0,
+        exact_normalized_duplicated_lines: 0,
+        files_with_duplicates: 0,
+        retained: Vec::new(),
+        engine_clusters: Vec::new(),
+        locations: 0,
+        by_kind: Vec::new(),
+        units: UnitAccounting::default(),
+        counters: EngineCounters::default(),
+        reasons: BTreeSet::new(),
+        sampling: Sampling {
+            exhaustive: false,
+            seeds_total: 0,
+            seeds_attempted: 0,
+            seeds_unattempted: u64::try_from(files_len).unwrap_or(u64::MAX),
+        },
+        near_metric: NEAR_METRIC_ID,
+        min_similarity_bp_lowered: options.min_similarity_bp_lowered(),
+        mode: options.mode,
+        discovery: DiscoveryOutcome {
+            complete: false,
+            ..DiscoveryOutcome::default()
+        },
+        option_error: Some(error),
+    }
+}
+
+/// `/5` bounded detector: the original fair-quota walk, caps and clustering, unchanged.
 #[must_use]
 #[allow(clippy::too_many_lines)] // reason: one bounded walk, fair unit collection, clustering and outcome pass.
-pub(crate) fn detect_with_options(
+fn detect_bounded(
     files: &[InputFile],
     options: &DetectOptions,
     walk_truncated: bool,
@@ -1138,12 +1325,8 @@ pub(crate) fn detect_with_options(
     let mut clusters = cluster_units(&units, options, &mut reasons, &mut counters);
     clusters = prune_contained_block_clusters(clusters, &units);
     let total_clusters = clusters.len();
-    if clusters.len() > MAX_DUPLICATION_ENGINE_CLUSTERS {
-        reasons.insert(DuplicationTruncationReason::ClusterCap);
-        clusters.truncate(MAX_DUPLICATION_ENGINE_CLUSTERS);
-    }
-    let clusters_retained = clusters.len();
-    let clusters_omitted = total_clusters.saturating_sub(clusters_retained);
+    // Metrics and kind totals are computed over the complete discovered cluster set before
+    // delivery retention (the engine cluster cap only trims the returned list).
     let duplicated_lines = estimate_duplicated_lines(&clusters, &units, |_| true, false);
     let removable_lines = estimate_duplicated_lines(&clusters, &units, |_| true, true);
     let exact_normalized_duplicated_lines = estimate_duplicated_lines(
@@ -1154,6 +1337,12 @@ pub(crate) fn detect_with_options(
     );
     let by_kind = kind_totals(&clusters, &units);
     let files_with_duplicates = distinct_files(&clusters, &units);
+    if clusters.len() > MAX_DUPLICATION_ENGINE_CLUSTERS {
+        reasons.insert(DuplicationTruncationReason::ClusterCap);
+        clusters.truncate(MAX_DUPLICATION_ENGINE_CLUSTERS);
+    }
+    let clusters_retained = clusters.len();
+    let clusters_omitted = total_clusters.saturating_sub(clusters_retained);
     let mut retained = Vec::with_capacity(clusters.len());
     let mut engine_clusters = Vec::with_capacity(clusters.len());
     let mut locations_total = 0usize;
@@ -1243,6 +1432,66 @@ pub(crate) fn detect_with_options(
         seeds_attempted: u64::try_from(seeds_attempted).unwrap_or(u64::MAX),
         seeds_unattempted: u64::try_from(seeds_unattempted).unwrap_or(u64::MAX),
     };
+    let represented_units = u64::try_from(units.len()).unwrap_or(u64::MAX);
+    let units_with_complete_shingles = u64::try_from(
+        units
+            .iter()
+            .filter(|unit| unit.shingles_truncated == 0)
+            .count(),
+    )
+    .unwrap_or(u64::MAX);
+    let shingles_total = units.iter().fold(0u64, |total, unit| {
+        total.saturating_add(u64::try_from(unit.shingles.len()).unwrap_or(u64::MAX))
+    });
+    let enumeration_truncated = reasons.iter().any(|reason| {
+        matches!(
+            reason,
+            DuplicationTruncationReason::WalkCap
+                | DuplicationTruncationReason::FileCap
+                | DuplicationTruncationReason::SymbolsCap
+                | DuplicationTruncationReason::UnitCap
+                | DuplicationTruncationReason::BlockCap
+        )
+    });
+    let enumeration_complete = !enumeration_truncated && seeds_unattempted == 0;
+    let representation_complete = !reasons.contains(&DuplicationTruncationReason::ShingleCap);
+    let candidates_complete = !reasons.contains(&DuplicationTruncationReason::NearCandidateCap);
+    let verification_complete = candidates_complete;
+    let clustering_complete = candidates_complete;
+    let discovery = DiscoveryOutcome {
+        complete: enumeration_complete
+            && representation_complete
+            && candidates_complete
+            && verification_complete
+            && clustering_complete,
+        budget_exhausted: false,
+        cursor: None,
+        enumeration: DiscoveryEnumeration {
+            complete: enumeration_complete,
+            units_total: u64::try_from(seeds_total).unwrap_or(u64::MAX),
+            units_eligible: represented_units,
+            units_represented: represented_units,
+            units_unrepresentable: 0,
+        },
+        representation: DiscoveryRepresentation {
+            complete: representation_complete,
+            units_with_complete_shingles,
+            shingles_total,
+        },
+        candidates: DiscoveryCandidates {
+            complete: candidates_complete,
+            candidate_pairs: counters.candidate_pairs,
+        },
+        verification: DiscoveryVerification {
+            complete: verification_complete,
+            pairs_verified: counters.pairs_verified,
+            pairs_remaining: 0,
+        },
+        clustering: DiscoveryClustering {
+            complete: clustering_complete,
+            clusters_derived: u64::try_from(total_clusters).unwrap_or(u64::MAX),
+        },
+    };
     DetectOutcome {
         files_analyzed,
         loc,
@@ -1263,7 +1512,880 @@ pub(crate) fn detect_with_options(
         sampling,
         near_metric: NEAR_METRIC_ID,
         min_similarity_bp_lowered: options.min_similarity_bp_lowered(),
+        mode: DuplicationMode::Bounded,
+        discovery,
+        option_error: None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// `/6` exhaustive discovery
+// ---------------------------------------------------------------------------
+
+/// Enumerated exhaustive unit universe plus accounting for `/6` discovery stages.
+struct ExhaustiveUnits {
+    units: Vec<Unit>,
+    files_analyzed: u64,
+    loc: u64,
+    files_parsed: usize,
+    symbol_collected: usize,
+    block_collected: usize,
+    units_total: u64,
+    units_eligible: u64,
+    units_represented: u64,
+    units_unrepresentable: u64,
+    per_file: Vec<FileSeedAccounting>,
+}
+
+/// Outcome of building one exhaustive unit seed.
+enum BuildUnitOutcome {
+    /// Seed did not meet the configured token/line/meaningfulness thresholds.
+    Skipped,
+    /// Seed met the thresholds but has no shingle set to represent (explicitly counted).
+    Unrepresentable,
+    Built(Unit),
+}
+
+fn build_unit_exhaustive(
+    path: &str,
+    lines: &[&str],
+    language: CodeLanguage,
+    seed: &Seed,
+    options: &DetectOptions,
+) -> BuildUnitOutcome {
+    if seed.start_line == 0 || seed.end_line < seed.start_line {
+        return BuildUnitOutcome::Skipped;
+    }
+    let lines_count = seed
+        .end_line
+        .saturating_sub(seed.start_line)
+        .saturating_add(1);
+    let unit_text = slice_lines(lines, seed.start_line, seed.end_line);
+    let TokenizedUnit {
+        normalized_hash,
+        tokens,
+        meaningful,
+        shingles: raw_shingles,
+        ordered_four: _,
+    } = tokenize_complete(&unit_text, language);
+    let (min_tokens, min_lines) = match seed.scope {
+        UnitScope::Block => (options.block_min_tokens, options.block_min_lines),
+        UnitScope::Symbol | UnitScope::File => (options.min_tokens, options.min_lines),
+    };
+    if !meaningful || tokens < min_tokens || lines_count < min_lines {
+        return BuildUnitOutcome::Skipped;
+    }
+    let exact_hash = exact_content_hash(&unit_text);
+    let mut shingles = raw_shingles;
+    shingles.sort_unstable();
+    shingles.dedup();
+    if shingles.is_empty() {
+        return BuildUnitOutcome::Unrepresentable;
+    }
+    BuildUnitOutcome::Built(Unit {
+        scope: seed.scope,
+        path: path.to_owned(),
+        start_line: seed.start_line,
+        end_line: seed.end_line,
+        symbol: seed.symbol.clone(),
+        language,
+        lines: lines_count,
+        tokens,
+        exact_hash,
+        normalized_hash,
+        shingles,
+        index_keys: Vec::new(),
+        minhash: Vec::new(),
+        shingles_truncated: 0,
+        unit_id: String::new(),
+    })
+}
+
+/// Assign stable unit ids independent of line moves and order units by id so pair ordinals and
+/// clustering seed order are deterministic across runs and line shifts.
+///
+/// The id hashes scope, language, path, symbol, content fingerprints and the occurrence ordinal
+/// among identical-content units in the same file (document order), never a line number.
+fn assign_exhaustive_unit_ids(units: &mut [Unit]) {
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_by(|&left, &right| {
+        let left_unit = &units[left];
+        let right_unit = &units[right];
+        left_unit
+            .path
+            .cmp(&right_unit.path)
+            .then_with(|| left_unit.scope.cmp(&right_unit.scope))
+            .then_with(|| {
+                left_unit
+                    .symbol
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(right_unit.symbol.as_deref().unwrap_or(""))
+            })
+            .then_with(|| left_unit.normalized_hash.cmp(&right_unit.normalized_hash))
+            .then_with(|| left_unit.exact_hash.cmp(&right_unit.exact_hash))
+            .then_with(|| left_unit.start_line.cmp(&right_unit.start_line))
+            .then_with(|| left_unit.end_line.cmp(&right_unit.end_line))
+            .then_with(|| left_unit.tokens.cmp(&right_unit.tokens))
+    });
+    let mut occurrences: BTreeMap<(String, UnitScope, String, u64, u64), u64> = BTreeMap::new();
+    for index in order {
+        let unit = &units[index];
+        let key = (
+            unit.path.clone(),
+            unit.scope,
+            unit.symbol.clone().unwrap_or_default(),
+            unit.normalized_hash,
+            unit.exact_hash,
+        );
+        let occurrence = occurrences.entry(key).or_insert(0);
+        let canonical = format!(
+            "duplication-unit/v1|{}|{}|{}|{}|{:016x}|{:016x}|{}",
+            unit.scope.name(),
+            unit.language.name(),
+            unit.path,
+            unit.symbol.as_deref().unwrap_or(""),
+            unit.normalized_hash,
+            unit.exact_hash,
+            *occurrence
+        );
+        let hash = crate::workspace::sha256_hex(canonical.as_bytes());
+        let unit_id: String = hash.chars().take(32).collect();
+        *occurrence = occurrence.saturating_add(1);
+        units[index].unit_id = unit_id;
+    }
+    units.sort_by(|left, right| left.unit_id.cmp(&right.unit_id));
+}
+
+#[allow(clippy::too_many_lines)] // reason: one exhaustive enumeration pass over plans, seeds and fallbacks.
+fn build_exhaustive_units(
+    files: &[InputFile],
+    options: &DetectOptions,
+    reasons: &mut BTreeSet<DuplicationTruncationReason>,
+) -> ExhaustiveUnits {
+    let mut sorted_files: Vec<&InputFile> = files.iter().collect();
+    sorted_files.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut files_analyzed: u64 = 0;
+    let mut loc: u64 = 0;
+    let mut plans: Vec<FilePlan> = Vec::new();
+    for file in sorted_files {
+        let Some(language) = CodeLanguage::from_path(&file.path) else {
+            continue;
+        };
+        if options.exclusions.is_excluded(&file.path) {
+            continue;
+        }
+        let lines: Vec<&str> = file.text.lines().collect();
+        let file_lines = u64::try_from(lines.len()).unwrap_or(u64::MAX);
+        files_analyzed = files_analyzed.saturating_add(1);
+        loc = loc.saturating_add(file_lines);
+        let mut symbol_seeds = Vec::new();
+        let mut fallback = None;
+        if options.granularity.symbol {
+            let mut outline = symbols::Outline::default();
+            symbols::parse_file_complete(&file.path, &file.text, &mut outline);
+            if outline.truncated {
+                reasons.insert(DuplicationTruncationReason::SymbolsCap);
+            }
+            let metrics = symbols::function_metrics(&file.path, &file.text, usize::MAX);
+            symbol_seeds = file_seeds(&outline, &metrics);
+            fallback = fallback_seed(&lines, UnitScope::File);
+        }
+        let mut block_seeds = Vec::new();
+        if options.granularity.block {
+            let (blocks, truncated) = symbols::statement_blocks(&file.path, &file.text, usize::MAX);
+            if truncated {
+                reasons.insert(DuplicationTruncationReason::BlockCap);
+            }
+            for block in blocks {
+                if block.start_line == 0 || block.end_line < block.start_line {
+                    continue;
+                }
+                block_seeds.push(Seed {
+                    start_line: block.start_line,
+                    end_line: block.end_line,
+                    symbol: block.enclosing_symbol,
+                    scope: UnitScope::Block,
+                });
+            }
+        }
+        plans.push(FilePlan {
+            path: file.path.as_str(),
+            language,
+            lines,
+            symbol_seeds,
+            block_seeds,
+            fallback,
+        });
+    }
+    let plan_count = plans.len();
+    let mut units: Vec<Unit> = Vec::new();
+    let mut symbol_attempted = vec![0usize; plan_count];
+    let mut symbol_built = vec![0usize; plan_count];
+    let mut block_attempted = vec![0usize; plan_count];
+    let mut fallback_counted = vec![false; plan_count];
+    let mut units_total: u64 = 0;
+    let mut units_eligible: u64 = 0;
+    let mut units_unrepresentable: u64 = 0;
+    if options.granularity.symbol {
+        for (plan_index, plan) in plans.iter().enumerate() {
+            let order = ordered_seed_indices(&plan.symbol_seeds);
+            for seed_index in order {
+                units_total = units_total.saturating_add(1);
+                symbol_attempted[plan_index] = symbol_attempted[plan_index].saturating_add(1);
+                match build_unit_exhaustive(
+                    plan.path,
+                    &plan.lines,
+                    plan.language,
+                    &plan.symbol_seeds[seed_index],
+                    options,
+                ) {
+                    BuildUnitOutcome::Skipped => {}
+                    BuildUnitOutcome::Unrepresentable => {
+                        units_eligible = units_eligible.saturating_add(1);
+                        units_unrepresentable = units_unrepresentable.saturating_add(1);
+                    }
+                    BuildUnitOutcome::Built(unit) => {
+                        units_eligible = units_eligible.saturating_add(1);
+                        symbol_built[plan_index] = symbol_built[plan_index].saturating_add(1);
+                        units.push(unit);
+                    }
+                }
+            }
+            if let Some(fallback) = &plan.fallback
+                && (plan.symbol_seeds.is_empty() || symbol_built[plan_index] == 0)
+            {
+                fallback_counted[plan_index] = true;
+                units_total = units_total.saturating_add(1);
+                match build_unit_exhaustive(
+                    plan.path,
+                    &plan.lines,
+                    plan.language,
+                    fallback,
+                    options,
+                ) {
+                    BuildUnitOutcome::Skipped => {}
+                    BuildUnitOutcome::Unrepresentable => {
+                        units_eligible = units_eligible.saturating_add(1);
+                        units_unrepresentable = units_unrepresentable.saturating_add(1);
+                    }
+                    BuildUnitOutcome::Built(unit) => {
+                        units_eligible = units_eligible.saturating_add(1);
+                        symbol_built[plan_index] = symbol_built[plan_index].saturating_add(1);
+                        units.push(unit);
+                    }
+                }
+            }
+        }
+    }
+    if options.granularity.block {
+        for (plan_index, plan) in plans.iter().enumerate() {
+            let order = ordered_seed_indices(&plan.block_seeds);
+            for seed_index in order {
+                units_total = units_total.saturating_add(1);
+                block_attempted[plan_index] = block_attempted[plan_index].saturating_add(1);
+                match build_unit_exhaustive(
+                    plan.path,
+                    &plan.lines,
+                    plan.language,
+                    &plan.block_seeds[seed_index],
+                    options,
+                ) {
+                    BuildUnitOutcome::Skipped => {}
+                    BuildUnitOutcome::Unrepresentable => {
+                        units_eligible = units_eligible.saturating_add(1);
+                        units_unrepresentable = units_unrepresentable.saturating_add(1);
+                    }
+                    BuildUnitOutcome::Built(unit) => {
+                        units_eligible = units_eligible.saturating_add(1);
+                        units.push(unit);
+                    }
+                }
+            }
+        }
+    }
+    let symbol_collected = units
+        .iter()
+        .filter(|unit| unit.scope != UnitScope::Block)
+        .count();
+    let block_collected = units.len().saturating_sub(symbol_collected);
+    let units_represented = u64::try_from(units.len()).unwrap_or(u64::MAX);
+    assign_exhaustive_unit_ids(&mut units);
+    let per_file: Vec<FileSeedAccounting> = plans
+        .iter()
+        .enumerate()
+        .map(|(index, plan)| {
+            let total = plan
+                .symbol_seeds
+                .len()
+                .saturating_add(plan.block_seeds.len())
+                .saturating_add(usize::from(fallback_counted[index]));
+            let attempted = symbol_attempted[index]
+                .saturating_add(block_attempted[index])
+                .saturating_add(usize::from(fallback_counted[index]));
+            FileSeedAccounting {
+                path: plan.path.to_owned(),
+                seeds_total: u64::try_from(total).unwrap_or(u64::MAX),
+                seeds_attempted: u64::try_from(attempted).unwrap_or(u64::MAX),
+                seeds_omitted: u64::try_from(total.saturating_sub(attempted)).unwrap_or(u64::MAX),
+                shingles_truncated: 0,
+            }
+        })
+        .collect();
+    ExhaustiveUnits {
+        units,
+        files_analyzed,
+        loc,
+        files_parsed: plans.len(),
+        symbol_collected,
+        block_collected,
+        units_total,
+        units_eligible,
+        units_represented,
+        units_unrepresentable,
+        per_file,
+    }
+}
+
+/// Safe lower bound on shared shingles for a set of `size` shingles to reach
+/// `min_similarity_bp` under the sequence-shingle Jaccard metric.
+///
+/// The bound depends only on the set's own size: a qualifying pair with union `u >= size` needs
+/// `10000 * shared >= (min_similarity_bp - 0.5) * u >= (min_similarity_bp - 0.5) * size`. That
+/// makes it safe both for prefix indexing and for prefix probing of either side of a pair.
+fn prefix_required_shared(size: usize, min_similarity_bp: u16) -> usize {
+    let scaled = u128::from(min_similarity_bp)
+        .saturating_mul(2)
+        .saturating_sub(1);
+    let size_scaled = u128::try_from(size).unwrap_or(u128::MAX);
+    let bound = scaled.saturating_mul(size_scaled).saturating_add(19_999) / 20_000;
+    let bound_usize = usize::try_from(bound).unwrap_or(usize::MAX);
+    MIN_NEAR_SHARED.max(bound_usize)
+}
+
+/// Prefix of a sorted shingle set guaranteed to contain the minimum shared token of any
+/// qualifying pair (exact prefix-filter theorem over the global numeric token order).
+fn prefix_tokens(shingles: &[u64], min_similarity_bp: u16) -> &[u64] {
+    let size = shingles.len();
+    if size < MIN_NEAR_SHARED {
+        return &[];
+    }
+    let required = prefix_required_shared(size, min_similarity_bp);
+    if required > size {
+        return &[];
+    }
+    let prefix_len = size - required + 1;
+    &shingles[..prefix_len]
+}
+
+/// Necessary length/count filter for a qualifying near pair (never prunes a true match).
+fn exhaustive_pair_possible(left: &Unit, right: &Unit, min_similarity_bp: u16) -> bool {
+    if units_overlap(left, right) {
+        return false;
+    }
+    let left_len = left.shingles.len();
+    let right_len = right.shingles.len();
+    let smaller = left_len.min(right_len);
+    let larger = left_len.max(right_len);
+    if smaller < MIN_NEAR_SHARED {
+        return false;
+    }
+    let required = MIN_NEAR_SHARED.max(smaller.div_ceil(2));
+    if required > smaller {
+        return false;
+    }
+    // Jaccard is maximised when every smaller-set shingle is shared (union == larger).
+    similarity_basis_points(smaller, larger) >= min_similarity_bp
+}
+
+/// Exact similarity join over complete shingle sets: groups by `(scope, language)`, builds an
+/// unlimited prefix inverted index (no `.take`, no bucket skip) and returns every unordered
+/// candidate pair in deterministic `(lower unit index, higher unit index)` order. Unit indices
+/// are ordered by stable unit id, so the pair ordinal is stable too.
+fn exhaustive_candidate_pairs(units: &[Unit], min_similarity_bp: u16) -> Vec<(usize, usize)> {
+    let mut groups: BTreeMap<(UnitScope, CodeLanguage), Vec<usize>> = BTreeMap::new();
+    for (index, unit) in units.iter().enumerate() {
+        if unit.shingles.is_empty() {
+            continue;
+        }
+        if prefix_tokens(&unit.shingles, min_similarity_bp).is_empty() {
+            continue;
+        }
+        groups
+            .entry((unit.scope, unit.language))
+            .or_default()
+            .push(index);
+    }
+    let mut pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut seen_partner = vec![usize::MAX; units.len()];
+    for indices in groups.values() {
+        let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut partners: Vec<usize> = Vec::new();
+        let mut stamp = 0usize;
+        for &unit_index in indices {
+            let unit = &units[unit_index];
+            let prefix = prefix_tokens(&unit.shingles, min_similarity_bp);
+            stamp = stamp.saturating_add(1);
+            partners.clear();
+            for &token in prefix {
+                if let Some(bucket) = buckets.get(&token) {
+                    for &other_index in bucket {
+                        if seen_partner[other_index] != stamp {
+                            seen_partner[other_index] = stamp;
+                            partners.push(other_index);
+                        }
+                    }
+                }
+            }
+            for &other_index in &partners {
+                if !exhaustive_pair_possible(&units[other_index], unit, min_similarity_bp) {
+                    continue;
+                }
+                let pair = if other_index < unit_index {
+                    (other_index, unit_index)
+                } else {
+                    (unit_index, other_index)
+                };
+                pairs.insert(pair);
+            }
+            for &token in prefix {
+                buckets.entry(token).or_default().push(unit_index);
+            }
+        }
+    }
+    pairs.into_iter().collect()
+}
+
+/// Result of verifying one cursor shard of the deterministic candidate pair list.
+struct ExhaustiveNearOutcome {
+    candidate_pairs: u64,
+    pairs_verified: u64,
+    pairs_remaining: u64,
+    budget_exhausted: bool,
+    cursor: Option<String>,
+    verified_complete: bool,
+    /// Matches over the cumulative pair prefix `[0, end)` so the completing shard clusters the
+    /// same pair set as an unbudgeted run; also used by [`exhaustive_near_clusters`].
+    matched_pairs: Vec<(usize, usize, u16)>,
+    /// Matches newly verified in this shard's slice `[cursor, end)` (disjoint across shards).
+    #[allow(dead_code)] // reason: verified-pair audit surface used by cursor/resume tests.
+    slice_matches: Vec<(usize, usize, u16)>,
+}
+
+/// Verify the near candidate pair list at exact `min_similarity_bp`, applying the optional
+/// pair-ordinal cursor and `max_pairs_verified` budget. Candidate list order is deterministic
+/// (sorted stable unit-id pairs), so shards partition verification with no omitted or duplicate
+/// pair, and the completing shard derives clusters from the full matched pair set.
+fn exhaustive_near_verify(
+    units: &[Unit],
+    min_similarity_bp: u16,
+    cursor: Option<&str>,
+    max_pairs_verified: Option<u64>,
+) -> Result<ExhaustiveNearOutcome, String> {
+    let candidates = exhaustive_candidate_pairs(units, min_similarity_bp);
+    let total = candidates.len();
+    let start_ordinal = match cursor {
+        Some(value) => parse_duplication_cursor(value).ok_or_else(|| {
+            format!("malformed duplication cursor {value:?}: expected pairs:<ordinal>")
+        })?,
+        None => 0,
+    };
+    let start = usize::try_from(start_ordinal).unwrap_or(usize::MAX);
+    if start > total {
+        return Err(format!(
+            "duplication cursor ordinal {start_ordinal} is beyond the {total} candidate pairs"
+        ));
+    }
+    let budget_limit = max_pairs_verified.map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+    let end = match budget_limit {
+        Some(limit) => start.saturating_add(limit).min(total),
+        None => total,
+    };
+    let mut matched_pairs = Vec::new();
+    let mut slice_matches = Vec::new();
+    for (position, &(left, right)) in candidates[..end].iter().enumerate() {
+        if let Some(similarity) = pair_similarity_bp(&units[left], &units[right], min_similarity_bp)
+        {
+            let record = (left, right, similarity);
+            matched_pairs.push(record);
+            if position >= start {
+                slice_matches.push(record);
+            }
+        }
+    }
+    let pairs_verified = u64::try_from(end - start).unwrap_or(u64::MAX);
+    let pairs_remaining = u64::try_from(total - end).unwrap_or(u64::MAX);
+    let budget_exhausted = end < total;
+    let cursor =
+        budget_exhausted.then(|| duplication_cursor(u64::try_from(end).unwrap_or(u64::MAX)));
+    Ok(ExhaustiveNearOutcome {
+        candidate_pairs: u64::try_from(total).unwrap_or(u64::MAX),
+        pairs_verified,
+        pairs_remaining,
+        budget_exhausted,
+        cursor,
+        verified_complete: end == total,
+        matched_pairs,
+        slice_matches,
+    })
+}
+
+/// Greedy pairwise-clique near clustering from the complete matched pair set. Membership is
+/// pairwise similar at `min_similarity_bp` and never overlaps on the same file's lines.
+fn exhaustive_near_clusters(
+    units: &[Unit],
+    assigned: &mut [bool],
+    matched_pairs: &[(usize, usize, u16)],
+    min_similarity_bp: u16,
+) -> Vec<Cluster> {
+    let mut adjacency: Vec<Vec<(usize, u16)>> = vec![Vec::new(); units.len()];
+    for &(left, right, similarity) in matched_pairs {
+        if let Some(partners) = adjacency.get_mut(left) {
+            partners.push((right, similarity));
+        }
+        if let Some(partners) = adjacency.get_mut(right) {
+            partners.push((left, similarity));
+        }
+    }
+    for partners in &mut adjacency {
+        partners.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    }
+    let mut clusters = Vec::new();
+    for seed_index in 0..units.len() {
+        if assigned[seed_index] || adjacency[seed_index].is_empty() {
+            continue;
+        }
+        let seed = &units[seed_index];
+        let mut members = vec![seed_index];
+        let mut minimum_similarity = 10_000u16;
+        for &(candidate, similarity) in &adjacency[seed_index] {
+            if assigned[candidate] {
+                continue;
+            }
+            if members
+                .iter()
+                .any(|&member| units_overlap(&units[member], &units[candidate]))
+            {
+                continue;
+            }
+            let mut candidate_min = similarity;
+            let mut accepted = true;
+            for &member in &members {
+                if member == seed_index {
+                    continue;
+                }
+                match pair_similarity_bp(&units[member], &units[candidate], min_similarity_bp) {
+                    Some(pair) => candidate_min = candidate_min.min(pair),
+                    None => {
+                        accepted = false;
+                        break;
+                    }
+                }
+            }
+            if !accepted {
+                continue;
+            }
+            members.push(candidate);
+            minimum_similarity = minimum_similarity.min(candidate_min);
+        }
+        if members.len() < 2 {
+            continue;
+        }
+        for &member in &members {
+            assigned[member] = true;
+        }
+        clusters.push(make_cluster(
+            DuplicationKind::Near,
+            seed.scope,
+            seed.language,
+            members,
+            units,
+            minimum_similarity,
+        ));
+    }
+    clusters
+}
+
+fn materialize_clusters(
+    clusters: &[Cluster],
+    units: &[Unit],
+) -> (Vec<DuplicationCluster>, Vec<EngineCluster>, usize) {
+    let mut retained = Vec::with_capacity(clusters.len());
+    let mut engine_clusters = Vec::with_capacity(clusters.len());
+    let mut locations_total = 0usize;
+    for cluster in clusters {
+        let mut locations = Vec::with_capacity(cluster.members.len());
+        let mut engine_locations = Vec::with_capacity(cluster.members.len());
+        for &unit_index in &cluster.members {
+            let unit = &units[unit_index];
+            let role = path_role(&unit.path);
+            locations.push(DuplicationLocation {
+                path: unit.path.clone(),
+                start_line: unit.start_line,
+                end_line: unit.end_line,
+                symbol: unit.symbol.clone(),
+                role: role.to_owned(),
+            });
+            engine_locations.push(EngineLocation {
+                path: unit.path.clone(),
+                start_line: unit.start_line,
+                end_line: unit.end_line,
+                symbol: unit.symbol.clone(),
+                role,
+            });
+        }
+        locations_total = locations_total.saturating_add(locations.len());
+        let cluster_id =
+            cluster_fingerprint(cluster.kind, cluster.language, units, &cluster.members);
+        let locations_len = locations.len();
+        let same_file = distinct_location_paths(&engine_locations) <= 1;
+        let overlap_lines = cluster_overlap_lines(&engine_locations);
+        let actionable = !same_file
+            && engine_locations
+                .iter()
+                .any(|loc| loc.role == ROLE_PRODUCTION);
+        retained.push(DuplicationCluster {
+            cluster_id: cluster_id.clone(),
+            kind: cluster.kind.as_str().to_owned(),
+            language: cluster.language.name().to_owned(),
+            tokens: cluster.tokens,
+            lines: cluster.lines,
+            similarity: cluster.similarity,
+            similarity_metric: cluster.kind.similarity_metric().to_owned(),
+            granularity: cluster.scope.name().to_owned(),
+            same_file,
+            overlap_lines,
+            min_pairwise_similarity_bp: cluster.min_pairwise_similarity_bp,
+            actionable,
+            locations_total: locations_len,
+            locations_omitted: 0,
+            locations,
+        });
+        engine_clusters.push(EngineCluster {
+            cluster_id,
+            kind: cluster.kind.as_str(),
+            language: cluster.language.name(),
+            tokens: cluster.tokens,
+            lines: cluster.lines,
+            similarity: cluster.similarity,
+            similarity_metric: cluster.kind.similarity_metric(),
+            min_pairwise_similarity_bp: cluster.min_pairwise_similarity_bp,
+            granularity: cluster.scope.name(),
+            same_file,
+            overlap_lines,
+            actionable,
+            locations_total: locations_len,
+            locations_omitted: 0,
+            locations: engine_locations,
+        });
+    }
+    (retained, engine_clusters, locations_total)
+}
+
+#[allow(clippy::too_many_lines)] // reason: one exhaustive discovery pipeline from enumeration through clustering and outcomes.
+fn detect_exhaustive(
+    files: &[InputFile],
+    options: &DetectOptions,
+    walk_truncated: bool,
+) -> Result<DetectOutcome, String> {
+    let mut reasons: BTreeSet<DuplicationTruncationReason> = BTreeSet::new();
+    if walk_truncated {
+        reasons.insert(DuplicationTruncationReason::FileCap);
+    }
+    let mut counters = EngineCounters::default();
+    let built = build_exhaustive_units(files, options, &mut reasons);
+    let units = built.units;
+    let units_total = built.units_total;
+    let units_eligible = built.units_eligible;
+    let units_represented = built.units_represented;
+    let units_unrepresentable = built.units_unrepresentable;
+    let mut assigned = vec![false; units.len()];
+    let mut clusters: Vec<Cluster> = Vec::new();
+    if options.kinds.exact {
+        clusters.extend(exact_clusters(&units, &mut assigned));
+    }
+    if options.kinds.normalized {
+        clusters.extend(normalized_clusters(&units, &mut assigned));
+    }
+    let mut near_outcome: Option<ExhaustiveNearOutcome> = None;
+    if options.kinds.near {
+        let outcome = exhaustive_near_verify(
+            &units,
+            options.min_similarity_bp,
+            options.cursor.as_deref(),
+            options.max_pairs_verified,
+        )?;
+        let near = exhaustive_near_clusters(
+            &units,
+            &mut assigned,
+            &outcome.matched_pairs,
+            options.min_similarity_bp,
+        );
+        clusters.extend(near);
+        counters.candidate_pairs = outcome.candidate_pairs;
+        counters.pairs_verified = outcome.pairs_verified;
+        near_outcome = Some(outcome);
+    } else if let Some(cursor) = &options.cursor {
+        let ordinal = parse_duplication_cursor(cursor).ok_or_else(|| {
+            format!("malformed duplication cursor {cursor:?}: expected pairs:<ordinal>")
+        })?;
+        if ordinal > 0 {
+            return Err(format!(
+                "duplication cursor ordinal {ordinal} is beyond the 0 candidate pairs"
+            ));
+        }
+    }
+    sort_clusters(&mut clusters, &units);
+    clusters = prune_contained_block_clusters(clusters, &units);
+    let total_clusters = clusters.len();
+    let duplicated_lines = estimate_duplicated_lines(&clusters, &units, |_| true, false);
+    let removable_lines = estimate_duplicated_lines(&clusters, &units, |_| true, true);
+    let exact_normalized_duplicated_lines = estimate_duplicated_lines(
+        &clusters,
+        &units,
+        |kind| kind != DuplicationKind::Near,
+        false,
+    );
+    let by_kind = kind_totals(&clusters, &units);
+    let files_with_duplicates = distinct_files(&clusters, &units);
+    let (retained, engine_clusters, locations_total) = materialize_clusters(&clusters, &units);
+    let units_with_complete_shingles = u64::try_from(
+        units
+            .iter()
+            .filter(|unit| unit.shingles_truncated == 0)
+            .count(),
+    )
+    .unwrap_or(u64::MAX);
+    let mut shingles_total = 0u64;
+    let mut symbol_shingles_retained = 0u64;
+    let mut block_shingles_retained = 0u64;
+    for unit in &units {
+        let count = u64::try_from(unit.shingles.len()).unwrap_or(u64::MAX);
+        shingles_total = shingles_total.saturating_add(count);
+        if unit.scope == UnitScope::Block {
+            block_shingles_retained = block_shingles_retained.saturating_add(count);
+        } else {
+            symbol_shingles_retained = symbol_shingles_retained.saturating_add(count);
+        }
+    }
+    let (pairs_verified, pairs_remaining, budget_exhausted, next_cursor, verification_complete) =
+        match &near_outcome {
+            Some(outcome) => (
+                outcome.pairs_verified,
+                outcome.pairs_remaining,
+                outcome.budget_exhausted,
+                outcome.cursor.clone(),
+                outcome.verified_complete,
+            ),
+            None => (0, 0, false, None, true),
+        };
+    let enumeration_complete = !reasons.contains(&DuplicationTruncationReason::SymbolsCap)
+        && !reasons.contains(&DuplicationTruncationReason::BlockCap);
+    let representation_complete =
+        units_unrepresentable == 0 && units_with_complete_shingles == units_represented;
+    let candidates_complete = true;
+    let clustering_complete = verification_complete && candidates_complete;
+    let discovery_complete = enumeration_complete
+        && representation_complete
+        && candidates_complete
+        && verification_complete
+        && clustering_complete
+        && !walk_truncated;
+    let discovery = DiscoveryOutcome {
+        complete: discovery_complete,
+        budget_exhausted,
+        cursor: next_cursor,
+        enumeration: DiscoveryEnumeration {
+            complete: enumeration_complete,
+            units_total,
+            units_eligible,
+            units_represented,
+            units_unrepresentable,
+        },
+        representation: DiscoveryRepresentation {
+            complete: representation_complete,
+            units_with_complete_shingles,
+            shingles_total,
+        },
+        candidates: DiscoveryCandidates {
+            complete: candidates_complete,
+            candidate_pairs: counters.candidate_pairs,
+        },
+        verification: DiscoveryVerification {
+            complete: verification_complete,
+            pairs_verified,
+            pairs_remaining,
+        },
+        clustering: DiscoveryClustering {
+            complete: clustering_complete,
+            clusters_derived: u64::try_from(total_clusters).unwrap_or(u64::MAX),
+        },
+    };
+    let sampling = Sampling {
+        exhaustive: discovery_complete,
+        seeds_total: units_total,
+        seeds_attempted: units_total,
+        seeds_unattempted: 0,
+    };
+    let unit_shingles: Vec<UnitShingleAccounting> = units
+        .iter()
+        .map(|unit| UnitShingleAccounting {
+            path: unit.path.clone(),
+            start_line: unit.start_line,
+            end_line: unit.end_line,
+            granularity: unit.scope.name(),
+            shingles_retained: u64::try_from(unit.shingles.len()).unwrap_or(u64::MAX),
+            shingles_truncated: 0,
+        })
+        .collect();
+    let unit_accounting = UnitAccounting {
+        cap: usize::MAX,
+        collected: built.symbol_collected,
+        block_cap: if options.granularity.block {
+            usize::MAX
+        } else {
+            0
+        },
+        block_collected: built.block_collected,
+        files_parsed: u64::try_from(built.files_parsed).unwrap_or(u64::MAX),
+        files_unit_skipped: 0,
+        loc_parsed: built.loc,
+        loc_unit_skipped: 0,
+        seeds_total: units_total,
+        seeds_attempted: units_total,
+        seeds_unattempted: 0,
+        per_file: built.per_file,
+        symbol_shingle_budget: 0,
+        block_shingle_budget: 0,
+        symbol_shingles_retained,
+        block_shingles_retained,
+        shingles_truncated: 0,
+        unit_shingles,
+    };
+    Ok(DetectOutcome {
+        files_analyzed: built.files_analyzed,
+        loc: built.loc,
+        clusters: total_clusters,
+        clusters_retained: total_clusters,
+        clusters_omitted: 0,
+        duplicated_lines,
+        removable_lines,
+        exact_normalized_duplicated_lines,
+        files_with_duplicates,
+        retained,
+        engine_clusters,
+        locations: locations_total,
+        by_kind,
+        units: unit_accounting,
+        counters,
+        reasons,
+        sampling,
+        near_metric: NEAR_METRIC_ID,
+        min_similarity_bp_lowered: options.min_similarity_bp_lowered(),
+        mode: DuplicationMode::Exhaustive,
+        discovery,
+        option_error: None,
+    })
 }
 
 /// Count of distinct paths among locations.
@@ -1527,6 +2649,8 @@ struct Unit {
     index_keys: Vec<u64>,
     minhash: Vec<u64>,
     shingles_truncated: u64,
+    /// Stable unit id independent of line moves (exhaustive mode; empty for bounded units).
+    unit_id: String,
 }
 
 #[derive(Debug)]
@@ -1730,6 +2854,7 @@ fn build_unit(
         index_keys,
         minhash,
         shingles_truncated,
+        unit_id: String::new(),
     })
 }
 
@@ -1817,16 +2942,20 @@ struct TokenizedUnit {
 struct TokenSink {
     normalized_hash: u64,
     token_count: usize,
+    /// `Some(limit)` stops shingles after `limit` tokens (`/5` behavior); `None` keeps the
+    /// complete shingle set (exhaustive `/6`).
+    shingle_limit: Option<usize>,
     window: VecDeque<u64>,
     shingles: Vec<u64>,
     ordered_four: Vec<u64>,
 }
 
 impl TokenSink {
-    fn new() -> Self {
+    fn new(shingle_limit: Option<usize>) -> Self {
         Self {
             normalized_hash: FNV_OFFSET_BASIS,
             token_count: 0,
+            shingle_limit,
             window: VecDeque::with_capacity(SEQUENCE_SHINGLE_TOKENS),
             shingles: Vec::new(),
             ordered_four: Vec::new(),
@@ -1837,7 +2966,9 @@ impl TokenSink {
         fnv_update(&mut self.normalized_hash, token.as_bytes());
         fnv_update(&mut self.normalized_hash, &[0]);
         self.token_count = self.token_count.saturating_add(1);
-        if self.token_count > MAX_UNIT_TOKENS_FOR_SHINGLES {
+        if let Some(limit) = self.shingle_limit
+            && self.token_count > limit
+        {
             return;
         }
         let mut token_hash = FNV_OFFSET_BASIS;
@@ -1915,10 +3046,23 @@ fn lsh_band_keys(minhash: &[u64]) -> [u64; LSH_BANDS] {
     keys
 }
 
-#[allow(clippy::too_many_lines)] // reason: one lexer dispatch over every supported language.
 fn tokenize(text: &str, language: CodeLanguage) -> TokenizedUnit {
+    tokenize_with_limit(text, language, Some(MAX_UNIT_TOKENS_FOR_SHINGLES))
+}
+
+/// Tokenize with the complete shingle set (no 8,000-token cutoff) for exhaustive discovery.
+fn tokenize_complete(text: &str, language: CodeLanguage) -> TokenizedUnit {
+    tokenize_with_limit(text, language, None)
+}
+
+#[allow(clippy::too_many_lines)] // reason: one lexer dispatch over every supported language.
+fn tokenize_with_limit(
+    text: &str,
+    language: CodeLanguage,
+    shingle_limit: Option<usize>,
+) -> TokenizedUnit {
     let chars: Vec<char> = text.chars().collect();
-    let mut sink = TokenSink::new();
+    let mut sink = TokenSink::new(shingle_limit);
     let mut meaningful = false;
     let mut word = String::new();
     let mut index = 0usize;
@@ -2885,11 +4029,15 @@ fn near_candidates(
         counters.near_candidate_saturated_seeds =
             counters.near_candidate_saturated_seeds.saturating_add(1);
     }
+    counters.candidate_pairs = counters
+        .candidate_pairs
+        .saturating_add(u64::try_from(ranked.len()).unwrap_or(u64::MAX));
     let mut matches = Vec::new();
     for (candidate, _) in ranked.into_iter().take(MAX_NEAR_CANDIDATES) {
         if units_overlap(seed, &units[candidate]) {
             continue;
         }
+        counters.pairs_verified = counters.pairs_verified.saturating_add(1);
         if let Some(similarity) = pair_similarity_bp(seed, &units[candidate], min_similarity_bp) {
             matches.push((candidate, similarity));
         }
@@ -4099,6 +5247,7 @@ mod tests {
             index_keys: Vec::new(),
             minhash: vec![0; MINHASH_FUNCTIONS],
             shingles_truncated: 0,
+            unit_id: String::new(),
         }
     }
 
@@ -4125,6 +5274,883 @@ mod tests {
             near.is_empty(),
             "near block inside unclustered symbol span: {near:?}"
         );
+        let exact = prune_contained_block_clusters(vec![cluster(DuplicationKind::Exact)], &units);
+        assert_eq!(exact.len(), 1, "exact block clone is kept: {exact:?}");
+    }
+}
+
+#[cfg(test)]
+mod exhaustive_tests {
+    use super::*;
+
+    fn input(path: &str, text: &str) -> InputFile {
+        InputFile {
+            path: path.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    fn exhaustive_options() -> DetectOptions {
+        DetectOptions {
+            mode: DuplicationMode::Exhaustive,
+            ..DetectOptions::default()
+        }
+    }
+
+    fn exhaustive_units_for(files: &[InputFile], options: &DetectOptions) -> Vec<Unit> {
+        let mut reasons = BTreeSet::new();
+        build_exhaustive_units(files, options, &mut reasons).units
+    }
+
+    fn oracle_near_matches(units: &[Unit], min_similarity_bp: u16) -> BTreeSet<(usize, usize)> {
+        let mut matches = BTreeSet::new();
+        for left in 0..units.len() {
+            for right in (left + 1)..units.len() {
+                if units[left].scope != units[right].scope
+                    || units[left].language != units[right].language
+                {
+                    continue;
+                }
+                if units_overlap(&units[left], &units[right]) {
+                    continue;
+                }
+                if pair_similarity_bp(&units[left], &units[right], min_similarity_bp).is_some() {
+                    matches.insert((left, right));
+                }
+            }
+        }
+        matches
+    }
+
+    fn near_variant_function(index: usize) -> String {
+        const OPERATORS: [char; 8] = ['+', '-', '*', '/', '&', '|', '^', '%'];
+        let position = index % 40;
+        let alternate_offset = 1 + (index / 40) % (OPERATORS.len() - 1);
+        let alternative =
+            OPERATORS[(position % OPERATORS.len() + alternate_offset) % OPERATORS.len()];
+        let mut source = format!("def variant_{index}(x):\n");
+        for statement in 0..40 {
+            let base = OPERATORS[statement % OPERATORS.len()];
+            let operator = if statement == position {
+                alternative
+            } else {
+                base
+            };
+            source.push_str(&format!("    x = x {operator} 1\n"));
+        }
+        source.push_str("    return x\n");
+        source
+    }
+
+    /// Thousands of varied-token statements so late tokens produce new shingles past the
+    /// bounded 8,000-token cutoff.
+    fn huge_varied_source() -> String {
+        const OPERATORS: [char; 10] = ['+', '-', '*', '/', '%', '&', '|', '^', '<', '>'];
+        let mut source = String::from("def huge(x):\n");
+        let mut state: u64 = 0x1234_5678;
+        let operator_count = u64::try_from(OPERATORS.len()).unwrap_or(u64::MAX);
+        for line in 0..800usize {
+            source.push_str("    x = x");
+            // The first three operators encode the line number in base 10, so every line
+            // has a unique leading 8-gram and later lines add shingles past the cutoff.
+            for digit in [line / 100, (line / 10) % 10, line % 10] {
+                source.push(' ');
+                source.push(OPERATORS[digit]);
+                source.push_str(" x");
+            }
+            for _ in 0..7 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let index = usize::try_from((state >> 33) % operator_count).unwrap_or(0);
+                source.push(' ');
+                source.push(OPERATORS[index]);
+                source.push_str(" x");
+            }
+            source.push('\n');
+        }
+        source.push_str("    return x\n");
+        source
+    }
+
+    fn joined_functions(functions: &[String]) -> String {
+        let mut out = String::new();
+        for (index, function) in functions.iter().enumerate() {
+            if index > 0 {
+                out.push('\n');
+            }
+            out.push_str(function);
+        }
+        out
+    }
+
+    fn near_dense_corpus(count: usize) -> String {
+        let functions: Vec<String> = (0..count).map(near_variant_function).collect();
+        joined_functions(&functions)
+    }
+
+    fn exhaustive_block_options() -> DetectOptions {
+        DetectOptions {
+            min_tokens: 10,
+            min_lines: 2,
+            min_similarity_bp: 10_000,
+            granularity: GranularitySelection {
+                symbol: true,
+                block: true,
+            },
+            block_min_tokens: 10,
+            block_min_lines: 2,
+            mode: DuplicationMode::Exhaustive,
+            ..DetectOptions::default()
+        }
+    }
+
+    fn synthetic_unit(
+        scope: UnitScope,
+        path: &str,
+        start_line: u32,
+        end_line: u32,
+        symbol: &str,
+    ) -> Unit {
+        Unit {
+            scope,
+            path: path.to_owned(),
+            start_line,
+            end_line,
+            symbol: Some(symbol.to_owned()),
+            language: CodeLanguage::Python,
+            lines: end_line.saturating_sub(start_line).saturating_add(1),
+            tokens: 20,
+            exact_hash: 1,
+            normalized_hash: 1,
+            shingles: vec![1, 2],
+            index_keys: Vec::new(),
+            minhash: vec![0; MINHASH_FUNCTIONS],
+            shingles_truncated: 0,
+            unit_id: format!("{path}:{scope:?}:{start_line}"),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // reason: one end-to-end oracle check across exact, normalized and near clusters.
+    fn exhaustive_near_join_matches_brute_force_oracle() {
+        let a_source = joined_functions(&[
+            near_variant_function(0),
+            near_variant_function(1),
+            near_variant_function(2),
+            near_variant_function(4),
+            near_variant_function(5),
+        ]);
+        let renamed = near_variant_function(0).replace("variant_0", "renamed_entry");
+        let files = vec![
+            input("a.py", &a_source),
+            input("b.py", &renamed),
+            input("c.py", &near_variant_function(3)),
+            input("d.py", &near_variant_function(3)),
+            input(
+                "e.py",
+                "def unrelated(values):\n    result = []\n    for item in values:\n        if item > 0:\n            result.append(item * item)\n    return result\n",
+            ),
+        ];
+        let options = DetectOptions {
+            mode: DuplicationMode::Exhaustive,
+            min_similarity_bp: 5_000,
+            ..DetectOptions::default()
+        };
+        let units = exhaustive_units_for(&files, &options);
+        let mut assigned = vec![false; units.len()];
+        let exact = exact_clusters(&units, &mut assigned);
+        let normalized = normalized_clusters(&units, &mut assigned);
+        assert!(!exact.is_empty(), "corpus must exercise exact clusters");
+        assert!(
+            !normalized.is_empty(),
+            "corpus must exercise normalized clusters"
+        );
+        let oracle = oracle_near_matches(&units, options.min_similarity_bp);
+        assert!(!oracle.is_empty(), "corpus must produce near matches");
+        let candidates: BTreeSet<(usize, usize)> =
+            exhaustive_candidate_pairs(&units, options.min_similarity_bp)
+                .into_iter()
+                .collect();
+        for &pair in &oracle {
+            assert!(
+                candidates.contains(&pair),
+                "prefix/length filter dropped oracle pair {pair:?}"
+            );
+        }
+        let verified = exhaustive_near_verify(&units, options.min_similarity_bp, None, None)
+            .expect("unbudgeted verification");
+        let verified_pairs: BTreeSet<(usize, usize)> = verified
+            .matched_pairs
+            .iter()
+            .map(|&(left, right, _)| (left, right))
+            .collect();
+        assert_eq!(verified_pairs, oracle);
+        assert_eq!(verified.pairs_remaining, 0);
+        assert!(verified.verified_complete);
+
+        let outcome = detect_with_options(&files, &options, false);
+        assert_eq!(outcome.mode, DuplicationMode::Exhaustive);
+        assert!(outcome.discovery.complete, "{:?}", outcome.discovery);
+        assert!(
+            outcome.discovery.enumeration.units_total
+                >= outcome.discovery.enumeration.units_eligible
+        );
+        assert_eq!(
+            outcome.discovery.enumeration.units_represented
+                + outcome.discovery.enumeration.units_unrepresentable,
+            outcome.discovery.enumeration.units_eligible
+        );
+        assert_eq!(
+            outcome.discovery.candidates.candidate_pairs,
+            u64::try_from(candidates.len()).unwrap_or(u64::MAX)
+        );
+        assert_eq!(
+            outcome.discovery.verification.pairs_verified,
+            outcome.discovery.candidates.candidate_pairs
+        );
+        assert_eq!(
+            outcome.discovery.clustering.clusters_derived,
+            u64::try_from(outcome.clusters).unwrap_or(u64::MAX)
+        );
+        assert!(outcome.sampling.exhaustive);
+        assert_eq!(
+            outcome.sampling.seeds_total,
+            outcome.discovery.enumeration.units_total
+        );
+        assert_eq!(
+            outcome.sampling.seeds_attempted,
+            outcome.sampling.seeds_total
+        );
+        for cluster in &outcome.retained {
+            if cluster.kind != "near" {
+                continue;
+            }
+            for (index, left) in cluster.locations.iter().enumerate() {
+                for right in cluster.locations.iter().skip(index + 1) {
+                    let overlaps = left.path == right.path
+                        && left.start_line <= right.end_line
+                        && right.start_line <= left.end_line;
+                    assert!(
+                        !overlaps,
+                        "near cluster overlaps on same file: {left:?} {right:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exhaustive_near_finds_every_pair_beyond_old_candidate_limits() {
+        const UNIT_COUNT: usize = 280;
+        let files = vec![input("dense.py", &near_dense_corpus(UNIT_COUNT))];
+        let options = DetectOptions {
+            mode: DuplicationMode::Exhaustive,
+            min_similarity_bp: 5_000,
+            ..DetectOptions::default()
+        };
+        let expected = u64::try_from(UNIT_COUNT * (UNIT_COUNT - 1) / 2).unwrap_or(u64::MAX);
+        assert!(expected > u64::try_from(MAX_NEAR_CANDIDATES).unwrap_or(u64::MAX));
+
+        let outcome = detect_with_options(&files, &options, false);
+        assert_eq!(
+            outcome.discovery.candidates.candidate_pairs, expected,
+            "{:?}",
+            outcome.discovery
+        );
+        assert_eq!(outcome.discovery.verification.pairs_verified, expected);
+        assert_eq!(outcome.discovery.verification.pairs_remaining, 0);
+        assert!(outcome.discovery.complete, "{:?}", outcome.discovery);
+        assert!(outcome.reasons.is_empty(), "{:?}", outcome.reasons);
+        assert_eq!(outcome.retained.len(), 1, "{outcome:?}");
+        assert_eq!(outcome.retained[0].kind, "near");
+        assert_eq!(outcome.retained[0].locations_total, UNIT_COUNT);
+        assert_eq!(outcome.retained[0].overlap_lines, 0);
+        assert!(!outcome.discovery.budget_exhausted);
+
+        let bounded_options = DetectOptions {
+            mode: DuplicationMode::Bounded,
+            ..options.clone()
+        };
+        let bounded = detect_with_options(&files, &bounded_options, false);
+        assert!(
+            bounded
+                .reasons
+                .contains(&DuplicationTruncationReason::NearCandidateCap)
+        );
+        assert!(!bounded.sampling.exhaustive);
+        assert!(
+            bounded
+                .retained
+                .iter()
+                .all(|cluster| cluster.locations_total < UNIT_COUNT)
+        );
+    }
+
+    #[test]
+    fn exhaustive_budget_cursor_partitions_and_resumes_exactly() {
+        let files = vec![input("variants.py", &near_dense_corpus(8))];
+        let unbudgeted_options = DetectOptions {
+            mode: DuplicationMode::Exhaustive,
+            min_similarity_bp: 5_000,
+            ..DetectOptions::default()
+        };
+        let baseline = detect_with_options(&files, &unbudgeted_options, false);
+        assert!(baseline.discovery.complete);
+        let total_pairs = baseline.discovery.candidates.candidate_pairs;
+        assert!(
+            total_pairs > 5,
+            "need multiple budget shards, got {total_pairs}"
+        );
+
+        let mut cursor: Option<String> = None;
+        let mut total_verified = 0u64;
+        let mut final_outcome = None;
+        for _ in 0..100 {
+            let mut options = unbudgeted_options.clone();
+            options.max_pairs_verified = Some(5);
+            options.cursor = cursor.clone();
+            let shard = detect_with_options(&files, &options, false);
+            assert_eq!(shard.discovery.candidates.candidate_pairs, total_pairs);
+            total_verified =
+                total_verified.saturating_add(shard.discovery.verification.pairs_verified);
+            if shard.discovery.complete {
+                assert!(!shard.discovery.budget_exhausted);
+                assert!(shard.discovery.cursor.is_none());
+                assert_eq!(shard.discovery.verification.pairs_remaining, 0);
+                final_outcome = Some(shard);
+                break;
+            }
+            assert!(shard.discovery.budget_exhausted);
+            assert!(!shard.discovery.complete);
+            assert!(!shard.sampling.exhaustive);
+            let next = shard
+                .discovery
+                .cursor
+                .clone()
+                .expect("budgeted shard must expose a cursor");
+            assert_ne!(
+                cursor.as_deref(),
+                Some(next.as_str()),
+                "cursor must advance"
+            );
+            cursor = Some(next);
+        }
+        let final_outcome = final_outcome.expect("budgeted run must complete");
+        assert_eq!(total_verified, total_pairs);
+        assert_eq!(final_outcome.retained.len(), baseline.retained.len());
+        for (left, right) in final_outcome.retained.iter().zip(&baseline.retained) {
+            assert_eq!(left.cluster_id, right.cluster_id);
+            assert_eq!(left.kind, right.kind);
+            assert_eq!(left.similarity, right.similarity);
+            assert_eq!(left.locations.len(), right.locations.len());
+            for (left_loc, right_loc) in left.locations.iter().zip(&right.locations) {
+                assert_eq!(left_loc.path, right_loc.path);
+                assert_eq!(left_loc.start_line, right_loc.start_line);
+                assert_eq!(left_loc.end_line, right_loc.end_line);
+                assert_eq!(left_loc.symbol, right_loc.symbol);
+            }
+        }
+        assert_eq!(final_outcome.duplicated_lines, baseline.duplicated_lines);
+        assert_eq!(
+            final_outcome.exact_normalized_duplicated_lines,
+            baseline.exact_normalized_duplicated_lines
+        );
+
+        let mut zero_options = unbudgeted_options.clone();
+        zero_options.max_pairs_verified = Some(0);
+        assert!(validate_detect_options(&zero_options).is_err());
+        let zero = detect_with_options(&files, &zero_options, false);
+        assert!(zero.option_error.is_some());
+        assert!(!zero.discovery.complete);
+        assert!(!zero.discovery.budget_exhausted);
+        assert_eq!(zero.discovery.verification.pairs_verified, 0);
+
+        let units = exhaustive_units_for(&files, &unbudgeted_options);
+        let base_near =
+            exhaustive_near_verify(&units, 5_000, None, None).expect("unbudgeted near verify");
+        let baseline_keys: BTreeSet<(usize, usize)> = base_near
+            .matched_pairs
+            .iter()
+            .map(|&(left, right, _)| (left, right))
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut slice_cursor: Option<String> = None;
+        for _ in 0..100 {
+            let out = exhaustive_near_verify(&units, 5_000, slice_cursor.as_deref(), Some(5))
+                .expect("shard near verify");
+            for &(left, right, _) in &out.slice_matches {
+                assert!(seen.insert((left, right)), "pair duplicated across shards");
+            }
+            if out.verified_complete {
+                break;
+            }
+            slice_cursor = out.cursor;
+        }
+        assert_eq!(seen, baseline_keys);
+    }
+
+    #[test]
+    fn exhaustive_complete_shingles_beyond_token_cutoff() {
+        let source = huge_varied_source();
+        let lines: Vec<&str> = source.lines().collect();
+        let end_line = u32::try_from(lines.len()).unwrap_or(u32::MAX);
+        let seed = Seed {
+            start_line: 1,
+            end_line,
+            symbol: Some("huge".to_owned()),
+            scope: UnitScope::Symbol,
+        };
+        let options = DetectOptions::default();
+        let BuildUnitOutcome::Built(exhaustive_unit) =
+            build_unit_exhaustive("huge.py", &lines, CodeLanguage::Python, &seed, &options)
+        else {
+            panic!("exhaustive unit must build");
+        };
+        let mut reasons = BTreeSet::new();
+        let mut counters = EngineCounters::default();
+        let mut budgets = ShingleBudgets::new();
+        let bounded_unit = build_unit(
+            "huge.py",
+            &lines,
+            CodeLanguage::Python,
+            &seed,
+            &options,
+            &mut reasons,
+            &mut counters,
+            &mut budgets,
+        )
+        .expect("bounded unit");
+        assert!(
+            exhaustive_unit.tokens
+                > u32::try_from(MAX_UNIT_TOKENS_FOR_SHINGLES).unwrap_or(u32::MAX)
+        );
+        assert_eq!(exhaustive_unit.shingles_truncated, 0);
+        assert_eq!(bounded_unit.tokens, exhaustive_unit.tokens);
+        assert!(
+            exhaustive_unit.shingles.len() > bounded_unit.shingles.len(),
+            "exhaustive {} bounded {}",
+            exhaustive_unit.shingles.len(),
+            bounded_unit.shingles.len()
+        );
+        assert_eq!(exhaustive_unit.exact_hash, bounded_unit.exact_hash);
+        assert_eq!(
+            exhaustive_unit.normalized_hash,
+            bounded_unit.normalized_hash
+        );
+
+        let files = vec![input("a.py", &source), input("b.py", &source)];
+        let outcome = detect_with_options(&files, &exhaustive_options(), false);
+        assert!(outcome.discovery.complete, "{:?}", outcome.discovery);
+        assert!(outcome.discovery.representation.complete);
+        assert_eq!(
+            outcome
+                .discovery
+                .representation
+                .units_with_complete_shingles,
+            outcome.discovery.enumeration.units_represented
+        );
+        assert_eq!(outcome.discovery.enumeration.units_unrepresentable, 0);
+        assert!(
+            !outcome
+                .reasons
+                .contains(&DuplicationTruncationReason::ShingleCap)
+        );
+        let per_unit_shingles = u64::try_from(exhaustive_unit.shingles.len()).unwrap_or(u64::MAX);
+        assert!(
+            outcome.discovery.representation.shingles_total >= per_unit_shingles.saturating_mul(2),
+            "{} < 2 * {per_unit_shingles}",
+            outcome.discovery.representation.shingles_total
+        );
+    }
+
+    #[test]
+    fn exhaustive_enumerates_past_symbols_per_file_cap() {
+        let mut source = String::new();
+        for index in 0..1_100 {
+            source.push_str(&format!("def f{index}(x):\n    return x + 1\n\n"));
+        }
+        let files = vec![input("one.py", &source)];
+        let quiet_kinds = KindSelection {
+            exact: false,
+            normalized: false,
+            near: false,
+        };
+        let exhaustive = detect_with_options(
+            &files,
+            &DetectOptions {
+                mode: DuplicationMode::Exhaustive,
+                kinds: quiet_kinds,
+                ..DetectOptions::default()
+            },
+            false,
+        );
+        assert_eq!(exhaustive.units.collected, 1_100);
+        assert_eq!(exhaustive.discovery.enumeration.units_total, 1_100);
+        assert_eq!(exhaustive.discovery.enumeration.units_eligible, 1_100);
+        assert_eq!(exhaustive.discovery.enumeration.units_represented, 1_100);
+        assert_eq!(exhaustive.discovery.enumeration.units_unrepresentable, 0);
+        assert!(exhaustive.discovery.enumeration.complete);
+        assert!(exhaustive.sampling.exhaustive);
+        assert_eq!(exhaustive.units.per_file.len(), 1);
+        assert_eq!(exhaustive.units.per_file[0].seeds_total, 1_100);
+
+        let bounded = detect_with_options(
+            &files,
+            &DetectOptions {
+                kinds: quiet_kinds,
+                ..DetectOptions::default()
+            },
+            false,
+        );
+        assert_eq!(bounded.units.collected, symbols::MAX_SYMBOLS_PER_FILE);
+        assert!(
+            bounded
+                .reasons
+                .contains(&DuplicationTruncationReason::SymbolsCap)
+        );
+        assert_eq!(bounded.units.per_file[0].seeds_total, 1_000);
+    }
+
+    #[test]
+    fn exhaustive_enumerates_past_unit_caps() {
+        const FILE_COUNT: usize = 6;
+        const PER_FILE: usize = 900;
+        let files: Vec<InputFile> = (0..FILE_COUNT)
+            .map(|file_index| {
+                let mut text = String::new();
+                for index in 0..PER_FILE {
+                    text.push_str(&format!(
+                        "def f{file_index}_{index}(x):\n    return x + 1\n\n"
+                    ));
+                }
+                input(&format!("f{file_index}.py"), &text)
+            })
+            .collect();
+        let quiet_kinds = KindSelection {
+            exact: false,
+            normalized: false,
+            near: false,
+        };
+        let exhaustive = detect_with_options(
+            &files,
+            &DetectOptions {
+                mode: DuplicationMode::Exhaustive,
+                kinds: quiet_kinds,
+                ..DetectOptions::default()
+            },
+            false,
+        );
+        assert_eq!(exhaustive.units.collected, FILE_COUNT * PER_FILE);
+        assert_eq!(
+            exhaustive.discovery.enumeration.units_total,
+            u64::try_from(FILE_COUNT * PER_FILE).unwrap_or(u64::MAX)
+        );
+        assert!(exhaustive.discovery.complete, "{:?}", exhaustive.discovery);
+        assert_eq!(exhaustive.discovery.enumeration.units_unrepresentable, 0);
+        assert!(exhaustive.reasons.is_empty());
+
+        let bounded = detect_with_options(
+            &files,
+            &DetectOptions {
+                kinds: quiet_kinds,
+                ..DetectOptions::default()
+            },
+            false,
+        );
+        assert_eq!(bounded.units.collected, MAX_DUPLICATION_UNITS);
+        assert!(
+            bounded
+                .reasons
+                .contains(&DuplicationTruncationReason::UnitCap)
+        );
+        assert!(!bounded.sampling.exhaustive);
+    }
+
+    #[test]
+    fn exhaustive_enumerates_past_block_seed_cap() {
+        let mut source = String::from("def many(x):\n");
+        for _ in 0..300 {
+            source.push_str("    x = x + 1\n");
+        }
+        source.push_str("    return x\n");
+        let quiet_kinds = KindSelection {
+            exact: false,
+            normalized: false,
+            near: false,
+        };
+        let options = DetectOptions {
+            granularity: GranularitySelection {
+                symbol: false,
+                block: true,
+            },
+            block_min_tokens: 10,
+            block_min_lines: 1,
+            kinds: quiet_kinds,
+            mode: DuplicationMode::Exhaustive,
+            ..DetectOptions::default()
+        };
+        let files = vec![input("many.py", &source)];
+        let exhaustive = detect_with_options(&files, &options, false);
+        assert!(
+            exhaustive.units.block_collected > MAX_BLOCK_SEEDS_PER_FILE,
+            "blocks collected {}",
+            exhaustive.units.block_collected
+        );
+        assert!(
+            exhaustive.discovery.enumeration.units_total
+                >= u64::try_from(exhaustive.units.block_collected).unwrap_or(u64::MAX)
+        );
+        assert!(exhaustive.discovery.complete, "{:?}", exhaustive.discovery);
+        assert!(
+            !exhaustive
+                .reasons
+                .contains(&DuplicationTruncationReason::BlockCap)
+        );
+
+        let bounded_options = DetectOptions {
+            mode: DuplicationMode::Bounded,
+            ..options.clone()
+        };
+        let bounded = detect_with_options(&files, &bounded_options, false);
+        assert!(bounded.units.block_collected <= MAX_BLOCK_SEEDS_PER_FILE);
+        assert!(
+            bounded
+                .reasons
+                .contains(&DuplicationTruncationReason::BlockCap)
+        );
+        assert_eq!(bounded.counters.block_truncated_files, 1);
+    }
+
+    #[test]
+    fn exhaustive_counts_unrepresentable_units_explicitly() {
+        let files = vec![input("a.py", "x = 1\n"), input("b.py", "y = 2\n")];
+        let options = DetectOptions {
+            mode: DuplicationMode::Exhaustive,
+            min_tokens: 1,
+            min_lines: 1,
+            kinds: KindSelection {
+                exact: false,
+                normalized: false,
+                near: false,
+            },
+            ..DetectOptions::default()
+        };
+        let outcome = detect_with_options(&files, &options, false);
+        assert_eq!(outcome.discovery.enumeration.units_total, 2);
+        assert_eq!(outcome.discovery.enumeration.units_eligible, 2);
+        assert_eq!(outcome.discovery.enumeration.units_represented, 0);
+        assert_eq!(outcome.discovery.enumeration.units_unrepresentable, 2);
+        assert!(outcome.discovery.enumeration.complete);
+        assert!(!outcome.discovery.representation.complete);
+        assert!(!outcome.discovery.complete);
+        assert!(!outcome.sampling.exhaustive);
+        assert_eq!(outcome.units.collected, 0);
+    }
+
+    #[test]
+    fn exhaustive_unit_ids_are_stable_across_line_moves() {
+        let source = "def alpha(x):\n    total = x + 1\n    if total > 2:\n        total = total - 1\n    return total\n\ndef beta(x):\n    value = x * 2\n    return value\n";
+        let moved = format!("\n\n{source}");
+        let options = exhaustive_options();
+        let base_units = exhaustive_units_for(&[input("a.py", source)], &options);
+        let moved_units = exhaustive_units_for(&[input("a.py", &moved)], &options);
+        let ids_for_symbol = |units: &[Unit], symbol: &str| -> String {
+            let mut ids: Vec<String> = units
+                .iter()
+                .filter(|unit| unit.symbol.as_deref() == Some(symbol))
+                .map(|unit| unit.unit_id.clone())
+                .collect();
+            ids.sort();
+            ids.join(",")
+        };
+        assert!(!ids_for_symbol(&base_units, "alpha").is_empty());
+        assert_eq!(
+            ids_for_symbol(&base_units, "alpha"),
+            ids_for_symbol(&moved_units, "alpha")
+        );
+        assert_eq!(
+            ids_for_symbol(&base_units, "beta"),
+            ids_for_symbol(&moved_units, "beta")
+        );
+        let alpha_moved = moved_units
+            .iter()
+            .find(|unit| unit.symbol.as_deref() == Some("alpha"))
+            .expect("moved alpha unit");
+        assert_eq!(alpha_moved.start_line, 3);
+
+        let alpha_function = "def alpha(x):\n    total = x + 1\n    if total > 2:\n        total = total - 1\n    return total\n";
+        let duplicate = format!("{alpha_function}\n{alpha_function}");
+        let duplicate_moved = format!("\n\n{duplicate}");
+        let duplicate_units = exhaustive_units_for(&[input("a.py", &duplicate)], &options);
+        let shifted_units = exhaustive_units_for(&[input("a.py", &duplicate_moved)], &options);
+        let mut duplicate_ids: Vec<String> = duplicate_units
+            .iter()
+            .map(|unit| unit.unit_id.clone())
+            .collect();
+        let mut shifted_ids: Vec<String> = shifted_units
+            .iter()
+            .map(|unit| unit.unit_id.clone())
+            .collect();
+        duplicate_ids.sort();
+        shifted_ids.sort();
+        assert_eq!(duplicate_ids.len(), 2);
+        assert_eq!(duplicate_ids, shifted_ids);
+        let unique: BTreeSet<&str> = duplicate_ids.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique.len(),
+            2,
+            "identical units in one file need distinct ids"
+        );
+    }
+
+    #[test]
+    fn cursors_and_bounded_options_are_validated() {
+        assert_eq!(duplication_cursor(0), "pairs:0");
+        assert_eq!(duplication_cursor(42), "pairs:42");
+        assert_eq!(parse_duplication_cursor("pairs:0"), Some(0));
+        assert_eq!(parse_duplication_cursor("pairs:42"), Some(42));
+        for bad in [
+            "",
+            "0",
+            "pairs:",
+            "pairs:-1",
+            "pairs:01",
+            "pairs:abc",
+            "pairs: 1",
+            "d6p:1",
+            "pairs:1x",
+        ] {
+            assert!(
+                parse_duplication_cursor(bad).is_none(),
+                "cursor {bad:?} must be rejected"
+            );
+        }
+
+        let sample = "def add(a, b):\n    total = a + b\n    return total\n";
+        let bounded_cursor = DetectOptions {
+            cursor: Some("pairs:0".to_owned()),
+            ..DetectOptions::default()
+        };
+        assert_eq!(bounded_cursor.mode, DuplicationMode::Bounded);
+        assert!(validate_detect_options(&bounded_cursor).is_err());
+        assert!(try_detect_with_options(&[input("a.py", sample)], &bounded_cursor, false).is_err());
+        let outcome = detect_with_options(&[input("a.py", sample)], &bounded_cursor, false);
+        assert!(outcome.option_error.is_some());
+        assert!(!outcome.discovery.complete);
+        assert!(outcome.retained.is_empty());
+
+        let bounded_budget = DetectOptions {
+            max_pairs_verified: Some(1),
+            ..DetectOptions::default()
+        };
+        assert!(validate_detect_options(&bounded_budget).is_err());
+
+        let mut malformed = exhaustive_options();
+        malformed.cursor = Some("nonsense".to_owned());
+        assert!(validate_detect_options(&malformed).is_err());
+        assert!(try_detect_with_options(&[input("a.py", sample)], &malformed, false).is_err());
+
+        let zero_budget = DetectOptions {
+            max_pairs_verified: Some(0),
+            ..exhaustive_options()
+        };
+        let zero_error =
+            validate_detect_options(&zero_budget).expect_err("zero budget must be rejected");
+        assert!(zero_error.contains("at least 1"), "{zero_error}");
+
+        let files = vec![
+            input("a.py", sample),
+            input("b.rs", "fn other(x: i32) -> i32 {\n    x + 1\n}\n"),
+        ];
+        let mut beyond = DetectOptions {
+            min_similarity_bp: 5_000,
+            ..exhaustive_options()
+        };
+        beyond.cursor = Some(duplication_cursor(1));
+        let error = try_detect_with_options(&files, &beyond, false)
+            .expect_err("cursor beyond candidate pairs must be rejected");
+        assert!(error.contains("beyond"), "{error}");
+        beyond.cursor = Some(duplication_cursor(0));
+        let completed =
+            try_detect_with_options(&files, &beyond, false).expect("zero cursor completes");
+        assert!(completed.discovery.complete);
+        assert_eq!(completed.discovery.candidates.candidate_pairs, 0);
+    }
+
+    #[test]
+    fn exhaustive_verification_covers_all_units_before_cluster_assignment() {
+        let duplicate = "def add(left, right):\n    total = left + right\n    return total\n";
+        let files: Vec<InputFile> = ["a.py", "b.py", "c.py", "d.py"]
+            .into_iter()
+            .map(|path| input(path, duplicate))
+            .collect();
+        let mut budgeted = exhaustive_options();
+        budgeted.max_pairs_verified = Some(1);
+        let partial = detect_with_options(&files, &budgeted, false);
+        assert_eq!(partial.discovery.candidates.candidate_pairs, 6);
+        assert_eq!(partial.discovery.verification.pairs_verified, 1);
+        assert_eq!(partial.discovery.verification.pairs_remaining, 5);
+        assert!(partial.discovery.budget_exhausted);
+        assert!(!partial.discovery.complete);
+        assert_eq!(partial.discovery.cursor.as_deref(), Some("pairs:1"));
+        assert!(!partial.sampling.exhaustive);
+
+        let mut resumed_options = exhaustive_options();
+        resumed_options.cursor = Some("pairs:1".to_owned());
+        let resumed = detect_with_options(&files, &resumed_options, false);
+        assert!(resumed.discovery.complete, "{:?}", resumed.discovery);
+        assert!(!resumed.discovery.budget_exhausted);
+        assert_eq!(resumed.discovery.verification.pairs_verified, 5);
+        assert_eq!(resumed.discovery.verification.pairs_remaining, 0);
+        assert!(resumed.discovery.cursor.is_none());
+        assert!(resumed.sampling.exhaustive);
+        assert_eq!(resumed.retained.len(), 1, "{resumed:?}");
+        assert_eq!(resumed.retained[0].kind, "exact");
+    }
+
+    #[test]
+    fn exhaustive_block_clusters_keep_containment_and_overlap_rules() {
+        let function = "def f(rows):\n    total = 0\n    for row in rows:\n        total += row.value\n    return total\n";
+        let files = vec![input("a.py", function), input("b.py", function)];
+        let outcome = detect_with_options(&files, &exhaustive_block_options(), false);
+        assert_eq!(outcome.retained.len(), 1, "{outcome:?}");
+        assert_eq!(outcome.retained[0].granularity, "symbol");
+        assert_eq!(outcome.retained[0].kind, "exact");
+
+        let source = "def alpha():\n    total = total + 1\n    count = count + 1\n    flag = flag or True\n    total = total + 1\n    count = count + 1\n    flag = flag or True\n    return total + count + int(flag)\n";
+        let files = vec![input("a.py", source)];
+        let outcome = detect_with_options(&files, &exhaustive_block_options(), false);
+        assert!(!outcome.retained.is_empty(), "{outcome:?}");
+        for cluster in &outcome.retained {
+            for (left_index, left) in cluster.locations.iter().enumerate() {
+                for right in cluster.locations.iter().skip(left_index + 1) {
+                    let overlaps = left.path == right.path
+                        && left.start_line <= right.end_line
+                        && right.start_line <= left.end_line;
+                    assert!(!overlaps, "{cluster:?} has overlapping members");
+                }
+            }
+        }
+
+        let units = vec![
+            synthetic_unit(UnitScope::Symbol, "a.py", 1, 20, "f"),
+            synthetic_unit(UnitScope::Symbol, "b.py", 1, 20, "g"),
+            synthetic_unit(UnitScope::Block, "a.py", 5, 10, "f"),
+            synthetic_unit(UnitScope::Block, "b.py", 5, 10, "g"),
+        ];
+        let cluster = |kind: DuplicationKind| Cluster {
+            kind,
+            scope: UnitScope::Block,
+            language: CodeLanguage::Python,
+            tokens: 20,
+            lines: 6,
+            similarity: 7_000,
+            min_pairwise_similarity_bp: 7_000,
+            members: vec![2, 3],
+        };
+        let near = prune_contained_block_clusters(vec![cluster(DuplicationKind::Near)], &units);
+        assert!(near.is_empty(), "near block inside symbol span: {near:?}");
         let exact = prune_contained_block_clusters(vec![cluster(DuplicationKind::Exact)], &units);
         assert_eq!(exact.len(), 1, "exact block clone is kept: {exact:?}");
     }
