@@ -102,8 +102,8 @@
 				{/if}
 
 				{#if check.output_tail}
-					<details class="output">
-						<summary>Show output tail</summary>
+					<details class="output" data-testid="check-command-output">
+						<summary>Command output</summary>
 						<pre class="code">{check.output_tail}</pre>
 					</details>
 				{/if}

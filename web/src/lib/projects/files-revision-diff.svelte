@@ -50,6 +50,7 @@
 
 	let lastWorkspace: string | null | undefined = undefined;
 	let lastRefresh: number | null = null;
+	let lastCurrent: number | null | undefined = undefined;
 
 	const datalistId = $derived(
 		`files-revision-options-${workspaceId ? workspaceId.replace(/[^a-zA-Z0-9_-]/g, '') : 'none'}`,
@@ -60,17 +61,19 @@
 	const fromMeta = $derived(revisions.find((entry) => String(entry.revision) === fromInput.trim()) ?? null);
 	const toMeta = $derived(revisions.find((entry) => String(entry.revision) === toInput.trim()) ?? null);
 
-	// Reset per-workspace state, clear stale comparisons on a new revision, and keep sensible
-	// defaults until the user edits the revision inputs.
+	// Reset per-workspace state and reload revisions whenever the workspace, refreshKey or the
+	// current revision changes. Defaults are applied only after the revision list for a known
+	// current revision has loaded, so an early mount with currentRevision = null cannot compute
+	// a wrong pair against an empty list.
 	$effect(() => {
 		const id = workspaceId;
 		const current = currentRevision;
 		const key = refreshKey;
 		untrack(() => {
-			void key;
 			if (id !== lastWorkspace) {
 				lastWorkspace = id;
 				lastRefresh = key;
+				lastCurrent = current;
 				revisions = [];
 				revisionsTruncated = false;
 				revisionsNotice = null;
@@ -86,23 +89,24 @@
 				result = null;
 				compareToken += 1;
 				if (id) void loadRevisions(id, current);
-			} else if (key !== lastRefresh) {
+			} else if (key !== lastRefresh || current !== lastCurrent) {
 				lastRefresh = key;
+				lastCurrent = current;
 				result = null;
 				compareError = null;
 				buildErrors = [];
 				compareToken += 1;
-			}
-			if (id && !edited && current !== null) {
-				const pair = defaultRevisionPair(revisions, current, { truncated: revisionsTruncated });
-				fromInput = String(pair.from);
-				toInput = String(pair.to);
+				if (!edited) {
+					fromInput = '';
+					toInput = '';
+				}
+				if (id) void loadRevisions(id, current);
 			}
 		});
 	});
 
 	function applyDefaults(id: string, current: number | null) {
-		if (workspaceId !== id || edited || current === null) return;
+		if (workspaceId !== id || currentRevision !== current || edited || current === null) return;
 		const pair = defaultRevisionPair(revisions, current, { truncated: revisionsTruncated });
 		fromInput = String(pair.from);
 		toInput = String(pair.to);

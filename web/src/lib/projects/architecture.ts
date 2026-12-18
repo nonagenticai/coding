@@ -4,20 +4,23 @@
 //     repos: [{ repo: string, architecture: ArchitectureBundle }],
 //     errors: [{ repo, error }] }
 // ArchitectureBundle (`coding.architecture/1`) has components, interfaces, data,
-// external_dependencies, integrations, entrypoints, dependency_edges and digest.
-// It carries NO boundary-rule validation results yet; that gap is reported explicitly.
+// external_dependencies, integrations, entrypoints, dependency_edges, an optional `rules`
+// report (`coding.architecture_rules/1`, present when the graph was evaluated) and digest.
+// When `rules` is absent the UI reports the not-computed state explicitly instead of
+// inventing a pass/fail result.
 
 import type { ProjectRepo, ProjectRepoError } from '$lib/api/types';
 import { sourceFileHref } from './graph';
 
 export const PROJECT_ARCHITECTURE_SCHEMA = 'coding.project_architecture/1';
 export const ARCHITECTURE_SCHEMA = 'coding.architecture/1';
+export const RULES_SCHEMA = 'coding.architecture_rules/1';
 
 export const RULE_VALIDATION_TITLE = 'Rule validation not computed';
 export const RULE_VALIDATION_NOTE =
-	'The project architecture bundle (coding.architecture/1) does not include boundary-rule validation results yet. ' +
-	'Boundary rules are evaluated by the boundaries analysis on POST /api/workspaces/graph for one workspace at a time ' +
-	'and are not aggregated by POST /api/projects/architecture. No pass/fail result is shown because none was returned.';
+	'No architecture rules report (ArchitectureBundle.rules) was returned with this bundle, so no boundary-rule ' +
+	'pass/fail result is shown. Rules are evaluated from .coding/architecture.json when the service builds the graph; ' +
+	'no result is shown because none was returned.';
 
 export const ARCHITECTURE_LAYER_NOTE =
 	'Components are labelled by the bundle as component (manifest root) or directory. The bundle carries no separate layer model.';
@@ -87,6 +90,49 @@ export interface ComponentDependency {
 	to: string;
 }
 
+/** One graph import edge that violates an architecture rule (`RuleOffendingEdge`). */
+export interface RuleOffendingEdge {
+	from: string;
+	to: string;
+	from_file?: string;
+	to_file?: string;
+	path?: string;
+	line?: number;
+}
+
+/** One evaluated architecture rule (`RuleEvaluation`). */
+export interface RuleEvaluation {
+	index: number;
+	name: string;
+	kind: string;
+	/** `pass`, `fail` or `not_computed` (any other value is treated as not computed). */
+	status: string;
+	reason?: string;
+	unit: string;
+	checked_edges: number;
+	offending_total: number;
+	offending_edges: RuleOffendingEdge[];
+	violating_units: string[];
+	cycles: string[][];
+	truncated: boolean;
+}
+
+/** The architecture-rules report (`RulesReport`) carried on an ArchitectureBundle. */
+export interface RulesReport {
+	schema: string;
+	method: string;
+	graph_digest: string;
+	graph_truncated: boolean;
+	rules: RuleEvaluation[];
+	passed: number;
+	failed: number;
+	not_computed: number;
+	offending_total: number;
+	truncated: boolean;
+	config_error?: string;
+	digest: string;
+}
+
 export interface ArchitectureBundle {
 	schema: string;
 	components: ArchitectureComponent[];
@@ -96,6 +142,7 @@ export interface ArchitectureBundle {
 	integrations: ArchitectureIntegration[];
 	entrypoints: ArchitectureEntrypoint[];
 	dependency_edges: ComponentDependency[];
+	rules?: RulesReport;
 	digest: string;
 }
 
@@ -244,10 +291,84 @@ function mapDefined<T>(value: unknown, map: (raw: unknown) => T | null): T[] {
 	return out;
 }
 
+function normalizeOffendingEdge(raw: unknown): RuleOffendingEdge | null {
+	const rec = asRecord(raw);
+	if (!rec) return null;
+	const from = str(rec.from);
+	const to = str(rec.to);
+	if (!from || !to) return null;
+	const edge: RuleOffendingEdge = { from, to };
+	const fromFile = optionalString(rec.from_file);
+	if (fromFile) edge.from_file = fromFile;
+	const toFile = optionalString(rec.to_file);
+	if (toFile) edge.to_file = toFile;
+	const path = optionalString(rec.path);
+	if (path) edge.path = path;
+	const line = finiteNumber(rec.line);
+	if (line !== undefined) edge.line = line;
+	return edge;
+}
+
+function normalizeStringMatrix(raw: unknown): string[][] {
+	if (!Array.isArray(raw)) return [];
+	const out: string[][] = [];
+	for (const item of raw) {
+		const cycle = strArray(item);
+		if (cycle.length > 0) out.push(cycle);
+	}
+	return out;
+}
+
+function normalizeRuleEvaluation(raw: unknown): RuleEvaluation | null {
+	const rec = asRecord(raw);
+	if (!rec) return null;
+	const name = str(rec.name);
+	const kind = str(rec.kind);
+	const status = str(rec.status);
+	if (!name && !kind && !status) return null;
+	const evaluation: RuleEvaluation = {
+		index: finiteNumber(rec.index) ?? 0,
+		name: name || kind || 'unnamed rule',
+		kind,
+		status: status || 'not_computed',
+		unit: str(rec.unit),
+		checked_edges: finiteNumber(rec.checked_edges) ?? 0,
+		offending_total: finiteNumber(rec.offending_total) ?? 0,
+		offending_edges: mapDefined(rec.offending_edges, normalizeOffendingEdge),
+		violating_units: strArray(rec.violating_units),
+		cycles: normalizeStringMatrix(rec.cycles),
+		truncated: rec.truncated === true,
+	};
+	const reason = optionalString(rec.reason);
+	if (reason) evaluation.reason = reason;
+	return evaluation;
+}
+
+function normalizeRulesReport(raw: unknown): RulesReport | undefined {
+	const rec = asRecord(raw);
+	if (!rec) return undefined;
+	const report: RulesReport = {
+		schema: str(rec.schema),
+		method: str(rec.method),
+		graph_digest: str(rec.graph_digest),
+		graph_truncated: rec.graph_truncated === true,
+		rules: mapDefined(rec.rules, normalizeRuleEvaluation),
+		passed: finiteNumber(rec.passed) ?? 0,
+		failed: finiteNumber(rec.failed) ?? 0,
+		not_computed: finiteNumber(rec.not_computed) ?? 0,
+		offending_total: finiteNumber(rec.offending_total) ?? 0,
+		truncated: rec.truncated === true,
+		digest: str(rec.digest),
+	};
+	const configError = optionalString(rec.config_error);
+	if (configError) report.config_error = configError;
+	return report;
+}
+
 export function normalizeBundle(raw: unknown): ArchitectureBundle | null {
 	const rec = asRecord(raw);
 	if (!rec) return null;
-	return {
+	const bundle: ArchitectureBundle = {
 		schema: str(rec.schema),
 		components: mapDefined(rec.components, normalizeComponent),
 		interfaces: mapDefined(rec.interfaces, normalizeInterface),
@@ -258,6 +379,9 @@ export function normalizeBundle(raw: unknown): ArchitectureBundle | null {
 		dependency_edges: mapDefined(rec.dependency_edges, normalizeDependencyEdge),
 		digest: str(rec.digest),
 	};
+	const rules = normalizeRulesReport(rec.rules);
+	if (rules) bundle.rules = rules;
+	return bundle;
 }
 
 /** Leniently normalise a `POST /api/projects/architecture` response. */
@@ -353,13 +477,58 @@ export function boundaryEdges(bundle: ArchitectureBundle): BoundaryEdgeRow[] {
 		);
 }
 
-export interface RuleValidationView {
-	status: 'not_computed' | 'unavailable';
-	title: string;
-	detail: string;
+export interface RuleReportCounts {
+	passed: number;
+	failed: number;
+	notComputed: number;
+	total: number;
 }
 
-/** Honest rule-validation state: the current bundle contract has no rule results. */
+/**
+ * Count rule evaluations by status. Any status other than `pass` or `fail` (including an
+ * unknown value) is counted as not computed — a rule that could not be evaluated never passes.
+ */
+export function ruleReportCounts(report: RulesReport): RuleReportCounts {
+	if (report.rules.length === 0) {
+		const passed = report.passed;
+		const failed = report.failed;
+		const notComputed = report.not_computed;
+		return { passed, failed, notComputed, total: passed + failed + notComputed };
+	}
+	let passed = 0;
+	let failed = 0;
+	let notComputed = 0;
+	for (const rule of report.rules) {
+		if (rule.status === 'pass') passed += 1;
+		else if (rule.status === 'fail') failed += 1;
+		else notComputed += 1;
+	}
+	return { passed, failed, notComputed, total: passed + failed + notComputed };
+}
+
+export interface RuleValidationView {
+	status: 'not_computed' | 'unavailable' | 'computed';
+	title: string;
+	detail: string;
+	passed: number;
+	failed: number;
+	notComputed: number;
+	offendingTotal: number;
+	truncated: boolean;
+	configErrors: string[];
+}
+
+/** Readable location for one offending import edge, when the report carries one. */
+export function offendingEdgeDetail(edge: RuleOffendingEdge): string {
+	const parts: string[] = [];
+	if (edge.path) parts.push(fileLineLabel(edge.path, edge.line));
+	else if (edge.line !== undefined) parts.push(`line ${edge.line}`);
+	if (edge.from_file) parts.push(`from ${edge.from_file}`);
+	if (edge.to_file) parts.push(`to ${edge.to_file}`);
+	return parts.join(' · ');
+}
+
+/** Honest rule-validation state across every repository bundle in the response. */
 export function projectRuleValidation(
 	architecture: NormalizedArchitecture | null | undefined,
 ): RuleValidationView {
@@ -368,9 +537,83 @@ export function projectRuleValidation(
 			status: 'unavailable',
 			title: 'Rule validation unavailable',
 			detail: 'The architecture response was not available, so no rule-validation state can be shown.',
+			passed: 0,
+			failed: 0,
+			notComputed: 0,
+			offendingTotal: 0,
+			truncated: false,
+			configErrors: [],
 		};
 	}
-	return { status: 'not_computed', title: RULE_VALIDATION_TITLE, detail: RULE_VALIDATION_NOTE };
+	let passed = 0;
+	let failed = 0;
+	let notComputed = 0;
+	let offendingTotal = 0;
+	let truncated = false;
+	let reportCount = 0;
+	const configErrors: string[] = [];
+	for (const entry of architecture.repos) {
+		const rules = entry.bundle.rules;
+		if (!rules) continue;
+		reportCount += 1;
+		const counts = ruleReportCounts(rules);
+		passed += counts.passed;
+		failed += counts.failed;
+		notComputed += counts.notComputed;
+		offendingTotal += rules.offending_total;
+		truncated = truncated || rules.truncated || rules.graph_truncated;
+		if (rules.config_error) configErrors.push(`${entry.repo}: ${rules.config_error}`);
+	}
+	const repoCount = architecture.repos.length;
+	if (reportCount === 0) {
+		return {
+			status: 'not_computed',
+			title: RULE_VALIDATION_TITLE,
+			detail:
+				repoCount === 0
+					? 'No repository architecture bundles were returned, so no rule-validation state can be shown.'
+					: RULE_VALIDATION_NOTE,
+			passed: 0,
+			failed: 0,
+			notComputed: 0,
+			offendingTotal: 0,
+			truncated: false,
+			configErrors: [],
+		};
+	}
+	const total = passed + failed + notComputed;
+	let title: string;
+	if (failed > 0) {
+		title = `Rule validation failed · ${failed} of ${total} rule${total === 1 ? '' : 's'} failed`;
+	} else if (notComputed > 0) {
+		title = `Rule validation incomplete · ${passed} passed, ${notComputed} not computed`;
+	} else if (total === 0) {
+		title = 'Rule validation computed · no rules configured';
+	} else {
+		title = `Rule validation passed · ${passed} rule${passed === 1 ? '' : 's'}`;
+	}
+	const parts = [
+		`${reportCount} of ${repoCount} repositor${repoCount === 1 ? 'y' : 'ies'} returned architecture rules results (${passed} pass, ${failed} fail, ${notComputed} not computed).`,
+	];
+	if (reportCount < repoCount) {
+		const missing = repoCount - reportCount;
+		parts.push(`${missing} repositor${missing === 1 ? 'y' : 'ies'} returned no rules report.`);
+	}
+	if (truncated) {
+		parts.push('Some rule offending-edge or graph results were truncated at the service caps.');
+	}
+	if (configErrors.length > 0) parts.push(`Configuration errors: ${configErrors.join('; ')}.`);
+	return {
+		status: 'computed',
+		title,
+		detail: parts.join(' '),
+		passed,
+		failed,
+		notComputed,
+		offendingTotal,
+		truncated,
+		configErrors,
+	};
 }
 
 /** Files-page link for an architecture artifact anchored at a repository-relative path. */

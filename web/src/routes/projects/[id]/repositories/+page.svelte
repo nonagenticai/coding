@@ -41,6 +41,7 @@
 	let mode = $state<AddMode>('upload');
 	let repoName = $state('');
 	let archiveFile = $state<File | null>(null);
+	let archiveInput = $state<HTMLInputElement | null>(null);
 	let archiveError = $state<string | null>(null);
 	let gitRepo = $state('');
 	let gitRef = $state('main');
@@ -158,6 +159,8 @@
 		if (ok) {
 			repoName = '';
 			archiveFile = null;
+			archiveError = null;
+			if (archiveInput) archiveInput.value = '';
 		}
 	}
 
@@ -391,6 +394,7 @@
 						class="input"
 						type="file"
 						accept=".tar.gz,.tgz,application/gzip"
+						bind:this={archiveInput}
 						onchange={onArchivePicked}
 						aria-describedby="repo-archive-hint"
 					/>

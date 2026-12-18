@@ -278,10 +278,8 @@ pub struct TaskRecord {
 #[allow(clippy::large_enum_variant)] // reason: one poll result carries the full task record.
 #[derive(Debug, Clone)]
 pub enum TaskPoll {
-    /// No row exists for this task id (yet or ever).
+    /// No row exists for this task id for this tenant (unknown or owned by another tenant).
     Unknown,
-    /// The task belongs to another tenant.
-    Foreign,
     /// The tenant's task row.
     Found(TaskRecord),
 }
@@ -289,7 +287,6 @@ pub enum TaskPoll {
 #[derive(sqlx::FromRow)]
 struct TaskRow {
     task_id: String,
-    tenant_id: String,
     workspace_id: Option<String>,
     status: String,
     result: Option<Value>,
@@ -301,7 +298,8 @@ struct TaskRow {
     expired: bool,
 }
 
-/// Poll one async scan task by id, reporting foreign/unknown/expired explicitly.
+/// Poll one async scan task by id, tenant-scoped in SQL. A task owned by another tenant and an
+/// unknown id both answer [`TaskPoll::Unknown`], so the id cannot act as an existence oracle.
 ///
 /// # Errors
 ///
@@ -310,7 +308,6 @@ pub async fn poll_task(pool: &PgPool, tenant: &str, task_id: &str) -> Result<Tas
     let row: Option<TaskRow> = sqlx::query_as(
         r#"
         SELECT task_id::text AS task_id,
-               tenant_id,
                workspace_id::text AS workspace_id,
                status,
                result,
@@ -321,9 +318,10 @@ pub async fn poll_task(pool: &PgPool, tenant: &str, task_id: &str) -> Result<Tas
                to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at,
                (expires_at <= now() OR status = 'expired') AS expired
         FROM security_scan_tasks
-        WHERE task_id = $1::uuid
+        WHERE task_id = $2::uuid AND tenant_id = $1
         "#,
     )
+    .bind(tenant)
     .bind(task_id)
     .fetch_optional(pool)
     .await
@@ -331,9 +329,6 @@ pub async fn poll_task(pool: &PgPool, tenant: &str, task_id: &str) -> Result<Tas
     let Some(row) = row else {
         return Ok(TaskPoll::Unknown);
     };
-    if row.tenant_id != tenant {
-        return Ok(TaskPoll::Foreign);
-    }
     Ok(TaskPoll::Found(TaskRecord {
         task_id: row.task_id,
         workspace_id: row.workspace_id,

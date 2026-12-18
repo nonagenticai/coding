@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ApiError } from '../../src/lib/api/errors';
 import type { ProjectRepo } from '../../src/lib/api/types';
 import {
+	HISTORY_REVISION_PAGE_LIMIT,
 	MAX_WORKSPACE_FILE_BYTES,
 	base64ToBytes,
 	buildApplyRequest,
@@ -42,6 +43,7 @@ import {
 	joinTextLines,
 	latestRevisionsAfter,
 	lineRangeSegment,
+	olderRevisionsAfter,
 	parseNonNegativeInt,
 	pathKind,
 	replaceLineRange,
@@ -708,10 +710,13 @@ describe('revision comparison, blob and directory op support', () => {
 
 	it('anchors the revision tail window and avoids a stale predecessor when truncated', () => {
 		expect(latestRevisionsAfter(450, 200)).toBe(250);
-		expect(latestRevisionsAfter(200, 200)).toBeUndefined();
+		// At the exact boundary the cursor must be 0 so currentRevision itself is included.
+		expect(latestRevisionsAfter(200, 200)).toBe(0);
+		expect(latestRevisionsAfter(199, 200)).toBeUndefined();
 		expect(latestRevisionsAfter(5, 200)).toBeUndefined();
 		expect(latestRevisionsAfter(null, 200)).toBeUndefined();
 		expect(latestRevisionsAfter(-1, 200)).toBeUndefined();
+		expect(latestRevisionsAfter(450, 0)).toBeUndefined();
 
 		const oldestSlice = Array.from({ length: 200 }, (_, index) => rev(index));
 		// Truncated list stops at r199 while the workspace is at r450: compare r449 -> r450, not r199 -> r450.
@@ -721,6 +726,17 @@ describe('revision comparison, blob and directory op support', () => {
 			from: 4,
 			to: 5,
 		});
+	});
+
+	it('computes older-page cursors for the ascending revision API', () => {
+		expect(HISTORY_REVISION_PAGE_LIMIT).toBe(50);
+		expect(olderRevisionsAfter(401, 50)).toBe(350);
+		expect(olderRevisionsAfter(51, 50)).toBe(0);
+		expect(olderRevisionsAfter(50, 50)).toBeUndefined();
+		expect(olderRevisionsAfter(30, 50)).toBeUndefined();
+		expect(olderRevisionsAfter(0, 50)).toBeUndefined();
+		expect(olderRevisionsAfter(-1, 50)).toBeUndefined();
+		expect(olderRevisionsAfter(100, 0)).toBeUndefined();
 	});
 
 	it('builds blob requests and validates path, offset and chunk length', () => {

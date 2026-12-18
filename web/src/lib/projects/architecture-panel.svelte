@@ -10,11 +10,14 @@
 		boundaryEdges,
 		componentLabel,
 		fileLineLabel,
+		offendingEdgeDetail,
 		projectRuleValidation,
+		ruleReportCounts,
 		type NormalizedArchitecture,
 	} from './architecture';
 
 	const MAX_ROWS = 100;
+	const MAX_RULE_DETAILS = 25;
 
 	let {
 		response,
@@ -31,10 +34,34 @@
 	} = $props();
 
 	const ruleValidation = $derived(projectRuleValidation(response));
-	const ruleCalloutKind = $derived<'gap' | 'info'>(ruleValidation.status === 'not_computed' ? 'gap' : 'info');
+	const ruleCalloutKind = $derived.by<'gap' | 'info' | 'err'>(() => {
+		if (ruleValidation.status !== 'computed') {
+			return ruleValidation.status === 'not_computed' ? 'gap' : 'info';
+		}
+		if (ruleValidation.failed > 0) return 'err';
+		if (
+			ruleValidation.notComputed > 0 ||
+			ruleValidation.truncated ||
+			ruleValidation.configErrors.length > 0
+		) {
+			return 'gap';
+		}
+		return 'info';
+	});
 
 	function fileHref(repoName: string, file: string): string | null {
 		return file ? architectureSourceHref(projectId, repos, repoName, file) : null;
+	}
+
+	function ruleStatusClass(status: string): 'ok' | 'err' | 'warn' {
+		if (status === 'pass') return 'ok';
+		if (status === 'fail') return 'err';
+		return 'warn';
+	}
+
+	function ruleStatusLabel(status: string): string {
+		if (status === 'pass' || status === 'fail' || status === 'not_computed') return status;
+		return status || 'not_computed';
 	}
 </script>
 
@@ -91,6 +118,116 @@
 							<span class="chip muted">entrypoints · {totals.entrypoints}</span>
 							<span class="chip work">dependency edges · {totals.dependencyEdges}</span>
 						</div>
+
+						{#if !bundle.rules && ruleValidation.status === 'computed'}
+							<Callout kind="gap" title="Rule validation not computed">
+								No architecture rules report was returned for this repository.
+							</Callout>
+						{/if}
+						{#if bundle.rules}
+							{@const rules = bundle.rules}
+							{@const counts = ruleReportCounts(rules)}
+							<section class="arch-section" data-testid={`architecture-rules-${entry.repo}`}>
+								<h3>Architecture rules · {rules.rules.length}</h3>
+								{#if rules.config_error}
+									<Callout kind="gap" title="Rule configuration error">{rules.config_error}</Callout>
+								{/if}
+								<div class="chips totals">
+									<span class="chip ok">passed · {counts.passed}</span>
+									<span class="chip err">failed · {counts.failed}</span>
+									<span class="chip warn">not computed · {counts.notComputed}</span>
+									<span class="chip muted">offending edges · {rules.offending_total}</span>
+									{#if rules.truncated || rules.graph_truncated}
+										<span class="chip warn">truncated</span>
+									{/if}
+								</div>
+								{#if rules.rules.length === 0}
+									<p class="empty">
+										{counts.failed + counts.passed + counts.notComputed === 0
+											? 'The rules report contains no rules (no architecture rules are configured).'
+											: 'The rules report returned counts without individual rule details.'}
+									</p>
+								{:else}
+									<div class="tbl-wrap">
+										<table class="tbl dense">
+											<thead>
+												<tr>
+													<th>Status</th>
+													<th>Rule</th>
+													<th>Kind</th>
+													<th>Unit</th>
+													<th class="r">Checked</th>
+													<th class="r">Offending</th>
+													<th>Details</th>
+												</tr>
+											</thead>
+											<tbody>
+												{#each rules.rules.slice(0, MAX_ROWS) as rule (rule.index)}
+													<tr>
+														<td>
+															<span class="chip {ruleStatusClass(rule.status)}">
+																{ruleStatusLabel(rule.status)}
+															</span>
+														</td>
+														<td class="mono">{rule.name}</td>
+														<td class="mono">{rule.kind || '—'}</td>
+														<td class="mono">{rule.unit || '—'}</td>
+														<td class="r">{rule.checked_edges.toLocaleString('en-GB')}</td>
+														<td class="r">{rule.offending_total.toLocaleString('en-GB')}</td>
+														<td>
+															{#if rule.reason}
+																<div class="rule-detail">Reason: {rule.reason}</div>
+															{/if}
+															{#if rule.violating_units.length > 0}
+																<div class="rule-detail mono">
+																	Units: {rule.violating_units.join(', ')}
+																</div>
+															{/if}
+															{#if rule.cycles.length > 0}
+																<ul class="rule-list">
+																	{#each rule.cycles as cycle, index (index)}
+																		<li class="mono">{cycle.join(' → ')}</li>
+																	{/each}
+																</ul>
+															{/if}
+															{#if rule.offending_edges.length > 0}
+																<ul class="rule-list">
+																	{#each rule.offending_edges.slice(0, MAX_RULE_DETAILS) as edge, index (index)}
+																		<li class="mono">
+																			{edge.from} → {edge.to}
+																			{#if offendingEdgeDetail(edge)}
+																				<span class="muted"> · {offendingEdgeDetail(edge)}</span>
+																			{/if}
+																		</li>
+																	{/each}
+																</ul>
+																{#if rule.offending_total > rule.offending_edges.length || rule.offending_edges.length > MAX_RULE_DETAILS}
+																	<p class="note">
+																		Showing {Math.min(rule.offending_edges.length, MAX_RULE_DETAILS)} of {rule.offending_total}
+																		offending edge{rule.offending_total === 1 ? '' : 's'}{rule.truncated
+																			? ' (truncated by the service)'
+																			: ''}.
+																	</p>
+																{/if}
+															{/if}
+															{#if !rule.reason && rule.violating_units.length === 0 && rule.cycles.length === 0 && rule.offending_edges.length === 0}
+																<span class="muted">—</span>
+															{/if}
+															{#if rule.truncated}
+																<span class="muted small"> (this rule's details were truncated)</span>
+															{/if}
+														</td>
+													</tr>
+												{/each}
+											</tbody>
+										</table>
+									</div>
+									{#if rules.rules.length > MAX_ROWS}
+										<p class="note">Showing {MAX_ROWS} of {rules.rules.length} rules.</p>
+									{/if}
+								{/if}
+							</section>
+						{/if}
 
 						<section class="arch-section">
 							<h3>Components · {bundle.components.length}</h3>
@@ -426,5 +563,18 @@
 	}
 	.empty {
 		margin: 0;
+	}
+	.rule-detail {
+		font-size: 12px;
+		overflow-wrap: anywhere;
+	}
+	.rule-list {
+		margin: 2px 0 0;
+		padding-left: 16px;
+		font-size: 12px;
+		overflow-wrap: anywhere;
+	}
+	.small {
+		font-size: 12px;
 	}
 </style>

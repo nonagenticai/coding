@@ -75,12 +75,14 @@ session. Licence-token paste login is gone.
 clients are not required to use Keycloak), the `coding-mcp` stdio adapter, the CLI `CODING_TOKEN`,
 CI `CODING_GATE_TOKEN`, Claude Code/claude-fleet skills and the git hooks.
 
-**Pages and task-first jobs UI.** Pages are `/login`, `/` (overview), `/jobs` (composer and job
-list), `/jobs/[id]` (status, event log, cancel, readable result) and `/access` (API base, MCP
-endpoint, licence-bearer curl and MCP client snippets; it states Keycloak sign-in is not the
-API/MCP credential). `/jobs` leads with task presets derived from `/api/capabilities`: **Find
-duplicate code** (`analyze`, families `["duplication"]`), **Full static analysis**, **Security &
-dependency scan**, **Run tests**, **Lint**, **Build**, **Check**, plus **Other job kind** for a
+**Pages and task-first jobs UI.** Pages are `/login`, `/` (redirects to `/projects`), `/projects`
+and `/projects/[id]/...` (repository-first overview, repositories, graph, insights, actions and
+files), `/jobs` (composer and job list), `/jobs/[id]` (status, event log, cancel, readable result)
+and `/access` (API base, MCP endpoint, licence-bearer curl and MCP client snippets; it states
+Keycloak sign-in is not the API/MCP credential). `/jobs` leads with task presets derived from
+`/api/capabilities`: **Find duplicate code** (`analyze`, families `["duplication"]`), **Full static
+analysis**, **Security & dependency scan**, **Run tests**, **Lint**, **Build**, **Check**, plus
+**Other job kind** for a
 raw capability-listed kind with analyze-family checkboxes and advanced options JSON. Sources are
 an archive upload (`.tar.gz`, gzip magic and size checked client-side, then `POST /api/sources`),
 browser folder packing (deterministic sorted tar, gzip, default exclusions `.git`, `node_modules`,

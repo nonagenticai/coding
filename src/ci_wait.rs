@@ -138,7 +138,7 @@ fn validate_repo(repo: &str) -> Result<(), JobError> {
     }
 }
 
-fn validate_spec(spec: &CiWaitSpec) -> Result<ValidatedSpec, JobError> {
+fn resolve_spec(spec: &CiWaitSpec) -> Result<ValidatedSpec, JobError> {
     validate_repo(&spec.repo)?;
     if spec.pr.is_some() == spec.commit.is_some() {
         return Err(invalid(
@@ -183,6 +183,15 @@ fn validate_spec(spec: &CiWaitSpec) -> Result<ValidatedSpec, JobError> {
         commit,
         timeout_seconds,
     })
+}
+
+/// Validate a `ci_wait` spec at submit time.
+///
+/// # Errors
+///
+/// The same `invalid_job_spec` errors the worker reports for a malformed `ci_wait` spec.
+pub fn validate_spec(spec: &CiWaitSpec) -> Result<(), JobError> {
+    resolve_spec(spec).map(|_| ())
 }
 
 /// Effective timeout: the CI-wait timeout capped so the job can report `timed_out` before its
@@ -506,7 +515,7 @@ pub async fn execute_with_allowlist_and_pacing(
         .ci_wait
         .clone()
         .ok_or_else(|| invalid("kind ci_wait requires input.ci_wait".to_owned()))?;
-    let spec = validate_spec(&raw_spec)?;
+    let spec = resolve_spec(&raw_spec)?;
     if !crate::allowlist::repo_allowed(allowlist, &spec.repo) {
         return Err(JobError {
             code: "source_repo_not_allowed".to_owned(),
@@ -737,7 +746,7 @@ mod tests {
     #[test]
     fn spec_validation_rejects_bad_shapes_and_accepts_pr_or_commit() {
         assert!(
-            validate_spec(&CiWaitSpec {
+            resolve_spec(&CiWaitSpec {
                 repo: "o/r".to_owned(),
                 pr: Some(7),
                 commit: None,
@@ -746,7 +755,7 @@ mod tests {
             .is_ok()
         );
         assert!(
-            validate_spec(&CiWaitSpec {
+            resolve_spec(&CiWaitSpec {
                 repo: "o/r".to_owned(),
                 pr: None,
                 commit: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
@@ -798,7 +807,7 @@ mod tests {
                 timeout_seconds: Some(MAX_CI_WAIT_TIMEOUT_SECONDS + 1),
             },
         ] {
-            assert!(validate_spec(&bad).is_err(), "{bad:?}");
+            assert!(resolve_spec(&bad).is_err(), "{bad:?}");
         }
     }
 
@@ -806,7 +815,7 @@ mod tests {
     fn effective_timeout_is_capped_by_job_deadline_and_distinct_fields() {
         assert_eq!(effective_timeout(600, 900), (600, false));
         assert_eq!(effective_timeout(1200, 900), (900, true));
-        let spec = validate_spec(&CiWaitSpec {
+        let spec = resolve_spec(&CiWaitSpec {
             repo: "o/r".to_owned(),
             pr: Some(1),
             commit: None,
@@ -833,7 +842,7 @@ mod tests {
 
     #[test]
     fn result_carries_check_names_and_conclusions() {
-        let spec = validate_spec(&CiWaitSpec {
+        let spec = resolve_spec(&CiWaitSpec {
             repo: "o/r".to_owned(),
             pr: None,
             commit: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),

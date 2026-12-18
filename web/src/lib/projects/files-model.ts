@@ -481,21 +481,47 @@ export interface RevisionPair {
 /** Page size and hard page cap when loading a workspace's revision history (oldest-first API). */
 export const REVISION_PAGE_LIMIT = 200;
 export const MAX_REVISION_LIST_PAGES = 10;
+/** Page size for the Files history revision table. */
+export const HISTORY_REVISION_PAGE_LIMIT = 50;
 
 /**
  * First `after` cursor for the tail window ending at `currentRevision`. The service lists
  * revisions ascending (strictly greater than `after`), so anchoring near the current revision
- * fetches the latest page directly instead of the oldest one.
+ * fetches the latest page directly instead of the oldest one. When `currentRevision` equals
+ * `limit`, the cursor is `0` (strictly greater than 0) so the current revision is included.
  */
 export function latestRevisionsAfter(
 	currentRevision: number | null,
 	limit = REVISION_PAGE_LIMIT,
 ): number | undefined {
-	if (currentRevision === null || !Number.isSafeInteger(currentRevision) || currentRevision < 0) {
+	if (
+		currentRevision === null ||
+		!Number.isSafeInteger(currentRevision) ||
+		currentRevision < 0 ||
+		!Number.isSafeInteger(limit) ||
+		limit <= 0
+	) {
 		return undefined;
 	}
-	if (currentRevision <= limit) return undefined;
+	if (currentRevision < limit) return undefined;
 	return currentRevision - limit;
+}
+
+/**
+ * `after` cursor for the page of revisions immediately older than `oldestRevision` (ascending
+ * API, strictly greater than `after`). Returns `undefined` when the base page should be
+ * requested (all revisions older than `oldestRevision` fit in one `limit`-sized page from 0).
+ *
+ * With contiguous revisions this fetches the `limit` revisions ending at `oldestRevision - 1`:
+ * e.g. `oldestRevision = 401`, `limit = 50` -> `after = 350` -> revisions 351..400. When
+ * `oldestRevision = 51` the cursor is 0 so revision 0 stays for the next page instead of being
+ * skipped.
+ */
+export function olderRevisionsAfter(oldestRevision: number, limit: number): number | undefined {
+	if (!Number.isSafeInteger(oldestRevision) || oldestRevision <= 0) return undefined;
+	if (!Number.isSafeInteger(limit) || limit <= 0) return undefined;
+	if (oldestRevision <= limit) return undefined;
+	return oldestRevision - limit - 1;
 }
 
 /**

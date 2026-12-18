@@ -1,15 +1,16 @@
 //! Catalog entries for security scanning and dependency routes.
 //!
-//! The three scan-check entries submit `POST /api/jobs` with a `scan` kind. Every security,
-//! validation, report and dependency HTTP route additionally has one `Route` entry whose fields
-//! mirror the route's typed request struct and whose builder serializes that real struct.
+//! The single `scan.run` entry submits `POST /api/jobs` with a `scan` kind; a scan job always
+//! runs every check and reports degraded checks individually. Every security, validation, report
+//! and dependency HTTP route additionally has one `Route` entry whose fields mirror the route's
+//! typed request struct and whose builder serializes that real struct.
 
 use serde_json::{Map, Value, json};
 
 use crate::action_catalog::build::{self, ActionError, ActionRequest};
 use crate::action_catalog::{
     ActionBinding, ActionBuilder, ActionEntry, ActionGroup, Endpoint, ExecutionTarget,
-    FieldDescriptor, FieldKind, ScanCheck,
+    FieldDescriptor, FieldKind,
 };
 use crate::domain::JobKind;
 use crate::routes::security::engine::rules::{self, Severity};
@@ -110,14 +111,16 @@ fn build_scan_job(values: &Map<String, Value>) -> Result<ActionRequest, ActionEr
     build::job_request(JobKind::Scan, values, |_| Ok(()))
 }
 
-fn entry(check: ScanCheck, title: &str, description: &str) -> ActionEntry {
+fn scan_run_entry() -> ActionEntry {
     ActionEntry::new(
-        format!("scan.{}", check.as_str()),
+        "scan.run",
         ActionGroup::Security,
-        title,
-        description,
+        "Security scan",
+        "Runs every security scan check over the source tree (secrets, vulnerable dependencies \
+         and infrastructure-as-code misconfiguration); matched secrets are redacted and checks \
+         whose engine is unavailable are reported degraded per check, never clean.",
         ExecutionTarget::Job,
-        ActionBinding::Scan(check),
+        ActionBinding::Job(JobKind::Scan),
         JOB_ENDPOINT,
         build_scan_job,
     )
@@ -488,30 +491,12 @@ fn quick_fields() -> Vec<FieldDescriptor> {
     vec![workspace_required_field(), max_files_field()]
 }
 
-/// One entry per published scan check, plus one `Route` entry per security/dependency HTTP route.
+/// One `scan.run` entry for the whole scan job, plus one `Route` entry per security/dependency
+/// HTTP route.
 #[allow(clippy::too_many_lines)] // reason: one catalog entry per security/dependency route.
 #[must_use]
 pub fn entries() -> Vec<ActionEntry> {
-    let mut entries = vec![
-        entry(
-            ScanCheck::Secret,
-            "Secret scan",
-            "Scans the tree for committed secrets with Betterleaks; matched secrets are redacted. \
-             A scan job runs every check (secret, dependencies, iac) and reports degraded checks.",
-        ),
-        entry(
-            ScanCheck::Dependencies,
-            "Vulnerable dependencies scan",
-            "Scans lockfiles and manifests for vulnerable dependencies with cargo-audit, \
-             pip-audit or trivy fs. A scan job runs every check and reports degraded checks.",
-        ),
-        entry(
-            ScanCheck::Iac,
-            "Infrastructure-as-code scan",
-            "Scans infrastructure-as-code files for misconfiguration with trivy config when \
-             markers are present. A scan job runs every check and reports degraded checks.",
-        ),
-    ];
+    let mut entries = vec![scan_run_entry()];
     entries.extend([
         route_entry(
             "security.patterns",
@@ -650,11 +635,7 @@ pub fn entries() -> Vec<ActionEntry> {
 /// Human-readable check list shared with UI descriptions.
 #[must_use]
 pub fn check_names() -> Vec<&'static str> {
-    vec![
-        ScanCheck::Secret.as_str(),
-        ScanCheck::Dependencies.as_str(),
-        ScanCheck::Iac.as_str(),
-    ]
+    vec!["secret", "dependencies", "iac"]
 }
 
 /// Field helper for check-name lists (future per-check selection).

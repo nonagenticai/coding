@@ -324,7 +324,7 @@ function payloadErrors(entry: ActionEntry, fields: Record<string, unknown>): str
 
 describe('every catalog entry builds a valid typed field payload', () => {
 	it('accepts the required fields plus defaults and conforms to every descriptor', () => {
-		expect(actions).toHaveLength(241);
+		expect(actions).toHaveLength(239);
 		for (const entry of actions) {
 			const state = requiredSampleState(entry);
 			const built = buildActionFields(entry, state);

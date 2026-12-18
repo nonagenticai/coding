@@ -400,13 +400,16 @@ fn build_validation_snippet(values: &Map<String, Value>) -> Result<ActionRequest
 }
 
 fn build_validation_snippets(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let raw = build::required_string(values, "snippets")?;
     let snippets: Vec<crate::routes::validation::SnippetItemRequest> =
-        match build::string(values, "snippets") {
-            Some(raw) => serde_json::from_str(&raw).map_err(|error| {
-                ActionError::field("snippets", format!("invalid JSON: {error}"))
-            })?,
-            None => Vec::new(),
-        };
+        serde_json::from_str(&raw)
+            .map_err(|error| ActionError::field("snippets", format!("invalid JSON: {error}")))?;
+    if snippets.is_empty() {
+        return Err(ActionError::field(
+            "snippets",
+            "must name at least one snippet",
+        ));
+    }
     Ok(ActionRequest {
         method: "POST",
         path: "/api/validation/snippets",
@@ -612,11 +615,18 @@ pub fn entries() -> Vec<ActionEntry> {
             "Batch snippet validation",
             "Validate up to 32 snippets in one request (512 KiB combined), returning per-snippet parse status.",
             "/api/validation/snippets",
-            vec![FieldDescriptor::text(
-                "snippets",
-                "Snippets JSON",
-                "JSON array of {name?, language, code} objects.",
-            )],
+            vec![
+                FieldDescriptor::text(
+                    "snippets",
+                    "Snippets JSON",
+                    "JSON array of {name?, language, code} objects (at least one).",
+                )
+                .required()
+                .limits(FieldLimits {
+                    min_items: Some(1),
+                    ..FieldLimits::default()
+                }),
+            ],
             build_validation_snippets,
         ),
         route_entry(

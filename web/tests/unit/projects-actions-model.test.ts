@@ -11,10 +11,12 @@ import {
 	type FieldDescriptor,
 } from '../../src/lib/actions/catalog';
 import {
+	allowedSourceModes,
 	buildActionFields,
 	initialFormState,
 	initialSourceState,
 	projectGitRepos,
+	sourceModeChoices,
 	sourceStateToValue,
 	validateEditOps,
 	validateNamedSources,
@@ -139,7 +141,7 @@ describe('action catalogue parsing, grouping and filtering', () => {
 				],
 			},
 			{
-				id: 'scan.secret',
+				id: 'scan.run',
 				group: 'security',
 				title: 'Secret scan',
 				description: 'Scans for secrets.',
@@ -208,7 +210,7 @@ describe('action catalogue parsing, grouping and filtering', () => {
 		]);
 		expect(groups.flatMap((group) => group.actions.map((entry) => entry.id))).toEqual([
 			'job.test',
-			'scan.secret',
+			'scan.run',
 			'github.pr_comment',
 			'workspace.apply',
 			'annotations.list',
@@ -223,7 +225,7 @@ describe('action catalogue parsing, grouping and filtering', () => {
 
 	it('filters by all search terms and by target', () => {
 		const actions = parseActionCatalog(raw)?.actions ?? [];
-		expect(filterActions(actions, 'secret').map((entry) => entry.id)).toEqual(['scan.secret']);
+		expect(filterActions(actions, 'secret').map((entry) => entry.id)).toEqual(['scan.run']);
 		expect(filterActions(actions, 'comment repo').map((entry) => entry.id)).toEqual(['github.pr_comment']);
 		expect(filterActions(actions, 'workspace').map((entry) => entry.id)).toEqual(['workspace.apply']);
 		expect(filterActions(actions, '').length).toBe(5);
@@ -305,7 +307,7 @@ describe('action form defaults from descriptors and project repositories', () =>
 		expect(projectGitRepos(repos)).toEqual(['nonagenticai/coding', 'acme/tool']);
 	});
 
-	it('leaves optional sources omitted when there are no project workspaces', () => {
+	it('leaves optional sources omitted even when project workspaces exist', () => {
 		const entry = action({
 			fields: [field({ name: 'source', title: 'Source', kind: 'source', required: false })],
 		});
@@ -314,9 +316,91 @@ describe('action form defaults from descriptors and project repositories', () =>
 		const built = buildActionFields(entry, state);
 		expect(built.valid).toBe(true);
 		expect(built.fields).toEqual({});
-		expect(initialSourceState(entry.fields[0]!, repos)).toMatchObject({
-			mode: 'workspace',
-			workspaceId: 'ws-1',
+		expect(initialSourceState(entry.fields[0]!, repos)).toMatchObject({ mode: 'none' });
+	});
+
+	it('omits the optional image_scan source so image and source are never sent together', () => {
+		const entry = action({
+			id: 'job.image_scan',
+			fields: [
+				field({ name: 'source', title: 'Source', kind: 'source', required: false }),
+				field({ name: 'image', title: 'Image', kind: 'string' }),
+				field({
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					kind: 'integer',
+					default: 900,
+				}),
+			],
+		});
+		const state = initialFormState(entry, repos);
+		expect(state.source).toMatchObject({ mode: 'none' });
+		state.image = 'ghcr.io/acme/app:1.2.3';
+		const built = buildActionFields(entry, state);
+		expect(built.valid).toBe(true);
+		expect(built.fields).toEqual({
+			image: 'ghcr.io/acme/app:1.2.3',
+			timeout_seconds: 900,
+		});
+		expect(built.fields).not.toHaveProperty('source');
+	});
+
+	it('restricts workspace.create to upload/git sources and allows omitting the source', () => {
+		const entry = action({
+			id: 'workspace.create',
+			target: 'workspace',
+			endpoint: { method: 'POST', path: '/api/workspaces' },
+			fields: [field({ name: 'source', title: 'Source', kind: 'source', required: false })],
+		});
+		const sourceField = entry.fields[0]!;
+		expect(allowedSourceModes('workspace.create', sourceField)).toEqual(['upload', 'git']);
+		expect(sourceModeChoices('workspace.create', sourceField)).toEqual(['none', 'upload', 'git']);
+		expect(allowedSourceModes('job.test', sourceField)).toEqual(['workspace', 'upload', 'git', 'inline']);
+		expect(
+			allowedSourceModes(
+				undefined,
+				field({
+					name: 'source',
+					title: 'Source',
+					kind: 'source',
+					description: "Where the new workspace's tree comes from: an upload or a GitHub source.",
+				}),
+			),
+		).toEqual(['upload', 'git']);
+
+		const state = initialFormState(entry, repos);
+		expect(state.source).toMatchObject({ mode: 'none' });
+		const empty = buildActionFields(entry, state);
+		expect(empty.valid).toBe(true);
+		expect(empty.fields).toEqual({});
+
+		const workspace = buildActionFields(entry, {
+			source: sourceState({ mode: 'workspace', workspaceId: 'ws-1' }),
+		});
+		expect(workspace.valid).toBe(false);
+		expect(workspace.errors.source).toContain('workspace source is not accepted');
+
+		const inline = buildActionFields(entry, {
+			source: sourceState({
+				mode: 'inline',
+				inlineFiles: [{ path: 'a.txt', text: 'hello' }],
+			}),
+		});
+		expect(inline.valid).toBe(false);
+		expect(inline.errors.source).toContain('inline source is not accepted');
+
+		const upload = buildActionFields(entry, {
+			source: sourceState({ mode: 'upload', uploadId: 'up-1' }),
+		});
+		expect(upload.valid).toBe(true);
+		expect(upload.fields).toEqual({ source: { kind: 'upload', id: 'up-1' } });
+
+		const git = buildActionFields(entry, {
+			source: sourceState({ mode: 'git', gitUrl: 'acme/app', gitRef: 'main' }),
+		});
+		expect(git.valid).toBe(true);
+		expect(git.fields).toEqual({
+			source: { kind: 'git', url: 'https://github.com/acme/app', ref: 'main' },
 		});
 	});
 

@@ -302,7 +302,7 @@ describe('ArchitecturePanel and project pages', () => {
 		});
 		const text = document.body.textContent ?? '';
 		expect(text).toContain('Rule validation not computed');
-		expect(text).toContain('does not include boundary-rule validation results');
+		expect(text).toContain('No architecture rules report');
 		expect(text).toContain('crates/svc');
 		expect(text).toContain('/api/items');
 		expect(text).toContain('GET');
@@ -314,6 +314,100 @@ describe('ArchitecturePanel and project pages', () => {
 		expect(links[0]?.getAttribute('href')).toBe(
 			'/projects/p-1/files?path=crates%2Fsvc%2Fsrc%2Froutes.rs&workspace=ws-api',
 		);
+	});
+
+	it('renders computed pass/fail/not_computed rule outcomes with offending details', () => {
+		const withRules: NormalizedArchitecture = {
+			schema: 'coding.project_architecture/1',
+			repos: [
+				{
+					repo: 'api',
+					bundle: {
+						...architectureBundle,
+						rules: {
+							schema: 'coding.architecture_rules/1',
+							method: 'import-edge evaluation',
+							graph_digest: 'graphdigest',
+							graph_truncated: false,
+							rules: [
+								{
+									index: 0,
+									name: 'no-b-to-a',
+									kind: 'no_import',
+									status: 'fail',
+									unit: 'module',
+									checked_edges: 9,
+									offending_total: 1,
+									offending_edges: [
+										{
+											from: 'b',
+											to: 'a',
+											path: 'b/src/b.rs',
+											line: 3,
+										},
+									],
+									violating_units: ['b'],
+									cycles: [],
+									truncated: false,
+								},
+								{
+									index: 1,
+									name: 'layers',
+									kind: 'layers',
+									status: 'pass',
+									unit: 'module',
+									checked_edges: 9,
+									offending_total: 0,
+									offending_edges: [],
+									violating_units: [],
+									cycles: [],
+									truncated: false,
+								},
+								{
+									index: 2,
+									name: 'no-cycles',
+									kind: 'no_cycles',
+									status: 'not_computed',
+									reason: 'no applicable import edges',
+									unit: 'module',
+									checked_edges: 0,
+									offending_total: 0,
+									offending_edges: [],
+									violating_units: [],
+									cycles: [],
+									truncated: false,
+								},
+							],
+							passed: 1,
+							failed: 1,
+							not_computed: 1,
+							offending_total: 1,
+							truncated: false,
+							digest: 'rulesdigest',
+						},
+					},
+				},
+			],
+			errors: [],
+		};
+		render(ArchitecturePanel, {
+			response: withRules,
+			error: null,
+			projectId: 'p-1',
+			repos: project.repos ?? [],
+		});
+		const text = document.body.textContent ?? '';
+		expect(screen.getByTestId('architecture-rules-api')).toBeTruthy();
+		expect(text).toContain('Rule validation failed');
+		expect(text).not.toContain('Rule validation not computed');
+		expect(text).toContain('no-b-to-a');
+		expect(text).toContain('layers');
+		expect(text).toContain('no-cycles');
+		expect(text).toContain('not computed');
+		expect(text).toContain('b → a');
+		expect(text).toContain('b/src/b.rs:3');
+		expect(text).toContain('no applicable import edges');
+		expect(text).toContain('Units: b');
 	});
 
 	it('switches the graph page between graph and architecture tabs', async () => {

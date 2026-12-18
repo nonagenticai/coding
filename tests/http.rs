@@ -2219,12 +2219,42 @@ async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
 // Action catalog and typed request builder (no database: lazy pool)
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[allow(clippy::similar_names)] // reason: repeated built request values in one scenario.
 #[tokio::test]
-async fn actions_catalog_lists_capabilities_and_builder_returns_typed_requests() {
+async fn actions_routes_require_a_tenant_header() {
     let response = app(state())
         .oneshot(
             Request::get("/api/actions")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(response).await["error"]["code"], "unauthorized");
+
+    let response = app(state())
+        .oneshot(
+            Request::post("/api/actions/build")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"action_id": "job.test", "fields": {}}).to_string(),
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(response).await["error"]["code"], "unauthorized");
+}
+
+#[allow(clippy::similar_names)] // reason: repeated built request values in one scenario.
+#[tokio::test]
+async fn actions_catalog_lists_capabilities_and_builder_returns_typed_requests() {
+    const TENANT: &str = "actions-test";
+    let response = app(state())
+        .oneshot(
+            Request::get("/api/actions")
+                .header("x-tenant-id", TENANT)
                 .body(Body::empty())
                 .expect("request"),
         )
@@ -2257,6 +2287,7 @@ async fn actions_catalog_lists_capabilities_and_builder_returns_typed_requests()
     let build = |action_id: &str, fields: serde_json::Value| {
         Request::post("/api/actions/build")
             .header("content-type", "application/json")
+            .header("x-tenant-id", TENANT)
             .body(Body::from(
                 serde_json::json!({"action_id": action_id, "fields": fields}).to_string(),
             ))

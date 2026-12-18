@@ -10,6 +10,7 @@
 		emptySourceState,
 		isSourceFormState,
 		projectGitRepos,
+		sourceModeChoices,
 		workspaceChoiceLabel,
 		type FieldState,
 		type InlineFileDraft,
@@ -23,11 +24,22 @@
 		error?: string | null;
 		idPrefix: string;
 		repos: ProjectRepo[];
+		/** Owning action id, used to restrict source kinds to those its builder accepts. */
+		actionId?: string;
 		workspaceHint?: string | null;
 		onchange: (value: FieldState) => void;
 	}
 
-	let { field, value, error = null, idPrefix, repos, workspaceHint = null, onchange }: Props = $props();
+	let {
+		field,
+		value,
+		error = null,
+		idPrefix,
+		repos,
+		actionId,
+		workspaceHint = null,
+		onchange,
+	}: Props = $props();
 
 	const fieldId = $derived(`${idPrefix}-${field.name}`);
 	const label = $derived(field.title || field.name);
@@ -45,10 +57,9 @@
 	const source = $derived<SourceFormState>(
 		isSourceFormState(value) ? value : emptySourceState(field.required ? 'workspace' : 'none'),
 	);
-	const sourceModes = $derived<SourceMode[]>(
-		field.required
-			? ['workspace', 'upload', 'git', 'inline']
-			: ['none', 'workspace', 'upload', 'git', 'inline'],
+	const sourceModes = $derived<SourceMode[]>(sourceModeChoices(actionId, field));
+	const activeSourceMode = $derived<SourceMode>(
+		sourceModes.includes(source.mode) ? source.mode : (sourceModes[0] ?? 'none'),
 	);
 	const sourceModeLabels: Record<SourceMode, string> = {
 		none: 'No source (omit)',
@@ -172,7 +183,7 @@
 			<select
 				id={`${fieldId}-mode`}
 				class="input"
-				value={source.mode}
+				value={activeSourceMode}
 				aria-describedby={describedBy}
 				onchange={setSourceMode}
 			>
@@ -181,9 +192,9 @@
 				{/each}
 			</select>
 
-			{#if source.mode === 'none'}
+			{#if activeSourceMode === 'none'}
 				<p class="muted hint">No source is sent for this optional field.</p>
-			{:else if source.mode === 'workspace'}
+			{:else if activeSourceMode === 'workspace'}
 				{#if repos.length > 0}
 					<div class="sub-field">
 						<label for={`${fieldId}-workspace-select`}>Project workspace</label>
@@ -212,7 +223,7 @@
 						oninput={(event) => patchSource({ workspaceId: (event.currentTarget as HTMLInputElement).value })}
 					/>
 				</div>
-			{:else if source.mode === 'upload'}
+			{:else if activeSourceMode === 'upload'}
 				<div class="sub-field">
 					<label for={`${fieldId}-upload-id`}>Upload id</label>
 					<input
@@ -225,7 +236,7 @@
 					/>
 				</div>
 				<p class="muted hint">Uploads are created from the Repositories page; paste the source id here.</p>
-			{:else if source.mode === 'git'}
+			{:else if activeSourceMode === 'git'}
 				<div class="form-grid">
 					<div class="sub-field">
 						<label for={`${fieldId}-git-url`}>Repository URL or owner/repo</label>
@@ -250,7 +261,7 @@
 						/>
 					</div>
 				</div>
-			{:else if source.mode === 'inline'}
+			{:else if activeSourceMode === 'inline'}
 				<div class="inline-files">
 					{#each source.inlineFiles as file, index (index)}
 						<div class="inline-file">
