@@ -969,6 +969,145 @@ describe('result views', () => {
 		expect(report.items[0]!.min_pairwise_similarity_bp).toBe(9500);
 	});
 
+	it('normalises contract /6 reports: mode, discovery stages, budget/cursor, delivery and scoped truncation', () => {
+		const report = normalizeDuplicationReport({
+			engine: { name: 'coding-duplication', version: '6.0.0', contract: 'coding.duplication/6' },
+			mode: 'exhaustive',
+			files: 30,
+			loc: 3000,
+			clusters: 5,
+			duplicated_lines: 300,
+			ratio_bp: 1000,
+			discovery: {
+				complete: false,
+				budget_exhausted: true,
+				cursor: 'pair-cursor-2500',
+				enumeration: {
+					complete: true,
+					units_total: 10_000,
+					units_eligible: 9_000,
+					units_represented: 8_990,
+					units_unrepresentable: 10,
+				},
+				representation: {
+					complete: true,
+					units_with_complete_shingles: 8_990,
+					shingles_total: 500_000,
+				},
+				candidates: { complete: true, candidate_pairs: 2_500 },
+				verification: { complete: false, pairs_verified: 1_000, pairs_remaining: 1_500 },
+				clustering: { complete: false, clusters_derived: 5 },
+			},
+			delivery: {
+				clusters_retained: 5,
+				clusters_omitted: 20,
+				items_returned: 2,
+				items_omitted: 3,
+				complete: false,
+			},
+			sampling: { exhaustive: false, seeds_total: 9_000, seeds_attempted: 8_990, seeds_unattempted: 10 },
+			truncation_reasons: ['budget_exhausted', 'delivery_item_cap'],
+			truncation_details: [
+				{ reason: 'budget_exhausted', scope: 'DISCOVERY', cap: 1_000, retained: 1_000, omitted: 1_500 },
+				{ reason: 'delivery_item_cap', scope: 'delivery', cap: 2, retained: 2, omitted: 3 },
+			],
+			gate: {
+				metric: 'duplicated-lines-union/v1',
+				kinds: ['exact', 'normalized'],
+				threshold_bp: 1000,
+				value_bp: 900,
+				verdict: 'indeterminate',
+				indeterminate_reason: 'discovery_incomplete',
+				comparable_to_jscpd: false,
+				enforced: false,
+			},
+			items: [],
+		});
+		expect(report.legacy).toBe(false);
+		expect(report.mode).toBe('exhaustive');
+		expect(report.discovery).toEqual({
+			complete: false,
+			budget_exhausted: true,
+			cursor: 'pair-cursor-2500',
+			enumeration: {
+				complete: true,
+				units_total: 10_000,
+				units_eligible: 9_000,
+				units_represented: 8_990,
+				units_unrepresentable: 10,
+			},
+			representation: {
+				complete: true,
+				units_with_complete_shingles: 8_990,
+				shingles_total: 500_000,
+			},
+			candidates: { complete: true, candidate_pairs: 2_500 },
+			verification: { complete: false, pairs_verified: 1_000, pairs_remaining: 1_500 },
+			clustering: { complete: false, clusters_derived: 5 },
+		});
+		expect(report.delivery).toEqual({
+			clusters_retained: 5,
+			clusters_omitted: 20,
+			items_returned: 2,
+			items_omitted: 3,
+			complete: false,
+		});
+		// Nested delivery retention fills the legacy top-level summary fields when absent.
+		expect(report).toMatchObject({
+			clusters_retained: 5,
+			clusters_omitted: 20,
+			items_returned: 2,
+			items_omitted: 3,
+		});
+		expect(report.truncation_details[0]).toMatchObject({
+			reason: 'budget_exhausted',
+			scope: 'discovery',
+		});
+		expect(report.truncation_details[0]!.fields.map((field) => field.key)).toEqual([
+			'cap',
+			'retained',
+			'omitted',
+		]);
+		expect(report.truncation_details[1]).toMatchObject({
+			reason: 'delivery_item_cap',
+			scope: 'delivery',
+		});
+		expect(report.sampling).toMatchObject({
+			exhaustive: false,
+			seeds_total: 9_000,
+			seeds_attempted: 8_990,
+			seeds_unattempted: 10,
+		});
+
+		const bounded = normalizeDuplicationReport({
+			engine: { name: 'coding-duplication', version: '6.0.0', contract: 'coding.duplication/6' },
+			mode: 'bounded',
+			discovery: { complete: true, budget_exhausted: false, cursor: null },
+			delivery: {
+				clusters_retained: 2,
+				clusters_omitted: 0,
+				items_returned: 2,
+				items_omitted: 0,
+				complete: true,
+			},
+		});
+		expect(bounded.legacy).toBe(false);
+		expect(bounded.mode).toBe('bounded');
+		expect(bounded.discovery?.complete).toBe(true);
+		expect(bounded.discovery?.cursor).toBeNull();
+		expect(bounded.discovery?.enumeration.units_total).toBeNull();
+		expect(bounded.delivery?.complete).toBe(true);
+
+		// `/5` payloads keep having no `/6` discovery/delivery objects.
+		const v5 = normalizeDuplicationReport({
+			engine: { name: 'coding-duplication', version: '5.0.0', contract: 'coding.duplication/5' },
+			items: [],
+		});
+		expect(v5.discovery).toBeNull();
+		expect(v5.delivery).toBeNull();
+		expect(v5.mode).toBeNull();
+	});
+
 	it('degrades gracefully on legacy /4 duplication reports', () => {
 		const legacy = normalizeDuplicationReport({
 			files: 12,
