@@ -88,6 +88,7 @@ const REPO_SQL: &str = r"
     FROM project_repos pr
     JOIN workspaces w ON w.id = pr.workspace_id AND w.tenant_id = pr.tenant_id
     WHERE pr.project_id = $2::uuid
+      AND pr.tenant_id = $1
     ORDER BY pr.position ASC, pr.name ASC
 ";
 
@@ -126,7 +127,7 @@ pub async fn create(pool: &PgPool, tenant: &str, name: &str) -> Result<ProjectMe
     let name = validate_name(name)?;
     let row: ProjectRow = sqlx::query_as(
         r#"
-        INSERT INTO projects (tenant_id, name) VALUES ($1, $2)
+        INSERT INTO projects AS p (tenant_id, name) VALUES ($1, $2)
         RETURNING p.id::text AS id, p.name,
                   to_char(p.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
                   to_char(p.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at

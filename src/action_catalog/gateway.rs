@@ -24,6 +24,8 @@ const GATEWAY_ENDPOINT: Endpoint = Endpoint {
 };
 
 const STATES: &[&str] = &["open", "closed", "all"];
+/// `issues_update`, `issues_milestones_create` and `pulls_update` reject `state: "all"`.
+const WRITE_STATES: &[&str] = &["open", "closed"];
 const REVIEW_EVENTS: &[&str] = &["approve", "request_changes", "comment"];
 const MERGE_METHODS: &[&str] = &["merge", "squash", "rebase"];
 
@@ -156,6 +158,10 @@ fn commit_message() -> FieldDescriptor {
 
 fn state() -> FieldDescriptor {
     FieldDescriptor::choice("state", "State", "State filter or new state.", STATES)
+}
+
+fn write_state() -> FieldDescriptor {
+    FieldDescriptor::choice("state", "State", "State filter or new state.", WRITE_STATES)
 }
 
 fn labels() -> FieldDescriptor {
@@ -386,7 +392,7 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             issue_number().required(),
             title(),
             body(),
-            state(),
+            write_state(),
             labels(),
             assignees(),
             milestone_number(),
@@ -412,7 +418,7 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
         GithubOp::IssuesMilestonesCreate => vec![
             repo().required(),
             title().required(),
-            state(),
+            write_state(),
             description(),
             due_on(),
         ],
@@ -463,7 +469,7 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             pull_number().required(),
             title(),
             body(),
-            state(),
+            write_state(),
             base(),
         ],
         GithubOp::PullsReview => vec![

@@ -677,8 +677,10 @@ async fn load_run_detail(
 ///
 /// # Errors
 ///
-/// `AppError::BadRequest` for an invalid workspace, job id, case, status or count,
-/// `workspace_not_found` / `AppError::NotFound` for a missing target and `AppError::Database`.
+/// `AppError::BadRequest` for an invalid workspace, job id, job workspace mismatch, case,
+/// status or count, `workspace_not_found` / `AppError::NotFound` for a missing target,
+/// `AppError::Conflict` (409) when a run is already recorded for the job, and
+/// `AppError::Database`.
 #[allow(clippy::too_many_lines)] // reason: one linear validation then transaction over cases.
 pub(crate) async fn record_run(
     pool: &PgPool,
@@ -694,7 +696,15 @@ pub(crate) async fn record_run(
     if let Some(job_id) = &req.job_id {
         crate::domain::validate_uuid(job_id, "job_id")
             .map_err(|error| AppError::BadRequest(error.message))?;
-        let _ = store::get_job(pool, tenant, job_id).await?;
+        let job = store::get_job(pool, tenant, job_id).await?;
+        let request_workspace = req.workspace_id.to_ascii_lowercase();
+        if job.workspace_id.as_deref() != Some(request_workspace.as_str()) {
+            return Err(AppError::BadRequest(format!(
+                "job {job_id} belongs to workspace {}, not {}",
+                job.workspace_id.as_deref().unwrap_or("(none)"),
+                req.workspace_id
+            )));
+        }
     }
     if let Some(duration) = req.duration_ms
         && !(0..=604_800_000).contains(&duration)
@@ -782,7 +792,7 @@ pub(crate) async fn record_run(
     };
     let total = cases.len();
     let mut tx = pool.begin().await?;
-    let run_id: String = sqlx::query_scalar(
+    let inserted = sqlx::query_scalar::<_, String>(
         r"
         INSERT INTO test_runs
             (tenant_id, workspace_id, job_id, source, label, status, total, passed, failed,
@@ -804,7 +814,21 @@ pub(crate) async fn record_run(
     .bind(req.coverage_percent)
     .bind(json!({"recorded": true}))
     .fetch_one(&mut *tx)
-    .await?;
+    .await;
+    let run_id = match inserted {
+        Ok(run_id) => run_id,
+        Err(error) => {
+            if let sqlx::Error::Database(db) = &error
+                && db.code().as_deref() == Some("23505")
+            {
+                return Err(AppError::Conflict(format!(
+                    "a test run is already recorded for job {}",
+                    req.job_id.as_deref().unwrap_or_default()
+                )));
+            }
+            return Err(AppError::Database(error));
+        }
+    };
     for (name, case_status, duration_ms, message) in &cases {
         sqlx::query(
             "INSERT INTO test_cases (run_id, tenant_id, workspace_id, name, status, duration_ms, message) VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, $7)",

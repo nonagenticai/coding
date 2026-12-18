@@ -3191,18 +3191,19 @@ impl JobInput {
             }
             return Ok(());
         }
-        if self.ci_wait.is_none() {
+        let Some(spec) = &self.ci_wait else {
             return Err(InputError::new(
                 "kind ci_wait requires input.ci_wait {repo, pr? or commit?}: there is nothing to \
                  watch without it",
             ));
-        }
+        };
         if self.source.is_some() || !self.sources.is_empty() {
             return Err(InputError::new(
                 "kind ci_wait polls GitHub without code: input.source and input.sources must be \
                  omitted",
             ));
         }
+        crate::ci_wait::validate_spec(spec).map_err(|error| InputError::new(error.message))?;
         Ok(())
     }
 
@@ -3217,12 +3218,24 @@ impl JobInput {
             }
             return Ok(());
         }
-        if self.hunt.is_none() {
+        let Some(spec) = &self.hunt else {
             return Err(InputError::new(
                 "kind hunt requires input.hunt {profile?, include?, exclude?}: there is nothing \
                  to hunt without it",
             ));
+        };
+        if !self.sources.is_empty() {
+            return Err(InputError::new(
+                "kind hunt runs against one source: input.sources is not supported; send \
+                 input.source",
+            ));
         }
+        if self.source.is_none() {
+            return Err(InputError::new(
+                "kind hunt requires input.source: a tree to hunt",
+            ));
+        }
+        crate::hunt::validate_spec(spec).map_err(InputError::new)?;
         Ok(())
     }
 

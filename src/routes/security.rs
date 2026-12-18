@@ -1314,12 +1314,13 @@ pub async fn security_scan_async(
     ))
 }
 
-/// Poll an async scan task by id. Tenant-scoped; another tenant's task is `404 task_not_found`.
+/// Poll an async scan task by id. Tenant-scoped in SQL: an unknown id and another tenant's task
+/// both answer `404 task_not_found`, so the id is not an existence oracle.
 ///
 /// # Errors
 ///
-/// `400 invalid_request` for a malformed task id, `404 task_not_found` for another tenant's task,
-/// and `AppError::Unavailable` when the stored result JSON is unreadable.
+/// `400 invalid_request` for a malformed task id, `404 task_not_found` for a missing or foreign
+/// task, and `AppError::Unavailable` when the stored result JSON is unreadable.
 #[utoipa::path(
     post,
     path = "/api/security/scan/results",
@@ -1346,23 +1347,7 @@ pub async fn security_scan_results(
         ));
     }
     let response = match security_store::poll_task(&state.pool, tenant.as_str(), task_id).await? {
-        security_store::TaskPoll::Unknown => ScanTaskStatusResponse {
-            schema: SCAN_TASK_SCHEMA.to_owned(),
-            task_id: task_id.to_owned(),
-            status: "pending".to_owned(),
-            pending: true,
-            expired: false,
-            workspace_id: None,
-            created_at: None,
-            started_at: None,
-            completed_at: None,
-            expires_at: None,
-            message: "scan task was not found or is not yet visible; pending is not a result"
-                .to_owned(),
-            result: None,
-            error: None,
-        },
-        security_store::TaskPoll::Foreign => return Err(security_store::task_not_found(task_id)),
+        security_store::TaskPoll::Unknown => return Err(security_store::task_not_found(task_id)),
         security_store::TaskPoll::Found(record) => {
             if record.expired {
                 ScanTaskStatusResponse {

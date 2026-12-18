@@ -113,6 +113,7 @@ const SECURITY_LANGUAGES = [
 ];
 const ANALYSES = ['cycles', 'coupling', 'routes', 'dead_code', 'boundaries'];
 const STATES = ['open', 'closed', 'all'];
+const WRITE_STATES = ['open', 'closed'];
 const REVIEW_EVENTS = ['approve', 'request_changes', 'comment'];
 const MERGE_METHODS = ['merge', 'squash', 'rebase'];
 const INSIGHT_TYPES = ['architecture', 'security', 'performance', 'maintainability', 'quality', 'testing'];
@@ -293,8 +294,8 @@ function gateFields(includeTestOptions: boolean): Record<string, unknown>[] {
 	return [jobSource(), jobProfile(), jobTimeout(), jobIdempotency(), ...jobOptionFields(includeTestOptions)];
 }
 
-function parityFields(requireBehaviour: boolean): Record<string, unknown>[] {
-	return [
+function parityFields(kind: 'openapi' | 'schema' | 'behaviour'): Record<string, unknown>[] {
+	const fields = [
 		namedSourcesField(
 			'sources',
 			'Named sources',
@@ -304,18 +305,27 @@ function parityFields(requireBehaviour: boolean): Record<string, unknown>[] {
 		str('target', 'Target source', 'Name of the source whose contract is compared (default target).', {
 			default: 'target',
 		}),
-		text(
-			'schema',
-			'Schema contract',
-			'JSON object matching the typed parity schema contract (parity_schema).',
-		),
-		text(
-			'behaviour',
-			'Behaviour contract',
-			'JSON object matching the typed parity behaviour contract (parity_behaviour).',
-			requireBehaviour ? { required: true } : {},
-		),
 	];
+	if (kind !== 'openapi') {
+		fields.push(
+			text(
+				'schema',
+				'Schema contract',
+				'JSON object matching the typed parity schema contract (parity_schema).',
+			),
+		);
+	}
+	if (kind === 'behaviour') {
+		fields.push(
+			text(
+				'behaviour',
+				'Behaviour contract',
+				'JSON object matching the typed parity behaviour contract (parity_behaviour).',
+				{ required: true },
+			),
+		);
+	}
+	return fields;
 }
 
 function intelligenceFields(includeDiagrams: boolean, includeAnchors: boolean): Record<string, unknown>[] {
@@ -340,7 +350,8 @@ function intelligenceFields(includeDiagrams: boolean, includeAnchors: boolean): 
 			str(
 				'diagrams',
 				'Diagrams',
-				'JSON list of {kind, formats?} entries; kind is class, package, component, sequence, er or use_case.',
+				'JSON list of {kind, formats?} entries (at least one); kind is class, package, component, sequence, er or use_case.',
+				{ required: true, limits: { min_items: 1 } },
 			),
 		);
 	}
@@ -656,7 +667,7 @@ const jobEntries: Record<string, unknown>[] = [
 		'job',
 		{ surface: 'job', operation: 'parity_openapi' },
 		'/api/jobs',
-		parityFields(false),
+		parityFields('openapi'),
 	),
 	entry(
 		'job.parity_schema',
@@ -666,7 +677,7 @@ const jobEntries: Record<string, unknown>[] = [
 		'job',
 		{ surface: 'job', operation: 'parity_schema' },
 		'/api/jobs',
-		parityFields(false),
+		parityFields('schema'),
 	),
 	entry(
 		'job.parity_behaviour',
@@ -676,7 +687,7 @@ const jobEntries: Record<string, unknown>[] = [
 		'job',
 		{ surface: 'job', operation: 'parity_behaviour' },
 		'/api/jobs',
-		parityFields(true),
+		parityFields('behaviour'),
 	),
 	entry(
 		'job.repo_tree',
@@ -939,7 +950,12 @@ const analyzeEntries: Record<string, unknown>[] = [
 		'Batch snippet validation',
 		'Validate up to 32 snippets in one request (512 KiB combined), returning per-snippet parse status.',
 		'/api/validation/snippets',
-		[text('snippets', 'Snippets JSON', 'JSON array of {name?, language, code} objects.')],
+		[
+			text('snippets', 'Snippets JSON', 'JSON array of {name?, language, code} objects (at least one).', {
+				required: true,
+				limits: { min_items: 1 },
+			}),
+		],
 	),
 	analyzeRoute(
 		'validation.references',
@@ -1028,7 +1044,7 @@ const analyzeEntries: Record<string, unknown>[] = [
 	),
 ];
 
-// ── security: scan checks and security/dependency routes (security.rs) ───────────────────
+// ── security: scan run and security/dependency routes (security.rs) ───────────────────────
 
 function securitySourceFields(): Record<string, unknown>[] {
 	return [
@@ -1102,34 +1118,12 @@ function scanFields(): Record<string, unknown>[] {
 
 const securityEntries: Record<string, unknown>[] = [
 	entry(
-		'scan.secret',
+		'scan.run',
 		'security',
-		'Secret scan',
-		'Scans the tree for committed secrets with Betterleaks; matched secrets are redacted. A scan job runs every check (secret, dependencies, iac) and reports degraded checks.',
+		'Security scan',
+		'Runs every security scan check over the source tree (secrets, vulnerable dependencies and infrastructure-as-code misconfiguration); matched secrets are redacted and checks whose engine is unavailable are reported degraded per check, never clean.',
 		'job',
-		{ surface: 'scan', operation: 'secret' },
-		'/api/jobs',
-		securitySourceFields(),
-		{ requires_source: true },
-	),
-	entry(
-		'scan.dependencies',
-		'security',
-		'Vulnerable dependencies scan',
-		'Scans lockfiles and manifests for vulnerable dependencies with cargo-audit, pip-audit or trivy fs. A scan job runs every check and reports degraded checks.',
-		'job',
-		{ surface: 'scan', operation: 'dependencies' },
-		'/api/jobs',
-		securitySourceFields(),
-		{ requires_source: true },
-	),
-	entry(
-		'scan.iac',
-		'security',
-		'Infrastructure-as-code scan',
-		'Scans infrastructure-as-code files for misconfiguration with trivy config when markers are present. A scan job runs every check and reports degraded checks.',
-		'job',
-		{ surface: 'scan', operation: 'iac' },
+		{ surface: 'job', operation: 'scan' },
 		'/api/jobs',
 		securitySourceFields(),
 		{ requires_source: true },
@@ -1405,6 +1399,7 @@ const gwCommitMessage = () =>
 		limits: { max_length: 10_000 },
 	});
 const gwState = () => choice('state', 'State', 'State filter or new state.', STATES);
+const gwWriteState = () => choice('state', 'State', 'State filter or new state.', WRITE_STATES);
 const gwLabels = () =>
 	list('labels', 'Labels', 'Label names to attach, set or remove (at most 50).', {
 		limits: { max_items: 50 },
@@ -1536,7 +1531,7 @@ function gatewayFields(op: string): Record<string, unknown>[] {
 			required(gwIssueNumber()),
 			gwTitle(),
 			gwBody(),
-			gwState(),
+			gwWriteState(),
 			gwLabels(),
 			gwAssignees(),
 			gwMilestoneNumber(),
@@ -1549,7 +1544,13 @@ function gatewayFields(op: string): Record<string, unknown>[] {
 		issues_assignees_add: [repoRequired(), required(gwIssueNumber()), required(gwAssignees())],
 		issues_assignees_remove: [repoRequired(), required(gwIssueNumber()), required(gwAssignees())],
 		issues_milestones_list: [repoRequired(), gwState(), gwPage(), gwPerPage()],
-		issues_milestones_create: [repoRequired(), required(gwTitle()), gwState(), gwDescription(), gwDueOn()],
+		issues_milestones_create: [
+			repoRequired(),
+			required(gwTitle()),
+			gwWriteState(),
+			gwDescription(),
+			gwDueOn(),
+		],
 		branches_list: [repoRequired(), gwPage(), gwPerPage()],
 		branches_get: [repoRequired(), required(gwBranch())],
 		branches_create: [repoRequired(), required(gwBranch()), gwSha(), gwBase()],
@@ -1569,7 +1570,7 @@ function gatewayFields(op: string): Record<string, unknown>[] {
 		pulls_list: [repoRequired(), gwState(), gwHead(), gwBase(), gwPage(), gwPerPage()],
 		pulls_list_files: [repoRequired(), required(gwPullNumber()), gwPage(), gwPerPage()],
 		pulls_commits_list: [repoRequired(), required(gwPullNumber()), gwPage(), gwPerPage()],
-		pulls_update: [repoRequired(), required(gwPullNumber()), gwTitle(), gwBody(), gwState(), gwBase()],
+		pulls_update: [repoRequired(), required(gwPullNumber()), gwTitle(), gwBody(), gwWriteState(), gwBase()],
 		pulls_review: [repoRequired(), required(gwPullNumber()), required(gwReviewEvent()), gwBody(), gwSha()],
 		pulls_comment: [repoRequired(), required(gwPullNumber()), required(gwBody())],
 		pulls_checks: [repoRequired(), required(gwPullNumber()), gwExpectedChecks(), gwRequiredChecks()],
@@ -2701,7 +2702,8 @@ const workspaceEntries: Record<string, unknown>[] = [
 			text(
 				'diagrams',
 				'Diagrams',
-				'Required for this route: JSON list of {"kind", "formats"?} entries; kind is class, package, component, sequence, er or use_case; formats are conveyor_uml, mermaid, plantuml or dot (default conveyor_uml and mermaid).',
+				'Required for this route: JSON list of {"kind", "formats"?} entries (at least one); kind is class, package, component, sequence, er or use_case; formats are conveyor_uml, mermaid, plantuml or dot (default conveyor_uml and mermaid).',
+				{ required: true, limits: { min_items: 1 } },
 			),
 		],
 	),
@@ -3278,6 +3280,7 @@ const testingEntries: Record<string, unknown>[] = [
 				'cancelled',
 			]),
 			integer('duration_ms', 'Duration ms', 'Run duration 0..=604800000.', 0, 604_800_000),
+			integer('coverage_percent', 'Coverage percent', 'Optional coverage percentage 0..=100.', 0, 100),
 			testCasesField('cases', 'Cases', 'List of {name, status, duration_ms?, message?} objects (1..=500).', {
 				required: true,
 				limits: { min_items: 1, max_items: 500 },

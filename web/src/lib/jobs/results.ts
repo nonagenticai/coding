@@ -11,7 +11,18 @@ import type {
 } from '$lib/api/types';
 import { languageLabel, languagesForFamily } from './capabilities';
 
-export type ResultViewKind = 'analysis' | 'checks' | 'generic';
+export type ResultViewKind =
+	| 'analysis'
+	| 'checks'
+	| 'hunt'
+	| 'command'
+	| 'intelligence'
+	| 'files'
+	| 'tests'
+	| 'sbom'
+	| 'crate_map'
+	| 'parity'
+	| 'generic';
 
 function asRecord(value: unknown): Record<string, unknown> | null {
 	return value && typeof value === 'object' && !Array.isArray(value)
@@ -23,13 +34,96 @@ function safeCount(value: unknown): number {
 	return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
-/** Which structured view fits a job result object. */
+function optionalCount(value: unknown): number | null {
+	return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function safeString(value: unknown, fallback = ''): string {
+	return typeof value === 'string' ? value : fallback;
+}
+
+function optionalString(value: unknown): string | null {
+	return typeof value === 'string' ? value : null;
+}
+
+function stringList(value: unknown): string[] {
+	return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+}
+
+function recordList(value: unknown): Record<string, unknown>[] {
+	return Array.isArray(value)
+		? value.filter((item): item is Record<string, unknown> => asRecord(item) !== null)
+		: [];
+}
+
+function numberMap(value: unknown): Record<string, number> {
+	const record = asRecord(value);
+	if (!record) return {};
+	const out: Record<string, number> = {};
+	for (const [key, item] of Object.entries(record)) {
+		if (typeof item === 'number' && Number.isFinite(item) && item >= 0) out[key] = item;
+	}
+	return out;
+}
+
+function nonEmptyArray(value: unknown): boolean {
+	return Array.isArray(value) && value.length > 0;
+}
+
+/** Which primary structured view fits a job result object. */
 export function resultKind(result: unknown): ResultViewKind {
 	const record = asRecord(result);
 	if (!record) return 'generic';
-	if (Array.isArray(record.analysis) && record.analysis.length > 0) return 'analysis';
-	if (Array.isArray(record.checks) && record.checks.length > 0) return 'checks';
+	if (nonEmptyArray(record.analysis)) return 'analysis';
+	if (isHuntResultRecord(record)) return 'hunt';
+	if (intelligenceKind(record)) return 'intelligence';
+	if (hasParity(record)) return 'parity';
+	if (nonEmptyArray(record.sboms)) return 'sbom';
+	if (nonEmptyArray(record.crate_maps)) return 'crate_map';
+	if (hasTests(record)) return 'tests';
+	if (hasCommandOutput(record)) return 'command';
+	if (hasFiles(record)) return 'files';
+	if (nonEmptyArray(record.checks)) return 'checks';
 	return 'generic';
+}
+
+function isHuntResultRecord(record: Record<string, unknown>): boolean {
+	const schema = typeof record.schema === 'string' ? record.schema : '';
+	if (schema === 'coding.hunt/1' || schema.startsWith('coding.hunt')) return true;
+	const findings = Array.isArray(record.findings);
+	if (!findings) return false;
+	const summary = asRecord(record.summary);
+	const mode = typeof record.mode === 'string' ? record.mode : '';
+	return (
+		mode === 'hunt' ||
+		mode === 'recheck' ||
+		typeof record.files_scanned === 'number' ||
+		asRecord(record.recheck) !== null ||
+		(summary !== null && typeof summary.total === 'number')
+	);
+}
+
+function hasCommandOutput(record: Record<string, unknown>): boolean {
+	return typeof record.stdout === 'string' || typeof record.stderr === 'string';
+}
+
+function hasFiles(record: Record<string, unknown>): boolean {
+	if (asRecord(record.files_artifact) !== null) return true;
+	return Array.isArray(record.files) && record.files.some((item) => asRecord(item) !== null);
+}
+
+function hasTests(record: Record<string, unknown>): boolean {
+	return (
+		nonEmptyArray(record.tests) || asRecord(record.coverage) !== null || asRecord(record.list_tests) !== null
+	);
+}
+
+function hasParity(record: Record<string, unknown>): boolean {
+	return (
+		asRecord(record.parity) !== null ||
+		asRecord(record.parity_schema) !== null ||
+		asRecord(record.parity_behaviour) !== null
+	);
 }
 
 export function resultAnalysis(result: unknown): AnalysisReport[] {
@@ -714,4 +808,1264 @@ export function eventSummary(event: Pick<JobEvent, 'kind' | 'payload'> | null | 
 	const keys = Object.keys(record);
 	if (keys.length === 0) return '';
 	return keys.length > 3 ? `${keys.slice(0, 3).join(', ')}…` : keys.join(', ');
+}
+
+// ── Hunt results (`coding.hunt/1`: hunt and recheck) ─────────────────────────────────────────
+
+export interface HuntFindingView {
+	rule_id: string;
+	severity: string;
+	category: string;
+	message: string;
+	file: string;
+	line: number | null;
+	column: number | null;
+	evidence: string;
+	fingerprint: string;
+}
+
+export interface HuntUnchangedView {
+	fingerprint: string;
+	rule_id: string;
+	severity: string;
+	file: string;
+	line: number | null;
+}
+
+export interface HuntRecheckView {
+	baseline_job_id: string;
+	baseline_findings: number;
+	current_findings: number;
+	new_findings: HuntFindingView[];
+	fixed_findings: HuntFindingView[];
+	unchanged: HuntUnchangedView[];
+	counts: { new: number; fixed: number; unchanged: number };
+}
+
+export interface HuntResultView {
+	schema: string | null;
+	mode: string;
+	profile: string | null;
+	profiles_applied: string[];
+	findings: HuntFindingView[];
+	summary: {
+		total: number;
+		by_severity: Record<string, number>;
+		by_rule: Record<string, number>;
+	};
+	files_scanned: number;
+	files_skipped: number;
+	truncated: boolean;
+	digest: string | null;
+	recheck: HuntRecheckView | null;
+}
+
+function normalizeHuntFinding(raw: unknown): HuntFindingView | null {
+	const record = asRecord(raw);
+	if (!record) return null;
+	const file = safeString(record.file, safeString(record.path));
+	return {
+		rule_id: safeString(record.rule_id, safeString(record.id)),
+		severity: safeString(record.severity, 'unknown'),
+		category: safeString(record.category),
+		message: safeString(record.message, safeString(record.title)),
+		file,
+		line: optionalCount(record.line),
+		column: optionalCount(record.column),
+		evidence: safeString(record.evidence),
+		fingerprint: safeString(record.fingerprint),
+	};
+}
+
+function normalizeHuntFindings(value: unknown): HuntFindingView[] {
+	const out: HuntFindingView[] = [];
+	for (const item of Array.isArray(value) ? value : []) {
+		const finding = normalizeHuntFinding(item);
+		if (finding) out.push(finding);
+	}
+	return out;
+}
+
+function normalizeRecheckRecord(record: Record<string, unknown>): HuntRecheckView {
+	const newFindings = normalizeHuntFindings(Array.isArray(record.new) ? record.new : record.new_findings);
+	const fixedFindings = normalizeHuntFindings(
+		Array.isArray(record.fixed) ? record.fixed : record.fixed_findings,
+	);
+	const unchangedRaw = Array.isArray(record.unchanged) ? record.unchanged : [];
+	const unchanged: HuntUnchangedView[] = [];
+	for (const item of unchangedRaw) {
+		const row = asRecord(item);
+		if (!row) continue;
+		unchanged.push({
+			fingerprint: safeString(row.fingerprint),
+			rule_id: safeString(row.rule_id),
+			severity: safeString(row.severity, 'unknown'),
+			file: safeString(row.file, safeString(row.path)),
+			line: optionalCount(row.line),
+		});
+	}
+	const countsRecord = asRecord(record.counts);
+	const counts = {
+		new: optionalCount(countsRecord?.new) ?? optionalCount(record.new_count) ?? newFindings.length,
+		fixed: optionalCount(countsRecord?.fixed) ?? optionalCount(record.fixed_count) ?? fixedFindings.length,
+		unchanged:
+			optionalCount(countsRecord?.unchanged) ?? optionalCount(record.unchanged_count) ?? unchanged.length,
+	};
+	return {
+		baseline_job_id: safeString(record.baseline_job_id),
+		baseline_findings: optionalCount(record.baseline_findings) ?? 0,
+		current_findings: optionalCount(record.current_findings) ?? 0,
+		new_findings: newFindings,
+		fixed_findings: fixedFindings,
+		unchanged,
+		counts,
+	};
+}
+
+/** Normalize a `hunt`/`hunt_recheck` result; null when the shape is not a hunt result. */
+export function resultHunt(result: unknown): HuntResultView | null {
+	const record = asRecord(result);
+	if (!record || !isHuntResultRecord(record)) return null;
+	const findings = normalizeHuntFindings(record.findings);
+	const summaryRecord = asRecord(record.summary);
+	const bySeverity = numberMap(summaryRecord?.by_severity);
+	const byRule = numberMap(summaryRecord?.by_rule);
+	if (Object.keys(bySeverity).length === 0) {
+		for (const finding of findings) {
+			bySeverity[finding.severity] = (bySeverity[finding.severity] ?? 0) + 1;
+		}
+	}
+	if (Object.keys(byRule).length === 0) {
+		for (const finding of findings) {
+			if (!finding.rule_id) continue;
+			byRule[finding.rule_id] = (byRule[finding.rule_id] ?? 0) + 1;
+		}
+	}
+	const total =
+		optionalCount(summaryRecord?.total) ?? optionalCount(record.total_findings) ?? findings.length;
+	const recheckRecord = asRecord(record.recheck);
+	return {
+		schema: optionalString(record.schema),
+		mode: safeString(record.mode, recheckRecord ? 'recheck' : 'hunt'),
+		profile: optionalString(record.profile),
+		profiles_applied: stringList(record.profiles_applied),
+		findings,
+		summary: { total, by_severity: bySeverity, by_rule: byRule },
+		files_scanned: safeCount(record.files_scanned),
+		files_skipped: safeCount(record.files_skipped),
+		truncated: record.truncated === true,
+		digest: optionalString(record.digest),
+		recheck: recheckRecord ? normalizeRecheckRecord(recheckRecord) : null,
+	};
+}
+
+// ── Command results (`stdout`, `stderr`) ─────────────────────────────────────────────────────
+
+export interface CommandResultView {
+	stdout: string;
+	stderr: string;
+	stdout_truncated: boolean;
+	stderr_truncated: boolean;
+}
+
+/** Normalize the bounded stdout/stderr of a `command` job result. */
+export function resultCommand(result: unknown): CommandResultView | null {
+	const record = asRecord(result);
+	if (!record || !hasCommandOutput(record)) return null;
+	return {
+		stdout: safeString(record.stdout),
+		stderr: safeString(record.stderr),
+		stdout_truncated: record.stdout_truncated === true,
+		stderr_truncated: record.stderr_truncated === true,
+	};
+}
+
+// ── Worker code-intelligence results (`coding.graph/1` etc.) ─────────────────────────────────
+
+export type IntelligenceKind = 'graph' | 'diagram' | 'architecture' | 'traceability' | 'impact';
+
+const INTELLIGENCE_SCHEMA_KINDS: Record<string, IntelligenceKind> = {
+	'coding.graph/1': 'graph',
+	'coding.diagram/1': 'diagram',
+	'coding.architecture/1': 'architecture',
+	'coding.traceability/1': 'traceability',
+	'coding.impact/1': 'impact',
+};
+
+/** The graph document: the worker `graph` job nests `GraphResponse.graph` under `graph`. */
+function graphDocumentRecord(record: Record<string, unknown>): Record<string, unknown> | null {
+	const nested = asRecord(record.graph);
+	if (nested && Array.isArray(nested.nodes) && Array.isArray(nested.edges)) return nested;
+	if (Array.isArray(record.nodes) && Array.isArray(record.edges)) return record;
+	return null;
+}
+
+function intelligenceKind(record: Record<string, unknown>): IntelligenceKind | null {
+	const schema = typeof record.schema === 'string' ? record.schema : '';
+	const schemaKind = INTELLIGENCE_SCHEMA_KINDS[schema];
+	if (schemaKind) {
+		if (schemaKind === 'graph' && graphDocumentRecord(record)) return 'graph';
+		if (schemaKind === 'diagram' && Array.isArray(record.diagrams)) return 'diagram';
+		if (
+			schemaKind === 'architecture' &&
+			Array.isArray(record.components) &&
+			Array.isArray(record.interfaces)
+		) {
+			return 'architecture';
+		}
+		if (schemaKind === 'traceability' && Array.isArray(record.scenarios)) return 'traceability';
+		if (schemaKind === 'impact' && Array.isArray(record.changed_paths)) return 'impact';
+	}
+	if (graphDocumentRecord(record)) return 'graph';
+	if (Array.isArray(record.diagrams)) return 'diagram';
+	if (
+		Array.isArray(record.components) &&
+		Array.isArray(record.interfaces) &&
+		Array.isArray(record.entrypoints)
+	) {
+		return 'architecture';
+	}
+	if (Array.isArray(record.scenarios) && Array.isArray(record.anchors) && asRecord(record.counts) !== null) {
+		return 'traceability';
+	}
+	if (Array.isArray(record.changed_paths) && asRecord(record.affected) !== null) return 'impact';
+	return null;
+}
+
+export interface GraphNodeView {
+	id: string;
+	kind: string;
+	name: string;
+	path: string | null;
+	language: string | null;
+	start_line: number | null;
+	end_line: number | null;
+}
+
+export interface GraphEdgeView {
+	from: string;
+	to: string;
+	kind: string;
+	confidence: string | null;
+	path: string | null;
+	line: number | null;
+}
+
+export interface GraphCyclesView {
+	method: string;
+	modules: number;
+	edges: number;
+	cycles: string[][];
+}
+
+export interface GraphCouplingView {
+	module: string;
+	files: number;
+	symbols: number;
+	afferent: number;
+	efferent: number;
+	instability_permille: number;
+}
+
+export interface GraphRouteView {
+	method: string;
+	route: string;
+	framework: string;
+	handler: string | null;
+	file: string;
+	line: number | null;
+}
+
+export interface GraphDeadCandidateView {
+	id: string;
+	name: string;
+	path: string;
+	kind: string;
+	line: number | null;
+	reason: string;
+}
+
+export interface GraphDeadCodeView {
+	method: string;
+	candidates: GraphDeadCandidateView[];
+	total: number;
+	truncated: boolean;
+}
+
+export interface GraphBoundaryViolationView {
+	rule: string;
+	from_module: string;
+	to_module: string;
+	from_file: string;
+	to_file: string;
+}
+
+export interface GraphBoundariesView {
+	method: string;
+	config_found: boolean;
+	rules_checked: number;
+	violations: GraphBoundaryViolationView[];
+}
+
+export interface GraphAnalysesView {
+	schema: string | null;
+	requested: string[];
+	cycles: GraphCyclesView | null;
+	coupling: GraphCouplingView[];
+	routes: GraphRouteView[];
+	dead_code: GraphDeadCodeView | null;
+	boundaries: GraphBoundariesView | null;
+	truncated: boolean;
+	digest: string | null;
+}
+
+export interface GraphResultView {
+	nodes: GraphNodeView[];
+	edges: GraphEdgeView[];
+	files_parsed: number;
+	files_skipped: number;
+	truncated: boolean;
+	nodes_by_kind: Record<string, number>;
+	edges_by_kind: Record<string, number>;
+	analyses: GraphAnalysesView | null;
+}
+
+export interface DiagramNodeView {
+	id: string;
+	label: string;
+	kind: string;
+	details: string | null;
+	path: string | null;
+	line: number | null;
+}
+
+export interface DiagramEdgeView {
+	from: string;
+	to: string;
+	kind: string;
+	label: string | null;
+}
+
+export interface DiagramView {
+	kind: string;
+	method: string;
+	nodes: DiagramNodeView[];
+	edges: DiagramEdgeView[];
+	truncated: boolean;
+	formats: Record<string, string>;
+	digest: string | null;
+}
+
+export interface DiagramResultView {
+	diagrams: DiagramView[];
+}
+
+export interface ArchitectureComponentView {
+	id: string;
+	name: string;
+	path: string;
+	kind: string;
+	languages: string[];
+	files: number;
+	symbols: number;
+	dependencies: string[];
+}
+
+export interface ArchitectureInterfaceView {
+	id: string;
+	kind: string;
+	method: string;
+	route: string;
+	framework: string;
+	handler: string | null;
+	component: string | null;
+	file: string;
+	line: number | null;
+}
+
+export interface ArchitectureDataEntityView {
+	id: string;
+	name: string;
+	columns: { name: string; type_hint: string }[];
+	file: string;
+	line: number | null;
+	source: string;
+}
+
+export interface ArchitectureDependencyView {
+	id: string;
+	name: string;
+	ecosystem: string;
+	manifest: string | null;
+}
+
+export interface ArchitectureNamedView {
+	id: string;
+	kind: string;
+	name: string;
+	file: string;
+	line: number | null;
+}
+
+export interface ArchitectureResultView {
+	components: ArchitectureComponentView[];
+	interfaces: ArchitectureInterfaceView[];
+	data: ArchitectureDataEntityView[];
+	external_dependencies: ArchitectureDependencyView[];
+	integrations: ArchitectureNamedView[];
+	entrypoints: ArchitectureNamedView[];
+	dependency_edges: { from: string; to: string }[];
+	rules: unknown;
+}
+
+export interface TraceabilityScenarioView {
+	id: string;
+	name: string;
+	feature: string;
+	verify: string | null;
+	path: string;
+	line: number | null;
+	tags: string[];
+	steps: string[];
+	tests: string[];
+	symbols: string[];
+	status: string;
+}
+
+export interface TraceabilityAnchorView {
+	id: string;
+	kind: string | null;
+	status: string;
+	matches: {
+		node_id: string;
+		kind: string;
+		name: string;
+		path: string | null;
+		line: number | null;
+	}[];
+}
+
+export interface TraceabilityResultView {
+	scenarios: TraceabilityScenarioView[];
+	anchors: TraceabilityAnchorView[];
+	gaps: { kind: string; id: string; detail: string }[];
+	unmapped: { components: string[]; routes: string[] };
+	counts: {
+		scenarios: number;
+		scenarios_without_test: number;
+		anchors_matched: number;
+		anchors_missing: number;
+		anchors_ambiguous: number;
+		gaps: number;
+		unmapped_components: number;
+		unmapped_routes: number;
+	};
+}
+
+export interface ImpactResultView {
+	changed_paths: string[];
+	affected: {
+		files: string[];
+		symbols: string[];
+		components: string[];
+		routes: string[];
+		tests: string[];
+		scenarios: string[];
+	};
+	counts: {
+		changed_paths: number;
+		files: number;
+		symbols: number;
+		components: number;
+		routes: number;
+		tests: number;
+		scenarios: number;
+	};
+	truncated: boolean;
+}
+
+export interface IntelligenceResultView {
+	kind: IntelligenceKind;
+	schema: string | null;
+	digest: string | null;
+	workspaces: { id: string; revision: number | null }[];
+	graph: GraphResultView | null;
+	diagram: DiagramResultView | null;
+	architecture: ArchitectureResultView | null;
+	traceability: TraceabilityResultView | null;
+	impact: ImpactResultView | null;
+}
+
+function normalizeWorkspaces(value: unknown): { id: string; revision: number | null }[] {
+	return recordList(value).map((item) => ({
+		id: safeString(item.id),
+		revision: optionalCount(item.revision),
+	}));
+}
+
+function normalizeGraphAnalyses(raw: unknown): GraphAnalysesView | null {
+	const record = asRecord(raw);
+	if (!record) return null;
+	const cyclesRecord = asRecord(record.cycles);
+	const deadRecord = asRecord(record.dead_code);
+	const boundariesRecord = asRecord(record.boundaries);
+	return {
+		schema: optionalString(record.schema),
+		requested: stringList(record.requested),
+		cycles: cyclesRecord
+			? {
+					method: safeString(cyclesRecord.method),
+					modules: safeCount(cyclesRecord.modules),
+					edges: safeCount(cyclesRecord.edges),
+					cycles: (Array.isArray(cyclesRecord.cycles) ? cyclesRecord.cycles : []).map((cycle) =>
+						stringList(cycle),
+					),
+				}
+			: null,
+		coupling: recordList(record.coupling).map((item) => ({
+			module: safeString(item.module),
+			files: safeCount(item.files),
+			symbols: safeCount(item.symbols),
+			afferent: safeCount(item.afferent),
+			efferent: safeCount(item.efferent),
+			instability_permille: safeCount(item.instability_permille),
+		})),
+		routes: recordList(record.routes).map((item) => ({
+			method: safeString(item.method),
+			route: safeString(item.route),
+			framework: safeString(item.framework),
+			handler: optionalString(item.handler),
+			file: safeString(item.file),
+			line: optionalCount(item.line),
+		})),
+		dead_code: deadRecord
+			? {
+					method: safeString(deadRecord.method),
+					candidates: recordList(deadRecord.candidates).map((item) => ({
+						id: safeString(item.id),
+						name: safeString(item.name),
+						path: safeString(item.path),
+						kind: safeString(item.kind),
+						line: optionalCount(item.line),
+						reason: safeString(item.reason),
+					})),
+					total: safeCount(deadRecord.total),
+					truncated: deadRecord.truncated === true,
+				}
+			: null,
+		boundaries: boundariesRecord
+			? {
+					method: safeString(boundariesRecord.method),
+					config_found: boundariesRecord.config_found === true,
+					rules_checked: safeCount(boundariesRecord.rules_checked),
+					violations: recordList(boundariesRecord.violations).map((item) => ({
+						rule: safeString(item.rule),
+						from_module: safeString(item.from_module),
+						to_module: safeString(item.to_module),
+						from_file: safeString(item.from_file),
+						to_file: safeString(item.to_file),
+					})),
+				}
+			: null,
+		truncated: record.truncated === true,
+		digest: optionalString(record.digest),
+	};
+}
+
+function normalizeGraph(record: Record<string, unknown>): GraphResultView {
+	const document = graphDocumentRecord(record) ?? record;
+	const nodes: GraphNodeView[] = recordList(document.nodes).map((item) => ({
+		id: safeString(item.id),
+		kind: safeString(item.kind, 'unknown'),
+		name: safeString(item.name),
+		path: optionalString(item.path),
+		language: optionalString(item.language),
+		start_line: optionalCount(item.start_line),
+		end_line: optionalCount(item.end_line),
+	}));
+	const edges: GraphEdgeView[] = recordList(document.edges).map((item) => ({
+		from: safeString(item.from),
+		to: safeString(item.to),
+		kind: safeString(item.kind, 'unknown'),
+		confidence: optionalString(item.confidence),
+		path: optionalString(item.path),
+		line: optionalCount(item.line),
+	}));
+	const nodesByKind: Record<string, number> = {};
+	for (const node of nodes) nodesByKind[node.kind] = (nodesByKind[node.kind] ?? 0) + 1;
+	const edgesByKind: Record<string, number> = {};
+	for (const edge of edges) edgesByKind[edge.kind] = (edgesByKind[edge.kind] ?? 0) + 1;
+	return {
+		nodes,
+		edges,
+		files_parsed: safeCount(document.files_parsed),
+		files_skipped: safeCount(document.files_skipped),
+		truncated: document.truncated === true,
+		nodes_by_kind: nodesByKind,
+		edges_by_kind: edgesByKind,
+		analyses: normalizeGraphAnalyses(record.analyses),
+	};
+}
+
+function normalizeDiagrams(record: Record<string, unknown>): DiagramResultView {
+	const diagrams: DiagramView[] = recordList(record.diagrams).map((item) => {
+		const formats: Record<string, string> = {};
+		const formatsRecord = asRecord(item.formats);
+		if (formatsRecord) {
+			for (const [format, text] of Object.entries(formatsRecord)) {
+				if (typeof text === 'string') formats[format] = text;
+			}
+		}
+		return {
+			kind: safeString(item.kind, 'diagram'),
+			method: safeString(item.method),
+			nodes: recordList(item.nodes).map((node) => ({
+				id: safeString(node.id),
+				label: safeString(node.label, safeString(node.name)),
+				kind: safeString(node.kind),
+				details: optionalString(node.details),
+				path: optionalString(node.path),
+				line: optionalCount(node.line),
+			})),
+			edges: recordList(item.edges).map((edge) => ({
+				from: safeString(edge.from),
+				to: safeString(edge.to),
+				kind: safeString(edge.kind),
+				label: optionalString(edge.label),
+			})),
+			truncated: item.truncated === true,
+			formats,
+			digest: optionalString(item.digest),
+		};
+	});
+	return { diagrams };
+}
+
+function normalizeArchitecture(record: Record<string, unknown>): ArchitectureResultView {
+	return {
+		components: recordList(record.components).map((item) => ({
+			id: safeString(item.id),
+			name: safeString(item.name),
+			path: safeString(item.path),
+			kind: safeString(item.kind),
+			languages: stringList(item.languages),
+			files: safeCount(item.files),
+			symbols: safeCount(item.symbols),
+			dependencies: stringList(item.dependencies),
+		})),
+		interfaces: recordList(record.interfaces).map((item) => ({
+			id: safeString(item.id),
+			kind: safeString(item.kind),
+			method: safeString(item.method),
+			route: safeString(item.route),
+			framework: safeString(item.framework),
+			handler: optionalString(item.handler),
+			component: optionalString(item.component),
+			file: safeString(item.file),
+			line: optionalCount(item.line),
+		})),
+		data: recordList(record.data).map((item) => ({
+			id: safeString(item.id),
+			name: safeString(item.name),
+			columns: recordList(item.columns).map((column) => ({
+				name: safeString(column.name),
+				type_hint: safeString(column.type_hint),
+			})),
+			file: safeString(item.file),
+			line: optionalCount(item.line),
+			source: safeString(item.source),
+		})),
+		external_dependencies: recordList(record.external_dependencies).map((item) => ({
+			id: safeString(item.id),
+			name: safeString(item.name),
+			ecosystem: safeString(item.ecosystem),
+			manifest: optionalString(item.manifest),
+		})),
+		integrations: recordList(record.integrations).map((item) => ({
+			id: safeString(item.id),
+			kind: safeString(item.kind),
+			name: safeString(item.name),
+			file: safeString(item.file),
+			line: optionalCount(item.line),
+		})),
+		entrypoints: recordList(record.entrypoints).map((item) => ({
+			id: safeString(item.id),
+			kind: safeString(item.kind),
+			name: safeString(item.name),
+			file: safeString(item.file),
+			line: optionalCount(item.line),
+		})),
+		dependency_edges: recordList(record.dependency_edges).map((item) => ({
+			from: safeString(item.from),
+			to: safeString(item.to),
+		})),
+		rules: record.rules ?? null,
+	};
+}
+
+function normalizeTraceability(record: Record<string, unknown>): TraceabilityResultView {
+	const counts = asRecord(record.counts);
+	const unmapped = asRecord(record.unmapped);
+	return {
+		scenarios: recordList(record.scenarios).map((item) => ({
+			id: safeString(item.id),
+			name: safeString(item.name),
+			feature: safeString(item.feature),
+			verify: optionalString(item.verify),
+			path: safeString(item.path),
+			line: optionalCount(item.line),
+			tags: stringList(item.tags),
+			steps: stringList(item.steps),
+			tests: stringList(item.tests),
+			symbols: stringList(item.symbols),
+			status: safeString(item.status),
+		})),
+		anchors: recordList(record.anchors).map((item) => ({
+			id: safeString(item.id),
+			kind: optionalString(item.kind),
+			status: safeString(item.status),
+			matches: recordList(item.matches).map((match) => ({
+				node_id: safeString(match.node_id),
+				kind: safeString(match.kind),
+				name: safeString(match.name),
+				path: optionalString(match.path),
+				line: optionalCount(match.line),
+			})),
+		})),
+		gaps: recordList(record.gaps).map((item) => ({
+			kind: safeString(item.kind),
+			id: safeString(item.id),
+			detail: safeString(item.detail),
+		})),
+		unmapped: {
+			components: stringList(unmapped?.components),
+			routes: stringList(unmapped?.routes),
+		},
+		counts: {
+			scenarios: safeCount(counts?.scenarios),
+			scenarios_without_test: safeCount(counts?.scenarios_without_test),
+			anchors_matched: safeCount(counts?.anchors_matched),
+			anchors_missing: safeCount(counts?.anchors_missing),
+			anchors_ambiguous: safeCount(counts?.anchors_ambiguous),
+			gaps: safeCount(counts?.gaps),
+			unmapped_components: safeCount(counts?.unmapped_components),
+			unmapped_routes: safeCount(counts?.unmapped_routes),
+		},
+	};
+}
+
+function normalizeImpact(record: Record<string, unknown>): ImpactResultView {
+	const affected = asRecord(record.affected);
+	const counts = asRecord(record.counts);
+	return {
+		changed_paths: stringList(record.changed_paths),
+		affected: {
+			files: stringList(affected?.files),
+			symbols: stringList(affected?.symbols),
+			components: stringList(affected?.components),
+			routes: stringList(affected?.routes),
+			tests: stringList(affected?.tests),
+			scenarios: stringList(affected?.scenarios),
+		},
+		counts: {
+			changed_paths: safeCount(counts?.changed_paths),
+			files: safeCount(counts?.files),
+			symbols: safeCount(counts?.symbols),
+			components: safeCount(counts?.components),
+			routes: safeCount(counts?.routes),
+			tests: safeCount(counts?.tests),
+			scenarios: safeCount(counts?.scenarios),
+		},
+		truncated: record.truncated === true,
+	};
+}
+
+/** Normalize a worker code-intelligence job result; null when the shape is not one. */
+export function resultIntelligence(result: unknown): IntelligenceResultView | null {
+	const record = asRecord(result);
+	if (!record) return null;
+	const kind = intelligenceKind(record);
+	if (!kind) return null;
+	const graphDoc = kind === 'graph' ? graphDocumentRecord(record) : null;
+	return {
+		kind,
+		schema: optionalString(graphDoc?.schema) ?? optionalString(record.schema),
+		digest: optionalString(graphDoc?.digest) ?? optionalString(record.digest),
+		workspaces: normalizeWorkspaces(record.workspaces),
+		graph: kind === 'graph' ? normalizeGraph(record) : null,
+		diagram: kind === 'diagram' ? normalizeDiagrams(record) : null,
+		architecture: kind === 'architecture' ? normalizeArchitecture(record) : null,
+		traceability: kind === 'traceability' ? normalizeTraceability(record) : null,
+		impact: kind === 'impact' ? normalizeImpact(record) : null,
+	};
+}
+
+// ── Changed files (`files`, `files_artifact`) ────────────────────────────────────────────────
+
+export interface ChangedFileView {
+	path: string;
+	sha256: string;
+	size: number;
+	encoding: string;
+	has_inline_data: boolean;
+}
+
+export interface FilesArtifactView {
+	count: number;
+	total_bytes: number;
+}
+
+export interface FilesResultView {
+	files: ChangedFileView[];
+	artifact: FilesArtifactView | null;
+}
+
+/** Normalize changed files/manifest carried by a mutating or command job result. */
+export function resultFiles(result: unknown): FilesResultView | null {
+	const record = asRecord(result);
+	if (!record || !hasFiles(record)) return null;
+	const files: ChangedFileView[] = [];
+	for (const item of Array.isArray(record.files) ? record.files : []) {
+		const row = asRecord(item);
+		if (!row) continue;
+		files.push({
+			path: safeString(row.path),
+			sha256: safeString(row.sha256),
+			size: safeCount(row.size),
+			encoding: safeString(row.encoding, 'gzip+base64'),
+			has_inline_data: typeof row.data === 'string' && row.data.length > 0,
+		});
+	}
+	const artifactRecord = asRecord(record.files_artifact);
+	const artifact = artifactRecord
+		? {
+				count: safeCount(artifactRecord.count),
+				total_bytes: safeCount(artifactRecord.total_bytes),
+			}
+		: null;
+	return { files, artifact };
+}
+
+// ── Test results, coverage and test-list discovery ──────────────────────────────────────────
+
+export interface TestFailureView {
+	name: string;
+	path: string | null;
+	message: string;
+}
+
+export interface TestReportView {
+	source: string | null;
+	check: string;
+	total: number;
+	passed: number;
+	failed: number;
+	skipped: number;
+	failures: TestFailureView[];
+	truncated: boolean;
+}
+
+export interface CoverageMetricView {
+	covered: number;
+	total: number;
+	percent: number | null;
+}
+
+export interface CoverageFileView {
+	path: string;
+	lines: CoverageMetricView | null;
+	functions: CoverageMetricView | null;
+	branches: CoverageMetricView | null;
+}
+
+export interface CoverageView {
+	computed: boolean;
+	error: string | null;
+	files: CoverageFileView[];
+	totals: {
+		lines: CoverageMetricView | null;
+		functions: CoverageMetricView | null;
+		branches: CoverageMetricView | null;
+	};
+	files_clipped: boolean;
+}
+
+export interface TestListReportView {
+	source: string | null;
+	check: string;
+	names: string[];
+	count: number;
+	truncated: boolean;
+	reason: string | null;
+}
+
+export interface TestsResultView {
+	tests: TestReportView[];
+	coverage: CoverageView | null;
+	list_tests: TestListReportView | null;
+}
+
+function normalizeCoverageMetric(value: unknown): CoverageMetricView | null {
+	const record = asRecord(value);
+	if (!record) return null;
+	const percent =
+		typeof record.percent === 'number' && Number.isFinite(record.percent) ? record.percent : null;
+	return {
+		covered: safeCount(record.covered),
+		total: safeCount(record.total),
+		percent,
+	};
+}
+
+function normalizeCoverage(raw: unknown): CoverageView | null {
+	const record = asRecord(raw);
+	if (!record) return null;
+	const totals = asRecord(record.totals);
+	return {
+		computed: record.computed === true,
+		error: optionalString(record.error),
+		files: recordList(record.files).map((item) => ({
+			path: safeString(item.path),
+			lines: normalizeCoverageMetric(item.lines),
+			functions: normalizeCoverageMetric(item.functions),
+			branches: normalizeCoverageMetric(item.branches),
+		})),
+		totals: {
+			lines: normalizeCoverageMetric(totals?.lines),
+			functions: normalizeCoverageMetric(totals?.functions),
+			branches: normalizeCoverageMetric(totals?.branches),
+		},
+		files_clipped: record.files_clipped === true,
+	};
+}
+
+function normalizeTestsResult(result: unknown): TestsResultView | null {
+	const record = asRecord(result);
+	if (!record || !hasTests(record)) return null;
+	const tests: TestReportView[] = recordList(record.tests).map((item) => ({
+		source: optionalString(item.source),
+		check: safeString(item.check),
+		total: safeCount(item.total),
+		passed: safeCount(item.passed),
+		failed: safeCount(item.failed),
+		skipped: safeCount(item.skipped),
+		failures: recordList(item.failures).map((failure) => ({
+			name: safeString(failure.name),
+			path: optionalString(failure.path),
+			message: safeString(failure.message),
+		})),
+		truncated: item.truncated === true,
+	}));
+	const listRecord = asRecord(record.list_tests);
+	const listTests = listRecord
+		? {
+				source: optionalString(listRecord.source),
+				check: safeString(listRecord.check),
+				names: stringList(listRecord.names),
+				count: optionalCount(listRecord.count) ?? stringList(listRecord.names).length,
+				truncated: listRecord.truncated === true,
+				reason: optionalString(listRecord.reason),
+			}
+		: null;
+	return {
+		tests,
+		coverage: normalizeCoverage(record.coverage),
+		list_tests: listTests,
+	};
+}
+
+/** Normalize test reports, coverage and list-tests payloads; null when none are present. */
+export function resultTests(result: unknown): TestsResultView | null {
+	return normalizeTestsResult(result);
+}
+
+// ── SBOM and crate-map reports ───────────────────────────────────────────────────────────────
+
+export interface SbomComponentView {
+	name: string;
+	version: string | null;
+	purl: string | null;
+	kind: string | null;
+	licenses: string[];
+}
+
+export interface SbomReportView {
+	source: string | null;
+	format: string;
+	spec_version: string | null;
+	tool: string;
+	components: SbomComponentView[];
+	count: number;
+	truncated: boolean;
+}
+
+/** Normalize the `sboms[]` reports of an `sbom` job result. */
+export function resultSboms(result: unknown): SbomReportView[] {
+	const record = asRecord(result);
+	if (!record) return [];
+	return recordList(record.sboms).map((item) => ({
+		source: optionalString(item.source),
+		format: safeString(item.format, 'unknown'),
+		spec_version: optionalString(item.spec_version),
+		tool: safeString(item.tool),
+		components: recordList(item.components).map((component) => ({
+			name: safeString(component.name),
+			version: optionalString(component.version),
+			purl: optionalString(component.purl),
+			kind: optionalString(component.kind),
+			licenses: stringList(component.licenses),
+		})),
+		count: optionalCount(item.count) ?? recordList(item.components).length,
+		truncated: item.truncated === true,
+	}));
+}
+
+export interface CrateMappingView {
+	pypi: string;
+	version: string | null;
+	dev: boolean;
+	crates: string[];
+	tools: string[];
+	note: string | null;
+}
+
+export interface CrateMapReportView {
+	source: string | null;
+	map_version: string;
+	mapped: CrateMappingView[];
+	unmapped: string[];
+	count: number;
+	truncated: boolean;
+}
+
+/** Normalize the `crate_maps[]` reports of a `crate_map` job result. */
+export function resultCrateMaps(result: unknown): CrateMapReportView[] {
+	const record = asRecord(result);
+	if (!record) return [];
+	return recordList(record.crate_maps).map((item) => ({
+		source: optionalString(item.source),
+		map_version: safeString(item.map_version, 'unknown'),
+		mapped: recordList(item.mapped).map((mapping) => ({
+			pypi: safeString(mapping.pypi),
+			version: optionalString(mapping.version),
+			dev: mapping.dev === true,
+			crates: stringList(mapping.crates),
+			tools: stringList(mapping.tools),
+			note: optionalString(mapping.note),
+		})),
+		unmapped: stringList(item.unmapped),
+		count: optionalCount(item.count) ?? recordList(item.mapped).length + stringList(item.unmapped).length,
+		truncated: item.truncated === true,
+	}));
+}
+
+// ── Parity reports (`parity`, `parity_schema`, `parity_behaviour`) ───────────────────────────
+
+export interface ParityDifferenceView {
+	source: string;
+	pointer: string;
+	expected: string | null;
+	actual: string | null;
+}
+
+export interface ParityOpenApiView {
+	mode: string;
+	target: string;
+	sources: string[];
+	counts: { routes: number; equal: number; differ: number; missing: number; extra: number };
+	routes: {
+		method: string;
+		path: string;
+		status: string;
+		against: string[];
+		error: string | null;
+		differences: ParityDifferenceView[];
+	}[];
+	extra: { method: string; path: string }[];
+	errors: string[];
+	truncated: boolean;
+}
+
+export interface ParitySchemaView {
+	computed: boolean;
+	reason: string | null;
+	target: string;
+	sources: string[];
+	equal: boolean;
+	vacuous: boolean;
+	vacuous_sources: string[];
+	counts: { objects: number; equal: number; differ: number; missing: number; extra: number };
+	objects: {
+		kind: string;
+		name: string;
+		status: string;
+		against: string[];
+		differences: ParityDifferenceView[];
+	}[];
+	errors: string[];
+	truncated: boolean;
+}
+
+export interface ParityBehaviourSideView {
+	source: string;
+	kind: string;
+	exit_code: number | null;
+	status_code: number | null;
+	error: string | null;
+	stdout_truncated: boolean;
+	stderr_truncated: boolean;
+}
+
+export interface ParityBehaviourView {
+	computed: boolean;
+	reason: string | null;
+	target: string;
+	sources: string[];
+	equal: boolean;
+	counts: { cases: number; equal: number; differ: number; error: number };
+	cases: {
+		name: string;
+		status: string;
+		sides: ParityBehaviourSideView[];
+		differences: ParityDifferenceView[];
+	}[];
+	errors: string[];
+	truncated: boolean;
+}
+
+export interface ParityResultsView {
+	openapi: ParityOpenApiView | null;
+	schema: ParitySchemaView | null;
+	behaviour: ParityBehaviourView | null;
+}
+
+function formatParityValue(value: unknown): string | null {
+	if (value === undefined) return null;
+	if (typeof value === 'string') return value;
+	if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+	if (value === null) return 'null';
+	try {
+		return JSON.stringify(value);
+	} catch {
+		return String(value);
+	}
+}
+
+function normalizeParityDifferences(value: unknown): ParityDifferenceView[] {
+	return recordList(value).map((item) => ({
+		source: safeString(item.source),
+		pointer: safeString(item.pointer),
+		expected: formatParityValue(item.expected),
+		actual: formatParityValue(item.actual),
+	}));
+}
+
+function normalizeParityOpenApi(raw: unknown): ParityOpenApiView | null {
+	const record = asRecord(raw);
+	if (!record) return null;
+	const counts = asRecord(record.counts);
+	return {
+		mode: safeString(record.mode),
+		target: safeString(record.target),
+		sources: stringList(record.sources),
+		counts: {
+			routes: safeCount(counts?.routes),
+			equal: safeCount(counts?.equal),
+			differ: safeCount(counts?.differ),
+			missing: safeCount(counts?.missing),
+			extra: safeCount(counts?.extra),
+		},
+		routes: recordList(record.routes).map((route) => ({
+			method: safeString(route.method),
+			path: safeString(route.path),
+			status: safeString(route.status),
+			against: stringList(route.against),
+			error: optionalString(route.error),
+			differences: normalizeParityDifferences(route.differences),
+		})),
+		extra: recordList(record.extra).map((route) => ({
+			method: safeString(route.method),
+			path: safeString(route.path),
+		})),
+		errors: stringList(record.errors),
+		truncated: record.truncated === true,
+	};
+}
+
+function normalizeParitySchema(raw: unknown): ParitySchemaView | null {
+	const record = asRecord(raw);
+	if (!record) return null;
+	const counts = asRecord(record.counts);
+	return {
+		computed: record.computed === true,
+		reason: optionalString(record.reason),
+		target: safeString(record.target),
+		sources: stringList(record.sources),
+		equal: record.equal === true,
+		vacuous: record.vacuous === true,
+		vacuous_sources: stringList(record.vacuous_sources),
+		counts: {
+			objects: safeCount(counts?.objects),
+			equal: safeCount(counts?.equal),
+			differ: safeCount(counts?.differ),
+			missing: safeCount(counts?.missing),
+			extra: safeCount(counts?.extra),
+		},
+		objects: recordList(record.objects).map((item) => ({
+			kind: safeString(item.kind),
+			name: safeString(item.name),
+			status: safeString(item.status),
+			against: stringList(item.against),
+			differences: normalizeParityDifferences(item.differences),
+		})),
+		errors: stringList(record.errors),
+		truncated: record.truncated === true,
+	};
+}
+
+function normalizeParityBehaviour(raw: unknown): ParityBehaviourView | null {
+	const record = asRecord(raw);
+	if (!record) return null;
+	const counts = asRecord(record.counts);
+	return {
+		computed: record.computed === true,
+		reason: optionalString(record.reason),
+		target: safeString(record.target),
+		sources: stringList(record.sources),
+		equal: record.equal === true,
+		counts: {
+			cases: safeCount(counts?.cases),
+			equal: safeCount(counts?.equal),
+			differ: safeCount(counts?.differ),
+			error: safeCount(counts?.error),
+		},
+		cases: recordList(record.cases).map((item) => ({
+			name: safeString(item.name),
+			status: safeString(item.status),
+			sides: recordList(item.sides).map((side) => ({
+				source: safeString(side.source),
+				kind: safeString(side.kind),
+				exit_code:
+					typeof side.exit_code === 'number' && Number.isFinite(side.exit_code) ? side.exit_code : null,
+				status_code: optionalCount(side.status_code),
+				error: optionalString(side.error),
+				stdout_truncated: side.stdout_truncated === true,
+				stderr_truncated: side.stderr_truncated === true,
+			})),
+			differences: normalizeParityDifferences(item.differences),
+		})),
+		errors: stringList(record.errors),
+		truncated: record.truncated === true,
+	};
+}
+
+/** Normalize the parity_* reports carried on a parity job result. */
+export function resultParity(result: unknown): ParityResultsView | null {
+	const record = asRecord(result);
+	if (!record || !hasParity(record)) return null;
+	const openapi = normalizeParityOpenApi(record.parity);
+	const schema = normalizeParitySchema(record.parity_schema);
+	const behaviour = normalizeParityBehaviour(record.parity_behaviour);
+	if (!openapi && !schema && !behaviour) return null;
+	return { openapi, schema, behaviour };
 }

@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import Layout from '../../src/routes/+layout.svelte';
 import LoginPage from '../../src/routes/login/+page.svelte';
 import AccessPage from '../../src/routes/access/+page.svelte';
-import OverviewPage from '../../src/routes/+page.svelte';
 import JobsPage from '../../src/routes/jobs/+page.svelte';
 import JobDetailPage from '../../src/routes/jobs/[id]/+page.svelte';
 import Status from '../../src/lib/ui/Status.svelte';
@@ -275,33 +274,7 @@ describe('JsonView and Callout', () => {
 	});
 });
 
-describe('overview, jobs and job detail pages', () => {
-	it('overview shows health, capabilities counts and latest jobs', () => {
-		render(OverviewPage, {
-			data: {
-				health: { ok: true, status: 'ok', message: null },
-				capabilities: {
-					service: 'coding',
-					profiles: [{ name: 'rust' }],
-					job_kinds: [{ name: 'lint', execution: 'pod' }],
-				},
-				capabilitiesMessage: null,
-				jobs: [
-					{
-						id: 'job-0123456789',
-						kind: 'lint',
-						status: 'queued',
-						timings: { queued_at: '2026-12-17T10:00:00Z' },
-					},
-				],
-				jobsMessage: null,
-			},
-		});
-		expect(document.body.textContent).toContain('ok');
-		expect(document.body.textContent).toContain('lint');
-		expect(document.querySelector('a[href="/jobs/job-0123456789"]')).toBeTruthy();
-	});
-
+describe('jobs and job detail pages', () => {
 	it('jobs page lists jobs with filters and an Older cursor link', () => {
 		render(JobsPage, {
 			data: {

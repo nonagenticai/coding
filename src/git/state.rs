@@ -1165,7 +1165,7 @@ pub async fn commit(
         "workspace_id": meta.id,
         "branch": branch_name,
         "commit": commit_value,
-        "revision": current_revision,
+        "revision": revision,
         "status": status_value,
         "pushed": false,
     }))

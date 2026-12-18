@@ -2035,6 +2035,119 @@ async fn workspace_list_restore_delete_and_static_job_control() {
     db.finish().await;
 }
 
+#[tokio::test]
+async fn job_cancel_with_malformed_id_is_a_400() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    for (path, body) in [
+        ("/api/jobs/cancel", json!({"id": "not-a-uuid"})),
+        ("/api/jobs/not-a-uuid/cancel", json!({})),
+    ] {
+        let resp = post_json(&state, TENANT, path, body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+        let value = body_json(resp).await;
+        assert_eq!(value["error"]["code"], "invalid_request", "{path}: {value}");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("invalid job id")),
+            "{path}: {value}"
+        );
+    }
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn job_submit_rejects_invalid_ci_wait_and_hunt_specs() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let inline = json!({"kind": "inline", "files": [{"path": "src/a.rs", "text": "fn f() {}\n"}]});
+    for (label, body) in [
+        (
+            "ci_wait bad repo",
+            json!({"kind": "ci_wait", "input": {"ci_wait": {"repo": "not-a-repo", "pr": 1}}}),
+        ),
+        (
+            "ci_wait pr and commit",
+            json!({"kind": "ci_wait", "input": {"ci_wait": {
+                "repo": "o/r", "pr": 1, "commit": "0123456789abcdef0123456789abcdef01234567"
+            }}}),
+        ),
+        (
+            "ci_wait neither pr nor commit",
+            json!({"kind": "ci_wait", "input": {"ci_wait": {"repo": "o/r"}}}),
+        ),
+        (
+            "ci_wait zero pr",
+            json!({"kind": "ci_wait", "input": {"ci_wait": {"repo": "o/r", "pr": 0}}}),
+        ),
+        (
+            "hunt unknown mode",
+            json!({"kind": "hunt", "input": {
+                "source": inline.clone(), "hunt": {"mode": "bogus"}
+            }}),
+        ),
+        (
+            "hunt recheck without baseline",
+            json!({"kind": "hunt", "input": {
+                "source": inline.clone(), "hunt": {"mode": "recheck"}
+            }}),
+        ),
+        (
+            "hunt hunt with baseline",
+            json!({"kind": "hunt", "input": {
+                "source": inline.clone(),
+                "hunt": {"mode": "hunt", "baseline_job_id": "00000000-0000-4000-8000-000000000001"}
+            }}),
+        ),
+        (
+            "hunt unknown profile",
+            json!({"kind": "hunt", "input": {
+                "source": inline.clone(), "hunt": {"profile": "cobol"}
+            }}),
+        ),
+        (
+            "hunt multiple sources rejected",
+            json!({"kind": "hunt", "input": {
+                "sources": [{"name": "one", "profile": "rust", "source": inline.clone()}],
+                "hunt": {"profile": "rust"}
+            }}),
+        ),
+    ] {
+        let resp = post_json(&state, TENANT, "/api/jobs", body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{label}");
+        let value = body_json(resp).await;
+        assert_eq!(
+            value["error"]["code"], "invalid_job_input",
+            "{label}: {value}"
+        );
+    }
+
+    // Valid submit-time specs are still accepted.
+    let hunt = post_json(
+        &state,
+        TENANT,
+        "/api/jobs",
+        json!({"kind": "hunt", "input": {"source": inline.clone(), "hunt": {"profile": "rust"}}}),
+    )
+    .await;
+    assert_eq!(hunt.status(), StatusCode::ACCEPTED);
+    let hunt_body = body_json(hunt).await;
+    assert_eq!(hunt_body["kind"], "hunt", "{hunt_body}");
+    let ci_wait = post_json(
+        &state,
+        TENANT,
+        "/api/jobs",
+        json!({"kind": "ci_wait", "input": {"ci_wait": {"repo": "o/r", "pr": 7}}}),
+    )
+    .await;
+    assert_eq!(ci_wait.status(), StatusCode::ACCEPTED);
+    let ci_wait_body = body_json(ci_wait).await;
+    assert_eq!(ci_wait_body["kind"], "ci_wait", "{ci_wait_body}");
+
+    db.finish().await;
+}
+
 #[allow(clippy::too_many_lines)] // reason: one end-to-end journey over history, checkpoint and restore.
 #[tokio::test]
 async fn workspace_history_checkpoint_and_restore_to_revision() {

@@ -108,6 +108,8 @@ describe('project Files workbench routes and contracts', () => {
 		expect(history).toMatch(/Confirm restore to r/);
 		expect(history).toMatch(/buildCheckpointRequest/);
 		expect(history).toMatch(/buildRestoreRequest/);
+		expect(history).toMatch(/latestRevisionsAfter/);
+		expect(history).toMatch(/olderRevisionsAfter/);
 		expect(history).toMatch(/never writes to GitHub/);
 		expect(history).toMatch(/no revision parameter/);
 	});

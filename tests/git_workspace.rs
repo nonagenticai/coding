@@ -343,6 +343,49 @@ async fn workspace_git_status_commit_branch_diff_restore_flow() {
     db.finish().await;
 }
 
+#[tokio::test]
+async fn git_commit_returns_the_revision_it_recorded() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+    let state = state_for(&pool);
+    let workspace_id = seed_workspace(&pool, TENANT).await;
+    let (status, applied) = post_json_at(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({
+            "id": workspace_id,
+            "expected_revision": 1,
+            "ops": [
+                {"op": "write", "path": "src/extra.rs", "text": "pub fn two() -> u32 { 2 }\n"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "apply: {applied}");
+    assert_eq!(applied["revision"], 2);
+
+    // Pin the commit to revision 1 even though the workspace is at revision 2; the response must
+    // report the recorded revision, not the current one.
+    let (status, committed) = post_json_at(
+        &state,
+        TENANT,
+        "/api/git/commit",
+        json!({
+            "workspace_id": workspace_id,
+            "message": "pin base revision",
+            "revision": 1
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "commit: {committed}");
+    assert_eq!(committed["revision"], 1, "response: {committed}");
+    assert_eq!(committed["commit"]["revision"], 1);
+    assert_eq!(committed["status"]["dirty"], true);
+
+    db.finish().await;
+}
+
 static WEBHOOK_ENV_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 #[tokio::test]

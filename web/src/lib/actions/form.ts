@@ -23,6 +23,11 @@ const MAX_TEST_CASE_DURATION_MS = 604_800_000;
 
 export type SourceMode = 'none' | 'workspace' | 'upload' | 'git' | 'inline';
 
+/** Concrete source kinds a field can send (never the omitted `none` state). */
+export const SOURCE_MODES = ['workspace', 'upload', 'git', 'inline'] as const;
+
+export type ConcreteSourceMode = (typeof SOURCE_MODES)[number];
+
 export interface InlineFileDraft {
 	path: string;
 	text: string;
@@ -134,17 +139,70 @@ function sourceStateFromDefault(value: unknown): SourceFormState | null {
 	}
 }
 
-export function initialSourceState(field: FieldDescriptor, repos: readonly ProjectRepo[]): SourceFormState {
+/**
+ * Concrete source modes an action's source field accepts.
+ *
+ * The catalog descriptor has no allowed-kinds metadata yet, so the two actions whose builders
+ * reject some source kinds carry a minimal frontend rule here: `workspace.create` accepts only
+ * an upload or a GitHub git source, and can omit the source for an empty workspace. Every other
+ * job/route source field accepts all four kinds. Keep this aligned with the Rust builders in
+ * `src/action_catalog/` until the descriptor publishes allowed kinds.
+ */
+export function allowedSourceModes(actionId: string | undefined, field: FieldDescriptor): SourceMode[] {
+	const id = actionId?.trim().toLowerCase();
+	if (id === 'workspace.create' && field.name === 'source') return ['upload', 'git'];
+	// Direct widget renders without an action id still get the descriptor-level rule.
+	if (
+		!id &&
+		field.name === 'source' &&
+		/where the new workspace'?s tree comes from/i.test(field.description)
+	) {
+		return ['upload', 'git'];
+	}
+	return [...SOURCE_MODES];
+}
+
+/** Source mode choices offered by the form widget: allowed kinds plus `none` when optional. */
+export function sourceModeChoices(actionId: string | undefined, field: FieldDescriptor): SourceMode[] {
+	const allowed = allowedSourceModes(actionId, field);
+	return field.required ? allowed : ['none', ...allowed];
+}
+
+function sourceModeLabel(mode: SourceMode): string {
+	switch (mode) {
+		case 'none':
+			return 'no source';
+		case 'workspace':
+			return 'workspace';
+		case 'upload':
+			return 'upload';
+		case 'git':
+			return 'git';
+		case 'inline':
+			return 'inline';
+	}
+}
+
+export function initialSourceState(
+	field: FieldDescriptor,
+	repos: readonly ProjectRepo[],
+	actionId?: string,
+): SourceFormState {
 	const fromDefault = sourceStateFromDefault(field.default);
 	if (fromDefault) return fromDefault;
+	// Optional sources (image_scan's image-or-source, workspace.create's empty workspace) start
+	// omitted unless the descriptor declares a default: sending an unwanted workspace source makes
+	// the service reject the request (image_scan "never both", workspace.create unsupported kind).
+	if (!field.required) return emptySourceState('none');
+	const allowed = allowedSourceModes(actionId, field);
 	const firstRepo = repos[0];
-	if (firstRepo) {
+	if (firstRepo && allowed.includes('workspace')) {
 		const state = emptySourceState('workspace');
 		state.workspaceId = firstRepo.workspace_id;
 		return state;
 	}
-	// An optional source (e.g. image_scan) starts omitted when there is no project workspace.
-	return emptySourceState(field.required ? 'workspace' : 'none');
+	if (allowed.includes('workspace')) return emptySourceState('workspace');
+	return emptySourceState(allowed[0] ?? 'none');
 }
 
 function defaultText(value: unknown): string {
@@ -167,7 +225,7 @@ export function initialFormState(entry: ActionEntry, repos: readonly ProjectRepo
 	for (const field of entry.fields) {
 		switch (field.kind) {
 			case 'source':
-				state[field.name] = initialSourceState(field, repos);
+				state[field.name] = initialSourceState(field, repos, entry.id);
 				break;
 			case 'repo':
 				state[field.name] =
@@ -673,10 +731,27 @@ function buildList(field: FieldDescriptor, label: string, raw: FieldState | unde
 	return { include: true, value: built };
 }
 
-function buildSourceField(field: FieldDescriptor, label: string, raw: FieldState | undefined): BuiltField {
-	const state = isSourceFormState(raw) ? raw : emptySourceState(field.required ? 'workspace' : 'none');
+function buildSourceField(
+	field: FieldDescriptor,
+	label: string,
+	raw: FieldState | undefined,
+	actionId?: string,
+): BuiltField {
+	const allowed = allowedSourceModes(actionId, field);
+	const fallbackMode: SourceMode = field.required
+		? allowed.includes('workspace')
+			? 'workspace'
+			: (allowed[0] ?? 'none')
+		: 'none';
+	const state = isSourceFormState(raw) ? raw : emptySourceState(fallbackMode);
 	if (state.mode === 'none') {
 		return field.required ? { include: false, error: `${label} is required.` } : { include: false };
+	}
+	if (!allowed.includes(state.mode)) {
+		return {
+			include: false,
+			error: `${label}: ${sourceModeLabel(state.mode)} source is not accepted by this action; use ${allowed.join(', ')}.`,
+		};
 	}
 	const built = sourceStateToValue(state);
 	if (built.error) {
@@ -725,7 +800,7 @@ function buildJsonListField(
 	return { include: true, value: parsed.value };
 }
 
-function buildOneField(field: FieldDescriptor, raw: FieldState | undefined): BuiltField {
+function buildOneField(field: FieldDescriptor, raw: FieldState | undefined, actionId?: string): BuiltField {
 	const label = field.title || field.name;
 	if (!isKnownFieldKind(field.kind)) {
 		return { include: false, error: `${label}: unsupported field type "${field.kind}".` };
@@ -738,7 +813,7 @@ function buildOneField(field: FieldDescriptor, raw: FieldState | undefined): Bui
 		case 'list':
 			return buildList(field, label, raw);
 		case 'source':
-			return buildSourceField(field, label, raw);
+			return buildSourceField(field, label, raw, actionId);
 		case 'edits':
 			return buildJsonListField(field, label, raw, 'edits');
 		case 'named_sources':
@@ -758,7 +833,7 @@ export function buildActionFields(entry: ActionEntry, state: ActionFormState): A
 	const fields: Record<string, unknown> = {};
 	const errors: Record<string, string> = {};
 	for (const field of entry.fields) {
-		const built = buildOneField(field, state[field.name]);
+		const built = buildOneField(field, state[field.name], entry.id);
 		if (built.error) errors[field.name] = built.error;
 		if (built.include) fields[field.name] = built.value;
 	}

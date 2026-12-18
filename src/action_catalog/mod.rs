@@ -363,8 +363,6 @@ pub enum ActionBinding {
     Job(crate::domain::JobKind),
     /// One analysis family, submitted as an `analyze` job.
     Analyze(crate::domain::AnalyzeFamily),
-    /// One scan check, submitted as a `scan` job.
-    Scan(ScanCheck),
     /// One legacy `github` job operation.
     Github(crate::domain::GithubOperation),
     /// One typed GitHub gateway operation.
@@ -380,30 +378,6 @@ pub enum ActionBinding {
         /// Static route path.
         path: &'static str,
     },
-}
-
-/// One scan check published by the capabilities document.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScanCheck {
-    /// Committed-secret scan (Betterleaks).
-    Secret,
-    /// Vulnerable-dependency scan.
-    Dependencies,
-    /// Infrastructure-as-code misconfiguration scan.
-    Iac,
-}
-
-impl ScanCheck {
-    /// Stable wire spelling matching the capabilities document.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Secret => "secret",
-            Self::Dependencies => "dependencies",
-            Self::Iac => "iac",
-        }
-    }
 }
 
 /// One durable-workspace operation or edit-op family.
@@ -836,22 +810,8 @@ mod tests {
     }
 
     #[test]
-    fn every_scan_check_and_workspace_action_has_a_catalog_entry() {
+    fn every_workspace_action_has_a_catalog_entry() {
         let catalog = catalog();
-        let checks: Vec<ScanCheck> = catalog
-            .actions
-            .iter()
-            .filter_map(|entry| match entry.binding {
-                ActionBinding::Scan(check) => Some(check),
-                _ => None,
-            })
-            .collect();
-        for check in all_scan_checks() {
-            assert!(
-                checks.contains(&check),
-                "ScanCheck::{check:?} has no catalog entry"
-            );
-        }
         let workspace: Vec<WorkspaceAction> = catalog
             .actions
             .iter()
@@ -875,10 +835,9 @@ mod tests {
         for entry in &catalog.actions {
             assert!(seen.insert(entry.id.clone()), "duplicate id {}", entry.id);
             let expected_target = match entry.binding {
-                ActionBinding::Job(_)
-                | ActionBinding::Analyze(_)
-                | ActionBinding::Scan(_)
-                | ActionBinding::Github(_) => ExecutionTarget::Job,
+                ActionBinding::Job(_) | ActionBinding::Analyze(_) | ActionBinding::Github(_) => {
+                    ExecutionTarget::Job
+                }
                 ActionBinding::Gateway(_) => ExecutionTarget::Github,
                 ActionBinding::Workspace(_) => ExecutionTarget::Workspace,
                 ActionBinding::Session(_) => ExecutionTarget::Session,
@@ -984,6 +943,8 @@ mod tests {
                     "behaviour" => {
                         r#"{"cases":[{"name":"c1"}],"sides":{"target":{"kind":"cli","start":["true"]}}}"#
                     }
+                    "diagrams" => r#"[{"kind":"class"}]"#,
+                    "snippets" => r#"[{"name":"a","language":"rust","code":"fn a() {}"}]"#,
                     _ => "example",
                 };
                 values.insert(field.name.to_owned(), json!(text));
@@ -1031,11 +992,18 @@ mod tests {
                     }
                 }
                 FieldKind::Source => json!({"kind": "workspace", "id": "ws-example"}),
-                FieldKind::NamedSources => json!([{
-                    "name": "target",
-                    "profile": "rust",
-                    "source": {"kind": "inline", "files": []}
-                }]),
+                FieldKind::NamedSources => json!([
+                    {
+                        "name": "target",
+                        "profile": "rust",
+                        "source": {"kind": "workspace", "id": "ws-example"}
+                    },
+                    {
+                        "name": "origin",
+                        "profile": "rust",
+                        "source": {"kind": "workspace", "id": "ws-origin"}
+                    }
+                ]),
             };
             values.insert(field.name.to_owned(), value);
         }
@@ -1044,6 +1012,9 @@ mod tests {
         }
         if entry.id == "workspace.import" {
             values.insert("repo".to_owned(), json!("owner/repo"));
+        }
+        if entry.id == "job.ci_wait" {
+            values.insert("pr".to_owned(), json!(1));
         }
         values
     }
@@ -1154,10 +1125,6 @@ mod tests {
             GithubOperation::PrComment,
             GithubOperation::IssueComment,
         ]
-    }
-
-    fn all_scan_checks() -> Vec<ScanCheck> {
-        vec![ScanCheck::Secret, ScanCheck::Dependencies, ScanCheck::Iac]
     }
 
     fn all_workspace_actions() -> Vec<WorkspaceAction> {

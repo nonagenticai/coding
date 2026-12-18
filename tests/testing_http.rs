@@ -1189,3 +1189,67 @@ async fn testing_execution_job_context_round_trips_and_invalid_context_is_refuse
 
     db.finish().await;
 }
+
+#[tokio::test]
+async fn recorded_run_rejects_duplicate_job_and_workspace_mismatch() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let workspace = create_workspace(&state, &[("src/lib.rs", "pub fn f() -> i32 { 1 }\n")]).await;
+    let other_workspace =
+        create_workspace(&state, &[("src/lib.rs", "pub fn g() -> i32 { 2 }\n")]).await;
+    let job = store::create_job(
+        &db.pool,
+        TENANT,
+        JobKind::Test,
+        Some(&workspace),
+        &json!({"source": {"kind": "workspace", "id": workspace}}),
+        None,
+        900,
+        "testing-http-record-hash",
+    )
+    .await
+    .expect("create test job");
+
+    let body = json!({
+        "workspace_id": workspace,
+        "job_id": job.id,
+        "cases": [{"name": "t1", "status": "passed"}]
+    });
+    let recorded = post_ok(&state, "/api/testing/history/record", body.clone()).await;
+    assert_eq!(recorded["job_id"], job.id);
+    assert_eq!(recorded["source"], "recorded");
+
+    // The same job cannot be attached to a second recorded run: 409, not a 500.
+    let duplicate = post_json(&state, TENANT, "/api/testing/history/record", body).await;
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    let duplicate_body = body_json(duplicate).await;
+    assert_eq!(duplicate_body["error"]["code"], "conflict");
+    assert!(
+        duplicate_body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("already recorded"))
+    );
+
+    // A job owned by another workspace in the same tenant is refused as a bad request.
+    let mismatch = post_json(
+        &state,
+        TENANT,
+        "/api/testing/history/record",
+        json!({
+            "workspace_id": other_workspace,
+            "job_id": job.id,
+            "cases": [{"name": "t1", "status": "passed"}]
+        }),
+    )
+    .await;
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    let mismatch_body = body_json(mismatch).await;
+    assert_eq!(mismatch_body["error"]["code"], "invalid_request");
+    assert!(
+        mismatch_body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("belongs to workspace"))
+    );
+
+    db.finish().await;
+}

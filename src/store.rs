@@ -329,8 +329,8 @@ pub async fn list_jobs(
 ///
 /// # Errors
 ///
-/// `AppError::Database` when the update fails, plus every error [`get_job`] returns for a job
-/// that is already terminal or unknown.
+/// `AppError::BadRequest` for an id that is not a UUID, `AppError::Database` when the update
+/// fails, plus every error [`get_job`] returns for a job that is already terminal or unknown.
 pub async fn cancel_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, AppError> {
     let sql = format!(
         r"
@@ -347,7 +347,8 @@ pub async fn cancel_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, Ap
         .bind(tenant)
         .bind(id)
         .fetch_optional(&mut *tx)
-        .await?;
+        .await
+        .map_err(|error| map_job_id_error(error, id))?;
     let Some(row) = updated else {
         // Already terminal or unknown: return the current state, still tenant-scoped.
         tx.rollback().await?;

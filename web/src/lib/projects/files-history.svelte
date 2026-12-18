@@ -9,10 +9,13 @@
 	import { workspaceCheckpoint, workspaceDiff, workspaceRestore, workspaceRevisions } from './files-api';
 	import FilesDiff from './files-diff.svelte';
 	import {
+		HISTORY_REVISION_PAGE_LIMIT,
 		buildCheckpointRequest,
 		buildDiffRequest,
 		buildRestoreRequest,
 		buildRevisionsRequest,
+		latestRevisionsAfter,
+		olderRevisionsAfter,
 		validateCheckpointLabel,
 		type DiffSummary,
 		type WorkspaceRevision,
@@ -33,10 +36,12 @@
 	} = $props();
 
 	let revisions = $state<WorkspaceRevision[]>([]);
-	let next = $state<number | null>(null);
 	let loadingRevisions = $state(false);
 	let revError = $state<string | null>(null);
 	let loadToken = 0;
+	let lastWorkspace: string | null | undefined = undefined;
+	let lastRefresh: number | null = null;
+	let lastCurrent: number | null | undefined = undefined;
 
 	let checkpointLabel = $state('');
 	let checkpointing = $state(false);
@@ -53,6 +58,10 @@
 	let diffError = $state<string | null>(null);
 
 	const ordered = $derived([...revisions].reverse());
+	const oldestRevision = $derived(
+		revisions.length === 0 ? null : revisions.reduce((min, entry) => Math.min(min, entry.revision), Infinity),
+	);
+	const hasOlder = $derived(oldestRevision !== null && oldestRevision > 0);
 	const labelIssue = $derived(validateCheckpointLabel(checkpointLabel));
 	const checkpointProblem = $derived.by(() => {
 		if (!workspaceId) return 'No workspace selected.';
@@ -65,27 +74,52 @@
 		restoreConfirm === null ? null : (revisions.find((r) => r.revision === restoreConfirm) ?? null),
 	);
 
-	// Reload revisions when the workspace changes or the page applies a mutation (refreshKey).
+	// Reload the newest revision page when the workspace, the applied mutation (refreshKey) or
+	// the current revision changes. The initial load waits for a known current revision so it can
+	// anchor the oldest-first API at the newest page instead of showing the oldest 50 revisions.
 	$effect(() => {
 		const id = workspaceId;
 		const key = refreshKey;
-		if (!id) {
-			untrack(() => {
-				void key;
+		const current = currentRevision;
+		untrack(() => {
+			if (!id) {
+				lastWorkspace = id;
+				lastRefresh = key;
+				lastCurrent = current;
 				loadToken += 1;
 				revisions = [];
-				next = null;
 				loadingRevisions = false;
 				revError = null;
-			});
-			return;
-		}
-		untrack(() => {
-			void key;
-			diffSummary = null;
-			diffError = null;
-			diffLoading = false;
-			void loadRevisions(id, true);
+				return;
+			}
+			if (id !== lastWorkspace) {
+				lastWorkspace = id;
+				lastRefresh = key;
+				lastCurrent = current;
+				diffSummary = null;
+				diffError = null;
+				diffLoading = false;
+				revisions = [];
+				revError = null;
+				loadingRevisions = current !== null;
+				if (current !== null) void loadRevisions(id, true, current);
+				return;
+			}
+			if (key !== lastRefresh || current !== lastCurrent) {
+				lastRefresh = key;
+				lastCurrent = current;
+				diffSummary = null;
+				diffError = null;
+				diffLoading = false;
+				if (current !== null) {
+					void loadRevisions(id, true, current);
+				} else {
+					loadToken += 1;
+					revisions = [];
+					loadingRevisions = false;
+					revError = null;
+				}
+			}
 		});
 	});
 
@@ -106,32 +140,51 @@
 		});
 	});
 
-	async function loadRevisions(id: string, reset: boolean, after?: number) {
-		const token = reset ? (loadToken += 1) : loadToken;
-		if (reset) {
-			loadingRevisions = true;
-			revError = null;
+	function sortedUniqueRevisions(entries: WorkspaceRevision[]): WorkspaceRevision[] {
+		const byRevision = new Map<number, WorkspaceRevision>();
+		for (const entry of entries) {
+			if (Number.isSafeInteger(entry.revision) && entry.revision >= 0) {
+				byRevision.set(entry.revision, entry);
+			}
 		}
+		return [...byRevision.values()].sort((left, right) => left.revision - right.revision);
+	}
+
+	async function loadRevisions(id: string, reset: boolean, current: number | null, olderThan?: number) {
+		const token = (loadToken += 1);
+		loadingRevisions = true;
+		if (reset) revError = null;
 		try {
-			const opts: { limit: number; after?: number } = { limit: 50 };
-			if (after !== undefined) opts.after = after;
+			const opts: { limit: number; after?: number } = { limit: HISTORY_REVISION_PAGE_LIMIT };
+			if (reset) {
+				const after = latestRevisionsAfter(current, HISTORY_REVISION_PAGE_LIMIT);
+				if (after !== undefined) opts.after = after;
+			} else if (olderThan !== undefined) {
+				const after = olderRevisionsAfter(olderThan, HISTORY_REVISION_PAGE_LIMIT);
+				if (after !== undefined) opts.after = after;
+			}
 			const response = await workspaceRevisions(buildRevisionsRequest(id, opts));
 			if (token !== loadToken || workspaceId !== id) return;
 			const page = Array.isArray(response.revisions) ? response.revisions : [];
-			revisions = reset ? page : [...revisions, ...page];
-			next = typeof response.next === 'number' ? response.next : null;
+			if (reset) {
+				revisions = sortedUniqueRevisions(page);
+			} else {
+				const older = olderThan === undefined ? page : page.filter((entry) => entry.revision < olderThan);
+				revisions = sortedUniqueRevisions([...revisions, ...older]);
+			}
 		} catch (err) {
 			if (token !== loadToken || workspaceId !== id) return;
 			if (err instanceof ApiError && err.status === 401) return;
 			revError = errorMessage(err, 'Could not load workspace revisions.');
+			if (reset) revisions = [];
 		} finally {
 			if (token === loadToken) loadingRevisions = false;
 		}
 	}
 
 	async function loadMore() {
-		if (!workspaceId || next === null || loadingRevisions) return;
-		await loadRevisions(workspaceId, false, next);
+		if (!workspaceId || loadingRevisions || oldestRevision === null || oldestRevision <= 0) return;
+		await loadRevisions(workspaceId, false, currentRevision, oldestRevision);
 	}
 
 	async function saveCheckpoint(event: Event) {
@@ -149,7 +202,7 @@
 			const response = await workspaceCheckpoint(built.request);
 			checkpointNotice = `Labelled revision r${response.revision} as “${response.label}” (cause ${response.cause}). Labelling does not create a new revision.`;
 			checkpointLabel = '';
-			await loadRevisions(workspaceId, true);
+			await loadRevisions(workspaceId, true, currentRevision);
 		} catch (err) {
 			if (err instanceof ApiError && err.status === 401) return;
 			checkpointError = errorMessage(err, 'Could not save the checkpoint label.');
@@ -184,7 +237,7 @@
 			restoreNotice = response.changed
 				? `Restored the workspace to revision r${target}: ${response.restored} file(s) restored, ${response.deleted} deleted; the workspace is now revision r${response.revision}.`
 				: `The workspace already matched revision r${target}; nothing changed (still revision r${response.revision}).`;
-			await loadRevisions(workspaceId, true);
+			await loadRevisions(workspaceId, true, response.revision);
 			await onRestored();
 		} catch (err) {
 			if (err instanceof ApiError && err.status === 401) return;
@@ -347,7 +400,11 @@
 					{currentRevision !== null ? `Current revision r${currentRevision}` : 'Current revision unknown'}
 				</span>
 			</div>
-			{#if loadingRevisions && revisions.length === 0}
+			{#if !workspaceId}
+				<p class="empty">Select a workspace to load its revisions.</p>
+			{:else if currentRevision === null}
+				<p class="empty">Waiting for the current workspace revision before loading revisions…</p>
+			{:else if loadingRevisions && revisions.length === 0}
 				<p class="empty">Loading revisions…</p>
 			{:else if revisions.length === 0}
 				<p class="empty">No revisions are recorded for this workspace yet.</p>
@@ -390,10 +447,10 @@
 						</tbody>
 					</table>
 				</div>
-				{#if next !== null}
+				{#if hasOlder}
 					<div class="row">
 						<button class="btn sm" type="button" disabled={loadingRevisions} onclick={() => void loadMore()}>
-							{loadingRevisions ? 'Loading…' : 'Load more revisions'}
+							{loadingRevisions ? 'Loading…' : 'Load older revisions'}
 						</button>
 					</div>
 				{/if}

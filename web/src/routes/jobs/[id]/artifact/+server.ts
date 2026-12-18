@@ -7,7 +7,7 @@
 // sha256(download) equals the artifact manifest's sha256 — with a Content-Disposition filename.
 import type { RequestHandler } from './$types';
 import { CODING_UPSTREAM } from '$app/env/private';
-import { requireSession } from '$lib/server/session';
+import { clearIdTokenCookie, clearSessionCookie, requireSession, resolveSession } from '$lib/server/session';
 import { errorResponse } from '$lib/helpers';
 import { artifactFileName } from '$lib/jobs/history-artifacts';
 
@@ -22,6 +22,36 @@ function validSource(source: string): boolean {
 		Buffer.byteLength(source, 'utf8') <= MAX_SOURCE_NAME_BYTES &&
 		!/[\u0000-\u001f\u007f]/.test(source)
 	);
+}
+
+type ArtifactAttempt = { ok: true; response: Response } | { ok: false; response: Response };
+
+async function fetchArtifact(accessToken: string, body: Record<string, string>): Promise<ArtifactAttempt> {
+	const base = CODING_UPSTREAM.replace(/\/+$/, '');
+	try {
+		const response = await fetch(`${base}/api/jobs/artifacts`, {
+			method: 'POST',
+			headers: {
+				authorization: `Bearer ${accessToken}`,
+				accept: 'application/json',
+				'content-type': 'application/json',
+				'accept-encoding': 'identity',
+			},
+			body: JSON.stringify(body),
+			redirect: 'manual',
+			signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+		});
+		return { ok: true, response };
+	} catch (err) {
+		const name = (err as { name?: string } | null)?.name;
+		const timedOut = name === 'TimeoutError' || name === 'AbortError';
+		return {
+			ok: false,
+			response: timedOut
+				? errorResponse(504, 'upstream_timeout', 'Coding service timed out', true)
+				: errorResponse(502, 'upstream_unavailable', 'Coding service unavailable', true),
+		};
+	}
 }
 
 export const GET: RequestHandler = async ({ params, cookies, url }) => {
@@ -50,27 +80,28 @@ export const GET: RequestHandler = async ({ params, cookies, url }) => {
 	const body: Record<string, string> = { id: jobId, kind };
 	if (source) body.source = source;
 
-	const base = CODING_UPSTREAM.replace(/\/+$/, '');
-	let upstream: Response;
-	try {
-		upstream = await fetch(`${base}/api/jobs/artifacts`, {
-			method: 'POST',
-			headers: {
-				authorization: `Bearer ${session.access_token}`,
-				accept: 'application/json',
-				'content-type': 'application/json',
-				'accept-encoding': 'identity',
-			},
-			body: JSON.stringify(body),
-			redirect: 'manual',
-			signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-		});
-	} catch (err) {
-		const name = (err as { name?: string } | null)?.name;
-		const timedOut = name === 'TimeoutError' || name === 'AbortError';
-		return timedOut
-			? errorResponse(504, 'upstream_timeout', 'Coding service timed out', true)
-			: errorResponse(502, 'upstream_unavailable', 'Coding service unavailable', true);
+	const first = await fetchArtifact(session.access_token, body);
+	if (!first.ok) return first.response;
+	let upstream = first.response;
+
+	if (upstream.status === 401) {
+		// One forced refresh + retry, matching pageUpstream/proxy. The request body is a small
+		// JSON object, so retrying it is safe.
+		const forced = await resolveSession(cookies, { force: true });
+		if (forced.kind === 'unavailable') {
+			return errorResponse(503, 'auth_unavailable', 'Sign-in service temporarily unavailable', true);
+		}
+		if (forced.kind !== 'ok') {
+			return errorResponse(401, 'unauthorized', 'Sign in to continue');
+		}
+		const retry = await fetchArtifact(forced.session.access_token, body);
+		if (!retry.ok) return retry.response;
+		if (retry.response.status === 401) {
+			clearSessionCookie(cookies);
+			clearIdTokenCookie(cookies);
+			return errorResponse(401, 'unauthorized', 'Sign in to continue');
+		}
+		upstream = retry.response;
 	}
 
 	if (!upstream.ok) {

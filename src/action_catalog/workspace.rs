@@ -570,11 +570,17 @@ fn build_architecture(values: &Map<String, Value>) -> Result<ActionRequest, Acti
 }
 
 fn parse_diagrams(values: &Map<String, Value>) -> Result<Vec<DiagramItem>, ActionError> {
-    let Some(raw) = build::string(values, "diagrams") else {
-        return Ok(Vec::new());
-    };
-    serde_json::from_str::<Vec<DiagramItem>>(&raw)
-        .map_err(|error| ActionError::field("diagrams", format!("invalid diagram list: {error}")))
+    let raw = build::required_string(values, "diagrams")?;
+    let diagrams = serde_json::from_str::<Vec<DiagramItem>>(&raw).map_err(|error| {
+        ActionError::field("diagrams", format!("invalid diagram list: {error}"))
+    })?;
+    if diagrams.is_empty() {
+        return Err(ActionError::field(
+            "diagrams",
+            "must name at least one diagram",
+        ));
+    }
+    Ok(diagrams)
 }
 
 fn build_diagrams(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
@@ -1229,10 +1235,15 @@ pub fn entries() -> Vec<ActionEntry> {
                 FieldDescriptor::text(
                     "diagrams",
                     "Diagrams",
-                    "Required for this route: JSON list of {\"kind\", \"formats\"?} entries; kind is \
-                     class, package, component, sequence, er or use_case; formats are conveyor_uml, \
-                     mermaid, plantuml or dot (default conveyor_uml and mermaid).",
-                ),
+                    "Required for this route: JSON list of {\"kind\", \"formats\"?} entries (at least \
+                     one); kind is class, package, component, sequence, er or use_case; formats are \
+                     conveyor_uml, mermaid, plantuml or dot (default conveyor_uml and mermaid).",
+                )
+                .required()
+                .limits(FieldLimits {
+                    min_items: Some(1),
+                    ..FieldLimits::default()
+                }),
             ],
             build_diagrams,
         ),
@@ -1352,6 +1363,9 @@ mod tests {
                 continue;
             }
             let value = match field.kind {
+                FieldKind::Text if field.name == "diagrams" => {
+                    json!(r#"[{"kind":"class"}]"#)
+                }
                 FieldKind::String | FieldKind::Text | FieldKind::Path | FieldKind::Ref => {
                     json!("example")
                 }
