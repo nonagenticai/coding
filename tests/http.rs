@@ -230,6 +230,11 @@ async fn capabilities_route_is_static_and_in_openapi() {
             .as_array()
             .is_some_and(|ecosystems| ecosystems.contains(&serde_json::json!("rust")))
     );
+    assert!(
+        doc["schemas"]
+            .as_array()
+            .is_some_and(|schemas| schemas.contains(&serde_json::json!("coding.duplication/5")))
+    );
     let checks = doc["scan_checks"].as_array().expect("scan checks");
     for name in ["secret", "dependencies", "iac"] {
         assert!(
@@ -2206,6 +2211,38 @@ async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
     let fetched = resp.into_body().collect().await.expect("body").to_bytes();
     assert_eq!(fetched.as_ref(), raw);
     assert_eq!(coding::workspace::sha256_hex(&fetched), raw_sha);
+
+    // `/5` (current contract) is accepted alongside legacy `/2`–`/4`.
+    let raw5: &[u8] = br#"{"format":"coding.duplication/5","engine":{"name":"coding-duplication","version":"5.0.0","contract":"coding.duplication/5"}}"#;
+    let raw5_sha = coding::workspace::sha256_hex(raw5);
+    let raw5_upload = serde_json::json!({
+        "kind": "duplication_report",
+        "format": "coding.duplication/5",
+        "encoding": "gzip+json",
+        "sha256": raw5_sha,
+        "data": coding::runner::mutate::encode_gzip_base64(raw5),
+    });
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts/upload",
+        None,
+        Some(&token),
+        &raw5_upload,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts",
+        Some(&tenant),
+        None,
+        &serde_json::json!({"id": job.id, "kind": "duplication_report"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let fetched = resp.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(fetched.as_ref(), raw5);
+    assert_eq!(coding::workspace::sha256_hex(&fetched), raw5_sha);
 
     sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
         .bind(&tenant)

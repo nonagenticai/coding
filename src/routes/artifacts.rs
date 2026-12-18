@@ -1,5 +1,5 @@
 //! Complete report artifact transport: narrow upload (per-job capability token) and tenant
-//! fetch for the full duplication report (`coding.duplication/4`; `/2`/`/3` accepted for legacy runners).
+//! fetch for the full duplication report (`coding.duplication/5`; `/2`–`/4` accepted for legacy runners).
 //!
 //! The upload body carries standard base64 of the gzip-compressed UTF-8 JSON report; `sha256`
 //! is over the uncompressed JSON. The routes are bounded: at most
@@ -30,6 +30,7 @@ const KNOWN_ARTIFACT_FORMATS: &[&str] = &[
     "coding.duplication/2",
     "coding.duplication/3",
     "coding.duplication/4",
+    "coding.duplication/5",
 ];
 /// The only encoding accepted by this transport.
 const ARTIFACT_ENCODING: &str = "gzip+json";
@@ -45,7 +46,7 @@ pub struct JobArtifactUpload {
     /// Named source for a multi-source job; absent for a single-source job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Payload format (`coding.duplication/4`, or legacy `/2`/`/3`).
+    /// Payload format (`coding.duplication/5`, or legacy `/2`–`/4`).
     pub format: String,
     /// `gzip+json`.
     pub encoding: String,

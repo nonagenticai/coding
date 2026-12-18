@@ -446,6 +446,7 @@ const SCHEMAS: &[&str] = &[
     "coding.duplication/2",
     "coding.duplication/3",
     "coding.duplication/4",
+    "coding.duplication/5",
     "coding.contracts/1",
 ];
 
@@ -561,7 +562,7 @@ const DUPLICATION_THRESHOLDS: &[LimitCapability] = &[
         name: "near_similarity_bp",
         value: 6_500,
         unit: "basis_points",
-        description: "Minimum full shingle-set Jaccard similarity for a near cluster (65%; at least half the smaller shingle set must be shared).",
+        description: "Minimum sequence-aware shingle similarity for a near cluster (65%; metric token_sequence_shingle_jaccard_v2 in contract coding.duplication/5).",
     },
     LimitCapability {
         name: "block_min_tokens",
@@ -956,6 +957,8 @@ mod tests {
                 .any(|kind| kind.name == "parity_behaviour" && kind.execution == "pod")
         );
         assert!(doc.schemas.contains(&"coding.graph/1"));
+        assert!(doc.schemas.contains(&"coding.duplication/5"));
+        assert!(doc.schemas.contains(&"coding.duplication/4"));
         assert!(rust.coverage && rust.test_discovery);
         assert!(rust.coverage_formats.contains(&"lcov"));
         let js = doc
