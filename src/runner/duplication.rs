@@ -3585,7 +3585,9 @@ mod tests {
 
     #[test]
     fn overlapping_same_file_block_windows_are_not_clustered() {
-        let source = "def alpha():\n    total = 0\n    count = 1\n    flag = True\n    total = 0\n    count = 1\n    flag = True\n    total = 0\n    count = 1\n    flag = True\n    return total\n";
+        // Three-statement windows carry 15 tokens each (block_min_tokens = 10); the two copies
+        // at lines 2-4 and 5-7 are disjoint, so the cluster is kept with non-overlapping members.
+        let source = "def alpha():\n    total = total + 1\n    count = count + 1\n    flag = flag or True\n    total = total + 1\n    count = count + 1\n    flag = flag or True\n    return total + count + int(flag)\n";
         let files = vec![input("a.py", source)];
         let outcome = detect_with_options(&files, &block_options(), false);
         assert!(!outcome.retained.is_empty(), "{outcome:?}");
