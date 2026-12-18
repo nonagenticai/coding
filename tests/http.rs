@@ -204,7 +204,12 @@ async fn capabilities_route_is_static_and_in_openapi() {
     assert_eq!(runner["repo_file_refs"], true);
     assert_eq!(runner["java"], true);
     assert_eq!(runner["csharp"], true);
+    assert_eq!(runner["analyze_exhaustive"], true);
     assert!(runner["profiles"].is_array());
+    assert_eq!(
+        doc["duplication_modes"],
+        serde_json::json!(["bounded", "exhaustive"])
+    );
 
     let families = doc["analyze_families"]
         .as_array()
@@ -230,11 +235,20 @@ async fn capabilities_route_is_static_and_in_openapi() {
             .as_array()
             .is_some_and(|ecosystems| ecosystems.contains(&serde_json::json!("rust")))
     );
-    assert!(
-        doc["schemas"]
-            .as_array()
-            .is_some_and(|schemas| schemas.contains(&serde_json::json!("coding.duplication/5")))
-    );
+    for schema in [
+        "coding.duplication/2",
+        "coding.duplication/3",
+        "coding.duplication/4",
+        "coding.duplication/5",
+        "coding.duplication/6",
+    ] {
+        assert!(
+            doc["schemas"]
+                .as_array()
+                .is_some_and(|schemas| schemas.contains(&serde_json::json!(schema))),
+            "capabilities must advertise {schema}"
+        );
+    }
     let checks = doc["scan_checks"].as_array().expect("scan checks");
     for name in ["secret", "dependencies", "iac"] {
         assert!(
@@ -460,6 +474,79 @@ async fn create_job_without_a_source_is_400_for_test_lint_build() {
         );
         assert_eq!(body["error"]["retryable"], false);
     }
+}
+
+#[tokio::test]
+async fn create_job_rejects_invalid_duplication_v6_mode_budget_and_cursor() {
+    let source = serde_json::json!({
+        "kind": "inline",
+        "files": [{"path": "a.py", "text": "def add(a, b):\n    return a + b\n"}]
+    });
+    let request = |duplication: serde_json::Value| {
+        serde_json::json!({
+            "kind": "analyze",
+            "input": {
+                "source": source.clone(),
+                "analyze": {"families": ["duplication"], "duplication": duplication}
+            }
+        })
+    };
+    for (duplication, needle) in [
+        (
+            serde_json::json!({"cursor": "pairs:1"}),
+            "cursor is only valid",
+        ),
+        (
+            serde_json::json!({"mode": "bounded", "cursor": "pairs:1"}),
+            "cursor is only valid",
+        ),
+        (
+            serde_json::json!({"budget": {"max_pairs_verified": 10}}),
+            "budget is only valid",
+        ),
+        (
+            serde_json::json!({"mode": "bounded", "budget": {"max_pairs_verified": 10}}),
+            "budget is only valid",
+        ),
+        (
+            serde_json::json!({"mode": "exhaustive", "cursor": "not-a-cursor"}),
+            "malformed",
+        ),
+        (
+            serde_json::json!({"mode": "exhaustive", "cursor": "pairs:01"}),
+            "malformed",
+        ),
+        (
+            serde_json::json!({"mode": "exhaustive", "cursor": ""}),
+            "malformed",
+        ),
+        (
+            serde_json::json!({"mode": "exhaustive", "budget": {"max_pairs_verified": 0}}),
+            "max_pairs_verified",
+        ),
+    ] {
+        let resp = post_job(state(), "contract-tenant", request(duplication.clone())).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{duplication}");
+        let body = body_json(resp).await;
+        assert_eq!(
+            body["error"]["code"], "invalid_job_input",
+            "{duplication}: {body}"
+        );
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(needle),
+            "{duplication}: expected {needle:?} in {message:?}"
+        );
+    }
+    // Unknown mode values are refused by the closed schema.
+    let resp = post_job(
+        state(),
+        "contract-tenant",
+        request(serde_json::json!({"mode": "deep"})),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["error"]["code"], "invalid_job_input");
 }
 
 #[tokio::test]
@@ -2347,7 +2434,7 @@ async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
     assert_eq!(fetched.as_ref(), raw);
     assert_eq!(coding::workspace::sha256_hex(&fetched), raw_sha);
 
-    // `/5` (current contract) is accepted alongside legacy `/2`–`/4`.
+    // `/5` is accepted alongside legacy `/2`–`/4`.
     let v5_payload: &[u8] = br#"{"format":"coding.duplication/5","engine":{"name":"coding-duplication","version":"5.0.0","contract":"coding.duplication/5"}}"#;
     let v5_digest = coding::workspace::sha256_hex(v5_payload);
     let v5_upload = serde_json::json!({
@@ -2378,6 +2465,72 @@ async fn job_artifacts_round_trip_upsert_and_isolate_tenants() {
     let fetched = resp.into_body().collect().await.expect("body").to_bytes();
     assert_eq!(fetched.as_ref(), v5_payload);
     assert_eq!(coding::workspace::sha256_hex(&fetched), v5_digest);
+
+    // `/2` (oldest accepted legacy format) still round-trips.
+    let v2_payload: &[u8] = br#"{"format":"coding.duplication/2","clusters":[]}"#;
+    let v2_digest = coding::workspace::sha256_hex(v2_payload);
+    let v2_upload = serde_json::json!({
+        "kind": "duplication_report",
+        "format": "coding.duplication/2",
+        "encoding": "gzip+json",
+        "sha256": v2_digest,
+        "data": coding::runner::mutate::encode_gzip_base64(v2_payload),
+    });
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts/upload",
+        None,
+        Some(&token),
+        &v2_upload,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts",
+        Some(&tenant),
+        None,
+        &serde_json::json!({"id": job.id, "kind": "duplication_report"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let fetched = resp.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(fetched.as_ref(), v2_payload);
+
+    // `/6` (current contract) is accepted and fetched byte-identically.
+    let v6_payload: &[u8] = br#"{"format":"coding.duplication/6","mode":"bounded","discovery":{"complete":true,"budget_exhausted":false,"cursor":null,"enumeration":{"complete":true,"units_total":2,"units_eligible":2,"units_represented":2,"units_unrepresentable":0},"representation":{"complete":true,"units_with_complete_shingles":2,"shingles_total":8},"candidates":{"complete":true,"candidate_pairs":1},"verification":{"complete":true,"pairs_verified":1,"pairs_remaining":0},"clustering":{"complete":true,"clusters_derived":1}},"delivery":{"clusters_retained":1,"clusters_omitted":0,"items_returned":1,"items_omitted":0,"complete":true},"engine":{"name":"coding-duplication","version":"6.0.0","contract":"coding.duplication/6"}}"#;
+    let v6_digest = coding::workspace::sha256_hex(v6_payload);
+    let v6_upload = serde_json::json!({
+        "kind": "duplication_report",
+        "format": "coding.duplication/6",
+        "encoding": "gzip+json",
+        "sha256": v6_digest,
+        "data": coding::runner::mutate::encode_gzip_base64(v6_payload),
+    });
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts/upload",
+        None,
+        Some(&token),
+        &v6_upload,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let uploaded = body_json(resp).await;
+    assert_eq!(uploaded["format"], "coding.duplication/6");
+    assert_eq!(uploaded["sha256"], v6_digest);
+    let resp = post_artifact(
+        state.clone(),
+        "/api/jobs/artifacts",
+        Some(&tenant),
+        None,
+        &serde_json::json!({"id": job.id, "kind": "duplication_report"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let fetched = resp.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(fetched.as_ref(), v6_payload);
+    assert_eq!(coding::workspace::sha256_hex(&fetched), v6_digest);
 
     sqlx::query("DELETE FROM jobs WHERE tenant_id = $1")
         .bind(&tenant)

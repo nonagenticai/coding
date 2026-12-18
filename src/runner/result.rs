@@ -14,6 +14,7 @@ use std::io::Write;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::domain::DuplicationMode;
 use crate::runner::coverage::CoverageReport;
 use crate::runner::discovery::TestListReport;
 
@@ -357,9 +358,9 @@ pub struct DuplicationCluster {
 /// The duplication engine's stable identity.
 pub const DUPLICATION_ENGINE_NAME: &str = "coding-duplication";
 /// The engine implementation version.
-pub const DUPLICATION_ENGINE_VERSION: &str = "5.0.0";
+pub const DUPLICATION_ENGINE_VERSION: &str = "6.0.0";
 /// The report/artifact contract version.
-pub const DUPLICATION_CONTRACT: &str = "coding.duplication/5";
+pub const DUPLICATION_CONTRACT: &str = "coding.duplication/6";
 
 /// Identity of the duplication engine that produced a report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -377,6 +378,18 @@ impl Default for DuplicationEngine {
             contract: DUPLICATION_CONTRACT,
         }
     }
+}
+
+/// Whether a truncation reason cut discovery (the census) or only delivery/report retention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicationTruncationScope {
+    /// The reason made `discovery.complete` false: an enumeration, representation, candidate
+    /// or verification cut (or an exhausted discovery budget).
+    Discovery,
+    /// The reason only omitted retained/output detail (clusters, locations, inline items,
+    /// result line or artifact transport); discovery remains complete.
+    Delivery,
 }
 
 /// Why a duplication report is not complete. Closed set; every cap, analysis gap, item
@@ -412,6 +425,39 @@ pub enum DuplicationTruncationReason {
     ResultLineBudget,
     /// The complete report artifact hit its transport cap.
     ArtifactCap,
+    /// An explicit exhaustive-mode `budget.max_pairs_verified` stopped verification early; the
+    /// result is a deterministic resumable partial with `discovery.cursor`.
+    BudgetExhausted,
+}
+
+impl DuplicationTruncationReason {
+    /// Whether this reason cuts discovery (the census guarantee) or only delivery retention.
+    #[must_use]
+    pub fn scope(self) -> DuplicationTruncationScope {
+        match self {
+            Self::WalkCap
+            | Self::FileCap
+            | Self::FileTooLarge
+            | Self::Unreadable
+            | Self::SymbolsCap
+            | Self::UnitCap
+            | Self::BlockCap
+            | Self::ShingleCap
+            | Self::NearCandidateCap
+            | Self::BudgetExhausted => DuplicationTruncationScope::Discovery,
+            Self::ClusterCap
+            | Self::LocationCap
+            | Self::ItemCap
+            | Self::ResultLineBudget
+            | Self::ArtifactCap => DuplicationTruncationScope::Delivery,
+        }
+    }
+
+    /// Whether this reason makes `discovery.complete` false.
+    #[must_use]
+    pub fn is_discovery(self) -> bool {
+        self.scope() == DuplicationTruncationScope::Discovery
+    }
 }
 
 /// Per-reason file skip counts for the duplication family's coverage block. All seven keys are
@@ -649,11 +695,14 @@ pub struct DuplicationGateMetric {
 /// The duplication-ratio gate verdict; present only when a threshold was configured.
 ///
 /// The primary verdict is `exact-normalized-duplicated-lines/v1` over the requested
-/// exact/normalized kinds. `near-duplicated-lines/v1` is advisory and never drives the primary
-/// verdict. `verdict` is `indeterminate` when clustering/coverage truncation makes the cluster
-/// set incomplete (`indeterminate_reason: "clustering_truncated"`) or when only `near` was
-/// requested (`indeterminate_reason: "no_primary_metric"`). The gate is reported; with
-/// `enforced: false` a failing verdict never marks the `analysis:duplication` check failed.
+/// exact/normalized kinds, computed from the complete discovered cluster set before delivery
+/// retention. `near-duplicated-lines/v1` is advisory and never drives the primary verdict.
+/// `verdict` is `indeterminate` while `discovery.complete == false` (the wire reason stays
+/// `indeterminate_reason: "clustering_truncated"` for compatibility) or when only `near` was
+/// requested (`indeterminate_reason: "no_primary_metric"`). Delivery retention (cluster cap,
+/// location cap, inline item cap, result-line trim, artifact cap) never makes the verdict
+/// indeterminate. The gate is reported; with `enforced: false` a failing verdict never marks
+/// the `analysis:duplication` check failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[allow(clippy::struct_excessive_bools)] // reason: independent verdict flags (passed, exact_normalized_passed, comparable, enforced).
 pub struct DuplicationGate {
@@ -741,14 +790,168 @@ pub struct DuplicationKindDetail {
     pub ratio_bp: u16,
 }
 
-/// Report-level seed sampling accounting (`/5`).
+/// Report-level seed sampling accounting (`/5`, unchanged fields under `/6`).
+///
+/// `exhaustive` is true only when `mode == exhaustive` **and** `discovery.complete` (never
+/// inferred from seeds alone). In exhaustive mode `seeds_total` is the full enumerated universe
+/// and `seeds_attempted == seeds_total` when complete.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DuplicationSampling {
-    /// `seeds_unattempted == 0` and no data-collection cap/truncation reason applied.
+    /// `mode == exhaustive` and `discovery.complete`.
     pub exhaustive: bool,
     pub seeds_total: u64,
     pub seeds_attempted: u64,
     pub seeds_unattempted: u64,
+}
+
+/// Enumeration stage of exhaustive (and bounded) discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationDiscoveryEnumeration {
+    pub complete: bool,
+    pub units_total: u64,
+    pub units_eligible: u64,
+    pub units_represented: u64,
+    pub units_unrepresentable: u64,
+}
+
+impl Default for DuplicationDiscoveryEnumeration {
+    fn default() -> Self {
+        Self {
+            complete: true,
+            units_total: 0,
+            units_eligible: 0,
+            units_represented: 0,
+            units_unrepresentable: 0,
+        }
+    }
+}
+
+/// Shingle representation stage of discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationDiscoveryRepresentation {
+    pub complete: bool,
+    pub units_with_complete_shingles: u64,
+    pub shingles_total: u64,
+}
+
+impl Default for DuplicationDiscoveryRepresentation {
+    fn default() -> Self {
+        Self {
+            complete: true,
+            units_with_complete_shingles: 0,
+            shingles_total: 0,
+        }
+    }
+}
+
+/// Candidate generation stage of discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationDiscoveryCandidates {
+    pub complete: bool,
+    pub candidate_pairs: u64,
+}
+
+impl Default for DuplicationDiscoveryCandidates {
+    fn default() -> Self {
+        Self {
+            complete: true,
+            candidate_pairs: 0,
+        }
+    }
+}
+
+/// Pair verification stage of discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationDiscoveryVerification {
+    pub complete: bool,
+    pub pairs_verified: u64,
+    pub pairs_remaining: u64,
+}
+
+impl Default for DuplicationDiscoveryVerification {
+    fn default() -> Self {
+        Self {
+            complete: true,
+            pairs_verified: 0,
+            pairs_remaining: 0,
+        }
+    }
+}
+
+/// Clustering stage of discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationDiscoveryClustering {
+    pub complete: bool,
+    pub clusters_derived: u64,
+}
+
+impl Default for DuplicationDiscoveryClustering {
+    fn default() -> Self {
+        Self {
+            complete: true,
+            clusters_derived: 0,
+        }
+    }
+}
+
+/// Discovery-stage completeness and counters (`coding.duplication/6`).
+///
+/// `complete` is the census guarantee: every eligible unit was enumerated, represented with its
+/// complete shingle set, joined into candidates and verified; `budget_exhausted` with `cursor`
+/// marks a deterministic resumable partial. Delivery retention (cluster/location/item caps,
+/// result-line trimming, artifact transport cap) never changes `complete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationDiscovery {
+    pub complete: bool,
+    pub budget_exhausted: bool,
+    /// Opaque cursor for the next pair ordinal when verification stopped on a budget; `null`
+    /// otherwise (always serialized).
+    pub cursor: Option<String>,
+    pub enumeration: DuplicationDiscoveryEnumeration,
+    pub representation: DuplicationDiscoveryRepresentation,
+    pub candidates: DuplicationDiscoveryCandidates,
+    pub verification: DuplicationDiscoveryVerification,
+    pub clustering: DuplicationDiscoveryClustering,
+}
+
+impl Default for DuplicationDiscovery {
+    fn default() -> Self {
+        Self {
+            complete: true,
+            budget_exhausted: false,
+            cursor: None,
+            enumeration: DuplicationDiscoveryEnumeration::default(),
+            representation: DuplicationDiscoveryRepresentation::default(),
+            candidates: DuplicationDiscoveryCandidates::default(),
+            verification: DuplicationDiscoveryVerification::default(),
+            clustering: DuplicationDiscoveryClustering::default(),
+        }
+    }
+}
+
+/// Delivery (retention/transport) accounting separate from discovery completeness (`/6`).
+///
+/// `complete` is true when every cluster and inline item was retained and no delivery-scoped
+/// truncation reason applies. A complete delivery is not required for discovery to be complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicationDelivery {
+    pub clusters_retained: usize,
+    pub clusters_omitted: usize,
+    pub items_returned: usize,
+    pub items_omitted: usize,
+    pub complete: bool,
+}
+
+impl Default for DuplicationDelivery {
+    fn default() -> Self {
+        Self {
+            clusters_retained: 0,
+            clusters_omitted: 0,
+            items_returned: 0,
+            items_omitted: 0,
+            complete: true,
+        }
+    }
 }
 
 impl Default for DuplicationSampling {
@@ -778,6 +981,9 @@ pub struct DuplicationFileSeeds {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DuplicationTruncationDetail {
     pub reason: DuplicationTruncationReason,
+    /// Whether this truncation cut discovery (census) or only delivery retention. Always
+    /// serialized so consumers separate `discovery.complete` from `delivery.complete`.
+    pub scope: DuplicationTruncationScope,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cap: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -802,11 +1008,12 @@ pub struct DuplicationTruncationDetail {
 }
 
 impl DuplicationTruncationDetail {
-    /// A detail carrying only the reason.
+    /// A detail carrying only the reason and its discovery/delivery scope.
     #[must_use]
     pub fn bare(reason: DuplicationTruncationReason) -> Self {
         Self {
             reason,
+            scope: reason.scope(),
             cap: None,
             retained: None,
             omitted: None,
@@ -846,6 +1053,12 @@ pub struct DuplicationArtifactManifest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DuplicationReport {
     pub engine: DuplicationEngine,
+    /// Discovery mode requested: `bounded` (default, exact `/5` behavior) or `exhaustive`.
+    pub mode: DuplicationMode,
+    /// Discovery-stage completeness and counters. `complete` is the census guarantee.
+    pub discovery: DuplicationDiscovery,
+    /// Delivery (retention/transport) accounting, separate from discovery completeness.
+    pub delivery: DuplicationDelivery,
     /// Source files analysed (bounded by the analysis file cap).
     pub files: u64,
     /// Lines of code across the analysed files.
@@ -924,6 +1137,9 @@ impl Default for DuplicationReport {
     fn default() -> Self {
         Self {
             engine: DuplicationEngine::default(),
+            mode: DuplicationMode::Bounded,
+            discovery: DuplicationDiscovery::default(),
+            delivery: DuplicationDelivery::default(),
             files: 0,
             loc: 0,
             clusters: 0,
@@ -979,36 +1195,55 @@ impl DuplicationReport {
 
     /// Recompute `truncated` and `complete` from the invariants
     /// `truncated == (!truncation_reasons.is_empty() || items_omitted > 0)` and
-    /// `complete == !truncated`, and keep the inline counts in step with `items`.
+    /// `complete == !truncated`, keep the inline counts in step with `items`, keep `delivery`
+    /// in step with the retention counts/reasons, and clear `discovery.complete` when a
+    /// discovery-scoped truncation reason applies or a budget was exhausted.
     pub fn refresh_counts(&mut self) {
         self.items_returned = self.items.len();
         self.items_omitted = self.clusters.saturating_sub(self.items_returned);
         self.truncated = !self.truncation_reasons.is_empty() || self.items_omitted > 0;
         self.complete = !self.truncated;
+        if self.discovery.budget_exhausted
+            || self
+                .truncation_reasons
+                .iter()
+                .any(|reason| reason.is_discovery())
+        {
+            self.discovery.complete = false;
+        }
+        let delivery_truncated = self
+            .truncation_reasons
+            .iter()
+            .any(|reason| reason.scope() == DuplicationTruncationScope::Delivery);
+        self.delivery = DuplicationDelivery {
+            clusters_retained: self.clusters_retained,
+            clusters_omitted: self.clusters_omitted,
+            items_returned: self.items_returned,
+            items_omitted: self.items_omitted,
+            complete: self.clusters_omitted == 0 && self.items_omitted == 0 && !delivery_truncated,
+        };
     }
 
-    /// Whether clustering/coverage truncation makes the engine cluster set incomplete: any
-    /// reason in the `/5` indeterminate set (`walk_cap`, `file_cap`, `file_too_large`,
-    /// `unreadable`, `symbols_cap`, `unit_cap`, `block_cap`, `shingle_cap`,
-    /// `near_candidate_cap`, `cluster_cap`). Inline-only truncation
-    /// (`location_cap`, `item_cap`, `result_line_budget`, `artifact_cap`) does not.
+    /// Whether discovery itself is incomplete: `discovery.complete == false` or any
+    /// discovery-scoped truncation reason applies. Delivery retention never makes it true.
+    #[must_use]
+    pub fn discovery_incomplete(&self) -> bool {
+        !self.discovery.complete
+            || self
+                .truncation_reasons
+                .iter()
+                .any(|reason| reason.is_discovery())
+    }
+
+    /// Whether discovery-stage truncation makes the discovered cluster set incomplete: any
+    /// discovery-scoped reason (`walk_cap`, `file_cap`, `file_too_large`, `unreadable`,
+    /// `symbols_cap`, `unit_cap`, `block_cap`, `shingle_cap`, `near_candidate_cap`,
+    /// `budget_exhausted`) or an incomplete `discovery` block. Delivery retention
+    /// (`cluster_cap`, `location_cap`, `item_cap`, `result_line_budget`, `artifact_cap`) does
+    /// not. Kept as an alias of [`Self::discovery_incomplete`] for `/5` callers.
     #[must_use]
     pub fn clustering_truncated(&self) -> bool {
-        self.truncation_reasons.iter().any(|reason| {
-            matches!(
-                reason,
-                DuplicationTruncationReason::WalkCap
-                    | DuplicationTruncationReason::FileCap
-                    | DuplicationTruncationReason::FileTooLarge
-                    | DuplicationTruncationReason::Unreadable
-                    | DuplicationTruncationReason::SymbolsCap
-                    | DuplicationTruncationReason::UnitCap
-                    | DuplicationTruncationReason::BlockCap
-                    | DuplicationTruncationReason::ShingleCap
-                    | DuplicationTruncationReason::NearCandidateCap
-                    | DuplicationTruncationReason::ClusterCap
-            )
-        })
+        self.discovery_incomplete()
     }
 }
 
@@ -1033,7 +1268,7 @@ pub fn duplication_artifact_complete(reasons: &[DuplicationTruncationReason]) ->
 pub struct ReportArtifact {
     /// Artifact kind (`duplication_report`).
     pub kind: &'static str,
-    /// Payload format (`coding.duplication/5`).
+    /// Payload format (`coding.duplication/6`).
     pub format: &'static str,
     /// Engine identity recorded in the artifact manifest.
     pub engine: DuplicationEngine,
@@ -1205,11 +1440,11 @@ pub struct ProvenanceEngine {
     pub family: String,
     /// Engine name (`coding-duplication`).
     pub name: String,
-    /// Engine version (`5.0.0`).
+    /// Engine version (`6.0.0`).
     pub version: String,
-    /// Report/artifact contract (`coding.duplication/5`).
+    /// Report/artifact contract (`coding.duplication/6`).
     pub contract: String,
-    /// Human-readable identity (`coding-duplication 5.0.0`), so a consumer never has to compose
+    /// Human-readable identity (`coding-duplication 6.0.0`), so a consumer never has to compose
     /// it or invent one.
     pub family_version: String,
 }
@@ -2305,7 +2540,7 @@ mod tests {
 
     fn artifact_manifest(clusters: usize, locations: usize) -> DuplicationArtifactManifest {
         DuplicationArtifactManifest {
-            format: "coding.duplication/5".to_owned(),
+            format: "coding.duplication/6".to_owned(),
             encoding: "gzip+json".to_owned(),
             sha256: "a".repeat(64),
             compressed_bytes: 10,
@@ -2458,6 +2693,124 @@ mod tests {
     }
 
     #[test]
+    fn truncation_reasons_carry_discovery_or_delivery_scope() {
+        for reason in [
+            DuplicationTruncationReason::WalkCap,
+            DuplicationTruncationReason::FileCap,
+            DuplicationTruncationReason::FileTooLarge,
+            DuplicationTruncationReason::Unreadable,
+            DuplicationTruncationReason::SymbolsCap,
+            DuplicationTruncationReason::UnitCap,
+            DuplicationTruncationReason::BlockCap,
+            DuplicationTruncationReason::ShingleCap,
+            DuplicationTruncationReason::NearCandidateCap,
+            DuplicationTruncationReason::BudgetExhausted,
+        ] {
+            assert_eq!(reason.scope(), DuplicationTruncationScope::Discovery);
+            assert!(reason.is_discovery());
+            let detail = DuplicationTruncationDetail::bare(reason);
+            let value = serde_json::to_value(&detail).expect("serialises");
+            assert_eq!(value["scope"], "discovery", "{reason:?}");
+        }
+        for reason in [
+            DuplicationTruncationReason::ClusterCap,
+            DuplicationTruncationReason::LocationCap,
+            DuplicationTruncationReason::ItemCap,
+            DuplicationTruncationReason::ResultLineBudget,
+            DuplicationTruncationReason::ArtifactCap,
+        ] {
+            assert_eq!(reason.scope(), DuplicationTruncationScope::Delivery);
+            assert!(!reason.is_discovery());
+            let detail = DuplicationTruncationDetail::bare(reason);
+            let value = serde_json::to_value(&detail).expect("serialises");
+            assert_eq!(value["scope"], "delivery", "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn report_default_carries_six_contract_discovery_and_delivery() {
+        let report = DuplicationReport::default();
+        assert_eq!(report.engine.name, "coding-duplication");
+        assert_eq!(report.engine.version, "6.0.0");
+        assert_eq!(report.engine.contract, "coding.duplication/6");
+        assert_eq!(report.mode, DuplicationMode::Bounded);
+        assert!(report.discovery.complete);
+        assert!(!report.discovery.budget_exhausted);
+        assert!(report.discovery.cursor.is_none());
+        assert!(report.delivery.complete);
+        let json = serde_json::to_value(&report).expect("serialises");
+        assert_eq!(json["mode"], "bounded");
+        assert_eq!(json["discovery"]["complete"], true);
+        assert_eq!(json["discovery"]["budget_exhausted"], false);
+        assert!(json["discovery"]["cursor"].is_null());
+        assert_eq!(json["discovery"]["enumeration"]["units_total"], 0);
+        assert_eq!(json["discovery"]["representation"]["shingles_total"], 0);
+        assert_eq!(json["discovery"]["candidates"]["candidate_pairs"], 0);
+        assert_eq!(json["discovery"]["verification"]["pairs_remaining"], 0);
+        assert_eq!(json["discovery"]["clustering"]["clusters_derived"], 0);
+        assert_eq!(json["delivery"]["complete"], true);
+        assert_eq!(json["delivery"]["items_returned"], 0);
+    }
+
+    #[test]
+    fn refresh_counts_keeps_delivery_separate_from_discovery_completeness() {
+        let mut report = DuplicationReport {
+            clusters: 3,
+            clusters_retained: 3,
+            items: vec![DuplicationCluster {
+                cluster_id: "c".to_owned(),
+                kind: "exact".to_owned(),
+                language: "Rust".to_owned(),
+                tokens: 20,
+                lines: 2,
+                similarity: 10_000,
+                similarity_metric: "content_identity".to_owned(),
+                granularity: "symbol".to_owned(),
+                same_file: false,
+                overlap_lines: 0,
+                min_pairwise_similarity_bp: 10_000,
+                actionable: true,
+                locations_total: 2,
+                locations_omitted: 0,
+                locations: Vec::new(),
+            }],
+            ..DuplicationReport::default()
+        };
+        report.refresh_counts();
+        assert_eq!(report.items_returned, 1);
+        assert_eq!(report.items_omitted, 2);
+        assert_eq!(report.delivery.items_returned, 1);
+        assert_eq!(report.delivery.items_omitted, 2);
+        assert!(!report.delivery.complete);
+        assert!(report.discovery.complete, "delivery retention is separate");
+        assert!(!report.discovery_incomplete());
+
+        // A delivery-scoped reason keeps discovery complete.
+        let mut delivery = report.clone();
+        delivery.add_truncation_reason(DuplicationTruncationReason::LocationCap);
+        delivery.refresh_counts();
+        assert!(delivery.discovery.complete);
+        assert!(!delivery.discovery_incomplete());
+        assert!(!delivery.delivery.complete);
+
+        // A discovery-scoped reason clears discovery completeness.
+        let mut discovery = report.clone();
+        discovery.add_truncation_reason(DuplicationTruncationReason::UnitCap);
+        discovery.refresh_counts();
+        assert!(!discovery.discovery.complete);
+        assert!(discovery.discovery_incomplete());
+        assert!(discovery.clustering_truncated());
+
+        // A budget-exhausted discovery clears completeness even via the flag alone.
+        let mut budget = report.clone();
+        budget.discovery.budget_exhausted = true;
+        budget.discovery.cursor = Some(crate::domain::duplication_cursor(1));
+        budget.refresh_counts();
+        assert!(!budget.discovery.complete);
+        assert!(budget.discovery_incomplete());
+    }
+
+    #[test]
     fn artifact_manifest_complete_ignores_inline_only_reasons() {
         assert!(duplication_artifact_complete(&[]));
         assert!(duplication_artifact_complete(&[
@@ -2487,11 +2840,11 @@ mod tests {
         let provenance = upload.provenance.as_ref().expect("provenance");
         assert_eq!(provenance.engines.len(), 1);
         assert_eq!(provenance.engines[0].name, "coding-duplication");
-        assert_eq!(provenance.engines[0].version, "5.0.0");
-        assert_eq!(provenance.engines[0].contract, "coding.duplication/5");
+        assert_eq!(provenance.engines[0].version, "6.0.0");
+        assert_eq!(provenance.engines[0].contract, "coding.duplication/6");
         assert_eq!(
             provenance.engines[0].family_version,
-            "coding-duplication 5.0.0"
+            "coding-duplication 6.0.0"
         );
         assert!(provenance.resolved_commit.is_none());
         assert_eq!(

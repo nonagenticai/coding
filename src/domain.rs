@@ -850,6 +850,77 @@ impl DuplicationKind {
     }
 }
 
+/// How much of the eligible unit universe the duplication engine discovers.
+///
+/// `bounded` keeps the exact `/5` behavior: unit, seed, shingle and near-candidate caps apply
+/// and remain the default. `exhaustive` discovers every eligible unit and pair (no bounded
+/// caps), reporting stage counters and a resumable cursor when an explicit budget stops
+/// verification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicationMode {
+    /// Exact `/5` behavior with the bounded caps and quotas (the default).
+    #[default]
+    Bounded,
+    /// Complete enumeration/representation/candidate/verification discovery.
+    Exhaustive,
+}
+
+impl DuplicationMode {
+    /// Stable wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bounded => "bounded",
+            Self::Exhaustive => "exhaustive",
+        }
+    }
+
+    /// Whether this is the default (`bounded`), used to omit the field on the wire.
+    #[must_use]
+    pub fn is_bounded(&self) -> bool {
+        matches!(self, Self::Bounded)
+    }
+}
+
+/// Phase budget for exhaustive duplication discovery.
+///
+/// Only verification can be budgeted: when `max_pairs_verified` pairs have been verified the
+/// engine returns a deterministic partial result with `discovery.complete: false`,
+/// `discovery.budget_exhausted: true` and `discovery.cursor` naming the next pair ordinal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DuplicationBudget {
+    /// Maximum verification pairs to check before returning a resumable partial result.
+    pub max_pairs_verified: u64,
+}
+
+/// Prefix of the opaque resumable verification cursor (`pairs:<next_pair_ordinal>`).
+pub const DUPLICATION_CURSOR_PREFIX: &str = "pairs:";
+
+/// Format the opaque verification cursor for the next pair ordinal.
+#[must_use]
+pub fn duplication_cursor(next_pair_ordinal: u64) -> String {
+    format!("{DUPLICATION_CURSOR_PREFIX}{next_pair_ordinal}")
+}
+
+/// Parse and validate an opaque verification cursor, returning the next pair ordinal.
+///
+/// The canonical form is `pairs:<decimal u64>` with no leading zeros (except `0`) and no
+/// surrounding whitespace or control characters. Any other shape is malformed.
+#[must_use]
+pub fn parse_duplication_cursor(value: &str) -> Option<u64> {
+    let digits = value.strip_prefix(DUPLICATION_CURSOR_PREFIX)?;
+    if digits.is_empty()
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || digits.len() > 20
+    {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
 /// Request overrides for the duplication family. Every field is optional and omitted on the
 /// wire when default; request values take precedence over repo config, which takes precedence
 /// over defaults.
@@ -859,6 +930,18 @@ pub struct DuplicationOptions {
     /// Whether a tree-root `.jscpd.json` is read (default `off`).
     #[serde(default)]
     pub config: DuplicationConfigMode,
+    /// Discovery mode: `bounded` (default, exact `/5` behavior) or `exhaustive` (complete
+    /// discovery, contract `coding.duplication/6`). Omitted when default for mixed-rollout
+    /// safety with runners that predate the field.
+    #[serde(default, skip_serializing_if = "DuplicationMode::is_bounded")]
+    pub mode: DuplicationMode,
+    /// Optional verification-pair budget for `mode: "exhaustive"` only; rejected in `bounded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<DuplicationBudget>,
+    /// Optional opaque resumable cursor from `discovery.cursor` (`pairs:<ordinal>`), valid only
+    /// with `mode: "exhaustive"`; malformed or `bounded` cursors are rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
     /// Minimum normalised token count for a unit (1..=100000; default 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_tokens: Option<u32>,
@@ -901,6 +984,9 @@ impl Default for DuplicationOptions {
     fn default() -> Self {
         Self {
             config: DuplicationConfigMode::Off,
+            mode: DuplicationMode::Bounded,
+            budget: None,
+            cursor: None,
             min_tokens: None,
             min_lines: None,
             min_similarity_bp: None,
@@ -3560,6 +3646,39 @@ impl JobInput {
                     "input.analyze.duplication.kinds repeats {:?}",
                     kind.as_str()
                 )));
+            }
+        }
+        match duplication.mode {
+            DuplicationMode::Bounded => {
+                if duplication.budget.is_some() {
+                    return Err(InputError::new(
+                        "input.analyze.duplication.budget is only valid when \
+                         input.analyze.duplication.mode is exhaustive",
+                    ));
+                }
+                if duplication.cursor.is_some() {
+                    return Err(InputError::new(
+                        "input.analyze.duplication.cursor is only valid when \
+                         input.analyze.duplication.mode is exhaustive",
+                    ));
+                }
+            }
+            DuplicationMode::Exhaustive => {
+                if let Some(budget) = &duplication.budget
+                    && budget.max_pairs_verified == 0
+                {
+                    return Err(InputError::new(
+                        "input.analyze.duplication.budget.max_pairs_verified must be at least 1",
+                    ));
+                }
+                if let Some(cursor) = &duplication.cursor
+                    && parse_duplication_cursor(cursor).is_none()
+                {
+                    return Err(InputError::new(
+                        "input.analyze.duplication.cursor is malformed: expected \
+                         pairs:<next_pair_ordinal> (non-negative decimal, no leading zeros)",
+                    ));
+                }
             }
         }
         Ok(())
