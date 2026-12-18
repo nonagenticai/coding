@@ -16,6 +16,11 @@ export const PROFILE_VALUES = ['rust', 'python', 'js', 'go', 'c', 'java', 'cshar
 
 export const EDIT_OP_NAMES = ['write', 'edit', 'patch', 'mkdir', 'delete', 'move', 'copy'] as const;
 
+export const TEST_CASE_STATUSES = ['passed', 'failed', 'skipped'] as const;
+
+const MAX_TEST_CASE_NAME_BYTES = 500;
+const MAX_TEST_CASE_DURATION_MS = 604_800_000;
+
 export type SourceMode = 'none' | 'workspace' | 'upload' | 'git' | 'inline';
 
 export interface InlineFileDraft {
@@ -184,6 +189,7 @@ export function initialFormState(entry: ActionEntry, repos: readonly ProjectRepo
 				break;
 			case 'edits':
 			case 'named_sources':
+			case 'test_cases':
 				state[field.name] = field.default !== undefined ? JSON.stringify(field.default, null, 2) : '';
 				break;
 			case 'enum':
@@ -491,6 +497,53 @@ export function validateNamedSources(raw: unknown): string[] {
 	return errors;
 }
 
+/** Validate a parsed `test_cases` JSON value against the RecordCase shapes. */
+export function validateTestCases(raw: unknown): string[] {
+	if (!Array.isArray(raw)) return ['must be a list of test cases'];
+	const errors: string[] = [];
+	const names = new Set<string>();
+	raw.forEach((item, index) => {
+		const prefix = `item ${index + 1}`;
+		if (!isRecord(item)) {
+			errors.push(`${prefix}: must be an object`);
+			return;
+		}
+		for (const key of Object.keys(item)) {
+			if (!['name', 'status', 'duration_ms', 'message'].includes(key)) {
+				errors.push(`${prefix}: unknown field "${key}"`);
+			}
+		}
+		if (typeof item.name !== 'string') {
+			errors.push(`${prefix}: name must be a string`);
+		} else {
+			const name = item.name.trim();
+			if (name === '') {
+				errors.push(`${prefix}: name must not be empty`);
+			} else if (utf8Length(name) > MAX_TEST_CASE_NAME_BYTES) {
+				errors.push(`${prefix}: name must be at most ${MAX_TEST_CASE_NAME_BYTES} bytes`);
+			} else if (names.has(name)) {
+				errors.push(`${prefix}: duplicates case name "${name}"`);
+			} else {
+				names.add(name);
+			}
+		}
+		if (typeof item.status !== 'string' || !(TEST_CASE_STATUSES as readonly string[]).includes(item.status)) {
+			errors.push(`${prefix}: status must be one of ${TEST_CASE_STATUSES.join(', ')}`);
+		}
+		if (item.duration_ms !== undefined) {
+			if (typeof item.duration_ms !== 'number' || !Number.isSafeInteger(item.duration_ms)) {
+				errors.push(`${prefix}: duration_ms must be a whole number`);
+			} else if (item.duration_ms < 0 || item.duration_ms > MAX_TEST_CASE_DURATION_MS) {
+				errors.push(`${prefix}: duration_ms must be 0..=${MAX_TEST_CASE_DURATION_MS}`);
+			}
+		}
+		if (item.message !== undefined && typeof item.message !== 'string') {
+			errors.push(`${prefix}: message must be a string`);
+		}
+	});
+	return errors;
+}
+
 function parseJsonList(text: string): { value?: unknown[]; error?: string } {
 	try {
 		const parsed: unknown = JSON.parse(text);
@@ -573,6 +626,10 @@ function buildList(field: FieldDescriptor, label: string, raw: FieldState | unde
 	if (rows.length === 0) {
 		return field.required ? { include: false, error: `${label} is required.` } : { include: false };
 	}
+	const minItems = field.limits?.min_items;
+	if (minItems !== undefined && rows.length < minItems) {
+		return { include: false, error: `${label} must have at least ${minItems} items.` };
+	}
 	const maxItems = field.limits?.max_items;
 	if (maxItems !== undefined && rows.length > maxItems) {
 		return { include: false, error: `${label} must have at most ${maxItems} items.` };
@@ -635,7 +692,7 @@ function buildJsonListField(
 	field: FieldDescriptor,
 	label: string,
 	raw: FieldState | undefined,
-	kind: 'edits' | 'named_sources',
+	kind: 'edits' | 'named_sources' | 'test_cases',
 ): BuiltField {
 	const text = typeof raw === 'string' ? raw.trim() : '';
 	if (text === '') {
@@ -645,17 +702,23 @@ function buildJsonListField(
 	if (parsed.error || !parsed.value) {
 		return { include: false, error: `${label}: ${parsed.error ?? 'must be valid JSON'}.` };
 	}
+	if (field.required && parsed.value.length === 0) {
+		return { include: false, error: `${label} is required.` };
+	}
+	const minItems = field.limits?.min_items;
+	if (minItems !== undefined && parsed.value.length < minItems) {
+		return { include: false, error: `${label} must have at least ${minItems} items.` };
+	}
 	const maxItems = field.limits?.max_items;
 	if (maxItems !== undefined && parsed.value.length > maxItems) {
 		return { include: false, error: `${label} must have at most ${maxItems} items.` };
 	}
-	if (kind === 'edits' && field.required && parsed.value.length === 0) {
-		return { include: false, error: `${label} is required.` };
-	}
-	if (kind === 'named_sources' && field.required && parsed.value.length === 0) {
-		return { include: false, error: `${label} is required.` };
-	}
-	const problems = kind === 'edits' ? validateEditOps(parsed.value) : validateNamedSources(parsed.value);
+	const problems =
+		kind === 'edits'
+			? validateEditOps(parsed.value)
+			: kind === 'named_sources'
+				? validateNamedSources(parsed.value)
+				: validateTestCases(parsed.value);
 	if (problems.length > 0) {
 		return { include: false, error: `${label}: ${problems.join('; ')}.` };
 	}
@@ -680,6 +743,8 @@ function buildOneField(field: FieldDescriptor, raw: FieldState | undefined): Bui
 			return buildJsonListField(field, label, raw, 'edits');
 		case 'named_sources':
 			return buildJsonListField(field, label, raw, 'named_sources');
+		case 'test_cases':
+			return buildJsonListField(field, label, raw, 'test_cases');
 		default:
 			return buildStringLike(field, label, raw);
 	}

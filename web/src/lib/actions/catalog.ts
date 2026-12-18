@@ -17,6 +17,7 @@ export const FIELD_KINDS = [
 	'snippet',
 	'edits',
 	'named_sources',
+	'test_cases',
 ] as const;
 
 export type FieldKind = (typeof FIELD_KINDS)[number];
@@ -56,6 +57,7 @@ export interface FieldLimits {
 	min?: number;
 	max?: number;
 	max_length?: number;
+	min_items?: number;
 	max_items?: number;
 	pattern?: string;
 }
@@ -119,6 +121,7 @@ export const ACTION_GROUPS: readonly ActionGroupDef[] = [
 	{ key: 'sessions', label: 'Sessions' },
 	{ key: 'packages', label: 'Packages' },
 	{ key: 'annotations', label: 'Annotations' },
+	{ key: 'projects', label: 'Projects' },
 ];
 
 const GROUP_BY_KEY = new Map(ACTION_GROUPS.map((entry) => [entry.key, entry.label]));
@@ -143,6 +146,9 @@ function normalizeLimits(raw: unknown): FieldLimits | undefined {
 	if (typeof raw.max === 'number' && Number.isFinite(raw.max)) limits.max = raw.max;
 	if (typeof raw.max_length === 'number' && Number.isFinite(raw.max_length)) {
 		limits.max_length = raw.max_length;
+	}
+	if (typeof raw.min_items === 'number' && Number.isFinite(raw.min_items)) {
+		limits.min_items = raw.min_items;
 	}
 	if (typeof raw.max_items === 'number' && Number.isFinite(raw.max_items)) {
 		limits.max_items = raw.max_items;
@@ -320,7 +326,13 @@ export function fieldLimitsText(field: FieldDescriptor): string {
 			parts.push(`at most ${limits.max}`);
 		}
 		if (limits.max_length !== undefined) parts.push(`max ${limits.max_length} bytes`);
-		if (limits.max_items !== undefined) parts.push(`at most ${limits.max_items} items`);
+		if (limits.min_items !== undefined && limits.max_items !== undefined) {
+			parts.push(`${limits.min_items}..${limits.max_items} items`);
+		} else if (limits.min_items !== undefined) {
+			parts.push(`at least ${limits.min_items} items`);
+		} else if (limits.max_items !== undefined) {
+			parts.push(`at most ${limits.max_items} items`);
+		}
 		if (limits.pattern !== undefined) parts.push(`format ${limits.pattern}`);
 	}
 	return parts.join(' · ');

@@ -6,6 +6,7 @@ import ActionField from '../../src/lib/actions/ActionField.svelte';
 import ActionForm from '../../src/lib/actions/ActionForm.svelte';
 import {
 	FIELD_KINDS,
+	groupActions,
 	parseActionCatalog,
 	targetLabel,
 	type ActionEntry,
@@ -78,6 +79,7 @@ function widgetSelector(kind: string): string {
 		case 'snippet':
 		case 'edits':
 		case 'named_sources':
+		case 'test_cases':
 			return 'textarea';
 		case 'string':
 		case 'path':
@@ -223,8 +225,8 @@ describe('ActionField renders a typed widget for every field kind', () => {
 });
 
 describe('ActionForm renders a typed form for every catalog entry', () => {
-	it('renders the target badge, typed field widgets and submit label for all 230 entries', () => {
-		expect(actions).toHaveLength(230);
+	it('renders the target badge, typed field widgets and submit label for all 238 entries', () => {
+		expect(actions).toHaveLength(238);
 		for (const entry of actions) {
 			const { container } = render(ActionForm, {
 				action: entry,
@@ -434,23 +436,53 @@ describe('ActionForm normalizes job-target response shapes', () => {
 	});
 });
 
-describe('ActionForm blocks actions that cannot be submitted from the form', () => {
-	it('blocks webhooks.github.receive with an explicit signed-header note', async () => {
-		const entry = action('webhooks.github.receive');
-		const fetchMock = vi.fn();
-		vi.stubGlobal('fetch', fetchMock);
-		const { container } = render(ActionForm, { action: entry, project, capabilities: null });
-		const note = container.querySelector('[data-testid="action-submit-blocker"]');
-		expect(note).not.toBeNull();
-		expect(note?.textContent).toContain('X-GitHub-Event');
-		expect(note?.textContent).toContain('X-GitHub-Delivery');
-		expect(note?.textContent).toContain('X-Hub-Signature-256');
-		const button = screen.getByRole('button', { name: 'Review request' }) as HTMLButtonElement;
-		expect(button.disabled).toBe(true);
-		await fireEvent.input(screen.getByLabelText(/Delivery id/), { target: { value: 'd-1' } });
-		await fireEvent.input(screen.getByLabelText(/^Event/), { target: { value: 'push' } });
-		await fireEvent.click(button);
-		expect(fetchMock).not.toHaveBeenCalled();
-		expect(screen.queryByTestId('destructive-confirm')).toBeNull();
+describe('ActionForm renders the projects catalog group', () => {
+	it('groups the nine project actions under Projects as the last section', () => {
+		const groups = groupActions(actions);
+		expect(groups[groups.length - 1]?.key).toBe('projects');
+		expect(groups[groups.length - 1]?.label).toBe('Projects');
+		const projects = groups[groups.length - 1]?.actions ?? [];
+		expect(projects.map((entry) => entry.id)).toEqual([
+			'projects.create',
+			'projects.list',
+			'projects.get',
+			'projects.delete',
+			'projects.add_repo',
+			'projects.remove_repo',
+			'projects.graph',
+			'projects.stats',
+			'projects.architecture',
+		]);
+		expect(projects.every((entry) => entry.target === 'workspace')).toBe(true);
+		expect(projects.filter((entry) => entry.destructive).map((entry) => entry.id)).toEqual([
+			'projects.create',
+			'projects.delete',
+			'projects.add_repo',
+			'projects.remove_repo',
+		]);
+		expect(projects.every((entry) => entry.endpoint.path.startsWith('/api/projects'))).toBe(true);
+	});
+
+	it('renders project forms with their typed fields and workspace target badge', () => {
+		const create = render(ActionForm, { action: action('projects.create'), project, capabilities: null });
+		expect(create.container.textContent).toContain('Create project');
+		expect(create.container.textContent).toContain('POST /api/projects');
+		expect(create.container.querySelector('[data-testid="action-badges"]')?.textContent).toContain(
+			'Workspace',
+		);
+		expect(create.container.querySelector('[data-testid="action-badges"]')?.textContent).toContain(
+			'destructive',
+		);
+		expect(create.container.querySelector('[data-testid="field-name"] input')).not.toBeNull();
+		cleanup();
+
+		const graph = render(ActionForm, { action: action('projects.graph'), project, capabilities: null });
+		expect(graph.container.textContent).toContain('Project code graph');
+		expect(graph.container.textContent).toContain('POST /api/projects/graph');
+		expect(graph.container.querySelector('[data-testid="action-badges"]')?.textContent).toContain(
+			'Workspace',
+		);
+		expect(graph.container.querySelector('[data-testid="field-id"] input')).not.toBeNull();
+		expect(graph.container.querySelector('[data-testid="field-analyses"] .list-widget')).not.toBeNull();
 	});
 });

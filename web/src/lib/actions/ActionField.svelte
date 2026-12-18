@@ -123,6 +123,10 @@
 	const namedSourcesPlaceholder = `[
   { "name": "target", "profile": "rust", "source": { "kind": "workspace", "id": "ws-..." } }
 ]`;
+	const testCasesPlaceholder = `[
+  { "name": "suite::passes", "status": "passed", "duration_ms": 12 },
+  { "name": "suite::fails", "status": "failed", "message": "boom" }
+]`;
 </script>
 
 <div
@@ -345,6 +349,17 @@
 			rows="8"
 			spellcheck="false"
 			placeholder={namedSourcesPlaceholder}
+			value={textValue()}
+			aria-required={field.required}
+			aria-describedby={describedBy}
+			oninput={(event) => setString((event.currentTarget as HTMLTextAreaElement).value)}></textarea>
+	{:else if field.kind === 'test_cases'}
+		<textarea
+			id={fieldId}
+			class="input"
+			rows="8"
+			spellcheck="false"
+			placeholder={testCasesPlaceholder}
 			value={textValue()}
 			aria-required={field.required}
 			aria-describedby={describedBy}

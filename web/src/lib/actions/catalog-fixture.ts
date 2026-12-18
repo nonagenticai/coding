@@ -24,6 +24,7 @@ export const FIXTURE_FIELD_KINDS = [
 	'snippet',
 	'edits',
 	'named_sources',
+	'test_cases',
 ] as const;
 
 export const FIXTURE_GROUPS = [
@@ -38,6 +39,7 @@ export const FIXTURE_GROUPS = [
 	'sessions',
 	'packages',
 	'annotations',
+	'projects',
 ] as const;
 
 export const FIXTURE_TARGETS = ['job', 'github', 'workspace', 'session'] as const;
@@ -188,6 +190,8 @@ const editsField = (name: string, title: string, description: string, extra: Ext
 	field(name, title, description, 'edits', extra);
 const namedSourcesField = (name: string, title: string, description: string, extra: Extra = {}) =>
 	field(name, title, description, 'named_sources', extra);
+const testCasesField = (name: string, title: string, description: string, extra: Extra = {}) =>
+	field(name, title, description, 'test_cases', extra);
 
 type Flags = { requires_repo?: boolean; requires_source?: boolean; destructive?: boolean };
 
@@ -318,8 +322,8 @@ function intelligenceFields(includeDiagrams: boolean, includeAnchors: boolean): 
 		jobTimeout(),
 		jobIdempotency(),
 		pathField('path_prefix', 'Path prefix', 'Restrict analysis to files under this relative directory.'),
-		list('include', 'Include globs', 'Keep only paths matching these globs.'),
-		list('exclude', 'Exclude globs', 'Skip paths matching these globs.'),
+		list('include', 'Include globs', 'Keep only paths matching these globs.', { limits: { max_items: 64 } }),
+		list('exclude', 'Exclude globs', 'Skip paths matching these globs.', { limits: { max_items: 64 } }),
 		list('languages', 'Languages', 'Restrict analysis to these language names.'),
 		list('analyses', 'Graph analyses', 'Graph only: cycles, coupling, routes, dead_code, boundaries.'),
 		list('paths', 'Changed paths', 'Impact only: changed paths relative to the tree root.'),
@@ -485,8 +489,12 @@ const jobEntries: Record<string, unknown>[] = [
 				enum_values: ANALYZE_FAMILIES,
 			}),
 			pathField('path_prefix', 'Path prefix', 'Restrict analysis to files under this relative directory.'),
-			list('include', 'Include globs', 'Keep only paths matching these globs (at most 64).'),
-			list('exclude', 'Exclude globs', 'Skip paths matching these globs (at most 64).'),
+			list('include', 'Include globs', 'Keep only paths matching these globs (at most 64).', {
+				limits: { max_items: 64 },
+			}),
+			list('exclude', 'Exclude globs', 'Skip paths matching these globs (at most 64).', {
+				limits: { max_items: 64 },
+			}),
 			list('languages', 'Languages', 'Restrict analysis to these language names.'),
 		],
 	),
@@ -775,8 +783,12 @@ function analyzeFamilyFields(): Record<string, unknown>[] {
 		}),
 		jobIdempotency(),
 		pathField('path_prefix', 'Path prefix', 'Restrict analysis to files under this relative directory.'),
-		list('include', 'Include globs', 'Keep only paths matching these globs (at most 64).'),
-		list('exclude', 'Exclude globs', 'Skip paths matching these globs (at most 64).'),
+		list('include', 'Include globs', 'Keep only paths matching these globs (at most 64).', {
+			limits: { max_items: 64 },
+		}),
+		list('exclude', 'Exclude globs', 'Skip paths matching these globs (at most 64).', {
+			limits: { max_items: 64 },
+		}),
 		list('languages', 'Languages', 'Restrict analysis to these language names.'),
 	];
 }
@@ -2230,29 +2242,6 @@ const gitRouteEntries: Record<string, unknown>[] = [
 		{ requires_repo: true },
 	),
 	entry(
-		'webhooks.github.receive',
-		'github',
-		'GitHub webhook receive',
-		'Receives a signed GitHub App webhook delivery: the request needs X-GitHub-Event, X-GitHub-Delivery and X-Hub-Signature-256 headers over the raw body; duplicate delivery ids answer success without reprocessing.',
-		'workspace',
-		routeBinding('/api/webhooks/github'),
-		'/api/webhooks/github',
-		[
-			str('delivery_id', 'Delivery id', 'GitHub delivery UUID header value.', {
-				required: true,
-				limits: { max_length: 128 },
-			}),
-			str('event', 'Event', 'GitHub event name header value.', {
-				required: true,
-				limits: { max_length: 128 },
-			}),
-			text('payload', 'Payload JSON', 'Optional JSON object payload.', {
-				limits: { max_length: 1_048_576 },
-			}),
-		],
-		{ destructive: true },
-	),
-	entry(
 		'webhooks.list',
 		'github',
 		'List webhook events',
@@ -2453,6 +2442,13 @@ const workspaceEntries: Record<string, unknown>[] = [
 				1,
 				I64_MAX,
 			),
+			integer(
+				'revision',
+				'Revision',
+				'Historical revision number to read instead of the current tree; omit for the current tree',
+				0,
+				I64_MAX,
+			),
 		],
 	),
 	wsEntry(
@@ -2471,6 +2467,13 @@ const workspaceEntries: Record<string, unknown>[] = [
 				'Bytes to return; default and inline chunk cap 512 KiB, at most the 8 MiB file cap.',
 				1,
 				8 * 1024 * 1024,
+			),
+			integer(
+				'revision',
+				'Revision',
+				'Historical revision number to read instead of the current tree; omit for the current tree',
+				0,
+				I64_MAX,
 			),
 		],
 	),
@@ -2523,8 +2526,8 @@ const workspaceEntries: Record<string, unknown>[] = [
 			repoField(
 				'repo',
 				'Repository',
-				'Repository owner/name on github.com; cloned through the GitHub App and must be on the source allowlist. Ignored when upload_id is set.',
-				{ required: true, limits: { max_length: 140 } },
+				'Repository owner/name on github.com; cloned through the GitHub App and must be on the source allowlist. Required unless upload_id is set.',
+				{ limits: { max_length: 140 } },
 			),
 			refField('ref', 'Ref', 'Branch, tag or commit to import (default main).', {
 				default: 'main',
@@ -3088,7 +3091,10 @@ const testingEntries: Record<string, unknown>[] = [
 		[
 			sourceField('source', 'Source', 'Where the code comes from.', { required: true }),
 			choice('profile', 'Profile', 'Toolchain profile.', PROFILES, { default: 'rust' }),
-			list('filters', 'Filters', 'One test filter per job (1..=16 entries).', { required: true }),
+			list('filters', 'Filters', 'One test filter per job (1..=16 entries).', {
+				required: true,
+				limits: { min_items: 1, max_items: 16 },
+			}),
 			bool('integration', 'Integration', 'Run integration plan.'),
 			bool('race', 'Race', 'Go race detector.'),
 			bool('skip_doc_tests', 'Skip doc tests', 'Skip Rust doctests.'),
@@ -3102,7 +3108,10 @@ const testingEntries: Record<string, unknown>[] = [
 		'Create an empty durable test suite (add steps next).',
 		'/api/testing/suites/create',
 		[
-			str('name', 'Name', 'Suite name 1..=200 bytes.', { required: true }),
+			str('name', 'Name', 'Suite name 1..=200 bytes.', {
+				required: true,
+				limits: { max_length: 200 },
+			}),
 			str('description', 'Description', 'Optional description.'),
 			str('workspace_id', 'Workspace id', 'Default workspace id.'),
 		],
@@ -3114,7 +3123,7 @@ const testingEntries: Record<string, unknown>[] = [
 		'/api/testing/suites/update',
 		[
 			str('id', 'Suite id', 'Suite UUID.', { required: true }),
-			str('name', 'Name', 'Suite name.'),
+			str('name', 'Name', 'Suite name 1..=200 bytes.', { limits: { max_length: 200 } }),
 			str('description', 'Description', 'Optional description.'),
 			str('workspace_id', 'Workspace id', 'Default workspace id.'),
 		],
@@ -3213,15 +3222,16 @@ const testingEntries: Record<string, unknown>[] = [
 		[
 			str('workspace_id', 'Workspace id', 'Workspace UUID.', { required: true }),
 			str('job_id', 'Job id', 'Optional linked job UUID.'),
-			str('label', 'Label', 'Optional label (max 200 bytes).'),
+			str('label', 'Label', 'Optional label (max 200 bytes).', { limits: { max_length: 200 } }),
 			choice('status', 'Status', 'Run status; omitted derives from cases.', [
 				'passed',
 				'failed',
 				'cancelled',
 			]),
 			integer('duration_ms', 'Duration ms', 'Run duration 0..=604800000.', 0, 604_800_000),
-			list('cases', 'Cases', 'List of {name, status, duration_ms?, message?} objects (1..=500).', {
+			testCasesField('cases', 'Cases', 'List of {name, status, duration_ms?, message?} objects (1..=500).', {
 				required: true,
+				limits: { min_items: 1, max_items: 500 },
 			}),
 		],
 	),
@@ -4003,7 +4013,7 @@ const annotationEntries: Record<string, unknown>[] = [
 		'evidence.bug_hunt',
 		'Bug-hunt evidence bundle',
 		"Read a hunt job's findings (or run deterministic hunt detectors over the pinned workspace revision), with bounded source slices and workspace commit-log evidence. No generated fix or patch is produced.",
-		'job',
+		'workspace',
 		'/api/evidence/bug_hunt',
 		evidenceFields(true, false),
 	),
@@ -4011,7 +4021,7 @@ const annotationEntries: Record<string, unknown>[] = [
 		'evidence.test_failure',
 		'Test-failure evidence bundle',
 		'Assemble parsed failures, run history, workspace base diff, flaky statistics and graph impact candidates for a test failure; input only, no generated fix.',
-		'job',
+		'workspace',
 		'/api/evidence/test_failure',
 		evidenceFields(true, false),
 	),
@@ -4108,6 +4118,138 @@ const annotationEntries: Record<string, unknown>[] = [
 	),
 ];
 
+// ── projects: tenant-scoped project grouping routes (projects.rs) ─────────────────────────
+
+const PROJECT_ID_BYTES = 64;
+const PROJECT_NAME_BYTES = 200;
+
+const projectIdField = () =>
+	str('id', 'Project id', 'Tenant-owned project UUID.', {
+		required: true,
+		limits: { max_length: PROJECT_ID_BYTES },
+	});
+const projectWorkspaceIdField = () =>
+	str(
+		'workspace_id',
+		'Workspace id',
+		'Tenant-owned workspace UUID to attach to or detach from the project.',
+		{ required: true, limits: { max_length: PROJECT_ID_BYTES } },
+	);
+const projectNameField = (required: boolean) =>
+	str(
+		'name',
+		'Name',
+		'Project or repository name, 1..=200 bytes after trimming.',
+		required
+			? { required: true, limits: { max_length: PROJECT_NAME_BYTES } }
+			: { limits: { max_length: PROJECT_NAME_BYTES } },
+	);
+const projectScopeFields = () => [
+	list('include', 'Include globs', 'Keep only paths matching these globs.'),
+	list('exclude', 'Exclude globs', 'Skip paths matching these globs.'),
+	list('languages', 'Languages', 'Restrict analysis to these language names.'),
+];
+
+function projectEntry(
+	id: string,
+	title: string,
+	description: string,
+	path: string,
+	fields: Record<string, unknown>[],
+	destructive = false,
+) {
+	return entry(id, 'projects', title, description, 'workspace', routeBinding(path), path, fields, {
+		destructive,
+	});
+}
+
+const projectEntries: Record<string, unknown>[] = [
+	projectEntry(
+		'projects.create',
+		'Create project',
+		'Create an empty tenant-scoped project grouping. Repositories are attached separately with projects.add_repo.',
+		'/api/projects',
+		[projectNameField(true)],
+		true,
+	),
+	projectEntry(
+		'projects.list',
+		'List projects',
+		"List the tenant's projects newest first, each with its attached repositories.",
+		'/api/projects/list',
+		[
+			integer('limit', 'Limit', 'Maximum projects returned, 1..=200 (default 50).', 1, 200, {
+				default: 50,
+			}),
+		],
+	),
+	projectEntry(
+		'projects.get',
+		'Get project',
+		'Read one project and its attached repositories.',
+		'/api/projects/get',
+		[projectIdField()],
+	),
+	projectEntry(
+		'projects.delete',
+		'Delete project',
+		'Delete a project grouping. Its workspaces and their files stay intact.',
+		'/api/projects/delete',
+		[projectIdField()],
+		true,
+	),
+	projectEntry(
+		'projects.add_repo',
+		'Add repository to project',
+		'Attach an existing tenant workspace to a project as a named repository. Duplicate workspaces or names answer 409.',
+		'/api/projects/add_repo',
+		[projectIdField(), projectWorkspaceIdField(), projectNameField(false)],
+		true,
+	),
+	projectEntry(
+		'projects.remove_repo',
+		'Remove repository from project',
+		'Detach a workspace from a project. The workspace itself is untouched.',
+		'/api/projects/remove_repo',
+		[projectIdField(), projectWorkspaceIdField()],
+		true,
+	),
+	projectEntry(
+		'projects.graph',
+		'Project code graph',
+		'Build the combined, repo-namespaced code graph for a project within an optional scope, with per-repository status and errors.',
+		'/api/projects/graph',
+		[
+			projectIdField(),
+			...projectScopeFields(),
+			list(
+				'analyses',
+				'Graph analyses',
+				'Optional graph analyses: cycles, coupling, routes, dead_code or boundaries.',
+				{
+					item_kind: 'enum',
+					enum_values: ANALYSES,
+					limits: { max_items: ANALYSES.length },
+				},
+			),
+		],
+	),
+	projectEntry(
+		'projects.stats',
+		'Project statistics',
+		'Combined file, language and graph statistics for a project and each repository within an optional scope.',
+		'/api/projects/stats',
+		[projectIdField(), ...projectScopeFields()],
+	),
+	projectEntry(
+		'projects.architecture',
+		'Project architecture',
+		'Per-repository architecture bundles for a project within an optional scope.',
+		'/api/projects/architecture',
+		[projectIdField(), ...projectScopeFields()],
+	),
+];
+
 export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unknown>[] } = {
 	version: FIXTURE_VERSION,
 	actions: [
@@ -4125,5 +4267,6 @@ export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unk
 		...sessionEntries,
 		...packageEntries,
 		...annotationEntries,
+		...projectEntries,
 	],
 };

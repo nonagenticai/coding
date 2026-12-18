@@ -176,7 +176,7 @@
 		}
 	}
 
-	const wideKinds = new Set(['text', 'snippet', 'source', 'list', 'edits', 'named_sources']);
+	const wideKinds = new Set(['text', 'snippet', 'source', 'list', 'edits', 'named_sources', 'test_cases']);
 </script>
 
 <div class="action-form stack">

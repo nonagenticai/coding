@@ -50,10 +50,7 @@ export async function sendBuiltRequest(built: BuiltRequest): Promise<unknown> {
  * Catalogued actions whose endpoint cannot be submitted from the typed form because the request
  * needs data the `ActionRequest` contract does not carry (for example signed HTTP headers).
  */
-const SUBMIT_BLOCKERS: Record<string, string> = {
-	'webhooks.github.receive':
-		'This endpoint requires the X-GitHub-Event, X-GitHub-Delivery and X-Hub-Signature-256 HMAC headers over the raw body. The typed form sends only a JSON body with no custom headers, so it cannot submit a valid delivery. Deliver webhooks from GitHub to the signing secret instead.',
-};
+const SUBMIT_BLOCKERS: Record<string, string> = {};
 
 /** Why a catalogued action cannot be submitted directly from this form, or null when it can. */
 export function actionSubmitBlocker(action: Pick<ActionEntry, 'id'>): string | null {

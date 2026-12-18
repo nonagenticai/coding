@@ -10,6 +10,7 @@ import {
 	utf8Length,
 	validateEditOps,
 	validateNamedSources,
+	validateTestCases,
 	type ActionFormState,
 	type FieldState,
 	type SourceFormState,
@@ -86,6 +87,11 @@ function sampleFieldState(field: FieldDescriptor): FieldState {
 			return JSON.stringify([{ op: 'write', path: 'src/example.rs', text: 'hello' }]);
 		case 'named_sources':
 			return JSON.stringify([{ name: 'target', profile: 'rust', source: { kind: 'upload', id: 'up-1' } }]);
+		case 'test_cases':
+			return JSON.stringify([
+				{ name: 'suite::passes', status: 'passed', duration_ms: 12 },
+				{ name: 'suite::fails', status: 'failed', message: 'boom' },
+			]);
 		case 'source':
 			return { ...UPLOAD_SOURCE };
 		case 'repo':
@@ -234,6 +240,9 @@ function payloadErrors(entry: ActionEntry, fields: Record<string, unknown>): str
 					errors.push(`${where}: must be a list`);
 					break;
 				}
+				if (field.limits?.min_items !== undefined && value.length < field.limits.min_items) {
+					errors.push(`${where}: too few items`);
+				}
 				if (field.limits?.max_items !== undefined && value.length > field.limits.max_items) {
 					errors.push(`${where}: too many items`);
 				}
@@ -266,6 +275,9 @@ function payloadErrors(entry: ActionEntry, fields: Record<string, unknown>): str
 					errors.push(`${where}: must be a list`);
 					break;
 				}
+				if (field.limits?.min_items !== undefined && value.length < field.limits.min_items) {
+					errors.push(`${where}: too few items`);
+				}
 				if (field.limits?.max_items !== undefined && value.length > field.limits.max_items) {
 					errors.push(`${where}: too many items`);
 				}
@@ -277,10 +289,27 @@ function payloadErrors(entry: ActionEntry, fields: Record<string, unknown>): str
 					errors.push(`${where}: must be a list`);
 					break;
 				}
+				if (field.limits?.min_items !== undefined && value.length < field.limits.min_items) {
+					errors.push(`${where}: too few items`);
+				}
 				if (field.limits?.max_items !== undefined && value.length > field.limits.max_items) {
 					errors.push(`${where}: too many items`);
 				}
 				errors.push(...validateNamedSources(value).map((message) => `${where}: ${message}`));
+				break;
+			}
+			case 'test_cases': {
+				if (!Array.isArray(value)) {
+					errors.push(`${where}: must be a list`);
+					break;
+				}
+				if (field.limits?.min_items !== undefined && value.length < field.limits.min_items) {
+					errors.push(`${where}: too few items`);
+				}
+				if (field.limits?.max_items !== undefined && value.length > field.limits.max_items) {
+					errors.push(`${where}: too many items`);
+				}
+				errors.push(...validateTestCases(value).map((message) => `${where}: ${message}`));
 				break;
 			}
 			default:
@@ -292,7 +321,7 @@ function payloadErrors(entry: ActionEntry, fields: Record<string, unknown>): str
 
 describe('every catalog entry builds a valid typed field payload', () => {
 	it('accepts the required fields plus defaults and conforms to every descriptor', () => {
-		expect(actions).toHaveLength(230);
+		expect(actions).toHaveLength(238);
 		for (const entry of actions) {
 			const state = requiredSampleState(entry);
 			const built = buildActionFields(entry, state);
@@ -380,6 +409,13 @@ describe('every catalog entry builds a valid typed field payload', () => {
 								source: { kind: 'upload', id: `up-${index}` },
 							})),
 						);
+					} else if (field.kind === 'test_cases') {
+						violating = JSON.stringify(
+							Array.from({ length: limits.max_items + 1 }, (_, index) => ({
+								name: `case_${index}`,
+								status: 'passed',
+							})),
+						);
 					} else {
 						const itemKind = field.item_kind ?? 'string';
 						const item =
@@ -394,6 +430,12 @@ describe('every catalog entry builds a valid typed field payload', () => {
 					}
 					const built = buildActionFields(micro, { [field.name]: violating });
 					expect(built.errors[field.name], `${micro.id} max_items`).toBeDefined();
+				}
+
+				if (field.required && limits.min_items !== undefined && limits.min_items > 0) {
+					const violating: FieldState = field.kind === 'test_cases' ? '[]' : [];
+					const built = buildActionFields(micro, { [field.name]: violating });
+					expect(built.errors[field.name], `${micro.id} min_items`).toBeDefined();
 				}
 
 				if (field.kind === 'integer' && limits.min !== undefined) {
@@ -665,18 +707,98 @@ describe('job-target response shapes and blocked actions', () => {
 		expect(byId.get('packages.install')?.target).toBe('job');
 		expect(byId.get('packages.upgrade_in_range')?.target).toBe('job');
 		expect(byId.get('testing.batch')?.target).toBe('job');
-		expect(byId.get('evidence.bug_hunt')?.target).toBe('job');
-		expect(byId.get('evidence.test_failure')?.target).toBe('job');
+		expect(byId.get('evidence.bug_hunt')?.target).toBe('workspace');
+		expect(byId.get('evidence.test_failure')?.target).toBe('workspace');
 	});
 
-	it('blocks direct submission of webhooks.github.receive with an explicit reason', () => {
-		const webhook = actions.find((entry) => entry.id === 'webhooks.github.receive');
-		expect(webhook).toBeDefined();
-		const reason = actionSubmitBlocker(webhook!);
-		expect(reason).toContain('X-GitHub-Event');
-		expect(reason).toContain('X-Hub-Signature-256');
-		expect(actionSubmitBlocker(actions.find((entry) => entry.id === 'job.test')!)).toBeNull();
+	it('catalogues no blocked actions and omits the raw webhook route', () => {
+		expect(actions.find((entry) => entry.id === 'webhooks.github.receive')).toBeUndefined();
 		const blocked = actions.filter((entry) => actionSubmitBlocker(entry) !== null);
-		expect(blocked.map((entry) => entry.id)).toEqual(['webhooks.github.receive']);
+		expect(blocked.map((entry) => entry.id)).toEqual([]);
+	});
+});
+
+describe('test case outcomes validate like the Rust RecordCase contract', () => {
+	it('accepts typed case objects and rejects malformed, duplicate or unbounded ones', () => {
+		const record = actions.find((entry) => entry.id === 'testing.history_record');
+		expect(record).toBeDefined();
+		const cases = record?.fields.find((field) => field.name === 'cases');
+		expect(cases?.kind).toBe('test_cases');
+		const valid = buildActionFields(record!, {
+			workspace_id: 'ws-1',
+			cases: JSON.stringify([
+				{ name: 'suite::passes', status: 'passed', duration_ms: 5 },
+				{ name: 'suite::fails', status: 'failed', message: 'boom' },
+				{ name: 'suite::skips', status: 'skipped' },
+			]),
+		});
+		expect(valid.valid, valid.reasons.join('; ')).toBe(true);
+		expect(valid.fields.cases).toEqual([
+			{ name: 'suite::passes', status: 'passed', duration_ms: 5 },
+			{ name: 'suite::fails', status: 'failed', message: 'boom' },
+			{ name: 'suite::skips', status: 'skipped' },
+		]);
+
+		for (const [label, payload] of [
+			['non-object item', JSON.stringify(['not-an-object'])],
+			['missing status', JSON.stringify([{ name: 'x' }])],
+			['unknown status', JSON.stringify([{ name: 'x', status: 'unknown' }])],
+			['unknown field', JSON.stringify([{ name: 'x', status: 'passed', extra: 1 }])],
+			[
+				'duplicate name',
+				JSON.stringify([
+					{ name: 'dup', status: 'passed' },
+					{ name: ' dup ', status: 'failed' },
+				]),
+			],
+			['empty name', JSON.stringify([{ name: '  ', status: 'passed' }])],
+			['overlong name', JSON.stringify([{ name: 'x'.repeat(501), status: 'passed' }])],
+			['negative duration', JSON.stringify([{ name: 'x', status: 'passed', duration_ms: -1 }])],
+			['oversized duration', JSON.stringify([{ name: 'x', status: 'passed', duration_ms: 604_800_001 }])],
+			['non-string message', JSON.stringify([{ name: 'x', status: 'passed', message: 1 }])],
+			['not a list', JSON.stringify({ name: 'x', status: 'passed' })],
+		] as const) {
+			const built = buildActionFields(record!, { workspace_id: 'ws-1', cases: payload });
+			expect(built.valid, label).toBe(false);
+			expect(built.errors.cases, label).toBeDefined();
+		}
+
+		const empty = buildActionFields(record!, { workspace_id: 'ws-1', cases: '[]' });
+		expect(empty.valid).toBe(false);
+		expect(empty.errors.cases).toContain('required');
+		const tooMany = buildActionFields(record!, {
+			workspace_id: 'ws-1',
+			cases: JSON.stringify(
+				Array.from({ length: 501 }, (_, index) => ({ name: `case_${index}`, status: 'passed' })),
+			),
+		});
+		expect(tooMany.valid).toBe(false);
+		expect(tooMany.errors.cases).toContain('at most 500 items');
+
+		expect(validateTestCases([{ name: 'ok', status: 'passed' }])).toEqual([]);
+	});
+
+	it('enforces min_items on the testing.batch filters list', () => {
+		const batch = actions.find((entry) => entry.id === 'testing.batch');
+		expect(batch).toBeDefined();
+		const source: SourceFormState = {
+			mode: 'workspace',
+			workspaceId: 'ws-1',
+			uploadId: '',
+			gitUrl: '',
+			gitRef: 'main',
+			inlineFiles: [],
+		};
+		const empty = buildActionFields(batch!, { source, filters: [] });
+		expect(empty.valid).toBe(false);
+		expect(empty.errors.filters).toContain('required');
+		const tooMany = buildActionFields(batch!, {
+			source,
+			filters: Array.from({ length: 17 }, (_, index) => `filter_${index}`),
+		});
+		expect(tooMany.valid).toBe(false);
+		expect(tooMany.errors.filters).toContain('at most 16 items');
+		const valid = buildActionFields(batch!, { source, filters: ['a'] });
+		expect(valid.valid, valid.reasons.join('; ')).toBe(true);
 	});
 });

@@ -23,7 +23,7 @@ const GROUP_COUNTS: Record<string, number> = {
 	execution: 29,
 	analysis: 21,
 	security: 16,
-	github: 67,
+	github: 66,
 	workspace: 27,
 	contracts: 4,
 	testing: 31,
@@ -31,6 +31,7 @@ const GROUP_COUNTS: Record<string, number> = {
 	sessions: 10,
 	packages: 12,
 	annotations: 10,
+	projects: 9,
 };
 
 const ENTRY_KEYS = [
@@ -57,7 +58,7 @@ const FIELD_KEYS = [
 	'required',
 	'title',
 ];
-const LIMIT_KEYS = ['max', 'max_items', 'max_length', 'min', 'pattern'];
+const LIMIT_KEYS = ['max', 'max_items', 'max_length', 'min', 'min_items', 'pattern'];
 const BINDING_SURFACES = ['job', 'analyze', 'scan', 'github', 'gateway', 'workspace', 'session', 'route'];
 
 function rawActions(): Record<string, unknown>[] {
@@ -72,7 +73,7 @@ describe('action catalog fixture covers the Rust serialized contract', () => {
 	it('parses into the documented catalog shape', () => {
 		expect(parsed).not.toBeNull();
 		expect(parsed?.version).toBe('1');
-		expect(actions).toHaveLength(230);
+		expect(actions).toHaveLength(238);
 		expect(rawActions()).toHaveLength(actions.length);
 	});
 
@@ -219,7 +220,7 @@ describe('action catalog fixture covers the Rust serialized contract', () => {
 				}
 			}
 		}
-		expect(ids.size).toBe(230);
+		expect(ids.size).toBe(238);
 	});
 
 	it('covers every execution target and destructive flag in all four target classes', () => {
@@ -268,6 +269,24 @@ describe('action catalog fixture covers the Rust serialized contract', () => {
 		expect(symbol?.kind).toBe('symbol');
 		const snippet = byId.get('validation.snippet')?.fields.find((field) => field.name === 'code');
 		expect(snippet?.kind).toBe('snippet');
+		const cases = byId.get('testing.history_record')?.fields.find((field) => field.name === 'cases');
+		expect(cases?.kind).toBe('test_cases');
+		expect(cases?.required).toBe(true);
+		expect(cases?.item_kind).toBeUndefined();
+		expect(cases?.limits).toEqual({ min_items: 1, max_items: 500 });
+		const filters = byId.get('testing.batch')?.fields.find((field) => field.name === 'filters');
+		expect(filters?.limits).toEqual({ min_items: 1, max_items: 16 });
+		const graph = byId.get('projects.graph');
+		expect(graph?.group).toBe('projects');
+		expect(graph?.target).toBe('workspace');
+		expect(graph?.endpoint.path).toBe('/api/projects/graph');
+		expect(byId.get('webhooks.github.receive')).toBeUndefined();
+		const revision = byId.get('workspace.read')?.fields.find((field) => field.name === 'revision');
+		expect(revision?.kind).toBe('integer');
+		expect(revision?.required).toBe(false);
+		expect(revision?.limits).toEqual({ min: 0, max: 9_223_372_036_854_775_807 });
+		const blobRevision = byId.get('workspace.blob')?.fields.find((field) => field.name === 'revision');
+		expect(blobRevision?.limits).toEqual({ min: 0, max: 9_223_372_036_854_775_807 });
 	});
 
 	it('keeps every raw field descriptor assigned to a known widget kind', () => {
