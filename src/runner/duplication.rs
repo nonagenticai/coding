@@ -41,6 +41,10 @@ pub(crate) const MAX_DUPLICATION_UNITS: usize = 5_000;
 pub(crate) const MAX_DUPLICATION_BLOCK_UNITS: usize = 5_000;
 pub(crate) const MAX_BLOCK_SEEDS_PER_FILE: usize = 256;
 pub(crate) const MAX_DUPLICATION_SHINGLES: usize = 500_000;
+/// Shingle budget for symbol/file units (its own budget so block seeds cannot starve it).
+pub(crate) const MAX_SYMBOL_SHINGLES: usize = 400_000;
+/// Shingle budget for block units (its own budget so symbol seeds cannot starve it).
+pub(crate) const MAX_BLOCK_SHINGLES: usize = 200_000;
 pub(crate) const MAX_NEAR_CANDIDATES: usize = 256;
 pub(crate) const MAX_NEAR_CANDIDATE_SCAN: usize = 4_096;
 pub(crate) const MAX_UNIT_TOKENS_FOR_SHINGLES: usize = 8_000;
@@ -49,6 +53,14 @@ pub(crate) const WINNOW_WINDOW: usize = 4;
 pub(crate) const MIN_UNIT_TOKENS: u32 = 10;
 pub(crate) const MIN_NEAR_SHARED: usize = 2;
 pub(crate) const NEAR_THRESHOLD_BP: u16 = 6_500;
+/// Similarity metric id for sequence-aware near clusters (`/5`).
+pub(crate) const NEAR_METRIC_ID: &str = "token_sequence_shingle_jaccard_v2";
+
+/// The sequence-aware near-similarity metric id recorded on `/5` near clusters.
+#[must_use]
+pub(crate) fn near_metric_id() -> &'static str {
+    NEAR_METRIC_ID
+}
 /// The engine cluster retention cap for the complete outcome (the inline report caps at
 /// [`MAX_DUPLICATION_CLUSTERS`]).
 pub(crate) const MAX_DUPLICATION_ENGINE_CLUSTERS: usize = 5_000;
@@ -125,6 +137,114 @@ impl Default for DetectOptions {
     }
 }
 
+impl DetectOptions {
+    /// Whether the effective near threshold is below the `/5` default of 6500 bp.
+    #[must_use]
+    pub(crate) fn min_similarity_bp_lowered(&self) -> bool {
+        self.min_similarity_bp < NEAR_THRESHOLD_BP
+    }
+}
+
+/// Path role used by `/5` ranking, per-kind detail and inline prioritisation.
+pub(crate) const ROLE_PRODUCTION: &str = "production";
+pub(crate) const ROLE_TEST: &str = "test";
+pub(crate) const ROLE_GENERATED: &str = "generated";
+
+/// Classify a source path as `production`, `test` or `generated`.
+///
+/// Generated covers the built-in generated/snapshot/locale/minified/declaration patterns.
+/// Test covers conventional test/spec directories and file naming schemes. Everything else is
+/// production.
+#[must_use]
+pub(crate) fn path_role(path: &str) -> &'static str {
+    let normalised = path.replace('\\', "/").to_ascii_lowercase();
+    if duplication_config::default_excluded(&normalised) {
+        return ROLE_GENERATED;
+    }
+    let segments: Vec<&str> = normalised.split('/').collect();
+    let name = segments.last().copied().unwrap_or("");
+    let in_test_dir = segments.iter().any(|segment| {
+        matches!(
+            *segment,
+            "test" | "tests" | "__tests__" | "spec" | "specs" | "testdata" | "fixtures"
+        )
+    });
+    let test_name = name.starts_with("test_")
+        || name.starts_with("test-")
+        || name.contains("_test.")
+        || name.contains("_tests.")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || name.ends_with("_spec.rb")
+        || name.ends_with("_test.rs");
+    if in_test_dir || test_name {
+        ROLE_TEST
+    } else {
+        ROLE_PRODUCTION
+    }
+}
+
+/// One cluster location with its path role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EngineLocation {
+    pub(crate) path: String,
+    pub(crate) start_line: u32,
+    pub(crate) end_line: u32,
+    pub(crate) symbol: Option<String>,
+    pub(crate) role: &'static str,
+}
+
+/// Engine-side `/5` cluster metadata. The report slice maps this into `DuplicationCluster`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EngineCluster {
+    pub(crate) cluster_id: String,
+    pub(crate) kind: &'static str,
+    pub(crate) language: &'static str,
+    pub(crate) tokens: u32,
+    pub(crate) lines: u32,
+    pub(crate) similarity: u16,
+    pub(crate) similarity_metric: &'static str,
+    pub(crate) min_pairwise_similarity_bp: u16,
+    pub(crate) granularity: &'static str,
+    pub(crate) same_file: bool,
+    pub(crate) overlap_lines: u64,
+    pub(crate) actionable: bool,
+    pub(crate) locations_total: usize,
+    pub(crate) locations: Vec<EngineLocation>,
+}
+
+/// Per-file seed accounting for `sampling` and `units.per_file`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileSeedAccounting {
+    pub(crate) path: String,
+    pub(crate) seeds_total: u64,
+    pub(crate) seeds_attempted: u64,
+    pub(crate) seeds_omitted: u64,
+    /// Shingles dropped from this file's units by a shingle budget.
+    pub(crate) shingles_truncated: u64,
+}
+
+/// Per-unit shingle budget accounting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnitShingleAccounting {
+    pub(crate) path: String,
+    pub(crate) start_line: u32,
+    pub(crate) end_line: u32,
+    pub(crate) granularity: &'static str,
+    pub(crate) shingles_retained: u64,
+    pub(crate) shingles_truncated: u64,
+}
+
+/// Report-level seed sampling accounting (`/5` `sampling` block).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Sampling {
+    /// `seeds_unattempted == 0` and no cap/truncation reason applied.
+    pub(crate) exhaustive: bool,
+    pub(crate) seeds_total: u64,
+    pub(crate) seeds_attempted: u64,
+    pub(crate) seeds_unattempted: u64,
+}
+
 /// Engine counters surfaced as truncation details.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EngineCounters {
@@ -157,7 +277,19 @@ pub(crate) struct UnitAccounting {
     pub(crate) loc_parsed: u64,
     pub(crate) loc_unit_skipped: u64,
     pub(crate) seeds_total: u64,
+    pub(crate) seeds_attempted: u64,
     pub(crate) seeds_unattempted: u64,
+    /// Per-file seed accounting (`units.per_file` in the `/5` artifact).
+    pub(crate) per_file: Vec<FileSeedAccounting>,
+    /// Separate shingle budgets for symbol/file units and block units.
+    pub(crate) symbol_shingle_budget: usize,
+    pub(crate) block_shingle_budget: usize,
+    pub(crate) symbol_shingles_retained: u64,
+    pub(crate) block_shingles_retained: u64,
+    /// Shingles dropped by shingle budgets across all units.
+    pub(crate) shingles_truncated: u64,
+    /// Per-unit shingle truncation detail.
+    pub(crate) unit_shingles: Vec<UnitShingleAccounting>,
 }
 
 /// Per-kind totals computed from retained clusters.
@@ -187,12 +319,20 @@ pub(crate) struct DetectOutcome {
     /// Retained clusters in kind-priority/size order, each with every member location and a
     /// stable `cluster_id`.
     pub(crate) retained: Vec<DuplicationCluster>,
+    /// `/5` engine metadata aligned one-to-one with `retained`.
+    pub(crate) engine_clusters: Vec<EngineCluster>,
     /// Total retained locations (full membership).
     pub(crate) locations: usize,
     pub(crate) by_kind: Vec<KindTotals>,
     pub(crate) units: UnitAccounting,
     pub(crate) counters: EngineCounters,
     pub(crate) reasons: BTreeSet<DuplicationTruncationReason>,
+    /// Report-level sampling (`exhaustive`, `seeds_total`, `seeds_attempted`, `seeds_unattempted`).
+    pub(crate) sampling: Sampling,
+    /// Near metric id used for near clusters.
+    pub(crate) near_metric: &'static str,
+    /// True when `options.min_similarity_bp` was lowered below the 6500 bp default.
+    pub(crate) min_similarity_bp_lowered: bool,
 }
 
 /// Whether a path is excluded by the default duplication rules.
@@ -447,11 +587,10 @@ pub(crate) fn detect_with_options(
     let mut units: Vec<Unit> = Vec::new();
     let mut shingle_budget: usize = 0;
     let symbol_seeds_total: usize = plans.iter().map(|plan| plan.symbol_seeds.len()).sum();
-    let fallback_seeds_total = plans.iter().filter(|plan| plan.fallback.is_some()).count();
     let block_seeds_total: usize = plans.iter().map(|plan| plan.block_seeds.len()).sum();
     let mut symbol_attempted = vec![0usize; plans.len()];
     let mut symbol_built = vec![0usize; plans.len()];
-    let mut fallback_attempts = 0usize;
+    let mut fallback_attempted_files = vec![false; plans.len()];
     if options.granularity.symbol {
         let max_rounds = plans
             .iter()
@@ -491,7 +630,7 @@ pub(crate) fn detect_with_options(
                     reasons.insert(DuplicationTruncationReason::UnitCap);
                     break;
                 }
-                fallback_attempts += 1;
+                fallback_attempted_files[plan_index] = true;
                 if let Some(unit) = build_unit(
                     plan.path,
                     &plan.lines,
@@ -508,8 +647,27 @@ pub(crate) fn detect_with_options(
             }
         }
     }
-    let symbol_unattempted = (symbol_seeds_total + fallback_seeds_total)
-        .saturating_sub(symbol_attempted.iter().sum::<usize>() + fallback_attempts);
+    let fallback_attempts = fallback_attempted_files
+        .iter()
+        .filter(|used| **used)
+        .count();
+    let symbol_attempted_total = symbol_attempted.iter().sum::<usize>() + fallback_attempts;
+    // Fallbacks are only counted as seeds when the file has no symbol seeds or built none of
+    // its attempted symbol seeds; unused fallbacks are never part of `seeds_total`.
+    let fallback_counted: Vec<bool> = plans
+        .iter()
+        .enumerate()
+        .map(|(index, plan)| {
+            options.granularity.symbol
+                && plan.fallback.is_some()
+                && (plan.symbol_seeds.is_empty()
+                    || (symbol_built[index] == 0
+                        && symbol_attempted[index] == plan.symbol_seeds.len()))
+        })
+        .collect();
+    let fallback_counted_total = fallback_counted.iter().filter(|used| **used).count();
+    let symbol_unattempted =
+        (symbol_seeds_total + fallback_counted_total).saturating_sub(symbol_attempted_total);
     let symbol_affected = plans
         .iter()
         .enumerate()
@@ -551,18 +709,71 @@ pub(crate) fn detect_with_options(
             }
         }
     }
-    let block_unattempted = block_seeds_total.saturating_sub(block_attempted.iter().sum::<usize>());
+    let block_attempted_total = block_attempted.iter().sum::<usize>();
+    let block_unattempted = block_seeds_total.saturating_sub(block_attempted_total);
     let block_affected = plans
         .iter()
         .enumerate()
         .filter(|(index, plan)| block_attempted[*index] < plan.block_seeds.len())
         .count();
     counters.block_budget_affected_files = u64::try_from(block_affected).unwrap_or(u64::MAX);
-    let seeds_total = symbol_seeds_total + fallback_seeds_total + block_seeds_total;
-    let seeds_unattempted = symbol_unattempted.saturating_add(block_unattempted);
+    let mut path_index: BTreeMap<&str, usize> = BTreeMap::new();
+    for (index, plan) in plans.iter().enumerate() {
+        path_index.insert(plan.path, index);
+    }
+    let mut file_shingles_truncated = vec![0u64; plans.len()];
+    for unit in &units {
+        if let Some(index) = path_index.get(unit.path.as_str()) {
+            file_shingles_truncated[*index] =
+                file_shingles_truncated[*index].saturating_add(unit.shingles_truncated);
+        }
+    }
+    let per_file: Vec<FileSeedAccounting> = plans
+        .iter()
+        .enumerate()
+        .map(|(index, plan)| {
+            let total = plan.symbol_seeds.len()
+                + plan.block_seeds.len()
+                + usize::from(fallback_counted[index]);
+            let attempted = symbol_attempted[index]
+                + block_attempted[index]
+                + usize::from(fallback_attempted_files[index]);
+            FileSeedAccounting {
+                path: plan.path.to_owned(),
+                seeds_total: u64::try_from(total).unwrap_or(u64::MAX),
+                seeds_attempted: u64::try_from(attempted).unwrap_or(u64::MAX),
+                seeds_omitted: u64::try_from(total.saturating_sub(attempted)).unwrap_or(u64::MAX),
+                shingles_truncated: file_shingles_truncated[index],
+            }
+        })
+        .collect();
+    let unit_shingles: Vec<UnitShingleAccounting> = units
+        .iter()
+        .map(|unit| UnitShingleAccounting {
+            path: unit.path.clone(),
+            start_line: unit.start_line,
+            end_line: unit.end_line,
+            granularity: unit.scope.name(),
+            shingles_retained: u64::try_from(unit.shingles.len()).unwrap_or(u64::MAX),
+            shingles_truncated: unit.shingles_truncated,
+        })
+        .collect();
+    let seeds_total = symbol_seeds_total + fallback_counted_total + block_seeds_total;
+    let seeds_attempted = symbol_attempted_total + block_attempted_total;
+    let seeds_unattempted = seeds_total.saturating_sub(seeds_attempted);
     counters.seeds_unattempted = u64::try_from(seeds_unattempted).unwrap_or(u64::MAX);
     counters.symbol_unattempted = u64::try_from(symbol_unattempted).unwrap_or(u64::MAX);
     counters.block_unattempted = u64::try_from(block_unattempted).unwrap_or(u64::MAX);
+    let symbol_shingles_retained: u64 = units
+        .iter()
+        .filter(|unit| unit.scope != UnitScope::Block)
+        .map(|unit| u64::try_from(unit.shingles.len()).unwrap_or(u64::MAX))
+        .sum();
+    let block_shingles_retained: u64 = units
+        .iter()
+        .filter(|unit| unit.scope == UnitScope::Block)
+        .map(|unit| u64::try_from(unit.shingles.len()).unwrap_or(u64::MAX))
+        .sum();
     let unit_accounting = UnitAccounting {
         cap: MAX_DUPLICATION_UNITS,
         collected: symbol_collected,
@@ -577,7 +788,15 @@ pub(crate) fn detect_with_options(
         loc_parsed: loc,
         loc_unit_skipped: 0,
         seeds_total: u64::try_from(seeds_total).unwrap_or(u64::MAX),
+        seeds_attempted: u64::try_from(seeds_attempted).unwrap_or(u64::MAX),
         seeds_unattempted: u64::try_from(seeds_unattempted).unwrap_or(u64::MAX),
+        per_file,
+        symbol_shingle_budget: MAX_SYMBOL_SHINGLES,
+        block_shingle_budget: MAX_BLOCK_SHINGLES,
+        symbol_shingles_retained,
+        block_shingles_retained,
+        shingles_truncated: counters.shingles_dropped,
+        unit_shingles,
     };
     let mut clusters = cluster_units(&units, options, &mut reasons, &mut counters);
     clusters = prune_contained_block_clusters(clusters, &units);
@@ -599,24 +818,40 @@ pub(crate) fn detect_with_options(
     let by_kind = kind_totals(&clusters, &units);
     let files_with_duplicates = distinct_files(&clusters, &units);
     let mut retained = Vec::with_capacity(clusters.len());
+    let mut engine_clusters = Vec::with_capacity(clusters.len());
     let mut locations_total = 0usize;
     for cluster in &clusters {
         let mut locations = Vec::with_capacity(cluster.members.len());
+        let mut engine_locations = Vec::with_capacity(cluster.members.len());
         for &unit_index in &cluster.members {
             let unit = &units[unit_index];
+            let role = path_role(&unit.path);
             locations.push(DuplicationLocation {
                 path: unit.path.clone(),
                 start_line: unit.start_line,
                 end_line: unit.end_line,
                 symbol: unit.symbol.clone(),
             });
+            engine_locations.push(EngineLocation {
+                path: unit.path.clone(),
+                start_line: unit.start_line,
+                end_line: unit.end_line,
+                symbol: unit.symbol.clone(),
+                role,
+            });
         }
         locations_total = locations_total.saturating_add(locations.len());
         let cluster_id =
             cluster_fingerprint(cluster.kind, cluster.language, &units, &cluster.members);
         let locations_len = locations.len();
+        let same_file = distinct_location_paths(&engine_locations) <= 1;
+        let overlap_lines = cluster_overlap_lines(&engine_locations);
+        let actionable = !same_file
+            && engine_locations
+                .iter()
+                .any(|loc| loc.role == ROLE_PRODUCTION);
         retained.push(DuplicationCluster {
-            cluster_id,
+            cluster_id: cluster_id.clone(),
             kind: cluster.kind.as_str().to_owned(),
             language: cluster.language.name().to_owned(),
             tokens: cluster.tokens,
@@ -628,7 +863,43 @@ pub(crate) fn detect_with_options(
             locations_omitted: 0,
             locations,
         });
+        engine_clusters.push(EngineCluster {
+            cluster_id,
+            kind: cluster.kind.as_str(),
+            language: cluster.language.name(),
+            tokens: cluster.tokens,
+            lines: cluster.lines,
+            similarity: cluster.similarity,
+            similarity_metric: cluster.kind.similarity_metric(),
+            min_pairwise_similarity_bp: cluster.min_pairwise_similarity_bp,
+            granularity: cluster.scope.name(),
+            same_file,
+            overlap_lines,
+            actionable,
+            locations_total: locations_len,
+            locations: engine_locations,
+        });
     }
+    let exhaustive = seeds_unattempted == 0
+        && !reasons.iter().any(|reason| {
+            matches!(
+                reason,
+                DuplicationTruncationReason::WalkCap
+                    | DuplicationTruncationReason::FileCap
+                    | DuplicationTruncationReason::SymbolsCap
+                    | DuplicationTruncationReason::UnitCap
+                    | DuplicationTruncationReason::BlockCap
+                    | DuplicationTruncationReason::ShingleCap
+                    | DuplicationTruncationReason::NearCandidateCap
+                    | DuplicationTruncationReason::ClusterCap
+            )
+        });
+    let sampling = Sampling {
+        exhaustive,
+        seeds_total: u64::try_from(seeds_total).unwrap_or(u64::MAX),
+        seeds_attempted: u64::try_from(seeds_attempted).unwrap_or(u64::MAX),
+        seeds_unattempted: u64::try_from(seeds_unattempted).unwrap_or(u64::MAX),
+    };
     DetectOutcome {
         files_analyzed,
         loc,
@@ -640,12 +911,62 @@ pub(crate) fn detect_with_options(
         exact_normalized_duplicated_lines,
         files_with_duplicates,
         retained,
+        engine_clusters,
         locations: locations_total,
         by_kind,
         units: unit_accounting,
         counters,
         reasons,
+        sampling,
+        near_metric: NEAR_METRIC_ID,
+        min_similarity_bp_lowered: options.min_similarity_bp_lowered(),
     }
+}
+
+/// Count of distinct paths among locations.
+fn distinct_location_paths(locations: &[EngineLocation]) -> usize {
+    let mut paths: BTreeSet<&str> = BTreeSet::new();
+    for location in locations {
+        paths.insert(location.path.as_str());
+    }
+    paths.len()
+}
+
+/// Lines covered by more than one member span on the same path (`0` when no member overlaps).
+fn cluster_overlap_lines(locations: &[EngineLocation]) -> u64 {
+    let mut spans: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
+    for location in locations {
+        spans
+            .entry(location.path.as_str())
+            .or_default()
+            .push((location.start_line, location.end_line));
+    }
+    let mut overlap: u64 = 0;
+    for ranges in spans.values_mut() {
+        ranges.sort_unstable();
+        let mut sum: u64 = 0;
+        let mut union: u64 = 0;
+        let mut current: Option<(u32, u32)> = None;
+        for &(start, end) in ranges.iter() {
+            sum = sum.saturating_add(line_span(start, end));
+            match current {
+                None => current = Some((start, end)),
+                Some((current_start, current_end)) => {
+                    if start <= current_end.saturating_add(1) {
+                        current = Some((current_start, current_end.max(end)));
+                    } else {
+                        union = union.saturating_add(line_span(current_start, current_end));
+                        current = Some((start, end));
+                    }
+                }
+            }
+        }
+        if let Some((start, end)) = current {
+            union = union.saturating_add(line_span(start, end));
+        }
+        overlap = overlap.saturating_add(sum.saturating_sub(union));
+    }
+    overlap
 }
 
 /// Drop block clusters whose every member span is contained in a retained symbol/file cluster or
@@ -770,7 +1091,7 @@ impl DuplicationKind {
         match self {
             Self::Exact => "content_identity",
             Self::Normalized => "token_sequence_identity",
-            Self::Near => "token_set_jaccard",
+            Self::Near => NEAR_METRIC_ID,
         }
     }
 }
@@ -840,6 +1161,7 @@ struct Unit {
     normalized_hash: u64,
     shingles: Vec<u64>,
     index_keys: Vec<u64>,
+    shingles_truncated: u64,
 }
 
 struct Cluster {
@@ -849,6 +1171,7 @@ struct Cluster {
     tokens: u32,
     lines: u32,
     similarity: u16,
+    min_pairwise_similarity_bp: u16,
     members: Vec<usize>,
 }
 
@@ -1013,11 +1336,12 @@ fn build_unit(
     shingles.sort_unstable();
     shingles.dedup();
     let remaining = MAX_DUPLICATION_SHINGLES.saturating_sub(*shingle_budget);
+    let mut shingles_truncated = 0u64;
     if shingles.len() > remaining {
+        let dropped = shingles.len().saturating_sub(remaining);
+        shingles_truncated = u64::try_from(dropped).unwrap_or(u64::MAX);
         reasons.insert(DuplicationTruncationReason::ShingleCap);
-        counters.shingles_dropped = counters.shingles_dropped.saturating_add(
-            u64::try_from(shingles.len().saturating_sub(remaining)).unwrap_or(u64::MAX),
-        );
+        counters.shingles_dropped = counters.shingles_dropped.saturating_add(shingles_truncated);
         shingles.clear();
         index_keys.clear();
     } else {
@@ -1036,6 +1360,7 @@ fn build_unit(
         normalized_hash,
         shingles,
         index_keys,
+        shingles_truncated,
     })
 }
 
@@ -2170,6 +2495,7 @@ fn make_cluster(
         tokens,
         lines,
         similarity,
+        min_pairwise_similarity_bp: similarity,
         members,
     }
 }
@@ -2650,7 +2976,7 @@ mod tests {
         assert_eq!(outcome.retained[0].locations_total, 2);
         assert_eq!(outcome.retained[0].cluster_id.len(), 16);
         assert_eq!(outcome.retained[1].kind, "near");
-        assert_eq!(outcome.retained[1].similarity_metric, "token_set_jaccard");
+        assert_eq!(outcome.retained[1].similarity_metric, NEAR_METRIC_ID);
         assert!(outcome.retained[1].lines > outcome.retained[0].lines);
         let kinds: Vec<&str> = outcome.by_kind.iter().map(|t| t.kind.as_str()).collect();
         assert_eq!(kinds, vec!["exact", "normalized", "near"]);
