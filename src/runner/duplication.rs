@@ -1597,7 +1597,7 @@ fn build_unit_exhaustive(
         index_keys: Vec::new(),
         minhash: Vec::new(),
         shingles_truncated: 0,
-        unit_id: String::new(),
+        stable_id: String::new(),
     })
 }
 
@@ -1650,11 +1650,11 @@ fn assign_exhaustive_unit_ids(units: &mut [Unit]) {
             *occurrence
         );
         let hash = crate::workspace::sha256_hex(canonical.as_bytes());
-        let unit_id: String = hash.chars().take(32).collect();
+        let stable_id: String = hash.chars().take(32).collect();
         *occurrence = occurrence.saturating_add(1);
-        units[index].unit_id = unit_id;
+        units[index].stable_id = stable_id;
     }
-    units.sort_by(|left, right| left.unit_id.cmp(&right.unit_id));
+    units.sort_by(|left, right| left.stable_id.cmp(&right.stable_id));
 }
 
 #[allow(clippy::too_many_lines)] // reason: one exhaustive enumeration pass over plans, seeds and fallbacks.
@@ -2074,12 +2074,13 @@ fn exhaustive_near_clusters(
                 if member == seed_index {
                     continue;
                 }
-                match pair_similarity_bp(&units[member], &units[candidate], min_similarity_bp) {
-                    Some(pair) => candidate_min = candidate_min.min(pair),
-                    None => {
-                        accepted = false;
-                        break;
-                    }
+                if let Some(pair) =
+                    pair_similarity_bp(&units[member], &units[candidate], min_similarity_bp)
+                {
+                    candidate_min = candidate_min.min(pair);
+                } else {
+                    accepted = false;
+                    break;
                 }
             }
             if !accepted {
@@ -2650,7 +2651,7 @@ struct Unit {
     minhash: Vec<u64>,
     shingles_truncated: u64,
     /// Stable unit id independent of line moves (exhaustive mode; empty for bounded units).
-    unit_id: String,
+    stable_id: String,
 }
 
 #[derive(Debug)]
@@ -2854,7 +2855,7 @@ fn build_unit(
         index_keys,
         minhash,
         shingles_truncated,
-        unit_id: String::new(),
+        stable_id: String::new(),
     })
 }
 
@@ -5247,7 +5248,7 @@ mod tests {
             index_keys: Vec::new(),
             minhash: vec![0; MINHASH_FUNCTIONS],
             shingles_truncated: 0,
-            unit_id: String::new(),
+            stable_id: String::new(),
         }
     }
 
@@ -5281,6 +5282,8 @@ mod tests {
 
 #[cfg(test)]
 mod exhaustive_tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     fn input(path: &str, text: &str) -> InputFile {
@@ -5336,7 +5339,7 @@ mod exhaustive_tests {
             } else {
                 base
             };
-            source.push_str(&format!("    x = x {operator} 1\n"));
+            let _ = writeln!(source, "    x = x {operator} 1");
         }
         source.push_str("    return x\n");
         source
@@ -5427,7 +5430,7 @@ mod exhaustive_tests {
             index_keys: Vec::new(),
             minhash: vec![0; MINHASH_FUNCTIONS],
             shingles_truncated: 0,
-            unit_id: format!("{path}:{scope:?}:{start_line}"),
+            stable_id: format!("{path}:{scope:?}:{start_line}"),
         }
     }
 
@@ -5461,13 +5464,19 @@ mod exhaustive_tests {
         let mut assigned = vec![false; units.len()];
         let exact = exact_clusters(&units, &mut assigned);
         let normalized = normalized_clusters(&units, &mut assigned);
-        assert!(!exact.is_empty(), "corpus must exercise exact clusters");
+        assert!(
+            !exact.is_empty(),
+            "corpus must exercise exact clusters: {exact:?}"
+        );
         assert!(
             !normalized.is_empty(),
-            "corpus must exercise normalized clusters"
+            "corpus must exercise normalized clusters: {normalized:?}"
         );
         let oracle = oracle_near_matches(&units, options.min_similarity_bp);
-        assert!(!oracle.is_empty(), "corpus must produce near matches");
+        assert!(
+            !oracle.is_empty(),
+            "corpus must produce near matches: {oracle:?}"
+        );
         let candidates: BTreeSet<(usize, usize)> =
             exhaustive_candidate_pairs(&units, options.min_similarity_bp)
                 .into_iter()
@@ -5769,7 +5778,7 @@ mod exhaustive_tests {
     fn exhaustive_enumerates_past_symbols_per_file_cap() {
         let mut source = String::new();
         for index in 0..1_100 {
-            source.push_str(&format!("def f{index}(x):\n    return x + 1\n\n"));
+            let _ = writeln!(source, "def f{index}(x):\n    return x + 1\n");
         }
         let files = vec![input("one.py", &source)];
         let quiet_kinds = KindSelection {
@@ -5821,9 +5830,7 @@ mod exhaustive_tests {
             .map(|file_index| {
                 let mut text = String::new();
                 for index in 0..PER_FILE {
-                    text.push_str(&format!(
-                        "def f{file_index}_{index}(x):\n    return x + 1\n\n"
-                    ));
+                    let _ = writeln!(text, "def f{file_index}_{index}(x):\n    return x + 1\n");
                 }
                 input(&format!("f{file_index}.py"), &text)
             })
@@ -5849,7 +5856,11 @@ mod exhaustive_tests {
         );
         assert!(exhaustive.discovery.complete, "{:?}", exhaustive.discovery);
         assert_eq!(exhaustive.discovery.enumeration.units_unrepresentable, 0);
-        assert!(exhaustive.reasons.is_empty());
+        assert!(
+            exhaustive.reasons.is_empty(),
+            "unexpected reasons: {:?}",
+            exhaustive.reasons
+        );
 
         let bounded = detect_with_options(
             &files,
@@ -5960,12 +5971,13 @@ mod exhaustive_tests {
             let mut ids: Vec<String> = units
                 .iter()
                 .filter(|unit| unit.symbol.as_deref() == Some(symbol))
-                .map(|unit| unit.unit_id.clone())
+                .map(|unit| unit.stable_id.clone())
                 .collect();
             ids.sort();
             ids.join(",")
         };
-        assert!(!ids_for_symbol(&base_units, "alpha").is_empty());
+        let alpha_ids = ids_for_symbol(&base_units, "alpha");
+        assert!(!alpha_ids.is_empty(), "missing alpha ids: {alpha_ids:?}");
         assert_eq!(
             ids_for_symbol(&base_units, "alpha"),
             ids_for_symbol(&moved_units, "alpha")
@@ -5987,11 +5999,11 @@ mod exhaustive_tests {
         let shifted_units = exhaustive_units_for(&[input("a.py", &duplicate_moved)], &options);
         let mut duplicate_ids: Vec<String> = duplicate_units
             .iter()
-            .map(|unit| unit.unit_id.clone())
+            .map(|unit| unit.stable_id.clone())
             .collect();
         let mut shifted_ids: Vec<String> = shifted_units
             .iter()
-            .map(|unit| unit.unit_id.clone())
+            .map(|unit| unit.stable_id.clone())
             .collect();
         duplicate_ids.sort();
         shifted_ids.sort();
@@ -6039,7 +6051,11 @@ mod exhaustive_tests {
         let outcome = detect_with_options(&[input("a.py", sample)], &bounded_cursor, false);
         assert!(outcome.option_error.is_some());
         assert!(!outcome.discovery.complete);
-        assert!(outcome.retained.is_empty());
+        assert!(
+            outcome.retained.is_empty(),
+            "unexpected retained clusters: {:?}",
+            outcome.retained
+        );
 
         let bounded_budget = DetectOptions {
             max_pairs_verified: Some(1),
