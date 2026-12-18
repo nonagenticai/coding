@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use crate::domain::{Job, JobError, JobKind, JobStatus, Timings};
+use crate::domain::{Job, JobContext, JobError, JobKind, JobStatus, Timings};
 use crate::error::AppError;
 
 /// One row of `jobs` in wire shape. Timestamps arrive as RFC 3339 text from Postgres.
@@ -20,6 +20,7 @@ pub struct JobRow {
     pub workspace_id: Option<String>,
     pub result: Option<Value>,
     pub error: Option<Value>,
+    pub context: Value,
     pub queued_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
@@ -39,6 +40,12 @@ impl TryFrom<JobRow> for Job {
             .map(serde_json::from_value::<JobError>)
             .transpose()
             .map_err(|e| AppError::Unavailable(format!("corrupt job error payload: {e}")))?;
+        let context: JobContext = if row.context.is_null() {
+            JobContext::default()
+        } else {
+            serde_json::from_value(row.context)
+                .map_err(|e| AppError::Unavailable(format!("corrupt job context payload: {e}")))?
+        };
         Ok(Job {
             id: row.id,
             kind,
@@ -47,6 +54,7 @@ impl TryFrom<JobRow> for Job {
             workspace_id: row.workspace_id,
             result: row.result,
             error,
+            context: (!context.is_empty()).then_some(context),
             timings: Timings {
                 queued_at: row.queued_at,
                 started_at: row.started_at,
@@ -66,6 +74,7 @@ const JOB_COLUMNS: &str = r#"
     workspace_id::text AS workspace_id,
     result,
     error,
+    context,
     to_char(queued_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS queued_at,
     to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS started_at,
     to_char(finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS finished_at,
@@ -89,6 +98,39 @@ pub async fn create_job(
     kind: JobKind,
     workspace_id: Option<&str>,
     input: &Value,
+    idempotency_key: Option<&str>,
+    timeout_seconds: u32,
+    request_hash: &str,
+) -> Result<Job, AppError> {
+    create_job_with_context(
+        pool,
+        tenant,
+        kind,
+        workspace_id,
+        input,
+        &JobContext::default(),
+        idempotency_key,
+        timeout_seconds,
+        request_hash,
+    )
+    .await
+}
+
+/// Create a job carrying bounded display-only [`JobContext`]; stored as a `jsonb` object and
+/// echoed on every job read. Context never participates in idempotency conflict checks: a replay
+/// with the same key returns the original job and its original context.
+///
+/// # Errors
+///
+/// The same errors as [`create_job`].
+#[allow(clippy::too_many_arguments)] // reason: one insert contract; callers pass the job fields.
+pub async fn create_job_with_context(
+    pool: &PgPool,
+    tenant: &str,
+    kind: JobKind,
+    workspace_id: Option<&str>,
+    input: &Value,
+    context: &JobContext,
     idempotency_key: Option<&str>,
     timeout_seconds: u32,
     request_hash: &str,
@@ -148,11 +190,14 @@ pub async fn create_job(
         }
     }
 
+    let context = serde_json::to_value(context)
+        .map_err(|e| AppError::Unavailable(format!("cannot serialize job context: {e}")))?;
     let sql = format!(
         r"
         INSERT INTO jobs
-            (tenant_id, kind, workspace_id, input, idempotency_key, request_hash, timeout_seconds)
-        VALUES ($1, $2, $3::uuid, $4, $5, $6, $7)
+            (tenant_id, kind, workspace_id, input, context, idempotency_key, request_hash,
+             timeout_seconds)
+        VALUES ($1, $2, $3::uuid, $4, $5, $6, $7, $8)
         RETURNING {JOB_COLUMNS}
         "
     );
@@ -161,6 +206,7 @@ pub async fn create_job(
         .bind(kind.as_str())
         .bind(workspace_id)
         .bind(input)
+        .bind(&context)
         .bind(idempotency_key)
         .bind(request_hash)
         .bind(i64::from(timeout_seconds))
@@ -220,12 +266,15 @@ pub async fn get_job(pool: &PgPool, tenant: &str, id: &str) -> Result<Job, AppEr
     Job::try_from(row)
 }
 
-/// List jobs for a tenant with an id keyset cursor and optional kind/status filters.
+/// List jobs for a tenant with an id keyset cursor and optional kind/status and context filters.
+/// `project_id` and `action_id` match `context->>'project_id'` / `context->>'action_id'`; jobs
+/// without context never match a context filter.
 ///
 /// # Errors
 ///
 /// `AppError::BadRequest` for a malformed `after` id, `AppError::Unavailable` when a stored row
 /// cannot be decoded, and `AppError::Database` when the query fails.
+#[allow(clippy::too_many_arguments)] // reason: one list contract; every filter is its own bind.
 pub async fn list_jobs(
     pool: &PgPool,
     tenant: &str,
@@ -233,6 +282,8 @@ pub async fn list_jobs(
     after: Option<&str>,
     kind: Option<JobKind>,
     status: Option<JobStatus>,
+    project_id: Option<&str>,
+    action_id: Option<&str>,
 ) -> Result<(Vec<Job>, bool), AppError> {
     let sql = format!(
         r"
@@ -241,6 +292,8 @@ pub async fn list_jobs(
           AND ($3::uuid IS NULL OR id > $3::uuid)
           AND ($4::text IS NULL OR kind = $4)
           AND ($5::text IS NULL OR status = $5)
+          AND ($6::text IS NULL OR context->>'project_id' = $6)
+          AND ($7::text IS NULL OR context->>'action_id' = $7)
         ORDER BY id ASC
         LIMIT $2
         "
@@ -251,6 +304,8 @@ pub async fn list_jobs(
         .bind(after)
         .bind(kind.map(JobKind::as_str))
         .bind(status.map(JobStatus::as_str))
+        .bind(project_id)
+        .bind(action_id)
         .fetch_all(pool)
         .await
         .map_err(|e| match e {
@@ -1407,6 +1462,7 @@ mod tests {
             workspace_id: None,
             result: None,
             error: None,
+            context: json!({}),
             queued_at: "2026-12-17T10:00:00Z".to_owned(),
             started_at: None,
             finished_at: None,

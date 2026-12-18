@@ -175,6 +175,7 @@ pub(crate) fn build_batch_requests(
             input,
             idempotency_key: None,
             timeout_seconds,
+            context: None,
         });
     }
     Ok(requests)
@@ -227,5 +228,6 @@ pub(crate) fn build_step_job_request(
         input,
         idempotency_key,
         timeout_seconds,
+        context: None,
     })
 }

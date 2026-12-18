@@ -3918,6 +3918,86 @@ pub struct Timings {
     pub duration_ms: Option<i64>,
 }
 
+/// Longest accepted value of one [`JobContext`] field, in characters.
+pub const MAX_JOB_CONTEXT_FIELD_CHARS: usize = 200;
+
+/// Bounded, display-only provenance attached to a job: which project, repository and action
+/// submitted it. Never consulted for authorization or execution.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+}
+
+impl JobContext {
+    /// Check every present field is a bounded, control-character-free string.
+    ///
+    /// # Errors
+    ///
+    /// `InputError` naming the first field that is too long or contains a control character.
+    pub fn validate(&self) -> Result<(), InputError> {
+        for (name, value) in [
+            ("project_id", &self.project_id),
+            ("project_name", &self.project_name),
+            ("repo", &self.repo),
+            ("action_id", &self.action_id),
+            ("workspace_id", &self.workspace_id),
+        ] {
+            if let Some(value) = value {
+                Self::validate_field(&format!("context.{name}"), value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate one bounded context string (also used by the list `project_id`/`action_id`
+    /// filters).
+    ///
+    /// # Errors
+    ///
+    /// `InputError` when `value` exceeds [`MAX_JOB_CONTEXT_FIELD_CHARS`] characters or contains a
+    /// control character.
+    pub fn validate_field(field: &str, value: &str) -> Result<(), InputError> {
+        if value.chars().count() > MAX_JOB_CONTEXT_FIELD_CHARS {
+            return Err(InputError::new(format!(
+                "{field} must be at most {MAX_JOB_CONTEXT_FIELD_CHARS} characters"
+            )));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(InputError::new(format!(
+                "{field} must not contain control characters"
+            )));
+        }
+        Ok(())
+    }
+
+    /// True when no field carries a value, so the job response omits `context` entirely.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        [
+            &self.project_id,
+            &self.project_name,
+            &self.repo,
+            &self.action_id,
+            &self.workspace_id,
+        ]
+        .into_iter()
+        .all(|value| match value {
+            None => true,
+            Some(text) => text.is_empty(),
+        })
+    }
+}
+
 /// A job as returned by every read endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Job {
@@ -3934,6 +4014,10 @@ pub struct Job {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<JobError>,
+    /// Optional bounded display metadata (project, repository, action) supplied at submit time;
+    /// omitted when the job carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<JobContext>,
     pub timings: Timings,
 }
 
@@ -3951,6 +4035,10 @@ pub struct CreateJobRequest {
     pub idempotency_key: Option<String>,
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u32,
+    /// Optional bounded display metadata (project, repository, action), echoed on every read;
+    /// never consulted for authorization or execution.
+    #[serde(default)]
+    pub context: Option<JobContext>,
 }
 
 fn default_timeout() -> u32 {
@@ -6116,6 +6204,7 @@ mod tests {
             workspace_id: None,
             result: None,
             error: None,
+            context: None,
             timings: Timings {
                 queued_at: "2026-12-17T10:00:00Z".to_owned(),
                 started_at: None,
