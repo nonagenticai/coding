@@ -728,4 +728,332 @@ describe('result views', () => {
 		expect(eventSummary({ kind: 'finished', payload: { status: 'succeeded' } })).toBe('status succeeded');
 		expect(eventSummary({ kind: 'queued' })).toBe('');
 	});
+
+	it('normalises contract /5 duplication reports: by-kind, gate metrics, coverage, sampling, truncation and flags', () => {
+		const report = normalizeDuplicationReport({
+			engine: { name: 'coding-duplication', version: '5.0.0', contract: 'coding.duplication/5' },
+			files: 10,
+			loc: 1000,
+			clusters: 4,
+			items_returned: 2,
+			items_omitted: 2,
+			duplicated_lines: 200,
+			ratio_bp: 2000,
+			removable_lines: 120,
+			removable_ratio_bp: 1200,
+			exact_normalized_duplicated_lines: 80,
+			exact_normalized_ratio_bp: 800,
+			by_kind: [
+				{
+					kind: 'exact',
+					clusters: 1,
+					locations: 2,
+					files: 2,
+					duplicated_lines: 50,
+					removable_lines: 25,
+					ratio_bp: 500,
+				},
+				{
+					kind: 'normalized',
+					clusters: 1,
+					locations: 2,
+					files: 2,
+					duplicated_lines: 30,
+					removable_lines: 15,
+					ratio_bp: 300,
+				},
+				{
+					kind: 'near',
+					clusters: 2,
+					locations: 4,
+					files: 3,
+					duplicated_lines: 120,
+					removable_lines: 80,
+					ratio_bp: 1200,
+				},
+			],
+			by_kind_detail: [
+				{
+					kind: 'exact',
+					granularity: 'symbol',
+					role: 'production',
+					clusters: 1,
+					locations: 2,
+					files: 2,
+					duplicated_lines: 50,
+					removable_lines: 25,
+					ratio_bp: 500,
+				},
+			],
+			gate: {
+				metric: 'duplicated-lines-union/v1',
+				basis: 'union over requested kinds',
+				kinds: ['exact', 'normalized', 'near'],
+				threshold_bp: 1000,
+				threshold_origin: 'repo_config',
+				value_bp: 2000,
+				passed: false,
+				exact_normalized_value_bp: 800,
+				exact_normalized_passed: true,
+				comparable_to_jscpd: false,
+				enforced: false,
+				verdict: 'indeterminate',
+				indeterminate_reason: 'clustering_truncated',
+				metrics: [
+					{
+						id: 'exact-normalized-duplicated-lines/v1',
+						kinds: ['exact', 'normalized'],
+						value_bp: 800,
+						passed: true,
+						verdict: 'pass',
+						advisory: false,
+					},
+					{
+						id: 'near-duplicated-lines/v1',
+						kinds: ['near'],
+						value_bp: 1200,
+						passed: false,
+						verdict: 'fail',
+						advisory: true,
+					},
+				],
+			},
+			coverage: {
+				files_walked: 20,
+				files_eligible: 15,
+				files_outside_scope: 5,
+				files_analyzed: 12,
+				files_skipped: {
+					excluded_scope: 1,
+					excluded_config: 1,
+					excluded_default: 0,
+					unsupported_language: 1,
+					too_large: 0,
+					unreadable: 0,
+					cap: 0,
+				},
+				unsupported_extensions: [{ extension: '.html', files: 166 }],
+				complete: false,
+			},
+			sampling: { exhaustive: false, seeds_total: 100, seeds_attempted: 70, seeds_unattempted: 30 },
+			truncation_reasons: ['near_candidate_cap', 'shingle_cap'],
+			truncation_details: [
+				{ reason: 'near_candidate_cap', cap: 5000, retained: 4096, omitted: 904, seeds: 904 },
+				{ reason: 'shingle_cap', cap: 10000, retained: 6000, shingles_dropped: 4000 },
+			],
+			truncated: true,
+			complete: false,
+			options: { near_metric: 'ordered-shingle/v2', min_similarity_bp_lowered: true },
+			items: [
+				{
+					cluster_id: 'c1',
+					kind: 'exact',
+					language: 'Rust',
+					tokens: 48,
+					lines: 22,
+					similarity: 10_000,
+					similarity_metric: 'content_identity',
+					granularity: 'symbol',
+					locations_total: 3,
+					locations_omitted: 1,
+					min_pairwise_similarity_bp: 9500,
+					same_file: false,
+					overlap_lines: 0,
+					actionable: true,
+					locations: [
+						{ path: 'src/a.rs', start_line: 1, end_line: 22, role: 'production' },
+						{ path: 'src/b.rs', start_line: 2, end_line: 23, role: 'production' },
+					],
+				},
+				{
+					kind: 'near',
+					language: 'Rust',
+					same_file: true,
+					overlap_lines: 12,
+					actionable: false,
+					min_pairwise_similarity_bp: 7000,
+					locations: [{ path: 'src/c.rs', start_line: 5, end_line: 20, role: 'test' }],
+				},
+			],
+		});
+		expect(report.legacy).toBe(false);
+		expect(report.engine).toEqual({
+			name: 'coding-duplication',
+			version: '5.0.0',
+			contract: 'coding.duplication/5',
+		});
+		expect(report.by_kind.map((row) => row.kind)).toEqual(['exact', 'normalized', 'near']);
+		expect(report.by_kind[0]).toMatchObject({
+			reported: true,
+			clusters: 1,
+			locations: 2,
+			files: 2,
+			duplicated_lines: 50,
+			removable_lines: 25,
+			ratio_bp: 500,
+		});
+		expect(report.by_kind_detail[0]).toMatchObject({
+			kind: 'exact',
+			granularity: 'symbol',
+			role: 'production',
+			removable_lines: 25,
+		});
+		expect(report.gate).toMatchObject({
+			legacy: false,
+			verdict: 'indeterminate',
+			indeterminate_reason: 'clustering_truncated',
+			threshold_origin: 'repo_config',
+			comparable_to_jscpd: false,
+			enforced: false,
+		});
+		expect(report.gate?.metrics).toHaveLength(2);
+		expect(report.gate?.metrics[0]).toMatchObject({
+			id: 'exact-normalized-duplicated-lines/v1',
+			advisory: false,
+			verdict: 'pass',
+			value_bp: 800,
+		});
+		expect(report.gate?.metrics[1]).toMatchObject({
+			id: 'near-duplicated-lines/v1',
+			advisory: true,
+			verdict: 'fail',
+		});
+		expect(report.coverage).toMatchObject({
+			legacy: false,
+			reported: true,
+			files_walked: 20,
+			files_eligible: 15,
+			files_outside_scope: 5,
+			files_analyzed: 12,
+			complete: false,
+		});
+		expect(report.coverage.skipped.map((row) => row.key)).toEqual([
+			'excluded_scope',
+			'excluded_config',
+			'excluded_default',
+			'unsupported_language',
+			'too_large',
+			'unreadable',
+			'cap',
+		]);
+		expect(report.coverage.unsupported_extensions).toEqual([{ extension: '.html', files: 166 }]);
+		expect(report.sampling).toMatchObject({
+			reported: true,
+			legacy: false,
+			exhaustive: false,
+			seeds_total: 100,
+			seeds_attempted: 70,
+			seeds_unattempted: 30,
+		});
+		expect(report.truncation_reasons).toEqual(['near_candidate_cap', 'shingle_cap']);
+		expect(report.truncation_details[0]!.fields.map((field) => field.key)).toEqual([
+			'cap',
+			'retained',
+			'omitted',
+			'seeds',
+		]);
+		expect(report.truncation_details[1]!.fields.map((field) => field.key)).toEqual([
+			'cap',
+			'retained',
+			'shingles_dropped',
+		]);
+		expect(report.options).toEqual({
+			near_metric: 'ordered-shingle/v2',
+			min_similarity_bp_lowered: true,
+		});
+		expect(report.same_file_clusters).toBe(1);
+		expect(report.overlap_clusters).toBe(1);
+		expect(report.actionable_clusters).toBe(1);
+		expect(report.cluster_flags_reported).toBe(true);
+		expect(report.items[0]!.locations[0]!.role).toBe('production');
+		expect(report.items[0]!.min_pairwise_similarity_bp).toBe(9500);
+	});
+
+	it('degrades gracefully on legacy /4 duplication reports', () => {
+		const legacy = normalizeDuplicationReport({
+			files: 12,
+			loc: 1840,
+			clusters: 2,
+			duplicated_lines: 96,
+			truncated: true,
+			gate: {
+				metric: 'duplicated-lines-union/v1',
+				kinds: ['exact', 'normalized', 'near'],
+				threshold_bp: 100,
+				threshold_origin: 'request',
+				value_bp: 500,
+				passed: false,
+				exact_normalized_value_bp: 100,
+				exact_normalized_passed: true,
+				comparable_to_jscpd: false,
+				enforced: false,
+			},
+			coverage: {
+				files_walked: 10,
+				files_in_scope: 8,
+				files_analyzed: 6,
+				files_skipped: { outside_scope: 2, excluded_path: 2, too_large: 0 },
+				complete: true,
+			},
+			units: { seeds_total: 100, seeds_unattempted: 30 },
+			truncation_details: [{ reason: 'unit_cap', cap: 10, retained: 8, omitted: 2, affected: 4 }],
+			items: [
+				{
+					kind: 'exact',
+					language: 'Rust',
+					tokens: 48,
+					lines: 22,
+					similarity: 10_000,
+					locations: [
+						{ path: 'src/a.rs', start_line: 1, end_line: 22 },
+						{ path: 'src/b.rs', start_line: 2, end_line: 23 },
+					],
+				},
+			],
+		});
+		expect(legacy.legacy).toBe(true);
+		expect(legacy.gate).toMatchObject({ legacy: true, verdict: 'fail', passed: false });
+		expect(legacy.gate?.metrics.map((metric) => metric.id)).toEqual([
+			'duplicated-lines-union/v1',
+			'exact-normalized-duplicated-lines/v1',
+		]);
+		expect(legacy.gate?.metrics[1]).toMatchObject({
+			value_bp: 100,
+			passed: true,
+			verdict: 'pass',
+		});
+		expect(legacy.coverage).toMatchObject({
+			legacy: true,
+			reported: true,
+			files_eligible: 8,
+			files_outside_scope: 2,
+			files_analyzed: 6,
+		});
+		expect(legacy.coverage.skipped).toEqual([
+			{ key: 'excluded_path', label: 'excluded (path)', count: 2 },
+			{ key: 'too_large', label: 'too large', count: 0 },
+		]);
+		expect(legacy.sampling).toMatchObject({
+			reported: true,
+			legacy: true,
+			exhaustive: null,
+			seeds_total: 100,
+			seeds_attempted: 70,
+			seeds_unattempted: 30,
+		});
+		expect(legacy.truncation_details[0]!.fields).toContainEqual({
+			key: 'affected',
+			label: 'affected (legacy)',
+			value: 4,
+		});
+		expect(legacy.same_file_clusters).toBe(0);
+		expect(legacy.cluster_flags_reported).toBe(false);
+		expect(legacy.by_kind.every((row) => !row.reported)).toBe(true);
+		expect(legacy.by_kind.map((row) => row.kind)).toEqual(['exact', 'normalized', 'near']);
+
+		const bare = normalizeDuplicationReport({ items: [] });
+		expect(bare.gate).toBeNull();
+		expect(bare.coverage.reported).toBe(false);
+		expect(bare.sampling.reported).toBe(false);
+	});
 });
