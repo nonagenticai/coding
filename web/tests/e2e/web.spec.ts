@@ -1,15 +1,9 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 
 const WEB = 'http://127.0.0.1:3410';
 const STUB = 'http://127.0.0.1:3411';
 const KC = 'http://127.0.0.1:3412';
-
-// Minimal gzip-magic buffer accepted by the client-side prefix check (the mock does not
-// decompress uploaded archives listed in the generic flow; folder packs are real gzip tars).
-const GZIP_BUFFER = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02]);
 
 // The root layout sets data-hydrated on <html> in onMount. Server-rendered controls are
 // visible before Svelte attaches its bindings, so every full-page navigation must wait
@@ -47,6 +41,9 @@ interface UpstreamStats {
 	lastJobPayload: Record<string, any> | null;
 	jobPayloads: Record<string, any>[];
 	sourceUploads: { id: string; sha256: string; bytes: number; files: number }[];
+	lastBuildRequest: Record<string, any> | null;
+	buildRequests: Record<string, any>[];
+	workspaceApplyRequests: { id: string; expected_revision?: number; ops: any[] }[];
 }
 
 async function kcStats(request: APIRequestContext): Promise<KeycloakStats> {
@@ -105,17 +102,6 @@ async function signInViaKeycloak(page: Page, next = '/') {
 	await waitForHydration(page);
 }
 
-async function uploadArchive(page: Page) {
-	await page.locator('#source-file').setInputFiles({
-		name: 'src.tar.gz',
-		mimeType: 'application/gzip',
-		buffer: GZIP_BUFFER,
-	});
-	await page.getByRole('button', { name: 'Upload archive' }).click();
-	await expect(page.getByText('Source uploaded')).toBeVisible();
-	await expect(page.getByTestId('uploaded-id')).toHaveText(/^src-\d+$/);
-}
-
 async function expectNoHorizontalScroll(page: Page) {
 	const sizes = await page.evaluate(() => ({
 		doc: document.documentElement.scrollWidth,
@@ -124,6 +110,108 @@ async function expectNoHorizontalScroll(page: Page) {
 	}));
 	expect(sizes.doc, JSON.stringify(sizes)).toBeLessThanOrEqual(sizes.win + 1);
 	expect(sizes.body, JSON.stringify(sizes)).toBeLessThanOrEqual(sizes.win + 1);
+}
+
+// ── Test fixtures: small ustar archives uploaded through the Repositories page ─────────────
+
+function tarOctal(value: number, width: number): string {
+	return value.toString(8).padStart(width - 1, '0') + '\0';
+}
+
+function makeTarGz(files: Record<string, string>): Buffer {
+	const parts: Buffer[] = [];
+	for (const [path, text] of Object.entries(files)) {
+		const data = Buffer.from(text, 'utf8');
+		const header = Buffer.alloc(512, 0);
+		header.write(path, 0, 100, 'utf8');
+		header.write('0000644\0', 100, 8, 'ascii');
+		header.write('0000000\0', 108, 8, 'ascii');
+		header.write('0000000\0', 116, 8, 'ascii');
+		header.write(tarOctal(data.length, 12), 124, 12, 'ascii');
+		header.write(tarOctal(Math.floor(Date.now() / 1000), 12), 136, 12, 'ascii');
+		header.fill(0x20, 148, 156);
+		header.write('0', 156, 1, 'ascii');
+		header.write('ustar\0', 257, 6, 'ascii');
+		header.write('00', 263, 2, 'ascii');
+		let sum = 0;
+		for (const byte of header) sum += byte;
+		header.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii');
+		parts.push(header, data);
+		const pad = (512 - (data.length % 512)) % 512;
+		if (pad > 0) parts.push(Buffer.alloc(pad, 0));
+	}
+	parts.push(Buffer.alloc(1024, 0));
+	return gzipSync(Buffer.concat(parts));
+}
+
+const PY_REPO_FILES: Record<string, string> = {
+	'src/main.py':
+		'def greet(name):\n    return f"hello {name}"\n\ndef main():\n    print(greet("world"))\n',
+	'src/util.py': 'def add(a, b):\n    return a + b\n',
+};
+
+const TS_REPO_FILES: Record<string, string> = {
+	'src/app.ts':
+		'export function handle(name: string) {\n  return `hello ${name}`;\n}\n\nexport const version = 1;\n',
+	'src/index.ts': 'export const ready = true;\n',
+};
+
+interface SetupRepo {
+	name: string;
+	files: Record<string, string>;
+}
+
+async function createProjectViaUi(page: Page, name: string): Promise<string> {
+	await signInViaKeycloak(page, '/');
+	await expect(page).toHaveURL(`${WEB}/projects`);
+	await page.locator('#project-name').fill(name);
+	await page.getByRole('button', { name: 'Create project' }).click();
+	await page.waitForURL(/\/projects\/proj-\d+$/);
+	await expect(page.getByRole('heading', { name, level: 1 })).toBeVisible();
+	const id = new URL(page.url()).pathname.split('/').pop() ?? '';
+	expect(id).toMatch(/^proj-\d+$/);
+	return id;
+}
+
+async function addRepositoryViaUpload(page: Page, repo: SetupRepo) {
+	const archiveName = `${repo.name}.tar.gz`;
+	await page.locator('#repo-name').fill(repo.name);
+	await page
+		.locator('#repo-archive')
+		.setInputFiles({ name: archiveName, mimeType: 'application/gzip', buffer: makeTarGz(repo.files) });
+	await expect(page.locator('.selected-file')).toContainText(archiveName);
+	await page.getByRole('button', { name: 'Upload archive and add repository' }).click();
+	await expect(page.getByTestId('repo-notice')).toContainText(`Added repository "${repo.name}"`);
+	await expect(page.locator('table.tbl tbody')).toContainText(repo.name);
+}
+
+async function createProjectWithRepos(
+	page: Page,
+	name: string,
+	repos: SetupRepo[],
+): Promise<{ projectId: string; workspaceIds: string[] }> {
+	const projectId = await createProjectViaUi(page, name);
+	await page.getByTestId('project-tab-repositories').click();
+	await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/repositories$`));
+	for (const repo of repos) {
+		await addRepositoryViaUpload(page, repo);
+	}
+	const workspaceIds = repos.map((_, index) => {
+		const n = String(index + 1).padStart(4, '0');
+		return `ws-${n}`;
+	});
+	return { projectId, workspaceIds };
+}
+
+async function postSameOrigin(page: Page, path: string, data: Record<string, unknown>) {
+	return page.request.post(`${WEB}${path}`, {
+		data,
+		headers: {
+			origin: WEB,
+			'sec-fetch-site': 'same-origin',
+			'content-type': 'application/json',
+		},
+	});
 }
 
 test.beforeEach(async ({ request }) => {
@@ -237,8 +325,10 @@ test('an expired access token is refreshed server-side and upstream receives a n
 	request,
 }) => {
 	await kcControl(request, { accessTokenTtl: 1 });
-	await signInViaKeycloak(page, '/jobs');
-	await expect(page).toHaveURL(`${WEB}/jobs`);
+	// /projects makes a single upstream read after its session guard, so the near-expiry
+	// refresh sequence is deterministic without concurrent refresh-token rotation.
+	await signInViaKeycloak(page, '/projects');
+	await expect(page).toHaveURL(`${WEB}/projects`);
 
 	const firstStub = await upstreamStats(request);
 	const firstToken = bearerToken(firstStub);
@@ -250,9 +340,9 @@ test('an expired access token is refreshed server-side and upstream receives a n
 
 	// Let the short-lived access token expire, then load again: the server refreshes first.
 	await page.waitForTimeout(1300);
-	await page.goto('/jobs');
+	await page.goto('/projects');
 	await waitForHydration(page);
-	await expect(page).toHaveURL(`${WEB}/jobs`);
+	await expect(page).toHaveURL(`${WEB}/projects`);
 
 	const secondStub = await upstreamStats(request);
 	const secondToken = bearerToken(secondStub);
@@ -338,7 +428,9 @@ test('402 and 403 licence denials show actionable messages and keep the session'
 	await waitForHydration(page);
 	await expect(page).toHaveURL(`${WEB}/jobs`);
 	await expect(
-		page.getByText('Your Keycloak account has no active coding licence (tenant/app not entitled).'),
+		page
+			.getByText('Your Keycloak account has no active coding licence (tenant/app not entitled).')
+			.first(),
 	).toBeVisible();
 	expect(hasSessionCookie(await context.cookies())).toBe(true);
 	await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
@@ -347,7 +439,9 @@ test('402 and 403 licence denials show actionable messages and keep the session'
 	await page.reload();
 	await waitForHydration(page);
 	await expect(page).toHaveURL(`${WEB}/jobs`);
-	await expect(page.getByText('Your account is not authorized for the coding app.')).toBeVisible();
+	await expect(
+		page.getByText('Your account is not authorized for the coding app.').first(),
+	).toBeVisible();
 	expect(hasSessionCookie(await context.cookies())).toBe(true);
 });
 
@@ -357,7 +451,7 @@ test('sign out clears the local session and ends the Keycloak session', async ({
 	request,
 }) => {
 	await signInViaKeycloak(page, '/');
-	await expect(page).toHaveURL(`${WEB}/`);
+	await expect(page).toHaveURL(`${WEB}/projects`);
 	const before = await kcStats(request);
 
 	await page.getByRole('button', { name: 'Sign out' }).click();
@@ -431,336 +525,601 @@ test('an unauthenticated proxy request gets 401 and never reaches upstream', asy
 	expect(after.hits).toBe(before.hits);
 });
 
-test('list, upload, submit, poll events and cancel a generic job through the proxy', async ({
+// ── New IA acceptance flows ────────────────────────────────────────────────────────────────
+
+test('app lands on Projects, creates a project, uploads two repositories and shows overview stats and language mix', async ({
 	page,
 	request,
 }) => {
-	await signInViaKeycloak(page, '/jobs');
-	await expect(page).toHaveURL(`${WEB}/jobs`);
-
-	// Upload a .tar.gz source and check the returned id/sha256/bytes/files summary.
-	await uploadArchive(page);
-	const uploadedCallout = page.locator('.callout', { hasText: 'Source uploaded' });
-	await expect(uploadedCallout).toContainText('src-0001');
-	await expect(uploadedCallout).toContainText('sha256');
-	await expect(uploadedCallout).toContainText('files');
-	await expect(uploadedCallout).toContainText('bytes');
-
-	// Choose the raw lint kind (advanced toggle), the rust profile and submit.
-	await page.getByRole('button', { name: 'Other job kind' }).click();
-	await page.selectOption('#job-kind', 'lint');
-	await page.selectOption('#job-profile', 'rust');
-	await expect(page.getByTestId('request-preview')).toContainText('"lint"');
-	await expect(page.getByTestId('request-preview')).toContainText('"rust"');
-	await page.getByRole('button', { name: 'Submit job' }).click();
-	await page.waitForURL(/\/jobs\/job-\d+$/);
+	// Opening the app while signed out signs in and lands on /projects (redirect from /).
+	await page.goto('/');
 	await waitForHydration(page);
-	await expect(page.getByRole('heading', { name: /Job job-\d+/ })).toBeVisible();
-	await expect(page.locator('.detail-status')).toContainText('running');
+	await expect(page).toHaveURL(`${WEB}/projects`);
+	await expect(page.getByRole('heading', { name: 'Projects', level: 1 })).toBeVisible();
+	await expect(page.getByTestId('projects-empty')).toBeVisible();
 
-	// The event log starts with the queued event; polling adds the mock upstream's heartbeat.
-	await expect(page.getByText('queued').first()).toBeVisible();
-	await expect(page.getByText('heartbeat').first()).toBeVisible({ timeout: 10_000 });
-	await expect(page.locator('.event-payload').first()).toBeVisible();
+	await page.locator('#project-name').fill('Demo project');
+	await page.getByRole('button', { name: 'Create project' }).click();
+	await page.waitForURL(/\/projects\/proj-\d+$/);
+	const projectId = new URL(page.url()).pathname.split('/').pop() ?? '';
+	expect(projectId).toMatch(/^proj-\d+$/);
+	await expect(page.getByRole('heading', { name: 'Demo project', level: 1 })).toBeVisible();
+	await expect(page.getByTestId('overview-no-repos')).toBeVisible();
 
-	// Cancellation: status becomes cancelled, the cancelled event arrives and the button disables.
-	await page.getByRole('button', { name: 'Cancel job' }).click();
-	await waitForHydration(page);
-	await expect(page.locator('.detail-status')).toContainText('cancelled', { timeout: 10_000 });
-	await expect(page.getByRole('button', { name: 'Cancel job' })).toBeDisabled();
+	// Repositories tab: upload two archives with different languages via POST /api/sources,
+	// POST /api/workspaces and POST /api/projects/add_repo.
+	await page.getByTestId('project-tab-repositories').click();
+	await expect(page).toHaveURL(`${WEB}/projects/${projectId}/repositories`);
+	await addRepositoryViaUpload(page, { name: 'python-svc', files: PY_REPO_FILES });
+	await addRepositoryViaUpload(page, { name: 'ts-app', files: TS_REPO_FILES });
 
-	// The list page shows the job with its cancelled status.
-	await page.goto('/jobs');
-	await waitForHydration(page);
-	await expect(page.locator('table.tbl tbody tr').first()).toContainText('lint');
-	await expect(page.locator('table.tbl tbody tr').first()).toContainText('cancelled');
+	const repoTable = page.locator('table.tbl tbody');
+	await expect(repoTable).toContainText('python-svc');
+	await expect(repoTable).toContainText('ws-0001');
+	await expect(repoTable).toContainText('ts-app');
+	await expect(repoTable).toContainText('ws-0002');
+	await expect(repoTable).toContainText('uploaded archive');
 
-	// Every upstream call carried a verified Keycloak JWT bearer (never the licence token).
-	const stats = await upstreamStats(request);
-	expect(stats.authRequests).toBeGreaterThan(0);
-	expect(stats.authFailures).toBe(0);
-	expect(stats.lastPayload?.tenant_id).toBe('0195f48b-d000-7000-8000-000000000099');
-	expect(stats.lastJobPayload).toMatchObject({
-		kind: 'lint',
-		input: {
-			profile: 'rust',
-			source: { kind: 'upload', id: 'src-0001' },
-		},
-		timeout_seconds: 900,
+	// Overview: combined stats and language mix from both repositories.
+	await page.getByTestId('project-tab-overview').click();
+	await expect(page).toHaveURL(`${WEB}/projects/${projectId}`);
+	const statsSection = page.getByLabel('Combined project statistics');
+	await expect(statsSection.locator('.kpi', { hasText: 'Files' }).locator('.kv-val')).toHaveText('4');
+	await expect(statsSection.locator('.kpi', { hasText: 'Languages' }).locator('.kv-val')).toHaveText('2');
+	await expect(statsSection.locator('.kpi', { hasText: 'Symbols' }).locator('.kv-val')).toHaveText('6');
+
+	const languagesCard = page
+		.locator('section.card')
+		.filter({ has: page.getByRole('heading', { name: 'Languages', exact: true }) });
+	await expect(languagesCard.locator('.bar-row', { hasText: 'Python' })).toContainText('2 files');
+	await expect(languagesCard.locator('.bar-row', { hasText: 'TypeScript' })).toContainText('2 files');
+	const repoCard = page
+		.locator('section.card section.card')
+		.filter({ has: page.getByRole('heading', { name: 'python-svc', exact: true }) })
+		.first();
+	await expect(repoCard).toContainText('uploaded archive');
+	await expect(repoCard).toContainText('Python');
+
+	const listRes = await page.request.post(`${WEB}/api/projects/list`, {
+		data: { limit: 10 },
+		headers: { origin: WEB, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
 	});
-	expect(typeof stats.lastJobPayload?.idempotency_key).toBe('string');
+	expect(listRes.ok()).toBe(true);
+	const listBody = (await listRes.json()) as { projects: { id: string; name: string; repos: unknown[] }[] };
+	expect(listBody.projects[0]).toMatchObject({ id: projectId, name: 'Demo project' });
+	expect(listBody.projects[0]?.repos).toHaveLength(2);
+
+	const upstream = await upstreamStats(request);
+	expect(upstream.authFailures).toBe(0);
+	expect(upstream.lastPayload?.tenant_id).toBe('0195f48b-d000-7000-8000-000000000099');
 });
 
-test('duplicate-code flow: pack a folder, submit analyze duplication and read the clusters', async ({
+test('project Graph, Architecture and Insights pages render both repositories', async ({ page }) => {
+	const { projectId } = await createProjectWithRepos(page, 'Graph project', [
+		{ name: 'python-svc', files: PY_REPO_FILES },
+		{ name: 'ts-app', files: TS_REPO_FILES },
+	]);
+
+	await page.getByTestId('project-tab-graph').click();
+	await expect(page).toHaveURL(`${WEB}/projects/${projectId}/graph`);
+	const summary = page.getByTestId('graph-summary');
+	await expect(summary).toContainText('12');
+	await expect(summary).toContainText('nodes');
+	const repoFilter = page.locator('#graph-repo-filter');
+	await expect(repoFilter.locator('option', { hasText: 'python-svc' })).toHaveCount(1);
+	await expect(repoFilter.locator('option', { hasText: 'ts-app' })).toHaveCount(1);
+	const parseStatusCard = page
+		.locator('section.card')
+		.filter({ has: page.getByRole('heading', { name: 'Repository parse status' }) })
+		.first();
+	await expect(parseStatusCard.locator('table.tbl')).toContainText('python-svc');
+	await expect(parseStatusCard.locator('table.tbl')).toContainText('ts-app');
+	await page.locator('#graph-search').fill('main.py');
+	await expect(summary).toContainText('1');
+	await page.locator('#graph-search').fill('');
+	await expect(summary).toContainText('12');
+
+	await page.getByTestId('graph-tab-architecture').click();
+	await expect(page.locator('section.card', { hasText: 'Components ·' }).first()).toBeVisible();
+	await expect(page.locator('section.card').filter({ hasText: 'python-svc' }).first()).toContainText('src');
+	await expect(page.locator('section.card').filter({ hasText: 'ts-app' }).first()).toContainText('src');
+
+	await page.getByTestId('project-tab-insights').click();
+	await expect(page).toHaveURL(`${WEB}/projects/${projectId}/insights`);
+	const languageMix = page
+		.locator('section.card')
+		.filter({ has: page.getByRole('heading', { name: 'Language mix', exact: true }) });
+	await expect(languageMix.locator('.bar-row', { hasText: 'Python' })).toContainText('2 files');
+	await expect(languageMix.locator('.bar-row', { hasText: 'TypeScript' })).toContainText('2 files');
+	const repoStatsCard = page
+		.locator('section.card')
+		.filter({ has: page.getByRole('heading', { name: 'Repositories', exact: true }) })
+		.first();
+	await expect(repoStatsCard).toContainText('python-svc');
+	await expect(repoStatsCard).toContainText('ts-app');
+	await expect(page.getByTestId('insights-analyses')).toContainText('python-svc');
+	await expect(page.getByTestId('insights-analyses')).toContainText('ts-app');
+	await expect(page.getByTestId('insights-security')).toContainText('python-svc');
+	await expect(page.getByTestId('insights-contracts')).toContainText('No contract job results yet');
+});
+
+test('Actions page renders the catalog, submits a typed analyze action and the job polls to a typed result with artifacts', async ({
 	page,
 	request,
 }) => {
-	const tempRoot = await mkdtemp(join(tmpdir(), 'coding-web-pack-'));
-	const project = join(tempRoot, 'sample-project');
-	await mkdir(join(project, 'src'), { recursive: true });
-	await mkdir(join(project, 'node_modules', 'pkg'), { recursive: true });
-	await mkdir(join(project, '.git'), { recursive: true });
-	await writeFile(
-		join(project, 'src', 'dup_a.ts'),
-		'export function charge(invoice: Invoice) { return invoice.lines.reduce((sum, line) => sum + line.amount, 0); }\n',
-	);
-	await writeFile(
-		join(project, 'src', 'dup_b.ts'),
-		'export function chargeCopy(invoice: Invoice) { return invoice.lines.reduce((sum, line) => sum + line.amount, 0); }\n',
-	);
-	await writeFile(join(project, 'node_modules', 'pkg', 'ignored.js'), 'module.exports = 1;\n');
-	await writeFile(join(project, '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n');
+	const { projectId } = await createProjectWithRepos(page, 'Action project', [
+		{ name: 'python-svc', files: PY_REPO_FILES },
+	]);
 
-	try {
-		await signInViaKeycloak(page, '/jobs');
-		await expect(page).toHaveURL(`${WEB}/jobs`);
+	await page.getByTestId('project-tab-actions').click();
+	await expect(page).toHaveURL(`${WEB}/projects/${projectId}/actions`);
+	await expect(page.getByTestId('action-count')).toHaveText(/\d+ of \d+ actions/);
+	await expect(page.getByTestId('action-group-execution')).toBeVisible();
+	await expect(page.getByTestId('action-group-contracts')).toBeVisible();
+	await expect(page.getByTestId('action-none')).toBeVisible();
 
-		// The task-first composer defaults to duplicate-code analysis and explains what will be scanned.
-		const duplicateRadio = page.getByRole('radio', { name: /Find duplicate code/ });
-		await expect(duplicateRadio).toBeChecked();
-		const summary = page.getByTestId('scan-summary');
-		await expect(summary).toContainText('Find duplicate code');
-		await expect(summary).toContainText('Languages:');
-		await expect(summary).toContainText('Rust');
-		await expect(summary).toContainText('min_unit_tokens');
-		await expect(summary).toContainText('Fixed exclusions:');
+	// Search filters the catalogue.
+	await page.getByLabel('Search actions').fill('analyze');
+	await expect(page.getByTestId('action-job.analyze')).toBeVisible();
+	await expect(page.getByTestId('action-job.test')).toHaveCount(0);
+	await page.getByLabel('Search actions').fill('');
 
-		// Pack the folder in the browser (sorted tar.gz; default exclusions hide .git and node_modules).
-		await page.getByRole('radio', { name: 'Pack a folder' }).check();
-		await page.locator('#folder-input').setInputFiles(project);
-		await expect(page.locator('#folder-exclusions')).toHaveValue(
-			/\.git, node_modules, target, dist, build, \.venv, vendor, caches/,
-		);
-		await expect(page.getByTestId('folder-selection')).toContainText('4 files selected');
-		await expect(page.getByTestId('folder-selection')).toContainText('2 will be packed');
-		await expect(page.getByTestId('folder-selection')).toContainText('2 excluded');
-		await page.getByRole('button', { name: 'Pack & upload folder' }).click();
-		await expect(page.getByText('Source uploaded')).toBeVisible();
-		await expect(page.locator('.callout', { hasText: 'Source uploaded' })).toContainText('src-0001');
-		// The mock counts the real tar entries after gunzip; only the two kept files arrived.
-		await expect(page.locator('.callout', { hasText: 'Source uploaded' })).toContainText('2 files');
+	await page.getByTestId('action-job.analyze').click();
+	await expect(page.getByTestId('field-source')).toBeVisible();
+	const sourceField = page.getByTestId('field-source');
+	await expect(sourceField.locator('select').first()).toHaveValue('workspace');
+	await expect(sourceField.locator('input').first()).toHaveValue('ws-0001');
+	const families = page.getByTestId('field-families');
+	await families.getByRole('button', { name: 'Add item' }).click();
+	await families.locator('select').selectOption('duplication');
+	await expect(page.getByTestId('action-badges')).toContainText('Job');
 
-		const preview = page.getByTestId('request-preview');
-		await expect(preview).toContainText('"kind"');
-		await expect(preview).toContainText('"analyze"');
-		await expect(preview).toContainText('"duplication"');
-		await expect(preview).toContainText('"src-0001"');
-		await expect(preview).toContainText('"timeout_seconds": 900');
+	await page.getByRole('button', { name: 'Submit action' }).click();
+	await page.waitForURL(/\/jobs\/job-\d+$/);
+	await waitForHydration(page);
+	const jobId = new URL(page.url()).pathname.split('/').pop() ?? '';
+	expect(jobId).toMatch(/^job-\d+$/);
+	await expect(page.getByRole('heading', { name: `Job ${jobId}`, level: 1 })).toBeVisible();
 
-		const submit = page.getByRole('button', { name: 'Submit job' });
-		await expect(submit).toBeEnabled();
-		await submit.click();
-		await page.waitForURL(/\/jobs\/job-\d+$/);
-		await waitForHydration(page);
+	// Job page polls events until the job reaches a terminal state and renders the typed result.
+	await expect(page.locator('.detail-status')).toContainText('succeeded', { timeout: 15_000 });
+	await expect(page.getByTestId('duplication-report')).toBeVisible();
+	const report = page.getByTestId('duplication-report');
+	await expect(report).toContainText('Files analysed');
+	await expect(report).toContainText('1,840');
+	await expect(report).toContainText('Duplicated lines');
+	await expect(report).toContainText('96');
+	const clusters = page.getByTestId('duplication-cluster');
+	await expect(clusters).toHaveCount(2);
+	await expect(clusters.first()).toContainText('exact');
+	await expect(clusters.first()).toContainText('src/billing/charge.rs:12–33');
+	await expect(clusters.nth(1)).toContainText('near');
+	await expect(clusters.nth(1)).toContainText('75%');
+	await expect(page.getByTestId('raw-json')).toHaveCount(1);
+	await expect(page.locator('.timeline')).toContainText('queued');
+	await expect(page.locator('.timeline')).toContainText('finished');
 
-		// Readable duplication result: summary, cluster cards and locations.
-		const report = page.getByTestId('duplication-report');
-		await expect(report).toBeVisible();
-		await expect(report).toContainText('Files analysed');
-		await expect(report).toContainText('1,840');
-		await expect(report).toContainText('Duplicated lines');
-		await expect(report).toContainText('96');
-		const clusters = page.getByTestId('duplication-cluster');
-		await expect(clusters).toHaveCount(2);
-		await expect(clusters.first()).toContainText('exact');
-		await expect(clusters.first()).toContainText('Rust');
-		await expect(clusters.first()).toContainText('100%');
-		await expect(clusters.first()).toContainText('48');
-		await expect(clusters.first()).toContainText('22');
-		await expect(clusters.first()).toContainText('src/billing/charge.rs:12–33');
-		await expect(clusters.first()).toContainText('charge_invoice');
-		await expect(clusters.nth(1)).toContainText('near');
-		await expect(clusters.nth(1)).toContainText('75%');
-		await expect(clusters.nth(1)).toContainText('src/api/legacy_handler.rs:15–44');
+	// Job context and stored artifact are shown on the detail page.
+	await expect(page.getByTestId('job-context-project')).toContainText('Action project');
+	await expect(page.getByTestId('job-context-action')).toContainText('job.analyze');
+	await expect(page.getByTestId('artifact-list')).toBeVisible();
+	const artifact = page.getByTestId('artifact-item');
+	await expect(artifact).toContainText('duplication_report');
+	await expect(artifact).toContainText('json');
+	await expect(artifact).toContainText('complete');
+	await expect(artifact).toContainText('sha256');
+	const downloadHref = await page.getByTestId('artifact-download').getAttribute('href');
+	expect(downloadHref).toContain(`/jobs/${jobId}/artifact?kind=duplication_report`);
+	const download = await page.request.get(`${WEB}${downloadHref}`);
+	expect(download.status()).toBe(200);
+	expect(download.headers()['content-type']).toContain('application/json');
+	const artifactJson = (await download.json()) as { duplicated_lines: number };
+	expect(artifactJson.duplicated_lines).toBe(96);
 
-		// Raw JSON stays available, events render as a timeline with expandable payloads.
-		const raw = page.getByTestId('raw-json');
-		await expect(raw).toContainText('Raw JSON');
-		await raw.locator('summary').click();
-		await expect(raw).toContainText('"duplicated_lines": 96');
-		await expect(page.locator('.timeline')).toContainText('job kind analyze');
-		await expect(page.locator('.timeline')).toContainText('status succeeded');
-		await expect(page.locator('.event-payload')).toHaveCount(2);
-		await page.locator('.event-payload summary').first().click();
-		await expect(page.locator('.event-payload').first()).toContainText('"analyze"');
-		await expect(page.getByRole('button', { name: 'Cancel job' })).toBeDisabled();
+	const stats = await upstreamStats(request);
+	expect(stats.authFailures).toBe(0);
+	expect(stats.lastBuildRequest).toMatchObject({
+		action_id: 'job.analyze',
+		fields: {
+			source: { kind: 'workspace', id: 'ws-0001' },
+			families: ['duplication'],
+			timeout_seconds: 900,
+		},
+	});
+	expect(stats.lastJobPayload).toMatchObject({
+		kind: 'analyze',
+		input: {
+			source: { kind: 'workspace', id: 'ws-0001' },
+			analyze: { families: ['duplication'] },
+		},
+		timeout_seconds: 900,
+		context: {
+			project_id: projectId,
+			project_name: 'Action project',
+			action_id: 'job.analyze',
+			workspace_id: 'ws-0001',
+		},
+	});
+	expect(stats.lastPayload?.tenant_id).toBe('0195f48b-d000-7000-8000-000000000099');
+});
 
-		// The exact analyze request reached the API with duplication selected and the upload id.
-		const stats = await upstreamStats(request);
-		expect(stats.sourceUploads).toHaveLength(1);
-		expect(stats.sourceUploads[0]).toMatchObject({ id: 'src-0001', files: 2 });
-		expect(stats.lastJobPayload).toMatchObject({
+test('Actions page contract check renders violations, warnings and parse errors', async ({
+	page,
+	request,
+}) => {
+	const { projectId } = await createProjectWithRepos(page, 'Contract project', [
+		{ name: 'python-svc', files: PY_REPO_FILES },
+	]);
+	await page.getByTestId('project-tab-actions').click();
+	await expect(page).toHaveURL(`${WEB}/projects/${projectId}/actions`);
+
+	await page.getByTestId('action-contract.check').click();
+	await expect(page.getByTestId('field-source')).toBeVisible();
+	await expect(page.locator('#action-contract\\.check-mode')).toHaveValue('check');
+	await page.getByRole('button', { name: 'Submit action' }).click();
+	await page.waitForURL(/\/jobs\/job-\d+$/);
+	await waitForHydration(page);
+	await expect(page.locator('.detail-status')).toContainText('succeeded', { timeout: 15_000 });
+
+	// Structured coding.contracts/1 report.
+	await expect(page.getByTestId('contract-report-section')).toBeVisible();
+	const report = page.getByTestId('contract-report');
+	await expect(report).toHaveCount(1);
+	await expect(report).toContainText('API contract check');
+	await expect(report).toContainText('coding.contracts/1');
+	await expect(report).toContainText('failed');
+	await expect(report).toContainText('Files scanned');
+	await expect(report).toContainText('42');
+	await expect(report).toContainText('FAIL findings');
+	const violation = page.getByTestId('contract-violation');
+	await expect(violation).toHaveCount(1);
+	await expect(violation.first()).toContainText('FAIL');
+	await expect(violation.first()).toContainText('unknown_route');
+	await expect(violation.first()).toContainText('no matching server route exists');
+	await expect(violation.first()).toContainText('GET /api/missing');
+	await expect(violation.first()).toContainText('src/api.ts:12');
+	await expect(violation.first()).toContainText('Suggestion:');
+	const warning = page.getByTestId('contract-warning');
+	await expect(warning).toHaveCount(1);
+	await expect(warning.first()).toContainText('WARN');
+	await expect(warning.first()).toContainText('opaque_call');
+	await expect(warning.first()).toContainText('Dynamic client path cannot be resolved statically');
+	const parseError = page.getByTestId('contract-parse-error');
+	await expect(parseError).toHaveCount(1);
+	await expect(parseError.first()).toContainText('src/weird.ts:7');
+	await expect(parseError.first()).toContainText('Unexpected token');
+	await expect(report.getByTestId('contract-routes')).toContainText('/api/projects/list');
+	await expect(page.getByTestId('checks-result')).toContainText('contract.check');
+	await expect(page.getByTestId('raw-json')).toHaveCount(1);
+
+	const stats = await upstreamStats(request);
+	expect(stats.lastJobPayload).toMatchObject({
+		kind: 'contract',
+		input: { source: { kind: 'workspace', id: 'ws-0001' }, mode: 'check' },
+		timeout_seconds: 900,
+		context: { project_id: projectId, action_id: 'contract.check', workspace_id: 'ws-0001' },
+	});
+});
+
+test('Files page opens a file, selects a symbol, previews a diff, applies with expected_revision, uploads and copies', async ({
+	page,
+	request,
+}) => {
+	const { projectId } = await createProjectWithRepos(page, 'Files project', [
+		{ name: 'python-svc', files: PY_REPO_FILES },
+	]);
+
+	await page.getByTestId('project-tab-files').click();
+	await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/files`));
+	await expect(page.getByTestId('files-workspace-meta')).toContainText('Workspace ws-0001 · revision r0');
+
+	// Open src/main.py from the tree.
+	await page.locator('.tree-row.dir', { hasText: 'src' }).click();
+	const fileButton = page.locator('.tree-row.file', { hasText: 'main.py' });
+	await expect(fileButton).toBeVisible();
+	await fileButton.click();
+	await expect(page.getByTestId('files-code-view')).toContainText('def greet(name):');
+	await expect(page.locator('#files-workspace')).toHaveValue('ws-0001');
+
+	// Select the greet symbol; the line range and replacement are seeded.
+	const symbol = page.locator('.sym', { hasText: 'greet' });
+	await expect(symbol).toBeVisible();
+	await symbol.click();
+	await expect(page.locator('#files-start-line')).toHaveValue('1');
+	await expect(page.locator('#files-end-line')).toHaveValue('2');
+	await expect(page.locator('#files-replacement')).toHaveValue('def greet(name):\n    return f"hello {name}"');
+
+	await page
+		.locator('#files-replacement')
+		.fill('def greet(who):\n    return f"hi {who}"');
+	const diff = page.getByTestId('unified-diff');
+	await expect(diff).toBeVisible();
+	await expect(diff).toContainText('-def greet(name):');
+	await expect(diff).toContainText('+def greet(who):');
+	await expect(page.getByText('preview only — not saved until applied')).toBeVisible();
+
+	await page.getByRole('button', { name: 'Apply to workspace' }).click();
+	await expect(page.locator('.toast:not(.err)')).toContainText('workspace revision r1');
+	await expect(page.getByTestId('files-workspace-meta')).toContainText('revision r1');
+	await expect(page.getByTestId('files-code-view')).toContainText('def greet(who):');
+	await expect(page.getByTestId('files-revisions')).toContainText('r1');
+
+	let stats = await upstreamStats(request);
+	expect(stats.workspaceApplyRequests).toHaveLength(1);
+	expect(stats.workspaceApplyRequests[0]).toMatchObject({
+		id: 'ws-0001',
+		expected_revision: 0,
+		ops: [
+			{
+				op: 'edit',
+				path: 'src/main.py',
+				old_text: 'def greet(name):\n    return f"hello {name}"\n',
+				new_text: 'def greet(who):\n    return f"hi {who}"\n',
+				replace_all: false,
+			},
+		],
+	});
+
+	// Upload a file through the whole-file operations panel.
+	await page
+		.locator('.seg[aria-label="File operation"]')
+		.getByRole('button', { name: 'Upload file' })
+		.click();
+	await page.locator('#ops-upload-file').setInputFiles({
+		name: 'notes.txt',
+		mimeType: 'text/plain',
+		buffer: Buffer.from('notes from e2e\n', 'utf8'),
+	});
+	await expect(page.locator('.op-panel')).toContainText('Selected notes.txt');
+	await page.locator('#ops-upload-path').fill('docs/notes.txt');
+	await page.locator('.op-panel').getByRole('button', { name: 'Upload file', exact: true }).click();
+	await expect(page.locator('.toast:not(.err)')).toContainText('workspace revision r2');
+	await expect(page.getByTestId('files-workspace-meta')).toContainText('revision r2');
+	stats = await upstreamStats(request);
+	expect(stats.workspaceApplyRequests).toHaveLength(2);
+	expect(stats.workspaceApplyRequests[1]).toMatchObject({
+		id: 'ws-0001',
+		expected_revision: 1,
+		ops: [{ op: 'write', path: 'docs/notes.txt', text: 'notes from e2e\n' }],
+	});
+
+	// Copy the open file to a new path.
+	await page.locator('.seg[aria-label="File operation"]').getByRole('button', { name: 'Copy' }).click();
+	await page.locator('#ops-copy-from').fill('src/main.py');
+	await page.locator('#ops-copy-to').fill('src/main_copy.py');
+	await page.locator('.op-panel').getByRole('button', { name: 'Copy', exact: true }).click();
+	await expect(page.locator('.toast:not(.err)')).toContainText('workspace revision r3');
+	await expect(page.getByTestId('files-workspace-meta')).toContainText('revision r3');
+	stats = await upstreamStats(request);
+	expect(stats.workspaceApplyRequests).toHaveLength(3);
+	expect(stats.workspaceApplyRequests[2]).toMatchObject({
+		id: 'ws-0001',
+		expected_revision: 2,
+		ops: [{ op: 'copy', from: 'src/main.py', to: 'src/main_copy.py' }],
+	});
+	await page.locator('#files-path-filter').fill('main_copy.py');
+	await expect(page.locator('.tree-row.file', { hasText: 'main_copy.py' })).toBeVisible();
+
+	// The regenerated revision history lists r0 through r3.
+	await expect(page.getByTestId('files-revisions')).toContainText('r0');
+	await expect(page.getByTestId('files-revisions')).toContainText('r3');
+});
+
+test('Jobs history lists runs with context, filters by kind and status, and job detail shows artifacts', async ({
+	page,
+	request,
+}) => {
+	const projectName = 'History project';
+	const { projectId, workspaceIds } = await createProjectWithRepos(page, projectName, [
+		{ name: 'python-svc', files: PY_REPO_FILES },
+	]);
+	const workspaceId = workspaceIds[0];
+
+	// Seed two finished jobs carrying project/repo/action context.
+	const headers = {
+		origin: WEB,
+		'sec-fetch-site': 'same-origin',
+		'content-type': 'application/json',
+	};
+	const first = await page.request.post(`${WEB}/api/jobs`, {
+		data: {
 			kind: 'analyze',
 			input: {
-				source: { kind: 'upload', id: 'src-0001' },
+				source: { kind: 'workspace', id: workspaceId },
 				analyze: { families: ['duplication'] },
 			},
 			timeout_seconds: 900,
-		});
-		expect(typeof stats.lastJobPayload?.idempotency_key).toBe('string');
-		expect(stats.lastPayload?.tenant_id).toBe('0195f48b-d000-7000-8000-000000000099');
-	} finally {
-		await rm(tempRoot, { recursive: true, force: true });
+			context: {
+				project_id: projectId,
+				project_name: projectName,
+				action_id: 'job.analyze',
+				workspace_id: workspaceId,
+			},
+		},
+		headers,
+	});
+	expect(first.status()).toBe(202);
+	const analyzeJob = (await first.json()) as { id: string };
+	const second = await page.request.post(`${WEB}/api/jobs`, {
+		data: {
+			kind: 'contract',
+			input: { source: { kind: 'workspace', id: workspaceId }, mode: 'check' },
+			timeout_seconds: 900,
+			context: {
+				project_id: projectId,
+				project_name: projectName,
+				action_id: 'contract.check',
+				workspace_id: workspaceId,
+			},
+		},
+		headers,
+	});
+	expect(second.status()).toBe(202);
+	const contractJob = (await second.json()) as { id: string };
+	for (const id of [analyzeJob.id, contractJob.id]) {
+		// One poll past the queued event drives the mock job to its terminal state.
+		const poll = await page.request.get(`${WEB}/api/jobs/${id}/events?after=1`);
+		expect(poll.status()).toBe(200);
 	}
-});
 
-test('full static analysis renders other families including an unsupported one', async ({
-	page,
-	request,
-}) => {
-	await signInViaKeycloak(page, '/jobs');
-	await page.getByRole('radio', { name: /Full static analysis/ }).check();
-	await uploadArchive(page);
-	await page.getByRole('button', { name: 'Submit job' }).click();
-	await page.waitForURL(/\/jobs\/job-\d+$/);
+	await page.goto('/jobs');
 	await waitForHydration(page);
+	await expect(page.getByRole('heading', { name: 'Jobs', level: 1 })).toBeVisible();
+	await expect(page.getByTestId(`project-actions-${projectId}`)).toHaveAttribute(
+		'href',
+		`/projects/${projectId}/actions`,
+	);
 
+	const table = page.getByTestId('jobs-table');
+	const contractRow = page.getByTestId(`job-row-${contractJob.id}`);
+	const analyzeRow = page.getByTestId(`job-row-${analyzeJob.id}`);
+	await expect(table).toBeVisible();
+	await expect(contractRow).toContainText('contract');
+	await expect(contractRow).toContainText(`project ${projectName}`);
+	await expect(contractRow).toContainText('action contract.check');
+	await expect(contractRow).toContainText(`workspace ${workspaceId}`);
+	await expect(contractRow).toContainText('succeeded');
+	await expect(analyzeRow).toContainText('analyze');
+	await expect(analyzeRow).toContainText(`project ${projectName}`);
+	await expect(analyzeRow).toContainText('action job.analyze');
+
+	// Filter by kind and status through the history form.
+	await page.selectOption('#filter-kind', 'analyze');
+	await page.selectOption('#filter-status', 'succeeded');
+	await page.getByRole('button', { name: 'Apply', exact: true }).click();
+	await expect(page).toHaveURL(/\/jobs\?kind=analyze&status=succeeded$/);
+	await expect(page.getByTestId('jobs-table').locator('tbody tr')).toHaveCount(1);
+	await expect(page.getByTestId(`job-row-${analyzeJob.id}`)).toBeVisible();
+	await expect(page.getByTestId(`job-row-${contractJob.id}`)).toHaveCount(0);
+
+	await page.getByRole('link', { name: 'Clear' }).click();
+	await expect(page).toHaveURL(`${WEB}/jobs`);
+	await expect(page.getByTestId('jobs-table').locator('tbody tr')).toHaveCount(2);
+
+	// Job detail shows context and stored artifacts.
+	await page.getByTestId(`job-row-${analyzeJob.id}`).locator('td a').first().click();
+	await expect(page).toHaveURL(new RegExp(`/jobs/${analyzeJob.id}$`));
+	await waitForHydration(page);
+	await expect(page.getByTestId('job-context-project')).toContainText(projectName);
+	await expect(page.getByTestId('job-context-action')).toContainText('job.analyze');
+	await expect(page.getByTestId('job-result')).toBeVisible();
 	await expect(page.getByTestId('duplication-report')).toBeVisible();
-	const families = page.getByTestId('analysis-family');
-	await expect(families).toHaveCount(2);
-	await expect(families.nth(1)).toContainText('quality');
-	await expect(families.nth(1)).toContainText('unsupported');
-	await expect(families.nth(1)).toContainText('no quality linter is available for html trees');
-	await expect(families.nth(1).getByTestId('supported-languages')).toContainText('Supported languages');
-	await expect(families.nth(1).getByTestId('supported-languages')).toContainText('Rust');
-	await expect(page.getByTestId('raw-json')).toBeVisible();
+	await expect(page.getByTestId('artifact-item')).toContainText('duplication_report');
+	await expect(page.getByTestId('artifact-download')).toBeVisible();
 
 	const stats = await upstreamStats(request);
-	expect(stats.lastJobPayload).toMatchObject({
-		kind: 'analyze',
-		input: { source: { kind: 'upload', id: 'src-0001' } },
-	});
-	// Full static analysis omits the family filter so the service runs every applicable family.
-	expect(stats.lastJobPayload?.input?.analyze).toBeUndefined();
+	expect(stats.authFailures).toBe(0);
 });
 
-test('security scan results render checks and findings', async ({ page }) => {
-	await signInViaKeycloak(page, '/jobs');
-	await page.getByRole('radio', { name: /Security & dependency scan/ }).check();
-	await uploadArchive(page);
-	await page.getByRole('button', { name: 'Submit job' }).click();
-	await page.waitForURL(/\/jobs\/job-\d+$/);
-	await waitForHydration(page);
-
-	const checks = page.getByTestId('checks-result');
-	await expect(checks).toBeVisible();
-	await expect(checks).toContainText('scan:secret');
-	await expect(checks).toContainText('AWS access key committed');
-	await expect(checks).toContainText('high');
-	await expect(checks).toContainText('src/config.ts:4');
-	await expect(page.getByTestId('raw-json')).toBeVisible();
-});
-
-test('a licence denial on submit shows an actionable callout, keeps the draft and reuses the idempotency key on retry', async ({
+test('new IA pages are keyboard accessible and have no horizontal scroll at 390px', async ({
 	page,
-	context,
 	request,
 }) => {
-	await signInViaKeycloak(page, '/jobs');
-	await uploadArchive(page);
-
-	await upstreamControl(request, { licenceDenial: 'license_required' });
-	await page.getByRole('button', { name: 'Submit job' }).click();
-	const error = page.getByTestId('submit-error');
-	await expect(error).toBeVisible();
-	await expect(error).toContainText('Licence required (HTTP 402)');
-	await expect(error).toContainText(
-		'Your Keycloak account has no active coding licence (tenant/app not entitled).',
-	);
-	await expect(error).toContainText('draft is preserved');
-	await expect(error).toBeFocused();
-	// Draft preserved: upload, preset and URL stay put; the session is not cleared.
-	await expect(page).toHaveURL(`${WEB}/jobs`);
-	await expect(page.getByTestId('uploaded-id')).toHaveText('src-0001');
-	await expect(page.getByRole('radio', { name: /Find duplicate code/ })).toBeChecked();
-	expect(hasSessionCookie(await context.cookies())).toBe(true);
-	await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
-
-	const keyBefore = ((await page.getByTestId('idempotency-key').textContent()) ?? '').trim();
-	expect(keyBefore.length).toBeGreaterThan(10);
-	let stats = await upstreamStats(request);
-	// The licence gate refused before the job route recorded a payload.
-	expect(stats.jobPayloads).toHaveLength(0);
-
-	// 403 licence denial on submit also stays on the page with a clear message.
-	await upstreamControl(request, { licenceDenial: 'realm_owner_mismatch' });
-	await page.getByRole('button', { name: 'Submit job' }).click();
-	await expect(error).toContainText('Not authorized (HTTP 403)');
-	await expect(error).toContainText('Your account is not authorized for the coding app.');
-	await expect(page.getByTestId('idempotency-key')).toHaveText(keyBefore);
-	stats = await upstreamStats(request);
-	expect(stats.jobPayloads).toHaveLength(0);
-
-	// Retrying the same request after the licence is restored reuses the same key.
-	await upstreamControl(request, { licenceDenial: null });
-	await page.getByRole('button', { name: 'Submit job' }).click();
-	await page.waitForURL(/\/jobs\/job-\d+$/);
-	await waitForHydration(page);
-	stats = await upstreamStats(request);
-	expect(stats.jobPayloads).toHaveLength(1);
-	expect(stats.jobPayloads[0]?.idempotency_key).toBe(keyBefore);
-	expect(stats.lastJobPayload).toMatchObject({
-		kind: 'analyze',
-		input: { analyze: { families: ['duplication'] } },
-		timeout_seconds: 900,
-	});
-});
-
-test('changing the request rotates the idempotency key while the preview updates live', async ({ page }) => {
-	await signInViaKeycloak(page, '/jobs');
-	await uploadArchive(page);
-	const keyBefore = ((await page.getByTestId('idempotency-key').textContent()) ?? '').trim();
-	const preview = page.getByTestId('request-preview');
-	await expect(preview).toContainText('"timeout_seconds": 900');
-
-	const timeout = page.locator('#timeout-seconds');
-	await timeout.fill('901');
-	await expect(preview).toContainText('"timeout_seconds": 901');
-	await expect(page.getByTestId('idempotency-key')).not.toHaveText(keyBefore);
-
-	// Invalid timeout blocks submit with an explicit reason.
-	await timeout.fill('0');
-	await expect(page.getByText(/Timeout must be a whole number of seconds/)).toBeVisible();
-	await expect(page.getByRole('button', { name: 'Submit job' })).toBeDisabled();
-});
-
-test('jobs page is keyboard accessible and has no horizontal scroll at 390px', async ({ page }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
-	await signInViaKeycloak(page, '/jobs');
-	await expectNoHorizontalScroll(page);
+	const { projectId, workspaceIds } = await createProjectWithRepos(page, 'Mobile project', [
+		{ name: 'python-svc', files: PY_REPO_FILES },
+	]);
+	const workspaceId = workspaceIds[0];
 
-	// Native radio group: arrow keys move the task selection and the summary follows.
-	const duplicate = page.getByRole('radio', { name: /Find duplicate code/ });
-	await duplicate.focus();
-	await page.keyboard.press('ArrowDown');
-	await expect(page.getByRole('radio', { name: /Full static analysis/ })).toBeChecked();
-	await expect(page.getByTestId('scan-summary')).toContainText('Full static analysis');
+	// Seed one finished job so the job detail page is covered too.
+	const res = await postSameOrigin(page, '/api/jobs', {
+		kind: 'analyze',
+		input: { source: { kind: 'workspace', id: workspaceId }, analyze: { families: ['duplication'] } },
+		timeout_seconds: 900,
+		context: {
+			project_id: projectId,
+			project_name: 'Mobile project',
+			action_id: 'job.analyze',
+			workspace_id: workspaceId,
+		},
+	});
+	expect(res.status()).toBe(202);
+	const job = (await res.json()) as { id: string };
+	await page.request.get(`${WEB}/api/jobs/${job.id}/events?after=1`);
 
-	// Advanced raw selector opens from the keyboard.
-	const toggle = page.getByRole('button', { name: 'Other job kind' });
-	await toggle.focus();
-	await page.keyboard.press('Enter');
-	await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-	await expect(page.locator('#job-kind')).toBeVisible();
-	await page.keyboard.press('Enter');
-	await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+	const checks: { path: string; ready: () => Promise<void> }[] = [
+		{
+			path: '/projects',
+			ready: async () => {
+				await expect(page.getByRole('heading', { name: 'Projects', level: 1 })).toBeVisible();
+			},
+		},
+		{
+			path: `/projects/${projectId}`,
+			ready: async () => {
+				await expect(page.getByLabel('Combined project statistics')).toBeVisible();
+			},
+		},
+		{
+			path: `/projects/${projectId}/repositories`,
+			ready: async () => {
+				await expect(page.locator('table.tbl tbody')).toContainText('python-svc');
+			},
+		},
+		{
+			path: `/projects/${projectId}/graph`,
+			ready: async () => {
+				await expect(page.getByTestId('graph-summary')).toBeVisible();
+			},
+		},
+		{
+			path: `/projects/${projectId}/insights`,
+			ready: async () => {
+				await expect(page.getByText('Language mix')).toBeVisible();
+			},
+		},
+		{
+			path: `/projects/${projectId}/actions`,
+			ready: async () => {
+				await expect(page.getByTestId('action-count')).toBeVisible();
+			},
+		},
+		{
+			path: `/projects/${projectId}/files`,
+			ready: async () => {
+				await expect(page.getByTestId('files-workspace-meta')).toBeVisible();
+			},
+		},
+		{
+			path: '/jobs',
+			ready: async () => {
+				await expect(page.getByTestId('jobs-table')).toBeVisible();
+			},
+		},
+		{
+			path: `/jobs/${job.id}`,
+			ready: async () => {
+				await expect(page.getByTestId('duplication-report')).toBeVisible();
+			},
+		},
+	];
+	for (const entry of checks) {
+		await page.goto(entry.path);
+		await waitForHydration(page);
+		await entry.ready();
+		await expectNoHorizontalScroll(page);
+	}
 
-	// Visible labels for the key controls and the fixed source exclusions.
-	await expect(page.getByLabel('Timeout (seconds)')).toBeVisible();
-	await expect(page.getByLabel('Excluded folders and files')).toHaveCount(0);
-	await page.getByRole('radio', { name: 'Pack a folder' }).check();
-	await expect(page.getByLabel('Excluded folders and files')).toHaveValue(
-		/\.git, node_modules, target, dist, build, \.venv, vendor, caches/,
-	);
-
-	// Run a result on mobile and check the rendered report also fits.
-	await page.getByRole('radio', { name: /Find duplicate code/ }).check();
-	await page.getByRole('radio', { name: 'Upload archive' }).check();
-	await uploadArchive(page);
-	await expectNoHorizontalScroll(page);
-	await page.getByRole('button', { name: 'Submit job' }).click();
-	await page.waitForURL(/\/jobs\/job-\d+$/);
+	// Keyboard: project tabs are real links activated with Enter.
+	await page.goto(`/projects/${projectId}`);
 	await waitForHydration(page);
-	await expect(page.getByTestId('duplication-report')).toBeVisible();
+	const graphTab = page.getByTestId('project-tab-graph');
+	await graphTab.focus();
+	await expect(graphTab).toBeFocused();
+	await page.keyboard.press('Enter');
+	await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/graph$`));
+
+	// Keyboard: actions page search -> target select tab order and action form opens with Enter.
+	await page.goto(`/projects/${projectId}/actions`);
+	await waitForHydration(page);
+	await page.locator('#action-search').focus();
+	await expect(page.locator('#action-search')).toBeFocused();
+	await page.keyboard.press('Tab');
+	await expect(page.locator('#action-target')).toBeFocused();
+	const actionButton = page.getByTestId('action-job.analyze');
+	await actionButton.focus();
+	await page.keyboard.press('Enter');
+	await expect(actionButton).toHaveAttribute('aria-pressed', 'true');
+	await expect(page.getByTestId('field-source')).toBeVisible();
 	await expectNoHorizontalScroll(page);
 });
