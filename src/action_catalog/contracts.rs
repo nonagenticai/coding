@@ -1,4 +1,5 @@
-//! Catalog entries for contract scanning (`contract` job kind, one entry per mode).
+//! Catalog entries for contract scanning: one `contract` job entry per mode, plus the typed
+//! `POST /api/contracts/scan` route entry and the `POST /api/contracts/capabilities` meta entry.
 
 use serde_json::{Map, Value, json};
 
@@ -142,7 +143,87 @@ fn entry(
     .requires_source()
 }
 
-/// Contract-scanning entries, one per [`ContractMode`].
+const SCAN_ENDPOINT: Endpoint = Endpoint {
+    method: "POST",
+    path: "/api/contracts/scan",
+};
+const CAPABILITIES_ENDPOINT: Endpoint = Endpoint {
+    method: "POST",
+    path: "/api/contracts/capabilities",
+};
+
+fn build_scan(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let raw_mode = build::required_string(values, "mode")?;
+    let mode = ContractMode::from_str_value(&raw_mode).ok_or_else(|| {
+        ActionError::field("mode", "must be check, dead_surface, flow or graphql")
+    })?;
+    let paths = build::string_list(values, "paths");
+    validate_spec(&ContractSpec {
+        mode,
+        paths: paths.clone(),
+    })
+    .map_err(|message| ActionError::field("paths", message))?;
+    let mut body = Map::new();
+    if let Some(source) = build::source_field(values, "source")? {
+        body.insert(
+            "source".to_owned(),
+            serde_json::to_value(source)
+                .map_err(|error| ActionError::field("source", error.to_string()))?,
+        );
+    }
+    body.insert("mode".to_owned(), json!(mode.as_str()));
+    if !paths.is_empty() {
+        body.insert("paths".to_owned(), json!(paths));
+    }
+    if let Some(timeout) = build::u32_field(values, "timeout_seconds")? {
+        body.insert("timeout_seconds".to_owned(), json!(timeout));
+    }
+    if let Some(key) = build::string(values, "idempotency_key") {
+        body.insert("idempotency_key".to_owned(), json!(key));
+    }
+    Ok(ActionRequest {
+        method: SCAN_ENDPOINT.method,
+        path: SCAN_ENDPOINT.path,
+        body: Value::Object(body),
+    })
+}
+
+#[allow(clippy::unnecessary_wraps)] // reason: ActionBuilder entries share a fallible signature.
+fn build_capabilities(_values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    Ok(ActionRequest {
+        method: CAPABILITIES_ENDPOINT.method,
+        path: CAPABILITIES_ENDPOINT.path,
+        body: json!({}),
+    })
+}
+
+fn route_entry(
+    id: &str,
+    title: &str,
+    description: &str,
+    target: ExecutionTarget,
+    endpoint: Endpoint,
+    fields: Vec<FieldDescriptor>,
+    builder: fn(&Map<String, Value>) -> Result<ActionRequest, ActionError>,
+) -> ActionEntry {
+    ActionEntry::new(
+        id,
+        ActionGroup::Contracts,
+        title,
+        description,
+        target,
+        ActionBinding::Route {
+            method: endpoint.method,
+            path: endpoint.path,
+        },
+        endpoint,
+        builder,
+    )
+    .fields(fields)
+}
+
+/// Contract-scanning entries: one per [`ContractMode`] plus the typed scan and capabilities
+/// routes.
 #[must_use]
 pub fn entries() -> Vec<ActionEntry> {
     vec![
@@ -180,6 +261,41 @@ pub fn entries() -> Vec<ActionEntry> {
              arguments, missing required arguments, variable type positions and parse errors. \
              Output schema coding.contracts/1.",
             build_graphql,
+        ),
+        route_entry(
+            "contract.scan",
+            "Contract scan job",
+            "Submit a contract job through POST /api/contracts/scan with the mode, source, \
+             paths, timeout and optional idempotency key; returns the queued job id and status. \
+             The job result carries the coding.contracts/1 report.",
+            ExecutionTarget::Job,
+            SCAN_ENDPOINT,
+            vec![
+                source(),
+                FieldDescriptor::choice(
+                    "mode",
+                    "Mode",
+                    "Which contract family to evaluate: check, dead_surface, flow or graphql.",
+                    MODES,
+                )
+                .required(),
+                paths_field(),
+                timeout_seconds(),
+                idempotency_key(),
+            ],
+            build_scan,
+        )
+        .requires_source(),
+        route_entry(
+            "contract.capabilities",
+            "Contract scan capabilities",
+            "Report the supported contract modes (check, dead_surface, flow, graphql), the \
+             coding.contracts/1 output schema and the input expectations of \
+             POST /api/contracts/scan.",
+            ExecutionTarget::Workspace,
+            CAPABILITIES_ENDPOINT,
+            Vec::new(),
+            build_capabilities,
         ),
     ]
 }

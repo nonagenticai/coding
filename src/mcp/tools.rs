@@ -344,7 +344,8 @@ pub(crate) fn definitions() -> Vec<Value> {
                     "workspace": workspace,
                     "path": {"type": "string"},
                     "offset": {"type": "integer"},
-                    "length": {"type": "integer"}
+                    "length": {"type": "integer"},
+                    "revision": {"type": "integer"}
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -396,7 +397,8 @@ pub(crate) fn definitions() -> Vec<Value> {
                     "path": {"type": "string"},
                     "paths": {"type": "array", "items": {"type": "string"}},
                     "start_line": {"type": "integer"},
-                    "end_line": {"type": "integer"}
+                    "end_line": {"type": "integer"},
+                    "revision": {"type": "integer"}
                 },
                 "additionalProperties": false
             }
@@ -2186,7 +2188,7 @@ async fn workspace_checkpoint(
 }
 
 async fn workspace_blob(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
-    check_keys(map, &["workspace", "path", "offset", "length"])?;
+    check_keys(map, &["workspace", "path", "offset", "length", "revision"])?;
     let id = resolve_workspace_id(ctx, map).await?;
     let path = req_nonempty(map, "path")?;
     let mut body = Map::new();
@@ -2201,6 +2203,11 @@ async fn workspace_blob(ctx: &Context, map: &Map<String, Value>) -> Result<Value
         &mut body,
         "length",
         opt_u64(map, "length")?.map(Value::from),
+    );
+    insert_opt(
+        &mut body,
+        "revision",
+        opt_i64(map, "revision")?.map(Value::from),
     );
     ctx.http
         .post("/api/workspaces/blob", &Value::Object(body), None)
@@ -2277,7 +2284,14 @@ async fn grep(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterE
 async fn read_file(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     check_keys(
         map,
-        &["workspace", "path", "paths", "start_line", "end_line"],
+        &[
+            "workspace",
+            "path",
+            "paths",
+            "start_line",
+            "end_line",
+            "revision",
+        ],
     )?;
     let id = resolve_workspace_id(ctx, map).await?;
     let path = opt_str(map, "path")?;
@@ -2298,6 +2312,11 @@ async fn read_file(ctx: &Context, map: &Map<String, Value>) -> Result<Value, Ada
     for key in ["start_line", "end_line"] {
         insert_opt(&mut body, key, opt_u64(map, key)?.map(Value::from));
     }
+    insert_opt(
+        &mut body,
+        "revision",
+        opt_i64(map, "revision")?.map(Value::from),
+    );
     ctx.http
         .post("/api/workspaces/read", &Value::Object(body), None)
         .await
@@ -3897,6 +3916,32 @@ mod tests {
             assert_eq!(tool["inputSchema"]["type"], "object", "{name}");
         }
         assert_eq!(marked, TASK_AUGMENTABLE_TOOLS.len());
+    }
+
+    #[test]
+    fn read_and_blob_tools_advertise_optional_historical_revision() {
+        let tools = definitions();
+        for name in ["read_file", "workspace_blob"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("{name} tool missing"));
+            let schema = &tool["inputSchema"];
+            assert_eq!(
+                schema["properties"]["revision"],
+                json!({"type": "integer"}),
+                "{name}"
+            );
+            let required = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !required.iter().any(|field| field == "revision"),
+                "{name} revision must be optional"
+            );
+        }
     }
 
     #[test]

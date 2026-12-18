@@ -1095,6 +1095,70 @@ fn action_catalog_has_one_entry_per_contract_mode() {
     assert!(entry.build_request(&wrong_mode).is_err());
 }
 
+#[test]
+fn action_catalog_has_contract_scan_and_capabilities_route_entries() {
+    use coding::action_catalog::{self, ActionBinding, ExecutionTarget};
+    use serde_json::{Map, Value, json};
+
+    let scan = action_catalog::find("contract.scan").expect("contract.scan");
+    assert_eq!(scan.group, action_catalog::ActionGroup::Contracts);
+    assert_eq!(scan.target, ExecutionTarget::Job);
+    assert_eq!(
+        scan.binding,
+        ActionBinding::Route {
+            method: "POST",
+            path: "/api/contracts/scan",
+        }
+    );
+    assert_eq!(scan.endpoint.method, "POST");
+    assert_eq!(scan.endpoint.path, "/api/contracts/scan");
+    assert!(scan.requires_source);
+    let mut fields = Map::new();
+    fields.insert(
+        "source".to_owned(),
+        json!({"kind":"inline","files":[{"path":"a.py","text":"x"}]}),
+    );
+    fields.insert("mode".to_owned(), json!("flow"));
+    fields.insert("paths".to_owned(), json!(["backend"]));
+    fields.insert("timeout_seconds".to_owned(), json!(300));
+    let built = scan.build_request(&fields).expect("builds scan request");
+    assert_eq!(built.method, "POST");
+    assert_eq!(built.path, "/api/contracts/scan");
+    assert_eq!(built.body["mode"], json!("flow"));
+    assert_eq!(built.body["paths"], json!(["backend"]));
+    assert_eq!(built.body["timeout_seconds"], json!(300));
+    assert_eq!(built.body["source"]["kind"], json!("inline"));
+    // A mode is required and a path escape is refused by the builder.
+    let mut missing_mode = fields.clone();
+    missing_mode.remove("mode");
+    assert!(scan.build_request(&missing_mode).is_err());
+    let mut escaped = fields.clone();
+    escaped.insert("paths".to_owned(), json!(["../escape"]));
+    assert!(scan.build_request(&escaped).is_err());
+
+    let capabilities =
+        action_catalog::find("contract.capabilities").expect("contract.capabilities");
+    assert_eq!(capabilities.group, action_catalog::ActionGroup::Contracts);
+    assert_eq!(
+        capabilities.binding,
+        ActionBinding::Route {
+            method: "POST",
+            path: "/api/contracts/capabilities",
+        }
+    );
+    assert_eq!(capabilities.endpoint.path, "/api/contracts/capabilities");
+    assert_eq!(
+        capabilities.fields,
+        Vec::<coding::action_catalog::FieldDescriptor>::new()
+    );
+    let built = capabilities
+        .build_request(&Map::new())
+        .expect("builds capabilities request");
+    assert_eq!(built.method, "POST");
+    assert_eq!(built.path, "/api/contracts/capabilities");
+    assert_eq!(built.body, Value::Object(Map::new()));
+}
+
 #[tokio::test]
 async fn runner_executes_contract_in_process_and_returns_report_json() {
     let dir = std::env::temp_dir().join(format!(

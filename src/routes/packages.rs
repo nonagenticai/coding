@@ -320,6 +320,29 @@ pub struct SystemGenerateRequest {
     pub dependencies: Option<Vec<String>>,
 }
 
+/// Request a deterministic shell install script for system packages.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SystemScriptRequest {
+    /// Workspace id; required when `packages` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Optional revision pin for workspace detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+    /// Explicit package names in the target manager's naming; when present, workspace
+    /// detection is not performed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packages: Option<Vec<String>>,
+    /// Target package manager (`apt-get`, `apk`, `dnf`, `yum`, `brew`, `pacman`, `zypper`);
+    /// `apt` is accepted as an alias for `apt-get`. Defaults to `apt-get`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
+    /// Script format; only `shell` is supported. Defaults to `shell`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
 /// Empty body for the known-table route.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -393,6 +416,32 @@ pub struct CiSnippetResponse {
     pub github_actions_step: String,
     /// Sorted apt packages included.
     pub packages: Vec<String>,
+    /// Reasons for degraded/unavailable results.
+    pub reasons: Vec<String>,
+    /// Detections backing the package list.
+    pub detections: Vec<DetectedSystemDependency>,
+    /// Files scanned.
+    pub scanned_files: u32,
+    /// What this script does and does not prove.
+    pub note: String,
+}
+
+/// Shell install script response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SystemScriptResponse {
+    /// `generated`, `degraded`, `no_known_matches` or `unavailable`.
+    pub state: String,
+    /// Canonical package manager used (`apt-get`, `apk`, `dnf`, `yum`, `brew`, `pacman`,
+    /// `zypper`).
+    pub package_manager: String,
+    /// Script format (`shell`).
+    pub format: String,
+    /// Deterministic bash install script (empty when unavailable/no matches).
+    pub script_content: String,
+    /// Sorted, deduplicated packages included.
+    pub packages: Vec<String>,
+    /// Number of packages included.
+    pub dependencies_count: u32,
     /// Reasons for degraded/unavailable results.
     pub reasons: Vec<String>,
     /// Detections backing the package list.
@@ -766,6 +815,36 @@ pub async fn system_ci(
     ))
 }
 
+/// Generate a deterministic shell install script for system packages.
+///
+/// # Errors
+///
+/// Unsupported manager/format or unsafe package names (400), missing workspace (400/404),
+/// revision conflict (409) and database errors.
+#[utoipa::path(
+    post,
+    path = "/api/packages/system/script",
+    tag = "packages",
+    params(TenantHeader),
+    request_body = SystemScriptRequest,
+    responses(
+        (status = 200, description = "Shell install script result", body = SystemScriptResponse),
+        (status = 400, description = "Invalid request, unsupported manager/format or unsafe package names"),
+        (status = 404, description = "Workspace not found"),
+        (status = 409, description = "Revision conflict")
+    )
+)]
+pub async fn system_script(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<SystemScriptRequest>, JsonRejection>,
+) -> Result<Json<SystemScriptResponse>, AppError> {
+    let req = parse_body(payload)?;
+    Ok(Json(
+        engine::runtime::system_script(&state, tenant.as_str(), &req).await?,
+    ))
+}
+
 /// Package routes.
 #[must_use]
 pub fn router() -> utoipa_axum::router::OpenApiRouter<AppState> {
@@ -782,4 +861,5 @@ pub fn router() -> utoipa_axum::router::OpenApiRouter<AppState> {
         .routes(utoipa_axum::routes!(system_detect))
         .routes(utoipa_axum::routes!(system_dockerfile))
         .routes(utoipa_axum::routes!(system_ci))
+        .routes(utoipa_axum::routes!(system_script))
 }

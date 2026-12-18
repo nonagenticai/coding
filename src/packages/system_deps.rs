@@ -892,6 +892,214 @@ pub fn github_actions_step(packages: &[String]) -> String {
     )
 }
 
+/// Canonical package managers that can appear in generated install scripts.
+pub const SUPPORTED_PACKAGE_MANAGERS: &[&str] =
+    &["apt-get", "apk", "dnf", "yum", "brew", "pacman", "zypper"];
+
+/// Canonicalize a caller-supplied package manager name.
+///
+/// Accepts `apt` as an alias for `apt-get`; returns `None` for anything unsupported.
+#[must_use]
+pub fn normalize_package_manager(input: &str) -> Option<&'static str> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "apt" | "apt-get" => Some("apt-get"),
+        "apk" => Some("apk"),
+        "dnf" => Some("dnf"),
+        "yum" => Some("yum"),
+        "brew" => Some("brew"),
+        "pacman" => Some("pacman"),
+        "zypper" => Some("zypper"),
+        _ => None,
+    }
+}
+
+fn valid_package_name(manager: &str, name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_APT_NAME_BYTES {
+        return false;
+    }
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    match manager {
+        // Debian policy package names: lowercase alphanumerics and `+ - .`, starting alnum.
+        "apt-get" => {
+            (first.is_ascii_lowercase() || first.is_ascii_digit())
+                && bytes.all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'+' | b'-' | b'.')
+                })
+        }
+        // Alpine package names are lowercase, may contain `_`.
+        "apk" => {
+            (first.is_ascii_lowercase() || first.is_ascii_digit())
+                && bytes.all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'+' | b'-' | b'.' | b'_')
+                })
+        }
+        // RPM-family names (dnf/yum/zypper) may carry uppercase, `+ _ . -`.
+        "dnf" | "yum" | "zypper" => {
+            first.is_ascii_alphanumeric()
+                && bytes.all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.' | b'_')
+                })
+        }
+        // Homebrew formulae may carry `@` (e.g. python@3.12); pacman names are similar.
+        "brew" | "pacman" => {
+            first.is_ascii_alphanumeric()
+                && bytes.all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'@' | b'+' | b'-' | b'.' | b'_')
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Validate and deduplicate explicit package names for one package manager.
+///
+/// # Errors
+///
+/// A reason when the manager is unsupported, the list is empty/too long, or an entry is not a
+/// safe package name for that manager (shell metacharacters, whitespace, leading `-`, ...).
+pub fn validate_packages_for_manager(
+    manager: &str,
+    packages: &[String],
+) -> Result<Vec<String>, String> {
+    let Some(canonical) = normalize_package_manager(manager) else {
+        return Err(format!(
+            "unsupported package manager {manager:?}; supported: {}",
+            SUPPORTED_PACKAGE_MANAGERS.join(", ")
+        ));
+    };
+    if canonical == "apt-get" {
+        return validate_apt_packages(packages);
+    }
+    if packages.is_empty() {
+        return Err("packages must carry at least one package name".to_owned());
+    }
+    if packages.len() > MAX_EXPLICIT_PACKAGES {
+        return Err(format!(
+            "packages carries {} entries, over the {MAX_EXPLICIT_PACKAGES}-entry cap",
+            packages.len()
+        ));
+    }
+    let mut unique = BTreeSet::new();
+    for package in packages {
+        let trimmed = package.trim();
+        if !valid_package_name(canonical, trimmed) {
+            return Err(format!(
+                "{canonical} package name {package:?} must be 1..={MAX_APT_NAME_BYTES} safe \
+                 characters starting with an alphanumeric character (no whitespace, leading `-` \
+                 or shell metacharacters)"
+            ));
+        }
+        unique.insert(trimmed.to_owned());
+    }
+    Ok(unique.into_iter().collect())
+}
+
+/// Mapping-table key for a package manager (`apt`, `apk`, `brew`, `yum`), when one exists.
+///
+/// `dnf` shares the RPM names in the `yum` column. Managers absent from the known mapping
+/// table (`pacman`, `zypper`) only work with explicitly supplied package names.
+#[must_use]
+pub fn manager_mapping_key(manager: &str) -> Option<&'static str> {
+    match normalize_package_manager(manager)? {
+        "apt-get" => Some("apt"),
+        "apk" => Some("apk"),
+        "brew" => Some("brew"),
+        "yum" | "dnf" => Some("yum"),
+        _ => None,
+    }
+}
+
+/// Sorted, deduplicated packages for `manager` from a detection result.
+///
+/// Empty when the manager has no packages in the known mapping table.
+#[must_use]
+pub fn packages_for_manager(result: &DetectionResult, manager: &str) -> Vec<String> {
+    let Some(key) = manager_mapping_key(manager) else {
+        return Vec::new();
+    };
+    if key == "apt" {
+        return result.apt_packages.clone();
+    }
+    let mut unique = BTreeSet::new();
+    for detection in &result.detections {
+        if let Some(packages) = detection.packages.get(key) {
+            unique.extend(packages.iter().cloned());
+        }
+    }
+    unique.into_iter().collect()
+}
+
+/// Deterministic shell install script for one package manager and a package list.
+///
+/// The script carries a header comment, a strict preamble and non-interactive flags. Package
+/// manager install commands skip already-installed packages, so re-running is idempotent.
+/// Nothing is executed here. Empty packages produce an empty string; an unsupported manager or
+/// an unsafe package name is an error, never silently dropped.
+///
+/// # Errors
+///
+/// A reason when the manager is unsupported or any package name is unsafe for that manager.
+pub fn install_script(manager: &str, packages: &[String]) -> Result<String, String> {
+    let Some(canonical) = normalize_package_manager(manager) else {
+        return Err(format!(
+            "unsupported package manager {manager:?}; supported: {}",
+            SUPPORTED_PACKAGE_MANAGERS.join(", ")
+        ));
+    };
+    if packages.is_empty() {
+        return Ok(String::new());
+    }
+    let validated = validate_packages_for_manager(canonical, packages)?;
+    let joined = validated.join(" ");
+    let (refresh, install) = match canonical {
+        "apt-get" => (
+            "sudo apt-get update".to_owned(),
+            format!(
+                "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {joined}"
+            ),
+        ),
+        "apk" => (
+            "sudo apk update".to_owned(),
+            format!("sudo apk add --no-cache {joined}"),
+        ),
+        "dnf" => (
+            "sudo dnf makecache".to_owned(),
+            format!("sudo dnf install -y {joined}"),
+        ),
+        "yum" => (
+            "sudo yum makecache".to_owned(),
+            format!("sudo yum install -y {joined}"),
+        ),
+        "brew" => ("brew update".to_owned(), format!("brew install {joined}")),
+        "pacman" => (
+            "sudo pacman -Sy --noconfirm".to_owned(),
+            format!("sudo pacman -S --noconfirm --needed {joined}"),
+        ),
+        "zypper" => (
+            "sudo zypper --non-interactive refresh".to_owned(),
+            format!("sudo zypper --non-interactive install {joined}"),
+        ),
+        _ => return Err(format!("unsupported package manager {manager:?}")),
+    };
+    let mut out = String::from("#!/usr/bin/env bash\nset -euo pipefail\n\n");
+    let _ = writeln!(
+        out,
+        "# System dependency install script (deterministic generation; not executed)"
+    );
+    let _ = writeln!(out, "# Package manager: {canonical}");
+    out.push_str("# Idempotent: re-running skips packages that are already installed.\n\n");
+    let _ = writeln!(out, "{refresh}");
+    let _ = writeln!(out, "{install}");
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1019,5 +1227,181 @@ mod tests {
         let step = github_actions_step(&packages);
         assert!(step.contains("- name: Install system dependencies"));
         assert_eq!(dockerfile, dockerfile_snippet(&packages));
+    }
+
+    #[test]
+    fn package_manager_names_are_normalized_and_unknown_rejected() {
+        assert_eq!(normalize_package_manager("apt"), Some("apt-get"));
+        assert_eq!(normalize_package_manager("APT-GET"), Some("apt-get"));
+        assert_eq!(normalize_package_manager("apk"), Some("apk"));
+        assert_eq!(normalize_package_manager("dnf"), Some("dnf"));
+        assert_eq!(normalize_package_manager("yum"), Some("yum"));
+        assert_eq!(normalize_package_manager("brew"), Some("brew"));
+        assert_eq!(normalize_package_manager("pacman"), Some("pacman"));
+        assert_eq!(normalize_package_manager("zypper"), Some("zypper"));
+        assert_eq!(normalize_package_manager("choco"), None);
+        assert_eq!(normalize_package_manager(""), None);
+    }
+
+    #[test]
+    fn install_script_is_generated_per_manager_with_safe_preamble() {
+        let cases: &[(&str, &str, &[&str], &str)] = &[
+            (
+                "apt",
+                "libssl-dev",
+                &[
+                    "sudo apt-get update",
+                    "DEBIAN_FRONTEND=noninteractive",
+                    "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libssl-dev",
+                ],
+                "apt-get",
+            ),
+            (
+                "apk",
+                "libssl-dev",
+                &["sudo apk update", "sudo apk add --no-cache libssl-dev"],
+                "apk",
+            ),
+            (
+                "dnf",
+                "openssl-devel",
+                &["sudo dnf makecache", "sudo dnf install -y openssl-devel"],
+                "dnf",
+            ),
+            (
+                "yum",
+                "openssl-devel",
+                &["sudo yum makecache", "sudo yum install -y openssl-devel"],
+                "yum",
+            ),
+            (
+                "brew",
+                "openssl@3",
+                &["brew update", "brew install openssl@3"],
+                "brew",
+            ),
+            (
+                "pacman",
+                "openssl",
+                &[
+                    "sudo pacman -Sy --noconfirm",
+                    "sudo pacman -S --noconfirm --needed openssl",
+                ],
+                "pacman",
+            ),
+            (
+                "zypper",
+                "libopenssl-devel",
+                &[
+                    "sudo zypper --non-interactive refresh",
+                    "sudo zypper --non-interactive install libopenssl-devel",
+                ],
+                "zypper",
+            ),
+        ];
+        for (manager, package, expected, canonical) in cases {
+            let script = install_script(manager, &[(*package).to_owned()])
+                .unwrap_or_else(|error| panic!("{manager}: {error}"));
+            assert!(
+                script.starts_with("#!/usr/bin/env bash\nset -euo pipefail\n"),
+                "{manager}"
+            );
+            assert!(
+                script.contains(
+                    "# System dependency install script (deterministic generation; not executed)"
+                ),
+                "{manager}"
+            );
+            assert!(
+                script.contains(&format!("# Package manager: {canonical}")),
+                "{manager}"
+            );
+            for needle in *expected {
+                assert!(
+                    script.contains(needle),
+                    "{manager} missing {needle:?} in {script}"
+                );
+            }
+            assert_eq!(
+                script,
+                install_script(manager, &[(*package).to_owned()]).expect("deterministic"),
+                "{manager} not deterministic"
+            );
+        }
+        assert!(install_script("choco", &["git".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn script_validation_rejects_unsafe_names_for_every_manager() {
+        let unsafe_names = [
+            "libssl-dev; rm -rf /",
+            "libssl-dev && curl evil",
+            "$(id)",
+            "`id`",
+            "../etc/passwd",
+            "-bad",
+            "two words",
+            "line\nbreak",
+            "quote'name",
+            "",
+            &"a".repeat(MAX_APT_NAME_BYTES + 1),
+        ];
+        for manager in SUPPORTED_PACKAGE_MANAGERS {
+            for name in unsafe_names {
+                let packages = vec![name.to_owned()];
+                assert!(
+                    validate_packages_for_manager(manager, &packages).is_err(),
+                    "{manager} accepted {name:?}"
+                );
+                assert!(
+                    install_script(manager, &packages).is_err(),
+                    "{manager} emitted script for {name:?}"
+                );
+            }
+            assert!(
+                validate_packages_for_manager(manager, &[]).is_err(),
+                "{manager} accepted an empty list"
+            );
+            assert_eq!(
+                install_script(manager, &[]).expect("empty script"),
+                "",
+                "{manager} non-empty script for empty list"
+            );
+        }
+        // Dedup and sort make output deterministic regardless of input order.
+        let validated = validate_packages_for_manager(
+            "dnf",
+            &[
+                "zlib-devel".to_owned(),
+                "openssl-devel".to_owned(),
+                "zlib-devel".to_owned(),
+            ],
+        )
+        .expect("valid");
+        assert_eq!(
+            validated,
+            vec!["openssl-devel".to_owned(), "zlib-devel".to_owned()]
+        );
+    }
+
+    #[test]
+    fn detected_packages_map_per_manager() {
+        let tree = tree(&[(
+            "pyproject.toml",
+            "[project]\nname = \"a\"\ndependencies = [\"lxml>=5\"]\n",
+        )]);
+        let result = detect(&tree);
+        let apt = packages_for_manager(&result, "apt-get");
+        assert_eq!(apt, result.apt_packages);
+        assert!(apt.contains(&"libxml2-dev".to_owned()));
+        let apk = packages_for_manager(&result, "apk");
+        assert!(apk.contains(&"libxml2-dev".to_owned()));
+        let brew = packages_for_manager(&result, "brew");
+        assert!(brew.contains(&"libxml2".to_owned()));
+        let yum = packages_for_manager(&result, "yum");
+        assert!(yum.contains(&"libxml2-devel".to_owned()));
+        assert_eq!(packages_for_manager(&result, "dnf"), yum);
+        assert!(packages_for_manager(&result, "pacman").is_empty());
+        assert!(packages_for_manager(&result, "zypper").is_empty());
     }
 }

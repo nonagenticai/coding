@@ -58,6 +58,8 @@ struct ReadBody {
     start_line: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     end_line: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -68,6 +70,8 @@ struct BlobBody {
     offset: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -211,6 +215,16 @@ fn expected_revision() -> FieldDescriptor {
         "expected_revision",
         "Expected revision",
         "Refuse a stale workspace with revision_conflict when the current revision differs.",
+        0,
+        i64::MAX,
+    )
+}
+
+fn historical_revision_field() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "revision",
+        "Revision",
+        "Historical revision number to read instead of the current tree; omit for the current tree",
         0,
         i64::MAX,
     )
@@ -399,6 +413,7 @@ fn build_read(values: &Map<String, Value>) -> Result<ActionRequest, ActionError>
         paths: build::string_list(values, "paths"),
         start_line: build::u64_field(values, "start_line")?,
         end_line: build::u64_field(values, "end_line")?,
+        revision: build::i64_field(values, "revision")?,
     };
     finish(WorkspaceAction::Read, &request)
 }
@@ -409,6 +424,7 @@ fn build_blob(values: &Map<String, Value>) -> Result<ActionRequest, ActionError>
         path: build::required_string(values, "path")?,
         offset: build::u64_field(values, "offset")?,
         length: build::u64_field(values, "length")?,
+        revision: build::i64_field(values, "revision")?,
     };
     finish(WorkspaceAction::Blob, &request)
 }
@@ -885,6 +901,7 @@ pub fn entries() -> Vec<ActionEntry> {
                     1,
                     i64::MAX,
                 ),
+                historical_revision_field(),
             ],
             build_read,
         ),
@@ -914,6 +931,7 @@ pub fn entries() -> Vec<ActionEntry> {
                     1,
                     8 * 1024 * 1024,
                 ),
+                historical_revision_field(),
             ],
             build_blob,
         ),
@@ -1565,5 +1583,77 @@ mod tests {
             .expect("build");
         let parsed: ApplyRequest = serde_json::from_value(built.body).expect("apply body");
         assert_eq!(parsed.ops.len(), 7);
+    }
+
+    #[test]
+    fn read_and_blob_catalog_expose_optional_historical_revision() {
+        for id in ["workspace.read", "workspace.blob"] {
+            let entry = crate::action_catalog::find(id).expect("entry");
+            let field = entry
+                .fields
+                .iter()
+                .find(|field| field.name == "revision")
+                .unwrap_or_else(|| panic!("{id} must declare revision"));
+            assert_eq!(field.kind, FieldKind::Integer, "{id}");
+            assert!(!field.required, "{id}");
+            assert_eq!(field.title, "Revision", "{id}");
+            assert_eq!(
+                field.description,
+                "Historical revision number to read instead of the current tree; omit for the current tree",
+                "{id}"
+            );
+            let limits = field.limits.as_ref().expect("integer limits");
+            assert_eq!(limits.min, Some(0), "{id}");
+        }
+
+        let read = crate::action_catalog::find("workspace.read").expect("entry");
+        let built = read
+            .build_request(
+                &json!({"id": "ws-1", "path": "a.txt", "revision": 7})
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            )
+            .expect("build");
+        assert_eq!(built.body["revision"], json!(7));
+        let built = read
+            .build_request(
+                &json!({"id": "ws-1", "path": "a.txt"})
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            )
+            .expect("build");
+        assert!(built.body.get("revision").is_none());
+
+        let blob = crate::action_catalog::find("workspace.blob").expect("entry");
+        let built = blob
+            .build_request(
+                &json!({"id": "ws-1", "path": "a.bin", "revision": 3})
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            )
+            .expect("build");
+        assert_eq!(built.body["revision"], json!(3));
+        let built = blob
+            .build_request(
+                &json!({"id": "ws-1", "path": "a.bin"})
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            )
+            .expect("build");
+        assert!(built.body.get("revision").is_none());
+
+        let err = blob
+            .build_request(
+                &json!({"id": "ws-1", "path": "a.bin", "revision": -1})
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            )
+            .expect_err("negative revision must be refused");
+        assert!(err.message.starts_with("revision:"), "{err}");
     }
 }

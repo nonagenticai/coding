@@ -885,3 +885,282 @@ async fn system_dependency_endpoints_generate_deterministic_text() {
 
     db.finish().await;
 }
+
+#[tokio::test]
+async fn system_script_generates_install_scripts_per_manager_with_honest_errors() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, _) = create_workspace(
+        &db.pool,
+        TENANT,
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"demo\"\ndependencies = [\"lxml>=5\"]\n",
+            ),
+            (
+                "native/main.c",
+                "#include <openssl/ssl.h>\nint main(void){return 0;}\n",
+            ),
+        ],
+    )
+    .await;
+
+    // Default manager is apt-get and detection drives the package list.
+    let detected = post_json(
+        &state,
+        TENANT,
+        "/api/packages/system/script",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(detected.status(), StatusCode::OK);
+    let detected_body = body_json(detected).await;
+    assert_eq!(detected_body["state"], "generated");
+    assert_eq!(detected_body["package_manager"], "apt-get");
+    assert_eq!(detected_body["format"], "shell");
+    let script = detected_body["script_content"].as_str().unwrap();
+    assert!(
+        script.starts_with("#!/usr/bin/env bash\nset -euo pipefail\n"),
+        "{script}"
+    );
+    assert!(
+        script.contains(
+            "# System dependency install script (deterministic generation; not executed)"
+        ),
+        "{script}"
+    );
+    assert!(script.contains("sudo apt-get update"), "{script}");
+    assert!(
+        script
+            .contains("DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends"),
+        "{script}"
+    );
+    assert!(script.contains("libssl-dev"), "{script}");
+    assert!(script.contains("libxml2-dev"), "{script}");
+    let packages = detected_body["packages"].as_array().unwrap();
+    assert!(!packages.is_empty());
+    assert_eq!(
+        detected_body["dependencies_count"].as_u64().unwrap(),
+        u64::try_from(packages.len()).unwrap()
+    );
+
+    // Explicit list with manager apk: sorted, deduped, no workspace needed.
+    let explicit = post_json(
+        &state,
+        TENANT,
+        "/api/packages/system/script",
+        json!({
+            "packages": ["zlib-dev", "libssl-dev", "zlib-dev"],
+            "manager": "apk",
+            "format": "shell"
+        }),
+    )
+    .await;
+    assert_eq!(explicit.status(), StatusCode::OK);
+    let explicit_body = body_json(explicit).await;
+    assert_eq!(explicit_body["state"], "generated");
+    assert_eq!(explicit_body["package_manager"], "apk");
+    assert_eq!(explicit_body["packages"], json!(["libssl-dev", "zlib-dev"]));
+    assert_eq!(explicit_body["dependencies_count"], 2);
+    assert!(explicit_body["detections"].as_array().unwrap().is_empty());
+    let apk_script = explicit_body["script_content"].as_str().unwrap();
+    assert!(apk_script.contains("sudo apk update"), "{apk_script}");
+    assert!(
+        apk_script.contains("sudo apk add --no-cache libssl-dev zlib-dev"),
+        "{apk_script}"
+    );
+
+    // Brew accepts formula names with `@`; pacman detection is honestly unavailable.
+    let brew = post_json(
+        &state,
+        TENANT,
+        "/api/packages/system/script",
+        json!({"packages": ["openssl@3"], "manager": "brew"}),
+    )
+    .await;
+    assert_eq!(brew.status(), StatusCode::OK);
+    let brew_body = body_json(brew).await;
+    assert_eq!(brew_body["package_manager"], "brew");
+    assert!(
+        brew_body["script_content"]
+            .as_str()
+            .unwrap()
+            .contains("brew install openssl@3")
+    );
+    let dnf = post_json(
+        &state,
+        TENANT,
+        "/api/packages/system/script",
+        json!({"workspace_id": workspace_id, "manager": "dnf"}),
+    )
+    .await;
+    assert_eq!(dnf.status(), StatusCode::OK);
+    let dnf_body = body_json(dnf).await;
+    assert_eq!(dnf_body["state"], "generated");
+    assert_eq!(dnf_body["package_manager"], "dnf");
+    assert!(
+        dnf_body["script_content"]
+            .as_str()
+            .unwrap()
+            .contains("sudo dnf install -y")
+    );
+    assert!(
+        dnf_body["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|pkg| pkg == "openssl-devel")
+    );
+    let pacman = post_json(
+        &state,
+        TENANT,
+        "/api/packages/system/script",
+        json!({"workspace_id": workspace_id, "manager": "pacman"}),
+    )
+    .await;
+    assert_eq!(pacman.status(), StatusCode::OK);
+    let pacman_body = body_json(pacman).await;
+    assert_eq!(pacman_body["state"], "unavailable");
+    assert_eq!(pacman_body["script_content"], "");
+    assert_eq!(pacman_body["dependencies_count"], 0);
+    assert!(
+        pacman_body["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason.as_str().unwrap().contains("pacman"))
+    );
+    let pacman_explicit = post_json(
+        &state,
+        TENANT,
+        "/api/packages/system/script",
+        json!({"packages": ["openssl"], "manager": "pacman"}),
+    )
+    .await;
+    assert_eq!(pacman_explicit.status(), StatusCode::OK);
+    assert!(
+        body_json(pacman_explicit).await["script_content"]
+            .as_str()
+            .unwrap()
+            .contains("sudo pacman -S --noconfirm --needed openssl")
+    );
+
+    // Unsafe names, unsupported manager/format and empty lists are honest 400s.
+    let unsafe_name = post_json(
+        &state,
+        TENANT,
+        "/api/packages/system/script",
+        json!({"packages": ["libssl-dev; rm -rf /"], "manager": "apk"}),
+    )
+    .await;
+    assert_eq!(unsafe_name.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(unsafe_name).await["error"]["code"],
+        "invalid_packages"
+    );
+    let option_injection = post_json(
+        &state,
+        TENANT,
+        "/api/packages/system/script",
+        json!({"packages": ["-oDebug"], "manager": "brew"}),
+    )
+    .await;
+    assert_eq!(option_injection.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(option_injection).await["error"]["code"],
+        "invalid_packages"
+    );
+    let bad_manager = post_json(
+        &state,
+        TENANT,
+        "/api/packages/system/script",
+        json!({"packages": ["git"], "manager": "choco"}),
+    )
+    .await;
+    assert_eq!(bad_manager.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(bad_manager).await["error"]["code"],
+        "unsupported_manager"
+    );
+    let bad_format = post_json(
+        &state,
+        TENANT,
+        "/api/packages/system/script",
+        json!({"packages": ["git"], "format": "powershell"}),
+    )
+    .await;
+    assert_eq!(bad_format.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(bad_format).await["error"]["code"],
+        "unsupported_format"
+    );
+    let empty_explicit = post_json(
+        &state,
+        TENANT,
+        "/api/packages/system/script",
+        json!({"packages": []}),
+    )
+    .await;
+    assert_eq!(empty_explicit.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(empty_explicit).await["error"]["code"],
+        "invalid_packages"
+    );
+    let missing = post_json(&state, TENANT, "/api/packages/system/script", json!({})).await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(missing).await["error"]["code"],
+        "workspace_required"
+    );
+
+    // Empty workspace: unavailable, never a clean/empty success script.
+    let (empty_id, _) = create_workspace(&db.pool, TENANT, &[]).await;
+    let empty_workspace = post_json(
+        &state,
+        TENANT,
+        "/api/packages/system/script",
+        json!({"workspace_id": empty_id}),
+    )
+    .await;
+    assert_eq!(empty_workspace.status(), StatusCode::OK);
+    let empty_body = body_json(empty_workspace).await;
+    assert_eq!(empty_body["state"], "unavailable");
+    assert_eq!(empty_body["script_content"], "");
+    assert!(!empty_body["reasons"].as_array().unwrap().is_empty());
+
+    // Tenant scoping: another tenant cannot detect packages from this workspace.
+    let foreign = post_json(
+        &state,
+        OTHER_TENANT,
+        "/api/packages/system/script",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+
+    // The action catalog entry is served.
+    let actions = app(state.clone())
+        .oneshot(
+            Request::get("/api/actions")
+                .header("x-tenant-id", TENANT)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(actions.status(), StatusCode::OK);
+    let actions_body = body_json(actions).await;
+    let script_entry = actions_body["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "packages.system_script")
+        .expect("packages.system_script catalog entry");
+    assert_eq!(
+        script_entry["endpoint"]["path"],
+        "/api/packages/system/script"
+    );
+
+    db.finish().await;
+}

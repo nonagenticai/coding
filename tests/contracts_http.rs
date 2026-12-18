@@ -31,7 +31,7 @@ use coding::{AppState, db};
 
 mod support;
 
-use support::{StubInner, sandbox_for, stub};
+use support::{StubInner, sandbox_for, sandbox_with, stub};
 
 const TENANT: &str = "contract-http-test";
 const CLIENT: &str = include_str!("fixtures/contracts/backend/client.py");
@@ -362,4 +362,311 @@ async fn a_contract_job_result_exposes_the_typed_contracts_report_over_http() {
     );
 
     db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/contracts/scan and POST /api/contracts/capabilities
+// ─────────────────────────────────────────────────────────────────────────────
+
+async fn post_without_tenant(state: &AppState, path: &str, body: Value) -> StatusCode {
+    coding::app(state.clone())
+        .oneshot(
+            Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request"),
+        )
+        .await
+        .expect("route")
+        .status()
+}
+
+fn scan_request(mode: &str, paths: &[&str]) -> Value {
+    json!({
+        "source": inline_source_value(),
+        "mode": mode,
+        "paths": paths,
+        "timeout_seconds": 120,
+    })
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // reason: one test walks the full route contract: success, replay, workspace, errors, tenant.
+async fn contract_scan_route_submits_a_contract_job_through_the_job_store() {
+    let db = TestDb::new().await;
+    let state = app_state(&db.pool);
+
+    // 1. Inline source: accepted as a queued contract job.
+    let mut body = scan_request("graphql", &["backend"]);
+    body["idempotency_key"] = json!("contract-scan-one");
+    let (status, created) = post_json(&state, "/api/contracts/scan", body.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let job_id = created["id"].as_str().expect("job id").to_owned();
+    assert_eq!(created["kind"], "contract");
+    assert_eq!(created["status"], "queued");
+
+    // The stored input is the closed contract job input the runner expects.
+    let input: Value = sqlx::query_scalar("SELECT input FROM jobs WHERE id = $1::uuid")
+        .bind(&job_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("read stored input");
+    assert_eq!(input["contract"]["mode"], "graphql");
+    assert_eq!(input["contract"]["paths"], json!(["backend"]));
+    assert_eq!(input["source"]["kind"], "inline");
+    assert!(
+        input.get("correlation").is_none(),
+        "input must stay the closed JobInput shape: {input}"
+    );
+
+    // Replay with the same idempotency key returns the original job.
+    let (status, replay) = post_json(&state, "/api/contracts/scan", body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["id"], job_id);
+
+    // 2. A workspace source is checked for tenant ownership and stored.
+    let mut tree = coding::workspace::Tree::new();
+    tree.insert(
+        "backend/routes.py".to_owned(),
+        coding::workspace::TreeFile::regular(ROUTES.as_bytes().to_vec(), false),
+    );
+    let workspace = coding::workspace_store::create(
+        &db.pool,
+        TENANT,
+        None,
+        coding::workspace_store::NewWorkspaceBase {
+            kind: "empty",
+            repo: None,
+            git_ref: None,
+            commit: None,
+        },
+        &tree,
+    )
+    .await
+    .expect("create workspace");
+    let (status, workspace_job) = post_json(
+        &state,
+        "/api/contracts/scan",
+        json!({
+            "source": {"kind": "workspace", "id": workspace.id},
+            "mode": "dead_surface",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{workspace_job}");
+    let workspace_job_id = workspace_job["id"].as_str().expect("job id");
+    let workspace_input: Value = sqlx::query_scalar("SELECT input FROM jobs WHERE id = $1::uuid")
+        .bind(workspace_job_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("read stored workspace input");
+    assert_eq!(workspace_input["source"]["kind"], "workspace");
+    assert_eq!(
+        workspace_input["source"]["id"],
+        Value::String(workspace.id.clone())
+    );
+    assert_eq!(workspace_input["contract"]["mode"], "dead_surface");
+
+    // 3. A missing or foreign workspace is 404 workspace_not_found before a row exists.
+    let (status, error) = post_json(
+        &state,
+        "/api/contracts/scan",
+        json!({
+            "source": {"kind": "workspace", "id": "00000000-0000-0000-0000-000000000000"},
+            "mode": "check",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    assert_eq!(error["error"]["code"], "workspace_not_found");
+
+    // 4. Invalid contract specs, modes and missing sources are 400 invalid_job_input.
+    let (status, error) = post_json(
+        &state,
+        "/api/contracts/scan",
+        scan_request("check", &["../escape"]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["code"], "invalid_job_input");
+
+    let (status, error) = post_json(&state, "/api/contracts/scan", json!({"mode": "check"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["code"], "invalid_job_input");
+
+    let (status, error) = post_json(
+        &state,
+        "/api/contracts/scan",
+        json!({"source": inline_source_value(), "mode": "nope"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["code"], "invalid_job_input");
+
+    let (status, error) = post_json(
+        &state,
+        "/api/contracts/scan",
+        json!({"source": inline_source_value(), "mode": "check", "timeout_seconds": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(
+        error["error"]["code"], "invalid_request",
+        "timeout bounds use the shared POST /api/jobs validation"
+    );
+
+    // 5. The route is tenant-scoped: no header is 401.
+    assert_eq!(
+        post_without_tenant(
+            &state,
+            "/api/contracts/scan",
+            json!({"source": inline_source_value(), "mode": "check"}),
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn contract_capabilities_route_and_capabilities_document_expose_modes_and_schema() {
+    let db = TestDb::new().await;
+    let state = app_state(&db.pool);
+
+    let (status, body) = post_json(&state, "/api/contracts/capabilities", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let modes: Vec<&str> = body["modes"]
+        .as_array()
+        .expect("modes array")
+        .iter()
+        .map(|mode| mode["name"].as_str().expect("mode name"))
+        .collect();
+    assert_eq!(modes, vec!["check", "dead_surface", "flow", "graphql"]);
+    assert_eq!(body["output_schema"], "coding.contracts/1");
+    for mode in body["modes"].as_array().expect("modes array") {
+        assert_eq!(mode["output_schema"], "coding.contracts/1");
+        assert!(
+            mode["description"]
+                .as_str()
+                .is_some_and(|description| !description.is_empty())
+        );
+    }
+    let input = &body["input"];
+    assert_eq!(input["requires_source"], true);
+    assert_eq!(
+        input["source_kinds"],
+        json!(["inline", "upload", "workspace", "git"])
+    );
+    assert_eq!(input["mode_required"], true);
+    assert_eq!(input["paths_max"], 100);
+    assert_eq!(input["path_max_bytes"], 512);
+    assert_eq!(input["default_timeout_seconds"], 900);
+    assert_eq!(input["max_timeout_seconds"], 86_400);
+    assert_eq!(input["idempotency_key"], true);
+
+    // Typed body: an unknown field is 400, and the tenant header is required.
+    let (status, error) =
+        post_json(&state, "/api/contracts/capabilities", json!({"nope": true})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert_eq!(
+        post_without_tenant(&state, "/api/contracts/capabilities", json!({})).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // GET /api/capabilities carries the same modes additively on the existing document.
+    let (status, caps) = get_json(&state, "/api/capabilities").await;
+    assert_eq!(status, StatusCode::OK, "{caps}");
+    let capability_modes: Vec<&str> = caps["contract_modes"]
+        .as_array()
+        .expect("contract_modes array")
+        .iter()
+        .map(|mode| mode["name"].as_str().expect("mode name"))
+        .collect();
+    assert_eq!(
+        capability_modes,
+        vec!["check", "dead_surface", "flow", "graphql"]
+    );
+    assert!(
+        caps["contract_modes"]
+            .as_array()
+            .expect("contract_modes array")
+            .iter()
+            .all(|mode| mode["output_schema"] == "coding.contracts/1")
+    );
+    assert_eq!(caps["runner_capabilities"]["contract"], true);
+    assert!(
+        caps["schemas"]
+            .as_array()
+            .is_some_and(|schemas| schemas.contains(&json!("coding.contracts/1")))
+    );
+    let contract_kind = caps["job_kinds"]
+        .as_array()
+        .expect("job kinds")
+        .iter()
+        .find(|kind| kind["name"] == "contract")
+        .expect("contract job kind");
+    assert_eq!(contract_kind["execution"], "pod");
+    assert_eq!(contract_kind["requires_source"], true);
+
+    // Both routes and their schemas are in the OpenAPI document.
+    let spec = serde_json::to_value(coding::openapi()).unwrap();
+    assert!(
+        spec["paths"]["/api/contracts/scan"]["post"].is_object(),
+        "POST /api/contracts/scan must be in OpenAPI"
+    );
+    assert!(
+        spec["paths"]["/api/contracts/capabilities"]["post"].is_object(),
+        "POST /api/contracts/capabilities must be in OpenAPI"
+    );
+    assert!(spec["components"]["schemas"]["ContractScanRequest"].is_object());
+    assert!(spec["components"]["schemas"]["ContractCapabilities"].is_object());
+
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn contract_job_is_refused_before_any_pod_when_the_runner_image_lacks_the_contract_kind() {
+    let spec = json!({
+        "input": {
+            "source": {"kind": "git", "url": "https://github.com/fixture/repo"},
+            "contract": {"mode": "check"}
+        }
+    });
+    let refused_stub = stub(StubInner::default());
+    let refused = sandbox_with(&refused_stub, |config| config.contract = false).await;
+    let error = refused
+        .create_run("job-1", "tenant-a", JobKind::Contract, &spec)
+        .await
+        .expect_err("an image without the contract kind must refuse before a Pod");
+    assert!(
+        matches!(error, coding::sandbox::SandboxError::ContractNotEnabled),
+        "unexpected refusal: {error:?}"
+    );
+    assert!(
+        error.to_string().contains(coding::sandbox::CONTRACT_ENV),
+        "the refusal must name the flag: {error}"
+    );
+    assert!(
+        refused_stub
+            .inner
+            .lock()
+            .expect("stub lock")
+            .created
+            .is_empty(),
+        "no Pod may be created before the refusal"
+    );
+
+    // With the flag on (the test default) the same spec creates a Pod.
+    let created_stub = stub(StubInner::default());
+    let sandbox = sandbox_for(&created_stub).await;
+    sandbox
+        .create_run("job-2", "tenant-a", JobKind::Contract, &spec)
+        .await
+        .expect("contract kind with the flag on must create a Pod");
+    assert_eq!(
+        created_stub.inner.lock().expect("stub lock").created.len(),
+        1
+    );
 }

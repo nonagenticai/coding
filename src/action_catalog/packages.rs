@@ -15,11 +15,13 @@ use crate::action_catalog::{
 use crate::routes::packages::{
     Ecosystem, PackageAddRequest, PackageInstallRequest, PackageManager, PackageRemoveRequest,
     PackageReplaceRequest, PackageStatusRequest, PackageUpgradeInRangeRequest,
-    PackageUpgradeMajorRequest, SystemGenerateRequest, SystemKnownRequest,
+    PackageUpgradeMajorRequest, SystemGenerateRequest, SystemKnownRequest, SystemScriptRequest,
 };
 
 const MANAGERS: &[&str] = &["cargo", "uv", "pip", "poetry", "npm", "pnpm", "yarn", "bun"];
 const ECOSYSTEMS: &[&str] = &["rust", "python", "javascript"];
+const SYSTEM_MANAGERS: &[&str] = &["apt-get", "apk", "dnf", "yum", "brew", "pacman", "zypper"];
+const SCRIPT_FORMATS: &[&str] = &["shell"];
 
 const ENDPOINT_STATUS: Endpoint = Endpoint {
     method: "POST",
@@ -68,6 +70,10 @@ const ENDPOINT_SYSTEM_DOCKERFILE: Endpoint = Endpoint {
 const ENDPOINT_SYSTEM_CI: Endpoint = Endpoint {
     method: "POST",
     path: "/api/packages/system/ci",
+};
+const ENDPOINT_SYSTEM_SCRIPT: Endpoint = Endpoint {
+    method: "POST",
+    path: "/api/packages/system/script",
 };
 
 fn to_request<T: Serialize>(endpoint: Endpoint, value: T) -> Result<ActionRequest, ActionError> {
@@ -319,6 +325,23 @@ fn build_system_dockerfile(
 
 fn build_system_ci(values: &serde_json::Map<String, Value>) -> Result<ActionRequest, ActionError> {
     build_system_generate(ENDPOINT_SYSTEM_CI)(values)
+}
+
+fn build_system_script(
+    values: &serde_json::Map<String, Value>,
+) -> Result<ActionRequest, ActionError> {
+    to_request(
+        ENDPOINT_SYSTEM_SCRIPT,
+        SystemScriptRequest {
+            workspace_id: build::string(values, "workspace_id"),
+            revision: build::i64_field(values, "revision")?,
+            packages: values
+                .get("packages")
+                .map(|_| build::string_list(values, "packages")),
+            manager: build::string(values, "manager"),
+            format: build::string(values, "format"),
+        },
+    )
 }
 
 fn entry(
@@ -595,5 +618,120 @@ pub fn entries() -> Vec<ActionEntry> {
             ],
             build_system_ci,
         ),
+        entry(
+            "packages.system_script",
+            "System deps install script",
+            "Generate a deterministic shell install script for explicit packages or workspace detection with a chosen package manager; nothing is executed.",
+            ExecutionTarget::Workspace,
+            ENDPOINT_SYSTEM_SCRIPT,
+            vec![
+                FieldDescriptor::string(
+                    "workspace_id",
+                    "Workspace",
+                    "Workspace id for detection; required when packages is omitted.",
+                )
+                .limits(build::string_limits(64)),
+                revision_field(),
+                FieldDescriptor::list(
+                    "packages",
+                    "Packages",
+                    "Explicit package names for the target manager; when present, workspace detection is skipped.",
+                ),
+                FieldDescriptor::choice(
+                    "manager",
+                    "Manager",
+                    "Target package manager; defaults to apt-get.",
+                    SYSTEM_MANAGERS,
+                ),
+                FieldDescriptor::choice(
+                    "format",
+                    "Format",
+                    "Script format; only shell is supported.",
+                    SCRIPT_FORMATS,
+                )
+                .default_value(serde_json::json!("shell")),
+            ],
+            build_system_script,
+        ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Map, Value, json};
+
+    use super::*;
+
+    fn object(value: Value) -> Map<String, Value> {
+        value.as_object().expect("object").clone()
+    }
+
+    #[test]
+    fn system_script_entry_is_declared_with_typed_fields() {
+        let entries = entries();
+        assert_eq!(entries.len(), 13);
+        let entry = entries
+            .iter()
+            .find(|entry| entry.id == "packages.system_script")
+            .expect("packages.system_script");
+        assert_eq!(entry.group, ActionGroup::Packages);
+        assert_eq!(entry.target, ExecutionTarget::Workspace);
+        assert_eq!(entry.endpoint.method, "POST");
+        assert_eq!(entry.endpoint.path, "/api/packages/system/script");
+        let names: Vec<&str> = entry.fields.iter().map(|field| field.name).collect();
+        assert_eq!(
+            names,
+            vec!["workspace_id", "revision", "packages", "manager", "format"]
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.id == "packages.system_script")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn system_script_builder_emits_typed_request_and_validates_fields() {
+        let entry =
+            crate::action_catalog::find("packages.system_script").expect("packages.system_script");
+        let built = entry
+            .build_request(&object(json!({
+                "workspace_id": "ws-1",
+                "revision": 3,
+                "manager": "apk"
+            })))
+            .expect("build");
+        assert_eq!(built.method, "POST");
+        assert_eq!(built.path, "/api/packages/system/script");
+        assert_eq!(built.body["workspace_id"], "ws-1");
+        assert_eq!(built.body["revision"], 3);
+        assert_eq!(built.body["manager"], "apk");
+        assert_eq!(built.body["format"], "shell");
+        assert!(built.body.get("packages").is_none());
+
+        let explicit = entry
+            .build_request(&object(json!({
+                "packages": ["libssl-dev", "pkg-config"],
+                "manager": "brew",
+                "format": "shell"
+            })))
+            .expect("explicit build");
+        assert_eq!(
+            explicit.body["packages"],
+            json!(["libssl-dev", "pkg-config"])
+        );
+        assert_eq!(explicit.body["manager"], "brew");
+        assert!(explicit.body.get("workspace_id").is_none());
+
+        let bad_manager = entry
+            .build_request(&object(json!({"manager": "choco"})))
+            .expect_err("unsupported manager must fail field validation");
+        assert!(bad_manager.to_string().contains("manager"));
+        let bad_format = entry
+            .build_request(&object(json!({"format": "powershell"})))
+            .expect_err("unsupported format must fail field validation");
+        assert!(bad_format.to_string().contains("format"));
+    }
 }

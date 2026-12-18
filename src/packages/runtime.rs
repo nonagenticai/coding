@@ -21,7 +21,8 @@ use crate::routes::packages::{
     PackageAddRequest, PackageInstallRequest, PackageInstallResponse, PackageManifestInfo,
     PackageMutationResponse, PackageRemoveRequest, PackageReplaceRequest, PackageStatusRequest,
     PackageStatusResponse, PackageUpgradeInRangeRequest, PackageUpgradeInRangeResponse,
-    PackageUpgradeMajorRequest, SystemDetectResponse, SystemGenerateRequest,
+    PackageUpgradeMajorRequest, SystemDetectResponse, SystemGenerateRequest, SystemScriptRequest,
+    SystemScriptResponse,
 };
 use crate::store;
 use crate::workspace::{self, EditOp, Tree};
@@ -1423,5 +1424,119 @@ pub async fn system_ci(
         detections: input.detections,
         scanned_files: input.scanned_files,
         note: "Deterministic CI setup text only; nothing was installed or executed.".to_owned(),
+    })
+}
+
+/// Generate a deterministic shell install script for explicit packages or detected packages.
+///
+/// # Errors
+///
+/// Unsupported manager/format or unsafe package names (400), missing/foreign workspace
+/// (400/404), revision conflict (409) and database errors.
+#[allow(clippy::too_many_lines)] // reason: one linear request flow with per-branch honest error construction
+pub async fn system_script(
+    state: &AppState,
+    tenant: &str,
+    req: &SystemScriptRequest,
+) -> Result<SystemScriptResponse, AppError> {
+    let requested_format = req.format.as_deref().map_or("shell", str::trim);
+    if !requested_format.is_empty() && !requested_format.eq_ignore_ascii_case("shell") {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "unsupported_format",
+            format!(
+                "script format {requested_format:?} is not supported; only \"shell\" is available"
+            ),
+        ));
+    }
+    let format = "shell";
+    let requested_manager = req.manager.as_deref().unwrap_or("apt-get");
+    let Some(manager) = system_deps::normalize_package_manager(requested_manager) else {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "unsupported_manager",
+            format!(
+                "package manager {requested_manager:?} is not supported; supported: {}",
+                system_deps::SUPPORTED_PACKAGE_MANAGERS.join(", ")
+            ),
+        ));
+    };
+
+    let mut reasons = Vec::new();
+    let (packages, detections, scanned_files, generation_state) = if let Some(explicit) =
+        &req.packages
+    {
+        let packages =
+            system_deps::validate_packages_for_manager(manager, explicit).map_err(|reason| {
+                AppError::coded(StatusCode::BAD_REQUEST, "invalid_packages", reason)
+            })?;
+        reasons
+            .push("caller-supplied package list; workspace detection was not performed".to_owned());
+        (packages, Vec::new(), 0, "generated".to_owned())
+    } else {
+        let Some(workspace_id) = &req.workspace_id else {
+            return Err(AppError::coded(
+                StatusCode::BAD_REQUEST,
+                "workspace_required",
+                "supply workspace_id or an explicit packages list".to_owned(),
+            ));
+        };
+        let (_revision, tree) = load_workspace(state, tenant, workspace_id, req.revision).await?;
+        let result = system_deps::detect(&tree);
+        let packages = system_deps::packages_for_manager(&result, manager);
+        reasons.extend(result.reasons);
+        let generation_state = if system_deps::manager_mapping_key(manager).is_none() {
+            reasons.push(format!(
+                "the known system-dependency mapping table has no {manager} package names; \
+                     supply explicit packages with manager {manager} or use apt-get, apk, brew, \
+                     yum or dnf"
+            ));
+            "unavailable"
+        } else if packages.is_empty() {
+            if result.scanned_files == 0 {
+                reasons.push(
+                    "no recognizable manifest, import, include or marker files were scanned; \
+                         no script was generated"
+                        .to_owned(),
+                );
+                "unavailable"
+            } else {
+                reasons.push(
+                    "no known system-dependency mapping matched the scanned evidence; no \
+                         script was generated and this is not proof the image lacks system \
+                         libraries"
+                        .to_owned(),
+                );
+                "no_known_matches"
+            }
+        } else if result.truncated || !reasons.is_empty() {
+            "degraded"
+        } else {
+            "generated"
+        };
+        (
+            packages,
+            result.detections,
+            result.scanned_files,
+            generation_state.to_owned(),
+        )
+    };
+
+    let script_content = system_deps::install_script(manager, &packages)
+        .map_err(|reason| AppError::coded(StatusCode::BAD_REQUEST, "invalid_packages", reason))?;
+    Ok(SystemScriptResponse {
+        state: generation_state,
+        package_manager: manager.to_owned(),
+        format: format.to_owned(),
+        script_content,
+        dependencies_count: u32::try_from(packages.len()).unwrap_or(u32::MAX),
+        packages,
+        reasons,
+        detections,
+        scanned_files,
+        note: "Deterministic shell script text only; nothing was installed, written or executed. \
+               Commands are proposals to review; package availability on the target is \
+               unverified."
+            .to_owned(),
     })
 }

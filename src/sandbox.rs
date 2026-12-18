@@ -52,6 +52,10 @@ pub const SCAN_ENV: &str = "CODING_RUNNER_SCAN";
 /// `CODING_RUNNER_ANALYZE`: whether the pinned runner image carries the analyze kind's analyzers
 /// (clippy is shared; ruff is baked in for this kind). Off unless set, same refusal as [`SCAN_ENV`].
 pub const ANALYZE_ENV: &str = "CODING_RUNNER_ANALYZE";
+/// `CODING_RUNNER_CONTRACT`: whether the pinned runner image implements the `contract` kind
+/// (pure-Rust evaluator, no extra binaries). Off unless set, so a worker rolled ahead of its
+/// image refuses the job before a Pod instead of reporting the kind unimplemented from inside it.
+pub const CONTRACT_ENV: &str = "CODING_RUNNER_CONTRACT";
 /// `CODING_RUNNER_ANALYZE_OPTIONS`: whether the pinned runner image understands the additive
 /// analyze request fields (`input.analyze.scope` and `input.analyze.duplication`). Off unless
 /// set, same pre-Pod refusal as [`ANALYZE_ENV`].
@@ -253,6 +257,12 @@ pub enum SandboxError {
         "this worker's runner image does not carry the analyzers (set {ANALYZE_ENV}=1 when it does)"
     )]
     AnalyzeNotEnabled,
+    /// The job asks for `contract` and the pinned runner image does not implement it.
+    #[error(
+        "this worker's runner image does not implement contract jobs (set {CONTRACT_ENV}=1 when \
+         it does)"
+    )]
+    ContractNotEnabled,
     /// The job carries analyze scope or duplication options and the pinned runner image predates
     /// the additive analyze request fields.
     #[error(
@@ -414,6 +424,9 @@ pub struct SandboxConfig {
     /// Whether that image carries the static analyzers. `false` unless `CODING_RUNNER_ANALYZE`
     /// says so.
     pub analyze: bool,
+    /// Whether that image implements the pure-Rust `contract` kind. `false` unless
+    /// `CODING_RUNNER_CONTRACT` says so.
+    pub contract: bool,
     /// Whether that image understands the additive analyze scope/duplication request fields.
     /// `false` unless `CODING_RUNNER_ANALYZE_OPTIONS` says so.
     pub analyze_options: bool,
@@ -530,6 +543,7 @@ impl SandboxConfig {
         let nextest = flag_from(get(NEXTEST_ENV).as_deref());
         let scan = flag_from(get(SCAN_ENV).as_deref());
         let analyze = flag_from(get(ANALYZE_ENV).as_deref());
+        let contract = flag_from(get(CONTRACT_ENV).as_deref());
         let analyze_options = flag_from(get(ANALYZE_OPTIONS_ENV).as_deref());
         let analyze_blocks = flag_from(get(ANALYZE_BLOCKS_ENV).as_deref());
         let crate_map = flag_from(get(CRATE_MAP_ENV).as_deref());
@@ -662,6 +676,7 @@ impl SandboxConfig {
             nextest,
             scan,
             analyze,
+            contract,
             analyze_options,
             analyze_blocks,
             crate_map,
@@ -1201,6 +1216,9 @@ impl Sandbox {
         }
         if kind == JobKind::Analyze && !self.config.analyze {
             return Err(SandboxError::AnalyzeNotEnabled);
+        }
+        if kind == JobKind::Contract && !self.config.contract {
+            return Err(SandboxError::ContractNotEnabled);
         }
         if kind == JobKind::Analyze
             && !self.config.analyze_options
@@ -1964,6 +1982,48 @@ mod tests {
         {
             Err(SandboxError::AnalyzeNotEnabled) => {}
             other => panic!("expected AnalyzeNotEnabled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn contract_capability_is_off_unless_the_flag_is_affirmative() {
+        let off = config_with(&base_pairs());
+        assert!(!off.contract);
+        let mut pairs = base_pairs();
+        pairs.push((CONTRACT_ENV, "1"));
+        assert!(config_with(&pairs).contract);
+        let mut pairs = base_pairs();
+        pairs.push((CONTRACT_ENV, "maybe"));
+        assert!(!config_with(&pairs).contract);
+    }
+
+    #[tokio::test]
+    async fn a_contract_job_is_refused_before_any_pod_when_the_image_lacks_it() {
+        let spec = serde_json::json!({"input": {
+            "source": {"kind": "git", "url": "https://x/y"},
+            "contract": {"mode": "check"}
+        }});
+        let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
+        match sandbox
+            .create_run("job-1", "tenant", JobKind::Contract, &spec)
+            .await
+        {
+            Err(SandboxError::ContractNotEnabled) => {}
+            other => panic!("expected ContractNotEnabled, got {other:?}"),
+        }
+        // With the flag on the gate lets the job through to the API request (which fails on the
+        // unreachable test endpoint with a transport error, never the gate error).
+        let mut pairs = base_pairs();
+        pairs.push((CONTRACT_ENV, "1"));
+        let sandbox = Sandbox::new(config_with(&pairs)).expect("client");
+        match sandbox
+            .create_run("job-2", "tenant", JobKind::Contract, &spec)
+            .await
+        {
+            Err(SandboxError::ContractNotEnabled) => {
+                panic!("the gate must pass when {CONTRACT_ENV}=1")
+            }
+            _ => {}
         }
     }
 

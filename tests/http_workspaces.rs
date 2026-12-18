@@ -1719,6 +1719,7 @@ async fn historical_revision_read_and_blob() {
     db.finish().await;
 }
 
+#[allow(clippy::too_many_lines)] // reason: one end-to-end sequence over historical symlink, executable, binary and blob fixtures.
 #[tokio::test]
 async fn historical_read_preserves_binary_executable_and_symlink() {
     let db = TestDb::new().await;
