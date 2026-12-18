@@ -49,11 +49,25 @@ pub(crate) enum ConfigKeyKind {
     Ignored,
 }
 
+/// How a config key is classified in the provenance report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfigKeyStatus {
+    /// Recognized key interpreted by the engine.
+    Supported,
+    /// Recognized but not implemented (reported as `ignored`); `$comment` fields land here.
+    Ignored,
+    /// Recognized but explicitly unsupported, with a reason (`gitignore`).
+    Unsupported,
+    /// Not a known `.jscpd.json` key.
+    Unknown,
+}
+
 /// One `.jscpd.json` key as recorded by the loader (status resolved against the request later).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfigRecord {
     pub key: String,
     pub kind: ConfigKeyKind,
+    pub status: ConfigKeyStatus,
     pub detail: Option<String>,
 }
 
@@ -80,6 +94,32 @@ pub(crate) struct ConfigLoad {
 /// entries, malformed globs).
 #[allow(clippy::too_many_lines)] // reason: one linear key-by-key parser over the supported subset.
 pub(crate) fn load_config(dir: &Path) -> Result<ConfigLoad, String> {
+    load_config_for_root(dir, None)
+}
+
+/// Read the `.jscpd.json` for one workspace/unit root. `root_label` (the relative root inside
+/// the source tree, when the unit runs in a sub-directory) is recorded in the report path so
+/// each root carries its own config provenance (`<root>/.jscpd.json`).
+///
+/// # Errors
+///
+/// Same failures as [`load_config`].
+pub(crate) fn load_config_for_root(
+    dir: &Path,
+    root_label: Option<&str>,
+) -> Result<ConfigLoad, String> {
+    let mut load = load_config_raw(dir)?;
+    if let Some(label) = root_label {
+        let trimmed = label.trim_matches('/');
+        if !trimmed.is_empty() {
+            load.report.path = format!("{trimmed}/.jscpd.json");
+        }
+    }
+    Ok(load)
+}
+
+#[allow(clippy::too_many_lines)] // reason: one linear key-by-key parser over the supported subset.
+fn load_config_raw(dir: &Path) -> Result<ConfigLoad, String> {
     let path = dir.join(".jscpd.json");
     let mut report = DuplicationConfigReport::default();
     if !path.exists() {
@@ -127,9 +167,10 @@ pub(crate) fn load_config(dir: &Path) -> Result<ConfigLoad, String> {
         threshold_bp: None,
     };
     for (key, value) in object {
-        let (kind, detail) = match key.as_str() {
+        let (kind, status, detail) = match key.as_str() {
             "$comment" => (
                 ConfigKeyKind::Ignored,
+                ConfigKeyStatus::Ignored,
                 Some("comment field; ignored".to_owned()),
             ),
             "path" => {
@@ -142,7 +183,7 @@ pub(crate) fn load_config(dir: &Path) -> Result<ConfigLoad, String> {
                 for entry in &entries_validated {
                     load.path_patterns.extend(expand_entry(entry));
                 }
-                (ConfigKeyKind::Path, None)
+                (ConfigKeyKind::Path, ConfigKeyStatus::Supported, None)
             }
             "ignore" => {
                 let entries = parse_string_list("ignore", value)?;
@@ -152,33 +193,40 @@ pub(crate) fn load_config(dir: &Path) -> Result<ConfigLoad, String> {
                     entries_validated.push(normalised);
                 }
                 load.ignore_entries.extend(entries_validated);
-                (ConfigKeyKind::Ignore, None)
+                (ConfigKeyKind::Ignore, ConfigKeyStatus::Supported, None)
             }
             "minTokens" => {
                 let tokens = parse_u32_bound("minTokens", value, 1, 100_000)?;
                 load.min_tokens = Some(tokens);
-                (ConfigKeyKind::MinTokens, None)
+                (ConfigKeyKind::MinTokens, ConfigKeyStatus::Supported, None)
             }
             "minLines" => {
                 let lines = parse_u32_bound("minLines", value, 1, 10_000)?;
                 load.min_lines = Some(lines);
-                (ConfigKeyKind::MinLines, None)
+                (ConfigKeyKind::MinLines, ConfigKeyStatus::Supported, None)
             }
             "threshold" => {
                 let threshold = parse_threshold_bp(value)?;
                 load.threshold_bp = Some(threshold);
-                (ConfigKeyKind::Threshold, None)
+                (ConfigKeyKind::Threshold, ConfigKeyStatus::Supported, None)
             }
             "reporters" | "absolute" => (
                 ConfigKeyKind::Ignored,
+                ConfigKeyStatus::Ignored,
                 Some("recognized; not implemented".to_owned()),
             ),
             "gitignore" => (
                 ConfigKeyKind::Ignored,
-                Some("recognized; gitignore is not implemented".to_owned()),
+                ConfigKeyStatus::Unsupported,
+                Some(
+                    "gitignore filtering is not implemented; pass ignore entries in \
+                     input.analyze.scope.exclude"
+                        .to_owned(),
+                ),
             ),
             other => (
                 ConfigKeyKind::Ignored,
+                ConfigKeyStatus::Unknown,
                 Some(format!("unknown key {other:?}; ignored")),
             ),
         };
@@ -188,6 +236,7 @@ pub(crate) fn load_config(dir: &Path) -> Result<ConfigLoad, String> {
         load.records.push(ConfigRecord {
             key: key.clone(),
             kind,
+            status,
             detail,
         });
     }
@@ -201,22 +250,31 @@ pub(crate) fn config_key(
     applied: bool,
     superseded_by: Option<&str>,
 ) -> DuplicationConfigKey {
-    match record.kind {
-        ConfigKeyKind::Ignored => DuplicationConfigKey {
+    let non_supported_status = match record.status {
+        ConfigKeyStatus::Ignored => Some("ignored"),
+        ConfigKeyStatus::Unsupported => Some("unsupported"),
+        ConfigKeyStatus::Unknown => Some("unknown"),
+        ConfigKeyStatus::Supported => None,
+    };
+    if let Some(status) = non_supported_status {
+        return DuplicationConfigKey {
             key: record.key.clone(),
-            status: "ignored".to_owned(),
+            status: status.to_owned(),
             detail: record.detail.clone(),
-        },
-        _ if applied => DuplicationConfigKey {
+        };
+    }
+    if applied {
+        DuplicationConfigKey {
             key: record.key.clone(),
             status: "applied".to_owned(),
             detail: None,
-        },
-        _ => DuplicationConfigKey {
+        }
+    } else {
+        DuplicationConfigKey {
             key: record.key.clone(),
             status: "superseded".to_owned(),
             detail: superseded_by.map(str::to_owned),
-        },
+        }
     }
 }
 
@@ -502,6 +560,148 @@ pub(crate) fn default_excluded(path: &str) -> bool {
     default_excluded_index(path).is_some()
 }
 
+/// A pattern that matches no relative source path; used when request `include` and repo config
+/// `path` are disjoint so an empty include list is never mistaken for "no filter".
+pub(crate) const NO_MATCH_INCLUDE_PATTERN: &str = "/**";
+
+/// Result of intersecting request `scope.include` patterns with repo config `path` patterns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // reason: /5 config scope helper consumed by the analysis slice.
+pub(crate) struct ScopeIncludeMerge {
+    /// Effective include globs. When disjoint this is `[NO_MATCH_INCLUDE_PATTERN]`.
+    pub patterns: Vec<String>,
+    /// True when both sides were present and no path can satisfy both.
+    pub disjoint: bool,
+}
+
+/// Intersect request `scope.include` with expanded `.jscpd.json` `path` patterns instead of
+/// dropping the repo config when the request supplies an include.
+///
+/// Neither side present (`[]`) yields `[]` (unrestricted). When only one side is present it
+/// applies unchanged. When both are present every pair is intersected where the glob structure
+/// determines a sound intersection; an empty result is represented as a non-matching include
+/// plus `disjoint = true`.
+#[must_use]
+pub(crate) fn merge_scope_include(
+    request_include: &[String],
+    path_patterns: &[String],
+) -> ScopeIncludeMerge {
+    if request_include.is_empty() {
+        return ScopeIncludeMerge {
+            patterns: path_patterns.to_vec(),
+            disjoint: false,
+        };
+    }
+    if path_patterns.is_empty() {
+        return ScopeIncludeMerge {
+            patterns: request_include.to_vec(),
+            disjoint: false,
+        };
+    }
+    let mut merged = std::collections::BTreeSet::new();
+    for request in request_include {
+        for config in path_patterns {
+            if let Some(pattern) = intersect_globs(request, config) {
+                merged.insert(pattern);
+            }
+        }
+    }
+    if merged.is_empty() {
+        ScopeIncludeMerge {
+            patterns: vec![NO_MATCH_INCLUDE_PATTERN.to_owned()],
+            disjoint: true,
+        }
+    } else {
+        ScopeIncludeMerge {
+            patterns: merged.into_iter().collect(),
+            disjoint: false,
+        }
+    }
+}
+
+fn static_glob_prefix(pattern: &str) -> &str {
+    let end = pattern
+        .find(|character| matches!(character, '*' | '?' | '[' | ']' | '{' | '}'))
+        .unwrap_or(pattern.len());
+    pattern[..end].trim_end_matches('/')
+}
+
+fn prefix_contains(parent: &str, child: &str) -> bool {
+    if parent.is_empty() || has_glob_meta(parent) {
+        return false;
+    }
+    child == parent
+        || child
+            .strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn intersect_dir_with_pattern(dir: &str, pattern: &str) -> Option<String> {
+    if !has_glob_meta(pattern) {
+        return prefix_contains(dir, pattern).then(|| pattern.to_owned());
+    }
+    let static_prefix = static_glob_prefix(pattern);
+    if !has_glob_meta(dir) {
+        if prefix_contains(dir, static_prefix) {
+            return Some(pattern.to_owned());
+        }
+        if static_prefix.is_empty() && pattern.starts_with("**/") {
+            return Some(format!("{dir}/{pattern}"));
+        }
+        return None;
+    }
+    if dir.starts_with("**/") {
+        let rest = dir.trim_start_matches("**/");
+        if static_prefix.is_empty() {
+            return Some(format!("**/{rest}/**"));
+        }
+        return Some(format!("{static_prefix}/**/{rest}/**"));
+    }
+    None
+}
+
+fn intersect_globs(left: &str, right: &str) -> Option<String> {
+    if left == right {
+        return Some(left.to_owned());
+    }
+    if left == "**" {
+        return Some(right.to_owned());
+    }
+    if right == "**" {
+        return Some(left.to_owned());
+    }
+    match (left.strip_suffix("/**"), right.strip_suffix("/**")) {
+        (Some(left_dir), Some(right_dir)) => {
+            if prefix_contains(right_dir, left_dir) {
+                Some(format!("{left_dir}/**"))
+            } else if prefix_contains(left_dir, right_dir) {
+                Some(format!("{right_dir}/**"))
+            } else if right_dir.starts_with("**/") && !has_glob_meta(left_dir) {
+                let tail = right_dir.trim_start_matches("**/");
+                Some(format!("{left_dir}/**/{tail}"))
+            } else if left_dir.starts_with("**/") && !has_glob_meta(right_dir) {
+                let tail = left_dir.trim_start_matches("**/");
+                Some(format!("{right_dir}/**/{tail}"))
+            } else {
+                None
+            }
+        }
+        (Some(dir), None) => intersect_dir_with_pattern(dir, right),
+        (None, Some(dir)) => intersect_dir_with_pattern(dir, left),
+        (None, None) => {
+            if !has_glob_meta(left) && !has_glob_meta(right) {
+                (left == right).then(|| left.to_owned())
+            } else if prefix_contains(static_glob_prefix(right), left) {
+                Some(left.to_owned())
+            } else if prefix_contains(static_glob_prefix(left), right) {
+                Some(right.to_owned())
+            } else {
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,5 +907,101 @@ mod tests {
         assert!(rules.is_excluded("a/b/snapshots/x.py"));
         assert!(!rules.is_excluded("nested/dist/build.py"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsupported_and_unknown_keys_are_classified_with_reasons() {
+        let dir = temp_dir("classify");
+        std::fs::write(
+            dir.join(".jscpd.json"),
+            r#"{"gitignore": true, "reporters": ["console"], "silent": true}"#,
+        )
+        .expect("config");
+        let load = load_config(&dir).expect("valid config");
+        let record = |key: &str| {
+            load.records
+                .iter()
+                .find(|record| record.key == key)
+                .expect(key)
+                .clone()
+        };
+        assert_eq!(record("gitignore").status, ConfigKeyStatus::Unsupported);
+        let gitignore = config_key(&record("gitignore"), false, None);
+        assert_eq!(gitignore.status, "unsupported");
+        assert!(
+            gitignore
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("not implemented")),
+            "{gitignore:?}"
+        );
+        assert_eq!(record("reporters").status, ConfigKeyStatus::Ignored);
+        assert_eq!(
+            config_key(&record("reporters"), false, None).status,
+            "ignored"
+        );
+        assert_eq!(record("silent").status, ConfigKeyStatus::Unknown);
+        let unknown = config_key(&record("silent"), false, None);
+        assert_eq!(unknown.status, "unknown");
+        assert!(
+            unknown
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("unknown key")),
+            "{unknown:?}"
+        );
+        assert!(load.report.unimplemented.contains(&"gitignore".to_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_root_config_report_records_the_root_relative_path() {
+        let dir = temp_dir("per-root");
+        std::fs::write(dir.join(".jscpd.json"), r#"{"minTokens": 20}"#).expect("config");
+        let root = load_config_for_root(&dir, Some("services/api")).expect("root config");
+        assert!(root.report.present);
+        assert_eq!(root.report.path, "services/api/.jscpd.json");
+        let rootless = load_config(&dir).expect("root config");
+        assert_eq!(rootless.report.path, ".jscpd.json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_config_path_intersects_request_include_instead_of_being_dropped() {
+        let config_paths = expand_entries(&["app", "widget/src"]);
+        let merged = merge_scope_include(&["app/**".to_owned()], &config_paths);
+        assert!(!merged.disjoint, "{merged:?}");
+        assert_eq!(merged.patterns, vec!["app".to_owned(), "app/**".to_owned()]);
+        let narrower = merge_scope_include(&["app/src/**".to_owned()], &config_paths);
+        assert_eq!(narrower.patterns, vec!["app/src/**".to_owned()]);
+        let suffix = merge_scope_include(&["**/*.ts".to_owned()], &config_paths);
+        assert_eq!(
+            suffix.patterns,
+            vec!["app/**/*.ts".to_owned(), "widget/src/**/*.ts".to_owned()]
+        );
+        let disjoint = merge_scope_include(&["other/**".to_owned()], &config_paths);
+        assert!(disjoint.disjoint);
+        assert_eq!(disjoint.patterns, vec![NO_MATCH_INCLUDE_PATTERN.to_owned()]);
+        // Request include wins when no repo config path exists; no request include keeps config.
+        assert_eq!(
+            merge_scope_include(&["src/**".to_owned()], &[]).patterns,
+            vec!["src/**".to_owned()]
+        );
+        assert_eq!(
+            merge_scope_include(&[], &config_paths).patterns,
+            config_paths
+        );
+        assert!(
+            merge_scope_include(&[], &[]).patterns.is_empty(),
+            "no include on either side stays unrestricted"
+        );
+    }
+
+    fn expand_entries(entries: &[&str]) -> Vec<String> {
+        let mut expanded = Vec::new();
+        for entry in entries {
+            expanded.extend(expand_entry(entry));
+        }
+        expanded
     }
 }

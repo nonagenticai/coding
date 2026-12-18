@@ -156,6 +156,39 @@ pub fn supports_path(path: &str) -> bool {
     language_for(path).is_some()
 }
 
+/// Lowercase file extensions the tree-sitter parsers and duplication tokenizer support.
+pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "rs", "py", "js", "jsx", "mjs", "cjs", "ts", "mts", "cts", "tsx", "go", "c", "h", "cc", "cpp",
+    "cxx", "hpp", "hh", "hxx", "java", "cs",
+];
+
+/// The supported source-file extensions for report `unsupported_extensions` accounting.
+#[must_use]
+pub fn supported_extensions() -> &'static [&'static str] {
+    SUPPORTED_EXTENSIONS
+}
+
+/// Whether an extension (with or without a leading dot, any case) is supported.
+#[must_use]
+pub fn is_supported_extension(extension: &str) -> bool {
+    let lowered = extension.trim_start_matches('.').to_ascii_lowercase();
+    SUPPORTED_EXTENSIONS.contains(&lowered.as_str())
+}
+
+/// Lowercase file extension of a path (`None` when the file name has no extension).
+#[must_use]
+pub fn file_extension(path: &str) -> Option<String> {
+    let name = path
+        .rsplit(|character| character == '/' || character == '\\')
+        .next()
+        .unwrap_or(path);
+    let (_, extension) = name.rsplit_once('.')?;
+    if extension.is_empty() {
+        return None;
+    }
+    Some(extension.to_ascii_lowercase())
+}
+
 /// The language name for a path: the supported language's canonical name, or the name its
 /// extension implies for an unsupported file.
 #[must_use]
@@ -1823,5 +1856,20 @@ mod tests {
             blocks.iter().all(|block| block.start_line >= 2),
             "decorator leaked into a block: {blocks:?}"
         );
+    }
+
+    #[test]
+    fn supported_extension_helpers_report_unsupported_languages() {
+        assert!(supported_extensions().contains(&"rs"));
+        assert!(supported_extensions().contains(&"tsx"));
+        assert!(is_supported_extension(".py"));
+        assert!(is_supported_extension("JAVA"));
+        assert!(!is_supported_extension("html"));
+        assert!(!is_supported_extension("rb"));
+        assert_eq!(file_extension("src/lib.rs").as_deref(), Some("rs"));
+        assert_eq!(file_extension("src\\App.TSX").as_deref(), Some("tsx"));
+        assert_eq!(file_extension("index.html").as_deref(), Some("html"));
+        assert_eq!(file_extension("Makefile"), None);
+        assert_eq!(file_extension("dir/.hidden"), Some("hidden".to_owned()));
     }
 }
