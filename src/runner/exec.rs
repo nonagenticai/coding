@@ -2403,6 +2403,7 @@ fn artifact_sha256_hex(bytes: &[u8]) -> String {
 
 /// Why a report artifact was not uploaded. A transport-cap overrun degrades the report
 /// (`ArtifactCap`); every other failure keeps the family/check failure semantics.
+#[derive(Debug)]
 enum ArtifactUploadError {
     Cap(String),
     Other(String),
