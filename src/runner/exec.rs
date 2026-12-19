@@ -36,6 +36,11 @@ const MAX_REPORT_ARTIFACT_COMPRESSED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REPORT_ARTIFACT_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 /// How long one report artifact upload may take.
 const REPORT_ARTIFACT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How many times one report artifact upload is attempted. A kata Pod is `Running` before its
+/// guest network is, so a fast analysis can otherwise finish and fail the upload in milliseconds.
+const ARTIFACT_UPLOAD_ATTEMPTS: u32 = 6;
+/// The first wait between report artifact upload attempts; each later wait doubles.
+const ARTIFACT_UPLOAD_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The work base. Inside the Pod this is the writable `emptyDir` mounted at `/tmp`; every source
 /// and every scratch file lives under it.
@@ -2464,13 +2469,34 @@ async fn upload_report_artifact(
             "data": data,
         })
     };
-    let response = client
-        .post(&upload.url)
-        .header("x-artifact-token", &upload.token)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|error| format!("the report artifact could not be uploaded: {error}"))?;
+    let mut attempt = 0_u32;
+    let response = loop {
+        attempt += 1;
+        match client
+            .post(&upload.url)
+            .header("x-artifact-token", &upload.token)
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(response)
+                if (response.status().is_server_error()
+                    || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                    && attempt < ARTIFACT_UPLOAD_ATTEMPTS =>
+            {
+                tokio::time::sleep(ARTIFACT_UPLOAD_BACKOFF * 2_u32.pow(attempt - 1)).await;
+            }
+            Ok(response) => break response,
+            Err(_) if attempt < ARTIFACT_UPLOAD_ATTEMPTS => {
+                tokio::time::sleep(ARTIFACT_UPLOAD_BACKOFF * 2_u32.pow(attempt - 1)).await;
+            }
+            Err(error) => {
+                return Err(ArtifactUploadError::Other(format!(
+                    "the report artifact could not be uploaded after {attempt} attempts: {error}"
+                )));
+            }
+        }
+    };
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
@@ -4002,5 +4028,39 @@ mod tests {
             matches!(error, ArtifactUploadError::Cap(_)),
             "a transport-cap overrun must degrade the report, not fail the family"
         );
+    }
+
+    #[tokio::test]
+    async fn artifact_upload_retries_while_the_kata_network_comes_up() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            let (first, _) = listener.accept().expect("first connection");
+            drop(first);
+            let (mut second, _) = listener.accept().expect("second connection");
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .expect("write response");
+            second.flush().expect("flush response");
+        });
+        let upload = ArtifactUpload {
+            url: format!("http://{addr}/api/jobs/artifacts/upload"),
+            token: "token".to_owned(),
+        };
+        let artifact = crate::runner::result::ReportArtifact {
+            kind: "duplication_report",
+            format: crate::runner::result::DUPLICATION_CONTRACT,
+            engine: crate::runner::result::DuplicationEngine::default(),
+            source_key: String::new(),
+            bytes: br#"{"format":"coding.duplication/6"}"#.to_vec(),
+            clusters: 0,
+            locations: 0,
+        };
+        let manifest = upload_report_artifact(Some(&upload), &artifact, true)
+            .await
+            .expect("the upload retries a broken first connection");
+        assert_eq!(manifest.sha256, artifact_sha256_hex(&artifact.bytes));
+        server.join().expect("server thread");
     }
 }
