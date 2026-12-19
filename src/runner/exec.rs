@@ -4033,13 +4033,36 @@ mod tests {
 
     #[tokio::test]
     async fn artifact_upload_retries_while_the_kata_network_comes_up() {
-        use std::io::Write;
+        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let server = std::thread::spawn(move || {
             let (first, _) = listener.accept().expect("first connection");
             drop(first);
             let (mut second, _) = listener.accept().expect("second connection");
+            let mut received = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let count = second.read(&mut chunk).expect("read request");
+                if count == 0 {
+                    break;
+                }
+                received.extend_from_slice(&chunk[..count]);
+                if let Some(head_end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&received[..head_end]);
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if received.len() >= head_end + 4 + content_length {
+                        break;
+                    }
+                }
+            }
             second
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
                 .expect("write response");
