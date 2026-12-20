@@ -759,7 +759,7 @@ async fn selective_git_tree_lists_every_path_and_fetches_only_needed_content() {
             .expect("template utf8"),
         "# unit\n- [ ] Every scenario passes at the PR head; the table has one row per scenario.\n"
     );
-    assert!(fetched.tree["src/other.rs"].data.is_empty());
+    assert_eq!(fetched.tree["src/other.rs"].data, Vec::<u8>::new());
     let requests = stub.requests.lock().expect("stub").clone();
     assert!(requests.iter().any(|r| r.contains("/git/blobs/sha-lib")));
     assert!(requests.iter().any(|r| r.contains("/git/blobs/sha-tpl")));
@@ -785,6 +785,7 @@ async fn selective_git_tree_lists_every_path_and_fetches_only_needed_content() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn collector_uses_authoritative_links_and_skips_unneeded_reads() {
     #[derive(Clone, Default)]
     struct GraphStub {
@@ -869,7 +870,7 @@ async fn collector_uses_authoritative_links_and_skips_unneeded_reads() {
         .iter()
         .find(|p| p.number == 21)
         .expect("pull 21");
-    assert!(pull21.files.is_empty());
+    assert_eq!(pull21.files, Vec::new());
     let requests = stub.inner.lock().expect("stub").clone();
     let targets: Vec<&str> = requests.iter().map(|(_, t)| t.as_str()).collect();
     assert!(targets.iter().any(|t| t.starts_with("/graphql")));
