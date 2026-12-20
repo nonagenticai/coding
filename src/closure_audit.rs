@@ -404,41 +404,80 @@ fn section_truncated(snapshot: &ClosureSnapshot, section: &str) -> bool {
         || (snapshot.truncated && snapshot.truncated_sections.is_empty())
 }
 
-static STUB_MARKER: LazyLock<Regex> = LazyLock::new(|| {
+/// A comment carrying an unfinished-work marker (case-sensitive uppercase word).
+static COMMENT_TODO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?x)
-        \b(?:todo|unimplemented)!\s*\(
-        | \braise\s+NotImplementedError\b
-        | \bNotImplementedError\s*\(
-        | throw\s+new\s+Error\(\s*['"]not implemented
-        | (?:^|\s)(?://[/!]?|/\*+|\*|\#|--|<!--)\s*(?:TODO|FIXME|XXX|HACK)\b
-        "#,
+        r"(?x)
+        (?:^|\s)(?://[/!]?|/\*+|\*|\#|--|<!--)\s*(?:TODO|FIXME|XXX|HACK)\b
+        ",
     )
-    .expect("stub marker regex compiles")
+    .expect("comment todo regex compiles")
+});
+static RUST_STUB: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:todo|unimplemented)!\s*\(").expect("rust stub regex compiles")
+});
+static PY_STUB: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\braise\s+NotImplementedError\b|\bNotImplementedError\s*\(")
+        .expect("python stub regex compiles")
+});
+static JS_STUB: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"throw\s+new\s+Error\(\s*['"]not implemented"#)
+        .expect("javascript stub regex compiles")
+});
+static RUST_IGNORE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\#\[ignore\s*\]").expect("rust ignore regex compiles"));
+static PY_SKIP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"@?pytest\.mark\.(?:skip|xfail)\b|@unittest\.skip\b")
+        .expect("python skip regex compiles")
+});
+static JS_SKIP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\b(?:it|test|describe)\.skip\s*\(\s*(?:['"`]|\))"#)
+        .expect("javascript skip regex compiles")
+});
+static WORKFLOW_BYPASS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bcontinue-on-error\s*:\s*true\b|^\s*if\s*:\s*false\b")
+        .expect("workflow bypass regex compiles")
 });
 
-static GATE_BYPASS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?x)
-        ^\s*\#\[ignore\s*\]
-        | \b(?:it|test|describe)\.skip\s*\(\s*(?:['"`]|\))
-        | @?pytest\.mark\.(?:skip|xfail)\b
-        | @unittest\.skip\b
-        | \bcontinue-on-error\s*:\s*true\b
-        | ^\s*if\s*:\s*false\b
-        "#,
-    )
-    .expect("gate bypass regex compiles")
-});
+fn path_extension(path: &str) -> String {
+    path.rsplit_once('.')
+        .map_or_else(String::new, |(_, ext)| ext.to_ascii_lowercase())
+}
+
+fn is_javascript(extension: &str) -> bool {
+    matches!(extension, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs")
+}
+
+fn line_has_stub_marker(path: &str, line: &str) -> bool {
+    if COMMENT_TODO.is_match(line) {
+        return true;
+    }
+    let extension = path_extension(path);
+    match extension.as_str() {
+        "rs" => RUST_STUB.is_match(line),
+        "py" => PY_STUB.is_match(line),
+        _ if is_javascript(&extension) => JS_STUB.is_match(line),
+        _ => false,
+    }
+}
+
+fn line_has_gate_bypass(path: &str, line: &str) -> bool {
+    let extension = path_extension(path);
+    match extension.as_str() {
+        "rs" => RUST_IGNORE.is_match(line),
+        "py" => PY_SKIP.is_match(line),
+        _ if is_javascript(&extension) => JS_SKIP.is_match(line),
+        "yml" | "yaml" if path.starts_with(".github/workflows/") => WORKFLOW_BYPASS.is_match(line),
+        _ => false,
+    }
+}
 
 /// Whether a changed path can carry a code-level closure marker. Documentation, evidence and
 /// data files mention markers (`todo` statuses, `#[ignore]` prose) without being unfinished
 /// code; only source files and workflow files are read by the code rules.
 #[must_use]
 pub fn is_rule_scope_path(path: &str) -> bool {
-    let extension = path
-        .rsplit_once('.')
-        .map_or_else(String::new, |(_, ext)| ext.to_ascii_lowercase());
+    let extension = path_extension(path);
     let source = matches!(
         extension.as_str(),
         "rs" | "py"
@@ -470,10 +509,10 @@ pub fn is_rule_scope_path(path: &str) -> bool {
         || (path.starts_with(".github/workflows/") && matches!(extension.as_str(), "yml" | "yaml"))
 }
 
-/// Whether an added line is relevant to one of the code-level closure rules.
+/// Whether an added line in `path` is relevant to one of the code-level closure rules.
 #[must_use]
-pub(crate) fn is_rule_relevant_added_line(line: &str) -> bool {
-    STUB_MARKER.is_match(line) || GATE_BYPASS.is_match(line)
+pub(crate) fn is_rule_relevant_added_line(path: &str, line: &str) -> bool {
+    line_has_stub_marker(path, line) || line_has_gate_bypass(path, line)
 }
 
 /// Explicit deferral phrases. A heading or an `Out of scope` section is not a deferral, and
@@ -743,13 +782,15 @@ pub fn scan_tree_with(
                         .position(|line| line.trim() == marker)
                         .map(|line| (line, ""));
                     if let Some((index, _)) = matched {
-                        let (rule_id, category, message) = if STUB_MARKER.is_match(marker) {
+                        let (rule_id, category, message) = if line_has_stub_marker(
+                            &file.path, marker,
+                        ) {
                             (
                                 "code.stub_in_claimed_path",
                                 "completeness",
                                 "An unfinished marker added by the closing PR is still present in the claimed path.",
                             )
-                        } else if GATE_BYPASS.is_match(marker) {
+                        } else if line_has_gate_bypass(&file.path, marker) {
                             (
                                 "gate.softened_gate",
                                 "verification",

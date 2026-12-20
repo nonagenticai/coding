@@ -918,8 +918,25 @@ fn code_rules_ignore_docs_status_words_and_conditional_test_guards() {
                     ],
                 },
                 PullFile {
+                    path: "tests/a.rs".to_owned(),
+                    added_lines: vec!["#[ignore]".to_owned()],
+                },
+                PullFile {
                     path: "tests/a.py".to_owned(),
-                    added_lines: vec!["#[ignore]".to_owned(), "@pytest.mark.skip".to_owned()],
+                    added_lines: vec!["@pytest.mark.skip".to_owned()],
+                },
+                PullFile {
+                    path: "scripts/check-claims.py".to_owned(),
+                    added_lines: vec![
+                        "\"pub async fn asset_publish_tx() { todo!() }\\n\"".to_owned(),
+                    ],
+                },
+                PullFile {
+                    path: "scripts/ci/tests/web_four_state.sh".to_owned(),
+                    added_lines: vec![
+                        "# Only real declarations: a line that opens `test(` / `test.skip(` / `test.only(`."
+                            .to_owned(),
+                    ],
                 },
             ],
         )],
@@ -935,7 +952,16 @@ fn code_rules_ignore_docs_status_words_and_conditional_test_guards() {
             "src/lib.rs",
             "// TODO: finish this\ntest.skip(!isDevAuth(), \"deployed has one principal\");\n#[ignore = \"needs a live endpoint\"]\n",
         ),
-        ("tests/a.py", "#[ignore]\n@pytest.mark.skip\n"),
+        ("tests/a.rs", "#[ignore]\n"),
+        ("tests/a.py", "@pytest.mark.skip\n"),
+        (
+            "scripts/check-claims.py",
+            "\"pub async fn asset_publish_tx() { todo!() }\\n\"\n",
+        ),
+        (
+            "scripts/ci/tests/web_four_state.sh",
+            "# Only real declarations: a line that opens `test(` / `test.skip(` / `test.only(`.\n",
+        ),
     ]);
     let findings = rules(&snapshot, &tree);
     let stubs: Vec<&Finding> = findings
@@ -949,7 +975,8 @@ fn code_rules_ignore_docs_status_words_and_conditional_test_guards() {
         .filter(|f| f.rule_id == "gate.softened_gate")
         .collect();
     assert_eq!(gates.len(), 2, "{gates:?}");
-    assert!(gates.iter().all(|f| f.path == "tests/a.py"));
+    assert!(gates.iter().any(|f| f.path == "tests/a.rs"));
+    assert!(gates.iter().any(|f| f.path == "tests/a.py"));
 }
 
 #[test]

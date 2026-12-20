@@ -757,7 +757,7 @@ async fn pull_files(
             .get("patch")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let added_lines = added_rule_lines(diff_patch);
+        let added_lines = added_rule_lines(diff_patch, path);
         if !added_lines.is_empty() {
             files.push(PullFile {
                 path: path.to_owned(),
@@ -770,7 +770,7 @@ async fn pull_files(
 
 /// Added lines from a unified diff patch that carry a rule-relevant marker.
 #[must_use]
-pub fn added_rule_lines(patch: &str) -> Vec<String> {
+pub fn added_rule_lines(patch: &str, path: &str) -> Vec<String> {
     let mut lines = Vec::new();
     for raw in patch.lines() {
         if raw.starts_with("+++") || !raw.starts_with('+') {
@@ -780,7 +780,8 @@ pub fn added_rule_lines(patch: &str) -> Vec<String> {
         if line.is_empty() || line.len() > 512 {
             continue;
         }
-        if is_rule_relevant_added_line(line) && !lines.iter().any(|existing| existing == line) {
+        if is_rule_relevant_added_line(path, line) && !lines.iter().any(|existing| existing == line)
+        {
             lines.push(line.to_owned());
             if lines.len() >= MAX_ADDED_LINES_PER_FILE {
                 break;
@@ -858,7 +859,7 @@ mod tests {
     fn only_rule_relevant_added_lines_are_kept() {
         let patch = "@@ -1 +1 @@\n-old\n+todo!()\n+let x = 1;\n+#[ignore]\n+// TODO later\n";
         assert_eq!(
-            added_rule_lines(patch),
+            added_rule_lines(patch, "src/lib.rs"),
             vec![
                 "#[ignore]".to_owned(),
                 "// TODO later".to_owned(),
