@@ -203,6 +203,7 @@ pub struct InlineFinding {
     pub secret_value: Option<String>,
 }
 
+#[allow(clippy::missing_fields_in_debug)] // reason: `matched`/`secret_value` can hold secret material and are redacted.
 impl std::fmt::Debug for InlineFinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InlineFinding")
