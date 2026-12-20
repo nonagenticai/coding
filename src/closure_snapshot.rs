@@ -268,6 +268,7 @@ fn json_len<T: serde::Serialize>(value: &T) -> usize {
 }
 
 type Comments = (Vec<String>, bool);
+type CommentTask = Result<(u64, Vec<String>, bool), JobError>;
 
 async fn comments_for_many(
     client: &reqwest::Client,
@@ -320,7 +321,7 @@ async fn comments_for_many(
 }
 
 fn spawn_comments(
-    set: &mut tokio::task::JoinSet<Result<(u64, Vec<String>, bool), JobError>>,
+    set: &mut tokio::task::JoinSet<CommentTask>,
     client: reqwest::Client,
     api: String,
     token: String,
