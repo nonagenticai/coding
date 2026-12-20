@@ -770,9 +770,9 @@ async fn pull_files(
 
 /// Added lines from a unified diff patch that carry a rule-relevant marker.
 #[must_use]
-pub fn added_rule_lines(patch: &str, path: &str) -> Vec<String> {
+pub fn added_rule_lines(unified_diff: &str, path: &str) -> Vec<String> {
     let mut lines = Vec::new();
-    for raw in patch.lines() {
+    for raw in unified_diff.lines() {
         if raw.starts_with("+++") || !raw.starts_with('+') {
             continue;
         }
