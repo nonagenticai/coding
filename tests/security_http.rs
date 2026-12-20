@@ -664,3 +664,135 @@ async fn dependency_routes_inventory_and_degrade_reject_foreign_workspaces() {
 
     db.finish().await;
 }
+
+#[tokio::test]
+async fn validate_reports_inline_rules_suppressions_and_security_level_grading() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+
+    // Aliased Python call caught by the inline AST engine.
+    let inline = post_json(
+        &state,
+        TENANT,
+        "/api/security/validate",
+        json!({"code": "import os as o\no.system(cmd)\n", "language": "python"}),
+    )
+    .await;
+    assert_eq!(inline.status(), StatusCode::OK);
+    let body = body_json(inline).await;
+    assert_eq!(body["is_safe"], false);
+    assert_eq!(body["risk_threshold"], 50);
+    assert!(body["risk_within_threshold"].is_boolean());
+    assert!(body["suppressed"].is_object());
+    assert!(
+        body["blocking_reasons"]
+            .as_array()
+            .is_some_and(|reasons| { reasons.iter().any(|reason| reason == "critical_finding") })
+    );
+    assert!(body["violations"].as_array().is_some_and(|violations| {
+        violations.iter().any(|violation| {
+            violation["engine"] == "in-process-inline"
+                && violation["category"] == "process_execution"
+        })
+    }));
+
+    // An inline suppression marker removes the finding and its reason is counted.
+    let suppressed = post_json(
+        &state,
+        TENANT,
+        "/api/security/validate",
+        json!({"code": "eval(x)  # nosec\n", "language": "python"}),
+    )
+    .await;
+    let body = body_json(suppressed).await;
+    assert_eq!(body["status"], "success");
+    assert_eq!(body["violation_count"], 0);
+    assert_eq!(body["is_safe"], true);
+    assert!(
+        body["suppressed"]["inline_suppression"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{body}"
+    );
+
+    // Strict level: 3 high findings (risk 30) cross the 20 threshold; standard (50) does not.
+    let strict = post_json(
+        &state,
+        TENANT,
+        "/api/security/validate",
+        json!({
+            "code": "eval(a)\neval(b)\neval(c)\n",
+            "language": "javascript",
+            "security_level": "strict"
+        }),
+    )
+    .await;
+    let strict_body = body_json(strict).await;
+    assert_eq!(strict_body["risk_threshold"], 20);
+    assert_eq!(strict_body["risk_within_threshold"], false);
+    assert!(
+        strict_body["blocking_reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons
+                .iter()
+                .any(|reason| reason == "risk_score_above_threshold")),
+        "{strict_body}"
+    );
+
+    let standard = post_json(
+        &state,
+        TENANT,
+        "/api/security/validate",
+        json!({
+            "code": "eval(a)\neval(b)\neval(c)\n",
+            "language": "javascript",
+            "security_level": "standard"
+        }),
+    )
+    .await;
+    let standard_body = body_json(standard).await;
+    assert_eq!(standard_body["risk_threshold"], 50);
+    assert_eq!(standard_body["risk_within_threshold"], true);
+    assert!(
+        !standard_body["blocking_reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons
+                .iter()
+                .any(|reason| reason == "risk_score_above_threshold")),
+        "{standard_body}"
+    );
+
+    // A degraded AST-budget validation is never safe and names the reason.
+    let big = "f(a)\n".repeat(30_000);
+    let degraded = post_json(
+        &state,
+        TENANT,
+        "/api/security/validate",
+        json!({"code": big, "language": "python", "security_level": "relaxed"}),
+    )
+    .await;
+    assert_eq!(degraded.status(), StatusCode::OK);
+    let body = body_json(degraded).await;
+    assert_eq!(body["is_safe"], false);
+    assert_eq!(body["analysis_degraded"], true);
+    assert_eq!(body["status"], "degraded");
+    assert!(
+        body["degraded_reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons
+                .iter()
+                .any(|reason| reason.as_str().is_some_and(|r| r.contains("budget")))),
+        "{body}"
+    );
+    assert!(
+        body["violations"]
+            .as_array()
+            .is_some_and(|violations| violations
+                .iter()
+                .any(|v| v["rule_id"] == "ast_budget_exceeded")),
+        "{body}"
+    );
+
+    db.finish().await;
+}

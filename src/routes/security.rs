@@ -312,6 +312,16 @@ pub struct ValidateResponse {
     pub risk_score: u32,
     /// `low`, `medium` or `high`.
     pub risk_level: String,
+    /// Risk-score ceiling for the requested `security_level` (strict 20, standard 50, relaxed 80).
+    pub risk_threshold: u32,
+    /// Whether `risk_score` is within the `security_level` threshold.
+    pub risk_within_threshold: bool,
+    /// Reasons findings block at the requested security level (Python grading categories).
+    #[serde(default)]
+    pub blocking_reasons: Vec<String>,
+    /// Findings dropped or downgraded by false-positive filters, by reason.
+    #[serde(default)]
+    pub suppressed: BTreeMap<String, u32>,
     /// Number of violations returned.
     pub violation_count: usize,
     /// Violations.
@@ -540,7 +550,17 @@ fn build_patterns_response() -> PatternsResponse {
         .collect();
     let language_engines: BTreeMap<String, Vec<String>> = supported_languages
         .iter()
-        .map(|language| (language.clone(), vec!["in-process-regex".to_owned()]))
+        .map(|language| {
+            let engines = if language == "python" {
+                vec![
+                    "in-process-regex".to_owned(),
+                    "in-process-inline".to_owned(),
+                ]
+            } else {
+                vec!["in-process-regex".to_owned()]
+            };
+            (language.clone(), engines)
+        })
         .collect();
     let dependency_ecosystems: BTreeMap<String, DependencyEcosystemCapability> = [
         "cargo", "uv", "python", "npm", "go", "maven", "gradle", "nuget", "composer", "bundler",
@@ -658,7 +678,7 @@ fn language_not_covered(raw: &str) -> AppError {
     )
 }
 
-#[allow(clippy::too_many_arguments)] // reason: one response assembly shared by all validation sources.
+#[allow(clippy::too_many_arguments)] // reason: one response assembly shared by snippet and workspace validation.
 fn build_validate_response(
     source: &str,
     language: Option<String>,
@@ -668,6 +688,7 @@ fn build_validate_response(
     files_scanned: u64,
     truncated: bool,
     mut degraded_reasons: Vec<String>,
+    suppressed: BTreeMap<String, u32>,
     sandbox_config: Option<SandboxRecommendation>,
 ) -> ValidateResponse {
     if truncated && degraded_reasons.is_empty() {
@@ -678,6 +699,10 @@ fn build_validate_response(
     let is_safe = findings.is_empty() && !analysis_degraded;
     let risk_score = scan::risk_score(&findings);
     let risk_level = scan::risk_level(risk_score).to_owned();
+    let risk_threshold = rules::risk_threshold(security_level);
+    let risk_within_threshold = risk_score <= risk_threshold;
+    let blocking_reasons =
+        rules::blocking_reasons(&findings, risk_score, security_level, analysis_degraded);
     let violation_count = findings.len();
     let message = if analysis_degraded {
         format!(
@@ -702,6 +727,10 @@ fn build_validate_response(
         is_safe,
         risk_score,
         risk_level,
+        risk_threshold,
+        risk_within_threshold,
+        blocking_reasons,
+        suppressed,
         violation_count,
         violations: findings,
         files_scanned,
@@ -760,11 +789,10 @@ fn validate_snippet(
         true,
         rules::MAX_FINDINGS,
     );
-    let degraded_reasons = if scanned.truncated {
-        vec!["snippet finding cap reached; validation is partial".to_owned()]
-    } else {
-        Vec::new()
-    };
+    let mut degraded_reasons = scanned.degraded_reasons;
+    if scanned.truncated {
+        degraded_reasons.push("snippet finding cap reached; validation is partial".to_owned());
+    }
     let sandbox_config = Some(sandbox::recommend(language, security_level));
     Ok(build_validate_response(
         "snippet",
@@ -775,6 +803,7 @@ fn validate_snippet(
         1,
         scanned.truncated,
         degraded_reasons,
+        scanned.suppressed,
         sandbox_config,
     ))
 }
@@ -833,11 +862,11 @@ async fn validate_workspace(
             true,
             rules::MAX_FINDINGS,
         );
-        let degraded_reasons = if scanned.truncated {
-            vec!["finding cap reached; validation of this file is partial".to_owned()]
-        } else {
-            Vec::new()
-        };
+        let mut degraded_reasons = scanned.degraded_reasons;
+        if scanned.truncated {
+            degraded_reasons
+                .push("finding cap reached; validation of this file is partial".to_owned());
+        }
         let sandbox_config = Some(sandbox::recommend(
             language.unwrap_or("generic"),
             security_level,
@@ -851,6 +880,7 @@ async fn validate_workspace(
             1,
             scanned.truncated,
             degraded_reasons,
+            scanned.suppressed,
             sandbox_config,
         ));
     }
@@ -887,6 +917,7 @@ async fn validate_workspace(
         outcome.files_scanned,
         outcome.truncated,
         degraded_reasons,
+        outcome.suppressed,
         sandbox_config,
     ))
 }
