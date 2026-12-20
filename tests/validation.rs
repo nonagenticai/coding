@@ -968,7 +968,7 @@ fn composite_code_validation_reports_each_type_tri_state() {
     let broken =
         validation::validate_code(&tree, "ws", "src/broken.py", "syntax").expect("code validation");
     assert_eq!(broken.status, "invalid");
-    assert!(!broken.errors.is_empty());
+    assert_ne!(broken.errors, Vec::new());
 
     let unused =
         validation::validate_code(&tree, "ws", "src/unused.py", "lint").expect("code validation");
