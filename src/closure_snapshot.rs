@@ -29,7 +29,7 @@ const MAX_COMMENTS_PER_ITEM: usize = 10;
 /// The most characters captured from one comment.
 const MAX_COMMENT_CHARS: usize = 1_000;
 /// The most concurrent comment requests in flight.
-const MAX_COMMENT_CONCURRENCY: usize = 8;
+const MAX_COMMENT_CONCURRENCY: usize = 4;
 /// Headroom left below the accepted snapshot cap for the envelope around the items.
 const SNAPSHOT_JSON_HEADROOM: usize = 64 * 1024;
 
@@ -476,11 +476,22 @@ async fn get_json(
     token: &str,
     path: &str,
 ) -> Result<Value, JobError> {
-    let response = github(client, api, token, reqwest::Method::GET, path, None).await?;
-    if !response.status.is_success() {
+    // `github` already retries three attempts; the collector doubles that with a longer
+    // exponential backoff because a large snapshot makes thousands of requests and GitHub
+    // answers intermittent 502/503/504 under that load.
+    let mut attempt = 0u32;
+    loop {
+        let response = github(client, api, token, reqwest::Method::GET, path, None).await?;
+        if response.status.is_success() {
+            return Ok(response.body);
+        }
+        if response.status.is_server_error() && attempt < 3 {
+            attempt += 1;
+            tokio::time::sleep(Duration::from_millis(1_000 * 2u64.pow(attempt))).await;
+            continue;
+        }
         return Err(github_failed(response.status, &response.body, path));
     }
-    Ok(response.body)
 }
 
 fn number(item: &Value, field: &str) -> u64 {

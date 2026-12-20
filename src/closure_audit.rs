@@ -734,6 +734,36 @@ fn referenced_open_issue(text: &str, open: &BTreeSet<u64>) -> Option<u64> {
     None
 }
 
+/// Whether a backticked token names a promised file path rather than a branch, symbol,
+/// template or command. A path carries `/` and a final segment with a file extension, and never
+/// a `::`/`:` symbol selector, a `<...>` placeholder or a glob character.
+fn is_promised_path(token: &str) -> bool {
+    if token.len() <= 2
+        || token.len() > 240
+        || !token.contains('/')
+        || token.contains("://")
+        || token.contains(char::is_whitespace)
+        || token.contains('*')
+        || token.contains('{')
+        || token.contains('}')
+        || token.contains('<')
+        || token.contains('>')
+        || token.contains(':')
+        || token.ends_with('/')
+    {
+        return false;
+    }
+    let Some((_, file)) = token.rsplit_once('/') else {
+        return false;
+    };
+    let Some((_, extension)) = file.rsplit_once('.') else {
+        return false;
+    };
+    !extension.is_empty()
+        && extension.len() <= 8
+        && extension.chars().all(|ch| ch.is_ascii_alphanumeric())
+}
+
 fn promised_paths(body: &str) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     let mut rest = body;
@@ -744,15 +774,7 @@ fn promised_paths(body: &str) -> BTreeSet<String> {
         };
         let token = rest[..end].trim().trim_start_matches("./");
         rest = &rest[end + 1..];
-        if token.len() > 2
-            && token.len() <= 240
-            && token.contains('/')
-            && !token.contains("://")
-            && !token.contains(char::is_whitespace)
-            && !token.contains('*')
-            && !token.contains('{')
-            && !token.ends_with('/')
-        {
+        if is_promised_path(token) {
             paths.insert(token.to_owned());
         }
     }
@@ -1255,6 +1277,18 @@ mod tests {
         assert_eq!(report.counts.fixed, 1);
         assert_eq!(report.counts.unchanged, 1);
         assert_eq!(report.new[0].fingerprint, new.fingerprint);
+    }
+
+    #[test]
+    fn promised_paths_exclude_branches_symbols_and_templates() {
+        let body = "Paths: `docs/plan.md`, `src/lib.rs`. Not paths: `issue/3114-governance`, \
+                    `crates/a/src/lib.rs::some_test`, `crate::Mod:fn_name`, `issue/<n>-<slug>`, \
+                    `fix/retry-on-502`.";
+        let paths = promised_paths(body);
+        assert_eq!(
+            paths.into_iter().collect::<Vec<_>>(),
+            vec!["docs/plan.md".to_owned(), "src/lib.rs".to_owned()]
+        );
     }
 
     #[test]
