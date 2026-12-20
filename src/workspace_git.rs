@@ -287,7 +287,7 @@ pub async fn fetch_tree_with_paths(
                 .map(|entry| entry.path.clone()),
         )
         .collect();
-    let mut wanted: Vec<(&ListedBlob, String)> = Vec::new();
+    let mut wanted: Vec<(String, String)> = Vec::new();
     let mut total: u64 = 0;
     for path in wanted_owned {
         let Some(entry) = by_path.get(path.as_str()) else {
@@ -305,25 +305,17 @@ pub async fn fetch_tree_with_paths(
             truncated = true;
             break;
         }
-        wanted.push((entry, entry.sha.clone()));
+        wanted.push((entry.path.clone(), entry.sha.clone()));
     }
     let mut contents: std::collections::BTreeMap<String, Vec<u8>> =
         std::collections::BTreeMap::new();
     let mut queue = wanted.into_iter();
     let mut set = tokio::task::JoinSet::new();
     for _ in 0..SELECTIVE_CONTENT_CONCURRENCY {
-        let Some((entry, sha)) = queue.next() else {
+        let Some((path, sha)) = queue.next() else {
             break;
         };
-        spawn_blob(
-            &mut set,
-            &client,
-            &api,
-            &token,
-            repo,
-            entry.path.clone(),
-            sha,
-        );
+        spawn_blob(&mut set, &client, &api, &token, repo, path, sha);
     }
     while let Some(joined) = set.join_next().await {
         let (path, data) = joined.map_err(|err| {
@@ -334,16 +326,8 @@ pub async fn fetch_tree_with_paths(
             )
         })??;
         contents.insert(path, data);
-        if let Some((entry, sha)) = queue.next() {
-            spawn_blob(
-                &mut set,
-                &client,
-                &api,
-                &token,
-                repo,
-                entry.path.clone(),
-                sha,
-            );
+        if let Some((path, sha)) = queue.next() {
+            spawn_blob(&mut set, &client, &api, &token, repo, path, sha);
         }
     }
     let mut tree = Tree::new();
