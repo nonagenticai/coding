@@ -297,10 +297,10 @@ async fn comments_for_many(
         );
     }
     while let Some(joined) = set.join_next().await {
-        let (number, comments, was_truncated) = joined.map_err(|error| {
+        let (number, comments, was_truncated) = joined.map_err(|join_error| {
             error(
                 "github_api_error",
-                &format!("a comment reader task failed: {error}"),
+                &format!("a comment reader task failed: {join_error}"),
             )
         })??;
         *truncated |= was_truncated;
@@ -320,7 +320,7 @@ async fn comments_for_many(
 }
 
 fn spawn_comments(
-    set: &mut tokio::task::JoinSet<(u64, Vec<String>, bool)>,
+    set: &mut tokio::task::JoinSet<Result<(u64, Vec<String>, bool), JobError>>,
     client: reqwest::Client,
     api: String,
     token: String,
