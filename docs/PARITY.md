@@ -111,7 +111,7 @@ library.
 |---|---|---|
 | Repo read: file/tree/`get-repository`/`get-branch`/`compare*` | **ported** — `repo_tree`/`repo_file` job kinds and `POST /api/github` gateway reads (`repos_get`, `repos_list`, `branches_list`/`get`, `commits_get`/`files`/`compare`, `pulls_get`/`files`/`list`, `repo_tree`, `repo_contents`, `code_search`) over the source allowlist with the App token | **ported** |
 | Delivery: `fork`, `create-upstream-pr`, `apply-changes`, `create-pull-request`, `mark-pull-request-ready`, `update-pull-request-body` | **partial** — `github_op` creates/updates a branch + PR from an overlaid tree (`src/deliver.rs`) with `branch`, `commit_message`, `body`, `draft`, `mark_ready`, `prune`, `root` and include/exclude filters; no fork | **ported** (no fork) |
-| `validate-pull-request` (security/performance/quality/comprehensive) | **partial** — `POST /api/validation/pr` (`src/git/pr_validation.rs`) computes a deterministic rule-based PR validation over two workspace revisions (diff, changed files/symbols, graph impact, security/context findings, score); no network, no model semantic review | **ported (rule-based)** |
+| `validate-pull-request` (security/performance/quality/comprehensive) | **partial** — `POST /api/validation/pr` (`src/git/pr_validation.rs`) computes a deterministic rule-based PR validation over two workspace revisions: diff, changed files/symbols, symbol-outline AST diff and public API breaking-change detection, graph impact, deterministic security/logic-safety/performance/maintainability analyzers, richer test-coverage correlation, documentation-sync and stale-reference checks, test recommendations and score; no network, no model semantic review (`semantic_review.performed = false`) | **ported (rule-based)** |
 | `pr-actions/*` callbacks, `webhooks/webhook` receiver | **partial** — `POST /api/webhooks/github` verifies the GitHub `X-Hub-Signature-256` HMAC over the raw bounded body, stores deliveries idempotently by delivery id in `github_webhook_events`, and `POST /api/webhooks/list` lists them tenant-scoped; `pr-actions/*` callback automation is absent | **webhook intake ported; callbacks dropped** |
 | Issues/PRs API: get/list/comment/labels/close/merge/pr-checks/list-pr-files/list-workflow-runs | **ported** — `POST /api/github` typed gateway (`src/github_gateway.rs`, 47 closed operations): issues/labels/assignees/milestones, branches/commits/compare, pulls/reviews/checks/merge, Actions runs and workflows, `repos_get`/`repos_list`, with bounded diff reads; reads need `CODING_SOURCE_REPOS`, writes `CODING_OUTPUT_REPOS`, merge/workflow `CODING_GITHUB_ADMIN_REPOS` | **ported** |
 | `ci-wait`, `ci-wait/{id}` (durable wait for PR checks) | **ported** — `ci_wait` job kind (worker-side, no Pod) polls GitHub check runs and Actions runs for a PR or commit to terminal state or timeout; missing checks never report success | **ported** |
@@ -182,6 +182,18 @@ hunt, test failure, architecture classification facts with a closed ArchiMate 3.
 structural similarity) and `/api/annotations/*` records append-only annotations/proposals; no
 LLM call, prompt, generated prose, model verdict or generated fix exists (`src/annotations/`).
 Conveyor and inference-router own the estate's LLM path.
+
+**LLM-only guards intentionally not ported.** `coding-ai`'s honesty and grounding guards (for
+example `test_ai_analysis_router_honesty.py`) protect generated-prose and model-verdict paths that
+do not exist here: this service makes no model call, builds no prompt and returns no model
+verdict or generated fix, so there is no model-facing surface to guard and those tests are
+deliberately not ported. The equivalent deterministic invariants are enforced instead by the
+evidence bundle `ai_boundary` (`generated_prose`, `model_verdict`, `generated_fix` and
+`external_model_call` are always `false`), `missing`/`degraded` signal statuses that are never
+fabricated as `available`, closed-set ArchiMate proposal validation with `source_refs` grounded
+against the pinned workspace tree when one is available (abstaining honestly for job targets with
+no pinned revision), and test history where a run that executed zero tests is `not_run` and never
+counted as a pass.
 
 ### coding-realtime (port 8694)
 
@@ -347,6 +359,13 @@ without the graph DB or containers (`src/intelligence/`, issue #111):
   Java, C#, Gherkin and SQL facts;
 - graph analyses: module cycles, coupling, route inventory, dead-code candidates and glob boundary
   rules (`.coding/architecture.json`);
+- multi-language internal import resolution in `src/intelligence/imports.rs`: JS/TS relative
+  specifiers, `tsconfig`/`jsconfig` `paths`/`baseUrl` (including relative `extends`) and workspace
+  `package.json` packages; Go module paths to non-test package files; Rust crate/mod/`use` groups;
+  Java declared packages and wildcards; C# namespaces, `using`/`using static`/aliases and
+  fully-qualified references. Non-literal dynamic imports and possibly-internal imports that
+  resolve to no file are recorded as explicit `graph.import_issues`; every architecture rule whose
+  scope contains such an importer reports `not_computed`, never `pass`;
 - programmatic UML/architecture diagrams (`coding.diagram/1`) as conveyor-uml JSON
   (`conveyor-uml-2.5.1-v1` profile: class, package, component, sequence, use_case) and Mermaid /
   PlantUML / DOT text, deterministic and anchored to code;
@@ -417,7 +436,9 @@ The workspace-facing families from the retired fleet now exist in Rust, all tena
 - **Annotations and evidence** — `/api/evidence/*` and `/api/annotations/*`
   (`src/annotations/`, migration `0022_annotations.sql`): bounded, versioned `coding.evidence/1`
   bundles and append-only annotations (`note`, `review`, `proposal`, `evidence`) with explicit
-  supersede and soft delete; ArchiMate proposals are validated against the closed schema.
+  supersede and soft delete; ArchiMate proposals are validated against the closed schema and their
+  `source_refs` are grounded against the pinned workspace tree on create/supersede when one is
+  available (job targets without a pinned revision abstain honestly).
   **No LLM call is made**: these intentionally replace `coding-ai` rather than porting it.
 - **Webhooks** — `POST /api/webhooks/github` and `POST /api/webhooks/list`
   (`src/routes/webhooks.rs`, migration `0020_github.sql`): HMAC-SHA256 verification over the raw

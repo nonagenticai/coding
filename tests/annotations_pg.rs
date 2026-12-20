@@ -753,3 +753,144 @@ async fn job_annotations_and_evidence_bundles_are_grounded() {
     assert_eq!(body["error"]["code"], "workspace_not_found");
     db.finish().await;
 }
+
+#[tokio::test]
+async fn proposal_source_refs_are_grounded_on_create_and_supersede() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let meta = create_workspace(&db.pool, TENANT).await;
+
+    let valid = json!({"elements": [{
+        "name": "Coding API",
+        "archimate_type": "application_service",
+        "source_refs": [{"path": "src/lib.rs", "start_line": 1, "end_line": 3}]
+    }]});
+    let created = post_ok(
+        &state,
+        TENANT,
+        "/api/annotations/create",
+        json!({
+            "target_kind": "workspace_revision",
+            "kind": "proposal",
+            "workspace_id": meta.id,
+            "revision": meta.revision,
+            "title": "Grounded proposal",
+            "content": valid,
+            "author": "architect"
+        }),
+    )
+    .await;
+    let proposal_id = created["id"].as_str().expect("id").to_owned();
+
+    let missing_path = json!({"elements": [{
+        "name": "Coding API",
+        "archimate_type": "application_service",
+        "source_refs": [{"path": "src/missing.rs", "start_line": 1}]
+    }]});
+    let (status, body) = post_status(
+        &state,
+        TENANT,
+        "/api/annotations/create",
+        json!({
+            "target_kind": "workspace_revision",
+            "kind": "proposal",
+            "workspace_id": meta.id,
+            "revision": meta.revision,
+            "title": "Fabricated path",
+            "content": missing_path,
+            "author": "architect"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("does not exist in the pinned workspace tree")),
+        "{body}"
+    );
+
+    let out_of_range = json!({"elements": [{
+        "name": "Coding API",
+        "archimate_type": "application_service",
+        "source_refs": [{"path": "src/lib.rs", "start_line": 1, "end_line": 9999}]
+    }]});
+    let (status, body) = post_status(
+        &state,
+        TENANT,
+        "/api/annotations/create",
+        json!({
+            "target_kind": "workspace_revision",
+            "kind": "proposal",
+            "workspace_id": meta.id,
+            "revision": meta.revision,
+            "title": "Fabricated line",
+            "content": out_of_range,
+            "author": "architect"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("exceeds")),
+        "{body}"
+    );
+
+    // Supersede runs the same grounding check against the old row's pinned revision.
+    let (status, body) = post_status(
+        &state,
+        TENANT,
+        "/api/annotations/supersede",
+        json!({
+            "id": proposal_id,
+            "kind": "proposal",
+            "title": "Replacement with fabricated path",
+            "author": "architect",
+            "content": {"elements": [{
+                "name": "Coding API",
+                "archimate_type": "application_service",
+                "source_refs": [{"path": "src/nope.rs"}]
+            }]}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // A job target carries no pinned revision: grounding abstains honestly and accepts the
+    // shape-valid proposal rather than pretending the references were verified.
+    let job = store::create_job(
+        &db.pool,
+        TENANT,
+        JobKind::Analyze,
+        Some(&meta.id),
+        &json!({}),
+        None,
+        900,
+        "hash-grounding",
+    )
+    .await
+    .expect("create job");
+    let accepted = post_ok(
+        &state,
+        TENANT,
+        "/api/annotations/create",
+        json!({
+            "target_kind": "job",
+            "kind": "proposal",
+            "job_id": job.id,
+            "title": "Job proposal",
+            "content": {"elements": [{
+                "name": "Coding API",
+                "archimate_type": "application_service",
+                "source_refs": [{"path": "src/not-pinned.rs"}]
+            }]},
+            "author": "architect"
+        }),
+    )
+    .await;
+    assert_eq!(accepted["status"], "active");
+
+    db.finish().await;
+}

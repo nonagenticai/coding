@@ -1248,12 +1248,9 @@ mod tests {
     fn service_graph_aggregates_component_calls_and_imports() {
         let tree = tree_of(&[
             ("a/Cargo.toml", "[package]\nname=\"a\"\n"),
-            (
-                "a/src/a.rs",
-                "use crate::b::run;\npub fn entry() { run(); }\n",
-            ),
+            ("a/src/lib.rs", "use b::run;\npub fn entry() { run(); }\n"),
             ("b/Cargo.toml", "[package]\nname=\"b\"\n"),
-            ("b/src/b.rs", "pub fn run() {}\n"),
+            ("b/src/lib.rs", "pub fn run() {}\n"),
         ]);
         let report = service_graph_document(&tree, &Scope::default()).expect("service graph");
         assert!(report.nodes.iter().any(|node| node.path == "a"));

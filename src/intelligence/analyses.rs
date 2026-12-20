@@ -610,16 +610,13 @@ mod tests {
     fn fixture() -> (crate::workspace::Tree, BTreeMap<&'static str, &'static str>) {
         let files: Vec<(&'static str, &'static str)> = vec![
             ("a/Cargo.toml", "[package]\nname=\"a\"\n"),
-            ("a/src/a.rs", "use crate::b::b;\npub fn alpha() { b(); }\n"),
+            ("a/src/lib.rs", "use b::b;\npub fn alpha() { b(); }\n"),
             (
                 "a/src/a_api.rs",
                 "pub fn handler() { alpha(); }\npub fn setup() { axum::Router::new().route(\"/x\", get(handler)); }\n",
             ),
             ("b/Cargo.toml", "[package]\nname=\"b\"\n"),
-            (
-                "b/src/b.rs",
-                "use crate::a::alpha;\npub fn b() { alpha(); }\n",
-            ),
+            ("b/src/lib.rs", "use a::alpha;\npub fn b() { alpha(); }\n"),
             ("b/src/unused.rs", "pub fn never_called() {}\n"),
             (
                 "specs/x.feature",

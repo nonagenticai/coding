@@ -183,15 +183,9 @@ fn references_and_consistency_over_workspace_source() {
 fn architecture_rules_over_graph_and_config_are_reported_per_rule() {
     let tree = tree_of(&[
         ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
-        (
-            "a/src/a.rs",
-            "use crate::b::run;\npub fn alpha() { run(); }\n",
-        ),
+        ("a/src/lib.rs", "use b::run;\npub fn alpha() { run(); }\n"),
         ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
-        (
-            "b/src/b.rs",
-            "use crate::a::alpha;\npub fn run() { alpha(); }\n",
-        ),
+        ("b/src/lib.rs", "use a::alpha;\npub fn run() { alpha(); }\n"),
         (".coding/architecture.json", ARCHITECTURE_JSON),
     ]);
     let scope = Scope::default();
@@ -262,6 +256,230 @@ fn architecture_rules_over_graph_and_config_are_reported_per_rule() {
     let bundle_rules = bundle.rules.expect("rules field is additive and populated");
     assert_eq!(bundle_rules.rules.len(), 2);
     assert_ne!(bundle.digest, "");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // reason: one multi-language resolution table across five families.
+fn multilanguage_import_resolution_drives_rule_verdicts() {
+    // JS/TS: tsconfig `paths` alias and a workspace package both resolve to internal files.
+    let js_tree = tree_of(&[
+        ("package.json", r#"{"name": "monorepo", "private": true}"#),
+        ("apps/web/package.json", r#"{"name": "@app/web"}"#),
+        (
+            "apps/web/tsconfig.json",
+            r#"{
+                // comment
+                "compilerOptions": {
+                    "baseUrl": ".",
+                    "paths": {"@/*": ["src/*"]},
+                },
+            }"#,
+        ),
+        ("apps/web/src/util.ts", "export const util = 1;\n"),
+        (
+            "apps/web/src/app.ts",
+            "import { util } from \"@/util\";\nimport { lib } from \"@acme/lib\";\n",
+        ),
+        (
+            "packages/lib/package.json",
+            r#"{"name": "@acme/lib", "main": "src/index.ts"}"#,
+        ),
+        ("packages/lib/src/index.ts", "export const lib = 2;\n"),
+    ]);
+    let graph = build_graph(&js_tree, &Scope::default()).expect("js graph");
+    let js_edges: Vec<(String, String)> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == coding::intelligence::EdgeKind::Imports)
+        .map(|edge| (edge.from.clone(), edge.to.clone()))
+        .collect();
+    assert!(
+        js_edges.contains(&(
+            "file:apps/web/src/app.ts".to_owned(),
+            "file:apps/web/src/util.ts".to_owned()
+        )),
+        "{js_edges:?}"
+    );
+    assert!(
+        js_edges.contains(&(
+            "file:apps/web/src/app.ts".to_owned(),
+            "file:packages/lib/src/index.ts".to_owned()
+        )),
+        "{js_edges:?}"
+    );
+    let mut forbid = RuleSpec {
+        name: Some("web-must-not-use-lib".to_owned()),
+        kind: "no_import".to_owned(),
+        from: vec!["apps/web".to_owned()],
+        forbid: vec!["packages/lib".to_owned()],
+        layers: Vec::new(),
+        max: None,
+        unit: None,
+    };
+    let report = rules::evaluate(&graph, &[forbid.clone()]);
+    assert_eq!(report.rules[0].status, "fail", "{:?}", report.rules[0]);
+    forbid.from = vec!["packages/lib".to_owned()];
+    forbid.forbid = vec!["apps/web".to_owned()];
+    let report = rules::evaluate(&graph, &[forbid]);
+    assert_eq!(report.rules[0].status, "pass", "{:?}", report.rules[0]);
+
+    // Go: a module-internal import resolves to every non-test .go file in the directory.
+    let go_tree = tree_of(&[
+        ("go.mod", "module example.com/app\n\ngo 1.23\n"),
+        (
+            "cmd/run/main.go",
+            "package main\nimport \"example.com/app/internal/user\"\nfunc main() { _ = user.Name() }\n",
+        ),
+        (
+            "internal/user/user.go",
+            "package user\nfunc Name() string { return \"x\" }\n",
+        ),
+        (
+            "internal/user/user_test.go",
+            "package user\nimport \"testing\"\nfunc TestName(t *testing.T) {}\n",
+        ),
+    ]);
+    let graph = build_graph(&go_tree, &Scope::default()).expect("go graph");
+    let go_edges: Vec<(String, String)> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == coding::intelligence::EdgeKind::Imports)
+        .map(|edge| (edge.from.clone(), edge.to.clone()))
+        .collect();
+    assert_eq!(
+        go_edges,
+        vec![(
+            "file:cmd/run/main.go".to_owned(),
+            "file:internal/user/user.go".to_owned()
+        )]
+    );
+
+    // Java: package imports and wildcard imports resolve to the declared class file.
+    let java_tree = tree_of(&[
+        (
+            "src/main/java/com/acme/App.java",
+            "package com.acme;\nimport com.acme.util.Helper;\nimport com.acme.util.*;\npublic class App { void run() { Helper.go(); } }\n",
+        ),
+        (
+            "src/main/java/com/acme/util/Helper.java",
+            "package com.acme.util;\npublic class Helper { public static void go() {} }\n",
+        ),
+    ]);
+    let graph = build_graph(&java_tree, &Scope::default()).expect("java graph");
+    assert!(
+        graph.edges.iter().any(|edge| {
+            edge.kind == coding::intelligence::EdgeKind::Imports
+                && edge.from == "file:src/main/java/com/acme/App.java"
+                && edge.to == "file:src/main/java/com/acme/util/Helper.java"
+        }),
+        "{:?}",
+        graph.edges
+    );
+
+    // C#: using directives and fully-qualified references resolve to the namespace file.
+    let cs_tree = tree_of(&[
+        (
+            "Acme/App.cs",
+            "namespace Acme.App\n{\n    using Acme.Infra;\n    public class App\n    {\n        public void Run() { Acme.Infra.Db.Open(); }\n    }\n}\n",
+        ),
+        (
+            "Acme/Infra/Db.cs",
+            "namespace Acme.Infra\n{\n    public class Db { public static void Open() {} }\n}\n",
+        ),
+    ]);
+    let graph = build_graph(&cs_tree, &Scope::default()).expect("csharp graph");
+    assert!(
+        graph.edges.iter().any(|edge| {
+            edge.kind == coding::intelligence::EdgeKind::Imports
+                && edge.from == "file:Acme/App.cs"
+                && edge.to == "file:Acme/Infra/Db.cs"
+        }),
+        "{:?}",
+        graph.edges
+    );
+
+    // Non-literal dynamic imports and unresolved internal imports make a rule not_computed.
+    let dynamic_tree = tree_of(&[
+        ("web/package.json", r#"{"name": "web"}"#),
+        (
+            "web/src/dyn.ts",
+            "export async function load(name: string) { return import(name); }\n",
+        ),
+        ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+        (
+            "a/src/domain/mod.rs",
+            "use crate::missing::thing;\npub fn alpha() {}\n",
+        ),
+        ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+        ("b/src/lib.rs", "pub fn beta() {}\n"),
+    ]);
+    let graph = build_graph(&dynamic_tree, &Scope::default()).expect("dynamic graph");
+    assert!(
+        graph
+            .import_issues
+            .iter()
+            .any(|issue| issue.kind == "dynamic_import"
+                && issue.path == "web/src/dyn.ts"
+                && issue
+                    .reason
+                    .contains("non-literal dynamic import in web/src/dyn.ts")),
+        "{:?}",
+        graph.import_issues
+    );
+    assert!(
+        graph
+            .import_issues
+            .iter()
+            .any(|issue| issue.kind == "unresolved_internal" && issue.path == "a/src/domain/mod.rs"),
+        "{:?}",
+        graph.import_issues
+    );
+    let rule_spec = RuleSpec {
+        name: Some("web-forbids-a".to_owned()),
+        kind: "no_import".to_owned(),
+        from: vec!["web".to_owned()],
+        forbid: vec!["a".to_owned()],
+        layers: Vec::new(),
+        max: None,
+        unit: None,
+    };
+    let report = rules::evaluate(&graph, &[rule_spec]);
+    assert_eq!(
+        report.rules[0].status, "not_computed",
+        "{:?}",
+        report.rules[0]
+    );
+    assert!(
+        report.rules[0]
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("dynamic_import")),
+        "{:?}",
+        report.rules[0]
+    );
+    let rust_rule = RuleSpec {
+        name: Some("a-forbids-b".to_owned()),
+        kind: "no_import".to_owned(),
+        from: vec!["a".to_owned()],
+        forbid: vec!["b".to_owned()],
+        layers: Vec::new(),
+        max: None,
+        unit: None,
+    };
+    let report = rules::evaluate(&graph, &[rust_rule]);
+    assert_eq!(
+        report.rules[0].status, "not_computed",
+        "{:?}",
+        report.rules[0]
+    );
+    assert!(
+        report.rules[0]
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("unresolved_internal")),
+        "{:?}",
+        report.rules[0]
+    );
 }
 
 #[test]

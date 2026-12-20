@@ -312,6 +312,18 @@ pub fn validate_annotation_content(
     })
 }
 
+/// Validate a proposal's shape and ground its `source_refs` against an optional pinned tree.
+///
+/// # Errors
+///
+/// A message from shape validation or from a source reference that does not ground in `tree`.
+pub fn validate_proposal_grounding(
+    content: &Value,
+    tree: Option<&crate::workspace::Tree>,
+) -> Result<archimate::GroundingReport, String> {
+    archimate::validate_proposal_content_grounded(content, tree)
+}
+
 /// Parsed annotation target fields: kind, workspace id, revision and job id.
 type TargetShape = (
     AnnotationTargetKind,
