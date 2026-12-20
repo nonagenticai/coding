@@ -338,7 +338,7 @@ async fn api(State(stub): State<Stub>, request: Request) -> Response {
         return Json(json!([
             {
                 "number": 1, "title": "closed issue", "state_reason": "completed",
-                "body": "Implemented.", "pull_request": null
+                "body": "Implemented."
             },
             {
                 "number": 5, "title": "closed pr", "state_reason": "completed",
