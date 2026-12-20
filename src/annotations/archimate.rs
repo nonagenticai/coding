@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 
+use crate::workspace::{Tree, validate_path};
+
 /// `ArchiMate` version the allowed type list follows.
 pub const ARCHIMATE_VERSION: &str = "archimate-3.2";
 /// Largest number of elements one proposal may carry.
@@ -449,6 +451,165 @@ pub fn validate_proposal_content(content: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Result of grounding a proposal's `source_refs` against a pinned workspace tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroundingReport {
+    /// `checked`, `abstained` or `not_applicable`.
+    pub status: String,
+    /// Why grounding abstained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Source references whose path was checked in the tree.
+    pub refs_checked: usize,
+    /// Source references with line numbers that could not be verified (non-text file).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lines_unverifiable: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn source_refs_of(content: &Value) -> Vec<(String, Option<u32>, Option<u32>)> {
+    let mut refs = Vec::new();
+    let Some(elements) = content.get("elements").and_then(Value::as_array) else {
+        return refs;
+    };
+    for element in elements {
+        let Some(items) = element.get("source_refs").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            let Some(path) = item.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let start = item
+                .get("start_line")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok());
+            let end = item
+                .get("end_line")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok());
+            refs.push((path.to_owned(), start, end));
+        }
+    }
+    refs
+}
+
+/// Whether a proposal carries at least one `source_refs` path.
+#[must_use]
+pub fn has_source_refs(content: &Value) -> bool {
+    !source_refs_of(content).is_empty()
+}
+
+/// Validate a proposal's closed `ArchiMate` shape, then ground its `source_refs` against `tree`.
+///
+/// When `tree` is `None` (for example a job target with no pinned revision) the check abstains
+/// with `status = "abstained"` rather than pretending the references were verified. Shape and
+/// line-ordering rules are always enforced.
+///
+/// # Errors
+///
+/// A message naming the first malformed field or a source reference whose path is invalid,
+/// absent from the pinned tree, or whose line range exceeds the file.
+pub fn validate_proposal_content_grounded(
+    content: &Value,
+    tree: Option<&Tree>,
+) -> Result<GroundingReport, String> {
+    validate_proposal_content(content)?;
+    let refs = source_refs_of(content);
+    if refs.is_empty() {
+        return Ok(GroundingReport {
+            status: "not_applicable".to_owned(),
+            reason: None,
+            refs_checked: 0,
+            lines_unverifiable: 0,
+        });
+    }
+    let Some(tree) = tree else {
+        return Ok(GroundingReport {
+            status: "abstained".to_owned(),
+            reason: Some(
+                "no pinned workspace tree is available for this target; source_refs were not checked against files"
+                    .to_owned(),
+            ),
+            refs_checked: 0,
+            lines_unverifiable: 0,
+        });
+    };
+    // Walk the original structure to keep element/index context in error messages.
+    let mut checked = 0usize;
+    let mut unverifiable = 0usize;
+    if let Some(elements) = content.get("elements").and_then(Value::as_array) {
+        for (element_index, element) in elements.iter().enumerate() {
+            let Some(items) = element.get("source_refs").and_then(Value::as_array) else {
+                continue;
+            };
+            for (ref_index, item) in items.iter().enumerate() {
+                let context = format!("elements[{element_index}].source_refs[{ref_index}]");
+                let Some(path) = item.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                validate_path(path).map_err(|_| {
+                    format!("{context}.path {path:?} is not a valid workspace-relative path")
+                })?;
+                let Some(file) = tree.get(path) else {
+                    return Err(format!(
+                        "{context}.path {path:?} does not exist in the pinned workspace tree"
+                    ));
+                };
+                if file.symlink {
+                    return Err(format!(
+                        "{context}.path {path:?} is a symlink, not a regular file"
+                    ));
+                }
+                checked += 1;
+                let start = item
+                    .get("start_line")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok());
+                let end = item
+                    .get("end_line")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok());
+                if start.is_none() && end.is_none() {
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(&file.data) else {
+                    unverifiable += 1;
+                    continue;
+                };
+                if crate::workspace::is_binary(&file.data) {
+                    unverifiable += 1;
+                    continue;
+                }
+                let line_count = u64::try_from(text.lines().count()).unwrap_or(u64::MAX);
+                if let Some(start) = start
+                    && u64::from(start) > line_count
+                {
+                    return Err(format!(
+                        "{context}.start_line {start} exceeds the {line_count} line(s) of {path:?}"
+                    ));
+                }
+                if let Some(end) = end
+                    && u64::from(end) > line_count
+                {
+                    return Err(format!(
+                        "{context}.end_line {end} exceeds the {line_count} line(s) of {path:?}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(GroundingReport {
+        status: "checked".to_owned(),
+        reason: None,
+        refs_checked: checked,
+        lines_unverifiable: unverifiable,
+    })
 }
 
 #[cfg(test)]

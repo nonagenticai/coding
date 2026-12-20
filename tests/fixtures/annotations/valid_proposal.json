@@ -8,7 +8,7 @@
       "layer": "application",
       "description": "Deterministic code-check service",
       "source_refs": [
-        {"path": "src/routes/mod.rs", "start_line": 1, "end_line": 5}
+        {"path": "src/lib.rs", "start_line": 1, "end_line": 5}
       ]
     },
     {

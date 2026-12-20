@@ -1736,12 +1736,9 @@ pub async fn run_in_with(
                                 }
                             }
                         }
-                        let status = if failed {
-                            CheckStatus::Failed
-                        } else {
-                            CheckStatus::Passed
-                        };
                         let mut test_reason: Option<String> = None;
+                        let mut saw_test_report = false;
+                        let mut executed_tests = 0usize;
                         if let Some(report_path) = &junit_report_path {
                             if report_path.is_file() {
                                 match crate::runner::junit::parse_file(
@@ -1749,7 +1746,13 @@ pub async fn run_in_with(
                                     unit.name,
                                     step.name,
                                 ) {
-                                    Ok(report) => result.tests.push(report),
+                                    Ok(report) => {
+                                        saw_test_report = true;
+                                        executed_tests = executed_tests.saturating_add(
+                                            report.total.saturating_sub(report.skipped),
+                                        );
+                                        result.tests.push(report);
+                                    }
                                     Err(error) => {
                                         test_reason = Some(format!(
                                             "JUnit report could not be parsed: {error}"
@@ -1765,7 +1768,13 @@ pub async fn run_in_with(
                                 unit.name,
                                 step.name,
                             ) {
-                                Ok(report) => result.tests.push(report),
+                                Ok(report) => {
+                                    saw_test_report = true;
+                                    executed_tests = executed_tests.saturating_add(
+                                        report.total.saturating_sub(report.skipped),
+                                    );
+                                    result.tests.push(report);
+                                }
                                 Err(error) => {
                                     test_reason =
                                         Some(format!("Go test JSON could not be parsed: {error}"));
@@ -1812,7 +1821,13 @@ pub async fn run_in_with(
                                     unit.name,
                                     step.name,
                                 ) {
-                                    Ok(report) => result.tests.push(report),
+                                    Ok(report) => {
+                                        saw_test_report = true;
+                                        executed_tests = executed_tests.saturating_add(
+                                            report.total.saturating_sub(report.skipped),
+                                        );
+                                        result.tests.push(report);
+                                    }
                                     Err(error) => {
                                         test_reason = Some(format!(
                                             "JUnit report could not be parsed: {error}"
@@ -1825,6 +1840,9 @@ pub async fn run_in_with(
                                 &outcome.stdout,
                                 unit.name,
                             ) {
+                                saw_test_report = true;
+                                executed_tests = executed_tests
+                                    .saturating_add(report.total.saturating_sub(report.skipped));
                                 result.tests.push(report);
                             }
                         } else if step.name == "dotnet test" {
@@ -1834,7 +1852,13 @@ pub async fn run_in_with(
                                 match crate::runner::junit::parse_trx_file(
                                     trx_path, unit.name, step.name,
                                 ) {
-                                    Ok(report) => result.tests.push(report),
+                                    Ok(report) => {
+                                        saw_test_report = true;
+                                        executed_tests = executed_tests.saturating_add(
+                                            report.total.saturating_sub(report.skipped),
+                                        );
+                                        result.tests.push(report);
+                                    }
                                     Err(error) => {
                                         test_reason = Some(format!(
                                             "TRX report could not be parsed: {error}"
@@ -1848,8 +1872,18 @@ pub async fn run_in_with(
                                 &outcome.stdout,
                                 unit.name,
                             ) {
+                                saw_test_report = true;
+                                executed_tests = executed_tests
+                                    .saturating_add(report.total.saturating_sub(report.skipped));
                                 result.tests.push(report);
                             }
+                        }
+                        let status = test_step_status(failed, saw_test_report, executed_tests);
+                        if !failed && saw_test_report && executed_tests == 0 {
+                            test_reason = Some(
+                                "the test step executed zero tests; a run that executed nothing is not a pass"
+                                    .to_owned(),
+                            );
                         }
                         result.checks.push(Check {
                             source: unit.name.map(str::to_owned),
@@ -1928,6 +1962,17 @@ pub async fn run_in_with(
     finish(result)
 }
 
+/// A test step that produced a report claiming zero executed tests is not a pass.
+fn test_step_status(failed: bool, saw_test_report: bool, executed_tests: usize) -> CheckStatus {
+    if failed {
+        CheckStatus::Failed
+    } else if saw_test_report && executed_tests == 0 {
+        CheckStatus::Unavailable
+    } else {
+        CheckStatus::Passed
+    }
+}
+
 /// Derive the verdict and the human summary from the checks collected so far.
 ///
 /// An `unavailable` check never decides the verdict by itself: a job where some checks ran and
@@ -1951,7 +1996,10 @@ fn finish(mut result: RunnerResult) -> RunnerResult {
         .filter(|check| check.status == CheckStatus::Unavailable)
         .count();
     if failing.is_empty() {
-        if passed == 0 && unavailable > 0 {
+        if total == 0 {
+            result.status = Status::Unsupported;
+            result.summary = "no checks ran".to_owned();
+        } else if passed == 0 && unavailable > 0 {
             result.status = Status::Unsupported;
             result.summary = result
                 .checks
@@ -3753,6 +3801,25 @@ mod tests {
     use crate::runner::result::{
         AnalysisReport, DuplicationReport, FamilyReport, FamilyStatus, Findings,
     };
+
+    #[test]
+    fn a_job_with_zero_checks_and_zero_executed_tests_is_never_a_pass() {
+        let empty = finish(RunnerResult::new(Status::Succeeded, ""));
+        assert_eq!(empty.status, Status::Unsupported, "{empty:?}");
+        assert_eq!(empty.summary, "no checks ran");
+        assert_eq!(
+            test_step_status(false, true, 0),
+            CheckStatus::Unavailable,
+            "a report with zero executed tests is not a pass"
+        );
+        assert_eq!(test_step_status(false, true, 3), CheckStatus::Passed);
+        assert_eq!(test_step_status(true, true, 0), CheckStatus::Failed);
+        assert_eq!(
+            test_step_status(false, false, 0),
+            CheckStatus::Passed,
+            "a non-test step with no test report keeps its exit-code verdict"
+        );
+    }
 
     #[test]
     fn parses_both_sccache_stats_shapes_and_refuses_a_guess() {

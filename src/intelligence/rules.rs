@@ -14,6 +14,7 @@ use utoipa::ToSchema;
 
 use crate::workspace::Tree;
 
+use super::imports::ImportResolutionIssue;
 use super::{EdgeKind, Graph, Scope, digest_value, graph, truncate};
 
 /// Schema identifier of the architecture-rules report.
@@ -272,7 +273,7 @@ pub fn evaluate(graph: &Graph, rules: &[RuleSpec]) -> RulesReport {
                 continue;
             }
         };
-        let evaluation = match rule.kind.as_str() {
+        let mut evaluation = match rule.kind.as_str() {
             "no_import" => evaluate_no_import(index, rule, unit_name, edges, graph.truncated),
             "layers" => evaluate_layers(index, rule, unit_name, edges, graph.truncated),
             "no_cycles" => evaluate_no_cycles(index, rule, unit_name, edges, graph.truncated),
@@ -289,6 +290,13 @@ pub fn evaluate(graph: &Graph, rules: &[RuleSpec]) -> RulesReport {
                 evaluation
             }
         };
+        if evaluation.status == "pass"
+            && let Some(reason) =
+                rule_import_issue_reason(rule, unit_name, &graph.import_issues, &file_module)
+        {
+            evaluation.status = "not_computed".to_owned();
+            evaluation.reason = Some(reason);
+        }
         evaluations.push(evaluation);
     }
 
@@ -324,6 +332,46 @@ pub fn evaluate(graph: &Graph, rules: &[RuleSpec]) -> RulesReport {
         report.digest = digest;
     }
     report
+}
+
+fn rule_import_issue_reason(
+    rule: &RuleSpec,
+    unit: &str,
+    issues: &[ImportResolutionIssue],
+    file_module: &BTreeMap<String, String>,
+) -> Option<String> {
+    if issues.is_empty() {
+        return None;
+    }
+    let in_scope = |importer: &str| -> bool {
+        match rule.kind.as_str() {
+            "no_import" => {
+                compile_globs(&rule.from).is_some_and(|set| matches_unit(&set, importer))
+            }
+            "layers" => rule.layers.iter().any(|layer| {
+                compile_globs(&layer.patterns).is_some_and(|set| matches_unit(&set, importer))
+            }),
+            _ => true,
+        }
+    };
+    for issue in issues {
+        let importer = if unit == "file" {
+            issue.path.as_str()
+        } else {
+            file_module
+                .get(&issue.path)
+                .map_or(issue.path.as_str(), String::as_str)
+        };
+        if in_scope(importer) {
+            let location = match issue.line {
+                Some(line) => format!("{}:{line}", issue.path),
+                None => issue.path.clone(),
+            };
+            let reason = format!("{}: {} ({location})", issue.kind, issue.reason);
+            return Some(truncate(&reason, 500));
+        }
+    }
+    None
 }
 
 fn rule_name(rule: &RuleSpec, index: usize) -> String {
@@ -825,16 +873,16 @@ mod tests {
     fn fixture_graph() -> (Tree, Graph) {
         let tree = tree_of(&[
             ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
-            ("a/src/a.rs", "use crate::b::b;\npub fn alpha() { b(); }\n"),
+            ("a/src/lib.rs", "use b::b;\npub fn alpha() { b(); }\n"),
             ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
             (
-                "b/src/b.rs",
-                "use crate::a::alpha;\npub struct B;\npub fn b() { alpha(); }\n",
+                "b/src/lib.rs",
+                "use a::alpha;\npub struct B;\npub fn b() { alpha(); }\n",
             ),
             ("c/Cargo.toml", "[package]\nname = \"c\"\n"),
             (
-                "c/src/c.rs",
-                "use crate::a::alpha;\nuse crate::b::b;\npub fn c() { alpha(); b(); }\n",
+                "c/src/lib.rs",
+                "use a::alpha;\nuse b::b;\npub fn c() { alpha(); b(); }\n",
             ),
         ]);
         let graph = build_graph(&tree, &Scope::default()).expect("graph");
