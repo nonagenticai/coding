@@ -285,7 +285,7 @@ fn action_catalog_exposes_closure_audit_and_snapshot_actions() {
     map.insert("mode".to_owned(), json!("recheck"));
     map.insert(
         "source".to_owned(),
-        json!({"kind": "inline", "files": [{"path": "a.rs", "content": "fn a() {}"}]}),
+        json!({"kind": "inline", "files": [{"path": "a.rs", "text": "fn a() {}"}]}),
     );
     let error = audit
         .build_request(&map)
