@@ -277,7 +277,7 @@ pub async fn fetch_with_allowlist(
     }
 
     let budget = crate::closure_audit::MAX_SNAPSHOT_BYTES.saturating_sub(SNAPSHOT_JSON_HEADROOM);
-    let issues_budget = budget.saturating_mul(80) / 100;
+    let issues_budget = budget.saturating_mul(60) / 100;
     let pulls_budget = budget.saturating_sub(issues_budget);
 
     let (assembled_issues, fit) = accumulate_issues(&issues, issues_budget);

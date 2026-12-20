@@ -35,8 +35,9 @@ pub const CLOSURE_SNAPSHOT_SCHEMA: &str = "coding.closures/1";
 pub const CLOSURE_SNAPSHOT_EXPORT_SCHEMA: &str = "coding.closures.export/1";
 /// Stable rule-set version, included in every result so a rule change is visible.
 pub const RULE_SET: &str = "v2";
-/// Largest inline snapshot accepted. The snapshot is bounded facts, not full diffs.
-pub const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+/// Largest snapshot accepted. The snapshot is bounded facts, not full diffs; 64 MiB holds a
+/// full conveyor history (1.5k issues and 1.5k pull bodies averaging ~12k chars).
+pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 /// The most findings one audit result lists.
 pub const MAX_FINDINGS: usize = 5_000;
 
