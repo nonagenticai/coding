@@ -17,6 +17,7 @@ pub mod architecture;
 pub mod diagrams;
 pub mod graph;
 pub mod impact;
+pub mod imports;
 pub mod rules;
 pub mod stats;
 pub mod traceability;
@@ -179,6 +180,11 @@ pub struct Graph {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsupported: Vec<UnsupportedFile>,
+    /// Imports whose target could not be resolved deterministically (a non-literal dynamic
+    /// import or a possibly-internal import that resolved to no file). A rule over such an
+    /// importer is `not_computed`, never `pass`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import_issues: Vec<imports::ImportResolutionIssue>,
     pub digest: String,
 }
 

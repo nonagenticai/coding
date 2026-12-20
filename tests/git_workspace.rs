@@ -333,12 +333,80 @@ async fn workspace_git_status_commit_branch_diff_restore_flow() {
     assert_eq!(bundle["semantic_review"]["performed"], false);
     assert_eq!(bundle["base_revision"], 1);
     assert_eq!(bundle["head_revision"], 2);
+    assert!(bundle["ast_diff"].is_object());
+    assert!(bundle["breaking_changes"].is_array());
+    assert!(bundle["test_coverage"].is_object());
+    assert!(bundle["documentation_sync"].is_object());
+    assert!(bundle["analyzers"].is_object());
     assert!(
         bundle["changed_files"]["added"]
             .as_array()
             .is_some_and(|added| added.iter().any(|path| path == "src/extra.rs"))
     );
     assert!(bundle["digest"].as_str().is_some_and(|d| d.len() == 64));
+
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn pr_validation_flags_breaking_changes_and_logic_risk() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+    let state = state_for(&pool);
+    let workspace_id = seed_workspace(&pool, TENANT).await;
+
+    let base_source = "pub fn check(user: &User) -> bool {\n    authenticate(user);\n    user.age > 18 && user.active\n}\n";
+    let (status, applied) = post_json_at(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({
+            "id": workspace_id,
+            "expected_revision": 1,
+            "ops": [{"op": "write", "path": "src/lib.rs", "text": base_source}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "apply base: {applied}");
+    assert_eq!(applied["revision"], 2);
+
+    let head_source = "pub fn check(user: &User) -> bool {\n    user.age > 18 || user.active\n}\n";
+    let (status, applied) = post_json_at(
+        &state,
+        TENANT,
+        "/api/workspaces/apply",
+        json!({
+            "id": workspace_id,
+            "expected_revision": 2,
+            "ops": [{"op": "write", "path": "src/lib.rs", "text": head_source}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "apply head: {applied}");
+    assert_eq!(applied["revision"], 3);
+
+    let (status, bundle) = post_json_at(
+        &state,
+        TENANT,
+        "/api/validation/pr",
+        json!({"workspace_id": workspace_id, "base_revision": 2, "head_revision": 3}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "validation: {bundle}");
+    let rules: Vec<&str> = bundle["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .filter_map(|finding| finding["rule"].as_str())
+        .collect();
+    assert!(rules.contains(&"logic_operator_inversion"), "{rules:?}");
+    assert!(rules.contains(&"security_control_removed"), "{rules:?}");
+    assert_eq!(bundle["semantic_review"]["performed"], false);
+    assert!(
+        bundle["analyzers"]["security"]["method"]
+            .as_str()
+            .is_some_and(|method| method.contains("deterministic"))
+    );
 
     db.finish().await;
 }

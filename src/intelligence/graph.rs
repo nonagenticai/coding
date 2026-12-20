@@ -13,10 +13,14 @@ use regex::Regex;
 use crate::symbols::{self, Outline};
 use crate::workspace::Tree;
 
+use super::imports::{ImportOutcome, ImportResolutionIssue, Resolver};
 use super::{
     Confidence, EdgeKind, GRAPH_SCHEMA, Graph, GraphEdge, GraphNode, MAX_CALL_CANDIDATES,
     MAX_CALLS_PER_SYMBOL, MAX_GRAPH_EDGES, NodeKind, normalize_id, seal, traceability, truncate,
 };
+
+/// The most import-resolution issues one graph keeps before marking it truncated.
+const MAX_IMPORT_ISSUES: usize = 2_000;
 
 /// A manifest file that establishes a component/module root directory.
 const MANIFEST_FILES: &[&str] = &[
@@ -525,27 +529,55 @@ pub(crate) fn build(_tree: &Tree, selected: &BTreeMap<&str, &str>) -> Graph {
         }
     }
 
-    // File → file import edges.
-    let file_paths: BTreeSet<&str> = selected.keys().copied().collect();
+    // File → file import edges with explicit resolution issues for anything not resolved.
+    let resolver = Resolver::new(selected);
+    let mut import_issues: Vec<ImportResolutionIssue> = resolver.structural_issues();
+    let mut seen_imports: BTreeSet<(String, String)> = BTreeSet::new();
     for file in &parsed {
         let from = format!("file:{}", file.path);
+        let mut outcomes: Vec<ImportOutcome> = Vec::new();
         for entry in &file.outline.imports {
             if entry.path != file.path {
                 continue;
             }
             for raw in &entry.imports {
-                if let Some(target) = resolve_import(file.path, raw, &file_paths) {
-                    builder.edge(
-                        &from,
-                        &format!("file:{target}"),
-                        EdgeKind::Imports,
-                        Confidence::Syntactic,
-                        Some(file.path),
-                        None,
-                    );
+                outcomes.extend(resolver.resolve(file.path, raw));
+            }
+        }
+        outcomes.extend(resolver.dynamic_imports(file.path, file.text));
+        outcomes.extend(resolver.fq_references(file.path, file.text));
+        for outcome in outcomes {
+            match outcome {
+                ImportOutcome::File { target, line } => {
+                    if target == file.path {
+                        continue;
+                    }
+                    if seen_imports.insert((file.path.to_owned(), target.clone())) {
+                        builder.edge(
+                            &from,
+                            &format!("file:{target}"),
+                            EdgeKind::Imports,
+                            Confidence::Syntactic,
+                            Some(file.path),
+                            line,
+                        );
+                    }
+                }
+                ImportOutcome::Issue(issue) => {
+                    if import_issues.len() < MAX_IMPORT_ISSUES {
+                        import_issues.push(issue);
+                    } else {
+                        builder.truncated = true;
+                    }
                 }
             }
         }
+    }
+    import_issues.sort();
+    import_issues.dedup();
+    if import_issues.len() > MAX_IMPORT_ISSUES {
+        import_issues.truncate(MAX_IMPORT_ISSUES);
+        builder.truncated = true;
     }
 
     // Call edges from symbol bodies.
@@ -780,6 +812,7 @@ pub(crate) fn build(_tree: &Tree, selected: &BTreeMap<&str, &str>) -> Graph {
         files_skipped,
         truncated: builder.truncated,
         unsupported,
+        import_issues,
         digest: String::new(),
     })
 }

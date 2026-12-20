@@ -83,7 +83,8 @@ pub struct RecordRunRequest {
     pub job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// `passed`, `failed` or `cancelled`; omitted derives from the cases.
+    /// `passed`, `failed`, `cancelled` or `not_run`; omitted derives from the cases (a run with
+    /// zero executed cases derives `not_run`, never `passed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,7 +115,7 @@ pub struct TestRunOut {
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// `passed`, `failed` or `cancelled`.
+    /// `passed`, `failed`, `cancelled` or `not_run`.
     pub status: String,
     pub total: i32,
     pub passed: i32,
@@ -193,6 +194,8 @@ pub struct TestMetrics {
     pub passed_runs: usize,
     pub failed_runs: usize,
     pub cancelled_runs: usize,
+    /// Runs that executed zero test cases; never counted as passed.
+    pub not_run_runs: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pass_rate: Option<f64>,
     pub total_cases: i64,
@@ -773,20 +776,39 @@ pub(crate) async fn record_run(
         }
         cases.push((name.to_owned(), status, case.duration_ms, message));
     }
-    let derived = if failed > 0 { "failed" } else { "passed" };
+    // A run that executed nothing is not a pass: all-skipped or zero passed cases derives
+    // `not_run`, and an explicit `passed` over it is refused.
+    let derived = if failed > 0 {
+        "failed"
+    } else if passed == 0 {
+        "not_run"
+    } else {
+        "passed"
+    };
     let status = match req.status.as_deref() {
         None => derived.to_owned(),
-        Some("passed") if failed == 0 => "passed".to_owned(),
-        Some("passed") => {
+        Some("passed") if failed > 0 => {
             return Err(AppError::BadRequest(
                 "status passed conflicts with failed cases".to_owned(),
             ));
         }
+        Some("passed") if passed == 0 => {
+            return Err(AppError::BadRequest(
+                "status passed conflicts with no executed test cases".to_owned(),
+            ));
+        }
+        Some("passed") => "passed".to_owned(),
+        Some("not_run") if failed > 0 || passed > 0 => {
+            return Err(AppError::BadRequest(
+                "status not_run conflicts with executed cases".to_owned(),
+            ));
+        }
+        Some("not_run") => "not_run".to_owned(),
         Some("failed") => "failed".to_owned(),
         Some("cancelled") => "cancelled".to_owned(),
         Some(other) => {
             return Err(AppError::BadRequest(format!(
-                "status {other:?} must be passed, failed or cancelled"
+                "status {other:?} must be passed, failed, cancelled or not_run"
             )));
         }
     };
@@ -1009,6 +1031,7 @@ pub(crate) async fn ingest_job(
         "failed"
     } else {
         match job.status {
+            JobStatus::Succeeded if passed == 0 => "not_run",
             JobStatus::Succeeded => "passed",
             JobStatus::Cancelled => "cancelled",
             _ => "failed",
@@ -1126,6 +1149,7 @@ fn compute_metrics(
     let mut passed_runs = 0usize;
     let mut failed_runs = 0usize;
     let mut cancelled_runs = 0usize;
+    let mut not_run_runs = 0usize;
     let mut total_cases = 0i64;
     let mut passed_cases = 0i64;
     let mut failed_cases = 0i64;
@@ -1139,6 +1163,7 @@ fn compute_metrics(
             "passed" => passed_runs += 1,
             "failed" => failed_runs += 1,
             "cancelled" => cancelled_runs += 1,
+            "not_run" => not_run_runs += 1,
             _ => {}
         }
         total_cases += i64::from(history.run.total);
@@ -1183,6 +1208,7 @@ fn compute_metrics(
             passed_runs,
             failed_runs,
             cancelled_runs,
+            not_run_runs,
             pass_rate,
             total_cases,
             passed_cases,
@@ -1784,6 +1810,23 @@ pub(crate) async fn recommendations(
         });
     } else {
         let latest = &history[0];
+        if latest.run.status == "not_run" {
+            recommendations.push(Recommendation {
+                rule: "latest_run_not_run".to_owned(),
+                severity: "high".to_owned(),
+                title: "Latest test run executed no tests".to_owned(),
+                message: format!(
+                    "Run {} executed zero tests (total {}, skipped {}); a run that executed nothing is not a pass.",
+                    latest.run.id, latest.run.total, latest.run.skipped
+                ),
+                evidence: json!({
+                    "run_id": latest.run.id,
+                    "total": latest.run.total,
+                    "skipped": latest.run.skipped,
+                    "created_at": latest.run.created_at,
+                }),
+            });
+        }
         if latest.run.status == "failed" {
             recommendations.push(Recommendation {
                 rule: "latest_run_failed".to_owned(),

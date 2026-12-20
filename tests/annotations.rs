@@ -13,6 +13,9 @@ use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 
 use coding::action_catalog::{self, ActionBinding, ActionGroup, ExecutionTarget};
+use coding::routes::annotations::engine::archimate;
+use coding::routes::annotations::engine::types::AiBoundary;
+use coding::workspace::{Tree, TreeFile};
 use coding::{AppState, app, openapi};
 
 const WORKSPACE: &str = "00000000-0000-4000-8000-000000000010";
@@ -300,6 +303,66 @@ async fn annotation_routes_validate_without_db() {
             "title": "note",
             "author": "author"
         }),
+        // Source-reference shape and ordering rules are enforced before any database access.
+        json!({
+            "target_kind": "workspace_revision",
+            "kind": "proposal",
+            "workspace_id": WORKSPACE,
+            "title": "proposal",
+            "author": "author",
+            "content": {"elements": [{
+                "name": "API",
+                "archimate_type": "application_service",
+                "source_refs": [{"start_line": 1}]
+            }]}
+        }),
+        json!({
+            "target_kind": "workspace_revision",
+            "kind": "proposal",
+            "workspace_id": WORKSPACE,
+            "title": "proposal",
+            "author": "author",
+            "content": {"elements": [{
+                "name": "API",
+                "archimate_type": "application_service",
+                "source_refs": [{"path": "src/lib.rs", "start_line": 5, "end_line": 2}]
+            }]}
+        }),
+        json!({
+            "target_kind": "workspace_revision",
+            "kind": "proposal",
+            "workspace_id": WORKSPACE,
+            "title": "proposal",
+            "author": "author",
+            "content": {"elements": [{
+                "name": "API",
+                "archimate_type": "application_service",
+                "source_refs": [{"path": "src/lib.rs", "start_line": 0}]
+            }]}
+        }),
+        json!({
+            "target_kind": "workspace_revision",
+            "kind": "proposal",
+            "workspace_id": WORKSPACE,
+            "title": "proposal",
+            "author": "author",
+            "content": {"elements": [{
+                "name": "API",
+                "archimate_type": "application_service",
+                "layer": "business"
+            }]}
+        }),
+        json!({
+            "target_kind": "workspace_revision",
+            "kind": "proposal",
+            "workspace_id": WORKSPACE,
+            "title": "proposal",
+            "author": "author",
+            "content": {
+                "elements": [{"name": "API", "archimate_type": "application_service"}],
+                "relationships": [{"type": "teleports", "from": "API", "to": "API"}]
+            }
+        }),
     ] {
         let (status, body) = post_json(tenant, "/api/annotations/create", body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -364,4 +427,75 @@ async fn malformed_json_bodies_are_400() {
         .await
         .expect("response");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn proposal_source_refs_ground_against_a_pinned_tree_and_abstain_without_one() {
+    let mut tree = Tree::new();
+    tree.insert(
+        "src/lib.rs".to_owned(),
+        TreeFile::regular(b"line1\nline2\nline3\n".to_vec(), false),
+    );
+    let valid = json!({"elements": [{
+        "name": "API",
+        "archimate_type": "application_service",
+        "source_refs": [{"path": "src/lib.rs", "start_line": 1, "end_line": 3}]
+    }]});
+    let report = archimate::validate_proposal_content_grounded(&valid, Some(&tree))
+        .expect("grounded proposal");
+    assert_eq!(report.status, "checked");
+    assert_eq!(report.refs_checked, 1);
+    assert_eq!(report.lines_unverifiable, 0);
+
+    let missing = json!({"elements": [{
+        "name": "API",
+        "archimate_type": "application_service",
+        "source_refs": [{"path": "src/missing.rs"}]
+    }]});
+    let error = archimate::validate_proposal_content_grounded(&missing, Some(&tree))
+        .expect_err("missing path must be refused");
+    assert!(
+        error.contains("does not exist in the pinned workspace tree"),
+        "{error}"
+    );
+
+    let too_long = json!({"elements": [{
+        "name": "API",
+        "archimate_type": "application_service",
+        "source_refs": [{"path": "src/lib.rs", "start_line": 1, "end_line": 9}]
+    }]});
+    let error = archimate::validate_proposal_content_grounded(&too_long, Some(&tree))
+        .expect_err("line beyond file end must be refused");
+    assert!(error.contains("exceeds"), "{error}");
+
+    let abstained = archimate::validate_proposal_content_grounded(&valid, None)
+        .expect("no pinned tree abstains");
+    assert_eq!(abstained.status, "abstained");
+    assert!(
+        abstained
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("no pinned workspace tree"))
+    );
+
+    let bad_order = json!({"elements": [{
+        "name": "API",
+        "archimate_type": "application_service",
+        "source_refs": [{"path": "src/lib.rs", "start_line": 3, "end_line": 1}]
+    }]});
+    assert!(archimate::validate_proposal_content_grounded(&bad_order, Some(&tree)).is_err());
+
+    let no_refs = json!({"elements": [{"name": "API", "archimate_type": "application_service"}]});
+    let report = archimate::validate_proposal_content_grounded(&no_refs, None).expect("no refs");
+    assert_eq!(report.status, "not_applicable");
+}
+
+#[test]
+fn evidence_ai_boundary_declares_no_model_prose_verdict_or_fix() {
+    let boundary = AiBoundary::new("deterministic facts only");
+    assert!(!boundary.generated_prose);
+    assert!(!boundary.model_verdict);
+    assert!(!boundary.generated_fix);
+    assert!(!boundary.external_model_call);
+    assert_eq!(boundary.statement, "deterministic facts only");
 }
