@@ -690,8 +690,18 @@ the JSON body):
   `/api/git/restore`, `/api/git/branch`, `/api/git/push`, `/api/git/fetch`;
   `POST /api/validation/pr`.
 - **validation / analysis**: `POST /api/validation/syntax`, `/snippet`, `/snippets`,
-  `/references`, `/consistency`, `/architecture-rules`, `/stats`; `POST /api/analysis/api-surface`,
+  `/references`, `/consistency`, `/architecture-rules`, `/stats`, `/file-reference`,
+  `/function-reference`, `/class-reference`, `/function-consistency`, `/class-consistency`,
+  `/module-consistency`, `/code`; `POST /api/analysis/api-surface`,
   `/api/analysis/data-models`, `/entrypoints`, `/service-graph`, `/call-graph`, `/docs`.
+  The claim-verification routes are deterministic over the workspace tree: file/function/class
+  references are tri-state (`valid: true|false|null`) with explicit abstention reasons for
+  parse errors, unresolved bases, macros, headers and dynamic assignments; consistency reports
+  structural parameter presence plus documentation completeness and always carries
+  `semantic: not_computed`; `/code` reports `syntax`, `imports` and `lint` each tri-state;
+  Python snippets classify imports (`repo`/`stdlib`/`installed`/`declared_not_installed`/
+  `unresolved`/`unverifiable`/`not_checked`) and imported-symbol bindings statically when a
+  workspace tree is supplied, and never execute code (execution is Pod-only).
 - **security / dependencies**: `POST /api/security/patterns`, `/validate`, `/sandbox-config`,
   `/scan`, `/scan/quick`, `/scan/async`, `/scan/results`, `/scan/stored`, `/report`;
   `POST /api/dependencies/inventory`, `/outdated`, `/vulnerable`, `/report`.
@@ -725,7 +735,7 @@ the JSON body):
 ### Action catalog
 
 `GET /api/actions` serves the static, compiled-in action catalog (`src/action_catalog/`,
-contract version `1`): 241 actions grouped as `execution` (29), `analysis` (21), `security`
+contract version `1`): 248 actions grouped as `execution` (29), `analysis` (28), `security`
 (16), `github` (66), `workspace` (27), `contracts` (6), `testing` (31), `quality` (3),
 `sessions` (10), `packages` (13), `annotations` (10) and `projects` (9). Field kinds include
 `edits` (typed `EditOp` objects) and `test_cases` (record-case objects) beside the scalar, list,
@@ -1096,7 +1106,7 @@ storage.
 |---|---|
 | `domain.rs` | the closed contract and its validation |
 | `routes/` | route modules mounted from `routes/mod.rs`: `actions`, `annotations`, `artifacts`, `capabilities`, `contracts`, `git`, `github`, `health`, `jobs`, `mcp`, `packages`, `projects`, `security`, `sessions`, `sources`, `testing`, `validation`, `webhooks`, `workspaces` |
-| `action_catalog/` | static action catalog: 14 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `projects`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders; 241 actions incl. `contract.scan`/`contract.capabilities`, `packages.system_script` and the 9 `projects.*` routes |
+| `action_catalog/` | static action catalog: 14 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `projects`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders; 248 actions incl. `contract.scan`/`contract.capabilities`, `packages.system_script` and the 9 `projects.*` routes |
 | `store.rs` | tenant-scoped PostgreSQL access; the source reaper |
 | `worker.rs` | claim → prepare → create → reap → record; concurrency, lease, reapers |
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |

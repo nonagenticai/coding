@@ -456,6 +456,16 @@ const SCHEMAS: &[&str] = &[
     "coding.duplication/5",
     "coding.duplication/6",
     "coding.contracts/1",
+    "coding.syntax_validation/1",
+    "coding.snippet_validation/1",
+    "coding.snippet_validation_batch/1",
+    "coding.references/1",
+    "coding.consistency/1",
+    "coding.file_reference/1",
+    "coding.function_reference/1",
+    "coding.class_reference/1",
+    "coding.claim_consistency/1",
+    "coding.code_validation/1",
 ];
 
 /// Duplication discovery modes supported by this runner/engine build.

@@ -233,7 +233,12 @@ Every action in the static action catalog (`src/action_catalog/`) becomes an MCP
   job kinds (`job.<kind>`), analyze families, security/dependencies, GitHub legacy and gateway
   operations, workspace routes and edit ops, git, contracts (`contract.<mode>`, `contract.scan`,
   `contract.capabilities`), testing, quality, sessions, packages, annotations/evidence,
-  validation/analysis, projects and `webhooks.list`. `POST /api/webhooks/github` is a
+  validation/analysis (including the claim-verification actions `validation.file_reference`,
+  `validation.function_reference`, `validation.class_reference`,
+  `validation.function_consistency`, `validation.class_consistency`,
+  `validation.module_consistency` and `validation.code`; `validation.snippet`/`snippets` accept
+  an optional workspace `id` for static import binding), projects and `webhooks.list`.
+  `POST /api/webhooks/github` is a
   GitHub-to-server signed callback and is deliberately not catalogued (no `webhooks.github.receive`
   tool).
 - **Local filesystem** — no catalog tool reads the server's local filesystem. Only the

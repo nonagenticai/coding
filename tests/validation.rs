@@ -425,6 +425,13 @@ fn openapi_documents_all_validation_and_analysis_routes() {
         "/api/validation/snippet",
         "/api/validation/snippets",
         "/api/validation/references",
+        "/api/validation/file-reference",
+        "/api/validation/function-reference",
+        "/api/validation/class-reference",
+        "/api/validation/function-consistency",
+        "/api/validation/class-consistency",
+        "/api/validation/module-consistency",
+        "/api/validation/code",
         "/api/validation/consistency",
         "/api/validation/architecture-rules",
         "/api/validation/stats",
@@ -499,7 +506,7 @@ fn catalog_hunt_and_route_entries_build_the_real_requests() {
 
     // Route entries produce bodies accepted by the real request structs.
     #[allow(clippy::type_complexity)] // reason: one table of route cases.
-    let cases: [(&str, Vec<(&str, Value)>, fn(Value) -> bool); 9] = [
+    let cases: [(&str, Vec<(&str, Value)>, fn(Value) -> bool); 16] = [
         (
             "validation.syntax",
             vec![("id", json!("ws")), ("path", json!("src/lib.rs"))],
@@ -563,6 +570,90 @@ fn catalog_hunt_and_route_entries_build_the_real_requests() {
         ("analysis.call_graph", vec![("id", json!("ws"))], |body| {
             serde_json::from_value::<coding::routes::validation::ScopeRequest>(body).is_ok()
         }),
+        (
+            "validation.file_reference",
+            vec![
+                ("id", json!("ws")),
+                ("file_path", json!("src/lib.rs")),
+                ("line", json!(3)),
+                ("allow_dir", json!(true)),
+            ],
+            |body| {
+                serde_json::from_value::<coding::routes::validation::FileReferenceRequest>(body)
+                    .is_ok()
+            },
+        ),
+        (
+            "validation.function_reference",
+            vec![
+                ("id", json!("ws")),
+                ("function_name", json!("example")),
+                ("file_path", json!("src/lib.rs")),
+            ],
+            |body| {
+                serde_json::from_value::<coding::routes::validation::FunctionReferenceRequest>(body)
+                    .is_ok()
+            },
+        ),
+        (
+            "validation.class_reference",
+            vec![
+                ("id", json!("ws")),
+                ("class_name", json!("example")),
+                ("file_path", json!("src/lib.rs")),
+            ],
+            |body| {
+                serde_json::from_value::<coding::routes::validation::ClassReferenceRequest>(body)
+                    .is_ok()
+            },
+        ),
+        (
+            "validation.function_consistency",
+            vec![
+                ("function_code", json!("def f(a):\n    return a")),
+                ("description", json!("Returns a")),
+            ],
+            |body| {
+                serde_json::from_value::<coding::routes::validation::FunctionConsistencyRequest>(
+                    body,
+                )
+                .is_ok()
+            },
+        ),
+        (
+            "validation.class_consistency",
+            vec![
+                ("class_code", json!("class Foo:\n    pass")),
+                ("description", json!("A Foo")),
+            ],
+            |body| {
+                serde_json::from_value::<coding::routes::validation::ClassConsistencyRequest>(body)
+                    .is_ok()
+            },
+        ),
+        (
+            "validation.module_consistency",
+            vec![
+                ("modules", json!(["a = 1"])),
+                ("module_paths", json!(["a.py"])),
+            ],
+            |body| {
+                serde_json::from_value::<coding::routes::validation::ModuleConsistencyRequest>(body)
+                    .is_ok()
+            },
+        ),
+        (
+            "validation.code",
+            vec![
+                ("id", json!("ws")),
+                ("file_path", json!("src/main.py")),
+                ("validation_type", json!("syntax")),
+            ],
+            |body| {
+                serde_json::from_value::<coding::routes::validation::CodeValidationRequest>(body)
+                    .is_ok()
+            },
+        ),
     ];
     for (id, values, accepts) in cases {
         let entry = action_catalog::find(id).unwrap_or_else(|| panic!("missing {id}"));
@@ -577,4 +668,324 @@ fn catalog_hunt_and_route_entries_build_the_real_requests() {
             request.body
         );
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Claim verification (B1 references, B2 snippet binding, B3 consistency)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn file_reference_claims_are_tri_state_and_suggest_near_matches() {
+    let tree = tree_of(&[
+        ("src/lib.rs", "pub fn a() {}\npub fn b() {}\n"),
+        ("src/pkg/mod.rs", "pub fn c() {}\n"),
+    ]);
+    let present = validation::validate_file_reference(&tree, "src/lib.rs", Some(2), false)
+        .expect("file reference");
+    assert_eq!(present.schema, validation::FILE_REFERENCE_SCHEMA);
+    assert_eq!(present.valid, Some(true));
+    assert_eq!(present.line_count, Some(2));
+    assert_eq!(present.line_exists, Some(true));
+    assert_eq!(present.resolution, "workspace_tree");
+    let out_of_range = validation::validate_file_reference(&tree, "src/lib.rs", Some(9), false)
+        .expect("file reference");
+    assert_eq!(out_of_range.valid, Some(false));
+    assert_eq!(out_of_range.line_exists, Some(false));
+    let missing = validation::validate_file_reference(&tree, "src/lib.r", None, false)
+        .expect("file reference");
+    assert_eq!(missing.valid, Some(false));
+    assert!(!missing.exists);
+    assert!(missing.suggestion.is_some());
+    let directory =
+        validation::validate_file_reference(&tree, "src/pkg", None, false).expect("file reference");
+    assert_eq!(directory.valid, Some(false));
+    assert_eq!(directory.is_dir, Some(true));
+    let allowed =
+        validation::validate_file_reference(&tree, "src/pkg", None, true).expect("file reference");
+    assert_eq!(allowed.valid, Some(true));
+    assert!(validation::validate_file_reference(&tree, "../escape.py", None, false).is_err());
+}
+
+#[test]
+fn symbol_reference_claims_cover_inheritance_reexports_and_blockers() {
+    let tree = tree_of(&[
+        (
+            "pkg/__init__.py",
+            "from .models import User\nfrom extlib import Thing\n",
+        ),
+        ("pkg/models.py", "class User:\n    pass\n"),
+        (
+            "app/base.py",
+            "class Base:\n    def run(self):\n        pass\n\nclass Child(Base):\n    pass\n\nclass Ext(Exception):\n    pass\n",
+        ),
+        ("src/gen.rs", "make_handler!(serve);\n"),
+        ("inc/a.h", "Foo make(Bar);\n"),
+    ]);
+    let inherited = validation::validate_function_reference(&tree, "Child.run", None)
+        .expect("function reference");
+    assert_eq!(inherited.valid, Some(true));
+    assert_eq!(inherited.found_in, vec!["app/base.py".to_owned()]);
+    assert!(
+        inherited
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("inherited from Base"))
+    );
+    let absent = validation::validate_function_reference(&tree, "Child.stop", None)
+        .expect("function reference");
+    assert_eq!(absent.valid, Some(false));
+    let external = validation::validate_function_reference(&tree, "Ext.run", None)
+        .expect("function reference");
+    assert_eq!(external.valid, None);
+    assert!(
+        external
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("Exception"))
+    );
+    let rust_macro = validation::validate_function_reference(&tree, "serve", Some("src/gen.rs"))
+        .expect("function reference");
+    assert_eq!(rust_macro.valid, None);
+    assert!(
+        rust_macro
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("macro"))
+    );
+    let header = validation::validate_function_reference(&tree, "make", Some("inc/a.h"))
+        .expect("function reference");
+    assert_eq!(header.valid, None);
+    assert!(
+        header
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("header"))
+    );
+
+    let reexport =
+        validation::validate_class_reference(&tree, "pkg.User", None).expect("class reference");
+    assert_eq!(reexport.valid, Some(true));
+    assert_eq!(reexport.module_resolution.as_deref(), Some("in_repo"));
+    assert!(
+        reexport
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("re-exported via"))
+    );
+    let decoy =
+        validation::validate_class_reference(&tree, "pathlib.Path", None).expect("class reference");
+    assert_eq!(decoy.valid, None);
+    assert_eq!(decoy.module_resolution.as_deref(), Some("external"));
+    let unsupported = validation::validate_class_reference(&tree, "User", Some("web/app.rb"))
+        .expect("class reference");
+    assert_eq!(unsupported.valid, None);
+    assert!(!unsupported.language_supported);
+    let located = validation::validate_function_reference(&tree, "User", Some("pkg/models.py"))
+        .expect("function reference");
+    assert_eq!(located.valid, None);
+    assert_tri_state_name_validation(&tree);
+}
+
+fn assert_tri_state_name_validation(tree: &Tree) {
+    assert!(validation::validate_function_reference(tree, "bad name", None).is_err());
+    assert!(validation::validate_class_reference(tree, "a..b", None).is_err());
+}
+
+#[test]
+fn snippet_binding_classifies_imports_and_symbols_against_the_tree() {
+    let tree = tree_of(&[
+        ("app/models.py", "class User:\n    pass\n"),
+        ("app/__init__.py", "from .models import User\n"),
+        (
+            "pyproject.toml",
+            "[project]\nname = \"x\"\ndependencies = [\"httpx>=0.1\"]\n",
+        ),
+    ]);
+    let report = validation::validate_snippet_with_tree(
+        "python",
+        "import os\nimport httpx\nimport ghost_mod\nfrom app.models import User\n",
+        Some(&tree),
+    );
+    assert_eq!(report.status, "valid");
+    assert_eq!(report.import_resolution.as_deref(), Some("workspace"));
+    assert_eq!(report.verdict.as_deref(), Some("invalid"));
+    let status = |module: &str| {
+        report
+            .imports
+            .iter()
+            .find(|check| check.module == module)
+            .unwrap_or_else(|| panic!("missing import {module}"))
+            .status
+            .clone()
+    };
+    assert_eq!(status("os"), "stdlib");
+    assert_eq!(status("httpx"), "declared_not_installed");
+    assert_eq!(status("ghost_mod"), "unresolved");
+    assert_eq!(status("app.models"), "repo");
+    let user = report
+        .imports
+        .iter()
+        .find(|check| check.name.as_deref() == Some("User"))
+        .expect("User import");
+    assert_eq!(user.symbol_status.as_deref(), Some("found"));
+    let execution = report.execution.expect("execution status");
+    assert_eq!(execution.status, "not_computed");
+    assert!(!execution.executed);
+
+    let no_workspace = validation::validate_snippet("python", "import os\n");
+    assert_eq!(no_workspace.verdict.as_deref(), Some("not_computed"));
+    assert_eq!(
+        no_workspace.import_resolution.as_deref(),
+        Some("not_computed")
+    );
+    assert_eq!(no_workspace.imports[0].status, "not_checked");
+
+    let batch = validation::validate_snippets_with_tree(
+        &[validation::SnippetItem {
+            name: Some("ok".to_owned()),
+            language: "python".to_owned(),
+            code: "import os\n".to_owned(),
+        }],
+        Some(&tree),
+    )
+    .expect("batch");
+    assert_eq!(batch.results[0].report.verdict.as_deref(), Some("valid"));
+}
+
+#[tokio::test]
+async fn consistency_routes_report_structural_verdict_and_abstain_on_semantics() {
+    let ok = post_secret_free(
+        "/api/validation/function-consistency",
+        Some("tenant-a"),
+        json!({
+            "function_code": "def add(a, b):\n    return a + b\n",
+            "description": "Adds two numbers.\n\nArgs:\n    a (int): first\n    b (int): second\n"
+        }),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body = body_json(ok).await;
+    assert_eq!(body["schema"], validation::CLAIM_CONSISTENCY_SCHEMA);
+    assert_eq!(body["consistent"], true);
+    assert_eq!(body["structural_consistent"], true);
+    assert_eq!(body["semantic"], "not_computed");
+    assert_eq!(body["not_computed"], true);
+    assert!(
+        body["not_computed_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.to_lowercase().contains("semantic equivalence"))
+    );
+
+    let mismatch = post_secret_free(
+        "/api/validation/function-consistency",
+        Some("tenant-a"),
+        json!({
+            "function_code": "def add(a, c):\n    return a + c\n",
+            "description": "Adds two numbers.\n\nArgs:\n    a (int): first\n    b (int): second\n"
+        }),
+    )
+    .await;
+    assert_eq!(mismatch.status(), StatusCode::OK);
+    let body = body_json(mismatch).await;
+    assert_eq!(body["consistent"], false);
+    assert_eq!(body["missing_parameters"], json!(["b"]));
+
+    let no_params = post_secret_free(
+        "/api/validation/function-consistency",
+        Some("tenant-a"),
+        json!({
+            "function_code": "def add(a, b):\n    return a - b\n",
+            "description": "Adds the parameters together and returns the result"
+        }),
+    )
+    .await;
+    assert_eq!(no_params.status(), StatusCode::OK);
+    let body = body_json(no_params).await;
+    assert_eq!(body["consistent"], Value::Null);
+    assert_eq!(body["structural_consistent"], Value::Null);
+    assert!(
+        body["consistent_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("names no parameter"))
+    );
+
+    let class = post_secret_free(
+        "/api/validation/class-consistency",
+        Some("tenant-a"),
+        json!({
+            "class_code": "class P:\n    def __init__(self, name):\n        self.name = name\n",
+            "description": "A person.\n:param age: the age"
+        }),
+    )
+    .await;
+    assert_eq!(class.status(), StatusCode::OK);
+    assert_eq!(body_json(class).await["consistent"], false);
+
+    let modules = post_secret_free(
+        "/api/validation/module-consistency",
+        Some("tenant-a"),
+        json!({"modules": ["import os", "import sys"], "module_paths": ["a.py", "b.py"]}),
+    )
+    .await;
+    assert_eq!(modules.status(), StatusCode::OK);
+    let body = body_json(modules).await;
+    assert_eq!(body["consistent"], Value::Null);
+    assert_eq!(body["semantic"], "not_computed");
+
+    let bad_lengths = post_secret_free(
+        "/api/validation/module-consistency",
+        Some("tenant-a"),
+        json!({"modules": ["a", "b"], "module_paths": ["a.py"]}),
+    )
+    .await;
+    assert_eq!(bad_lengths.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[test]
+fn composite_code_validation_reports_each_type_tri_state() {
+    let tree = tree_of(&[
+        ("src/good.py", "import os\nprint(os.name)\n"),
+        ("src/bad.py", "import ghost_mod\n"),
+        ("src/broken.py", "def f(:\n    pass\n"),
+        ("src/unused.py", "import os\nx = 1\n"),
+        ("src/main.go", "package main\n"),
+    ]);
+    let good = validation::validate_code(&tree, "ws", "src/good.py", "syntax,imports,lint")
+        .expect("code validation");
+    assert_eq!(good.schema, validation::CODE_VALIDATION_SCHEMA);
+    assert_eq!(good.status, "valid");
+    assert_eq!(good.valid, Some(true));
+    assert_eq!(good.results["syntax"].status, "valid");
+    assert_eq!(good.results["imports"].status, "valid");
+    assert_eq!(good.results["lint"].status, "valid");
+
+    let bad = validation::validate_code(&tree, "ws", "src/bad.py", "syntax,imports")
+        .expect("code validation");
+    assert_eq!(bad.status, "invalid");
+    assert_eq!(bad.valid, Some(false));
+    assert_eq!(bad.results["imports"].status, "invalid");
+
+    let broken =
+        validation::validate_code(&tree, "ws", "src/broken.py", "syntax").expect("code validation");
+    assert_eq!(broken.status, "invalid");
+    assert!(!broken.errors.is_empty());
+
+    let unused =
+        validation::validate_code(&tree, "ws", "src/unused.py", "lint").expect("code validation");
+    assert_eq!(unused.status, "invalid");
+    assert!(
+        unused.results["lint"]
+            .issues
+            .iter()
+            .any(|issue| issue.contains("F401"))
+    );
+
+    let go = validation::validate_code(&tree, "ws", "src/main.go", "syntax,imports,lint")
+        .expect("code validation");
+    assert_eq!(go.status, "not_computed");
+    assert_eq!(go.valid, None);
+    assert_eq!(go.results["imports"].status, "not_computed");
+    assert_eq!(go.results["lint"].status, "not_computed");
+
+    assert!(validation::validate_code(&tree, "ws", "src/good.py", "semantic").is_err());
 }
