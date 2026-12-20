@@ -1516,7 +1516,7 @@ pub fn scan_text(
     }
     let starts = line_starts(text);
     let per_file_cap = max_findings.min(MAX_FINDINGS_PER_FILE);
-    let context = filters::FilterContext::new(path, text);
+    let context = filters::FilterContext::for_language(path, text, language);
     let mut suppressed: BTreeMap<String, u32> = BTreeMap::new();
     let mut seen: BTreeSet<(u32, &'static str)> = BTreeSet::new();
 

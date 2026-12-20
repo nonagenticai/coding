@@ -518,7 +518,7 @@ fn sql_constant_interpolation_is_proven_from_the_module_ast() {
 #[test]
 fn test_paths_downgrade_findings_but_keep_provider_secrets() {
     let downgraded = scan_python("tests/test_app.py", "eval(x)\n");
-    assert!(!downgraded.findings.is_empty());
+    assert_ne!(downgraded.findings.len(), 0);
     assert!(
         downgraded
             .findings
@@ -554,7 +554,7 @@ fn object_id_filter_suppresses_only_named_object_ids() {
     use coding::routes::security::engine::filters::{REASON_OBJECT_ID, apply_filters};
     use coding::routes::security::engine::rules::{Candidate, Category, Confidence};
 
-    let candidate = |line: &str, value: &str| Candidate {
+    let candidate = |_line: &str, value: &str| Candidate {
         rule_id: "generic_high_entropy_secret".to_owned(),
         name: "High-entropy hardcoded secret".to_owned(),
         group: "secrets".to_owned(),
@@ -583,7 +583,7 @@ fn object_id_filter_suppresses_only_named_object_ids() {
         "app.py",
         &mut suppressed,
     );
-    assert!(kept.is_empty());
+    assert_eq!(kept.len(), 0);
     assert_eq!(suppressed.get(REASON_OBJECT_ID).copied(), Some(1));
 
     let mut suppressed = std::collections::BTreeMap::new();
@@ -597,7 +597,7 @@ fn object_id_filter_suppresses_only_named_object_ids() {
         &mut suppressed,
     );
     assert_eq!(kept.len(), 1);
-    assert!(suppressed.is_empty());
+    assert_eq!(suppressed.len(), 0);
 }
 
 #[test]
@@ -860,13 +860,23 @@ fn security_level_thresholds_and_blocking_categories_are_honest() {
     let sql = finding("SEC001", "injection", Severity::High);
     assert_eq!(blocking_category(&sql), "sql_injection");
     assert!(
-        blocking_reasons(&[sql.clone()], 10, SecurityLevel::Relaxed, false)
-            .iter()
-            .any(|reason| reason == "always_blocking_category:sql_injection")
+        blocking_reasons(
+            std::slice::from_ref(&sql),
+            10,
+            SecurityLevel::Relaxed,
+            false
+        )
+        .iter()
+        .any(|reason| reason == "always_blocking_category:sql_injection")
     );
 
     let process = finding("SEC006", "process_execution", Severity::High);
-    let at_relaxed = blocking_reasons(&[process.clone()], 10, SecurityLevel::Relaxed, false);
+    let at_relaxed = blocking_reasons(
+        std::slice::from_ref(&process),
+        10,
+        SecurityLevel::Relaxed,
+        false,
+    );
     assert!(!at_relaxed.iter().any(|r| r.contains("high_blocking")));
     let at_standard = blocking_reasons(&[process], 10, SecurityLevel::Standard, false);
     assert!(
@@ -880,7 +890,15 @@ fn security_level_thresholds_and_blocking_categories_are_honest() {
     assert!(reasons.iter().any(|r| r == "critical_finding"));
 
     let benign = finding("SEC038", "configuration", Severity::Low);
-    assert!(blocking_reasons(&[benign.clone()], 1, SecurityLevel::Strict, false).is_empty());
+    assert!(
+        blocking_reasons(
+            std::slice::from_ref(&benign),
+            1,
+            SecurityLevel::Strict,
+            false
+        )
+        .is_empty()
+    );
 
     let high_without_blocking_category = finding("SEC031", "configuration", Severity::High);
     let strict = blocking_reasons(

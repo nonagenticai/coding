@@ -252,8 +252,8 @@ fn line_comment(line: &str, starts: &[&str], open_backtick: bool) -> (Option<Str
     (None, quote == Some(b'`'))
 }
 
-fn comment_texts(path: &str, lines: &[&str], text: &str) -> Vec<Option<String>> {
-    if is_python(path) {
+fn comment_texts_for(path: &str, lines: &[&str], text: &str, python: bool) -> Vec<Option<String>> {
+    if python {
         let comments = python_comments(text);
         return lines
             .iter()
@@ -274,6 +274,10 @@ fn comment_texts(path: &str, lines: &[&str], text: &str) -> Vec<Option<String>> 
         out.push(comment);
     }
     out
+}
+
+fn comment_texts(path: &str, lines: &[&str], text: &str) -> Vec<Option<String>> {
+    comment_texts_for(path, lines, text, is_python(path))
 }
 
 fn bracket_delta(
@@ -465,9 +469,14 @@ fn comment_suppresses(comment: &str, candidate: &Candidate) -> bool {
     false
 }
 
-fn inline_suppressed(lines: &[&str], comments: &[Option<String>], candidate: &Candidate) -> bool {
+fn inline_suppressed(
+    lines: &[&str],
+    comments: &[Option<String>],
+    candidate: &Candidate,
+    python: bool,
+) -> bool {
     let line_start = candidate.line.max(1);
-    let (start, end) = if candidate.engine != "semgrep" && is_python(&candidate.path) {
+    let (start, end) = if candidate.engine != "semgrep" && python {
         statement_span(lines, line_start, &candidate.path)
     } else {
         (line_start, line_start)
@@ -1094,15 +1103,26 @@ impl<'a> FilterContext<'a> {
     /// Build filter state for one buffer.
     #[must_use]
     pub fn new(path: &'a str, text: &'a str) -> Self {
+        Self::build(path, text, is_python(path))
+    }
+
+    /// Build filter state with an explicit language hint (for snippets whose path has no
+    /// extension).
+    #[must_use]
+    pub fn for_language(path: &'a str, text: &'a str, language: Option<&str>) -> Self {
+        Self::build(path, text, is_python(path) || language == Some("python"))
+    }
+
+    fn build(path: &'a str, text: &'a str, python: bool) -> Self {
         let lines: Vec<&str> = text.split('\n').collect();
-        let comments = comment_texts(path, &lines, text);
+        let comments = comment_texts_for(path, &lines, text, python);
         Self {
             path,
             text,
             lines,
             comments,
             in_tests: is_test_path(path, None),
-            is_python: is_python(path),
+            is_python: python,
             constants: RefCell::new(ConstantsCache::Uncomputed),
         }
     }
@@ -1132,7 +1152,13 @@ pub fn apply_one(
         .copied()
         .unwrap_or("");
 
-    if !context.lines.is_empty() && inline_suppressed(&context.lines, &context.comments, &candidate)
+    if !context.lines.is_empty()
+        && inline_suppressed(
+            &context.lines,
+            &context.comments,
+            &candidate,
+            context.is_python,
+        )
     {
         bump(suppressed, REASON_INLINE);
         return None;
@@ -1352,6 +1378,6 @@ mod tests {
     fn unparseable_python_has_no_comments() {
         let code = "x = (\ny = \"\"\"\nos.system(c)  # nosec\n";
         let comments = python_comments(code);
-        assert!(comments.is_empty());
+        assert_eq!(comments.len(), 0);
     }
 }
