@@ -890,14 +890,15 @@ fn security_level_thresholds_and_blocking_categories_are_honest() {
     assert!(reasons.iter().any(|r| r == "critical_finding"));
 
     let benign = finding("SEC038", "configuration", Severity::Low);
-    assert!(
+    assert_eq!(
         blocking_reasons(
             std::slice::from_ref(&benign),
             1,
             SecurityLevel::Strict,
             false
         )
-        .is_empty()
+        .len(),
+        0
     );
 
     let high_without_blocking_category = finding("SEC031", "configuration", Severity::High);
