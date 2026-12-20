@@ -53,6 +53,7 @@ const JOB_KINDS: &[&str] = &[
     "contract",
     "ci_wait",
     "hunt",
+    "closure_audit",
 ];
 /// Kinds refused by the service at create time; the adapter names them unsupported early.
 const UNSUPPORTED_KINDS: &[&str] = &["parity_perf"];

@@ -1054,6 +1054,7 @@ mod tests {
             JobKind::Contract => 29,
             JobKind::CiWait => 30,
             JobKind::Hunt => 31,
+            JobKind::ClosureAudit => 32,
         }
     }
 
@@ -1092,6 +1093,7 @@ mod tests {
             JobKind::Contract,
             JobKind::CiWait,
             JobKind::Hunt,
+            JobKind::ClosureAudit,
         ] {
             let _ = exhaustive_job_kind(candidate);
             if !kinds.contains(&candidate) {

@@ -400,6 +400,17 @@ const JOB_KINDS: &[JobKindCapability] = &[
         requires_source: Some(true),
     },
     JobKindCapability {
+        name: "closure_audit",
+        execution: "worker",
+        title: Some("Closure audit"),
+        description: Some(
+            "Capture a normalized closed-work snapshot or audit it against a source tree with \
+             fixed deterministic rules, no LLM and no Pod.",
+        ),
+        source_kinds: Some(SOURCE_KINDS),
+        requires_source: Some(false),
+    },
+    JobKindCapability {
         name: "ci_wait",
         execution: "worker",
         title: Some("Wait for CI"),
@@ -466,6 +477,8 @@ const SCHEMAS: &[&str] = &[
     "coding.class_reference/1",
     "coding.claim_consistency/1",
     "coding.code_validation/1",
+    "coding.closure_audit/1",
+    "coding.closures/1",
 ];
 
 /// Duplication discovery modes supported by this runner/engine build.
