@@ -21,13 +21,13 @@ use crate::github_app::GitHubApp;
 
 const DEFAULT_MAX_ISSUES: u32 = 500;
 const DEFAULT_MAX_PULLS: u32 = 200;
-const MAX_BODY_CHARS: usize = 64_000;
+const MAX_BODY_CHARS: usize = 16_000;
 const MAX_ADDED_LINES_PER_FILE: usize = 100;
 const MAX_PAGES: u32 = 100;
 /// The most conversation comments captured per issue or pull request (one page).
-const MAX_COMMENTS_PER_ITEM: usize = 50;
+const MAX_COMMENTS_PER_ITEM: usize = 10;
 /// The most characters captured from one comment.
-const MAX_COMMENT_CHARS: usize = 4_000;
+const MAX_COMMENT_CHARS: usize = 1_000;
 /// The most concurrent comment requests in flight.
 const MAX_COMMENT_CONCURRENCY: usize = 8;
 /// Headroom left below the accepted snapshot cap for the envelope around the items.
@@ -148,6 +148,9 @@ pub async fn fetch_with_allowlist(
     let comments = comments_for_many(&client, &api, &token, repo, numbers, &mut truncated).await?;
 
     let budget = crate::closure_audit::MAX_SNAPSHOT_BYTES.saturating_sub(SNAPSHOT_JSON_HEADROOM);
+    // Reserve most of the budget for issues, which carry the completion claims and DoD text,
+    // while keeping room for pulls so a large issue history cannot starve PR capture.
+    let issues_budget = budget.saturating_mul(70) / 100;
     let mut used = 0usize;
     let mut issues: Vec<ClosedIssue> = Vec::new();
     for item in raw_closed_issues {
@@ -171,7 +174,7 @@ pub async fn fetch_with_allowlist(
             closing_prs: Vec::new(),
         };
         let len = json_len(&issue);
-        if used.saturating_add(len) > budget {
+        if used.saturating_add(len) > issues_budget {
             truncated = true;
             break;
         }

@@ -458,7 +458,7 @@ async fn collector_flags_truncation_for_capped_lists_and_long_comment_threads() 
         "capped issue list and 51 comments must flag truncation"
     );
     assert_eq!(snapshot.issues.len(), 1);
-    assert_eq!(snapshot.issues[0].comments.len(), 50);
+    assert_eq!(snapshot.issues[0].comments.len(), 10);
 }
 
 #[tokio::test]

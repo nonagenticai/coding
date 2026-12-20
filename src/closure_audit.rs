@@ -33,7 +33,7 @@ pub const CLOSURE_SNAPSHOT_SCHEMA: &str = "coding.closures/1";
 /// Stable rule-set version, included in every result so a rule change is visible.
 pub const RULE_SET: &str = "v1";
 /// Largest inline snapshot accepted. The snapshot is bounded facts, not full diffs.
-pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 /// The most findings one audit result lists.
 pub const MAX_FINDINGS: usize = 5_000;
 
