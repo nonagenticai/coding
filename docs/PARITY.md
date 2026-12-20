@@ -448,6 +448,22 @@ the graph DB/cache/grammars/visualization/WebSocket product surfaces, LLM-backed
 (replaced by evidence bundles + annotations), realtime WebSocket gateway, internal clone-token
 exposure, and container health routes.
 
+## Closure audit (Rust-only, 2026-12-20)
+
+`closure_audit` is a worker-side kind added in the Rust service with no Python counterpart:
+`mode: snapshot` captures closed issues, closed PRs, bounded conversation comments (one page of
+up to 50 comments per item, 4000 chars each), changed paths and marker-bearing added lines from
+an allowlisted repository as a deterministic `coding.closures/1` document; `mode: audit` (the
+default) is a pure rule engine over that snapshot and a source tree producing
+`coding.closure_audit/1` findings; `mode: recheck` compares finding fingerprints against a
+completed audit job. Rules are lexical/structural: `closure.no_merged_pr`,
+`closure.unmerged_pr`, `closure.unchecked_dod`, `closure.detached_deferral`,
+`claim.missing_path`, `code.stub_in_claimed_path` and `gate.softened_gate`, classified
+`confirmed` or `tracked_debt` (an open tracking issue is named). Known limits: closing links are
+parsed from PR bodies (`Closes/Fixes/Resolves #n`), not GitHub timeline/UI-linked references;
+PR review-comment threads are not captured; a snapshot larger than the 8 MiB inline cap is
+truncated and flagged `truncated` rather than persisted as an artifact.
+
 ## Method / evidence
 
 - Route inventories read from each repo's `origin/main` at the pinned SHAs (FastAPI decorators in

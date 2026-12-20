@@ -127,7 +127,8 @@ cancellation within one 200 ms cancel poll.
   deterministic line-based bug-hunter detectors and `recheck` against a baseline job's
   fingerprints; `input.hunt` closed spec), `closure_audit` (worker-side; `snapshot` captures
   closed issues/closed PRs and marker-bearing added lines from an allowlisted repository as
-  `coding.closures/1`; `audit` is pure over a source tree plus that snapshot and returns
+  `coding.closures/1` (bounded comments per item; PR-body closing links only; snapshot size
+  capped, excess flagged `truncated`); `audit` is pure over a source tree plus that snapshot and returns
   `coding.closure_audit/1` findings with stable fingerprints; `recheck` compares against a
   baseline; no LLM and no Pod), and `contract` (in-Pod pure-Rust contract scanner,
   `input.contract {mode: check|dead_surface|flow|graphql, paths?}` (paths ≤ 100 safe relative

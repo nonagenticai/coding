@@ -24,6 +24,14 @@ const DEFAULT_MAX_PULLS: u32 = 200;
 const MAX_BODY_CHARS: usize = 64_000;
 const MAX_ADDED_LINES_PER_FILE: usize = 100;
 const MAX_PAGES: u32 = 100;
+/// The most conversation comments captured per issue or pull request (one page).
+const MAX_COMMENTS_PER_ITEM: usize = 50;
+/// The most characters captured from one comment.
+const MAX_COMMENT_CHARS: usize = 4_000;
+/// The most concurrent comment requests in flight.
+const MAX_COMMENT_CONCURRENCY: usize = 8;
+/// Headroom left below the accepted snapshot cap for the envelope around the items.
+const SNAPSHOT_JSON_HEADROOM: usize = 64 * 1024;
 
 static CLOSING_REF: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)")
@@ -41,6 +49,21 @@ pub async fn fetch(
     github_app: Option<&GitHubApp>,
     spec: &ClosureAuditSpec,
 ) -> Result<ClosureSnapshot, JobError> {
+    let allowlist = crate::allowlist::configured_source_repos();
+    fetch_with_allowlist(github_app, spec, &allowlist).await
+}
+
+/// Fetch a closure snapshot using an explicit read allowlist instead of the process environment.
+///
+/// # Errors
+///
+/// The same errors as [`fetch`], with `source_repo_not_allowed` decided against `allowlist`.
+#[allow(clippy::too_many_lines)]
+pub async fn fetch_with_allowlist(
+    github_app: Option<&GitHubApp>,
+    spec: &ClosureAuditSpec,
+    allowlist: &[String],
+) -> Result<ClosureSnapshot, JobError> {
     let repo = spec
         .repo
         .as_deref()
@@ -51,8 +74,7 @@ pub async fn fetch(
                 "mode snapshot requires input.closure_audit.repo",
             )
         })?;
-    let allowlist = crate::allowlist::configured_source_repos();
-    if !crate::allowlist::repo_allowed(&allowlist, repo) {
+    if !crate::allowlist::repo_allowed(allowlist, repo) {
         return Err(error(
             "source_repo_not_allowed",
             &format!(
@@ -114,11 +136,27 @@ pub async fn fetch(
     )
     .await?;
 
-    let mut issues: Vec<ClosedIssue> = raw_issues
+    let raw_closed_issues: Vec<&Value> = raw_issues
         .iter()
         .filter(|item| item.get("pull_request").is_none())
-        .map(|item| ClosedIssue {
-            number: number(item, "number"),
+        .collect();
+    let mut numbers: Vec<u64> = raw_closed_issues
+        .iter()
+        .map(|item| number(item, "number"))
+        .collect();
+    numbers.extend(raw_pulls.iter().map(|item| number(item, "number")));
+    let comments = comments_for_many(&client, &api, &token, repo, numbers, &mut truncated).await?;
+
+    let budget = crate::closure_audit::MAX_SNAPSHOT_BYTES.saturating_sub(SNAPSHOT_JSON_HEADROOM);
+    let mut used = 0usize;
+    let mut issues: Vec<ClosedIssue> = Vec::new();
+    for item in raw_closed_issues {
+        let issue_number = number(item, "number");
+        let (issue_comments, comments_truncated) =
+            comments.get(&issue_number).cloned().unwrap_or_default();
+        truncated |= comments_truncated;
+        let issue = ClosedIssue {
+            number: issue_number,
             title: bounded_text(
                 item.get("title")
                     .and_then(Value::as_str)
@@ -129,10 +167,17 @@ pub async fn fetch(
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             body: bounded_text(item.get("body").and_then(Value::as_str).unwrap_or_default()),
-            comments: Vec::new(),
+            comments: issue_comments,
             closing_prs: Vec::new(),
-        })
-        .collect();
+        };
+        let len = json_len(&issue);
+        if used.saturating_add(len) > budget {
+            truncated = true;
+            break;
+        }
+        used += len;
+        issues.push(issue);
+    }
     let mut open_issues: Vec<u64> = raw_open
         .iter()
         .filter(|item| item.get("pull_request").is_none())
@@ -146,8 +191,10 @@ pub async fn fetch(
         let pr_number = number(item, "number");
         let body = bounded_text(item.get("body").and_then(Value::as_str).unwrap_or_default());
         let closing_issues = closing_issues(&body);
-        let files = pull_files(&client, &api, &token, repo, pr_number).await?;
-        pulls.push(ClosedPull {
+        let (pull_comments, comments_truncated) =
+            comments.get(&pr_number).cloned().unwrap_or_default();
+        truncated |= comments_truncated;
+        let mut pull = ClosedPull {
             number: pr_number,
             title: bounded_text(
                 item.get("title")
@@ -160,10 +207,25 @@ pub async fn fetch(
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             body,
-            comments: Vec::new(),
+            comments: pull_comments,
             closing_issues,
-            files,
-        });
+            files: Vec::new(),
+        };
+        let base_len = json_len(&pull);
+        if used.saturating_add(base_len) > budget {
+            truncated = true;
+            break;
+        }
+        let (files, files_truncated) = pull_files(&client, &api, &token, repo, pr_number).await?;
+        truncated |= files_truncated;
+        pull.files = files;
+        let len = json_len(&pull);
+        if used.saturating_add(len) > budget {
+            truncated = true;
+            break;
+        }
+        used += len;
+        pulls.push(pull);
     }
     let closing_by_issue: std::collections::BTreeMap<u64, Vec<u64>> = {
         let mut map: std::collections::BTreeMap<u64, Vec<u64>> = std::collections::BTreeMap::new();
@@ -182,7 +244,7 @@ pub async fn fetch(
     issues.sort_by_key(|issue| issue.number);
     pulls.sort_by_key(|pull| pull.number);
 
-    Ok(ClosureSnapshot {
+    let mut snapshot = ClosureSnapshot {
         schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
         repo: Some(repo.to_owned()),
         as_of: spec.as_of.clone(),
@@ -191,7 +253,107 @@ pub async fn fetch(
         pulls,
         open_issues,
         truncated,
-    })
+    };
+    while json_len(&snapshot) > crate::closure_audit::MAX_SNAPSHOT_BYTES {
+        if snapshot.pulls.pop().is_none() && snapshot.issues.pop().is_none() {
+            break;
+        }
+        snapshot.truncated = true;
+    }
+    Ok(snapshot)
+}
+
+fn json_len<T: serde::Serialize>(value: &T) -> usize {
+    serde_json::to_string(value).map_or(0, |json| json.len() + 1)
+}
+
+type Comments = (Vec<String>, bool);
+
+async fn comments_for_many(
+    client: &reqwest::Client,
+    api: &str,
+    token: &str,
+    repo: &str,
+    numbers: Vec<u64>,
+    truncated: &mut bool,
+) -> Result<std::collections::BTreeMap<u64, Comments>, JobError> {
+    let mut results = std::collections::BTreeMap::new();
+    if numbers.is_empty() {
+        return Ok(results);
+    }
+    let mut queue = numbers.into_iter();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..MAX_COMMENT_CONCURRENCY {
+        let Some(number) = queue.next() else {
+            break;
+        };
+        spawn_comments(
+            &mut set,
+            client.clone(),
+            api.to_owned(),
+            token.to_owned(),
+            repo.to_owned(),
+            number,
+        );
+    }
+    while let Some(joined) = set.join_next().await {
+        let (number, comments, was_truncated) = joined.map_err(|error| {
+            error(
+                "github_api_error",
+                &format!("a comment reader task failed: {error}"),
+            )
+        })??;
+        *truncated |= was_truncated;
+        results.insert(number, (comments, was_truncated));
+        if let Some(number) = queue.next() {
+            spawn_comments(
+                &mut set,
+                client.clone(),
+                api.to_owned(),
+                token.to_owned(),
+                repo.to_owned(),
+                number,
+            );
+        }
+    }
+    Ok(results)
+}
+
+fn spawn_comments(
+    set: &mut tokio::task::JoinSet<(u64, Vec<String>, bool)>,
+    client: reqwest::Client,
+    api: String,
+    token: String,
+    repo: String,
+    number: u64,
+) {
+    set.spawn(async move {
+        let (comments, was_truncated) =
+            comments_for_one(&client, &api, &token, &repo, number).await?;
+        Ok::<(u64, Vec<String>, bool), JobError>((number, comments, was_truncated))
+    });
+}
+
+async fn comments_for_one(
+    client: &reqwest::Client,
+    api: &str,
+    token: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Comments, JobError> {
+    let path = format!("/repos/{repo}/issues/{number}/comments?per_page=100&page=1");
+    let value = get_json(client, api, token, &path).await?;
+    let items = value.as_array().cloned().unwrap_or_default();
+    let mut was_truncated = items.len() > MAX_COMMENTS_PER_ITEM;
+    let mut comments = Vec::new();
+    for item in items.into_iter().take(MAX_COMMENTS_PER_ITEM) {
+        let body = item.get("body").and_then(Value::as_str).unwrap_or_default();
+        if body.chars().count() > MAX_COMMENT_CHARS {
+            was_truncated = true;
+        }
+        comments.push(body.chars().take(MAX_COMMENT_CHARS).collect());
+    }
+    Ok((comments, was_truncated))
 }
 
 async fn list(
@@ -238,7 +400,7 @@ async fn pull_files(
     token: &str,
     repo: &str,
     number: u64,
-) -> Result<Vec<PullFile>, JobError> {
+) -> Result<(Vec<PullFile>, bool), JobError> {
     let mut truncated = false;
     let raw = list(
         client,
@@ -266,7 +428,7 @@ async fn pull_files(
             });
         }
     }
-    Ok(files)
+    Ok((files, truncated))
 }
 
 /// Added lines from a unified diff patch that carry a rule-relevant marker.
