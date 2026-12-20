@@ -1300,6 +1300,26 @@ pub fn vuln_type_key(rule_id: &str, category: Category) -> &'static str {
     }
 }
 
+/// Deduplication key for inline rules colliding with a regex rule on the same line.
+#[must_use]
+fn dedup_key(rule_id: &str, category: Category) -> &'static str {
+    match rule_id {
+        "SEC001" | "SEC002" | "SEC003" | "SEC004" | "SEC005" => "sql_injection",
+        "SEC006" | "SEC007" | "SEC010" => "command_injection",
+        "SEC008" | "SEC009" => "code_execution",
+        "SEC011"
+        | "SEC012"
+        | "SEC013"
+        | "SEC014"
+        | "SEC015"
+        | "SEC016"
+        | "generic_high_entropy_secret" => "hardcoded_credentials",
+        "SEC017" | "SEC018" | "SEC019" | "SEC020" | "SEC021" => "weak_cryptography",
+        "SEC023" | "SEC024" | "SEC025" => "deserialization",
+        _ => category.as_str(),
+    }
+}
+
 /// Categories that block at MEDIUM and above when HIGH (Python
 /// `security_service.BLOCKING_HIGH_CATEGORIES`).
 pub const BLOCKING_HIGH_CATEGORIES: &[&str] = &[
@@ -1559,7 +1579,7 @@ pub fn scan_text(
             };
             seen.insert((
                 candidate.line,
-                vuln_type_key(&candidate.rule_id, candidate.category),
+                dedup_key(&candidate.rule_id, candidate.category),
             ));
             outcome.findings.push(candidate.into_finding());
         }
@@ -1599,7 +1619,7 @@ pub fn scan_text(
         };
         let key = (
             candidate.line,
-            vuln_type_key(&candidate.rule_id, candidate.category),
+            dedup_key(&candidate.rule_id, candidate.category),
         );
         if !seen.insert(key) {
             continue;

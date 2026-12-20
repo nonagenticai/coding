@@ -1159,6 +1159,7 @@ pub fn apply_one(
                 context
                     .lines
                     .get(index.saturating_sub(1))
+                    .copied()
                     .is_none_or(continuation_is_label)
             });
             if line_is_credential_label(line) && continuations_ok {

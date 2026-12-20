@@ -785,16 +785,13 @@ fn build_resolver<'a>(nodes: &[Node<'_>], source: &'a str) -> Resolver<'a> {
 // Call / reference checks
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn positional_arg<'a>(call: Node<'a>, index: usize, source: &str) -> Option<Node<'a>> {
+fn positional_arg<'a>(call: Node<'a>, index: usize, _source: &str) -> Option<Node<'a>> {
     let arguments = call.child_by_field_name("arguments")?;
     let positional: Vec<Node<'_>> = named_children(arguments)
         .into_iter()
         .filter(|child| child.kind() != "comment" && child.kind() != "keyword_argument")
         .collect();
-    positional
-        .get(index)
-        .copied()
-        .map(|node| unwrap_parens(node))
+    positional.get(index).copied().map(unwrap_parens)
 }
 
 fn keyword_value<'a>(call: Node<'a>, name: &str, source: &str) -> Option<Node<'a>> {
@@ -1783,6 +1780,14 @@ pub fn module_constants(source: &str) -> Option<SqlConstants> {
     collect_binding_names(root, source, &mut bindings);
     let mut constants = HashSet::new();
     for stmt in named_children(root) {
+        let stmt = if stmt.kind() == "expression_statement" {
+            let Some(inner) = stmt.named_child(0) else {
+                continue;
+            };
+            inner
+        } else {
+            stmt
+        };
         if stmt.kind() != "assignment" {
             continue;
         }
