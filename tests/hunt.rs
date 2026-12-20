@@ -1,6 +1,8 @@
 //! Bug-hunter (`hunt`) tests: deterministic detectors, profiles, fingerprints, recheck
 //! comparison and the hunt catalog entries. No database, network or model is used.
 
+use std::fmt::Write as _;
+
 use coding::domain::{CreateJobRequest, JobKind};
 use coding::hunt::{HuntSpec, build_recheck, detectors, resolve_mode, scan_tree};
 use coding::workspace::{Tree, TreeFile};
@@ -196,7 +198,7 @@ fn structural_detectors_report_syntax_error_and_oversized_function() {
 
     let mut long = String::from("pub fn long_one() {\n");
     for index in 0..120 {
-        long.push_str(&format!("    let x{index} = {index};\n"));
+        let _ = writeln!(long, "    let x{index} = {index};");
     }
     long.push_str("}\n");
     let long_tree = tree_of(&[("src/long.rs", long.as_str())]);
