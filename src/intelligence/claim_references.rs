@@ -3222,6 +3222,7 @@ fn scan_workspace(index: &Index, name: &str, kind: RefKind, dotted_cap: bool) ->
         ));
     }
     let mut definitions = Vec::new();
+    let mut found_notes = Vec::new();
     let mut found_extra = Vec::new();
     let mut undecided_notes = Vec::new();
     let mut absent_notes = Vec::new();
@@ -3230,6 +3231,9 @@ fn scan_workspace(index: &Index, name: &str, kind: RefKind, dotted_cap: bool) ->
         let result = match_in_file(index, &file.path, name, kind, 0, &mut visited);
         match result.verdict {
             Some(true) => {
+                if let Some(note) = result.note {
+                    found_notes.push(note);
+                }
                 definitions.extend(result.definitions);
             }
             Some(false) => {
@@ -3262,7 +3266,12 @@ fn scan_workspace(index: &Index, name: &str, kind: RefKind, dotted_cap: bool) ->
         }
     }
     if !definitions.is_empty() {
-        return MatchResult::found(definitions, None);
+        let note = if found_notes.is_empty() {
+            None
+        } else {
+            Some(found_notes.join(" "))
+        };
+        return MatchResult::found(definitions, note);
     }
     // Unsearched file types that mention the member.
     let unsupported_ext = [
