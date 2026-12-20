@@ -468,6 +468,7 @@ pub struct GroundingReport {
     pub lines_unverifiable: usize,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // reason: signature required by serde skip_serializing_if.
 fn is_zero(value: &usize) -> bool {
     *value == 0
 }

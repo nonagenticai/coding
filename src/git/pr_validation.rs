@@ -873,6 +873,7 @@ fn symbol_key(symbol: &symbols::Symbol) -> (String, String, String) {
     )
 }
 
+#[allow(clippy::too_many_lines)] // reason: one public-symbol comparison pass over changed files.
 fn ast_diff(
     base: &Tree,
     head: &Tree,
@@ -1481,10 +1482,8 @@ fn parameter_count(signature: &str) -> Option<usize> {
                 angle = angle.saturating_sub(1);
                 current_nonempty = true;
             }
-            other if depth == 1 => {
-                if !other.is_whitespace() {
-                    current_nonempty = true;
-                }
+            other if depth == 1 && !other.is_whitespace() => {
+                current_nonempty = true;
             }
             _ => {}
         }
@@ -1956,6 +1955,8 @@ pub fn build_bundle(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
     use crate::workspace::TreeFile;
 
@@ -2157,7 +2158,6 @@ mod tests {
         assert!(rules.contains(&"performance_nested_loops"), "{rules:?}");
         assert!(rules.contains(&"performance_regex_in_loop"), "{rules:?}");
 
-        use std::fmt::Write as _;
         let mut source = String::from(
             "pub fn busy(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32) -> u32 {\n    let mut total = a;\n",
         );

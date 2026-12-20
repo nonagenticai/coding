@@ -1998,7 +1998,7 @@ fn finish(mut result: RunnerResult) -> RunnerResult {
     if failing.is_empty() {
         if total == 0 {
             result.status = Status::Unsupported;
-            result.summary = "no checks ran".to_owned();
+            "no checks ran".clone_into(&mut result.summary);
         } else if passed == 0 && unavailable > 0 {
             result.status = Status::Unsupported;
             result.summary = result

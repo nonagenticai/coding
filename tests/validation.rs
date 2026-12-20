@@ -406,7 +406,7 @@ fn multilanguage_import_resolution_drives_rule_verdicts() {
         ),
         ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
         (
-            "a/src/lib.rs",
+            "a/src/domain/mod.rs",
             "use crate::missing::thing;\npub fn alpha() {}\n",
         ),
         ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
@@ -429,7 +429,7 @@ fn multilanguage_import_resolution_drives_rule_verdicts() {
         graph
             .import_issues
             .iter()
-            .any(|issue| issue.kind == "unresolved_internal" && issue.path == "a/src/lib.rs"),
+            .any(|issue| issue.kind == "unresolved_internal" && issue.path == "a/src/domain/mod.rs"),
         "{:?}",
         graph.import_issues
     );

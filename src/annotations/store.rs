@@ -263,6 +263,7 @@ async fn ground_annotation_content(
 /// `workspace_not_found`/`revision_not_found`/`AppError::NotFound` for a foreign or missing
 /// target, `annotation_limit_exceeded` (409) when the target already holds the maximum, and
 /// `AppError::Database` when Postgres fails.
+#[allow(clippy::too_many_lines)] // reason: one linear validation, grounding and transaction.
 pub async fn create(
     pool: &PgPool,
     tenant: &str,

@@ -177,6 +177,7 @@ fn approx_line(text: &str, needle: &str) -> Option<u32> {
     None
 }
 
+#[allow(clippy::needless_pass_by_value)] // reason: callers build one formatted reason message.
 fn issue(
     importer: &str,
     line: Option<u32>,
@@ -434,6 +435,7 @@ fn parse_quoted_literal(tail: &str) -> Option<(String, usize, char)> {
     None
 }
 
+#[allow(clippy::too_many_lines)] // reason: one explicit lexer state machine for C# strings and comments.
 fn blank_csharp_noise(text: &str) -> String {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
@@ -609,9 +611,7 @@ impl<'a> Resolver<'a> {
             cs_usings: BTreeMap::new(),
             cs_spaces: BTreeSet::new(),
         };
-        for (path, text) in selected {
-            let path: &'a str = *path;
-            let text: &'a str = *text;
+        for (&path, &text) in selected {
             let base = base_of(path);
             match base {
                 "Cargo.toml" => {
@@ -643,10 +643,10 @@ impl<'a> Resolver<'a> {
                 "tsconfig.json" | "jsconfig.json" => {
                     let directory = dir_of(path).to_owned();
                     let prefer = base == "tsconfig.json";
-                    if prefer || !resolver.ts_configs.contains_key(&directory) {
-                        if let Some(config) = resolver.load_ts_config(path) {
-                            resolver.ts_configs.insert(directory, config);
-                        }
+                    if (prefer || !resolver.ts_configs.contains_key(&directory))
+                        && let Some(config) = resolver.load_ts_config(path)
+                    {
+                        resolver.ts_configs.insert(directory, config);
                     }
                 }
                 "package.json" => {
@@ -673,16 +673,15 @@ impl<'a> Resolver<'a> {
                 }
                 _ => {}
             }
-            if extension_of(path) == "java" {
-                if let Some(capture) = JAVA_PACKAGE_RE.captures(text)
-                    && let Some(package) = capture.get(1)
-                {
-                    resolver
-                        .java_packages
-                        .entry(package.as_str().to_owned())
-                        .or_default()
-                        .push(path);
-                }
+            if extension_of(path) == "java"
+                && let Some(capture) = JAVA_PACKAGE_RE.captures(text)
+                && let Some(package) = capture.get(1)
+            {
+                resolver
+                    .java_packages
+                    .entry(package.as_str().to_owned())
+                    .or_default()
+                    .push(path);
             }
             if extension_of(path) == "cs" {
                 resolver.index_csharp(path, text);
@@ -744,7 +743,7 @@ impl<'a> Resolver<'a> {
             if chain.len() >= TSCONFIG_EXTENDS_DEPTH {
                 break;
             }
-            let text: &str = *self.selected.get(config_path.as_str())?;
+            let text = self.selected.get(config_path.as_str())?;
             let data = parse_jsonc(text)?;
             if !data.is_object() {
                 return None;
@@ -755,11 +754,16 @@ impl<'a> Resolver<'a> {
                 .filter(|extends| extends.starts_with('.'))
                 .and_then(|extends| {
                     let joined = join_normalized(dir_of(&config_path), extends)?;
-                    Some(if joined.ends_with(".json") {
-                        joined
-                    } else {
-                        format!("{joined}.json")
-                    })
+                    Some(
+                        if joined
+                            .rsplit_once('.')
+                            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("json"))
+                        {
+                            joined
+                        } else {
+                            format!("{joined}.json")
+                        },
+                    )
                 });
             chain.push((config_path, data));
             current = extends_target;
@@ -831,12 +835,10 @@ impl<'a> Resolver<'a> {
             };
             let name = name.as_str();
             let mut names = vec![name.to_owned()];
-            if !indent.is_empty() {
-                if let Some(outer_name) = &outer {
-                    names.push(format!("{outer_name}.{name}"));
-                }
-            } else {
+            if indent.is_empty() {
                 outer = Some(name.to_owned());
+            } else if let Some(outer_name) = &outer {
+                names.push(format!("{outer_name}.{name}"));
             }
             declarations.push((line_no, name.to_owned()));
             for declared in names {
@@ -1092,7 +1094,8 @@ impl<'a> Resolver<'a> {
                     if base == crate_root || !base.starts_with(&crate_root) {
                         return None;
                     }
-                    base = dir_of(&base).to_owned();
+                    let parent = dir_of(&base).to_owned();
+                    base = parent;
                     rest = &rest[1..];
                 } else if first == "self" {
                     rest = &rest[1..];
@@ -1109,10 +1112,11 @@ impl<'a> Resolver<'a> {
                     || self.files.contains(format!("{child}/mod.rs").as_str()));
             if child_hit {
                 (self_dir, parts.clone())
-            } else if let Some(crate_root) = self.rust_crates.get(head) {
-                (crate_root.clone(), parts[1..].to_vec())
             } else {
-                return None;
+                let Some(crate_root) = self.rust_crates.get(head) else {
+                    return None;
+                };
+                (crate_root.clone(), parts[1..].to_vec())
             }
         };
         for take in (1..=rest.len()).rev() {
@@ -1306,10 +1310,11 @@ impl<'a> Resolver<'a> {
                 &package.main,
                 &package.types,
                 &package.typings,
-            ] {
-                if let Some(value) = value {
-                    candidates.push(value.clone());
-                }
+            ]
+            .into_iter()
+            .flatten()
+            {
+                candidates.push(value.clone());
             }
             candidates.push("src/index".to_owned());
             candidates.push("index".to_owned());
@@ -1470,8 +1475,8 @@ impl<'a> Resolver<'a> {
                 .files
                 .iter()
                 .filter(|file| {
-                    file.ends_with(".go")
-                        && !file.ends_with("_test.go")
+                    extension_of(file) == "go"
+                        && !file.to_ascii_lowercase().ends_with("_test.go")
                         && dir_of(file) == package_dir.as_str()
                 })
                 .map(|file| (*file).to_owned())
@@ -1579,7 +1584,7 @@ impl<'a> Resolver<'a> {
             .files
             .iter()
             .filter(|file| {
-                file.ends_with(".java")
+                extension_of(file) == "java"
                     && (dir_of(file) == rel.as_str() || dir_of(file).ends_with(&format!("/{rel}")))
             })
             .map(|file| (*file).to_owned())
@@ -1974,6 +1979,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::assert_is_empty)] // reason: the empty outcome vector is the assertion.
     fn external_imports_produce_no_outcome() {
         let map = selected(&[("src/lib.rs", ""), ("src/app.ts", "")]);
         let resolver = Resolver::new(&map);

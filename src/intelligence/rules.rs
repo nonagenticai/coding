@@ -294,7 +294,7 @@ pub fn evaluate(graph: &Graph, rules: &[RuleSpec]) -> RulesReport {
             && let Some(reason) =
                 rule_import_issue_reason(rule, unit_name, &graph.import_issues, &file_module)
         {
-            evaluation.status = "not_computed".to_owned();
+            "not_computed".clone_into(&mut evaluation.status);
             evaluation.reason = Some(reason);
         }
         evaluations.push(evaluation);
