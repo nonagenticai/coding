@@ -123,7 +123,7 @@ pub async fn fetch_with_allowlist(
     let max_issues = usize::try_from(spec.max_issues.unwrap_or(DEFAULT_MAX_ISSUES)).unwrap_or(500);
     let max_pulls = usize::try_from(spec.max_pulls.unwrap_or(DEFAULT_MAX_PULLS)).unwrap_or(200);
 
-    let raw_issues = list(
+    let raw_issues = list_issues(
         &client,
         &api,
         &token,
@@ -133,7 +133,7 @@ pub async fn fetch_with_allowlist(
         &mut sections,
     )
     .await?;
-    let raw_open = list(
+    let raw_open = list_issues(
         &client,
         &api,
         &token,
@@ -638,6 +638,52 @@ async fn linked_pulls_for_issues(
         }
     }
     linked
+}
+
+/// Page an `/issues` listing until `max_items` **issues** (not pull requests) are captured.
+/// GitHub returns pull requests in the issues endpoint, so a raw item cap would spend its
+/// budget on PRs; conveyor's 1,561 closed issues sit among 1,547 closed PRs.
+async fn list_issues(
+    client: &reqwest::Client,
+    api: &str,
+    token: &str,
+    base: &str,
+    max_items: usize,
+    section: &str,
+    sections: &mut BTreeSet<String>,
+) -> Result<Vec<Value>, JobError> {
+    let mut items = Vec::new();
+    let mut page = 1u32;
+    loop {
+        if page > MAX_PAGES {
+            sections.insert(section.to_owned());
+            break;
+        }
+        let separator = if base.contains('?') { '&' } else { '?' };
+        let path = format!("{base}{separator}per_page=100&page={page}");
+        let value = get_json(client, api, token, &path).await?;
+        let page_items = value.as_array().cloned().unwrap_or_default();
+        let count = page_items.len();
+        for item in page_items {
+            if item.get("pull_request").is_some() {
+                continue;
+            }
+            if items.len() >= max_items {
+                sections.insert(section.to_owned());
+                return Ok(items);
+            }
+            items.push(item);
+        }
+        if count < 100 {
+            break;
+        }
+        if items.len() >= max_items {
+            sections.insert(section.to_owned());
+            break;
+        }
+        page += 1;
+    }
+    Ok(items)
 }
 
 async fn list(
