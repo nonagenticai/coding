@@ -883,9 +883,9 @@ async fn collector_uses_authoritative_links_and_skips_unneeded_reads() {
             .any(|t| t.contains("/comments") && t.contains("/pulls/"))
     );
     assert!(
-        requests
-            .iter()
-            .all(|(method, target)| method == "GET" || target.starts_with("/graphql?")),
-        "only the read-only GraphQL query may POST: {requests:?}"
+        requests.iter().all(|(method, target)| method == "GET"
+            || target.starts_with("/graphql?")
+            || target.starts_with("/app/installations/")),
+        "only the token mint and read-only GraphQL query may POST: {requests:?}"
     );
 }
