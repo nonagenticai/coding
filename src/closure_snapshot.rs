@@ -280,8 +280,8 @@ pub async fn fetch_with_allowlist(
     let issues_budget = budget.saturating_mul(80) / 100;
     let pulls_budget = budget.saturating_sub(issues_budget);
 
-    let (mut assembled_issues, fit) = accumulate_issues(&issues, issues_budget);
-    let assembled_issues = if fit {
+    let (assembled_issues, fit) = accumulate_issues(&issues, issues_budget);
+    let mut assembled_issues = if fit {
         assembled_issues
     } else {
         let mut no_comments = issues.clone();
@@ -334,7 +334,7 @@ pub async fn fetch_with_allowlist(
 
     assembled_issues.sort_by_key(|issue| issue.number);
     assembled_pulls.sort_by_key(|pull| pull.number);
-    let mut truncated_sections: Vec<String> = sections.iter().cloned().collect();
+    let truncated_sections: Vec<String> = sections.iter().cloned().collect();
     let mut snapshot = ClosureSnapshot {
         schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
         repo: Some(repo.to_owned()),
