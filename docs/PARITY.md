@@ -479,8 +479,7 @@ exposure, and container health routes.
 ## Closure audit (Rust-only, 2026-12-20)
 
 `closure_audit` is a worker-side kind added in the Rust service with no Python counterpart:
-`mode: snapshot` captures closed issues, closed PRs, bounded conversation comments (one page of
-up to 50 comments per item, 4000 chars each), changed paths and marker-bearing added lines from
+`mode: snapshot` captures closed issues, closed PRs, bounded conversation comments (one page of up to 10 comments per item, 1000 chars each, bodies bounded to 16000 chars), changed paths and marker-bearing added lines from
 an allowlisted repository as a deterministic `coding.closures/1` document; `mode: audit` (the
 default) is a pure rule engine over that snapshot and a source tree producing
 `coding.closure_audit/1` findings; `mode: recheck` compares finding fingerprints against a
@@ -489,7 +488,7 @@ completed audit job. Rules are lexical/structural: `closure.no_merged_pr`,
 `claim.missing_path`, `code.stub_in_claimed_path` and `gate.softened_gate`, classified
 `confirmed` or `tracked_debt` (an open tracking issue is named). Known limits: closing links are
 parsed from PR bodies (`Closes/Fixes/Resolves #n`), not GitHub timeline/UI-linked references;
-PR review-comment threads are not captured; a snapshot larger than the 8 MiB inline cap is
+PR review-comment threads are not captured; a snapshot larger than the 32 MiB inline cap is
 truncated and flagged `truncated` rather than persisted as an artifact.
 
 ## Method / evidence

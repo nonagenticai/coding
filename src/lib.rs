@@ -105,17 +105,10 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::health::api_health))
         .routes(routes!(routes::health::ready))
         .routes(routes!(routes::capabilities::capabilities))
-        .routes(routes!(routes::jobs::create_job))
-        .routes(routes!(routes::jobs::job_status))
-        .routes(routes!(routes::jobs::get_job))
-        .routes(routes!(routes::jobs::cancel_job))
-        .routes(routes!(routes::jobs::job_events))
-        .routes(routes!(routes::jobs::cancel_job_by_id))
-        .routes(routes!(routes::jobs::job_events_by_id))
-        .routes(routes!(routes::jobs::list_jobs))
         .routes(routes!(routes::sources::create_source))
         .routes(routes!(routes::sources::source_blob))
         .routes(routes!(routes::github::execute))
+        .merge(jobs_router())
         .merge(job_files_router())
         .merge(job_artifacts_router())
         .merge(workspace_router())
@@ -137,6 +130,23 @@ fn actions_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(routes::actions::actions))
         .routes(routes!(routes::actions::build_action))
+}
+
+/// The job routes, wrapped with a larger body limit so a closure snapshot (up to
+/// [`crate::closure_audit::MAX_SNAPSHOT_BYTES`]) can be submitted as job input.
+fn jobs_router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(routes::jobs::create_job))
+        .routes(routes!(routes::jobs::job_status))
+        .routes(routes!(routes::jobs::get_job))
+        .routes(routes!(routes::jobs::cancel_job))
+        .routes(routes!(routes::jobs::job_events))
+        .routes(routes!(routes::jobs::cancel_job_by_id))
+        .routes(routes!(routes::jobs::job_events_by_id))
+        .routes(routes!(routes::jobs::list_jobs))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            crate::closure_audit::MAX_SNAPSHOT_BYTES + 2 * 1024 * 1024,
+        ))
 }
 
 /// The complete report artifact routes, wrapped with a larger body limit for a runner's upload
