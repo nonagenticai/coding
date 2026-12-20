@@ -503,7 +503,7 @@ or `unverified` (the snapshot or tree was truncated, so an absence claim cannot 
 and checklists sitting beside a filled per-`@verify` evidence table; `closure.detached_deferral`
 excludes `Out of scope`/`Non-goals` sections. Known limits: a manual close with no GitHub link
 and no closing keyword remains a finding; PR review-comment threads are not captured; a snapshot
-larger than the 32 MiB cap has its cuts recorded in `truncated_sections` rather than persisted
+larger than the 64 MiB cap has its cuts recorded in `truncated_sections` rather than persisted
 as an artifact.
 
 ## Method / evidence
