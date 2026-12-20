@@ -294,6 +294,7 @@ pub fn scan_tree(tree: &Tree, spec: &HuntSpec) -> Result<HuntScan, String> {
     let mut raw_truncated = false;
     let mut profiles_applied: BTreeSet<String> = BTreeSet::new();
     let mut files_scanned: usize = 0;
+    let mut scanned_paths: BTreeSet<String> = BTreeSet::new();
     for (path, text) in &selected {
         let file_profile = match explicit {
             Some(profile) => {
@@ -309,6 +310,7 @@ pub fn scan_tree(tree: &Tree, spec: &HuntSpec) -> Result<HuntScan, String> {
             continue;
         };
         files_scanned += 1;
+        scanned_paths.insert((*path).to_owned());
         profiles_applied.insert(profile.to_owned());
         let detected_all = detectors::detect(profile, path, text)
             .into_iter()
@@ -335,7 +337,7 @@ pub fn scan_tree(tree: &Tree, spec: &HuntSpec) -> Result<HuntScan, String> {
     let cap_reached = selected.len() >= crate::intelligence::MAX_INTELLIGENCE_FILES
         || selected_bytes >= usize::try_from(MAX_INTELLIGENCE_BYTES).unwrap_or(usize::MAX);
     for (path, file) in tree {
-        if selected.contains_key(path.as_str()) {
+        if scanned_paths.contains(path) {
             continue;
         }
         let reason = if file.symlink {
