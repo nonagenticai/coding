@@ -404,7 +404,7 @@ fn is_literal_argv(node: Option<Node<'_>>, source: &str) -> bool {
     false
 }
 
-fn add_leaves(node: Node<'_>, source: &str) -> Vec<Node<'_>> {
+fn add_leaves<'a>(node: Node<'a>, source: &str) -> Vec<Node<'a>> {
     let mut out = Vec::new();
     let mut stack = vec![node];
     while let Some(current) = stack.pop() {
@@ -774,8 +774,8 @@ fn build_resolver<'a>(nodes: &[Node<'_>], source: &'a str) -> Resolver<'a> {
             }
             let name = node_text(left, source).to_owned();
             if matches!(right.kind(), "identifier" | "attribute") {
-                let resolved = qualname_node(right, &mut resolver, 0, false);
-                if let Some(q) = resolved
+                let qualified = qualname_node(right, &mut resolver, 0, false);
+                if let Some(q) = qualified
                     && q != name
                 {
                     resolver.aliases.insert(name, q);
@@ -790,7 +790,7 @@ fn build_resolver<'a>(nodes: &[Node<'_>], source: &'a str) -> Resolver<'a> {
 // Call / reference checks
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn positional_arg(call: Node<'_>, index: usize, source: &str) -> Option<Node<'_>> {
+fn positional_arg<'a>(call: Node<'a>, index: usize, source: &str) -> Option<Node<'a>> {
     let arguments = call.child_by_field_name("arguments")?;
     let positional: Vec<Node<'_>> = named_children(arguments)
         .into_iter()

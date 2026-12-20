@@ -344,11 +344,13 @@ fn bracket_delta(
 #[must_use]
 pub fn statement_span(lines: &[&str], line_start: u32, path: &str) -> (u32, u32) {
     let start = line_start.max(1);
-    if usize::try_from(start).is_none_or(|index| index > lines.len()) {
+    let Ok(start_usize) = usize::try_from(start) else {
+        return (start, start);
+    };
+    if start_usize > lines.len() {
         return (start, start);
     }
     let starts = comment_starts(path);
-    let start_usize = usize::try_from(start).unwrap_or(usize::MAX);
     let last = lines.len().min(start_usize.saturating_add(MAX_SPAN_LINES));
     let mut depth = 0i32;
     let mut open_string: Option<String> = None;
@@ -431,13 +433,13 @@ fn ids_cover(ids: &[String], candidate: &Candidate, vuln_key: &str) -> bool {
 fn comment_suppresses(comment: &str, candidate: &Candidate) -> bool {
     let vuln_key = vuln_type_key(&candidate.rule_id, candidate.category);
     if let Some(caps) = NOSEC.captures(comment) {
-        let ids = split_ids(caps.get(1).map(regex::Match::as_str));
+        let ids = split_ids(caps.get(1).map(|m| m.as_str()));
         if ids.is_empty() || ids_cover(&ids, candidate, vuln_key) {
             return true;
         }
     }
     if let Some(caps) = NOQA.captures(comment) {
-        let ids: Vec<String> = split_ids(caps.get(1).map(regex::Match::as_str))
+        let ids: Vec<String> = split_ids(caps.get(1).map(|m| m.as_str()))
             .into_iter()
             .filter(|id| RULE_ID.is_match(id))
             .collect();
@@ -451,7 +453,7 @@ fn comment_suppresses(comment: &str, candidate: &Candidate) -> bool {
     if candidate.engine == "semgrep"
         && let Some(caps) = NOSEMGREP.captures(comment)
     {
-        let ids = split_ids(caps.get(1).map(regex::Match::as_str));
+        let ids = split_ids(caps.get(1).map(|m| m.as_str()));
         if ids.is_empty()
             || ids.iter().any(|id| {
                 candidate.rule_id == *id || candidate.rule_id.ends_with(&format!(".{id}"))
@@ -517,7 +519,7 @@ static ENUM_LABEL_VALUE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z._:\-]+$").expect("enum label value regex compiles"));
 static PROVIDER_SHAPE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"\bA(?:KIA|SIA)[0-9A-Z]{16}\b|\bxox[baprs]-[0-9A-Za-z-]{10,}|-----BEGIN (?:[A-Z0-9]{1,20} ){0,3}PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{22,}|\b[sr]k_live_[0-9A-Za-z]{16,}|\bAIza[0-9A-Za-z_\-]{35}|\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*"#,
+        r"\bA(?:KIA|SIA)[0-9A-Z]{16}\b|\bxox[baprs]-[0-9A-Za-z-]{10,}|-----BEGIN (?:[A-Z0-9]{1,20} ){0,3}PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{22,}|\b[sr]k_live_[0-9A-Za-z]{16,}|\bAIza[0-9A-Za-z_\-]{35}|\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*",
     )
     .expect("provider shape regex compiles")
 });
@@ -992,8 +994,8 @@ fn is_id_name(name: &str) -> bool {
 pub fn hex_is_identifier(line: &str) -> bool {
     let now = unix_now();
     let named_oid = NAMED_HEX.captures_iter(line).any(|caps| {
-        let name = caps.get(1).map_or("", regex::Match::as_str);
-        let value = caps.get(2).map_or("", regex::Match::as_str);
+        let name = caps.get(1).map_or("", |m| m.as_str());
+        let value = caps.get(2).map_or("", |m| m.as_str());
         is_id_name(name) && !CREDENTIAL_WORD.is_match(name) && is_object_id_at(value, now)
     });
     if !named_oid {
