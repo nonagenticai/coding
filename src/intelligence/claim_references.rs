@@ -1448,12 +1448,16 @@ fn match_in_file(
                     file.path
                 ));
             }
-            // The owner may name a module: a module-level definition in this file can match.
-            let module_hits: Vec<DefinitionDetail> = named
-                .iter()
-                .filter(|symbol| symbol.parent.is_none() && accepted(symbol.kind.as_str()))
-                .map(|symbol| definition_of(file, symbol))
-                .collect();
+            // The owner may name this file's module: a module-level definition can match.
+            let module_hits: Vec<DefinitionDetail> = if owner_is_file_module(file, owner) {
+                named
+                    .iter()
+                    .filter(|symbol| symbol.parent.is_none() && accepted(symbol.kind.as_str()))
+                    .map(|symbol| definition_of(file, symbol))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             if !module_hits.is_empty() {
                 return MatchResult::found(module_hits, None);
             }
@@ -3038,6 +3042,18 @@ fn validate_symbol_reference(
         }
     }
     Ok(outcome)
+}
+
+fn owner_is_file_module(file: &FileInfo, owner: &str) -> bool {
+    let module = module_path_of_file(&file.path);
+    module == owner
+        || module.rsplit('.').next() == Some(owner)
+        || file
+            .path
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(stem, _)| stem == owner)
 }
 
 fn module_path_of_file(path: &str) -> String {

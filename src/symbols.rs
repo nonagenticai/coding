@@ -357,7 +357,13 @@ fn walk(node: Node<'_>, ctx: &mut Walk<'_>, parent: Option<&str>) {
             }
             "struct_item" => ctx.push_named(node, "struct", parent),
             "enum_item" => ctx.push_named(node, "enum", parent),
-            "trait_item" => ctx.push_named(node, "trait", parent),
+            "trait_item" => {
+                let name = ctx
+                    .field(node, "name")
+                    .unwrap_or_else(|| "<anonymous>".to_owned());
+                ctx.push(node, &name, "trait", parent);
+                next_parent = Some(qualified(parent, &name));
+            }
             "const_item" => ctx.push_named(node, "const", parent),
             "static_item" => ctx.push_named(node, "static", parent),
             "type_item" => ctx.push_named(node, "type", parent),
