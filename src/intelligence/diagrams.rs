@@ -1127,7 +1127,7 @@ mod tests {
             ("b/Cargo.toml", "[package]\nname=\"b\"\n"),
             (
                 "b/src/lib.rs",
-                "use crate::a::handler;\npub fn call() { handler(); }\n",
+                "use a::handler;\npub fn call() { handler(); }\n",
             ),
             (
                 "migrations/0001.sql",
