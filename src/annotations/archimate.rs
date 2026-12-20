@@ -549,21 +549,21 @@ pub fn validate_proposal_content_grounded(
                 continue;
             };
             for (ref_index, item) in items.iter().enumerate() {
-                let context = format!("elements[{element_index}].source_refs[{ref_index}]");
+                let location = format!("elements[{element_index}].source_refs[{ref_index}]");
                 let Some(path) = item.get("path").and_then(Value::as_str) else {
                     continue;
                 };
                 validate_path(path).map_err(|_| {
-                    format!("{context}.path {path:?} is not a valid workspace-relative path")
+                    format!("{location}.path {path:?} is not a valid workspace-relative path")
                 })?;
                 let Some(file) = tree.get(path) else {
                     return Err(format!(
-                        "{context}.path {path:?} does not exist in the pinned workspace tree"
+                        "{location}.path {path:?} does not exist in the pinned workspace tree"
                     ));
                 };
                 if file.symlink {
                     return Err(format!(
-                        "{context}.path {path:?} is a symlink, not a regular file"
+                        "{location}.path {path:?} is a symlink, not a regular file"
                     ));
                 }
                 checked += 1;
@@ -591,14 +591,14 @@ pub fn validate_proposal_content_grounded(
                     && u64::from(start) > line_count
                 {
                     return Err(format!(
-                        "{context}.start_line {start} exceeds the {line_count} line(s) of {path:?}"
+                        "{location}.start_line {start} exceeds the {line_count} line(s) of {path:?}"
                     ));
                 }
                 if let Some(end) = end
                     && u64::from(end) > line_count
                 {
                     return Err(format!(
-                        "{context}.end_line {end} exceeds the {line_count} line(s) of {path:?}"
+                        "{location}.end_line {end} exceeds the {line_count} line(s) of {path:?}"
                     ));
                 }
             }

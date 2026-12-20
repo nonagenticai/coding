@@ -744,7 +744,7 @@ impl<'a> Resolver<'a> {
             if chain.len() >= TSCONFIG_EXTENDS_DEPTH {
                 break;
             }
-            let text = self.selected.get(config_path.as_str())?;
+            let text: &str = *self.selected.get(config_path.as_str())?;
             let data = parse_jsonc(text)?;
             if !data.is_object() {
                 return None;
@@ -1010,7 +1010,7 @@ impl<'a> Resolver<'a> {
         for path in &self.cs_multi {
             let line = self
                 .cs_declarations
-                .get(path)
+                .get(*path)
                 .and_then(|decls| decls.first().map(|(line, _)| *line));
             out.push(ImportResolutionIssue {
                 path: (*path).to_owned(),
@@ -1186,10 +1186,10 @@ impl<'a> Resolver<'a> {
         let bare = spec.split(['?', '#']).next().unwrap_or(spec);
         if spec.starts_with('.') {
             let base_dir = dir_of(importer);
-            let Some(base) = join_normalized(base_dir, bare) else {
+            let Some(target_path) = join_normalized(base_dir, bare) else {
                 return vec![unresolved_internal(importer, line, spec)];
             };
-            return match self.resolve_js_target(&base) {
+            return match self.resolve_js_target(&target_path) {
                 Some(target) => vec![ImportOutcome::File { target, line }],
                 None => vec![unresolved_internal(importer, line, spec)],
             };
@@ -1544,7 +1544,7 @@ impl<'a> Resolver<'a> {
                         files
                             .iter()
                             .copied()
-                            .filter(|file| base_of(file) == class_file)
+                            .filter(|file| base_of(file) == class_file.as_str())
                             .collect()
                     });
             if declared.is_empty() {
@@ -1665,9 +1665,10 @@ impl<'a> Resolver<'a> {
                         files.iter().map(|file| (*file).to_owned()).collect();
                     sorted.sort();
                     sorted.dedup();
+                    let named_file = format!("{}.cs", parts[k]);
                     let named: Vec<String> = sorted
                         .iter()
-                        .filter(|file| base_of(file) == format!("{}.cs", parts[k]))
+                        .filter(|file| base_of(file) == named_file.as_str())
                         .cloned()
                         .collect();
                     let chosen = if named.len() == 1 { named } else { sorted };
@@ -1716,7 +1717,10 @@ impl<'a> Resolver<'a> {
                 return Some(
                     sorted
                         .into_iter()
-                        .map(|target| ImportOutcome::File { target, line })
+                        .map(|target| ImportOutcome::File {
+                            target,
+                            line: Some(line),
+                        })
                         .collect(),
                 );
             }
@@ -1862,9 +1866,10 @@ impl<'a> Resolver<'a> {
             .split('.')
             .next()
             .unwrap_or("");
+        let named_file = format!("{class}.cs");
         let named: Vec<String> = targets
             .iter()
-            .filter(|file| base_of(file) == format!("{class}.cs"))
+            .filter(|file| base_of(file) == named_file.as_str())
             .cloned()
             .collect();
         let chosen = if named.len() == 1 { named } else { targets };
@@ -1950,7 +1955,7 @@ fn names_with_nesting(declarations: &[(u32, String)], nested: &mut BTreeSet<Stri
 mod tests {
     use super::*;
 
-    fn selected(files: &[(&str, &str)]) -> BTreeMap<&str, &str> {
+    fn selected<'a>(files: &[(&'a str, &'a str)]) -> BTreeMap<&'a str, &'a str> {
         files.iter().copied().collect()
     }
 

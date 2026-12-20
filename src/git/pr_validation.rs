@@ -1258,11 +1258,11 @@ fn logic_safety_findings(
         let new_lower = new_joined.to_ascii_lowercase();
         let line_hint = block.added.first().map(|(line, _)| *line);
         for token in SECURITY_CONTROL_TOKENS {
-            if old_lower.contains(token) && !new_lower.contains(token) {
+            if old_lower.contains(*token) && !new_lower.contains(*token) {
                 let evidence_line = block
                     .removed
                     .iter()
-                    .find(|(_, text)| text.to_ascii_lowercase().contains(token))
+                    .find(|(_, text)| text.to_ascii_lowercase().contains(*token))
                     .map_or_else(|| token.to_string(), |(_, text)| text.clone());
                 findings.push(PrFinding {
                     rule: "security_control_removed".to_owned(),
@@ -1283,7 +1283,7 @@ fn logic_safety_findings(
             let evidence_line = block
                 .removed
                 .iter()
-                .find(|(_, text)| ERROR_HANDLING_RE.is_match(text))
+                .find(|(_, text)| ERROR_HANDLING_RE.is_match(text.as_str()))
                 .map_or_else(
                     || format!("{old_errors} error-handling constructs -> {new_errors}"),
                     |(_, text)| text.clone(),
@@ -1779,7 +1779,7 @@ fn test_coverage(
         checked += 1;
         let matched: Vec<&str> = test_texts
             .iter()
-            .filter(|(_, text)| text.contains(&symbol.name))
+            .filter(|(_, text)| text.contains(symbol.name.as_str()))
             .map(|(path, _)| path.as_str())
             .collect();
         if matched.is_empty() {
