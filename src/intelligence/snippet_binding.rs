@@ -934,7 +934,10 @@ fn declared_packages(tree: &Tree) -> (BTreeSet<String>, bool) {
         if name == "pyproject.toml"
             || name == "setup.cfg"
             || name == "setup.py"
-            || (name.starts_with("requirements") && name.ends_with(".txt"))
+            || (name.starts_with("requirements")
+                && std::path::Path::new(&name)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("txt")))
         {
             let Ok(text) = std::str::from_utf8(&file.data) else {
                 ok = false;
