@@ -426,7 +426,12 @@ async fn collector_captures_closed_work_comments_files_and_uses_get_only() {
         .iter()
         .filter(|(_, target)| target.starts_with("/repos/"))
         .collect();
-    assert!(!repo_requests.is_empty());
+    assert!(
+        repo_requests
+            .iter()
+            .any(|(_, target)| target.contains("/pulls/5/files")),
+        "collector must read pull files: {repo_requests:?}"
+    );
     assert!(
         repo_requests.iter().all(|(method, _)| method == "GET"),
         "collector must reach no write endpoint: {repo_requests:?}"
