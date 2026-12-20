@@ -181,3 +181,74 @@ fn catalog_hunt_entries_produce_valid_hunt_jobs() {
         Some("00000000-0000-4000-8000-000000000001")
     );
 }
+
+#[test]
+fn structural_detectors_report_syntax_error_and_oversized_function() {
+    let broken = tree_of(&[("src/bad.rs", "pub fn broken( {\n    let x = 1;\n}\n")]);
+    let scan = scan_tree(&broken, &HuntSpec::default()).expect("scan");
+    let syntax = scan
+        .findings
+        .iter()
+        .find(|finding| finding.rule_id == "common.syntax_error")
+        .expect("syntax error finding");
+    assert_eq!(syntax.severity, "high");
+    assert_eq!(syntax.file, "src/bad.rs");
+
+    let mut long = String::from("pub fn long_one() {\n");
+    for index in 0..120 {
+        long.push_str(&format!("    let x{index} = {index};\n"));
+    }
+    long.push_str("}\n");
+    let long_tree = tree_of(&[("src/long.rs", long.as_str())]);
+    let scan = scan_tree(&long_tree, &HuntSpec::default()).expect("scan long");
+    let oversized = scan
+        .findings
+        .iter()
+        .find(|finding| finding.rule_id == "common.oversized_function")
+        .expect("oversized function finding");
+    assert_eq!(oversized.line, 1);
+    assert!(
+        oversized.evidence.contains("long_one"),
+        "{}",
+        oversized.evidence
+    );
+
+    let short = tree_of(&[("src/short.rs", "pub fn short() {}\n")]);
+    let scan = scan_tree(&short, &HuntSpec::default()).expect("scan short");
+    assert!(
+        !scan
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id.starts_with("common.syntax_error")
+                || finding.rule_id == "common.oversized_function")
+    );
+}
+
+#[test]
+fn not_scanned_entries_carry_their_reason() {
+    let tree = tree_of(&[
+        ("src/lib.rs", "pub fn ok() {}\n"),
+        ("README.md", "docs\n"),
+        ("vendor/drop.rs", "pub fn g() {}\n"),
+    ]);
+    let spec = HuntSpec {
+        exclude: vec!["vendor/**".to_owned()],
+        ..HuntSpec::default()
+    };
+    let scan = scan_tree(&tree, &spec).expect("scan");
+    assert_eq!(scan.files_scanned, 1);
+    assert_eq!(scan.files_skipped, 2);
+    let reasons: Vec<(&str, &str)> = scan
+        .not_scanned
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.reason.as_str()))
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            ("README.md", "unsupported_extension"),
+            ("vendor/drop.rs", "excluded_by_filter"),
+        ]
+    );
+    assert!(!scan.not_scanned_truncated);
+}
