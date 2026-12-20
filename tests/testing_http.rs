@@ -1253,3 +1253,149 @@ async fn recorded_run_rejects_duplicate_job_and_workspace_mismatch() {
 
     db.finish().await;
 }
+
+#[tokio::test]
+async fn test_history_never_treats_zero_executed_tests_as_passed() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let workspace = create_workspace(&state, &[("src/lib.rs", "pub fn v() -> i32 { 1 }\n")]).await;
+
+    // An explicitly recorded run whose only case is skipped executed nothing: it is not_run.
+    let recorded = post_ok(
+        &state,
+        "/api/testing/history/record",
+        json!({
+            "workspace_id": workspace,
+            "label": "skipped-only",
+            "cases": [{"name": "suite::skipped", "status": "skipped"}]
+        }),
+    )
+    .await;
+    assert_eq!(recorded["status"], "not_run");
+    assert_eq!(recorded["passed"], 0);
+    assert_eq!(recorded["failed"], 0);
+    assert_eq!(recorded["skipped"], 1);
+
+    // Claiming `passed` for the same cases is refused.
+    let resp = post_json(
+        &state,
+        TENANT,
+        "/api/testing/history/record",
+        json!({
+            "workspace_id": workspace,
+            "status": "passed",
+            "cases": [{"name": "suite::skipped", "status": "skipped"}]
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // A succeeded job whose structured report claims total 0/executed 0 is not_run, not passed.
+    let empty_report_job = store::create_job(
+        &db.pool,
+        TENANT,
+        JobKind::Test,
+        Some(&workspace),
+        &json!({"source": {"kind": "workspace", "id": workspace}}),
+        None,
+        900,
+        "job-zero-tests",
+    )
+    .await
+    .expect("create test job");
+    set_job_state(
+        &db.pool,
+        &empty_report_job.id,
+        "succeeded",
+        json!({
+            "status": "succeeded",
+            "tests": [{
+                "check": "nextest",
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "skipped": 0,
+                "failures": [],
+                "truncated": false
+            }]
+        }),
+    )
+    .await;
+    let ingested = post_ok(
+        &state,
+        "/api/testing/history/ingest",
+        json!({"workspace_id": workspace, "job_id": empty_report_job.id}),
+    )
+    .await;
+    assert_eq!(ingested["status"], "not_run");
+    assert_eq!(ingested["passed"], 0);
+
+    // All-skipped report also executed nothing.
+    let skipped_report_job = store::create_job(
+        &db.pool,
+        TENANT,
+        JobKind::Test,
+        Some(&workspace),
+        &json!({"source": {"kind": "workspace", "id": workspace}}),
+        None,
+        900,
+        "job-all-skipped",
+    )
+    .await
+    .expect("create test job");
+    set_job_state(
+        &db.pool,
+        &skipped_report_job.id,
+        "succeeded",
+        json!({
+            "status": "succeeded",
+            "tests": [{
+                "check": "pytest",
+                "total": 2,
+                "passed": 0,
+                "failed": 0,
+                "skipped": 2,
+                "failures": [],
+                "truncated": false
+            }]
+        }),
+    )
+    .await;
+    let skipped = post_ok(
+        &state,
+        "/api/testing/history/ingest",
+        json!({"workspace_id": workspace, "job_id": skipped_report_job.id}),
+    )
+    .await;
+    assert_eq!(skipped["status"], "not_run");
+
+    // Metrics keep not_run separate and never count it as a pass or a pass-rate sample.
+    let metrics = post_ok(
+        &state,
+        "/api/testing/metrics",
+        json!({"workspace_id": workspace}),
+    )
+    .await;
+    assert_eq!(metrics["runs"], 3);
+    assert_eq!(metrics["passed_runs"], 0);
+    assert_eq!(metrics["failed_runs"], 0);
+    assert_eq!(metrics["not_run_runs"], 3);
+    assert!(metrics["pass_rate"].is_null(), "{metrics}");
+
+    let recommendations = post_ok(
+        &state,
+        "/api/testing/recommendations",
+        json!({"workspace_id": workspace}),
+    )
+    .await;
+    assert!(
+        recommendations["recommendations"]
+            .as_array()
+            .expect("recommendations")
+            .iter()
+            .any(|rec| rec["rule"] == "latest_run_not_run"),
+        "{recommendations}"
+    );
+
+    db.finish().await;
+}

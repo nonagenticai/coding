@@ -805,8 +805,11 @@ pub fn entries() -> Vec<ActionEntry> {
         route_entry(
             "validation.pr",
             "Validate pull request",
-            "Produces a deterministic PR validation evidence bundle: diff, changed symbols, impact, \
-             rule findings, test recommendations and score. Semantic review needs an external model.",
+            "Produces a deterministic PR validation evidence bundle: diff, changed symbols, \
+             symbol-outline AST diff and public API breaking changes, graph impact, deterministic \
+             security/logic/performance/maintainability findings, test-coverage correlation, \
+             documentation sync checks, rule findings, test recommendations and score. Semantic \
+             review needs an external model.",
             PR_VALIDATION_ENDPOINT,
             vec![
                 workspace_id(),

@@ -348,6 +348,7 @@ pub fn merge_graphs(
         files_skipped,
         truncated,
         unsupported,
+        import_issues: Vec::new(),
         digest: String::new(),
     });
     ProjectGraphDocument {
@@ -495,6 +496,7 @@ mod tests {
             files_skipped: 0,
             truncated: false,
             unsupported: Vec::new(),
+            import_issues: Vec::new(),
             digest: String::new(),
         }
     }
