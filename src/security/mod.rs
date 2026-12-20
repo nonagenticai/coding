@@ -9,6 +9,8 @@
 //! crate root (owned by another wave) does not declare `pub mod security;` yet.
 
 pub mod deps;
+pub mod filters;
+pub mod inline;
 pub mod rules;
 pub mod sandbox;
 pub mod scan;

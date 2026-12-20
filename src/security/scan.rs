@@ -226,6 +226,9 @@ pub struct ScanResult {
     pub checks: Vec<ScanCheck>,
     /// Bounded findings.
     pub findings: Vec<ScanFinding>,
+    /// Findings dropped or downgraded by false-positive filters, by reason.
+    #[serde(default)]
+    pub suppressed: BTreeMap<String, u32>,
     /// True when the finding list was cut at the cap.
     pub findings_truncated: bool,
     /// Top files by weighted findings.
@@ -253,6 +256,8 @@ pub struct RuleScanOutcome {
     pub degraded_reasons: Vec<String>,
     /// Counts of detected languages among scanned files.
     pub language_counts: BTreeMap<String, u64>,
+    /// Findings dropped or downgraded by false-positive filters, by reason.
+    pub suppressed: BTreeMap<String, u32>,
 }
 
 struct SelectedFile<'a> {
@@ -461,6 +466,13 @@ pub fn scan_rules(
                     file.path
                 ),
             );
+        }
+        for (reason, count) in scanned.suppressed {
+            let entry = outcome.suppressed.entry(reason).or_insert(0);
+            *entry = entry.saturating_add(count);
+        }
+        for reason in scanned.degraded_reasons {
+            push_reason(&mut outcome.degraded_reasons, reason);
         }
         outcome.findings.extend(scanned.findings);
     }
@@ -844,6 +856,7 @@ pub fn run_scan(tree: &Tree, options: &ScanOptions, workspace_id: &str) -> ScanR
         .any(|check| check.required && check.status != CheckStatus::Completed)
         || outcome.truncated
         || !degraded_reasons.is_empty();
+    let suppressed = outcome.suppressed.clone();
     let findings: Vec<ScanFinding> = outcome.findings;
     let findings_truncated = outcome.truncated || findings.len() >= rules::MAX_FINDINGS;
     let counts = |severity: Severity| -> u32 {
@@ -918,6 +931,7 @@ pub fn run_scan(tree: &Tree, options: &ScanOptions, workspace_id: &str) -> ScanR
         degraded_reasons,
         checks,
         findings,
+        suppressed,
         findings_truncated,
         hotspots,
         recommendations,
