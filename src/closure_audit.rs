@@ -1,0 +1,1276 @@
+//! Deterministic audit of closed GitHub work against a repository snapshot.
+//!
+//! The audit joins a normalized closure snapshot (closed issues, merged/closed PRs, changed
+//! paths and added lines) with a source tree. It is pure: no network, clock, model or process
+//! execution. The snapshot is supplied by the caller; capture is a separate concern.
+//!
+//! Rules are lexical and structural, never a judgement about intent. A rule reports the
+//! evidence it found and classifies it as `confirmed`, `tracked_debt` (an open issue is named)
+//! or `not_substantiated` is never emitted. Findings carry content fingerprints so `recheck`
+//! can compare against a completed baseline audit.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::PgPool;
+use std::sync::LazyLock;
+use utoipa::ToSchema;
+
+use crate::domain::{JobError, JobInput, JobKind, JobStatus};
+use crate::error::AppError;
+use crate::github_app::GitHubApp;
+use crate::intelligence::digest_value;
+use crate::store::{self, JobClaim};
+use crate::worker::{app_to_job, invalid_spec};
+use crate::workspace::{Tree, sha256_hex};
+
+/// Schema identifier of a closure audit result document.
+pub const CLOSURE_AUDIT_SCHEMA: &str = "coding.closure_audit/1";
+/// Schema identifier of the immutable snapshot the audit reads.
+pub const CLOSURE_SNAPSHOT_SCHEMA: &str = "coding.closures/1";
+/// Stable rule-set version, included in every result so a rule change is visible.
+pub const RULE_SET: &str = "v1";
+/// Largest inline snapshot accepted. The snapshot is bounded facts, not full diffs.
+pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+/// The most findings one audit result lists.
+pub const MAX_FINDINGS: usize = 5_000;
+
+/// The closed input of a `closure_audit` job.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClosureAuditSpec {
+    /// `audit` (default), `snapshot` or `recheck`; `recheck` requires `baseline_job_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Normalized closure snapshot. Omitted means an empty snapshot (no findings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<ClosureSnapshot>,
+    /// Completed baseline audit job id for `recheck` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_job_id: Option<String>,
+    /// Allowlisted `owner/name` repository for `snapshot` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Most closed issues captured in snapshot mode (1..=5000, default 500).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_issues: Option<u32>,
+    /// Most closed pull requests captured in snapshot mode (1..=2000, default 200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pulls: Option<u32>,
+    /// Optional caller-supplied snapshot time label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+}
+
+/// One normalized closure snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClosureSnapshot {
+    /// Must equal [`CLOSURE_SNAPSHOT_SCHEMA`] when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<ClosedIssue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pulls: Vec<ClosedPull>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_issues: Vec<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// A closed issue in the snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClosedIssue {
+    pub number: u64,
+    #[serde(default)]
+    pub title: String,
+    /// GitHub state reason (`completed` or `not_planned`); absent is treated as completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<String>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub comments: Vec<String>,
+    /// Merged or closed PR numbers linked as closing this issue.
+    #[serde(default)]
+    pub closing_prs: Vec<u64>,
+}
+
+/// A merged or closed pull request in the snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClosedPull {
+    pub number: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub merged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_commit: Option<String>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub comments: Vec<String>,
+    #[serde(default)]
+    pub closing_issues: Vec<u64>,
+    #[serde(default)]
+    pub files: Vec<PullFile>,
+}
+
+/// One file changed by a pull request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PullFile {
+    pub path: String,
+    /// Added lines from the PR's patch that carry an unfinished marker or gate bypass,
+    /// bounded per file by the snapshot producer.
+    #[serde(default)]
+    pub added_lines: Vec<String>,
+}
+
+/// One deterministic closure-audit finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Finding {
+    /// Stable rule id, e.g. `closure.no_merged_pr`.
+    pub rule_id: String,
+    /// `info`, `low`, `medium`, `high` or `critical`.
+    pub severity: String,
+    pub category: String,
+    /// `confirmed` or `tracked_debt`.
+    pub classification: String,
+    pub message: String,
+    /// `issue#<n>` or `pr#<n>`.
+    pub closed_ref: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(default)]
+    pub line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    /// Bounded quoted evidence from the snapshot or current tree.
+    pub evidence: String,
+    /// Stable content fingerprint independent of line numbers.
+    pub fingerprint: String,
+}
+
+/// Count summary for one audit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AuditSummary {
+    pub total: u64,
+    pub by_severity: BTreeMap<String, u64>,
+    pub by_rule: BTreeMap<String, u64>,
+    pub by_classification: BTreeMap<String, u64>,
+}
+
+/// One fingerprint present in both baseline and current audit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UnchangedFinding {
+    pub fingerprint: String,
+    pub rule_id: String,
+    pub severity: String,
+    pub closed_ref: String,
+    pub path: String,
+    pub line: u32,
+}
+
+/// Recheck comparison counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RecheckCounts {
+    pub new: u64,
+    pub fixed: u64,
+    pub unchanged: u64,
+}
+
+/// Recheck comparison against a completed baseline audit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RecheckReport {
+    pub baseline_job_id: String,
+    pub baseline_findings: usize,
+    pub current_findings: usize,
+    pub new: Vec<Finding>,
+    pub fixed: Vec<Finding>,
+    pub unchanged: Vec<UnchangedFinding>,
+    pub counts: RecheckCounts,
+}
+
+/// Pure scan output before the worker adds job metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosureAuditScan {
+    pub findings: Vec<Finding>,
+    pub summary: AuditSummary,
+    pub files_scanned: u64,
+    pub items_checked: u64,
+    pub truncated: bool,
+    pub digest: String,
+}
+
+/// The complete audit result document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosureAuditResult {
+    pub schema: String,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_commit: Option<String>,
+    pub snapshot_digest: String,
+    pub rule_set: String,
+    pub findings: Vec<Finding>,
+    pub summary: AuditSummary,
+    pub files_scanned: u64,
+    pub items_checked: u64,
+    pub truncated: bool,
+    pub digest: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<RecheckReport>,
+}
+
+/// Validate the closed audit specification on request.
+///
+/// # Errors
+///
+/// A message naming the invalid mode, missing baseline or oversized snapshot.
+pub fn validate_spec(spec: &ClosureAuditSpec) -> Result<(), String> {
+    let mode = spec.mode.as_deref().unwrap_or("audit");
+    if !matches!(mode, "audit" | "snapshot" | "recheck") {
+        return Err("input.closure_audit.mode must be audit, snapshot or recheck".to_owned());
+    }
+    match mode {
+        "snapshot" => {
+            if spec.repo.as_deref().unwrap_or("").is_empty() {
+                return Err("input.closure_audit.repo is required for mode snapshot".to_owned());
+            }
+            if spec.baseline_job_id.is_some() {
+                return Err(
+                    "input.closure_audit.baseline_job_id is only valid for mode recheck".to_owned(),
+                );
+            }
+        }
+        "recheck" => {
+            if spec.baseline_job_id.as_deref().unwrap_or("").is_empty() {
+                return Err(
+                    "input.closure_audit.baseline_job_id is required for mode recheck".to_owned(),
+                );
+            }
+        }
+        _ => {
+            if spec.baseline_job_id.is_some() {
+                return Err(
+                    "input.closure_audit.baseline_job_id is only valid for mode recheck".to_owned(),
+                );
+            }
+        }
+    }
+    if let Some(limit) = spec.max_issues
+        && !(1..=5000).contains(&limit)
+    {
+        return Err("input.closure_audit.max_issues must be 1..=5000".to_owned());
+    }
+    if let Some(limit) = spec.max_pulls
+        && !(1..=2000).contains(&limit)
+    {
+        return Err("input.closure_audit.max_pulls must be 1..=2000".to_owned());
+    }
+    if let Some(snapshot) = &spec.snapshot {
+        validate_snapshot(snapshot)?;
+    }
+    Ok(())
+}
+
+fn validate_snapshot(snapshot: &ClosureSnapshot) -> Result<(), String> {
+    if let Some(schema) = &snapshot.schema
+        && schema != CLOSURE_SNAPSHOT_SCHEMA
+    {
+        return Err(format!(
+            "input.closure_audit.snapshot.schema must be {CLOSURE_SNAPSHOT_SCHEMA}"
+        ));
+    }
+    if snapshot.issues.len() > 20_000 || snapshot.pulls.len() > 20_000 {
+        return Err(
+            "input.closure_audit.snapshot carries more than 20000 issues or pulls".to_owned(),
+        );
+    }
+    let bytes = serde_json::to_string(snapshot)
+        .map_err(|error| format!("snapshot could not be serialised: {error}"))?
+        .len();
+    if bytes > MAX_SNAPSHOT_BYTES {
+        return Err(format!(
+            "input.closure_audit.snapshot serialises to {bytes} bytes, over the {MAX_SNAPSHOT_BYTES}-byte cap"
+        ));
+    }
+    Ok(())
+}
+
+fn canonicalize(snapshot: &mut ClosureSnapshot) {
+    snapshot.issues.sort_by_key(|issue| issue.number);
+    snapshot.pulls.sort_by_key(|pull| pull.number);
+    for pull in &mut snapshot.pulls {
+        pull.closing_issues.sort_unstable();
+        pull.closing_issues.dedup();
+        pull.files.sort_by(|a, b| a.path.cmp(&b.path));
+        for file in &mut pull.files {
+            file.added_lines.sort();
+            file.added_lines.dedup();
+        }
+    }
+    snapshot.open_issues.sort_unstable();
+    snapshot.open_issues.dedup();
+    for issue in &mut snapshot.issues {
+        issue.closing_prs.sort_unstable();
+        issue.closing_prs.dedup();
+    }
+}
+
+static STUB_MARKER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?ix)\b(?:TODO|FIXME|XXX|HACK)\b|\b(?:todo|unimplemented)!\s*\(|\bNotImplemented(?:Error)?\b|raise\s+NotImplementedError|throw\s+new\s+Error\(\s*['"]not implemented"#,
+    )
+    .expect("stub marker regex compiles")
+});
+
+static GATE_BYPASS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)\#\[ignore\b|\b(?:it|test|describe)\.skip\s*\(|\b(?:pytest\.mark\.(?:skip|xfail)|@unittest\.skip)\b|\bcontinue-on-error\s*:\s*true\b|\bif\s*:\s*false\b|\bxfail\b",
+    )
+    .expect("gate bypass regex compiles")
+});
+
+/// Whether an added line is relevant to one of the code-level closure rules.
+#[must_use]
+pub(crate) fn is_rule_relevant_added_line(line: &str) -> bool {
+    STUB_MARKER.is_match(line) || GATE_BYPASS.is_match(line)
+}
+
+const DEFERRAL_TERMS: &[&str] = &[
+    "deferred",
+    "out of scope",
+    "follow-up",
+    "follow up",
+    "phase 2",
+    "not implemented",
+    "partially",
+    "remaining work",
+];
+
+/// Run the fixed closure rules over one tree and one snapshot.
+///
+/// # Errors
+///
+/// A snapshot or tree problem that makes the audit undefined.
+#[allow(clippy::too_many_lines)]
+pub fn scan_tree(tree: &Tree, snapshot: &ClosureSnapshot) -> Result<ClosureAuditScan, String> {
+    let mut snapshot = snapshot.clone();
+    canonicalize(&mut snapshot);
+    validate_snapshot(&snapshot)?;
+
+    let open: BTreeSet<u64> = snapshot.open_issues.iter().copied().collect();
+    let pulls: BTreeMap<u64, &ClosedPull> = snapshot
+        .pulls
+        .iter()
+        .map(|pull| (pull.number, pull))
+        .collect();
+    let mut findings = Vec::new();
+
+    for issue in &snapshot.issues {
+        if let Some(reason) = &issue.state_reason
+            && !reason.eq_ignore_ascii_case("completed")
+        {
+            continue;
+        }
+        let closed_ref = format!("issue#{}", issue.number);
+        let mut closing: Vec<&ClosedPull> = issue
+            .closing_prs
+            .iter()
+            .filter_map(|number| pulls.get(number).copied())
+            .collect();
+        for pull in &snapshot.pulls {
+            if pull.closing_issues.contains(&issue.number)
+                && !closing.iter().any(|p| p.number == pull.number)
+            {
+                closing.push(pull);
+            }
+        }
+        let merged: Vec<&ClosedPull> = closing.iter().copied().filter(|pull| pull.merged).collect();
+        if merged.is_empty() {
+            let evidence = if closing.is_empty() {
+                "no linked pull request in the closure snapshot".to_owned()
+            } else {
+                format!(
+                    "linked PR(s) {} not merged",
+                    closing
+                        .iter()
+                        .map(|pull| format!("#{}", pull.number))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            let rule_id = if closing.is_empty() {
+                "closure.no_merged_pr"
+            } else {
+                "closure.unmerged_pr"
+            };
+            findings.push(make_finding(
+                rule_id,
+                "high",
+                "closure",
+                "confirmed",
+                &closed_ref,
+                String::new(),
+                0,
+                None,
+                closing.first().map(|pull| pull.number),
+                "Completed issue has no merged closing pull request.",
+                evidence,
+            ));
+        }
+
+        let issue_text = joined_text(issue);
+        let tracker = referenced_open_issue(&issue_text, &open);
+        let classification = if tracker.is_some() {
+            "tracked_debt"
+        } else {
+            "confirmed"
+        };
+
+        for (line, claim) in unchecked_dod_lines(&issue.body) {
+            findings.push(make_finding(
+                "closure.unchecked_dod",
+                "medium",
+                "completeness",
+                classification,
+                &closed_ref,
+                String::new(),
+                line,
+                None,
+                None,
+                "Definition of Done contains an unchecked task box.",
+                claim,
+            ));
+        }
+
+        if let Some((term, quote)) = first_deferral(&issue_text)
+            && tracker.is_none()
+        {
+            findings.push(make_finding(
+                "closure.detached_deferral",
+                "medium",
+                "completeness",
+                classification,
+                &closed_ref,
+                String::new(),
+                0,
+                None,
+                None,
+                &format!(
+                    "Closed issue records deferred work ({term}) with no open tracking issue."
+                ),
+                quote,
+            ));
+        }
+
+        for path in promised_paths(&issue.body) {
+            if !tree.contains_key(&path) {
+                findings.push(make_finding(
+                    "claim.missing_path",
+                    "low",
+                    "completeness",
+                    classification,
+                    &closed_ref,
+                    String::new(),
+                    0,
+                    None,
+                    None,
+                    "A path named in the closed issue's Definition of Done is absent from the tree.",
+                    path,
+                ));
+            }
+        }
+
+        for pull in merged {
+            for file in &pull.files {
+                let Some(entry) = tree.get(&file.path) else {
+                    continue;
+                };
+                if entry.symlink {
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(&entry.data) else {
+                    continue;
+                };
+                let lines: Vec<&str> = text.lines().collect();
+                for added in &file.added_lines {
+                    let marker = added.trim();
+                    if marker.is_empty() || marker.len() > 512 {
+                        continue;
+                    }
+                    let matched = lines
+                        .iter()
+                        .position(|line| line.trim() == marker)
+                        .map(|line| (line, ""));
+                    if let Some((index, _)) = matched {
+                        let (rule_id, category, message) = if STUB_MARKER.is_match(marker) {
+                            (
+                                "code.stub_in_claimed_path",
+                                "completeness",
+                                "An unfinished marker added by the closing PR is still present in the claimed path.",
+                            )
+                        } else if GATE_BYPASS.is_match(marker) {
+                            (
+                                "gate.softened_gate",
+                                "verification",
+                                "A skipped or softened check added by the closing PR is still present in the claimed path.",
+                            )
+                        } else {
+                            continue;
+                        };
+                        findings.push(make_finding(
+                            rule_id,
+                            if rule_id == "gate.softened_gate" {
+                                "high"
+                            } else {
+                                "medium"
+                            },
+                            category,
+                            "confirmed",
+                            &closed_ref,
+                            file.path.clone(),
+                            u32::try_from(index + 1).unwrap_or(u32::MAX),
+                            pull.merge_commit.clone(),
+                            Some(pull.number),
+                            message,
+                            marker.to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    findings.sort_by(|a, b| {
+        (
+            a.rule_id.as_str(),
+            a.closed_ref.as_str(),
+            a.path.as_str(),
+            a.line,
+            a.fingerprint.as_str(),
+        )
+            .cmp(&(
+                b.rule_id.as_str(),
+                b.closed_ref.as_str(),
+                b.path.as_str(),
+                b.line,
+                b.fingerprint.as_str(),
+            ))
+    });
+    let mut truncated = snapshot.truncated;
+    if findings.len() > MAX_FINDINGS {
+        findings.truncate(MAX_FINDINGS);
+        truncated = true;
+    }
+    let summary = summarize(&findings);
+    let digest = digest_value(&findings).unwrap_or_default();
+    let files_scanned = u64::try_from(tree.len()).unwrap_or(u64::MAX);
+    let items_checked =
+        u64::try_from(snapshot.issues.len() + snapshot.pulls.len()).unwrap_or(u64::MAX);
+    Ok(ClosureAuditScan {
+        findings,
+        summary,
+        files_scanned,
+        items_checked,
+        truncated,
+        digest,
+    })
+}
+
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+fn make_finding(
+    rule_id: &str,
+    severity: &str,
+    category: &str,
+    classification: &str,
+    closed_ref: &str,
+    path: String,
+    line: u32,
+    commit: Option<String>,
+    pr: Option<u64>,
+    message: &str,
+    evidence: String,
+) -> Finding {
+    let detail = evidence.trim();
+    let bounded: String = detail.chars().take(512).collect();
+    let fingerprint = sha256_hex(
+        format!("coding.closure_audit.fingerprint/v1\n{rule_id}\n{closed_ref}\n{path}\n{bounded}")
+            .as_bytes(),
+    );
+    Finding {
+        rule_id: rule_id.to_owned(),
+        severity: severity.to_owned(),
+        category: category.to_owned(),
+        classification: classification.to_owned(),
+        message: message.to_owned(),
+        closed_ref: closed_ref.to_owned(),
+        path,
+        line,
+        commit,
+        pr,
+        evidence: bounded,
+        fingerprint,
+    }
+}
+
+fn summarize(findings: &[Finding]) -> AuditSummary {
+    let mut by_severity = BTreeMap::new();
+    let mut by_rule = BTreeMap::new();
+    let mut by_classification = BTreeMap::new();
+    for finding in findings {
+        *by_severity.entry(finding.severity.clone()).or_insert(0) += 1;
+        *by_rule.entry(finding.rule_id.clone()).or_insert(0) += 1;
+        *by_classification
+            .entry(finding.classification.clone())
+            .or_insert(0) += 1;
+    }
+    AuditSummary {
+        total: u64::try_from(findings.len()).unwrap_or(u64::MAX),
+        by_severity,
+        by_rule,
+        by_classification,
+    }
+}
+
+fn joined_text(issue: &ClosedIssue) -> String {
+    let mut text = issue.body.clone();
+    for comment in &issue.comments {
+        text.push('\n');
+        text.push_str(comment);
+    }
+    text
+}
+
+fn unchecked_dod_lines(body: &str) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    let mut in_dod = false;
+    let mut heading_level = 0usize;
+    for (index, line) in body.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            let level = trimmed.chars().take_while(|ch| *ch == '#').count();
+            let title = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+            let heading_is_dod = title.contains("definition of done")
+                || title == "dod"
+                || title.contains("acceptance criteria")
+                || title == "acceptance";
+            if heading_is_dod {
+                in_dod = true;
+                heading_level = level;
+            } else if in_dod && level <= heading_level {
+                in_dod = false;
+            }
+            continue;
+        }
+        if in_dod && (trimmed.starts_with("- [ ]") || trimmed.starts_with("* [ ]")) {
+            out.push((
+                u32::try_from(index + 1).unwrap_or(u32::MAX),
+                trimmed.chars().take(512).collect(),
+            ));
+        }
+    }
+    out
+}
+
+fn first_deferral(text: &str) -> Option<(&'static str, String)> {
+    let lower = text.to_ascii_lowercase();
+    for term in DEFERRAL_TERMS {
+        let Some(position) = lower.find(term) else {
+            continue;
+        };
+        let start = text[..position]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index);
+        let quote: String = text[start..].chars().take(240).collect();
+        return Some((term, quote.chars().take(512).collect()));
+    }
+    None
+}
+
+fn referenced_open_issue(text: &str, open: &BTreeSet<u64>) -> Option<u64> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'#' {
+            let start = index + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start
+                && let Ok(number) = text[start..end].parse::<u64>()
+                && open.contains(&number)
+            {
+                return Some(number);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn promised_paths(body: &str) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    let mut rest = body;
+    while let Some(start) = rest.find('`') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('`') else {
+            break;
+        };
+        let token = rest[..end].trim().trim_start_matches("./");
+        rest = &rest[end + 1..];
+        if token.len() > 2
+            && token.len() <= 240
+            && token.contains('/')
+            && !token.contains("://")
+            && !token.contains(char::is_whitespace)
+            && !token.contains('*')
+            && !token.contains('{')
+            && !token.ends_with('/')
+        {
+            paths.insert(token.to_owned());
+        }
+    }
+    paths
+}
+
+/// Compare current findings' fingerprints against a baseline.
+#[must_use]
+pub fn build_recheck(
+    baseline: &[Finding],
+    current: &[Finding],
+    baseline_job_id: &str,
+) -> RecheckReport {
+    let baseline_by_fp: BTreeMap<&str, &Finding> = baseline
+        .iter()
+        .map(|finding| (finding.fingerprint.as_str(), finding))
+        .collect();
+    let current_by_fp: BTreeMap<&str, &Finding> = current
+        .iter()
+        .map(|finding| (finding.fingerprint.as_str(), finding))
+        .collect();
+    let mut new_findings: Vec<Finding> = current
+        .iter()
+        .filter(|finding| !baseline_by_fp.contains_key(finding.fingerprint.as_str()))
+        .cloned()
+        .collect();
+    let mut fixed_findings: Vec<Finding> = baseline
+        .iter()
+        .filter(|finding| !current_by_fp.contains_key(finding.fingerprint.as_str()))
+        .cloned()
+        .collect();
+    new_findings.sort_by(sort_finding);
+    fixed_findings.sort_by(sort_finding);
+    let mut unchanged: Vec<UnchangedFinding> = current
+        .iter()
+        .filter(|finding| baseline_by_fp.contains_key(finding.fingerprint.as_str()))
+        .map(|finding| UnchangedFinding {
+            fingerprint: finding.fingerprint.clone(),
+            rule_id: finding.rule_id.clone(),
+            severity: finding.severity.clone(),
+            closed_ref: finding.closed_ref.clone(),
+            path: finding.path.clone(),
+            line: finding.line,
+        })
+        .collect();
+    unchanged.sort_by(|a, b| {
+        (
+            a.closed_ref.as_str(),
+            a.path.as_str(),
+            a.line,
+            a.rule_id.as_str(),
+            a.fingerprint.as_str(),
+        )
+            .cmp(&(
+                b.closed_ref.as_str(),
+                b.path.as_str(),
+                b.line,
+                b.rule_id.as_str(),
+                b.fingerprint.as_str(),
+            ))
+    });
+    RecheckReport {
+        baseline_job_id: baseline_job_id.to_owned(),
+        baseline_findings: baseline.len(),
+        current_findings: current.len(),
+        counts: RecheckCounts {
+            new: u64::try_from(new_findings.len()).unwrap_or(u64::MAX),
+            fixed: u64::try_from(fixed_findings.len()).unwrap_or(u64::MAX),
+            unchanged: u64::try_from(unchanged.len()).unwrap_or(u64::MAX),
+        },
+        new: new_findings,
+        fixed: fixed_findings,
+        unchanged,
+    }
+}
+
+fn sort_finding(a: &Finding, b: &Finding) -> std::cmp::Ordering {
+    (
+        a.rule_id.as_str(),
+        a.closed_ref.as_str(),
+        a.path.as_str(),
+        a.line,
+        a.fingerprint.as_str(),
+    )
+        .cmp(&(
+            b.rule_id.as_str(),
+            b.closed_ref.as_str(),
+            b.path.as_str(),
+            b.line,
+            b.fingerprint.as_str(),
+        ))
+}
+
+/// Execute one `closure_audit` claim in the worker process.
+///
+/// # Errors
+///
+/// `invalid_job_spec` for a malformed input, unknown mode or missing baseline; the same source
+/// errors as `hunt`; and `baseline_not_found` when a recheck baseline is absent.
+#[allow(clippy::too_many_lines)]
+pub async fn execute(
+    pool: &PgPool,
+    github_app: Option<&GitHubApp>,
+    claim: JobClaim,
+) -> Result<Value, JobError> {
+    if claim.kind != JobKind::ClosureAudit {
+        return Err(invalid_spec(format!(
+            "{} is not the closure_audit job kind",
+            claim.kind.as_str()
+        )));
+    }
+    let input: JobInput = serde_json::from_value(claim.input.clone())
+        .map_err(|error| invalid_spec(format!("the job input is not a valid JobInput: {error}")))?;
+    let Some(spec) = input.closure_audit.clone() else {
+        return Err(invalid_spec(
+            "kind closure_audit requires input.closure_audit {mode?, snapshot?, baseline_job_id?}"
+                .to_owned(),
+        ));
+    };
+    validate_spec(&spec).map_err(invalid_spec)?;
+    let mode = spec.mode.clone().unwrap_or_else(|| "audit".to_owned());
+    if mode == "snapshot" {
+        let snapshot = crate::closure_snapshot::fetch(github_app, &spec).await?;
+        let mut canonical = snapshot.clone();
+        canonicalize(&mut canonical);
+        let snapshot_digest = digest_value(&canonical)
+            .map_err(|error| invalid_spec(format!("snapshot digest failed: {error}")))?;
+        return Ok(serde_json::json!({
+            "status": "succeeded",
+            "schema": "coding.closures.export/1",
+            "snapshot_digest": snapshot_digest,
+            "snapshot": snapshot,
+        }));
+    }
+    let snapshot = spec.snapshot.clone().unwrap_or_default();
+    let mut canonical = snapshot.clone();
+    canonicalize(&mut canonical);
+    let snapshot_digest = digest_value(&canonical)
+        .map_err(|error| invalid_spec(format!("snapshot digest failed: {error}")))?;
+    let source = crate::hunt::materialize(pool, github_app, &claim, &input).await?;
+    let scan = scan_tree(&source.tree, &snapshot).map_err(invalid_spec)?;
+    let recheck = if mode == "recheck" {
+        let baseline_id = spec.baseline_job_id.clone().unwrap_or_default();
+        let baseline = load_baseline(pool, &claim, &baseline_id).await?;
+        Some(build_recheck(&baseline, &scan.findings, &baseline_id))
+    } else {
+        None
+    };
+    let source_commit = source.commit.or_else(|| canonical.source_commit.clone());
+    let result = ClosureAuditResult {
+        schema: CLOSURE_AUDIT_SCHEMA.to_owned(),
+        mode,
+        repo: canonical.repo.clone(),
+        as_of: canonical.as_of.clone(),
+        source_commit,
+        snapshot_digest,
+        rule_set: RULE_SET.to_owned(),
+        findings: scan.findings,
+        summary: scan.summary,
+        files_scanned: scan.files_scanned,
+        items_checked: scan.items_checked,
+        truncated: scan.truncated,
+        digest: scan.digest,
+        recheck,
+    };
+    let mut value = serde_json::to_value(&result).map_err(|error| {
+        invalid_spec(format!(
+            "closure audit result could not be serialised: {error}"
+        ))
+    })?;
+    let Value::Object(ref mut object) = value else {
+        return Err(invalid_spec(
+            "closure audit result is not a JSON object".to_owned(),
+        ));
+    };
+    object.insert("status".to_owned(), Value::String("succeeded".to_owned()));
+    if !source.workspaces.is_empty() {
+        object.insert("workspaces".to_owned(), Value::Array(source.workspaces));
+    }
+    Ok(value)
+}
+
+async fn load_baseline(
+    pool: &PgPool,
+    claim: &JobClaim,
+    baseline_id: &str,
+) -> Result<Vec<Finding>, JobError> {
+    let job = store::get_job(pool, &claim.tenant_id, baseline_id)
+        .await
+        .map_err(|error| match error {
+            AppError::NotFound(message) => JobError {
+                code: "baseline_not_found".to_owned(),
+                message: format!("baseline job not found for this tenant: {message}"),
+                details: None,
+                retryable: false,
+            },
+            AppError::BadRequest(message) => {
+                invalid_spec(format!("invalid baseline job id: {message}"))
+            }
+            other => app_to_job(other),
+        })?;
+    if job.kind != JobKind::ClosureAudit {
+        return Err(invalid_spec(format!(
+            "baseline job {baseline_id} is kind {}; recheck needs a closure_audit job",
+            job.kind.as_str()
+        )));
+    }
+    if job.status != JobStatus::Succeeded {
+        return Err(invalid_spec(format!(
+            "baseline job {baseline_id} is {}; recheck needs a succeeded closure_audit job",
+            job.status.as_str()
+        )));
+    }
+    let Some(result) = job.result else {
+        return Err(invalid_spec(format!(
+            "baseline job {baseline_id} has no result"
+        )));
+    };
+    if result.get("schema").and_then(Value::as_str) != Some(CLOSURE_AUDIT_SCHEMA) {
+        return Err(invalid_spec(format!(
+            "baseline job {baseline_id} result is not a {CLOSURE_AUDIT_SCHEMA} document"
+        )));
+    }
+    let Some(items) = result.get("findings").and_then(Value::as_array) else {
+        return Err(invalid_spec(format!(
+            "baseline job {baseline_id} result has no findings array"
+        )));
+    };
+    items
+        .iter()
+        .map(|item| {
+            serde_json::from_value::<Finding>(item.clone())
+                .map_err(|error| invalid_spec(format!("baseline finding is malformed: {error}")))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::TreeFile;
+
+    fn tree_of(files: &[(&str, &str)]) -> Tree {
+        let mut tree = Tree::new();
+        for (path, text) in files {
+            tree.insert(
+                (*path).to_owned(),
+                TreeFile::regular(text.as_bytes().to_vec(), false),
+            );
+        }
+        tree
+    }
+
+    fn issue(number: u64, body: &str, closing_prs: Vec<u64>) -> ClosedIssue {
+        ClosedIssue {
+            number,
+            title: "closed work".to_owned(),
+            state_reason: Some("completed".to_owned()),
+            body: body.to_owned(),
+            comments: Vec::new(),
+            closing_prs,
+        }
+    }
+
+    #[test]
+    fn no_merged_pr_is_a_confirmed_closure_gap() {
+        let snapshot = ClosureSnapshot {
+            schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+            issues: vec![issue(10, "nothing here", Vec::new())],
+            ..ClosureSnapshot::default()
+        };
+        let scan = scan_tree(&tree_of(&[]), &snapshot).expect("scan");
+        assert_eq!(scan.findings.len(), 1);
+        assert_eq!(scan.findings[0].rule_id, "closure.no_merged_pr");
+        assert_eq!(scan.findings[0].classification, "confirmed");
+    }
+
+    #[test]
+    fn unchecked_dod_box_is_reported_only_in_the_dod_section() {
+        let body =
+            "## Summary\n- [ ] not done\n\n## Definition of Done\n- [x] done\n- [ ] open box\n";
+        let snapshot = ClosureSnapshot {
+            schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+            issues: vec![issue(11, body, vec![1])],
+            pulls: vec![ClosedPull {
+                number: 1,
+                merged: true,
+                closing_issues: vec![11],
+                ..ClosedPull::default()
+            }],
+            ..ClosureSnapshot::default()
+        };
+        let scan = scan_tree(&tree_of(&[]), &snapshot).expect("scan");
+        let dod: Vec<&Finding> = scan
+            .findings
+            .iter()
+            .filter(|finding| finding.rule_id == "closure.unchecked_dod")
+            .collect();
+        assert_eq!(dod.len(), 1);
+        assert!(dod[0].evidence.contains("open box"));
+        assert_eq!(dod[0].line, 6);
+    }
+
+    #[test]
+    fn deferral_with_open_tracker_is_tracked_debt_not_confirmed() {
+        let snapshot = ClosureSnapshot {
+            schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+            issues: vec![issue(12, "This is deferred; follow-up in #99.", Vec::new())],
+            open_issues: vec![99],
+            ..ClosureSnapshot::default()
+        };
+        let scan = scan_tree(&tree_of(&[]), &snapshot).expect("scan");
+        let finding = scan
+            .findings
+            .iter()
+            .find(|finding| finding.rule_id == "closure.detached_deferral");
+        assert!(finding.is_none(), "open tracker makes it tracked debt");
+    }
+
+    #[test]
+    fn stub_added_by_closing_pr_is_found_only_in_claimed_path() {
+        let snapshot = ClosureSnapshot {
+            schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+            issues: vec![issue(13, "Implement it.", vec![2])],
+            pulls: vec![ClosedPull {
+                number: 2,
+                merged: true,
+                merge_commit: Some("abc123".to_owned()),
+                closing_issues: vec![13],
+                files: vec![
+                    PullFile {
+                        path: "src/lib.rs".to_owned(),
+                        added_lines: vec!["todo!()".to_owned()],
+                    },
+                    PullFile {
+                        path: "src/other.rs".to_owned(),
+                        added_lines: vec!["TODO".to_owned()],
+                    },
+                ],
+                ..ClosedPull::default()
+            }],
+            ..ClosureSnapshot::default()
+        };
+        let tree = tree_of(&[
+            ("src/lib.rs", "pub fn done() {\n    todo!()\n}\n"),
+            ("src/other.rs", "// TODO outside claimed path\n"),
+        ]);
+        let scan = scan_tree(&tree, &snapshot).expect("scan");
+        let stubs: Vec<&Finding> = scan
+            .findings
+            .iter()
+            .filter(|finding| finding.rule_id == "code.stub_in_claimed_path")
+            .collect();
+        assert_eq!(stubs.len(), 1);
+        assert_eq!(stubs[0].path, "src/lib.rs");
+        assert_eq!(stubs[0].line, 2);
+        assert_eq!(stubs[0].commit.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn softened_gate_is_reported_for_an_added_skip() {
+        let snapshot = ClosureSnapshot {
+            schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+            issues: vec![issue(14, "Done.", vec![3])],
+            pulls: vec![ClosedPull {
+                number: 3,
+                merged: true,
+                closing_issues: vec![14],
+                files: vec![PullFile {
+                    path: "tests/a.py".to_owned(),
+                    added_lines: vec!["@pytest.mark.skip".to_owned()],
+                }],
+                ..ClosedPull::default()
+            }],
+            ..ClosureSnapshot::default()
+        };
+        let tree = tree_of(&[("tests/a.py", "@pytest.mark.skip\ndef test_x():\n    pass\n")]);
+        let scan = scan_tree(&tree, &snapshot).expect("scan");
+        assert!(
+            scan.findings
+                .iter()
+                .any(|finding| finding.rule_id == "gate.softened_gate")
+        );
+    }
+
+    #[test]
+    fn missing_promised_path_is_reported() {
+        let snapshot = ClosureSnapshot {
+            schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+            issues: vec![issue(15, "Done: `docs/plan.md`.", vec![4])],
+            pulls: vec![ClosedPull {
+                number: 4,
+                merged: true,
+                closing_issues: vec![15],
+                ..ClosedPull::default()
+            }],
+            ..ClosureSnapshot::default()
+        };
+        let scan = scan_tree(&tree_of(&[]), &snapshot).expect("scan");
+        assert!(
+            scan.findings
+                .iter()
+                .any(|finding| finding.rule_id == "claim.missing_path")
+        );
+    }
+
+    #[test]
+    fn input_order_does_not_change_the_result_or_digest() {
+        let mut first = ClosureSnapshot {
+            schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+            issues: vec![issue(20, "x", Vec::new()), issue(10, "y", Vec::new())],
+            ..ClosureSnapshot::default()
+        };
+        let mut second = first.clone();
+        first.issues.reverse();
+        second.open_issues = vec![2, 1];
+        first.open_issues = vec![1, 2];
+        let one = scan_tree(&tree_of(&[]), &first).expect("scan");
+        let two = scan_tree(&tree_of(&[]), &second).expect("scan");
+        assert_eq!(one, two);
+    }
+
+    #[test]
+    fn moving_a_stub_line_preserves_its_fingerprint() {
+        let snapshot = ClosureSnapshot {
+            schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+            issues: vec![issue(21, "Done.", vec![5])],
+            pulls: vec![ClosedPull {
+                number: 5,
+                merged: true,
+                closing_issues: vec![21],
+                files: vec![PullFile {
+                    path: "src/lib.rs".to_owned(),
+                    added_lines: vec!["todo!()".to_owned()],
+                }],
+                ..ClosedPull::default()
+            }],
+            ..ClosureSnapshot::default()
+        };
+        let before = scan_tree(&tree_of(&[("src/lib.rs", "todo!()\n")]), &snapshot).expect("a");
+        let after = scan_tree(
+            &tree_of(&[("src/lib.rs", "// moved\n\ntodo!()\n")]),
+            &snapshot,
+        )
+        .expect("b");
+        assert_eq!(
+            before.findings[0].fingerprint,
+            after.findings[0].fingerprint
+        );
+        assert_ne!(before.findings[0].line, after.findings[0].line);
+    }
+
+    #[test]
+    fn recheck_reports_new_fixed_and_unchanged_by_fingerprint() {
+        let unchanged = make_finding(
+            "closure.no_merged_pr",
+            "high",
+            "closure",
+            "confirmed",
+            "issue#1",
+            String::new(),
+            0,
+            None,
+            None,
+            "missing",
+            "evidence".to_owned(),
+        );
+        let fixed = make_finding(
+            "closure.no_merged_pr",
+            "high",
+            "closure",
+            "confirmed",
+            "issue#2",
+            String::new(),
+            0,
+            None,
+            None,
+            "missing",
+            "evidence two".to_owned(),
+        );
+        let new = make_finding(
+            "closure.unchecked_dod",
+            "medium",
+            "completeness",
+            "confirmed",
+            "issue#3",
+            String::new(),
+            4,
+            None,
+            None,
+            "unchecked",
+            "- [ ] item".to_owned(),
+        );
+        let report = build_recheck(
+            &[unchanged.clone(), fixed.clone()],
+            &[unchanged, new.clone()],
+            "base",
+        );
+        assert_eq!(report.counts.new, 1);
+        assert_eq!(report.counts.fixed, 1);
+        assert_eq!(report.counts.unchanged, 1);
+        assert_eq!(report.new[0].fingerprint, new.fingerprint);
+    }
+
+    #[test]
+    fn snapshot_schema_mismatch_is_rejected() {
+        let spec = ClosureAuditSpec {
+            mode: None,
+            snapshot: Some(ClosureSnapshot {
+                schema: Some("wrong/1".to_owned()),
+                ..ClosureSnapshot::default()
+            }),
+            baseline_job_id: None,
+            repo: None,
+            max_issues: None,
+            max_pulls: None,
+            as_of: None,
+        };
+        assert!(validate_spec(&spec).is_err());
+    }
+}

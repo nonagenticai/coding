@@ -89,6 +89,8 @@ pub enum JobKind {
     CiWait,
     /// Bug-hunter findings over a source tree (worker-side; no Pod).
     Hunt,
+    /// Deterministic audit of closed GitHub work against a source tree (worker-side; no Pod).
+    ClosureAudit,
 }
 
 impl JobKind {
@@ -128,6 +130,7 @@ impl JobKind {
             Self::Contract => "contract",
             Self::CiWait => "ci_wait",
             Self::Hunt => "hunt",
+            Self::ClosureAudit => "closure_audit",
         }
     }
 
@@ -168,6 +171,7 @@ impl JobKind {
             "contract" => Self::Contract,
             "ci_wait" => Self::CiWait,
             "hunt" => Self::Hunt,
+            "closure_audit" => Self::ClosureAudit,
             _ => return None,
         })
     }
@@ -591,6 +595,9 @@ pub struct JobInput {
     /// The hunt settings for `hunt`. Only `hunt` may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hunt: Option<crate::hunt::HuntSpec>,
+    /// The closure-audit settings for `closure_audit`. Only that kind may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_audit: Option<crate::closure_audit::ClosureAuditSpec>,
 }
 
 /// The `repo_create` settings: a new repository in an allowlisted organisation.
@@ -2798,6 +2805,7 @@ impl JobInput {
         self.validate_contract(kind)?;
         self.validate_ci_wait(kind)?;
         self.validate_hunt(kind)?;
+        self.validate_closure_audit(kind)?;
         if kind == JobKind::Github {
             let Some(spec) = &self.github else {
                 return Err(InputError::new(
@@ -3020,7 +3028,11 @@ impl JobInput {
         }
         if matches!(
             kind,
-            JobKind::GithubOp | JobKind::RepoCreate | JobKind::RepoTree | JobKind::RepoFile
+            JobKind::GithubOp
+                | JobKind::RepoCreate
+                | JobKind::RepoTree
+                | JobKind::RepoFile
+                | JobKind::ClosureAudit
         ) {
             return Ok(());
         }
@@ -3322,6 +3334,45 @@ impl JobInput {
             ));
         }
         crate::hunt::validate_spec(spec).map_err(InputError::new)?;
+        Ok(())
+    }
+
+    /// `input.closure_audit` is only for `closure_audit`; it needs one source tree and a spec.
+    fn validate_closure_audit(&self, kind: JobKind) -> Result<(), InputError> {
+        if kind != JobKind::ClosureAudit {
+            if self.closure_audit.is_some() {
+                return Err(InputError::new(format!(
+                    "kind {} must not set input.closure_audit; only closure_audit audits closed work",
+                    kind.as_str()
+                )));
+            }
+            return Ok(());
+        }
+        let Some(spec) = &self.closure_audit else {
+            return Err(InputError::new(
+                "kind closure_audit requires input.closure_audit {mode?, snapshot?, baseline_job_id?}",
+            ));
+        };
+        crate::closure_audit::validate_spec(spec).map_err(InputError::new)?;
+        if spec.mode.as_deref() == Some("snapshot") {
+            if self.source.is_some() || !self.sources.is_empty() {
+                return Err(InputError::new(
+                    "kind closure_audit in snapshot mode reads GitHub without code: input.source                      and input.sources must be omitted",
+                ));
+            }
+            return Ok(());
+        }
+        if !self.sources.is_empty() {
+            return Err(InputError::new(
+                "kind closure_audit runs against one source: input.sources is not supported; send \
+                 input.source",
+            ));
+        }
+        if self.source.is_none() {
+            return Err(InputError::new(
+                "kind closure_audit requires input.source: a tree to audit",
+            ));
+        }
         Ok(())
     }
 
@@ -4758,6 +4809,7 @@ mod tests {
             contract: None,
             ci_wait: None,
             hunt: None,
+            closure_audit: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -4790,6 +4842,7 @@ mod tests {
             contract: None,
             ci_wait: None,
             hunt: None,
+            closure_audit: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -5031,6 +5084,7 @@ mod tests {
                 contract: None,
                 ci_wait: None,
                 hunt: None,
+                closure_audit: None,
                 profile: Profile::Rust,
                 output: None,
                 outputs: Vec::new(),
@@ -5064,6 +5118,7 @@ mod tests {
             contract: None,
             ci_wait: None,
             hunt: None,
+            closure_audit: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -5111,6 +5166,7 @@ mod tests {
             contract: None,
             ci_wait: None,
             hunt: None,
+            closure_audit: None,
             profile: Profile::Rust,
             output: output_spec,
             outputs: Vec::new(),
@@ -5285,6 +5341,7 @@ mod tests {
             contract: None,
             ci_wait: None,
             hunt: None,
+            closure_audit: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -5464,6 +5521,7 @@ mod tests {
             contract: None,
             ci_wait: None,
             hunt: None,
+            closure_audit: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),
@@ -5553,6 +5611,7 @@ mod tests {
             contract: None,
             ci_wait: None,
             hunt: None,
+            closure_audit: None,
             profile: Profile::Rust,
             output: None,
             outputs: Vec::new(),

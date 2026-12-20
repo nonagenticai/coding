@@ -183,9 +183,10 @@ pub struct HuntResult {
     pub recheck: Option<RecheckReport>,
 }
 
-struct Materialized {
-    tree: Tree,
-    workspaces: Vec<Value>,
+pub(crate) struct Materialized {
+    pub(crate) tree: Tree,
+    pub(crate) workspaces: Vec<Value>,
+    pub(crate) commit: Option<String>,
 }
 
 /// Resolve the hunt mode from the spec and validate its required fields.
@@ -602,7 +603,7 @@ async fn load_baseline(
         .collect()
 }
 
-async fn materialize(
+pub(crate) async fn materialize(
     pool: &PgPool,
     github_app: Option<&GitHubApp>,
     claim: &JobClaim,
@@ -627,6 +628,7 @@ async fn materialize(
             Ok(Materialized {
                 tree,
                 workspaces: Vec::new(),
+                commit: None,
             })
         }
         Source::Upload { id, .. } => {
@@ -660,6 +662,7 @@ async fn materialize(
             Ok(Materialized {
                 tree,
                 workspaces: Vec::new(),
+                commit: None,
             })
         }
         Source::Workspace { id, revision } => {
@@ -670,6 +673,7 @@ async fn materialize(
             Ok(Materialized {
                 tree,
                 workspaces: vec![serde_json::json!({"id": id, "revision": meta.revision})],
+                commit: None,
             })
         }
         Source::Git { url, git_ref, .. } => {
@@ -686,6 +690,7 @@ async fn materialize(
             Ok(Materialized {
                 tree: fetched.tree,
                 workspaces: Vec::new(),
+                commit: Some(fetched.commit),
             })
         }
     }
