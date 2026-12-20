@@ -961,7 +961,8 @@ fn add_declared(spec: &str, declared: &mut BTreeSet<String>) {
     let trimmed = spec.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
-        || trimmed.starts_with("http")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
         || trimmed.starts_with('.')
         || trimmed.starts_with('/')
         || trimmed == "*"
