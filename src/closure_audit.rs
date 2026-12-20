@@ -470,7 +470,9 @@ pub fn scan_tree_with(
     let open_truncated = section_truncated(&snapshot, "open_issues");
     let pulls_truncated = section_truncated(&snapshot, "pulls");
     let links_truncated = section_truncated(&snapshot, "links");
-    let tree_incomplete = source_truncated || section_truncated(&snapshot, "files");
+    // `files` truncation caps a pull's changed-file list; it does not make the source tree
+    // incomplete, so only the materialiser's own completeness bounds `claim.missing_path`.
+    let tree_incomplete = source_truncated;
     let template_lines = template_checklist_lines(tree);
     let mut findings = Vec::new();
 
