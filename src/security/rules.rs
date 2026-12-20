@@ -1465,7 +1465,6 @@ fn is_placeholder(rule_id: &str, line: &str) -> bool {
                 "dummy",
                 "todo",
                 "<",
-                "${",
                 "os.environ",
                 "process.env",
                 "getenv",
