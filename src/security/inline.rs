@@ -171,7 +171,7 @@ const DANGEROUS_CALLABLE_NAMES: &[&str] = &[
 ];
 
 /// One finding produced by an inline rule (before false-positive filters run).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct InlineFinding {
     /// Pattern id / matched qualified name.
     pub rule_id: String,
@@ -201,6 +201,20 @@ pub struct InlineFinding {
     pub matched: String,
     /// Secret literal value when this is a secret finding (internal only).
     pub secret_value: Option<String>,
+}
+
+impl std::fmt::Debug for InlineFinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InlineFinding")
+            .field("rule_id", &self.rule_id)
+            .field("group", &self.group)
+            .field("category", &self.category)
+            .field("severity", &self.severity)
+            .field("line", &self.line)
+            .field("column", &self.column)
+            .field("message", &self.message)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Result of the inline analyses over one buffer.
@@ -2016,11 +2030,11 @@ mod tests {
     #[test]
     fn generic_secret_flags_high_entropy_and_skips_low_entropy() {
         let flag = generic_secret_violations("MY_API_TOKEN = \"q8Zr2LxP0vN7kT4wB9mC\"\n");
-        assert_eq!(flag.findings.len(), 1, "{:?}", flag.findings);
+        assert_eq!(flag.findings.len(), 1);
         assert_eq!(flag.findings[0].rule_id, "generic_high_entropy_secret");
         assert!(!flag.findings[0].message.contains("q8Zr2"));
         let low = generic_secret_violations("cache_key = \"user_profile_settings\"\n");
-        assert!(low.findings.is_empty(), "{:?}", low.findings);
+        assert_eq!(low.findings.len(), 0);
     }
 
     #[test]
