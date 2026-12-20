@@ -1118,6 +1118,21 @@ fn kind_matches(selector: &str, actual: &str) -> bool {
     }
 }
 
+/// Collect bounded syntax issues for one file path using the path's tree-sitter grammar.
+///
+/// Returns `(parsed, issues, truncated)` exactly like the workspace validator: `parsed` is false
+/// when the path has no supported grammar or the parser could not run.
+pub(crate) fn syntax_issues_for_path(
+    path: &str,
+    text: &str,
+    issue_cap: usize,
+) -> (bool, Vec<SyntaxIssue>, bool) {
+    let Some((language, _)) = language_for_path(path) else {
+        return (false, Vec::new(), false);
+    };
+    parse_issues(text, &language, 0, issue_cap)
+}
+
 /// Parse `text` and collect bounded syntax issues. Returns `(parsed, issues, truncated)`.
 fn parse_issues(
     text: &str,
