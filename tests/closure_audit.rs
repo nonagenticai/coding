@@ -573,7 +573,7 @@ fn absence_rules_become_unverified_when_the_snapshot_or_tree_is_truncated() {
             issue(50, "Completed with nothing linked.", Vec::new()),
             issue(
                 51,
-                "Done: `docs/missing.md`.\n\n## Definition of Done\n- [ ] custom open box\n",
+                "## Definition of Done\n- [ ] custom open box\nDone: `docs/missing.md`.\n",
                 vec![1],
             ),
             issue(52, "Linked to an uncaptured pull.", vec![9]),
@@ -887,5 +887,101 @@ async fn collector_uses_authoritative_links_and_skips_unneeded_reads() {
             || target.starts_with("/graphql?")
             || target.starts_with("/app/installations/")),
         "only the token mint and read-only GraphQL query may POST: {requests:?}"
+    );
+}
+
+#[test]
+fn code_rules_ignore_docs_status_words_and_conditional_test_guards() {
+    let snapshot = ClosureSnapshot {
+        schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+        issues: vec![issue(70, "Delivered.", vec![1])],
+        pulls: vec![merged_pull(
+            1,
+            vec![70],
+            vec![
+                PullFile {
+                    path: "docs/design/game.html".to_owned(),
+                    added_lines: vec!["<body>TODO write this</body>".to_owned()],
+                },
+                PullFile {
+                    path: "crates/board/tasks.rs".to_owned(),
+                    added_lines: vec![
+                        "const TASK_STATUSES: [&str; 4] = [\"todo\", \"in_progress\"];".to_owned(),
+                    ],
+                },
+                PullFile {
+                    path: "src/lib.rs".to_owned(),
+                    added_lines: vec![
+                        "// TODO: finish this".to_owned(),
+                        "test.skip(!isDevAuth(), \"deployed has one principal\");".to_owned(),
+                        "#[ignore = \"needs a live endpoint\"]".to_owned(),
+                    ],
+                },
+                PullFile {
+                    path: "tests/a.py".to_owned(),
+                    added_lines: vec!["#[ignore]".to_owned(), "@pytest.mark.skip".to_owned()],
+                },
+            ],
+        )],
+        ..ClosureSnapshot::default()
+    };
+    let tree = tree_of(&[
+        ("docs/design/game.html", "<body>TODO write this</body>\n"),
+        (
+            "crates/board/tasks.rs",
+            "const TASK_STATUSES: [&str; 4] = [\"todo\", \"in_progress\"];\n",
+        ),
+        (
+            "src/lib.rs",
+            "// TODO: finish this\ntest.skip(!isDevAuth(), \"deployed has one principal\");\n#[ignore = \"needs a live endpoint\"]\n",
+        ),
+        ("tests/a.py", "#[ignore]\n@pytest.mark.skip\n"),
+    ]);
+    let findings = rules(&snapshot, &tree);
+    let stubs: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.rule_id == "code.stub_in_claimed_path")
+        .collect();
+    assert_eq!(stubs.len(), 1, "{stubs:?}");
+    assert_eq!(stubs[0].path, "src/lib.rs");
+    let gates: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.rule_id == "gate.softened_gate")
+        .collect();
+    assert_eq!(gates.len(), 2, "{gates:?}");
+    assert!(gates.iter().all(|f| f.path == "tests/a.py"));
+}
+
+#[test]
+fn deferred_phrases_are_explicit_and_promised_paths_are_dod_scoped() {
+    let snapshot = ClosureSnapshot {
+        schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+        issues: vec![
+            issue(
+                80,
+                "The implementation is a linked follow-up unit, never this one. Prose mentions \
+                 `docs/prose-only.md`.\n\n## Definition of Done\n- [x] see `src/lib.rs`\n",
+                vec![1],
+            ),
+            issue(
+                81,
+                "Part of the build is deferred to the next phase.",
+                vec![1],
+            ),
+        ],
+        pulls: vec![merged_pull(1, vec![80, 81], Vec::new())],
+        ..ClosureSnapshot::default()
+    };
+    let tree = tree_of(&[("src/lib.rs", "pub fn ok() {}\n")]);
+    let findings = rules(&snapshot, &tree);
+    let deferrals: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.rule_id == "closure.detached_deferral")
+        .collect();
+    assert_eq!(deferrals.len(), 1, "{deferrals:?}");
+    assert_eq!(deferrals[0].closed_ref, "issue#81");
+    assert!(
+        !findings.iter().any(|f| f.rule_id == "claim.missing_path"),
+        "paths outside the Definition of Done are not promised artefacts: {findings:?}"
     );
 }

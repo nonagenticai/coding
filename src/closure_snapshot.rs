@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::closure_audit::{
     CLOSURE_SNAPSHOT_SCHEMA, ClosedIssue, ClosedPull, ClosureAuditSpec, ClosureSnapshot, PullFile,
-    is_rule_relevant_added_line,
+    is_rule_relevant_added_line, is_rule_scope_path,
 };
 use crate::deliver::{github, github_failed};
 use crate::domain::JobError;
@@ -750,6 +750,9 @@ async fn pull_files(
         let Some(path) = item.get("filename").and_then(Value::as_str) else {
             continue;
         };
+        if !is_rule_scope_path(path) {
+            continue;
+        }
         let diff_patch = item
             .get("patch")
             .and_then(Value::as_str)
