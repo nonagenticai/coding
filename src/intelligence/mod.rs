@@ -14,11 +14,14 @@
 pub mod analyses;
 pub mod analysis_ext;
 pub mod architecture;
+pub mod claim_consistency;
+pub mod claim_references;
 pub mod diagrams;
 pub mod graph;
 pub mod impact;
 pub mod imports;
 pub mod rules;
+pub mod snippet_binding;
 pub mod stats;
 pub mod traceability;
 pub mod validation;

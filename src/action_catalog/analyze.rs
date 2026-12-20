@@ -509,13 +509,22 @@ fn build_validation_syntax(values: &Map<String, Value>) -> Result<ActionRequest,
 }
 
 fn build_validation_snippet(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let mut map = Map::new();
+    map.insert(
+        "language".to_owned(),
+        json!(build::required_string(values, "language")?),
+    );
+    map.insert(
+        "code".to_owned(),
+        json!(build::required_string(values, "code")?),
+    );
+    if let Some(id) = build::string(values, "id") {
+        map.insert("id".to_owned(), json!(id));
+    }
     Ok(ActionRequest {
         method: "POST",
         path: "/api/validation/snippet",
-        body: json!({
-            "language": build::required_string(values, "language")?,
-            "code": build::required_string(values, "code")?,
-        }),
+        body: Value::Object(map),
     })
 }
 
@@ -530,10 +539,15 @@ fn build_validation_snippets(values: &Map<String, Value>) -> Result<ActionReques
             "must name at least one snippet",
         ));
     }
+    let mut map = Map::new();
+    map.insert("snippets".to_owned(), json!(snippets));
+    if let Some(id) = build::string(values, "id") {
+        map.insert("id".to_owned(), json!(id));
+    }
     Ok(ActionRequest {
         method: "POST",
         path: "/api/validation/snippets",
-        body: json!({ "snippets": snippets }),
+        body: Value::Object(map),
     })
 }
 
@@ -607,6 +621,162 @@ fn build_analysis_docs(values: &Map<String, Value>) -> Result<ActionRequest, Act
     Ok(ActionRequest {
         method: "POST",
         path: "/api/analysis/docs",
+        body: Value::Object(map),
+    })
+}
+
+fn build_validation_file_reference(
+    values: &Map<String, Value>,
+) -> Result<ActionRequest, ActionError> {
+    let mut map = Map::new();
+    map.insert(
+        "id".to_owned(),
+        json!(build::required_string(values, "id")?),
+    );
+    map.insert(
+        "file_path".to_owned(),
+        json!(build::required_string(values, "file_path")?),
+    );
+    if let Some(line) = build::u32_field(values, "line")? {
+        map.insert("line".to_owned(), json!(line));
+    }
+    if let Some(allow_dir) = build::boolean(values, "allow_dir") {
+        map.insert("allow_dir".to_owned(), json!(allow_dir));
+    }
+    Ok(ActionRequest {
+        method: "POST",
+        path: "/api/validation/file-reference",
+        body: Value::Object(map),
+    })
+}
+
+fn build_validation_function_reference(
+    values: &Map<String, Value>,
+) -> Result<ActionRequest, ActionError> {
+    let mut map = Map::new();
+    map.insert(
+        "id".to_owned(),
+        json!(build::required_string(values, "id")?),
+    );
+    map.insert(
+        "function_name".to_owned(),
+        json!(build::required_string(values, "function_name")?),
+    );
+    if let Some(file_path) = build::string(values, "file_path") {
+        map.insert("file_path".to_owned(), json!(file_path));
+    }
+    Ok(ActionRequest {
+        method: "POST",
+        path: "/api/validation/function-reference",
+        body: Value::Object(map),
+    })
+}
+
+fn build_validation_class_reference(
+    values: &Map<String, Value>,
+) -> Result<ActionRequest, ActionError> {
+    let mut map = Map::new();
+    map.insert(
+        "id".to_owned(),
+        json!(build::required_string(values, "id")?),
+    );
+    map.insert(
+        "class_name".to_owned(),
+        json!(build::required_string(values, "class_name")?),
+    );
+    if let Some(file_path) = build::string(values, "file_path") {
+        map.insert("file_path".to_owned(), json!(file_path));
+    }
+    Ok(ActionRequest {
+        method: "POST",
+        path: "/api/validation/class-reference",
+        body: Value::Object(map),
+    })
+}
+
+fn build_validation_function_consistency(
+    values: &Map<String, Value>,
+) -> Result<ActionRequest, ActionError> {
+    let mut map = Map::new();
+    map.insert(
+        "function_code".to_owned(),
+        json!(build::required_string(values, "function_code")?),
+    );
+    map.insert(
+        "description".to_owned(),
+        json!(build::required_string(values, "description")?),
+    );
+    if let Some(context) = build::string(values, "context") {
+        map.insert("context".to_owned(), json!(context));
+    }
+    Ok(ActionRequest {
+        method: "POST",
+        path: "/api/validation/function-consistency",
+        body: Value::Object(map),
+    })
+}
+
+fn build_validation_class_consistency(
+    values: &Map<String, Value>,
+) -> Result<ActionRequest, ActionError> {
+    let mut map = Map::new();
+    map.insert(
+        "class_code".to_owned(),
+        json!(build::required_string(values, "class_code")?),
+    );
+    map.insert(
+        "description".to_owned(),
+        json!(build::required_string(values, "description")?),
+    );
+    if let Some(context) = build::string(values, "context") {
+        map.insert("context".to_owned(), json!(context));
+    }
+    Ok(ActionRequest {
+        method: "POST",
+        path: "/api/validation/class-consistency",
+        body: Value::Object(map),
+    })
+}
+
+fn build_validation_module_consistency(
+    values: &Map<String, Value>,
+) -> Result<ActionRequest, ActionError> {
+    let modules = build::string_list(values, "modules");
+    let module_paths = build::string_list(values, "module_paths");
+    if modules.len() != module_paths.len() {
+        return Err(ActionError::field(
+            "module_paths",
+            "must have the same length as modules",
+        ));
+    }
+    let body = json!({
+        "modules": modules,
+        "module_paths": module_paths,
+    });
+    Ok(ActionRequest {
+        method: "POST",
+        path: "/api/validation/module-consistency",
+        body,
+    })
+}
+
+fn build_validation_code(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let mut map = Map::new();
+    map.insert(
+        "id".to_owned(),
+        json!(build::required_string(values, "id")?),
+    );
+    map.insert(
+        "file_path".to_owned(),
+        json!(build::required_string(values, "file_path")?),
+    );
+    map.insert(
+        "validation_type".to_owned(),
+        json!(build::required_string(values, "validation_type")?),
+    );
+    Ok(ActionRequest {
+        method: "POST",
+        path: "/api/validation/code",
         body: Value::Object(map),
     })
 }
@@ -752,6 +922,11 @@ pub fn entries() -> Vec<ActionEntry> {
                     crate::action_catalog::FieldKind::Snippet,
                 )
                 .required(),
+                FieldDescriptor::string(
+                    "id",
+                    "Workspace",
+                    "Optional workspace id used to classify and bind Python imports against its tree.",
+                ),
             ],
             build_validation_snippet,
         ),
@@ -771,8 +946,183 @@ pub fn entries() -> Vec<ActionEntry> {
                     min_items: Some(1),
                     ..FieldLimits::default()
                 }),
+                FieldDescriptor::string(
+                    "id",
+                    "Workspace",
+                    "Optional workspace id used to classify and bind Python imports against its tree.",
+                ),
             ],
             build_validation_snippets,
+        ),
+        route_entry(
+            "validation.file_reference",
+            "File reference claim",
+            "Validate a file path and optional line against the workspace tree; tri-state verdict with suggestions, directory handling and line count.",
+            "/api/validation/file-reference",
+            vec![
+                id_field(),
+                FieldDescriptor::new(
+                    "file_path",
+                    "File path",
+                    "Claimed workspace-relative path.",
+                    crate::action_catalog::FieldKind::File,
+                )
+                .required(),
+                FieldDescriptor::integer(
+                    "line",
+                    "Line",
+                    "Optional 1-based line that is part of the claim.",
+                    1,
+                    1_000_000,
+                ),
+                FieldDescriptor::boolean(
+                    "allow_dir",
+                    "Allow directory",
+                    "Whether a directory at the path satisfies the reference (default false).",
+                )
+                .default_value(json!(false)),
+            ],
+            build_validation_file_reference,
+        ),
+        route_entry(
+            "validation.function_reference",
+            "Function reference claim",
+            "Validate a function or method name (bare, dotted Owner.member or module-qualified) over workspace symbols; unresolved inheritance and macro mentions abstain.",
+            "/api/validation/function-reference",
+            vec![
+                id_field(),
+                FieldDescriptor::new(
+                    "function_name",
+                    "Function",
+                    "Claimed function or method name.",
+                    crate::action_catalog::FieldKind::Symbol,
+                )
+                .required(),
+                FieldDescriptor::new(
+                    "file_path",
+                    "File",
+                    "Optional workspace-relative file the definition is claimed to live in.",
+                    crate::action_catalog::FieldKind::File,
+                ),
+            ],
+            build_validation_function_reference,
+        ),
+        route_entry(
+            "validation.class_reference",
+            "Class reference claim",
+            "Validate a class or type claim over workspace symbols; dotted module.Class names resolve the module first and never search the last segment repo-wide.",
+            "/api/validation/class-reference",
+            vec![
+                id_field(),
+                FieldDescriptor::new(
+                    "class_name",
+                    "Class",
+                    "Claimed class or type name (bare or dotted module.Class).",
+                    crate::action_catalog::FieldKind::Symbol,
+                )
+                .required(),
+                FieldDescriptor::new(
+                    "file_path",
+                    "File",
+                    "Optional workspace-relative file the definition is claimed to live in.",
+                    crate::action_catalog::FieldKind::File,
+                ),
+            ],
+            build_validation_class_reference,
+        ),
+        route_entry(
+            "validation.function_consistency",
+            "Function description consistency",
+            "Check that described parameters exist in the function signature and report documentation completeness; semantic equivalence is always not_computed.",
+            "/api/validation/function-consistency",
+            vec![
+                FieldDescriptor::new(
+                    "function_code",
+                    "Function code",
+                    "Function source text.",
+                    crate::action_catalog::FieldKind::Snippet,
+                )
+                .required(),
+                FieldDescriptor::text(
+                    "description",
+                    "Description",
+                    "Description to check against the function.",
+                )
+                .required(),
+                FieldDescriptor::string(
+                    "context",
+                    "Context",
+                    "Optional caller context (accepted for compatibility; not used by static checks).",
+                ),
+            ],
+            build_validation_function_consistency,
+        ),
+        route_entry(
+            "validation.class_consistency",
+            "Class description consistency",
+            "Check that described parameters/attributes exist on the class and report documentation completeness; semantic equivalence is always not_computed.",
+            "/api/validation/class-consistency",
+            vec![
+                FieldDescriptor::new(
+                    "class_code",
+                    "Class code",
+                    "Class source text.",
+                    crate::action_catalog::FieldKind::Snippet,
+                )
+                .required(),
+                FieldDescriptor::text(
+                    "description",
+                    "Description",
+                    "Description to check against the class.",
+                )
+                .required(),
+                FieldDescriptor::string("context", "Context", "Optional caller context."),
+            ],
+            build_validation_class_consistency,
+        ),
+        route_entry(
+            "validation.module_consistency",
+            "Module consistency",
+            "Check parsing, naming conventions and import patterns across multiple Python modules; structural/semantic verdicts abstain.",
+            "/api/validation/module-consistency",
+            vec![
+                FieldDescriptor::list(
+                    "modules",
+                    "Modules",
+                    "Module source texts (same length as module_paths).",
+                )
+                .required(),
+                FieldDescriptor::list(
+                    "module_paths",
+                    "Module paths",
+                    "Module paths (same length as modules).",
+                )
+                .required(),
+            ],
+            build_validation_module_consistency,
+        ),
+        route_entry(
+            "validation.code",
+            "Composite code validation",
+            "Validate a workspace file's syntax, imports and lint, each tri-state; read-incomplete files are not_computed.",
+            "/api/validation/code",
+            vec![
+                id_field(),
+                FieldDescriptor::new(
+                    "file_path",
+                    "File",
+                    "Workspace-relative file path to validate.",
+                    crate::action_catalog::FieldKind::File,
+                )
+                .required(),
+                FieldDescriptor::string(
+                    "validation_type",
+                    "Validation types",
+                    "comma-separated: syntax, imports, lint (or any subset).",
+                )
+                .required(),
+            ],
+            build_validation_code,
         ),
         route_entry(
             "validation.references",

@@ -103,6 +103,10 @@ pub struct SnippetRequest {
     pub language: String,
     /// Code text to parse; at most 256 KiB.
     pub code: String,
+    /// Optional workspace id: when supplied, Python imports are classified and bound against
+    /// the workspace tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 /// One snippet in a batch validation request.
@@ -124,6 +128,9 @@ pub struct SnippetItemRequest {
 pub struct SnippetsRequest {
     /// Up to 32 snippets, 512 KiB combined.
     pub snippets: Vec<SnippetItemRequest>,
+    /// Optional workspace id applied to every snippet in the batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 /// Reference-check request.
@@ -202,6 +209,96 @@ pub struct DocsRequest {
     pub title: Option<String>,
 }
 
+/// File-reference claim request.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileReferenceRequest {
+    /// Workspace id.
+    pub id: String,
+    /// Claimed workspace-relative path.
+    pub file_path: String,
+    /// Optional 1-based line that is part of the claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// Whether a directory satisfies the reference (default false).
+    #[serde(default)]
+    pub allow_dir: bool,
+}
+
+/// Function-reference claim request.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionReferenceRequest {
+    /// Workspace id.
+    pub id: String,
+    /// Claimed function or method name (bare, dotted `Owner.member` or module-qualified).
+    pub function_name: String,
+    /// Optional workspace-relative file the definition is claimed to live in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+}
+
+/// Class-reference claim request.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClassReferenceRequest {
+    /// Workspace id.
+    pub id: String,
+    /// Claimed class/type name (bare or dotted `module.Class`).
+    pub class_name: String,
+    /// Optional workspace-relative file the definition is claimed to live in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+}
+
+/// Function description consistency request.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionConsistencyRequest {
+    /// Function source text.
+    pub function_code: String,
+    /// Description to check against the code.
+    pub description: String,
+    /// Optional caller context (accepted for compatibility; not used by static checks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+}
+
+/// Class description consistency request.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClassConsistencyRequest {
+    /// Class source text.
+    pub class_code: String,
+    /// Description to check against the class.
+    pub description: String,
+    /// Optional caller context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+}
+
+/// Module consistency request.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleConsistencyRequest {
+    /// Module source texts.
+    pub modules: Vec<String>,
+    /// Module paths (same length as `modules`).
+    pub module_paths: Vec<String>,
+}
+
+/// Composite code validation request.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CodeValidationRequest {
+    /// Workspace id.
+    pub id: String,
+    /// Workspace-relative file path.
+    pub file_path: String,
+    /// `syntax`, `imports`, `lint` or a comma-separated list of them.
+    pub validation_type: String,
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Validation handlers
 // ─────────────────────────────────────────────────────────────────────────────
@@ -256,11 +353,20 @@ pub async fn validation_syntax(
     )
 )]
 pub async fn validation_snippet(
-    _tenant: TenantId,
+    State(state): State<AppState>,
+    tenant: TenantId,
     payload: Result<Json<SnippetRequest>, JsonRejection>,
 ) -> Result<Json<validation::SyntaxReport>, AppError> {
     let req = parse_body(payload)?;
-    Ok(Json(validation::validate_snippet(&req.language, &req.code)))
+    let tree = match &req.id {
+        Some(id) => Some(load_tree(&state, &tenant, id).await?),
+        None => None,
+    };
+    Ok(Json(validation::validate_snippet_with_tree(
+        &req.language,
+        &req.code,
+        tree.as_ref(),
+    )))
 }
 
 /// Validate a bounded batch of snippets.
@@ -280,10 +386,15 @@ pub async fn validation_snippet(
     )
 )]
 pub async fn validation_snippets(
-    _tenant: TenantId,
+    State(state): State<AppState>,
+    tenant: TenantId,
     payload: Result<Json<SnippetsRequest>, JsonRejection>,
 ) -> Result<Json<validation::SnippetsReport>, AppError> {
     let req = parse_body(payload)?;
+    let tree = match &req.id {
+        Some(id) => Some(load_tree(&state, &tenant, id).await?),
+        None => None,
+    };
     let items: Vec<SnippetItem> = req
         .snippets
         .into_iter()
@@ -293,8 +404,244 @@ pub async fn validation_snippets(
             code: item.code,
         })
         .collect();
-    let report = validation::validate_snippets(&items).map_err(AppError::BadRequest)?;
+    let report = validation::validate_snippets_with_tree(&items, tree.as_ref())
+        .map_err(AppError::BadRequest)?;
     Ok(Json(report))
+}
+
+/// Validate a file-reference claim (path and optional line) against a workspace tree.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404) or `path_invalid` (400).
+#[utoipa::path(
+    post,
+    path = "/api/validation/file-reference",
+    tag = "validation",
+    params(TenantHeader),
+    request_body = FileReferenceRequest,
+    responses(
+        (status = 200, description = "File reference report (coding.file_reference/1)"),
+        (status = 400, description = "Invalid path"),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn validation_file_reference(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<FileReferenceRequest>, JsonRejection>,
+) -> Result<Json<validation::FileReferenceReport>, AppError> {
+    let req = parse_body(payload)?;
+    let tree = load_tree(&state, &tenant, &req.id).await?;
+    let report =
+        validation::validate_file_reference(&tree, &req.file_path, req.line, req.allow_dir)
+            .map_err(|message| AppError::coded(StatusCode::BAD_REQUEST, "path_invalid", message))?;
+    Ok(Json(report))
+}
+
+/// Validate a function or method claim over workspace symbols.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404) or `invalid_request` (400) for a bad name or path.
+#[utoipa::path(
+    post,
+    path = "/api/validation/function-reference",
+    tag = "validation",
+    params(TenantHeader),
+    request_body = FunctionReferenceRequest,
+    responses(
+        (status = 200, description = "Function reference report (coding.function_reference/1)"),
+        (status = 400, description = "Invalid name or path"),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn validation_function_reference(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<FunctionReferenceRequest>, JsonRejection>,
+) -> Result<Json<validation::FunctionReferenceReport>, AppError> {
+    let req = parse_body(payload)?;
+    let tree = load_tree(&state, &tenant, &req.id).await?;
+    let report = validation::validate_function_reference(
+        &tree,
+        &req.function_name,
+        req.file_path.as_deref(),
+    )
+    .map_err(AppError::BadRequest)?;
+    Ok(Json(report))
+}
+
+/// Validate a class or type claim over workspace symbols; dotted names resolve the module first.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404) or `invalid_request` (400) for a bad name or path.
+#[utoipa::path(
+    post,
+    path = "/api/validation/class-reference",
+    tag = "validation",
+    params(TenantHeader),
+    request_body = ClassReferenceRequest,
+    responses(
+        (status = 200, description = "Class reference report (coding.class_reference/1)"),
+        (status = 400, description = "Invalid name or path"),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn validation_class_reference(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<ClassReferenceRequest>, JsonRejection>,
+) -> Result<Json<validation::ClassReferenceReport>, AppError> {
+    let req = parse_body(payload)?;
+    let tree = load_tree(&state, &tenant, &req.id).await?;
+    let report =
+        validation::validate_class_reference(&tree, &req.class_name, req.file_path.as_deref())
+            .map_err(AppError::BadRequest)?;
+    Ok(Json(report))
+}
+
+/// Check a function description: structural parameters and documentation completeness; the
+/// semantic verdict is always `not_computed`.
+///
+/// # Errors
+///
+/// A malformed body only.
+#[utoipa::path(
+    post,
+    path = "/api/validation/function-consistency",
+    tag = "validation",
+    params(TenantHeader),
+    request_body = FunctionConsistencyRequest,
+    responses(
+        (status = 200, description = "Consistency report (coding.claim_consistency/1)"),
+        (status = 400, description = "Malformed request body"),
+    )
+)]
+pub async fn validation_function_consistency(
+    _tenant: TenantId,
+    payload: Result<Json<FunctionConsistencyRequest>, JsonRejection>,
+) -> Result<Json<validation::ConsistencyResponse>, AppError> {
+    let req = parse_body(payload)?;
+    Ok(Json(validation::check_function_consistency(
+        &req.function_code,
+        &req.description,
+    )))
+}
+
+/// Check a class description: structural parameters and documentation completeness; the
+/// semantic verdict is always `not_computed`.
+///
+/// # Errors
+///
+/// A malformed body only.
+#[utoipa::path(
+    post,
+    path = "/api/validation/class-consistency",
+    tag = "validation",
+    params(TenantHeader),
+    request_body = ClassConsistencyRequest,
+    responses(
+        (status = 200, description = "Consistency report (coding.claim_consistency/1)"),
+        (status = 400, description = "Malformed request body"),
+    )
+)]
+pub async fn validation_class_consistency(
+    _tenant: TenantId,
+    payload: Result<Json<ClassConsistencyRequest>, JsonRejection>,
+) -> Result<Json<validation::ConsistencyResponse>, AppError> {
+    let req = parse_body(payload)?;
+    Ok(Json(validation::check_class_consistency(
+        &req.class_code,
+        &req.description,
+    )))
+}
+
+/// Check consistency across multiple Python modules (parsing, naming and import patterns).
+///
+/// # Errors
+///
+/// `422` when `modules` and `module_paths` have different lengths.
+#[utoipa::path(
+    post,
+    path = "/api/validation/module-consistency",
+    tag = "validation",
+    params(TenantHeader),
+    request_body = ModuleConsistencyRequest,
+    responses(
+        (status = 200, description = "Consistency report (coding.claim_consistency/1)"),
+        (status = 422, description = "Length mismatch between modules and module_paths"),
+    )
+)]
+pub async fn validation_module_consistency(
+    _tenant: TenantId,
+    payload: Result<Json<ModuleConsistencyRequest>, JsonRejection>,
+) -> Result<Json<validation::ConsistencyResponse>, AppError> {
+    let req = parse_body(payload)?;
+    if req.modules.len() != req.module_paths.len() {
+        return Err(AppError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+            "modules and module_paths must have the same length",
+        ));
+    }
+    let report = validation::check_module_consistency(&req.modules, &req.module_paths)
+        .map_err(AppError::BadRequest)?;
+    Ok(Json(report))
+}
+
+/// Composite code validation: `syntax`, `imports` and `lint`, each tri-state. A read-incomplete
+/// file makes every requested type `not_computed`.
+///
+/// # Errors
+///
+/// `workspace_not_found`/`file_not_found` (404), `invalid_request` (400) or `501` for an
+/// unsupported validation type.
+#[utoipa::path(
+    post,
+    path = "/api/validation/code",
+    tag = "validation",
+    params(TenantHeader),
+    request_body = CodeValidationRequest,
+    responses(
+        (status = 200, description = "Code validation report (coding.code_validation/1)"),
+        (status = 400, description = "Invalid path or body"),
+        (status = 404, description = "Workspace or file not found"),
+        (status = 501, description = "Validation type not computed by this service"),
+    )
+)]
+pub async fn validation_code(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<CodeValidationRequest>, JsonRejection>,
+) -> Result<Json<validation::CodeValidationReport>, AppError> {
+    let req = parse_body(payload)?;
+    validate_path(&req.file_path).map_err(|error| ws_error(&error))?;
+    let tree = load_tree(&state, &tenant, &req.id).await?;
+    if !tree.contains_key(&req.file_path) {
+        return Err(AppError::coded(
+            StatusCode::NOT_FOUND,
+            "file_not_found",
+            format!("{} is not in workspace {}", req.file_path, req.id),
+        ));
+    }
+    match validation::validate_code(&tree, &req.id, &req.file_path, &req.validation_type) {
+        Ok(report) => Ok(Json(report)),
+        Err(validation::CodeValidationError::UnsupportedTypes(message)) => Err(AppError::coded(
+            StatusCode::NOT_IMPLEMENTED,
+            "validation_type_not_computed",
+            message,
+        )),
+        Err(validation::CodeValidationError::BadRequest(message)) => {
+            Err(AppError::BadRequest(message))
+        }
+        Err(validation::CodeValidationError::FileNotFound(message)) => Err(AppError::coded(
+            StatusCode::NOT_FOUND,
+            "file_not_found",
+            message,
+        )),
+    }
 }
 
 /// Check imports and call references over a workspace file or scope.
@@ -662,6 +1009,13 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(validation_snippet))
         .routes(routes!(validation_snippets))
         .routes(routes!(validation_references))
+        .routes(routes!(validation_file_reference))
+        .routes(routes!(validation_function_reference))
+        .routes(routes!(validation_class_reference))
+        .routes(routes!(validation_function_consistency))
+        .routes(routes!(validation_class_consistency))
+        .routes(routes!(validation_module_consistency))
+        .routes(routes!(validation_code))
         .routes(routes!(validation_consistency))
         .routes(routes!(validation_architecture_rules))
         .routes(routes!(validation_stats))

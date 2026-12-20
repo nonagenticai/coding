@@ -17,7 +17,19 @@ use crate::symbols::{self, Outline};
 use crate::workspace::Tree;
 
 use super::graph;
+use super::snippet_binding::{self, ImportCheck};
 use super::{Scope, digest_value, truncate};
+
+pub use super::claim_consistency::{
+    CLAIM_CONSISTENCY_SCHEMA, CODE_VALIDATION_SCHEMA, CodeValidationError, CodeValidationReport,
+    ConsistencyResponse, check_class_consistency, check_function_consistency,
+    check_module_consistency, validate_code,
+};
+pub use super::claim_references::{
+    CLASS_REFERENCE_SCHEMA, ClassReferenceReport, FILE_REFERENCE_SCHEMA, FUNCTION_REFERENCE_SCHEMA,
+    FileReferenceReport, FunctionReferenceReport, validate_class_reference,
+    validate_file_reference, validate_function_reference,
+};
 
 /// Schema identifier of a workspace syntax report.
 pub const SYNTAX_SCHEMA: &str = "coding.syntax_validation/1";
@@ -115,8 +127,37 @@ pub struct SyntaxReport {
     pub issues_truncated: bool,
     /// Whether the validation stopped at a documented cap.
     pub truncated: bool,
+    /// Classified imports for a Python snippet (additive; empty for syntax reports).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<ImportCheck>,
+    /// Labels of failing imports (additive).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_imports: Vec<String>,
+    /// `workspace` when imports were classified statically, else `not_computed` (additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_resolution: Option<String>,
+    /// Why import binding or execution was not computed (additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_computed_reason: Option<String>,
+    /// Combined tri-state verdict for a snippet: `valid`, `invalid` or `not_computed` (additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    /// Execution is Pod-only; static validation reports it as `not_computed` (additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionStatus>,
     /// Content digest of the report without this field.
     pub digest: String,
+}
+
+/// Static statement about optional execution: always `not_computed` in this service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionStatus {
+    /// `not_computed`.
+    pub status: String,
+    /// Why execution was not run.
+    pub reason: String,
+    /// Always false: nothing was executed.
+    pub executed: bool,
 }
 
 /// Validate one workspace file or a symbol/class slice inside it.
@@ -147,6 +188,12 @@ pub fn validate_workspace_path(
         issues: Vec::new(),
         issues_truncated: false,
         truncated: false,
+        imports: Vec::new(),
+        unresolved_imports: Vec::new(),
+        import_resolution: None,
+        not_computed_reason: None,
+        verdict: None,
+        execution: None,
         digest: String::new(),
     };
     let Some(file) = tree.get(path) else {
@@ -257,6 +304,86 @@ pub fn validate_workspace_path(
 /// with `valid: false` and its own status, never as a pass.
 #[must_use]
 pub fn validate_snippet(language: &str, code: &str) -> SyntaxReport {
+    validate_snippet_with_tree(language, code, None)
+}
+
+/// Validate one snippet and, when a workspace tree is supplied, classify its Python imports
+/// and imported-symbol bindings statically. Execution is never run here (Pod-only) and is
+/// reported `not_computed`.
+#[must_use]
+pub fn validate_snippet_with_tree(language: &str, code: &str, tree: Option<&Tree>) -> SyntaxReport {
+    let mut report = validate_snippet_syntax(language, code);
+    apply_snippet_binding(&mut report, language, code, tree);
+    if let Ok(digest) = digest_value(&report) {
+        report.digest = digest;
+    }
+    report
+}
+
+fn apply_snippet_binding(
+    report: &mut SyntaxReport,
+    language: &str,
+    code: &str,
+    tree: Option<&Tree>,
+) {
+    let python = snippet_binding::is_python_language(language)
+        || report.language.as_deref() == Some("python");
+    if !python {
+        report.import_resolution = Some("not_computed".to_owned());
+        report.not_computed_reason = Some(format!(
+            "import classification is implemented for Python only; {language} was not checked"
+        ));
+        report.verdict = Some(match report.status.as_str() {
+            "parse_error" | "empty" | "input_too_large" => "invalid".to_owned(),
+            _ => "not_computed".to_owned(),
+        });
+        return;
+    }
+    report.execution = Some(ExecutionStatus {
+        status: "not_computed".to_owned(),
+        reason: "execution is Pod-only and is not run by static validation".to_owned(),
+        executed: false,
+    });
+    match report.status.as_str() {
+        "parse_error" => {
+            report.import_resolution = Some("not_computed".to_owned());
+            report.not_computed_reason = Some(
+                "syntax error: imports cannot be read from code that does not parse".to_owned(),
+            );
+            report.verdict = Some("invalid".to_owned());
+        }
+        "empty" => {
+            report.import_resolution = Some("not_computed".to_owned());
+            report.not_computed_reason = Some("empty snippet; nothing was checked".to_owned());
+            report.verdict = Some("invalid".to_owned());
+        }
+        "input_too_large" => {
+            report.import_resolution = Some("not_computed".to_owned());
+            report.not_computed_reason =
+                Some("snippet exceeds the size cap; nothing was checked".to_owned());
+            report.verdict = Some("not_computed".to_owned());
+        }
+        "unsupported_language" => {
+            report.import_resolution = Some("not_computed".to_owned());
+            report.not_computed_reason =
+                Some("language has no parser; imports were not checked".to_owned());
+            report.verdict = Some("not_computed".to_owned());
+        }
+        "valid" => {
+            let analysis = snippet_binding::analyze_python_imports(code, tree, None);
+            report.imports = analysis.imports;
+            report.unresolved_imports = analysis.unresolved_imports;
+            report.import_resolution = Some(analysis.import_resolution);
+            report.not_computed_reason = analysis.not_computed_reason;
+            report.verdict = Some(analysis.verdict);
+        }
+        _ => {
+            report.verdict = Some("not_computed".to_owned());
+        }
+    }
+}
+
+fn validate_snippet_syntax(language: &str, code: &str) -> SyntaxReport {
     let mut report = SyntaxReport {
         schema: SNIPPET_SCHEMA.to_owned(),
         parsed: false,
@@ -274,6 +401,12 @@ pub fn validate_snippet(language: &str, code: &str) -> SyntaxReport {
         issues: Vec::new(),
         issues_truncated: false,
         truncated: false,
+        imports: Vec::new(),
+        unresolved_imports: Vec::new(),
+        import_resolution: None,
+        not_computed_reason: None,
+        verdict: None,
+        execution: None,
         digest: String::new(),
     };
     if code.len() > MAX_SNIPPET_BYTES {
@@ -350,6 +483,18 @@ pub struct SnippetsReport {
 ///
 /// A message when the batch exceeds [`MAX_SNIPPETS`] or [`MAX_SNIPPET_BATCH_BYTES`].
 pub fn validate_snippets(items: &[SnippetItem]) -> Result<SnippetsReport, String> {
+    validate_snippets_with_tree(items, None)
+}
+
+/// Validate a bounded batch of snippets, binding Python imports against `tree` when supplied.
+///
+/// # Errors
+///
+/// A message when the batch exceeds [`MAX_SNIPPETS`] or [`MAX_SNIPPET_BATCH_BYTES`].
+pub fn validate_snippets_with_tree(
+    items: &[SnippetItem],
+    tree: Option<&Tree>,
+) -> Result<SnippetsReport, String> {
     if items.is_empty() {
         return Err("snippets must name at least one snippet".to_owned());
     }
@@ -369,7 +514,7 @@ pub fn validate_snippets(items: &[SnippetItem]) -> Result<SnippetsReport, String
         .iter()
         .map(|item| NamedSnippetReport {
             name: item.name.clone(),
-            report: validate_snippet(&item.language, &item.code),
+            report: validate_snippet_with_tree(&item.language, &item.code, tree),
         })
         .collect();
     let all_valid = results.iter().all(|item| item.report.valid);

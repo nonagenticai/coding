@@ -409,10 +409,15 @@ The workspace-facing families from the retired fleet now exist in Rust, all tena
   and weighted quality scores with persisted history. History ingested from failure-only job
   reports marks `cases_complete: false`; missing signals are never counted as perfect.
 - **Validation and analysis** — `/api/validation/*` and `/api/analysis/*`
-  (`src/intelligence/{validation,analysis_ext,stats,rules}.rs`): tree-sitter syntax checks,
-  static reference/consistency/architecture-rule checks, graph statistics (bounded centrality),
-  API surface, data models, entrypoints, service graph, call graph and documentation. Parse
-  failures and unsupported inputs are typed non-valid/`not_computed` results, never passes.
+  (`src/intelligence/{validation,claim_references,claim_consistency,snippet_binding,analysis_ext,
+  stats,rules}.rs`): tree-sitter syntax checks, static reference/consistency/architecture-rule
+  checks, graph statistics (bounded centrality), API surface, data models, entrypoints, service
+  graph, call graph and documentation. Claim verification adds tri-state file/function/class
+  references (with dotted module resolution, inheritance/re-export walking and explicit
+  blockers), structural description consistency with `semantic: not_computed`, composite
+  `/api/validation/code` (`syntax`/`imports`/`lint`), and static Python snippet import/symbol
+  binding against the workspace tree (no execution). Parse failures and unsupported inputs are
+  typed non-valid/`not_computed` results, never passes.
 - **Security and dependencies** — `/api/security/*` and `/api/dependencies/*`
   (`src/security/`): an in-process compiled-in regex rule catalog and workspace scan/grading
   engine, advisory sandbox recommendations, and deterministic dependency inventory. The workspace
@@ -452,7 +457,7 @@ The workspace-facing families from the retired fleet now exist in Rust, all tena
   package dependencies, never similarity or filename guessing. Deleting a project never deletes
   its workspaces. All nine routes are catalogued (`projects.create`/`list`/`get`/`delete`/
   `add_repo`/`remove_repo`/`graph`/`stats`/`architecture`).
-- **Catalog, CLI and job context** — the action catalog now holds 241 entries (groups: `github`
+- **Catalog, CLI and job context** — the action catalog now holds 248 entries (groups: `github`
   66, `contracts` 6 incl. `contract.scan`/`contract.capabilities`, `packages` 13 incl.
   `packages.system_script`, `projects` 9, etc.) with `edits` and `test_cases` field kinds;
   `POST /api/webhooks/github` stays deliberately not catalogued. The CLI reaches the catalog
