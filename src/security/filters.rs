@@ -11,7 +11,7 @@
 //! * `credential_label` — source files only: a hardcoded-credential line whose every quoted
 //!   literal is a mapping key, an enum-style label, or a label equal to its assigned name (or a
 //!   pure template reference). Dotenv files get the narrower placeholder rule.
-//! * `object_id` — an id-named MongoDB ObjectId hex literal whose line has no other hex runs.
+//! * `object_id` — an id-named `MongoDB` `ObjectId` hex literal whose line has no other hex runs.
 //! * `sql_constant_interpolation` — a Python `.execute(f"...")` whose interpolations are all
 //!   constants proven from the module AST.
 //! * `test_path_downgraded` — any other finding in a test path is lowered to LOW, except
@@ -35,7 +35,7 @@ pub const REASON_INLINE: &str = "inline_suppression";
 pub const REASON_ASSERT_IN_TESTS: &str = "assert_in_tests";
 /// Reason: credential label / placeholder suppression.
 pub const REASON_CREDENTIAL_LABEL: &str = "credential_label";
-/// Reason: MongoDB ObjectId identifier suppression.
+/// Reason: `MongoDB` `ObjectId` identifier suppression.
 pub const REASON_OBJECT_ID: &str = "object_id";
 /// Reason: Python SQL f-string interpolates only proven constants.
 pub const REASON_SQL_CONSTANT: &str = "sql_constant_interpolation";
@@ -88,6 +88,7 @@ pub fn bump(counts: &mut BTreeMap<String, u32>, reason: &str) {
 
 /// True when `file_path` (relative to `root` when given) is a test or fixture file.
 #[must_use]
+#[allow(clippy::case_sensitive_file_extension_comparisons)] // reason: matches the Python rule's exact suffixes.
 pub fn is_test_path(file_path: &str, root: Option<&str>) -> bool {
     let mut relative = file_path;
     if let Some(root) = root
@@ -405,11 +406,10 @@ fn marker_code_to_key(code: &str) -> Option<&'static str> {
     Some(match digits {
         608 | 610 | 611 => "sql_injection",
         602 | 603 | 604 | 605 | 606 | 607 | 609 => "command_injection",
-        105 | 106 | 107 => "hardcoded_credentials",
+        105..=107 => "hardcoded_credentials",
         303 | 304 | 305 | 324 => "weak_cryptography",
         301 | 302 | 307 | 403 | 506 => "deserialization",
         313..=320 | 405..=411 => "xml_injection",
-        104 | 201 => "information_disclosure",
         _ => "information_disclosure",
     })
 }
@@ -764,13 +764,9 @@ fn is_enum_label_value(line: &str, literal: &Literal) -> bool {
         return false;
     }
     let value = literal.value.as_str();
-    if !ENUM_LABEL_VALUE.is_match(value)
-        || !CREDENTIAL_WORD.is_match(value)
-        || PROVIDER_SHAPE.is_match(value)
-    {
-        return false;
-    }
-    true
+    ENUM_LABEL_VALUE.is_match(value)
+        && CREDENTIAL_WORD.is_match(value)
+        && !PROVIDER_SHAPE.is_match(value)
 }
 
 fn parse_bare_assignment(line: &str) -> Option<(String, String)> {
@@ -874,8 +870,7 @@ fn parse_dotenv_assignment(line: &str) -> Option<(String, String)> {
     let trimmed = line.trim();
     let trimmed = trimmed
         .strip_prefix("export ")
-        .map(str::trim_start)
-        .unwrap_or(trimmed);
+        .map_or(trimmed, str::trim_start);
     let (name, value) = trimmed.split_once('=')?;
     let name = name.trim();
     if !ASSIGNMENT_NAME.is_match(name) {
@@ -929,10 +924,10 @@ fn is_hex_secret_candidate(candidate: &Candidate) -> bool {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// MongoDB ObjectIds
+// `MongoDB` `ObjectId`s
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// True when `value` is a MongoDB ObjectId (24 lowercase hex chars whose 8-char timestamp is
+/// True when `value` is a `MongoDB` `ObjectId` (24 lowercase hex chars whose 8-char timestamp is
 /// between 2009-01-01 and `now + 366 days`).
 #[must_use]
 #[allow(clippy::cast_precision_loss)] // reason: the clock bound is a float seconds value like the Python original.
@@ -957,7 +952,7 @@ fn unix_now() -> f64 {
         .map_or(0.0, |duration| duration.as_secs_f64())
 }
 
-/// True when `value` is a MongoDB ObjectId relative to the current clock.
+/// True when `value` is a `MongoDB` `ObjectId` relative to the current clock.
 #[must_use]
 pub fn is_object_id(value: &str) -> bool {
     is_object_id_at(value, unix_now())
@@ -988,8 +983,8 @@ fn is_id_name(name: &str) -> bool {
     false
 }
 
-/// True only when an id-named key on `line` is assigned a MongoDB ObjectId AND every hex-like
-/// run on the line is an ObjectId.
+/// True only when an id-named key on `line` is assigned a `MongoDB` `ObjectId` AND every hex-like
+/// run on the line is an `ObjectId`.
 #[must_use]
 pub fn hex_is_identifier(line: &str) -> bool {
     let now = unix_now();
@@ -1073,6 +1068,11 @@ fn is_provider_secret(candidate: &Candidate, lines: &[&str]) -> bool {
 // Filter context / entry point
 // ─────────────────────────────────────────────────────────────────────────────
 
+enum ConstantsCache {
+    Uncomputed,
+    Computed(Option<SqlConstants>),
+}
+
 /// Per-buffer filter state (lines, comments, test-path flag and lazily proven SQL constants).
 pub struct FilterContext<'a> {
     /// File path (or `<snippet>`).
@@ -1087,7 +1087,7 @@ pub struct FilterContext<'a> {
     pub in_tests: bool,
     /// Whether the path is Python.
     pub is_python: bool,
-    constants: RefCell<Option<Option<SqlConstants>>>,
+    constants: RefCell<ConstantsCache>,
 }
 
 impl<'a> FilterContext<'a> {
@@ -1103,16 +1103,19 @@ impl<'a> FilterContext<'a> {
             comments,
             in_tests: is_test_path(path, None),
             is_python: is_python(path),
-            constants: RefCell::new(None),
+            constants: RefCell::new(ConstantsCache::Uncomputed),
         }
     }
 
     fn constants(&self) -> Option<SqlConstants> {
         let mut slot = self.constants.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(inline::module_constants(self.text));
+        if matches!(*slot, ConstantsCache::Uncomputed) {
+            *slot = ConstantsCache::Computed(inline::module_constants(self.text));
         }
-        slot.clone().flatten()
+        match &*slot {
+            ConstantsCache::Uncomputed => None,
+            ConstantsCache::Computed(value) => value.clone(),
+        }
     }
 }
 
@@ -1156,7 +1159,7 @@ pub fn apply_one(
                 context
                     .lines
                     .get(index.saturating_sub(1))
-                    .is_none_or(|line| continuation_is_label(line))
+                    .is_none_or(continuation_is_label)
             });
             if line_is_credential_label(line) && continuations_ok {
                 bump(suppressed, REASON_CREDENTIAL_LABEL);
@@ -1182,8 +1185,7 @@ pub fn apply_one(
         let statement = context
             .lines
             .get(start.saturating_sub(1)..end.min(context.lines.len()))
-            .map(|slice| slice.join("\n"))
-            .unwrap_or_default();
+            .map_or_else(String::new, |slice| slice.join("\n"));
         let proven = context.constants();
         if inline::statement_is_constant(&statement, proven.as_ref()) {
             bump(suppressed, REASON_SQL_CONSTANT);

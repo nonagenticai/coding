@@ -158,9 +158,9 @@ pub enum Category {
     InformationDisclosure,
     /// Analysis budget exhausted; result is degraded.
     AnalysisIncomplete,
-    /// Log4Shell (CVE-2021-44228).
+    /// `Log4Shell` (CVE-2021-44228).
     Log4jRce,
-    /// Spring4Shell (CVE-2022-22965).
+    /// `Spring4Shell` (CVE-2022-22965).
     SpringRce,
     /// LDAP query injection.
     LdapInjection,
@@ -1277,21 +1277,17 @@ pub fn vuln_type_key(rule_id: &str, category: Category) -> &'static str {
         _ => match category {
             Category::Injection => "injection",
             Category::Cryptography => "weak_cryptography",
-            Category::Deserialization => "deserialization",
+            Category::Deserialization | Category::InsecureDeserialization => "deserialization",
             Category::Secrets | Category::HardcodedCredentials => "hardcoded_credentials",
             Category::Authentication => "authentication",
             Category::ProcessExecution => "command_injection",
             Category::CodeExecution => "code_execution",
-            Category::InsecureDeserialization => "deserialization",
             Category::SqlInjection => "sql_injection",
             Category::DynamicImport => "dynamic_import",
             Category::DynamicDangerousAccess => "dynamic_dangerous_access",
             Category::ReverseShell => "reverse_shell",
             Category::NativeCode => "native_code",
             Category::DestructiveOsCall => "destructive_os_call",
-            Category::InformationDisclosure | Category::AnalysisIncomplete => {
-                "information_disclosure"
-            }
             Category::Log4jRce => "log4j_remote_code_execution",
             Category::SpringRce => "spring_remote_code_execution",
             Category::LdapInjection => "ldap_injection",
@@ -1479,7 +1475,7 @@ fn is_placeholder(rule_id: &str, line: &str) -> bool {
 /// `Some`, keeps only listed severities. `include_low_confidence` keeps low-confidence rules.
 /// At most `max_findings` findings are returned and `truncated` is set when more matched.
 ///
-/// False-positive filters (`# nosec`/`# noqa`, credential labels, ObjectIds, SQL constant
+/// False-positive filters (`# nosec`/`# noqa`, credential labels, `ObjectId` values, SQL constant
 /// interpolation, test-path downgrade) run on every candidate and are counted in `suppressed`
 /// by reason. Python code also runs the bounded inline AST call rules and every buffer runs the
 /// generic high-entropy secret rule.

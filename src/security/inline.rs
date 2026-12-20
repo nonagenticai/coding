@@ -446,8 +446,7 @@ fn tainted_string_build(node: Node<'_>, source: &str) -> bool {
         "binary_operator" => {
             let op = node
                 .child_by_field_name("operator")
-                .map(|operator| node_text(operator, source))
-                .unwrap_or("");
+                .map_or("", |operator| node_text(operator, source));
             let (Some(left), Some(right)) = (
                 node.child_by_field_name("left"),
                 node.child_by_field_name("right"),
@@ -479,8 +478,7 @@ fn tainted_string_build(node: Node<'_>, source: &str) -> bool {
             }
             let attr = function
                 .child_by_field_name("attribute")
-                .map(|attr| node_text(attr, source))
-                .unwrap_or("");
+                .map_or("", |attr| node_text(attr, source));
             let Some(object) = function.child_by_field_name("object") else {
                 return false;
             };
@@ -622,6 +620,7 @@ fn compute_qualname(
     }
 }
 
+#[allow(clippy::too_many_lines)] // reason: one bounded resolver/analysis pass kept together.
 fn build_resolver<'a>(nodes: &[Node<'_>], source: &'a str) -> Resolver<'a> {
     let mut resolver = Resolver {
         source,
@@ -687,27 +686,24 @@ fn build_resolver<'a>(nodes: &[Node<'_>], source: &'a str) -> Resolver<'a> {
                 let names: Vec<Node<'_>> =
                     node.children_by_field_name("name", &mut cursor).collect();
                 for name_node in names {
-                    match name_node.kind() {
-                        "aliased_import" => {
-                            let (Some(orig), Some(alias)) = (
-                                name_node.child_by_field_name("name"),
-                                name_node.child_by_field_name("alias"),
-                            ) else {
-                                continue;
-                            };
-                            let orig_text = node_text(orig, source);
-                            let alias_text = node_text(alias, source);
-                            resolver
-                                .aliases
-                                .insert(alias_text.to_owned(), format!("{module}.{orig_text}"));
-                        }
-                        _ => {
-                            let orig_text = node_text(name_node, source);
-                            let key = orig_text.rsplit('.').next().unwrap_or(orig_text).to_owned();
-                            resolver
-                                .aliases
-                                .insert(key, format!("{module}.{orig_text}"));
-                        }
+                    if name_node.kind() == "aliased_import" {
+                        let (Some(orig), Some(alias)) = (
+                            name_node.child_by_field_name("name"),
+                            name_node.child_by_field_name("alias"),
+                        ) else {
+                            continue;
+                        };
+                        let orig_text = node_text(orig, source);
+                        let alias_text = node_text(alias, source);
+                        resolver
+                            .aliases
+                            .insert(alias_text.to_owned(), format!("{module}.{orig_text}"));
+                    } else {
+                        let orig_text = node_text(name_node, source);
+                        let key = orig_text.rsplit('.').next().unwrap_or(orig_text).to_owned();
+                        resolver
+                            .aliases
+                            .insert(key, format!("{module}.{orig_text}"));
                     }
                 }
             }
@@ -737,8 +733,7 @@ fn build_resolver<'a>(nodes: &[Node<'_>], source: &'a str) -> Resolver<'a> {
                 }
                 let operator = node
                     .child_by_field_name("operator")
-                    .map(|op| node_text(op, source))
-                    .unwrap_or("");
+                    .map_or("", |op| node_text(op, source));
                 if operator == "+" && aug_add_is_sql_build(right, source) {
                     resolver
                         .sql_built
@@ -828,6 +823,7 @@ fn is_falsey_constant(node: Node<'_>, source: &str) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // reason: one small constructor mirroring the Python `_v` helper.
 fn push_finding(
     out: &mut Vec<InlineFinding>,
     node: Node<'_>,
@@ -1224,13 +1220,12 @@ fn is_store_position(node: Node<'_>) -> bool {
                 }
             }
             "delete_statement" | "as_pattern_target" => return true,
-            "named_expression" => {
+            "named_expression"
                 if parent
                     .child_by_field_name("name")
-                    .is_some_and(|name| name.id() == node.id())
-                {
-                    return true;
-                }
+                    .is_some_and(|name| name.id() == node.id()) =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -1286,35 +1281,33 @@ fn check_reference(
     source: &str,
     out: &mut Vec<InlineFinding>,
 ) {
-    if node.kind() == "attribute" {
-        if let Some(attr_node) = node.child_by_field_name("attribute") {
-            let attr = node_text(attr_node, source);
-            if INTROSPECTION_ATTRS.contains(&attr) {
-                push_dynamic_access(
-                    out,
-                    node,
-                    format!(".{attr}"),
-                    format!(
-                        "Object-graph introspection ({attr}) reaches arbitrary classes/globals"
-                    ),
-                    "Do not walk the object graph from validated code",
-                );
-                return;
-            }
-            if attr == "__dict__"
-                && let Some(object) = node.child_by_field_name("object")
-                && let Some(base) = qualname_node(object, resolver, 0, true)
-                && NAMESPACE_DICT_TARGETS.contains(&base.as_str())
-            {
-                push_dynamic_access(
-                    out,
-                    node,
-                    format!("{base}.__dict__"),
-                    format!("Namespace lookup on {base}: reaches its callables by name"),
-                    "Use direct, reviewable attribute access",
-                );
-                return;
-            }
+    if node.kind() == "attribute"
+        && let Some(attr_node) = node.child_by_field_name("attribute")
+    {
+        let attr = node_text(attr_node, source);
+        if INTROSPECTION_ATTRS.contains(&attr) {
+            push_dynamic_access(
+                out,
+                node,
+                format!(".{attr}"),
+                format!("Object-graph introspection ({attr}) reaches arbitrary classes/globals"),
+                "Do not walk the object graph from validated code",
+            );
+            return;
+        }
+        if attr == "__dict__"
+            && let Some(object) = node.child_by_field_name("object")
+            && let Some(base) = qualname_node(object, resolver, 0, true)
+            && NAMESPACE_DICT_TARGETS.contains(&base.as_str())
+        {
+            push_dynamic_access(
+                out,
+                node,
+                format!("{base}.__dict__"),
+                format!("Namespace lookup on {base}: reaches its callables by name"),
+                "Use direct, reviewable attribute access",
+            );
+            return;
         }
     }
     if call_funcs.contains(&node.id()) || is_store_position(node) {
@@ -1364,7 +1357,7 @@ fn check_subscript(
     }
 }
 
-fn collect_nodes<'tree>(root: Node<'tree>, max_nodes: usize) -> Result<Vec<Node<'tree>>, ()> {
+fn collect_nodes(root: Node<'_>, max_nodes: usize) -> Result<Vec<Node<'_>>, ()> {
     let mut nodes = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -1410,6 +1403,7 @@ fn budget_violation(limit: usize) -> InlineOutcome {
 ///
 /// Past `max_nodes` non-anonymous AST nodes the only finding is [`AST_BUDGET_PATTERN`].
 #[must_use]
+#[allow(clippy::too_many_lines)] // reason: one bounded resolver/analysis pass kept together.
 pub fn analyze_python_calls(code: &str, _path: &str, max_nodes: usize) -> InlineOutcome {
     let Some(tree) = parse_python(code) else {
         return InlineOutcome::default();
@@ -1612,46 +1606,42 @@ static DYNAMIC_BINDING: LazyLock<Regex> = LazyLock::new(|| {
     .expect("dynamic binding regex compiles")
 });
 
+#[allow(clippy::too_many_lines)] // reason: one bounded resolver/analysis pass kept together.
 fn collect_binding_names(root: Node<'_>, source: &str, bindings: &mut HashMap<String, usize>) {
     let mut stack = VecDeque::new();
     stack.push_back(root);
     while let Some(node) = stack.pop_front() {
         let mut is_binding = false;
-        match node.kind() {
-            "identifier" => {
-                if is_store_position(node) {
-                    is_binding = true;
-                } else if let Some(parent) = node.parent() {
-                    match parent.kind() {
-                        "function_definition" | "class_definition" => {
-                            is_binding = parent
-                                .child_by_field_name("name")
-                                .is_some_and(|name| name.id() == node.id());
-                        }
-                        "global_statement" | "nonlocal_statement" => is_binding = true,
-                        "typed_parameter" => {
-                            // The parameter name is the identifier child; annotations are in `type`.
-                            let in_type = parent.child_by_field_name("type").is_some_and(|ty| {
-                                ty.start_byte() <= node.start_byte()
-                                    && node.end_byte() <= ty.end_byte()
-                            });
-                            is_binding = !in_type;
-                        }
-                        "list_splat_pattern"
-                        | "dictionary_splat_pattern"
-                        | "as_pattern_target"
-                        | "parameters"
-                        | "lambda_parameters" => is_binding = true,
-                        "default_parameter" | "typed_default_parameter" => {
-                            is_binding = parent
-                                .child_by_field_name("name")
-                                .is_some_and(|name| name.id() == node.id());
-                        }
-                        _ => {}
+        if node.kind() == "identifier" {
+            if is_store_position(node) {
+                is_binding = true;
+            } else if let Some(parent) = node.parent() {
+                match parent.kind() {
+                    "function_definition"
+                    | "class_definition"
+                    | "default_parameter"
+                    | "typed_default_parameter" => {
+                        is_binding = parent
+                            .child_by_field_name("name")
+                            .is_some_and(|name| name.id() == node.id());
                     }
+                    "global_statement"
+                    | "nonlocal_statement"
+                    | "list_splat_pattern"
+                    | "dictionary_splat_pattern"
+                    | "as_pattern_target"
+                    | "parameters"
+                    | "lambda_parameters" => is_binding = true,
+                    "typed_parameter" => {
+                        // The parameter name is the identifier child; annotations are in `type`.
+                        let in_type = parent.child_by_field_name("type").is_some_and(|ty| {
+                            ty.start_byte() <= node.start_byte() && node.end_byte() <= ty.end_byte()
+                        });
+                        is_binding = !in_type;
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
         }
         if is_binding {
             *bindings
@@ -2053,7 +2043,7 @@ mod tests {
         let out = analyze_python_calls(&code, "x.py", 100);
         assert_eq!(out.findings.len(), 1);
         assert_eq!(out.findings[0].rule_id, AST_BUDGET_PATTERN);
-        assert!(!out.degraded_reasons.is_empty());
+        assert_eq!(out.degraded_reasons.len(), 1);
     }
 
     #[test]

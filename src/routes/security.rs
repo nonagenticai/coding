@@ -290,6 +290,7 @@ pub struct PatternsResponse {
 
 /// Response for `POST /api/security/validate`.
 #[derive(Debug, Serialize, ToSchema)]
+#[allow(clippy::struct_excessive_bools)] // reason: independent validation flags are part of the wire contract.
 pub struct ValidateResponse {
     /// Schema identifier.
     pub schema: String,
