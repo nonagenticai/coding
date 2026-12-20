@@ -11,6 +11,7 @@
 //! unlinked, GitHub's `closedByPullRequestsReferences` GraphQL field (a read-only POST).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -401,6 +402,8 @@ fn json_len<T: serde::Serialize>(value: &T) -> usize {
 }
 
 type Comments = Vec<String>;
+type CommentTask = Result<(u64, Comments, bool), JobError>;
+type FileTask = Result<(u64, Vec<PullFile>, bool), JobError>;
 
 async fn comments_for_many(
     client: &reqwest::Client,
@@ -455,7 +458,7 @@ async fn comments_for_many(
 }
 
 fn spawn_comments(
-    set: &mut tokio::task::JoinSet<Result<(u64, Comments, bool), JobError>>,
+    set: &mut tokio::task::JoinSet<CommentTask>,
     client: reqwest::Client,
     api: String,
     token: String,
@@ -465,7 +468,7 @@ fn spawn_comments(
     set.spawn(async move {
         let (comments, was_truncated) =
             comments_for_one(&client, &api, &token, &repo, number).await?;
-        Ok::<(u64, Comments, bool), JobError>((number, comments, was_truncated))
+        Ok::<_, JobError>((number, comments, was_truncated))
     });
 }
 
@@ -544,7 +547,7 @@ async fn pull_files_for_many(
 }
 
 fn spawn_pull_files(
-    set: &mut tokio::task::JoinSet<Result<(u64, Vec<PullFile>, bool), JobError>>,
+    set: &mut tokio::task::JoinSet<FileTask>,
     client: reqwest::Client,
     api: String,
     token: String,
@@ -553,7 +556,7 @@ fn spawn_pull_files(
 ) {
     set.spawn(async move {
         let (files, was_truncated) = pull_files(&client, &api, &token, &repo, number).await?;
-        Ok::<(u64, Vec<PullFile>, bool), JobError>((number, files, was_truncated))
+        Ok::<_, JobError>((number, files, was_truncated))
     });
 }
 
@@ -580,9 +583,10 @@ async fn linked_pulls_for_issues(
     for chunk in issue_numbers.chunks(GRAPHQL_BATCH_SIZE) {
         let mut fields = String::new();
         for issue_number in chunk {
-            fields.push_str(&format!(
+            let _ = write!(
+                fields,
                 " i{issue_number}: issue(number: {issue_number}) {{ closedByPullRequestsReferences(first: 20) {{ nodes {{ number }} }} }}"
-            ));
+            );
         }
         let query = format!(
             "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields} }} }}"

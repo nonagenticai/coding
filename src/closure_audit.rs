@@ -837,7 +837,7 @@ fn dod_lines(body: &str) -> Vec<(u32, String)> {
     out
 }
 
-/// A DoD evidence table: the unfilled `@verify` rows and how many rows carry evidence.
+/// A Definition of Done evidence table: unfilled `@verify` rows and filled-row count.
 #[derive(Debug, Default)]
 struct DodTable {
     has_evidence_table: bool,
@@ -994,7 +994,7 @@ fn template_checklist_lines(tree: &Tree) -> Vec<String> {
         .collect()
 }
 
-/// Unchecked DoD boxes that are not template scaffolding.
+/// Unchecked Definition of Done boxes that are not template scaffolding.
 fn unchecked_boxes(
     lines: &[(u32, String)],
     templates: &[String],
