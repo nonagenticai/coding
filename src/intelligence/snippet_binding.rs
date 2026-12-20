@@ -756,13 +756,7 @@ fn python_bindings(source: &str) -> Option<PythonBindings> {
     }
     let mut names = BTreeSet::new();
     let mut star = false;
-    walk_bindings(
-        parsed.root_node(),
-        source.as_bytes(),
-        &mut names,
-        &mut star,
-        true,
-    );
+    walk_bindings(parsed.root_node(), source.as_bytes(), &mut names, &mut star);
     let getattr = names.contains("__getattr__");
     let sysmodules = SYS_MODULES_RE.is_match(source);
     Some(PythonBindings {
