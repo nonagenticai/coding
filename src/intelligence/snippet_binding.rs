@@ -7,7 +7,8 @@
 //! an unparseable module, an unreadable manifest or a standard-library module whose source is
 //! not in the tree abstains instead of guessing.
 
-use std::collections::{BTreeSet, LazyLock};
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};

@@ -16,7 +16,8 @@
 #![allow(clippy::too_many_lines)]
 #![allow(clippy::missing_errors_doc)]
 
-use std::collections::{BTreeMap, BTreeSet, LazyLock};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -248,10 +249,10 @@ fn section_entry_name(line: &str) -> Option<String> {
     while i < n && chars[i].is_whitespace() {
         i += 1;
     }
-    let mut stars = 0;
-    while i < n && chars[i] == '*' && stars < 2 {
+    let mut leading_stars = 0;
+    while i < n && chars[i] == '*' && leading_stars < 2 {
         i += 1;
-        stars += 1;
+        leading_stars += 1;
     }
     if i < n && chars[i] == '*' {
         return None;
@@ -259,12 +260,12 @@ fn section_entry_name(line: &str) -> Option<String> {
     if i >= n || !(chars[i].is_ascii_alphabetic() || chars[i] == '_') {
         return None;
     }
-    let start = i;
+    let name_start = i;
     i += 1;
     while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
         i += 1;
     }
-    let name: String = chars[start..i].iter().collect();
+    let name: String = chars[name_start..i].iter().collect();
     while i < n && chars[i].is_whitespace() {
         i += 1;
     }

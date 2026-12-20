@@ -9,7 +9,8 @@
 #![allow(clippy::too_many_lines)]
 #![allow(clippy::missing_errors_doc)]
 
-use std::collections::{BTreeMap, BTreeSet, LazyLock};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -2105,7 +2106,7 @@ fn resolve_base(
                 )
             })?;
             let target_name = if binding.kind == ImportKind::Default {
-                simple
+                simple.clone()
             } else {
                 binding.source_name.clone()
             };
@@ -2279,7 +2280,7 @@ fn resolve_base(
                 {
                     return Ok(Some(BaseTarget::Type(relative, simple)));
                 }
-                if let Some((path, target)) = index.files.iter().find(|(path, target)| {
+                if let Some((path, _)) = index.files.iter().find(|(path, target)| {
                     (path.ends_with(&format!("/{module}")) || *path == module)
                         && target.symbols.iter().any(|symbol| {
                             symbol.name == simple && CLASS_KINDS.contains(&symbol.kind.as_str())
