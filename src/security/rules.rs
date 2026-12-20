@@ -5,11 +5,16 @@
 //! analysis. A rule match is a candidate finding; a clean result is only the absence of a match
 //! for the rules that ran.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+
+use super::filters;
+use super::inline;
+use super::sandbox::SecurityLevel;
 
 /// Schema identifier for the rule catalog response.
 pub const RULES_SCHEMA: &str = "coding.security_rules/1";
@@ -129,6 +134,44 @@ pub enum Category {
     Xss,
     /// Path traversal or file access.
     PathTraversal,
+    /// OS process execution (Python inline AST rules).
+    ProcessExecution,
+    /// Dynamic code evaluation/compilation.
+    CodeExecution,
+    /// Unsafe deserialization (pickle, yaml, marshal, ...).
+    InsecureDeserialization,
+    /// SQL query built from non-literal parts (inline rules).
+    SqlInjection,
+    /// Dynamic module import from a computed name.
+    DynamicImport,
+    /// Dynamic attribute/namespace access (getattr, __dict__, sys.modules).
+    DynamicDangerousAccess,
+    /// Reverse-shell style socket/stdio redirection.
+    ReverseShell,
+    /// Native library loading (ctypes).
+    NativeCode,
+    /// Destructive filesystem or process operation (os.remove, shutil.rmtree).
+    DestructiveOsCall,
+    /// Hardcoded credential or high-entropy secret.
+    HardcodedCredentials,
+    /// Informational disclosure / unmapped bandit category.
+    InformationDisclosure,
+    /// Analysis budget exhausted; result is degraded.
+    AnalysisIncomplete,
+    /// `Log4Shell` (CVE-2021-44228).
+    Log4jRce,
+    /// `Spring4Shell` (CVE-2022-22965).
+    SpringRce,
+    /// LDAP query injection.
+    LdapInjection,
+    /// XML external entity / injection.
+    XmlInjection,
+    /// Race condition / TOCTOU.
+    RaceCondition,
+    /// Cross-site request forgery weakness.
+    Csrf,
+    /// Timing side channel.
+    TimingAttack,
 }
 
 impl Category {
@@ -146,6 +189,25 @@ impl Category {
             Self::Deserialization => "deserialization",
             Self::Xss => "xss",
             Self::PathTraversal => "path_traversal",
+            Self::ProcessExecution => "process_execution",
+            Self::CodeExecution => "code_execution",
+            Self::InsecureDeserialization => "insecure_deserialization",
+            Self::SqlInjection => "sql_injection",
+            Self::DynamicImport => "dynamic_import",
+            Self::DynamicDangerousAccess => "dynamic_dangerous_access",
+            Self::ReverseShell => "reverse_shell",
+            Self::NativeCode => "native_code",
+            Self::DestructiveOsCall => "destructive_os_call",
+            Self::HardcodedCredentials => "hardcoded_credentials",
+            Self::InformationDisclosure => "information_disclosure",
+            Self::AnalysisIncomplete => "analysis_incomplete",
+            Self::Log4jRce => "log4j_remote_code_execution",
+            Self::SpringRce => "spring_remote_code_execution",
+            Self::LdapInjection => "ldap_injection",
+            Self::XmlInjection => "xml_injection",
+            Self::RaceCondition => "race_condition",
+            Self::Csrf => "cross_site_request_forgery",
+            Self::TimingAttack => "timing_attack",
         }
     }
 
@@ -163,6 +225,25 @@ impl Category {
             Self::Deserialization,
             Self::Xss,
             Self::PathTraversal,
+            Self::ProcessExecution,
+            Self::CodeExecution,
+            Self::InsecureDeserialization,
+            Self::SqlInjection,
+            Self::DynamicImport,
+            Self::DynamicDangerousAccess,
+            Self::ReverseShell,
+            Self::NativeCode,
+            Self::DestructiveOsCall,
+            Self::HardcodedCredentials,
+            Self::InformationDisclosure,
+            Self::AnalysisIncomplete,
+            Self::Log4jRce,
+            Self::SpringRce,
+            Self::LdapInjection,
+            Self::XmlInjection,
+            Self::RaceCondition,
+            Self::Csrf,
+            Self::TimingAttack,
         ]
     }
 }
@@ -865,6 +946,104 @@ pub const RULES: &[RuleSpec] = &[
         "Use an authenticated mode such as AES-GCM or ChaCha20-Poly1305.",
         r"(?i)(?:AES|DES)\.MODE_ECB|AES/ECB/"
     ),
+    rule!(
+        "SEC040",
+        "Log4Shell (CVE-2021-44228) vulnerable Log4j usage",
+        "Java code imports or uses a vulnerable Log4j2 logging path (CVE-2021-44228).",
+        Category::Log4jRce,
+        RuleGroup::Patterns,
+        Severity::Critical,
+        Confidence::Medium,
+        "CWE-94",
+        Some("A06:2021-Vulnerable and Outdated Components"),
+        &["java"],
+        "Upgrade Log4j2 to 2.17.1 or later and disable JNDI lookups/remote codebases.",
+        r"import\s+org\.apache\.logging\.log4j|(?i)log4j.{0,300}2\.(?:[0-9]|1[0-6])(?:\D|$)|LoggerFactory\.getLogger\(.{0,300}\)\s*\.(?:debug|info|warn|error)\s*\("
+    ),
+    rule!(
+        "SEC041",
+        "Spring4Shell (CVE-2022-22965) data binding usage",
+        "Java code uses Spring data binding / controller patterns affected by CVE-2022-22965.",
+        Category::SpringRce,
+        RuleGroup::Patterns,
+        Severity::Critical,
+        Confidence::Low,
+        "CWE-94",
+        Some("A06:2021-Vulnerable and Outdated Components"),
+        &["java"],
+        "Upgrade Spring Framework to 5.3.18/5.2.20 or later and restrict data binder fields.",
+        r"org\.springframework\.web\.bind|WebDataBinder.{0,300}bindingResult|ModelAttributeMethodProcessor|@Controller|@RestController.{0,300}@RequestMapping"
+    ),
+    rule!(
+        "SEC042",
+        "LDAP query injection",
+        "An LDAP search/filter is built by string concatenation (Java).",
+        Category::LdapInjection,
+        RuleGroup::Patterns,
+        Severity::High,
+        Confidence::Medium,
+        "CWE-90",
+        Some("A03:2021-Injection"),
+        &["java"],
+        "Use parameterized LDAP filters and escape filter metacharacters.",
+        r"LdapName.{0,300}new.{0,300}\+|DirContext.{0,300}search.{0,300}\+|FilterEncoder|LdapContext.{0,300}search"
+    ),
+    rule!(
+        "SEC043",
+        "XML external entity (XXE) / XML injection",
+        "An XML parser factory or external-entity construct is used without secure processing (Java).",
+        Category::XmlInjection,
+        RuleGroup::Patterns,
+        Severity::High,
+        Confidence::Medium,
+        "CWE-611",
+        Some("A05:2021-Security Misconfiguration"),
+        &["java"],
+        "Disable DOCTYPE/external entities and enable FEATURE_SECURE_PROCESSING.",
+        r"DocumentBuilderFactory|SAXParserFactory|XMLInputFactory|setFeature.{0,300}XMLConstants\.ACCESS_EXTERNAL|XXE|DOCTYPE.{0,300}ENTITY"
+    ),
+    rule!(
+        "SEC044",
+        "Race condition (check-then-use)",
+        "A file existence check is followed by a filesystem operation in a separate step (TOCTOU).",
+        Category::RaceCondition,
+        RuleGroup::Patterns,
+        Severity::Medium,
+        Confidence::Medium,
+        "CWE-367",
+        Some("A01:2021-Broken Access Control"),
+        &["python"],
+        "Perform the operation atomically (open with O_EXCL, or handle errors) instead of checking first.",
+        r"(?s)if\s+os\.path\.exists\s*\([^)]*\)\s*:\s*\n\s+[^\n]*(?:open|unlink|remove|mkdir|rmdir|rename)\s*\("
+    ),
+    rule!(
+        "SEC045",
+        "CSRF protection disabled",
+        "A CSRF exemption or disabled CSRF protection is present.",
+        Category::Csrf,
+        RuleGroup::Patterns,
+        Severity::Medium,
+        Confidence::Medium,
+        "CWE-352",
+        Some("A01:2021-Broken Access Control"),
+        &["python", "java", "javascript", "typescript"],
+        "Keep CSRF protection enabled and require a CSRF token on state-changing requests.",
+        r"(?i)(?:@csrf_exempt\b|csrf_exempt\s*=\s*True|WTF_CSRF_ENABLED\s*\]\s*=\s*False|csrf\.csrf_exempt\b|\.csrf\(\)\.disable\(\))"
+    ),
+    rule!(
+        "SEC046",
+        "Timing side channel in secret comparison",
+        "A secret-like value is compared with a non-constant-time operator.",
+        Category::TimingAttack,
+        RuleGroup::Patterns,
+        Severity::Medium,
+        Confidence::Low,
+        "CWE-208",
+        Some("A02:2021-Cryptographic Failures"),
+        &["python"],
+        "Use hmac.compare_digest for comparing secrets, tokens, signatures or digests.",
+        r"(?i)\b(?:password|passwd|token|secret|signature|hmac|digest|api_?key)\w*\s*==\s*[A-Za-z_]"
+    ),
 ];
 
 struct CompiledRule {
@@ -987,6 +1166,252 @@ pub struct TextScan {
     pub findings: Vec<ScanFinding>,
     /// True when a per-file or overall match cap cut the result short.
     pub truncated: bool,
+    /// Findings dropped or downgraded by the false-positive filters, by reason.
+    pub suppressed: BTreeMap<String, u32>,
+    /// Degradation reasons (for example the Python AST node budget).
+    pub degraded_reasons: Vec<String>,
+}
+
+/// One candidate finding before the false-positive filters produce a [`ScanFinding`].
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    /// Rule id.
+    pub rule_id: String,
+    /// Rule name.
+    pub name: String,
+    /// Scan group.
+    pub group: String,
+    /// Vulnerability category.
+    pub category: Category,
+    /// Severity.
+    pub severity: Severity,
+    /// Confidence.
+    pub confidence: Confidence,
+    /// Primary CWE.
+    pub cwe: String,
+    /// Optional OWASP mapping.
+    pub owasp: Option<String>,
+    /// Path or `<snippet>`.
+    pub path: String,
+    /// 1-based line.
+    pub line: u32,
+    /// 1-based column.
+    pub column: u32,
+    /// Description (never echoes a secret).
+    pub message: String,
+    /// Remediation.
+    pub remediation: String,
+    /// Producing engine.
+    pub engine: String,
+    /// Matched text (internal only, never serialized).
+    pub matched: String,
+    /// Secret literal value when known (internal only).
+    pub secret_value: Option<String>,
+}
+
+impl Candidate {
+    fn into_finding(self) -> ScanFinding {
+        ScanFinding {
+            rule_id: self.rule_id,
+            name: self.name,
+            group: self.group,
+            category: self.category.as_str().to_owned(),
+            severity: self.severity,
+            confidence: self.confidence,
+            cwe: self.cwe,
+            owasp: self.owasp,
+            path: self.path,
+            line: self.line,
+            column: self.column,
+            message: self.message,
+            remediation: self.remediation,
+            engine: self.engine,
+        }
+    }
+
+    fn from_inline(finding: inline::InlineFinding, path: &str) -> Self {
+        Self {
+            rule_id: finding.rule_id,
+            name: finding.name,
+            group: finding.group.as_str().to_owned(),
+            category: finding.category,
+            severity: finding.severity,
+            confidence: finding.confidence,
+            cwe: finding.cwe.to_owned(),
+            owasp: finding.owasp.map(str::to_owned),
+            path: path.to_owned(),
+            line: finding.line,
+            column: finding.column,
+            message: finding.message,
+            remediation: finding.remediation,
+            engine: inline::INLINE_ENGINE.to_owned(),
+            matched: finding.matched,
+            secret_value: finding.secret_value,
+        }
+    }
+}
+
+/// Python vulnerability-type key used for comment-marker coverage and deduplication.
+#[must_use]
+pub fn vuln_type_key(rule_id: &str, category: Category) -> &'static str {
+    match rule_id {
+        "SEC001" | "SEC002" | "SEC003" | "SEC004" | "SEC005" => "sql_injection",
+        "SEC006" | "SEC007" | "SEC010" => "command_injection",
+        "SEC011"
+        | "SEC012"
+        | "SEC013"
+        | "SEC014"
+        | "SEC015"
+        | "SEC016"
+        | "generic_high_entropy_secret" => "hardcoded_credentials",
+        "SEC008" | "SEC009" => "code_execution",
+        "SEC017" | "SEC018" | "SEC019" | "SEC020" | "SEC021" => "weak_cryptography",
+        "SEC023" | "SEC024" | "SEC025" => "deserialization",
+        "SEC040" => "log4j_remote_code_execution",
+        "SEC041" => "spring_remote_code_execution",
+        "SEC042" => "ldap_injection",
+        "SEC043" => "xml_injection",
+        "SEC044" => "race_condition",
+        "SEC045" => "cross_site_request_forgery",
+        "SEC046" => "timing_attack",
+        _ => match category {
+            Category::Injection => "injection",
+            Category::Cryptography => "weak_cryptography",
+            Category::Deserialization | Category::InsecureDeserialization => "deserialization",
+            Category::Secrets | Category::HardcodedCredentials => "hardcoded_credentials",
+            Category::Authentication => "authentication",
+            Category::ProcessExecution => "command_injection",
+            Category::CodeExecution => "code_execution",
+            Category::SqlInjection => "sql_injection",
+            Category::DynamicImport => "dynamic_import",
+            Category::DynamicDangerousAccess => "dynamic_dangerous_access",
+            Category::ReverseShell => "reverse_shell",
+            Category::NativeCode => "native_code",
+            Category::DestructiveOsCall => "destructive_os_call",
+            Category::Log4jRce => "log4j_remote_code_execution",
+            Category::SpringRce => "spring_remote_code_execution",
+            Category::LdapInjection => "ldap_injection",
+            Category::XmlInjection => "xml_injection",
+            Category::RaceCondition => "race_condition",
+            Category::Csrf => "cross_site_request_forgery",
+            Category::TimingAttack => "timing_attack",
+            _ => "information_disclosure",
+        },
+    }
+}
+
+/// Deduplication key for inline rules colliding with a regex rule on the same line.
+#[must_use]
+fn dedup_key(rule_id: &str, category: Category) -> &'static str {
+    match rule_id {
+        "SEC001" | "SEC002" | "SEC003" | "SEC004" | "SEC005" => "sql_injection",
+        "SEC006" | "SEC007" | "SEC010" => "command_injection",
+        "SEC008" | "SEC009" => "code_execution",
+        "SEC011"
+        | "SEC012"
+        | "SEC013"
+        | "SEC014"
+        | "SEC015"
+        | "SEC016"
+        | "generic_high_entropy_secret" => "hardcoded_credentials",
+        "SEC017" | "SEC018" | "SEC019" | "SEC020" | "SEC021" => "weak_cryptography",
+        "SEC023" | "SEC024" | "SEC025" => "deserialization",
+        _ => category.as_str(),
+    }
+}
+
+/// Categories that block at MEDIUM and above when HIGH (Python
+/// `security_service.BLOCKING_HIGH_CATEGORIES`).
+pub const BLOCKING_HIGH_CATEGORIES: &[&str] = &[
+    "destructive_os_call",
+    "dynamic_import",
+    "process_execution",
+    "code_execution",
+    "insecure_deserialization",
+    "dynamic_dangerous_access",
+    "native_code",
+    "reverse_shell",
+    "sql_injection",
+];
+
+/// Categories that block at HIGH/CRITICAL at EVERY security level (Python
+/// `security_service.ALWAYS_BLOCKING_CATEGORIES`).
+pub const ALWAYS_BLOCKING_CATEGORIES: &[&str] =
+    &["sql_injection", "reverse_shell", "hardcoded_credentials"];
+
+/// Risk-score ceiling for a security level (Python `_determine_safety`: LOW 80, MEDIUM 50,
+/// HIGH 20).
+#[must_use]
+pub fn risk_threshold(level: SecurityLevel) -> u32 {
+    match level {
+        SecurityLevel::Relaxed => 80,
+        SecurityLevel::Standard => 50,
+        SecurityLevel::Strict => 20,
+    }
+}
+
+/// The blocking category of a finding (Python vulnerability type names).
+#[must_use]
+pub fn blocking_category(finding: &ScanFinding) -> &str {
+    match finding.rule_id.as_str() {
+        "SEC001" | "SEC002" | "SEC003" | "SEC004" | "SEC005" => "sql_injection",
+        "SEC006" | "SEC007" | "SEC010" => "process_execution",
+        "SEC008" | "SEC009" => "code_execution",
+        "SEC023" | "SEC024" | "SEC025" => "insecure_deserialization",
+        "SEC011"
+        | "SEC012"
+        | "SEC013"
+        | "SEC014"
+        | "SEC015"
+        | "SEC016"
+        | "generic_high_entropy_secret" => "hardcoded_credentials",
+        _ => match finding.category.as_str() {
+            "secrets" => "hardcoded_credentials",
+            other => other,
+        },
+    }
+}
+
+/// Reasons findings block at `level` (Python security-service grading categories).
+#[must_use]
+pub fn blocking_reasons(
+    findings: &[ScanFinding],
+    risk_score: u32,
+    level: SecurityLevel,
+    degraded: bool,
+) -> Vec<String> {
+    let mut reasons: Vec<String> = Vec::new();
+    if findings
+        .iter()
+        .any(|finding| finding.severity == Severity::Critical)
+    {
+        push_unique(&mut reasons, "critical_finding".to_owned());
+    }
+    for finding in findings {
+        let category = blocking_category(finding);
+        if finding.severity >= Severity::High && ALWAYS_BLOCKING_CATEGORIES.contains(&category) {
+            push_unique(&mut reasons, format!("always_blocking_category:{category}"));
+        }
+        if level != SecurityLevel::Relaxed
+            && finding.severity == Severity::High
+            && BLOCKING_HIGH_CATEGORIES.contains(&category)
+        {
+            push_unique(&mut reasons, format!("high_blocking_category:{category}"));
+        }
+    }
+    if risk_score > risk_threshold(level) {
+        push_unique(&mut reasons, "risk_score_above_threshold".to_owned());
+    }
+    if degraded {
+        push_unique(&mut reasons, "analysis_degraded".to_owned());
+    }
+    reasons
+}
+
+fn push_unique(reasons: &mut Vec<String>, reason: String) {
+    if !reasons.contains(&reason) {
+        reasons.push(reason);
+    }
 }
 
 fn rule_applies(rule: &RuleSpec, language: Option<&str>) -> bool {
@@ -1040,7 +1465,6 @@ fn is_placeholder(rule_id: &str, line: &str) -> bool {
                 "dummy",
                 "todo",
                 "<",
-                "${",
                 "os.environ",
                 "process.env",
                 "getenv",
@@ -1069,6 +1493,12 @@ fn is_placeholder(rule_id: &str, line: &str) -> bool {
 /// `"any"` rules apply). `groups` selects which scan groups to execute. `severity_filter`, when
 /// `Some`, keeps only listed severities. `include_low_confidence` keeps low-confidence rules.
 /// At most `max_findings` findings are returned and `truncated` is set when more matched.
+///
+/// False-positive filters (`# nosec`/`# noqa`, credential labels, `ObjectId` values, SQL constant
+/// interpolation, test-path downgrade) run on every candidate and are counted in `suppressed`
+/// by reason. Python code also runs the bounded inline AST call rules and every buffer runs the
+/// generic high-entropy secret rule.
+#[allow(clippy::too_many_lines)] // reason: one bounded candidate pipeline shared by regex and inline rules.
 #[must_use]
 pub fn scan_text(
     path: &str,
@@ -1085,7 +1515,11 @@ pub fn scan_text(
     }
     let starts = line_starts(text);
     let per_file_cap = max_findings.min(MAX_FINDINGS_PER_FILE);
-    for compiled in &*COMPILED {
+    let context = filters::FilterContext::for_language(path, text, language);
+    let mut suppressed: BTreeMap<String, u32> = BTreeMap::new();
+    let mut seen: BTreeSet<(u32, &'static str)> = BTreeSet::new();
+
+    'outer: for compiled in &*COMPILED {
         let rule = compiled.spec;
         if !groups.contains(&rule.group) || !rule_applies(rule, language) {
             continue;
@@ -1101,7 +1535,7 @@ pub fn scan_text(
         for matched in compiled.regex.find_iter(text) {
             if outcome.findings.len() >= max_findings {
                 outcome.truncated = true;
-                return outcome;
+                break 'outer;
             }
             if outcome.findings.len() >= per_file_cap {
                 outcome.truncated = true;
@@ -1109,14 +1543,23 @@ pub fn scan_text(
             }
             let line = line_text(text, &starts, matched.start());
             if is_placeholder(rule.id, line) {
+                filters::bump(&mut suppressed, "placeholder");
                 continue;
             }
             let (line_no, column) = line_col(&starts, matched.start());
-            outcome.findings.push(ScanFinding {
+            let secret_value = if matches!(
+                rule.id,
+                "SEC011" | "SEC012" | "SEC013" | "SEC014" | "SEC015" | "SEC016"
+            ) {
+                filters::first_quoted_value(matched.as_str())
+            } else {
+                None
+            };
+            let candidate = Candidate {
                 rule_id: rule.id.to_owned(),
                 name: rule.name.to_owned(),
                 group: rule.group.as_str().to_owned(),
-                category: rule.category.as_str().to_owned(),
+                category: rule.category,
                 severity: rule.severity,
                 confidence: rule.confidence,
                 cwe: rule.cwe.to_owned(),
@@ -1127,9 +1570,62 @@ pub fn scan_text(
                 message: rule.description.to_owned(),
                 remediation: rule.remediation.to_owned(),
                 engine: "in-process-regex".to_owned(),
-            });
+                matched: matched.as_str().to_owned(),
+                secret_value,
+            };
+            let Some(candidate) = filters::apply_one(candidate, &context, &mut suppressed) else {
+                continue;
+            };
+            seen.insert((
+                candidate.line,
+                dedup_key(&candidate.rule_id, candidate.category),
+            ));
+            outcome.findings.push(candidate.into_finding());
         }
     }
+
+    let mut inline_findings: Vec<inline::InlineFinding> = Vec::new();
+    if groups.contains(&RuleGroup::Secrets) {
+        let secrets = inline::generic_secret_violations(text);
+        inline_findings.extend(secrets.findings);
+        outcome.degraded_reasons.extend(secrets.degraded_reasons);
+    }
+    if language == Some("python") && groups.contains(&RuleGroup::Patterns) {
+        let calls = inline::analyze_python_calls(text, path, inline::MAX_AST_NODES);
+        inline_findings.extend(calls.findings);
+        outcome.degraded_reasons.extend(calls.degraded_reasons);
+    }
+    for finding in inline_findings {
+        if outcome.findings.len() >= max_findings {
+            outcome.truncated = true;
+            break;
+        }
+        if outcome.findings.len() >= per_file_cap {
+            outcome.truncated = true;
+            break;
+        }
+        if !include_low_confidence && finding.confidence == Confidence::Low {
+            continue;
+        }
+        if let Some(filter) = severity_filter
+            && !filter.contains(&finding.severity)
+        {
+            continue;
+        }
+        let candidate = Candidate::from_inline(finding, path);
+        let Some(candidate) = filters::apply_one(candidate, &context, &mut suppressed) else {
+            continue;
+        };
+        let key = (
+            candidate.line,
+            dedup_key(&candidate.rule_id, candidate.category),
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        outcome.findings.push(candidate.into_finding());
+    }
+    outcome.suppressed = suppressed;
     outcome
 }
 
@@ -1312,6 +1808,67 @@ mod tests {
                 .findings
                 .iter()
                 .all(|f| f.confidence != Confidence::Low)
+        );
+    }
+
+    #[test]
+    fn suppression_counts_and_inline_rules_are_reported_by_scan_text() {
+        let code = "import os as o\no.execvp('sh', ['sh', '-c', cmd])\n\
+                    db.execute(f\"SELECT * FROM {x}\")\n";
+        let result = scan_text(
+            "app.py",
+            code,
+            Some("python"),
+            ALL_GROUPS,
+            None,
+            true,
+            MAX_FINDINGS,
+        );
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.engine == inline::INLINE_ENGINE && f.category == "process_execution"),
+            "{:?}",
+            result.findings
+        );
+        let suppressed_code = "eval(x)  # nosec\n";
+        let suppressed = scan_text(
+            "app.py",
+            suppressed_code,
+            Some("python"),
+            ALL_GROUPS,
+            None,
+            true,
+            MAX_FINDINGS,
+        );
+        assert!(suppressed.findings.is_empty(), "{:?}", suppressed.findings);
+        assert!(
+            suppressed
+                .suppressed
+                .get(filters::REASON_INLINE)
+                .copied()
+                .unwrap_or(0)
+                >= 1
+        );
+    }
+
+    #[test]
+    fn security_level_thresholds_match_python_grading() {
+        assert_eq!(risk_threshold(SecurityLevel::Relaxed), 80);
+        assert_eq!(risk_threshold(SecurityLevel::Standard), 50);
+        assert_eq!(risk_threshold(SecurityLevel::Strict), 20);
+        assert_eq!(
+            vuln_type_key("SEC001", Category::Injection),
+            "sql_injection"
+        );
+        assert_eq!(
+            vuln_type_key("SEC011", Category::Authentication),
+            "hardcoded_credentials"
+        );
+        assert_eq!(
+            vuln_type_key("anything", Category::SqlInjection),
+            "sql_injection"
         );
     }
 
