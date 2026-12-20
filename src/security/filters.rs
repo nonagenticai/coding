@@ -276,6 +276,7 @@ fn comment_texts_for(path: &str, lines: &[&str], text: &str, python: bool) -> Ve
     out
 }
 
+#[cfg(test)]
 fn comment_texts(path: &str, lines: &[&str], text: &str) -> Vec<Option<String>> {
     comment_texts_for(path, lines, text, is_python(path))
 }
