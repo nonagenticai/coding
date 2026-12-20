@@ -175,6 +175,8 @@ pub fn sandbox_executor(
                 crate::ci_wait::execute(github_app.as_deref(), claim).await
             } else if claim.kind == crate::domain::JobKind::Hunt {
                 crate::hunt::execute(&pool, github_app.as_deref(), claim).await
+            } else if claim.kind == crate::domain::JobKind::ClosureAudit {
+                crate::closure_audit::execute(&pool, github_app.as_deref(), claim).await
             } else if matches!(
                 claim.kind,
                 crate::domain::JobKind::Graph
@@ -1392,6 +1394,7 @@ const fn is_worker_side(kind: JobKind) -> bool {
             | JobKind::Impact
             | JobKind::CiWait
             | JobKind::Hunt
+            | JobKind::ClosureAudit
     )
 }
 
@@ -1932,6 +1935,7 @@ mod tests {
             JobKind::Impact,
             JobKind::CiWait,
             JobKind::Hunt,
+            JobKind::ClosureAudit,
         ] {
             assert!(
                 is_worker_side(kind),
