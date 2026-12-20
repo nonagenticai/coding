@@ -317,10 +317,10 @@ mod tests {
     fn stats_are_deterministic_bounded_and_report_centrality() {
         let tree = tree_of(&[
             ("a/Cargo.toml", "[package]\nname=\"a\"\n"),
-            ("a/src/a.rs", "use crate::b::b;\npub fn alpha() { b(); }\n"),
+            ("a/src/lib.rs", "use b::b;\npub fn alpha() { b(); }\n"),
             ("b/Cargo.toml", "[package]\nname=\"b\"\n"),
             (
-                "b/src/b.rs",
+                "b/src/lib.rs",
                 "pub fn b() {}\npub fn setup() { axum::Router::new().route(\"/api/x\", get(b)); }\n",
             ),
         ]);

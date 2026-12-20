@@ -8,14 +8,16 @@ use axum::http::StatusCode;
 use sqlx::PgPool;
 
 use crate::error::AppError;
+use crate::routes::annotations::engine::archimate;
 use crate::routes::annotations::engine::types::{
-    Annotation, AnnotationTargetKind, CreateAnnotationRequest, DeleteAnnotationResponse,
-    ListAnnotationsRequest, ListAnnotationsResponse, MAX_ANNOTATIONS_PER_TARGET,
-    SupersedeAnnotationRequest,
+    Annotation, AnnotationKind, AnnotationTargetKind, CreateAnnotationRequest,
+    DeleteAnnotationResponse, ListAnnotationsRequest, ListAnnotationsResponse,
+    MAX_ANNOTATIONS_PER_TARGET, SupersedeAnnotationRequest,
 };
 use crate::routes::annotations::engine::validate::{
-    validate_annotation_content, validate_annotation_id, validate_create_request,
-    validate_list_request, validate_supersede_request, validate_workspace_id,
+    ValidatedAnnotationContent, validate_annotation_content, validate_annotation_id,
+    validate_create_request, validate_list_request, validate_proposal_grounding,
+    validate_supersede_request, validate_workspace_id,
 };
 use crate::store;
 use crate::workspace_store;
@@ -219,6 +221,40 @@ async fn resolve_target(
     }
 }
 
+/// Ground proposal `source_refs` against the pinned workspace tree when one is available.
+///
+/// A workspace-revision target carries a pinned tree, so a reference whose path or line range
+/// does not exist is refused. A job target has no pinned revision: the check abstains honestly
+/// rather than inventing a tree.
+async fn ground_annotation_content(
+    pool: &PgPool,
+    tenant: &str,
+    content: &ValidatedAnnotationContent,
+    target_kind: AnnotationTargetKind,
+    workspace_id: Option<&str>,
+    revision: Option<i64>,
+) -> Result<(), AppError> {
+    if content.kind != AnnotationKind::Proposal || !archimate::has_source_refs(&content.content) {
+        return Ok(());
+    }
+    let tree = match (target_kind, workspace_id, revision) {
+        (AnnotationTargetKind::WorkspaceRevision, Some(workspace_id), Some(revision)) => {
+            let (_meta, _resolved, tree) =
+                crate::routes::annotations::engine::bundle::load_revision_tree(
+                    pool,
+                    tenant,
+                    workspace_id,
+                    Some(revision),
+                )
+                .await?;
+            Some(tree)
+        }
+        _ => None,
+    };
+    validate_proposal_grounding(&content.content, tree.as_ref()).map_err(AppError::BadRequest)?;
+    Ok(())
+}
+
 /// Create an append-only annotation attached to a workspace revision or a job.
 ///
 /// # Errors
@@ -227,6 +263,7 @@ async fn resolve_target(
 /// `workspace_not_found`/`revision_not_found`/`AppError::NotFound` for a foreign or missing
 /// target, `annotation_limit_exceeded` (409) when the target already holds the maximum, and
 /// `AppError::Database` when Postgres fails.
+#[allow(clippy::too_many_lines)] // reason: one linear validation, grounding and transaction.
 pub async fn create(
     pool: &PgPool,
     tenant: &str,
@@ -252,6 +289,15 @@ pub async fn create(
                 return Err(AppError::BadRequest("revision is required".to_owned()));
             };
             check_revision_exists(&mut tx, tenant, workspace_id, revision).await?;
+            ground_annotation_content(
+                pool,
+                tenant,
+                &validated.content,
+                AnnotationTargetKind::WorkspaceRevision,
+                Some(workspace_id),
+                Some(revision),
+            )
+            .await?;
             let key = format!("annotation:{tenant}:ws:{workspace_id}:rev:{revision}");
             lock_target(&mut tx, &key).await?;
             let count = count_target_rows(
@@ -273,6 +319,15 @@ pub async fn create(
             let Some(job_id) = resolved.job_id.as_deref() else {
                 return Err(AppError::BadRequest("job_id is required".to_owned()));
             };
+            ground_annotation_content(
+                pool,
+                tenant,
+                &validated.content,
+                AnnotationTargetKind::Job,
+                resolved.workspace_id.as_deref(),
+                None,
+            )
+            .await?;
             let key = format!("annotation:{tenant}:job:{job_id}");
             lock_target(&mut tx, &key).await?;
             let count = count_target_rows(
@@ -361,6 +416,15 @@ pub async fn supersede(
             "annotation {old_id} carries an unknown target_kind"
         ))
     })?;
+    ground_annotation_content(
+        pool,
+        tenant,
+        &content,
+        target_kind,
+        old.workspace_id.as_deref(),
+        old.revision,
+    )
+    .await?;
     let key = match target_kind {
         AnnotationTargetKind::WorkspaceRevision => format!(
             "annotation:{tenant}:ws:{}:rev:{}",

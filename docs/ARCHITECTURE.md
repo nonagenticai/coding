@@ -291,6 +291,10 @@ Plans are compiled-in tables (`src/runner/mod.rs`), never a shell string:
   Passed: …, Skipped: …, Total: …`) is parsed instead. Format is `dotnet format`; `lock` is
   `unsupported`.
 
+A test step that exits 0 but whose structured report shows zero executed tests is recorded as an
+`unavailable` check (never a pass); a job with zero checks is `unsupported`. Test history maps a
+run with zero executed cases to `not_run` (never `passed` or a pass-rate sample).
+
 With `input.options.coverage`, the test step writes the profile's report and
 `src/runner/coverage.rs` parses it: Rust `cargo llvm-cov nextest --lcov` (one step, no doctests),
 Python pytest-cov JSON (via `uv run --with pytest-cov`), Go `go test -coverprofile`, JS
@@ -629,7 +633,7 @@ query is tenant-scoped, including the HTTP MCP state tables from migration
 include `tenant_id` so replicas share state without session affinity and cross-tenant tasks are
 indistinguishable from unknown ones.
 
-### Migrations (0001–0023; 0019 and 0021 unused)
+### Migrations (0001–0024; 0019 and 0021 unused)
 
 | migration | contents |
 |---|---|
@@ -654,6 +658,7 @@ indistinguishable from unknown ones.
 | `0020_github.sql` | workspace git state/branches/commits and stored GitHub webhook events |
 | `0022_annotations.sql` | append-only annotations |
 | `0023_jobs_context.sql` | `jobs.context jsonb NOT NULL DEFAULT '{}'` display metadata (project, repo, action, workspace) |
+| `0024_test_runs_not_run.sql` | widens `test_runs.status` to include `not_run` (a run that executed zero tests) |
 
 `0019` and `0021` have no migration file (numbering gaps).
 
@@ -688,7 +693,10 @@ the JSON body):
   `/add_repo`, `/remove_repo`, `/graph`, `/stats`, `/architecture`.
 - **git / PR validation**: `POST /api/git/status`, `/api/git/diff`, `/api/git/commit`,
   `/api/git/restore`, `/api/git/branch`, `/api/git/push`, `/api/git/fetch`;
-  `POST /api/validation/pr`.
+  `POST /api/validation/pr` (deterministic diff, symbol-outline AST diff and public API breaking
+  changes, logic-safety checks, context security/performance/maintainability analyzers,
+  test-coverage correlation and documentation-sync checks; no model call, `semantic_review`
+  always `not_performed`).
 - **validation / analysis**: `POST /api/validation/syntax`, `/snippet`, `/snippets`,
   `/references`, `/consistency`, `/architecture-rules`, `/stats`, `/file-reference`,
   `/function-reference`, `/class-reference`, `/function-consistency`, `/class-consistency`,
@@ -720,7 +728,8 @@ the JSON body):
   or workspace detection; nothing is executed).
 - **annotations / evidence**: `POST /api/evidence/insights`, `/api/evidence/bug_hunt`,
   `/test_failure`, `/architecture_classification`, `/similarity`; `POST /api/annotations/create`,
-  `/list`, `/get`, `/delete`, `/supersede`.
+  `/list`, `/get`, `/delete`, `/supersede` (proposal `source_refs` grounded against the pinned
+  workspace tree when one is available; job targets abstain honestly).
 - **webhooks**: `POST /api/webhooks/github` (GitHub App delivery intake, HMAC-verified and
   idempotent by delivery id), `POST /api/webhooks/list` (tenant-scoped stored deliveries).
 - **contracts**: `POST /api/contracts/scan` (body `{source?, sources?, mode, paths?, profile?,
@@ -1136,9 +1145,9 @@ storage.
 | `testing/` | static test discovery, job-backed test/coverage requests, durable suite DAGs, run history/metrics/trends/flaky/selection/impact/recommendations, report parsers, quality scoring and history |
 | `sessions/` | opt-in TTL-bounded workspace session Pods: model/validation, Kubernetes REST + WebSocket exec client, runtime lifecycle, services, sync/reap and Postgres store |
 | `packages/` | manifest and lockfile inventory/deterministic edits (Cargo, Python, JS/TS), runtime binding to jobs and workspaces, system-dependency detection and Dockerfile/CI/install-script text generation (`apt-get`/`apk`/`dnf`/`yum`/`brew`/`pacman`/`zypper`; safe package-name validation; honest unavailable states) |
-| `annotations.rs`, `annotations/*` | deterministic `coding.evidence/1` bundles, append-only annotation store, ArchiMate validation and evidence collectors; no LLM calls |
+| `annotations.rs`, `annotations/*` | deterministic `coding.evidence/1` bundles, append-only annotation store, ArchiMate validation with `source_refs` grounding and evidence collectors; no LLM calls |
 | `symbols.rs` | tree-sitter outline (Rust/Python/JS/TS/Go/C/C++/Java/C# definitions and imports) for `/symbols` |
-| `intelligence/` | pure code intelligence: graph, analyses, architecture bundle, diagrams, traceability/anchors, impact; `analysis_ext.rs` (API surface, data models, entrypoints, service graph, call graph, docs); `validation.rs` (syntax, references, consistency); `stats.rs` (graph stats/centrality); `rules.rs` (architecture rules) |
+| `intelligence/` | pure code intelligence: graph, analyses, architecture bundle, diagrams, traceability/anchors, impact; `imports.rs` (multi-language internal import resolver with explicit unresolved/dynamic issues); `analysis_ext.rs` (API surface, data models, entrypoints, service graph, call graph, docs); `validation.rs` (syntax, references, consistency); `stats.rs` (graph stats/centrality); `rules.rs` (architecture rules over graph edges with `not_computed` for unresolved imports) |
 | `intelligence_jobs.rs` | worker-side `graph`/`diagram`/`architecture`/`traceability`/`impact` batch jobs (no Pod) |
 | `allowlist.rs` | `owner/name` and `owner/*` repository allowlist matching and the two env lists |
 | `github_gateway.rs` | typed GitHub gateway (`/api/github`, 47 closed operations, read/write/admin allowlists) |

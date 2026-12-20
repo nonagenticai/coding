@@ -30,6 +30,30 @@ pub const MAX_TEST_RECOMMENDATIONS: usize = 100;
 const MAX_SCAN_LINES_PER_FILE: usize = 10_000;
 /// Longest evidence snippet attached to one finding.
 const MAX_EVIDENCE_BYTES: usize = 240;
+/// Largest number of breaking-change records one bundle carries.
+pub const MAX_BREAKING_CHANGES: usize = 200;
+/// Largest number of symbol-change records one bundle carries.
+pub const MAX_SYMBOL_CHANGES: usize = 500;
+/// Largest total test-file bytes read for symbol-to-test correlation.
+const MAX_TEST_CORRELATION_BYTES: usize = 2 * 1024 * 1024;
+/// Largest single documentation file read for stale-reference checks.
+const MAX_DOC_BYTES: usize = 256 * 1024;
+/// Cyclomatic complexity at or above which a changed function is high severity.
+const COMPLEXITY_HIGH: u32 = 25;
+/// Cyclomatic complexity at or above which a changed function is medium severity.
+const COMPLEXITY_MEDIUM: u32 = 15;
+/// Function length in lines at or above which a changed function is medium severity.
+const FUNCTION_LINES_HIGH: u32 = 250;
+/// Function length in lines at or above which a changed function is low severity.
+const FUNCTION_LINES_MEDIUM: u32 = 100;
+/// Parameter count above which a changed function is reported.
+const PARAMETERS_LOW: usize = 6;
+/// Most changed symbols correlated against test file content.
+const MAX_SYMBOL_COVERAGE: usize = 200;
+/// Most diff blocks one file's logic-safety pass examines.
+const MAX_LOGIC_BLOCKS: usize = 200;
+/// Most removed/added lines kept per diff block for logic-safety checks.
+const MAX_BLOCK_LINES: usize = 200;
 
 /// One changed-file summary.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,7 +71,8 @@ pub struct ChangedFiles {
 pub struct PrFinding {
     /// Stable rule identifier.
     pub rule: String,
-    /// `security`, `context` or `quality`.
+    /// `security`, `compatibility`, `logic`, `performance`, `maintainability`, `context` or
+    /// `quality`.
     pub category: String,
     /// `critical`, `high`, `medium`, `low` or `info`.
     pub severity: String,
@@ -101,6 +126,96 @@ pub struct ValidationImpact {
     pub report: Option<ImpactReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// One symbol-level AST diff record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolChange {
+    /// Workspace-relative path.
+    pub file: String,
+    /// Symbol name.
+    pub symbol: String,
+    /// Symbol kind (`function`, `struct`, `class`, ...).
+    pub kind: String,
+    /// `added`, `removed`, `signature_changed` or `visibility_changed`.
+    pub change: String,
+    /// Whether the symbol was part of the public API on either side.
+    pub public: bool,
+    /// Normalised outline signature on the base side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// Normalised outline signature on the head side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// 1-based line on the head side when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// Whether consumers of this symbol can break.
+    pub breaking: bool,
+}
+
+/// One breaking public API change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakingChange {
+    /// Workspace-relative path.
+    pub file: String,
+    /// Symbol name.
+    pub symbol: String,
+    /// `removed_symbol`, `signature_changed` or `visibility_reduced`.
+    pub kind: String,
+    /// `high`, `medium` or `low`.
+    pub severity: String,
+    /// 1-based line in the head file when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// Normalised signature before the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// Normalised signature after the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Deterministic statement of the API break.
+    pub message: String,
+}
+
+/// Richer test-coverage correlation summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestCoverageSummary {
+    /// Test files in the change set.
+    pub changed_test_files: Vec<String>,
+    /// Non-test files in the change set.
+    pub changed_source_files: Vec<String>,
+    /// Changed head symbols examined against test file content.
+    pub changed_symbols_checked: usize,
+    /// Changed symbols whose name appears in an existing test file.
+    pub symbols_with_matching_test: Vec<String>,
+    /// Changed symbols with no test file naming them.
+    pub symbols_without_matching_test: Vec<String>,
+}
+
+/// One documentation reference to a path absent from the head tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleDocReference {
+    /// Documentation file carrying the reference.
+    pub path: String,
+    /// 1-based line in the documentation file, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// Referenced path that is absent from the head tree.
+    pub reference: String,
+}
+
+/// Documentation-sync summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentationSyncSummary {
+    /// Documentation files in the change set.
+    pub docs_changed: Vec<String>,
+    /// Whether the head tree contains any documentation file.
+    pub docs_present_in_repo: bool,
+    /// Whether any public symbol was added, removed, changed or hidden.
+    pub public_api_changed: bool,
+    /// References in changed documentation that name no head file.
+    pub stale_references: Vec<StaleDocReference>,
 }
 
 struct Rule {
@@ -167,6 +282,34 @@ static RULES: LazyLock<Vec<(Rule, Regex)>> = LazyLock::new(|| {
             "low",
             "MD5 or SHA-1 referenced; prefer SHA-256 or stronger",
             r"(?i)\b(md5|sha1)\b",
+        ),
+        (
+            "shell_true",
+            "security",
+            "high",
+            "subprocess started with shell=True; command injection risk if any argument is untrusted",
+            r"(?i)\bsubprocess\.[A-Za-z_]+\([^)]*shell\s*=\s*True",
+        ),
+        (
+            "inner_html_assignment",
+            "security",
+            "high",
+            "innerHTML assignment added; untrusted markup can execute script",
+            r"\.innerHTML\s*=",
+        ),
+        (
+            "insecure_random",
+            "security",
+            "low",
+            "non-cryptographic random module imported; not suitable for tokens or secrets",
+            r"^\s*(?:import\s+random\b|from\s+random\s+import\b)",
+        ),
+        (
+            "commented_security_control",
+            "security",
+            "high",
+            "security check appears commented out",
+            r"(?i)^\s*(?://|#)\s*(?:auth|authenticate|authorize|require_auth|check_permission|csrf|permission)\b",
         ),
         (
             "unwrap_or_panic",
@@ -522,9 +665,21 @@ fn test_recommendations(
     head: &Tree,
     files: &ChangedFiles,
     impact: Option<&ImpactReport>,
+    coverage_matches: &[(String, String)],
 ) -> Vec<TestRecommendation> {
     let mut out: Vec<TestRecommendation> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (test, symbol) in coverage_matches {
+        if out.len() >= MAX_TEST_RECOMMENDATIONS {
+            break;
+        }
+        if seen.insert(test.clone()) {
+            out.push(TestRecommendation {
+                path: Some(test.clone()),
+                reason: format!("test file references changed symbol {symbol}"),
+            });
+        }
+    }
     if let Some(impact) = impact {
         for test in &impact.affected.tests {
             if out.len() >= MAX_TEST_RECOMMENDATIONS {
@@ -583,6 +738,1098 @@ fn test_recommendations(
     out
 }
 
+static SELECT_STAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bselect\s+\*\s+from\b").expect("select star regex"));
+static SYNC_HTTP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\brequests\.(?:get|post|put|delete)\s*\(").expect("http regex"));
+static DB_QUERY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\.(?:query|execute|fetch|fetch_one|fetch_all|find|find_one)\s*\(|session\.execute\s*\(",
+    )
+    .expect("db query regex")
+});
+static REGEX_IN_LOOP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:re\.(?:search|match|findall|sub)|Regex::new)\s*\(").expect("regex loop regex")
+});
+static LOOP_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:for\b|while\b|loop\b)").expect("loop regex"));
+static ERROR_HANDLING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:try|catch|except|finally|raise|throw)\b|\.map_err\s*\(|return\s+Err\s*\(|return\s+None\b",
+    )
+    .expect("error handling regex")
+});
+static DOC_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[A-Za-z0-9_./-]+\.(?:rs|py|ts|tsx|js|jsx|go|java|cs|sql|json|toml|yaml|yml|md)")
+        .expect("doc path regex")
+});
+
+const SECURITY_CONTROL_TOKENS: &[&str] = &[
+    "authenticate",
+    "authorize",
+    "require_auth",
+    "is_admin",
+    "check_permission",
+    "permission",
+    "csrf",
+    "rate_limit",
+    "sanitize",
+    "escape_html",
+    "validate_",
+    "verify_",
+    "encrypt",
+    "decrypt",
+    "allowlist",
+    "access_control",
+];
+
+const OPERATOR_INVERSIONS: &[(&str, &str, &str)] = &[
+    ("&&", "||", "boolean AND changed to OR"),
+    ("||", "&&", "boolean OR changed to AND"),
+    (" and ", " or ", "boolean and changed to or"),
+    (" or ", " and ", "boolean or changed to and"),
+    ("==", "!=", "equality changed to inequality"),
+    ("!=", "==", "inequality changed to equality"),
+    (
+        "<=",
+        ">=",
+        "less-than-or-equal changed to greater-than-or-equal",
+    ),
+    (
+        ">=",
+        "<=",
+        "greater-than-or-equal changed to less-than-or-equal",
+    ),
+    ("<", ">", "less-than changed to greater-than"),
+    (">", "<", "greater-than changed to less-than"),
+    ("true", "false", "true changed to false"),
+    ("false", "true", "false changed to true"),
+    ("True", "False", "True changed to False"),
+    ("False", "True", "False changed to True"),
+];
+
+fn normalize_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_signature(signature: &str) -> String {
+    let trimmed = signature.trim();
+    let head = trimmed.split('{').next().unwrap_or(trimmed).trim();
+    let head = head.trim_end_matches(':').trim();
+    normalize_ws(head)
+}
+
+fn is_public_symbol(path: &str, symbol: &symbols::Symbol) -> bool {
+    if matches!(symbol.kind.as_str(), "impl" | "module" | "namespace")
+        || symbol.name.starts_with('<')
+    {
+        return false;
+    }
+    let ext = path
+        .rsplit_once('.')
+        .map_or(String::new(), |(_, ext)| ext.to_ascii_lowercase());
+    match ext.as_str() {
+        "rs" => symbol
+            .signature
+            .split_whitespace()
+            .any(|token| token == "pub"),
+        "py" => {
+            !symbol.name.starts_with('_')
+                && symbol
+                    .parent
+                    .as_deref()
+                    .is_none_or(|parent| !parent.starts_with('_'))
+        }
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => {
+            symbol.signature.contains("export ")
+        }
+        "go" => symbol.name.chars().next().is_some_and(char::is_uppercase),
+        "java" | "cs" => {
+            symbol.signature.contains("public") || symbol.signature.contains("protected")
+        }
+        _ => false,
+    }
+}
+
+fn outline_of(path: &str, tree: &Tree) -> Vec<symbols::Symbol> {
+    if !symbols::supports_path(path) {
+        return Vec::new();
+    }
+    let Some(file) = tree.get(path) else {
+        return Vec::new();
+    };
+    if file.symlink {
+        return Vec::new();
+    }
+    let Ok(text) = std::str::from_utf8(&file.data) else {
+        return Vec::new();
+    };
+    let mut outline = symbols::Outline::default();
+    symbols::parse_file(path, text, &mut outline);
+    outline.symbols
+}
+
+fn symbol_key(symbol: &symbols::Symbol) -> (String, String, String) {
+    (
+        symbol.parent.clone().unwrap_or_default(),
+        symbol.kind.clone(),
+        symbol.name.clone(),
+    )
+}
+
+#[allow(clippy::too_many_lines)] // reason: one public-symbol comparison pass over changed files.
+fn ast_diff(
+    base: &Tree,
+    head: &Tree,
+    files: &ChangedFiles,
+) -> (Vec<SymbolChange>, Vec<BreakingChange>, bool, bool) {
+    let relevant: BTreeSet<&str> = files
+        .added
+        .iter()
+        .chain(files.modified.iter())
+        .chain(files.removed.iter())
+        .map(String::as_str)
+        .collect();
+    let mut changes: Vec<SymbolChange> = Vec::new();
+    let mut breaking: Vec<BreakingChange> = Vec::new();
+    let mut public_api_changed = false;
+    for path in relevant {
+        let base_symbols = outline_of(path, base);
+        let head_symbols = outline_of(path, head);
+        let base_map: BTreeMap<(String, String, String), &symbols::Symbol> = base_symbols
+            .iter()
+            .map(|symbol| (symbol_key(symbol), symbol))
+            .collect();
+        let head_map: BTreeMap<(String, String, String), &symbols::Symbol> = head_symbols
+            .iter()
+            .map(|symbol| (symbol_key(symbol), symbol))
+            .collect();
+        for (key, head_symbol) in &head_map {
+            let head_signature = normalize_signature(&head_symbol.signature);
+            match base_map.get(key) {
+                None => {
+                    let public = is_public_symbol(path, head_symbol);
+                    if public {
+                        public_api_changed = true;
+                    }
+                    changes.push(SymbolChange {
+                        file: path.to_owned(),
+                        symbol: head_symbol.name.clone(),
+                        kind: head_symbol.kind.clone(),
+                        change: "added".to_owned(),
+                        public,
+                        before: None,
+                        after: Some(head_signature),
+                        line: Some(head_symbol.start_line),
+                        breaking: false,
+                    });
+                }
+                Some(base_symbol) => {
+                    let base_public = is_public_symbol(path, base_symbol);
+                    let head_public = is_public_symbol(path, head_symbol);
+                    let base_signature = normalize_signature(&base_symbol.signature);
+                    let public = base_public || head_public;
+                    let symbol = head_symbol.name.clone();
+                    let kind = head_symbol.kind.clone();
+                    if base_public && !head_public {
+                        public_api_changed = true;
+                        let message = format!(
+                            "public symbol {symbol} ({kind}) in {path} is no longer public"
+                        );
+                        changes.push(SymbolChange {
+                            file: path.to_owned(),
+                            symbol: symbol.clone(),
+                            kind: kind.clone(),
+                            change: "visibility_changed".to_owned(),
+                            public,
+                            before: Some(base_signature.clone()),
+                            after: Some(head_signature.clone()),
+                            line: Some(head_symbol.start_line),
+                            breaking: true,
+                        });
+                        breaking.push(BreakingChange {
+                            file: path.to_owned(),
+                            symbol,
+                            kind: "visibility_reduced".to_owned(),
+                            severity: "high".to_owned(),
+                            line: Some(head_symbol.start_line),
+                            before: Some(base_signature),
+                            after: Some(head_signature),
+                            message,
+                        });
+                    } else if base_signature != head_signature {
+                        let is_breaking = public;
+                        if public {
+                            public_api_changed = true;
+                        }
+                        changes.push(SymbolChange {
+                            file: path.to_owned(),
+                            symbol: symbol.clone(),
+                            kind: kind.clone(),
+                            change: "signature_changed".to_owned(),
+                            public,
+                            before: Some(base_signature.clone()),
+                            after: Some(head_signature.clone()),
+                            line: Some(head_symbol.start_line),
+                            breaking: is_breaking,
+                        });
+                        if is_breaking {
+                            breaking.push(BreakingChange {
+                                file: path.to_owned(),
+                                symbol: symbol.clone(),
+                                kind: "signature_changed".to_owned(),
+                                severity: if base_public { "high" } else { "medium" }.to_owned(),
+                                line: Some(head_symbol.start_line),
+                                before: Some(base_signature),
+                                after: Some(head_signature),
+                                message: format!(
+                                    "public symbol {symbol} ({kind}) signature changed in {path}"
+                                ),
+                            });
+                        }
+                    } else if !base_public && head_public {
+                        public_api_changed = true;
+                        changes.push(SymbolChange {
+                            file: path.to_owned(),
+                            symbol,
+                            kind,
+                            change: "visibility_changed".to_owned(),
+                            public,
+                            before: Some(base_signature),
+                            after: Some(head_signature),
+                            line: Some(head_symbol.start_line),
+                            breaking: false,
+                        });
+                    }
+                }
+            }
+        }
+        for (key, base_symbol) in &base_map {
+            if head_map.contains_key(key) {
+                continue;
+            }
+            let public = is_public_symbol(path, base_symbol);
+            if public {
+                public_api_changed = true;
+            }
+            let base_signature = normalize_signature(&base_symbol.signature);
+            let symbol = base_symbol.name.clone();
+            let kind = base_symbol.kind.clone();
+            changes.push(SymbolChange {
+                file: path.to_owned(),
+                symbol: symbol.clone(),
+                kind: kind.clone(),
+                change: "removed".to_owned(),
+                public,
+                before: Some(base_signature.clone()),
+                after: None,
+                line: None,
+                breaking: public,
+            });
+            if public {
+                breaking.push(BreakingChange {
+                    file: path.to_owned(),
+                    symbol: symbol.clone(),
+                    kind: "removed_symbol".to_owned(),
+                    severity: "high".to_owned(),
+                    line: None,
+                    before: Some(base_signature),
+                    after: None,
+                    message: format!("public symbol {symbol} ({kind}) was removed from {path}"),
+                });
+            }
+        }
+    }
+    changes.sort_by(|left, right| {
+        (
+            left.file.as_str(),
+            left.symbol.as_str(),
+            left.kind.as_str(),
+            left.change.as_str(),
+        )
+            .cmp(&(
+                right.file.as_str(),
+                right.symbol.as_str(),
+                right.kind.as_str(),
+                right.change.as_str(),
+            ))
+    });
+    changes.dedup();
+    breaking.sort_by(|left, right| {
+        (left.file.as_str(), left.symbol.as_str(), left.kind.as_str()).cmp(&(
+            right.file.as_str(),
+            right.symbol.as_str(),
+            right.kind.as_str(),
+        ))
+    });
+    breaking.dedup();
+    let mut truncated = false;
+    if changes.len() > MAX_SYMBOL_CHANGES {
+        changes.truncate(MAX_SYMBOL_CHANGES);
+        truncated = true;
+    }
+    if breaking.len() > MAX_BREAKING_CHANGES {
+        breaking.truncate(MAX_BREAKING_CHANGES);
+        truncated = true;
+    }
+    (changes, breaking, public_api_changed, truncated)
+}
+
+fn breaking_findings(changes: &[BreakingChange]) -> Vec<PrFinding> {
+    changes
+        .iter()
+        .map(|change| {
+            let rule = match change.kind.as_str() {
+                "removed_symbol" => "removed_public_symbol",
+                "signature_changed" => "public_signature_changed",
+                "visibility_reduced" => "public_visibility_reduced",
+                _ => "public_api_changed",
+            };
+            let evidence = format!(
+                "{} -> {}",
+                change.before.as_deref().unwrap_or("(absent)"),
+                change.after.as_deref().unwrap_or("(absent)")
+            );
+            PrFinding {
+                rule: rule.to_owned(),
+                category: "compatibility".to_owned(),
+                severity: change.severity.clone(),
+                file: change.file.clone(),
+                line: change.line,
+                message: change.message.clone(),
+                evidence: Some(clip(&evidence, MAX_EVIDENCE_BYTES)),
+            }
+        })
+        .collect()
+}
+
+struct ChangeBlock {
+    removed: Vec<(u32, String)>,
+    added: Vec<(u32, String)>,
+}
+
+fn change_blocks(old: &str, new: &str) -> Vec<ChangeBlock> {
+    let mut blocks = Vec::new();
+    let mut removed: Vec<(u32, String)> = Vec::new();
+    let mut added: Vec<(u32, String)> = Vec::new();
+    let diff = TextDiff::from_lines(old, new);
+    for change in diff.iter_all_changes() {
+        let text = change.value().trim_end_matches(['\r', '\n']).to_owned();
+        match change.tag() {
+            ChangeTag::Delete => {
+                let line = change
+                    .old_index()
+                    .map_or(0, |index| u32::try_from(index + 1).unwrap_or(u32::MAX));
+                removed.push((line, text));
+            }
+            ChangeTag::Insert => {
+                let line = change
+                    .new_index()
+                    .map_or(0, |index| u32::try_from(index + 1).unwrap_or(u32::MAX));
+                added.push((line, text));
+            }
+            ChangeTag::Equal => {
+                if !removed.is_empty() || !added.is_empty() {
+                    blocks.push(bounded_block(
+                        std::mem::take(&mut removed),
+                        std::mem::take(&mut added),
+                    ));
+                    if blocks.len() >= MAX_LOGIC_BLOCKS {
+                        return blocks;
+                    }
+                }
+            }
+        }
+    }
+    if !removed.is_empty() || !added.is_empty() {
+        blocks.push(bounded_block(removed, added));
+    }
+    blocks
+}
+
+fn bounded_block(mut removed: Vec<(u32, String)>, mut added: Vec<(u32, String)>) -> ChangeBlock {
+    removed.truncate(MAX_BLOCK_LINES);
+    added.truncate(MAX_BLOCK_LINES);
+    ChangeBlock { removed, added }
+}
+
+fn replace_operator(text: &str, from: &str, to: &str) -> Option<String> {
+    let check_left = from
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+    let check_right = from
+        .chars()
+        .last()
+        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+    let mut search = 0usize;
+    while let Some(relative) = text[search..].find(from) {
+        let start = search + relative;
+        let end = start + from.len();
+        let left_ok = !check_left
+            || text[..start]
+                .chars()
+                .last()
+                .is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_'));
+        let right_ok = !check_right
+            || text[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_'));
+        if left_ok && right_ok {
+            let mut replaced = String::with_capacity(text.len() + to.len());
+            replaced.push_str(&text[..start]);
+            replaced.push_str(to);
+            replaced.push_str(&text[end..]);
+            return Some(replaced);
+        }
+        search = end.max(search + 1);
+        if search >= text.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn operator_inversion(old: &str, new: &str) -> Option<&'static str> {
+    let old_norm = normalize_ws(old);
+    let new_norm = normalize_ws(new);
+    if old_norm == new_norm {
+        return None;
+    }
+    for (from, to, description) in OPERATOR_INVERSIONS {
+        if let Some(replaced) = replace_operator(&old_norm, from, to)
+            && normalize_ws(&replaced) == new_norm
+        {
+            return Some(*description);
+        }
+    }
+    None
+}
+
+fn negation_change(old: &str, new: &str) -> Option<&'static str> {
+    let old_norm = normalize_ws(old);
+    let new_norm = normalize_ws(new);
+    if old_norm == new_norm {
+        return None;
+    }
+    if old_norm.contains(" not ") {
+        let stripped = normalize_ws(&old_norm.replacen(" not ", " ", 1));
+        if stripped == new_norm {
+            return Some("negation operator removed");
+        }
+    }
+    if new_norm.contains(" not ") {
+        let stripped = normalize_ws(&new_norm.replacen(" not ", " ", 1));
+        if stripped == old_norm {
+            return Some("negation operator added");
+        }
+    }
+    if !old_norm.contains("!=") && !new_norm.contains("!=") {
+        let old_bangs = old_norm.matches('!').count();
+        let new_bangs = new_norm.matches('!').count();
+        if old_bangs != new_bangs
+            && normalize_ws(&old_norm.replace('!', "")) == normalize_ws(&new_norm.replace('!', ""))
+        {
+            return Some(if old_bangs > new_bangs {
+                "negation operator removed"
+            } else {
+                "negation operator added"
+            });
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)] // reason: one diff-block pass for logic, security and error checks.
+fn logic_safety_findings(
+    path: &str,
+    base_text: &str,
+    head_text: &str,
+    test_file: bool,
+) -> Vec<PrFinding> {
+    if test_file {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    for block in change_blocks(base_text, head_text) {
+        if findings.len() >= MAX_FINDINGS {
+            break;
+        }
+        let old_joined = block
+            .removed
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let new_joined = block
+            .added
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let old_lower = old_joined.to_ascii_lowercase();
+        let new_lower = new_joined.to_ascii_lowercase();
+        let line_hint = block.added.first().map(|(line, _)| *line);
+        for token in SECURITY_CONTROL_TOKENS {
+            if findings.len() >= MAX_FINDINGS {
+                break;
+            }
+            if old_lower.contains(*token) && !new_lower.contains(*token) {
+                let evidence_line = block
+                    .removed
+                    .iter()
+                    .find(|(_, text)| text.to_ascii_lowercase().contains(*token))
+                    .map_or_else(|| token.to_string(), |(_, text)| text.clone());
+                findings.push(PrFinding {
+                    rule: "security_control_removed".to_owned(),
+                    category: "security".to_owned(),
+                    severity: "high".to_owned(),
+                    file: path.to_owned(),
+                    line: line_hint,
+                    message: format!(
+                        "security control '{token}' present before the change is absent after it"
+                    ),
+                    evidence: Some(clip(&evidence_line, MAX_EVIDENCE_BYTES)),
+                });
+            }
+        }
+        let old_errors = ERROR_HANDLING_RE.find_iter(&old_joined).count();
+        let new_errors = ERROR_HANDLING_RE.find_iter(&new_joined).count();
+        if findings.len() >= MAX_FINDINGS {
+            break;
+        }
+        if old_errors > new_errors {
+            let evidence_line = block
+                .removed
+                .iter()
+                .find(|(_, text)| ERROR_HANDLING_RE.is_match(text.as_str()))
+                .map_or_else(
+                    || format!("{old_errors} error-handling constructs -> {new_errors}"),
+                    |(_, text)| text.clone(),
+                );
+            findings.push(PrFinding {
+                rule: "error_handling_removed".to_owned(),
+                category: "logic".to_owned(),
+                severity: "medium".to_owned(),
+                file: path.to_owned(),
+                line: line_hint,
+                message: format!(
+                    "error handling was removed or reduced ({old_errors} -> {new_errors} constructs)"
+                ),
+                evidence: Some(clip(&evidence_line, MAX_EVIDENCE_BYTES)),
+            });
+        }
+        if block.removed.len() <= 200 && block.added.len() <= 200 {
+            'pairs: for (new_line_no, new_line) in &block.added {
+                if findings.len() >= MAX_FINDINGS {
+                    break 'pairs;
+                }
+                for (_, old_line) in &block.removed {
+                    let old_trim = old_line.trim();
+                    let new_trim = new_line.trim();
+                    if old_trim == new_trim {
+                        continue;
+                    }
+                    if let Some(description) = operator_inversion(old_trim, new_trim) {
+                        findings.push(PrFinding {
+                            rule: "logic_operator_inversion".to_owned(),
+                            category: "logic".to_owned(),
+                            severity: "medium".to_owned(),
+                            file: path.to_owned(),
+                            line: Some(*new_line_no),
+                            message: format!("{description} in a modified line"),
+                            evidence: Some(clip(
+                                &format!("{old_trim} -> {new_trim}"),
+                                MAX_EVIDENCE_BYTES,
+                            )),
+                        });
+                        break;
+                    }
+                    if let Some(description) = negation_change(old_trim, new_trim) {
+                        findings.push(PrFinding {
+                            rule: "logic_condition_negation".to_owned(),
+                            category: "logic".to_owned(),
+                            severity: "medium".to_owned(),
+                            file: path.to_owned(),
+                            line: Some(*new_line_no),
+                            message: format!("{description} in a modified condition"),
+                            evidence: Some(clip(
+                                &format!("{old_trim} -> {new_trim}"),
+                                MAX_EVIDENCE_BYTES,
+                            )),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    findings
+}
+
+fn indent_width(line: &str) -> usize {
+    line.chars()
+        .take_while(|ch| ch.is_whitespace())
+        .map(|ch| if ch == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+fn enclosing_loop_count(head_text: &str, line_no: u32) -> usize {
+    let lines: Vec<&str> = head_text.lines().collect();
+    let index = usize::try_from(line_no.saturating_sub(1)).unwrap_or(usize::MAX);
+    if index >= lines.len() {
+        return 0;
+    }
+    let mut indent_limit = indent_width(lines[index]);
+    let mut count = 0usize;
+    for line in lines[..index].iter().rev() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = indent_width(line);
+        if indent < indent_limit {
+            if LOOP_LINE_RE.is_match(line) {
+                count += 1;
+            }
+            indent_limit = indent;
+        }
+    }
+    count
+}
+
+fn performance_findings(path: &str, lines: &[(u32, &str)], head_text: &str) -> Vec<PrFinding> {
+    let mut findings = Vec::new();
+    for (line_no, raw) in lines {
+        if findings.len() >= MAX_FINDINGS {
+            break;
+        }
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut push = |rule: &str, severity: &str, message: String| {
+            findings.push(PrFinding {
+                rule: rule.to_owned(),
+                category: "performance".to_owned(),
+                severity: severity.to_owned(),
+                file: path.to_owned(),
+                line: Some(*line_no),
+                message,
+                evidence: Some(clip(line, MAX_EVIDENCE_BYTES)),
+            });
+        };
+        if SELECT_STAR_RE.is_match(line) {
+            push(
+                "performance_select_star",
+                "medium",
+                "SELECT * query fetches unnecessary columns".to_owned(),
+            );
+        }
+        if SYNC_HTTP_RE.is_match(line) {
+            push(
+                "performance_sync_http",
+                "medium",
+                "synchronous HTTP request inside application code can block".to_owned(),
+            );
+        }
+        let enclosing_loops = enclosing_loop_count(head_text, *line_no);
+        if LOOP_LINE_RE.is_match(line) {
+            let total = enclosing_loops + 1;
+            if total >= 3 {
+                push(
+                    "performance_nested_loops",
+                    "high",
+                    format!("loop nesting depth {total} causes cubic complexity"),
+                );
+            } else if total == 2 {
+                push(
+                    "performance_nested_loops",
+                    "medium",
+                    "nested loop causes quadratic complexity".to_owned(),
+                );
+            }
+        }
+        if enclosing_loops > 0 && DB_QUERY_RE.is_match(line) {
+            push(
+                "performance_db_query_in_loop",
+                "high",
+                format!(
+                    "database query inside {enclosing_loops} enclosing loop(s) causes an N+1 pattern"
+                ),
+            );
+        }
+        if enclosing_loops > 0 && REGEX_IN_LOOP_RE.is_match(line) {
+            push(
+                "performance_regex_in_loop",
+                "medium",
+                "regular expression compiled or evaluated inside a loop".to_owned(),
+            );
+        }
+    }
+    findings
+}
+
+fn parameter_count(signature: &str) -> Option<usize> {
+    let open = signature.find('(')?;
+    let mut depth = 0usize;
+    let mut angle = 0usize;
+    let mut params = 0usize;
+    let mut current_nonempty = false;
+    for ch in signature[open..].chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+            }
+            ')' => {
+                if depth == 1 {
+                    if current_nonempty {
+                        params += 1;
+                    }
+                    return Some(params);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            ',' if depth == 1 && angle == 0 => {
+                if current_nonempty {
+                    params += 1;
+                    current_nonempty = false;
+                }
+            }
+            '<' if depth >= 1 => {
+                angle += 1;
+                current_nonempty = true;
+            }
+            '>' if depth >= 1 => {
+                angle = angle.saturating_sub(1);
+                current_nonempty = true;
+            }
+            other if depth == 1 && !other.is_whitespace() => {
+                current_nonempty = true;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)] // reason: complexity, length and parameter checks over one outline.
+fn maintainability_findings(
+    path: &str,
+    head_text: &str,
+    changed_lines: &BTreeSet<u32>,
+    file_added: bool,
+) -> Vec<PrFinding> {
+    let mut findings = Vec::new();
+    let touches_changed =
+        |start: u32, end: u32| file_added || changed_lines.range(start..=end).next().is_some();
+    for metric in symbols::function_metrics(path, head_text, 500) {
+        if findings.len() >= MAX_FINDINGS {
+            break;
+        }
+        if !touches_changed(metric.start_line, metric.end_line) {
+            continue;
+        }
+        if metric.complexity >= COMPLEXITY_MEDIUM {
+            let (severity, threshold) = if metric.complexity >= COMPLEXITY_HIGH {
+                ("high", COMPLEXITY_HIGH)
+            } else {
+                ("medium", COMPLEXITY_MEDIUM)
+            };
+            findings.push(PrFinding {
+                rule: "maintainability_high_complexity".to_owned(),
+                category: "maintainability".to_owned(),
+                severity: severity.to_owned(),
+                file: path.to_owned(),
+                line: Some(metric.start_line),
+                message: format!(
+                    "function {} has cyclomatic complexity {} (threshold {threshold})",
+                    metric.name, metric.complexity
+                ),
+                evidence: Some(clip(&metric.name, MAX_EVIDENCE_BYTES)),
+            });
+        }
+        if metric.lines >= FUNCTION_LINES_MEDIUM {
+            let (severity, threshold) = if metric.lines >= FUNCTION_LINES_HIGH {
+                ("medium", FUNCTION_LINES_HIGH)
+            } else {
+                ("low", FUNCTION_LINES_MEDIUM)
+            };
+            findings.push(PrFinding {
+                rule: "maintainability_long_function".to_owned(),
+                category: "maintainability".to_owned(),
+                severity: severity.to_owned(),
+                file: path.to_owned(),
+                line: Some(metric.start_line),
+                message: format!(
+                    "function {} is {} lines long (threshold {threshold})",
+                    metric.name, metric.lines
+                ),
+                evidence: Some(clip(&metric.name, MAX_EVIDENCE_BYTES)),
+            });
+        }
+    }
+    let mut outline = symbols::Outline::default();
+    symbols::parse_file(path, head_text, &mut outline);
+    for symbol in &outline.symbols {
+        if findings.len() >= MAX_FINDINGS {
+            break;
+        }
+        if !matches!(symbol.kind.as_str(), "function" | "method") {
+            continue;
+        }
+        if !touches_changed(symbol.start_line, symbol.end_line) {
+            continue;
+        }
+        if let Some(count) = parameter_count(&symbol.signature)
+            && count > PARAMETERS_LOW
+        {
+            findings.push(PrFinding {
+                rule: "maintainability_long_parameter_list".to_owned(),
+                category: "maintainability".to_owned(),
+                severity: "low".to_owned(),
+                file: path.to_owned(),
+                line: Some(symbol.start_line),
+                message: format!(
+                    "function {} has {count} parameters (threshold {PARAMETERS_LOW})",
+                    symbol.name
+                ),
+                evidence: Some(clip(&symbol.signature, MAX_EVIDENCE_BYTES)),
+            });
+        }
+    }
+    findings
+}
+
+fn analyzer_findings(path: &str, base: &Tree, head: &Tree) -> Vec<PrFinding> {
+    let Some(head_file) = head.get(path) else {
+        return Vec::new();
+    };
+    if head_file.symlink || crate::workspace::is_binary(&head_file.data) {
+        return Vec::new();
+    }
+    let Ok(new_text) = std::str::from_utf8(&head_file.data) else {
+        return Vec::new();
+    };
+    let old_text = base
+        .get(path)
+        .filter(|file| !file.symlink)
+        .and_then(|file| std::str::from_utf8(&file.data).ok())
+        .unwrap_or("");
+    let test_file = is_test_path(path);
+    let added = added_lines(old_text, new_text);
+    let mut findings = logic_safety_findings(path, old_text, new_text, test_file);
+    if !test_file {
+        findings.extend(performance_findings(path, &added, new_text));
+        let changed_lines: BTreeSet<u32> = added.iter().map(|(line, _)| *line).collect();
+        findings.extend(maintainability_findings(
+            path,
+            new_text,
+            &changed_lines,
+            base.get(path).is_none(),
+        ));
+    }
+    findings
+}
+
+fn is_doc_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map_or("", |(_, ext)| ext);
+    matches!(ext, "md" | "mdx" | "rst" | "txt" | "adoc")
+        || (lower.starts_with("docs/") && matches!(ext, "html"))
+}
+
+fn documentation_checks(
+    head: &Tree,
+    files: &ChangedFiles,
+    paths: &[String],
+    symbol_changes: &[SymbolChange],
+) -> (DocumentationSyncSummary, Vec<PrFinding>) {
+    let docs_changed: Vec<String> = paths
+        .iter()
+        .filter(|path| is_doc_path(path))
+        .cloned()
+        .collect();
+    let docs_present_in_repo = head.keys().any(|path| is_doc_path(path));
+    let public_api_changed = symbol_changes.iter().any(|change| {
+        change.public
+            && matches!(
+                change.change.as_str(),
+                "added" | "removed" | "signature_changed" | "visibility_changed"
+            )
+    });
+    let mut stale = Vec::new();
+    let mut findings = Vec::new();
+    for path in files.added.iter().chain(files.modified.iter()) {
+        if !is_doc_path(path) {
+            continue;
+        }
+        let Some(file) = head.get(path) else {
+            continue;
+        };
+        if file.symlink || file.data.len() > MAX_DOC_BYTES {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&file.data) else {
+            continue;
+        };
+        let mut refs_on_file = 0usize;
+        for (index, line) in text.lines().enumerate() {
+            if refs_on_file >= 50 || findings.len() >= MAX_FINDINGS {
+                break;
+            }
+            let line_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            for found in DOC_PATH_RE.find_iter(line) {
+                if refs_on_file >= 50 || findings.len() >= MAX_FINDINGS {
+                    break;
+                }
+                let raw_ref = found.as_str();
+                let prefix = &line[..found.start()];
+                if prefix.contains("://")
+                    || prefix.trim_end().ends_with("www.")
+                    || raw_ref.starts_with('/')
+                    || raw_ref.starts_with("../")
+                {
+                    continue;
+                }
+                let reference = raw_ref.trim_start_matches("./");
+                if !reference.contains('/') {
+                    continue;
+                }
+                if head.contains_key(reference) {
+                    continue;
+                }
+                refs_on_file += 1;
+                stale.push(StaleDocReference {
+                    path: (*path).clone(),
+                    line: Some(line_no),
+                    reference: reference.to_owned(),
+                });
+                findings.push(PrFinding {
+                    rule: "documentation_stale_reference".to_owned(),
+                    category: "context".to_owned(),
+                    severity: "low".to_owned(),
+                    file: (*path).clone(),
+                    line: Some(line_no),
+                    message: format!(
+                        "documentation references {reference}, which is not a file in the head tree"
+                    ),
+                    evidence: Some(clip(reference, MAX_EVIDENCE_BYTES)),
+                });
+            }
+        }
+    }
+    if docs_present_in_repo && public_api_changed && docs_changed.is_empty() {
+        let file = symbol_changes
+            .iter()
+            .find(|change| change.public && change.breaking)
+            .or_else(|| symbol_changes.iter().find(|change| change.public))
+            .map_or_else(String::new, |change| change.file.clone());
+        findings.push(PrFinding {
+            rule: "documentation_drift".to_owned(),
+            category: "context".to_owned(),
+            severity: "low".to_owned(),
+            file,
+            line: None,
+            message: "public API changed but no documentation file was updated".to_owned(),
+            evidence: None,
+        });
+    }
+    (
+        DocumentationSyncSummary {
+            docs_changed,
+            docs_present_in_repo,
+            public_api_changed,
+            stale_references: stale,
+        },
+        findings,
+    )
+}
+
+fn test_coverage(
+    head: &Tree,
+    files: &ChangedFiles,
+    changed_symbols: &[symbols::Symbol],
+) -> (TestCoverageSummary, Vec<(String, String)>) {
+    let mut changed_test_files: Vec<String> = files
+        .added
+        .iter()
+        .chain(files.modified.iter())
+        .chain(files.removed.iter())
+        .filter(|path| is_test_path(path))
+        .cloned()
+        .collect();
+    changed_test_files.sort();
+    changed_test_files.dedup();
+    let mut changed_source_files: Vec<String> = files
+        .added
+        .iter()
+        .chain(files.modified.iter())
+        .chain(files.removed.iter())
+        .filter(|path| !is_test_path(path))
+        .cloned()
+        .collect();
+    changed_source_files.sort();
+    changed_source_files.dedup();
+    let mut test_texts: Vec<(String, &str)> = Vec::new();
+    let mut total_bytes = 0usize;
+    for path in head.keys().filter(|path| is_test_path(path)) {
+        let Some(file) = head.get(path) else {
+            continue;
+        };
+        if file.symlink {
+            continue;
+        }
+        if total_bytes.saturating_add(file.data.len()) > MAX_TEST_CORRELATION_BYTES {
+            break;
+        }
+        let Ok(text) = std::str::from_utf8(&file.data) else {
+            continue;
+        };
+        total_bytes = total_bytes.saturating_add(file.data.len());
+        test_texts.push((path.clone(), text));
+    }
+    let mut with_test: BTreeSet<String> = BTreeSet::new();
+    let mut without_test: BTreeSet<String> = BTreeSet::new();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut checked = 0usize;
+    for symbol in changed_symbols {
+        if is_test_path(&symbol.path) {
+            continue;
+        }
+        if symbol.name.len() < 3 || checked >= MAX_SYMBOL_COVERAGE {
+            continue;
+        }
+        checked += 1;
+        let matched: Vec<&str> = test_texts
+            .iter()
+            .filter(|(_, text)| text.contains(symbol.name.as_str()))
+            .map(|(path, _)| path.as_str())
+            .collect();
+        if matched.is_empty() {
+            without_test.insert(symbol.name.clone());
+        } else {
+            with_test.insert(symbol.name.clone());
+            for test in matched.into_iter().take(20) {
+                if pairs.len() >= MAX_TEST_RECOMMENDATIONS {
+                    break;
+                }
+                pairs.push((test.to_owned(), symbol.name.clone()));
+            }
+        }
+    }
+    (
+        TestCoverageSummary {
+            changed_test_files,
+            changed_source_files,
+            changed_symbols_checked: checked,
+            symbols_with_matching_test: with_test.into_iter().collect(),
+            symbols_without_matching_test: without_test.into_iter().collect(),
+        },
+        pairs,
+    )
+}
+
 /// Build the complete deterministic validation evidence bundle.
 #[must_use]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -596,6 +1843,11 @@ pub fn build_bundle(
     let files = changed_files(base, head);
     let paths = changed_paths(base, head);
     let symbols_changed = changed_symbols(head, &files);
+    let (symbol_changes, breaking_changes, public_api_changed, ast_truncated) =
+        ast_diff(base, head, &files);
+    let (documentation_summary, documentation_findings) =
+        documentation_checks(head, &files, &paths, &symbol_changes);
+    let (test_coverage_summary, coverage_matches) = test_coverage(head, &files, &symbols_changed);
 
     let base_bytes: BTreeMap<String, Vec<u8>> = base
         .iter()
@@ -626,14 +1878,21 @@ pub fn build_bundle(
         if findings.len() >= MAX_FINDINGS {
             break;
         }
-        for finding in scan_file(path, base, head) {
+        let file_findings = scan_file(path, base, head)
+            .into_iter()
+            .chain(analyzer_findings(path, base, head));
+        for finding in file_findings {
             if findings.len() >= MAX_FINDINGS {
                 break;
             }
             findings.push(finding);
         }
     }
-    for finding in context_findings(&files) {
+    for finding in context_findings(&files)
+        .into_iter()
+        .chain(breaking_findings(&breaking_changes))
+        .chain(documentation_findings)
+    {
         if findings.len() >= MAX_FINDINGS {
             break;
         }
@@ -658,7 +1917,28 @@ pub fn build_bundle(
     });
 
     let score = score(&findings);
-    let tests = test_recommendations(head, &files, impact.report.as_ref());
+    let tests = test_recommendations(head, &files, impact.report.as_ref(), &coverage_matches);
+    let breaking_count = breaking_changes.len();
+    let ast_diff_doc = json!({
+        "files_compared": files.added.len() + files.modified.len() + files.removed.len(),
+        "changes_total": symbol_changes.len(),
+        "added_symbols": symbol_changes.iter().filter(|change| change.change == "added").count(),
+        "removed_symbols": symbol_changes.iter().filter(|change| change.change == "removed").count(),
+        "signature_changes": symbol_changes.iter().filter(|change| change.change == "signature_changed").count(),
+        "visibility_changes": symbol_changes.iter().filter(|change| change.change == "visibility_changed").count(),
+        "breaking_changes_total": breaking_count,
+        "changes": symbol_changes,
+        "truncated": ast_truncated
+    });
+    let analyzers_doc = json!({
+        "security": {"method": "deterministic_regex_patterns", "semantic": false},
+        "compatibility": {"method": "symbol_outline_diff", "public_api_changed": public_api_changed, "breaking_changes": breaking_count},
+        "logic_safety": {"method": "diff_block_operator_inversion_security_control_and_error_handling_checks"},
+        "performance": {"method": "added_line_loop_and_query_heuristics"},
+        "maintainability": {"method": "symbols::function_metrics_and_outline_parameter_count", "complexity_medium": COMPLEXITY_MEDIUM, "complexity_high": COMPLEXITY_HIGH, "function_lines_medium": FUNCTION_LINES_MEDIUM, "function_lines_high": FUNCTION_LINES_HIGH, "parameter_threshold": PARAMETERS_LOW},
+        "test_coverage": {"method": "changed_symbol_name_in_test_content"},
+        "documentation": {"method": "changed_doc_reference_and_public_api_drift_checks"}
+    });
 
     let mut bundle = json!({
         "schema": PR_VALIDATION_SCHEMA,
@@ -670,6 +1950,11 @@ pub fn build_bundle(
         "changed_symbols": symbols_changed,
         "diff": diff,
         "impact": impact,
+        "ast_diff": ast_diff_doc,
+        "breaking_changes": breaking_changes,
+        "test_coverage": test_coverage_summary,
+        "documentation_sync": documentation_summary,
+        "analyzers": analyzers_doc,
         "findings": findings,
         "score": score,
         "tests_recommended": tests,
@@ -681,6 +1966,8 @@ pub fn build_bundle(
         "limitations": [
             "deterministic rule-based validation only; no model call was made",
             "semantic review needs an external model and is not performed here",
+            "API breaking-change detection compares bounded first-line symbol outlines; signature changes past the outline line and runtime behaviour changes are not detected",
+            "logic, performance and maintainability heuristics are deterministic line and outline checks, not a semantic proof",
             "absence of findings is not proof that the change is correct or secure"
         ]
     });
@@ -693,6 +1980,8 @@ pub fn build_bundle(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
     use crate::workspace::TreeFile;
 
@@ -809,5 +2098,193 @@ mod tests {
         assert!(names.contains(&"alpha"));
         assert!(names.contains(&"Beta"));
         assert!(!names.contains(&"beta"));
+    }
+
+    #[test]
+    fn ast_diff_reports_public_signature_and_removal_breaks() {
+        let base = tree(&[(
+            "src/lib.rs",
+            "pub fn alpha(a: u32) -> u32 { a }\npub fn keep() -> u32 { 1 }\n",
+        )]);
+        let head = tree(&[(
+            "src/lib.rs",
+            "pub fn alpha(a: u32, b: u32) -> u32 { a + b }\n",
+        )]);
+        let bundle = build_bundle("ws-break", 0, 1, &base, &head);
+        let breaking = bundle["breaking_changes"].as_array().expect("breaking");
+        assert!(
+            breaking
+                .iter()
+                .any(|change| change["symbol"] == "alpha" && change["kind"] == "signature_changed"),
+            "{breaking:?}"
+        );
+        assert!(
+            breaking
+                .iter()
+                .any(|change| change["symbol"] == "keep" && change["kind"] == "removed_symbol"),
+            "{breaking:?}"
+        );
+        assert_eq!(bundle["ast_diff"]["removed_symbols"], 1);
+        assert_eq!(bundle["ast_diff"]["signature_changes"], 1);
+        let rules: Vec<&str> = bundle["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .filter_map(|finding| finding["rule"].as_str())
+            .collect();
+        assert!(rules.contains(&"removed_public_symbol"), "{rules:?}");
+        assert!(rules.contains(&"public_signature_changed"), "{rules:?}");
+    }
+
+    #[test]
+    fn line_diff_detects_inversion_security_removal_and_error_handling_loss() {
+        let base = tree(&[(
+            "src/lib.rs",
+            "pub fn check(user: &User) -> Result<bool, Error> {\n    authenticate(user);\n    if user.age < 0 {\n        return Err(Error::Invalid);\n    }\n    Ok(user.age > 18 && user.active)\n}\n",
+        )]);
+        let head = tree(&[(
+            "src/lib.rs",
+            "pub fn check(user: &User) -> Result<bool, Error> {\n    Ok(user.age > 18 || user.active)\n}\n",
+        )]);
+        let findings = analyzer_findings("src/lib.rs", &base, &head);
+        let rules: Vec<&str> = findings.iter().map(|f| f.rule.as_str()).collect();
+        assert!(rules.contains(&"logic_operator_inversion"), "{rules:?}");
+        assert!(rules.contains(&"security_control_removed"), "{rules:?}");
+        assert!(rules.contains(&"error_handling_removed"), "{rules:?}");
+
+        let neg_base = tree(&[(
+            "src/neg.rs",
+            "pub fn ok(x: bool) -> bool {\n    x && ready()\n}\n",
+        )]);
+        let neg_head = tree(&[(
+            "src/neg.rs",
+            "pub fn ok(x: bool) -> bool {\n    !x && ready()\n}\n",
+        )]);
+        let findings = analyzer_findings("src/neg.rs", &neg_base, &neg_head);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule == "logic_condition_negation"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn context_analyzers_flag_performance_and_maintainability_on_changed_code() {
+        let empty = tree(&[]);
+        let perf_head = tree(&[(
+            "src/perf.rs",
+            "pub fn scan(db: &Db, items: &[Item]) -> Vec<Row> {\n    for item in items {\n        let rows = db.query(\"SELECT * FROM items\");\n        for inner in rows {\n            let more = db.execute(inner);\n            examine(more);\n        }\n    }\n    for other in items {\n        if re.search(pattern, other) {}\n    }\n}\n",
+        )]);
+        let findings = analyzer_findings("src/perf.rs", &empty, &perf_head);
+        let rules: Vec<&str> = findings.iter().map(|f| f.rule.as_str()).collect();
+        assert!(rules.contains(&"performance_select_star"), "{rules:?}");
+        assert!(rules.contains(&"performance_db_query_in_loop"), "{rules:?}");
+        assert!(rules.contains(&"performance_nested_loops"), "{rules:?}");
+        assert!(rules.contains(&"performance_regex_in_loop"), "{rules:?}");
+
+        let mut source = String::from(
+            "pub fn busy(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32) -> u32 {\n    let mut total = a;\n",
+        );
+        for index in 0..20 {
+            writeln!(
+                source,
+                "    if total == {index} {{\n        total += {index};\n    }}"
+            )
+            .expect("write");
+        }
+        for index in 0..70 {
+            writeln!(source, "    let _ = {index};").expect("write");
+        }
+        source.push_str("    total\n}\n");
+        let complex_head = tree(&[("src/complex.rs", source.as_str())]);
+        let findings = analyzer_findings("src/complex.rs", &empty, &complex_head);
+        let rules: Vec<&str> = findings.iter().map(|f| f.rule.as_str()).collect();
+        assert!(
+            rules.contains(&"maintainability_high_complexity"),
+            "{rules:?}"
+        );
+        assert!(
+            rules.contains(&"maintainability_long_function"),
+            "{rules:?}"
+        );
+        assert!(
+            rules.contains(&"maintainability_long_parameter_list"),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn documentation_and_test_coverage_checks_are_grounded() {
+        let base = tree(&[("src/lib.rs", "pub fn one() -> u32 { 1 }\n")]);
+        let head = tree(&[
+            ("src/lib.rs", "pub fn one() -> u32 { 1 }\n"),
+            (
+                "docs/guide.md",
+                "See `src/lib.rs` and `src/missing.rs` for details.\n",
+            ),
+        ]);
+        let bundle = build_bundle("ws-docs", 0, 1, &base, &head);
+        let sync = &bundle["documentation_sync"];
+        assert_eq!(sync["docs_present_in_repo"], true);
+        let stale = sync["stale_references"].as_array().expect("stale");
+        assert_eq!(stale.len(), 1, "{stale:?}");
+        assert_eq!(stale[0]["reference"], "src/missing.rs");
+        assert!(
+            bundle["findings"]
+                .as_array()
+                .expect("findings")
+                .iter()
+                .any(|finding| finding["rule"] == "documentation_stale_reference")
+        );
+
+        // Documentation drift: public API removed while docs exist and stay unchanged.
+        let drift_base = tree(&[
+            ("src/lib.rs", "pub fn legacy() -> u32 { 1 }\n"),
+            ("docs/README.md", "# Service\n"),
+        ]);
+        let drift_head = tree(&[("src/lib.rs", ""), ("docs/README.md", "# Service\n")]);
+        let bundle = build_bundle("ws-drift", 0, 1, &drift_base, &drift_head);
+        assert_eq!(bundle["documentation_sync"]["public_api_changed"], true);
+        assert!(
+            bundle["findings"]
+                .as_array()
+                .expect("findings")
+                .iter()
+                .any(|finding| finding["rule"] == "documentation_drift")
+        );
+
+        // Test coverage correlation names changed symbols present in test file content.
+        let cov_base = tree(&[
+            ("src/lib.rs", "pub fn compute(x: u32) -> u32 { x + 1 }\n"),
+            (
+                "tests/test_lib.rs",
+                "#[test]\nfn test_compute() { assert_eq!(compute(1), 2); }\n",
+            ),
+        ]);
+        let cov_head = tree(&[
+            ("src/lib.rs", "pub fn compute(x: u32) -> u32 { x + 2 }\n"),
+            (
+                "tests/test_lib.rs",
+                "#[test]\nfn test_compute() { assert_eq!(compute(1), 2); }\n",
+            ),
+        ]);
+        let bundle = build_bundle("ws-cov", 0, 1, &cov_base, &cov_head);
+        assert_eq!(
+            bundle["test_coverage"]["symbols_with_matching_test"],
+            json!(["compute"])
+        );
+        assert!(
+            bundle["tests_recommended"]
+                .as_array()
+                .expect("recommended")
+                .iter()
+                .any(|entry| {
+                    entry["path"] == "tests/test_lib.rs"
+                        && entry["reason"].as_str().is_some_and(|reason| {
+                            reason.contains("references changed symbol compute")
+                        })
+                })
+        );
     }
 }
