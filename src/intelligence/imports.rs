@@ -1113,9 +1113,7 @@ impl<'a> Resolver<'a> {
             if child_hit {
                 (self_dir, parts.clone())
             } else {
-                let Some(crate_root) = self.rust_crates.get(head) else {
-                    return None;
-                };
+                let crate_root = self.rust_crates.get(head)?;
                 (crate_root.clone(), parts[1..].to_vec())
             }
         };

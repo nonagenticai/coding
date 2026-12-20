@@ -50,6 +50,10 @@ const FUNCTION_LINES_MEDIUM: u32 = 100;
 const PARAMETERS_LOW: usize = 6;
 /// Most changed symbols correlated against test file content.
 const MAX_SYMBOL_COVERAGE: usize = 200;
+/// Most diff blocks one file's logic-safety pass examines.
+const MAX_LOGIC_BLOCKS: usize = 200;
+/// Most removed/added lines kept per diff block for logic-safety checks.
+const MAX_BLOCK_LINES: usize = 200;
 
 /// One changed-file summary.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1126,18 +1130,27 @@ fn change_blocks(old: &str, new: &str) -> Vec<ChangeBlock> {
             }
             ChangeTag::Equal => {
                 if !removed.is_empty() || !added.is_empty() {
-                    blocks.push(ChangeBlock {
-                        removed: std::mem::take(&mut removed),
-                        added: std::mem::take(&mut added),
-                    });
+                    blocks.push(bounded_block(
+                        std::mem::take(&mut removed),
+                        std::mem::take(&mut added),
+                    ));
+                    if blocks.len() >= MAX_LOGIC_BLOCKS {
+                        return blocks;
+                    }
                 }
             }
         }
     }
     if !removed.is_empty() || !added.is_empty() {
-        blocks.push(ChangeBlock { removed, added });
+        blocks.push(bounded_block(removed, added));
     }
     blocks
+}
+
+fn bounded_block(mut removed: Vec<(u32, String)>, mut added: Vec<(u32, String)>) -> ChangeBlock {
+    removed.truncate(MAX_BLOCK_LINES);
+    added.truncate(MAX_BLOCK_LINES);
+    ChangeBlock { removed, added }
 }
 
 fn replace_operator(text: &str, from: &str, to: &str) -> Option<String> {
@@ -1259,6 +1272,9 @@ fn logic_safety_findings(
         let new_lower = new_joined.to_ascii_lowercase();
         let line_hint = block.added.first().map(|(line, _)| *line);
         for token in SECURITY_CONTROL_TOKENS {
+            if findings.len() >= MAX_FINDINGS {
+                break;
+            }
             if old_lower.contains(*token) && !new_lower.contains(*token) {
                 let evidence_line = block
                     .removed
@@ -1280,6 +1296,9 @@ fn logic_safety_findings(
         }
         let old_errors = ERROR_HANDLING_RE.find_iter(&old_joined).count();
         let new_errors = ERROR_HANDLING_RE.find_iter(&new_joined).count();
+        if findings.len() >= MAX_FINDINGS {
+            break;
+        }
         if old_errors > new_errors {
             let evidence_line = block
                 .removed
@@ -1302,7 +1321,10 @@ fn logic_safety_findings(
             });
         }
         if block.removed.len() <= 200 && block.added.len() <= 200 {
-            for (new_line_no, new_line) in &block.added {
+            'pairs: for (new_line_no, new_line) in &block.added {
+                if findings.len() >= MAX_FINDINGS {
+                    break 'pairs;
+                }
                 for (_, old_line) in &block.removed {
                     let old_trim = old_line.trim();
                     let new_trim = new_line.trim();
@@ -1550,6 +1572,9 @@ fn maintainability_findings(
     let mut outline = symbols::Outline::default();
     symbols::parse_file(path, head_text, &mut outline);
     for symbol in &outline.symbols {
+        if findings.len() >= MAX_FINDINGS {
+            break;
+        }
         if !matches!(symbol.kind.as_str(), "function" | "method") {
             continue;
         }

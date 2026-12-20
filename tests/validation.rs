@@ -259,6 +259,7 @@ fn architecture_rules_over_graph_and_config_are_reported_per_rule() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // reason: one multi-language resolution table across five families.
 fn multilanguage_import_resolution_drives_rule_verdicts() {
     // JS/TS: tsconfig `paths` alias and a workspace package both resolve to internal files.
     let js_tree = tree_of(&[
