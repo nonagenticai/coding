@@ -127,10 +127,15 @@ cancellation within one 200 ms cancel poll.
   deterministic line-based bug-hunter detectors and `recheck` against a baseline job's
   fingerprints; `input.hunt` closed spec), `closure_audit` (worker-side; `snapshot` captures
   closed issues/closed PRs and marker-bearing added lines from an allowlisted repository as
-  `coding.closures/1` (bounded comments per item; PR-body closing links only; snapshot size
-  capped, excess flagged `truncated`); `audit` is pure over a source tree plus that snapshot and returns
-  `coding.closure_audit/1` findings with stable fingerprints; `recheck` compares against a
-  baseline; no LLM and no Pod), and `contract` (in-Pod pure-Rust contract scanner,
+  `coding.closures/1` — complete bodies up to 100k chars, comments for completed issues, closing
+  links from PR title/body keywords plus GitHub's `closedByPullRequestsReferences`, pull files
+  only for merged PRs closing a completed issue; named `truncated_sections` flag every cut;
+  `audit` is pure over a source tree plus that snapshot, accepts an inline snapshot or a
+  completed snapshot job via `snapshot_job_id`, and returns rule-set `v2`
+  `coding.closure_audit/1` findings (including `closure.unfilled_dod`) with stable fingerprints
+  and `confirmed`/`tracked_debt`/`unverified` classifications; a git source fetches the path
+  listing plus only the contents the rules read, so a large repository is never downloaded
+  whole; `recheck` compares against a baseline; no LLM and no Pod), and `contract` (in-Pod pure-Rust contract scanner,
   `input.contract {mode: check|dead_surface|flow|graphql, paths?}` (paths ≤ 100 safe relative
   paths), output schema `coding.contracts/1`). A single-source `contract` job carries the typed
   report in `result.contracts` (bounded 32 KiB); violations and warnings also become check

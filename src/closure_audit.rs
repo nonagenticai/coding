@@ -6,8 +6,9 @@
 //!
 //! Rules are lexical and structural, never a judgement about intent. A rule reports the
 //! evidence it found and classifies it as `confirmed`, `tracked_debt` (an open issue is named)
-//! or `not_substantiated` is never emitted. Findings carry content fingerprints so `recheck`
-//! can compare against a completed baseline audit.
+//! or `unverified` (the snapshot or tree was truncated, so an absence claim cannot be
+//! confirmed); `not_substantiated` is never emitted. Findings carry content fingerprints so
+//! `recheck` can compare against a completed baseline audit.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,8 +31,10 @@ use crate::workspace::{Tree, sha256_hex};
 pub const CLOSURE_AUDIT_SCHEMA: &str = "coding.closure_audit/1";
 /// Schema identifier of the immutable snapshot the audit reads.
 pub const CLOSURE_SNAPSHOT_SCHEMA: &str = "coding.closures/1";
+/// Schema identifier of a `closure_audit` snapshot job's result, which an audit can reference.
+pub const CLOSURE_SNAPSHOT_EXPORT_SCHEMA: &str = "coding.closures.export/1";
 /// Stable rule-set version, included in every result so a rule change is visible.
-pub const RULE_SET: &str = "v1";
+pub const RULE_SET: &str = "v2";
 /// Largest inline snapshot accepted. The snapshot is bounded facts, not full diffs.
 pub const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 /// The most findings one audit result lists.
@@ -50,6 +53,9 @@ pub struct ClosureAuditSpec {
     /// Completed baseline audit job id for `recheck` mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_job_id: Option<String>,
+    /// Completed snapshot job id for `audit`/`recheck` modes; mutually exclusive with `snapshot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_job_id: Option<String>,
     /// Allowlisted `owner/name` repository for `snapshot` mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
@@ -85,6 +91,10 @@ pub struct ClosureSnapshot {
     pub open_issues: Vec<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
+    /// Sections cut by a capture cap (`issues`, `pulls`, `open_issues`, `comments`, `files`,
+    /// `links`). An empty list with `truncated=true` is treated conservatively as all sections.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated_sections: Vec<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -151,7 +161,7 @@ pub struct Finding {
     /// `info`, `low`, `medium`, `high` or `critical`.
     pub severity: String,
     pub category: String,
-    /// `confirmed` or `tracked_debt`.
+    /// `confirmed`, `tracked_debt` or `unverified`.
     pub classification: String,
     pub message: String,
     /// `issue#<n>` or `pr#<n>`.
@@ -218,6 +228,8 @@ pub struct ClosureAuditScan {
     pub files_scanned: u64,
     pub items_checked: u64,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub source_truncated: bool,
     pub digest: String,
 }
 
@@ -239,6 +251,8 @@ pub struct ClosureAuditResult {
     pub files_scanned: u64,
     pub items_checked: u64,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub source_truncated: bool,
     pub digest: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recheck: Option<RecheckReport>,
@@ -254,6 +268,11 @@ pub fn validate_spec(spec: &ClosureAuditSpec) -> Result<(), String> {
     if !matches!(mode, "audit" | "snapshot" | "recheck") {
         return Err("input.closure_audit.mode must be audit, snapshot or recheck".to_owned());
     }
+    if let Some(snapshot_id) = &spec.snapshot_job_id
+        && snapshot_id.trim().is_empty()
+    {
+        return Err("input.closure_audit.snapshot_job_id must not be empty".to_owned());
+    }
     match mode {
         "snapshot" => {
             if spec.repo.as_deref().unwrap_or("").is_empty() {
@@ -264,6 +283,15 @@ pub fn validate_spec(spec: &ClosureAuditSpec) -> Result<(), String> {
                     "input.closure_audit.baseline_job_id is only valid for mode recheck".to_owned(),
                 );
             }
+            if spec.snapshot_job_id.is_some() {
+                return Err(
+                    "input.closure_audit.snapshot_job_id is only valid for modes audit and recheck"
+                        .to_owned(),
+                );
+            }
+            if spec.snapshot.is_some() {
+                return Err("input.closure_audit.snapshot is not used by mode snapshot".to_owned());
+            }
         }
         "recheck" => {
             if spec.baseline_job_id.as_deref().unwrap_or("").is_empty() {
@@ -271,6 +299,7 @@ pub fn validate_spec(spec: &ClosureAuditSpec) -> Result<(), String> {
                     "input.closure_audit.baseline_job_id is required for mode recheck".to_owned(),
                 );
             }
+            reject_snapshot_only_fields(spec)?;
         }
         _ => {
             if spec.baseline_job_id.is_some() {
@@ -278,7 +307,13 @@ pub fn validate_spec(spec: &ClosureAuditSpec) -> Result<(), String> {
                     "input.closure_audit.baseline_job_id is only valid for mode recheck".to_owned(),
                 );
             }
+            reject_snapshot_only_fields(spec)?;
         }
+    }
+    if spec.snapshot.is_some() && spec.snapshot_job_id.is_some() {
+        return Err(
+            "input.closure_audit.snapshot and snapshot_job_id are mutually exclusive".to_owned(),
+        );
     }
     if let Some(limit) = spec.max_issues
         && !(1..=5000).contains(&limit)
@@ -292,6 +327,22 @@ pub fn validate_spec(spec: &ClosureAuditSpec) -> Result<(), String> {
     }
     if let Some(snapshot) = &spec.snapshot {
         validate_snapshot(snapshot)?;
+    }
+    Ok(())
+}
+
+fn reject_snapshot_only_fields(spec: &ClosureAuditSpec) -> Result<(), String> {
+    if spec.repo.is_some() {
+        return Err("input.closure_audit.repo is only valid for mode snapshot".to_owned());
+    }
+    if spec.max_issues.is_some() {
+        return Err("input.closure_audit.max_issues is only valid for mode snapshot".to_owned());
+    }
+    if spec.max_pulls.is_some() {
+        return Err("input.closure_audit.max_pulls is only valid for mode snapshot".to_owned());
+    }
+    if spec.as_of.is_some() {
+        return Err("input.closure_audit.as_of is only valid for mode snapshot".to_owned());
     }
     Ok(())
 }
@@ -334,10 +385,22 @@ fn canonicalize(snapshot: &mut ClosureSnapshot) {
     }
     snapshot.open_issues.sort_unstable();
     snapshot.open_issues.dedup();
+    snapshot.truncated_sections.sort();
+    snapshot.truncated_sections.dedup();
     for issue in &mut snapshot.issues {
         issue.closing_prs.sort_unstable();
         issue.closing_prs.dedup();
     }
+}
+
+/// Whether the snapshot section is known incomplete: named in `truncated_sections`, or the
+/// legacy `truncated=true` without any section names (conservative for older snapshots).
+fn section_truncated(snapshot: &ClosureSnapshot, section: &str) -> bool {
+    snapshot
+        .truncated_sections
+        .iter()
+        .any(|name| name == section)
+        || (snapshot.truncated && snapshot.truncated_sections.is_empty())
 }
 
 static STUB_MARKER: LazyLock<Regex> = LazyLock::new(|| {
@@ -360,15 +423,17 @@ pub(crate) fn is_rule_relevant_added_line(line: &str) -> bool {
     STUB_MARKER.is_match(line) || GATE_BYPASS.is_match(line)
 }
 
+/// Explicit deferral phrases. A heading or an `Out of scope` section is not a deferral, and
+/// bare "partially"/"remaining work" occurrences were mostly descriptions of finished work.
 const DEFERRAL_TERMS: &[&str] = &[
     "deferred",
-    "out of scope",
+    "defer to",
+    "deferring",
     "follow-up",
-    "follow up",
     "phase 2",
-    "not implemented",
-    "partially",
-    "remaining work",
+    "future work",
+    "not implemented yet",
+    "not yet implemented",
 ];
 
 /// Run the fixed closure rules over one tree and one snapshot.
@@ -376,8 +441,21 @@ const DEFERRAL_TERMS: &[&str] = &[
 /// # Errors
 ///
 /// A snapshot or tree problem that makes the audit undefined.
-#[allow(clippy::too_many_lines)]
 pub fn scan_tree(tree: &Tree, snapshot: &ClosureSnapshot) -> Result<ClosureAuditScan, String> {
+    scan_tree_with(tree, snapshot, false)
+}
+
+/// [`scan_tree`] with the source-tree completeness reported by the materialiser.
+///
+/// # Errors
+///
+/// The same errors as [`scan_tree`].
+#[allow(clippy::too_many_lines)]
+pub fn scan_tree_with(
+    tree: &Tree,
+    snapshot: &ClosureSnapshot,
+    source_truncated: bool,
+) -> Result<ClosureAuditScan, String> {
     let mut snapshot = snapshot.clone();
     canonicalize(&mut snapshot);
     validate_snapshot(&snapshot)?;
@@ -388,6 +466,11 @@ pub fn scan_tree(tree: &Tree, snapshot: &ClosureSnapshot) -> Result<ClosureAudit
         .iter()
         .map(|pull| (pull.number, pull))
         .collect();
+    let open_truncated = section_truncated(&snapshot, "open_issues");
+    let pulls_truncated = section_truncated(&snapshot, "pulls");
+    let links_truncated = section_truncated(&snapshot, "links");
+    let tree_incomplete = source_truncated || section_truncated(&snapshot, "files");
+    let template_lines = template_checklist_lines(tree);
     let mut findings = Vec::new();
 
     for issue in &snapshot.issues {
@@ -397,66 +480,101 @@ pub fn scan_tree(tree: &Tree, snapshot: &ClosureSnapshot) -> Result<ClosureAudit
             continue;
         }
         let closed_ref = format!("issue#{}", issue.number);
-        let mut closing: Vec<&ClosedPull> = issue
-            .closing_prs
-            .iter()
-            .filter_map(|number| pulls.get(number).copied())
-            .collect();
-        for pull in &snapshot.pulls {
-            if pull.closing_issues.contains(&issue.number)
-                && !closing.iter().any(|p| p.number == pull.number)
+        let mut closing: Vec<&ClosedPull> = Vec::new();
+        let mut known_numbers: BTreeSet<u64> = BTreeSet::new();
+        for number in &issue.closing_prs {
+            if let Some(pull) = pulls.get(number)
+                && known_numbers.insert(*number)
             {
+                closing.push(*pull);
+            }
+        }
+        for pull in &snapshot.pulls {
+            if pull.closing_issues.contains(&issue.number) && known_numbers.insert(pull.number) {
                 closing.push(pull);
             }
         }
+        let unknown_closing: Vec<u64> = issue
+            .closing_prs
+            .iter()
+            .copied()
+            .filter(|number| !pulls.contains_key(number))
+            .collect();
         let merged: Vec<&ClosedPull> = closing.iter().copied().filter(|pull| pull.merged).collect();
         if merged.is_empty() {
-            let evidence = if closing.is_empty() {
-                "no linked pull request in the closure snapshot".to_owned()
-            } else {
-                format!(
+            let unverified = !unknown_closing.is_empty() || pulls_truncated || links_truncated;
+            let mut parts: Vec<String> = Vec::new();
+            if closing.is_empty() && unknown_closing.is_empty() {
+                parts.push("no linked pull request in the closure snapshot".to_owned());
+            }
+            if !closing.is_empty() {
+                parts.push(format!(
                     "linked PR(s) {} not merged",
                     closing
                         .iter()
                         .map(|pull| format!("#{}", pull.number))
                         .collect::<Vec<_>>()
                         .join(", ")
-                )
-            };
-            let rule_id = if closing.is_empty() {
+                ));
+            }
+            if !unknown_closing.is_empty() {
+                parts.push(format!(
+                    "linked PR(s) {} absent from the snapshot pulls",
+                    unknown_closing
+                        .iter()
+                        .map(|number| format!("#{number}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if unverified {
+                parts.push("capture truncated, so closure cannot be confirmed".to_owned());
+            }
+            let rule_id = if closing.is_empty() && unknown_closing.is_empty() {
                 "closure.no_merged_pr"
             } else {
                 "closure.unmerged_pr"
             };
             findings.push(make_finding(
                 rule_id,
-                "high",
+                if unverified { "low" } else { "high" },
                 "closure",
-                "confirmed",
+                if unverified {
+                    "unverified"
+                } else {
+                    "confirmed"
+                },
                 &closed_ref,
                 String::new(),
                 0,
                 None,
-                closing.first().map(|pull| pull.number),
+                closing
+                    .first()
+                    .map(|pull| pull.number)
+                    .or_else(|| unknown_closing.first().copied()),
                 "Completed issue has no merged closing pull request.",
-                evidence,
+                parts.join("; "),
             ));
         }
 
         let issue_text = joined_text(issue);
         let tracker = referenced_open_issue(&issue_text, &open);
-        let classification = if tracker.is_some() {
+        let tracker_class = if tracker.is_some() {
             "tracked_debt"
+        } else if open_truncated {
+            "unverified"
         } else {
             "confirmed"
         };
 
-        for (line, claim) in unchecked_dod_lines(&issue.body) {
+        let dod = dod_lines(&issue.body);
+        let table = parse_dod_table(&dod);
+        for (line, claim) in unchecked_boxes(&dod, &template_lines, &table) {
             findings.push(make_finding(
                 "closure.unchecked_dod",
                 "medium",
                 "completeness",
-                classification,
+                tracker_class,
                 &closed_ref,
                 String::new(),
                 line,
@@ -464,6 +582,21 @@ pub fn scan_tree(tree: &Tree, snapshot: &ClosureSnapshot) -> Result<ClosureAudit
                 None,
                 "Definition of Done contains an unchecked task box.",
                 claim,
+            ));
+        }
+        for (line, row) in &table.unfilled {
+            findings.push(make_finding(
+                "closure.unfilled_dod",
+                "medium",
+                "completeness",
+                tracker_class,
+                &closed_ref,
+                String::new(),
+                *line,
+                None,
+                None,
+                "Definition of Done evidence cell is empty or a placeholder.",
+                row.clone(),
             ));
         }
 
@@ -474,7 +607,7 @@ pub fn scan_tree(tree: &Tree, snapshot: &ClosureSnapshot) -> Result<ClosureAudit
                 "closure.detached_deferral",
                 "medium",
                 "completeness",
-                classification,
+                tracker_class,
                 &closed_ref,
                 String::new(),
                 0,
@@ -489,6 +622,11 @@ pub fn scan_tree(tree: &Tree, snapshot: &ClosureSnapshot) -> Result<ClosureAudit
 
         for path in promised_paths(&issue.body) {
             if !tree.contains_key(&path) {
+                let classification = if tree_incomplete {
+                    "unverified"
+                } else {
+                    tracker_class
+                };
                 findings.push(make_finding(
                     "claim.missing_path",
                     "low",
@@ -597,6 +735,7 @@ pub fn scan_tree(tree: &Tree, snapshot: &ClosureSnapshot) -> Result<ClosureAudit
         files_scanned,
         items_checked,
         truncated,
+        source_truncated,
         digest,
     })
 }
@@ -665,7 +804,8 @@ fn joined_text(issue: &ClosedIssue) -> String {
     text
 }
 
-fn unchecked_dod_lines(body: &str) -> Vec<(u32, String)> {
+/// Lines under a Definition of Done / acceptance heading, with their 1-based body line number.
+fn dod_lines(body: &str) -> Vec<(u32, String)> {
     let mut out = Vec::new();
     let mut in_dod = false;
     let mut heading_level = 0usize;
@@ -686,27 +826,281 @@ fn unchecked_dod_lines(body: &str) -> Vec<(u32, String)> {
             }
             continue;
         }
-        if in_dod && (trimmed.starts_with("- [ ]") || trimmed.starts_with("* [ ]")) {
+        if in_dod {
             out.push((
                 u32::try_from(index + 1).unwrap_or(u32::MAX),
-                trimmed.chars().take(512).collect(),
+                trimmed.to_owned(),
             ));
         }
     }
     out
 }
 
+/// A DoD evidence table: the unfilled `@verify` rows and how many rows carry evidence.
+#[derive(Debug, Default)]
+struct DodTable {
+    has_evidence_table: bool,
+    filled_rows: usize,
+    unfilled: Vec<(u32, String)>,
+}
+
+fn split_cells(line: &str) -> Vec<&str> {
+    line.trim()
+        .trim_matches('|')
+        .split('|')
+        .map(str::trim)
+        .collect()
+}
+
+fn is_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('|') {
+        return false;
+    }
+    let cells = split_cells(trimmed);
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            !cell.is_empty() && cell.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')
+        })
+}
+
+fn is_placeholder_evidence(cell: &str) -> bool {
+    let cleaned = cell
+        .trim()
+        .trim_matches(|ch| matches!(ch, '`' | '*' | '_'))
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        cleaned.as_str(),
+        "" | "-" | "—" | "–" | "?" | "pending" | "todo" | "to do" | "tbd" | "tba" | "n/a"
+    )
+}
+
+fn parse_dod_table(lines: &[(u32, String)]) -> DodTable {
+    let mut table = DodTable::default();
+    let mut index = 0usize;
+    while index < lines.len() {
+        let (_, line) = &lines[index];
+        if line.starts_with('|')
+            && index + 1 < lines.len()
+            && is_table_separator(&lines[index + 1].1)
+        {
+            let cells = split_cells(line);
+            if let Some(column) = cells
+                .iter()
+                .position(|cell| cell.to_ascii_lowercase().contains("evidence"))
+            {
+                table.has_evidence_table = true;
+                let mut row = index + 2;
+                while row < lines.len() && lines[row].1.starts_with('|') {
+                    let (line_number, row_text) = &lines[row];
+                    if row_text.contains("@verify") {
+                        let row_cells = split_cells(row_text);
+                        let cell = row_cells.get(column).copied().unwrap_or("");
+                        if is_placeholder_evidence(cell) {
+                            table.unfilled.push((*line_number, row_text.clone()));
+                        } else {
+                            table.filled_rows += 1;
+                        }
+                    }
+                    row += 1;
+                }
+                index = row;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    table
+}
+
+/// Normalized text used to compare checklist lines with the repository's issue template.
+fn normalize_text(text: &str) -> String {
+    let stripped: String = text
+        .chars()
+        .filter(|ch| !matches!(ch, '`' | '*'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn token_set(text: &str) -> BTreeSet<String> {
+    const STOP: &[&str] = &[
+        "the", "a", "an", "and", "or", "to", "of", "in", "is", "it", "at", "for", "with", "by",
+        "on", "that", "this", "be", "as", "are", "not", "no", "when", "where", "all", "its",
+        "their", "if", "pr", "one", "new", "still", "any",
+    ];
+    text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .filter(|word| !word.is_empty() && !STOP.contains(word))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let intersection = a.intersection(b).count();
+    let union = a.union(b).count();
+    #[allow(clippy::cast_precision_loss)]
+    {
+        intersection as f64 / union as f64
+    }
+}
+
+/// Checklist lines declared by the repository's issue templates (`.github/ISSUE_TEMPLATE/**`).
+fn template_checklist_lines(tree: &Tree) -> Vec<String> {
+    let mut lines: BTreeSet<String> = BTreeSet::new();
+    for (path, entry) in tree {
+        if !path.starts_with(".github/ISSUE_TEMPLATE/") || entry.symlink {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&entry.data) else {
+            continue;
+        };
+        let mut current: Option<String> = None;
+        for raw in text.lines() {
+            let trimmed = raw.trim();
+            if trimmed.starts_with("- [ ]") || trimmed.starts_with("* [ ]") {
+                if let Some(previous) = current.take() {
+                    lines.insert(previous);
+                }
+                current = Some(trimmed.to_owned());
+            } else if let Some(previous) = current.as_mut() {
+                let continuation = !trimmed.is_empty()
+                    && !trimmed.starts_with('#')
+                    && !trimmed.starts_with("- ")
+                    && !trimmed.starts_with("* ")
+                    && !trimmed.starts_with('|')
+                    && !trimmed.starts_with("```")
+                    && !trimmed.starts_with("~~~");
+                if continuation {
+                    previous.push(' ');
+                    previous.push_str(trimmed);
+                } else if let Some(done) = current.take() {
+                    lines.insert(done);
+                }
+            }
+        }
+        if let Some(previous) = current.take() {
+            lines.insert(previous);
+        }
+    }
+    lines
+        .into_iter()
+        .map(|line| normalize_text(&line))
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// Unchecked DoD boxes that are not template scaffolding.
+fn unchecked_boxes(
+    lines: &[(u32, String)],
+    templates: &[String],
+    table: &DodTable,
+) -> Vec<(u32, String)> {
+    let mut unchecked: Vec<(u32, String)> = Vec::new();
+    let mut checked = 0usize;
+    for (line_number, line) in lines {
+        if line.starts_with("- [ ]") || line.starts_with("* [ ]") {
+            unchecked.push((*line_number, line.clone()));
+        } else if line.starts_with("- [x]")
+            || line.starts_with("- [X]")
+            || line.starts_with("* [x]")
+            || line.starts_with("* [X]")
+        {
+            checked += 1;
+        }
+    }
+    // A filled per-scenario evidence table with no ticked box means the checklist is the
+    // template's static reminder list, not the completion record.
+    let scaffold = table.has_evidence_table && table.filled_rows > 0 && checked == 0;
+    if scaffold {
+        return Vec::new();
+    }
+    let template_sets: Vec<BTreeSet<String>> =
+        templates.iter().map(|text| token_set(text)).collect();
+    unchecked
+        .into_iter()
+        .filter(|(_, line)| {
+            let normalized = normalize_text(line);
+            if templates.iter().any(|template| template == &normalized) {
+                return false;
+            }
+            let set = token_set(&normalized);
+            !template_sets
+                .iter()
+                .any(|template| jaccard(&set, template) >= 0.3)
+        })
+        .map(|(line_number, line)| (line_number, line.chars().take(512).collect()))
+        .collect()
+}
+
+fn is_out_of_scope_title(title: &str) -> bool {
+    matches!(
+        title,
+        "out of scope"
+            | "out-of-scope"
+            | "non-goals"
+            | "non goals"
+            | "not in scope"
+            | "excluded"
+            | "exclusions"
+    )
+}
+
+/// The text a deferral may be claimed in: fenced code blocks, headings and explicitly
+/// out-of-scope sections are excluded, because declaring something out of scope is not
+/// deferring promised work.
+fn deferral_corpus(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_fence = false;
+    let mut skip_level: Option<usize> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            let level = trimmed.chars().take_while(|ch| *ch == '#').count();
+            if let Some(skip) = skip_level {
+                if level <= skip {
+                    skip_level = None;
+                } else {
+                    continue;
+                }
+            }
+            let title = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+            if is_out_of_scope_title(&title) {
+                skip_level = Some(level);
+            }
+            continue;
+        }
+        if skip_level.is_some() {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 fn first_deferral(text: &str) -> Option<(&'static str, String)> {
-    let lower = text.to_ascii_lowercase();
+    let corpus = deferral_corpus(text);
+    let lower = corpus.to_ascii_lowercase();
     for term in DEFERRAL_TERMS {
         let Some(position) = lower.find(term) else {
             continue;
         };
-        let start = text[..position]
+        let start = corpus[..position]
             .char_indices()
             .next_back()
             .map_or(0, |(index, _)| index);
-        let quote: String = text[start..].chars().take(240).collect();
+        let quote: String = corpus[start..].chars().take(240).collect();
         return Some((term, quote.chars().take(512).collect()));
     }
     None
@@ -904,18 +1298,22 @@ pub async fn execute(
             .map_err(|error| invalid_spec(format!("snapshot digest failed: {error}")))?;
         return Ok(serde_json::json!({
             "status": "succeeded",
-            "schema": "coding.closures.export/1",
+            "schema": CLOSURE_SNAPSHOT_EXPORT_SCHEMA,
             "snapshot_digest": snapshot_digest,
             "snapshot": snapshot,
         }));
     }
-    let snapshot = spec.snapshot.clone().unwrap_or_default();
+    let snapshot = if let Some(snapshot_id) = spec.snapshot_job_id.clone() {
+        load_snapshot_job(pool, &claim, &snapshot_id).await?
+    } else {
+        spec.snapshot.clone().unwrap_or_default()
+    };
     let mut canonical = snapshot.clone();
     canonicalize(&mut canonical);
     let snapshot_digest = digest_value(&canonical)
         .map_err(|error| invalid_spec(format!("snapshot digest failed: {error}")))?;
-    let source = crate::hunt::materialize(pool, github_app, &claim, &input).await?;
-    let scan = scan_tree(&source.tree, &snapshot).map_err(invalid_spec)?;
+    let source = materialize_source(pool, github_app, &claim, &input, &snapshot).await?;
+    let scan = scan_tree_with(&source.tree, &snapshot, source.truncated).map_err(invalid_spec)?;
     let recheck = if mode == "recheck" {
         let baseline_id = spec.baseline_job_id.clone().unwrap_or_default();
         let baseline = load_baseline(pool, &claim, &baseline_id).await?;
@@ -937,6 +1335,7 @@ pub async fn execute(
         files_scanned: scan.files_scanned,
         items_checked: scan.items_checked,
         truncated: scan.truncated,
+        source_truncated: scan.source_truncated,
         digest: scan.digest,
         recheck,
     };
@@ -955,6 +1354,119 @@ pub async fn execute(
         object.insert("workspaces".to_owned(), Value::Array(source.workspaces));
     }
     Ok(value)
+}
+
+struct ClosureTree {
+    tree: Tree,
+    workspaces: Vec<Value>,
+    commit: Option<String>,
+    truncated: bool,
+}
+
+/// Materialise the audit tree. A git source fetches the path listing plus only the contents the
+/// rules read, so a large repository (conveyor: 23k files, 438 MB) is never downloaded whole.
+async fn materialize_source(
+    pool: &PgPool,
+    github_app: Option<&GitHubApp>,
+    claim: &JobClaim,
+    input: &JobInput,
+    snapshot: &ClosureSnapshot,
+) -> Result<ClosureTree, JobError> {
+    if let Some(crate::domain::Source::Git { url, git_ref, .. }) = input.source.as_ref() {
+        let Some(repo) = crate::github_app::github_repo_from_url(url) else {
+            return Err(invalid_spec(format!(
+                "kind closure_audit runs worker-side with no Pod: a git source must be a github.com \
+                 repository URL, not {url:?}"
+            )));
+        };
+        let allowlist = crate::allowlist::configured_source_repos();
+        let content_paths: Vec<String> = snapshot
+            .pulls
+            .iter()
+            .flat_map(|pull| pull.files.iter())
+            .filter(|file| !file.added_lines.is_empty())
+            .map(|file| file.path.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let fetched = crate::workspace_git::fetch_tree_with_paths(
+            github_app,
+            &allowlist,
+            &repo,
+            git_ref,
+            &content_paths,
+        )
+        .await
+        .map_err(app_to_job)?;
+        return Ok(ClosureTree {
+            tree: fetched.tree,
+            workspaces: Vec::new(),
+            commit: Some(fetched.commit),
+            truncated: fetched.truncated,
+        });
+    }
+    let source = crate::hunt::materialize(pool, github_app, claim, input).await?;
+    Ok(ClosureTree {
+        tree: source.tree,
+        workspaces: source.workspaces,
+        commit: source.commit,
+        truncated: false,
+    })
+}
+
+async fn load_snapshot_job(
+    pool: &PgPool,
+    claim: &JobClaim,
+    snapshot_id: &str,
+) -> Result<ClosureSnapshot, JobError> {
+    let job = store::get_job(pool, &claim.tenant_id, snapshot_id)
+        .await
+        .map_err(|error| match error {
+            AppError::NotFound(message) => JobError {
+                code: "snapshot_not_found".to_owned(),
+                message: format!("snapshot job not found for this tenant: {message}"),
+                details: None,
+                retryable: false,
+            },
+            AppError::BadRequest(message) => {
+                invalid_spec(format!("invalid snapshot job id: {message}"))
+            }
+            other => app_to_job(other),
+        })?;
+    if job.kind != JobKind::ClosureAudit {
+        return Err(invalid_spec(format!(
+            "snapshot job {snapshot_id} is kind {}; snapshot_job_id needs a closure_audit job",
+            job.kind.as_str()
+        )));
+    }
+    if job.status != JobStatus::Succeeded {
+        return Err(invalid_spec(format!(
+            "snapshot job {snapshot_id} is {}; snapshot_job_id needs a succeeded job",
+            job.status.as_str()
+        )));
+    }
+    let Some(result) = job.result else {
+        return Err(invalid_spec(format!(
+            "snapshot job {snapshot_id} has no result"
+        )));
+    };
+    if result.get("schema").and_then(Value::as_str) != Some(CLOSURE_SNAPSHOT_EXPORT_SCHEMA) {
+        return Err(invalid_spec(format!(
+            "snapshot job {snapshot_id} result is not a {CLOSURE_SNAPSHOT_EXPORT_SCHEMA} document"
+        )));
+    }
+    let Some(value) = result.get("snapshot").cloned() else {
+        return Err(invalid_spec(format!(
+            "snapshot job {snapshot_id} result has no snapshot"
+        )));
+    };
+    let snapshot: ClosureSnapshot = serde_json::from_value(value).map_err(|error| {
+        invalid_spec(format!(
+            "snapshot job {snapshot_id} snapshot is malformed: {error}"
+        ))
+    })?;
+    validate_snapshot(&snapshot).map_err(invalid_spec)?;
+    Ok(snapshot)
 }
 
 async fn load_baseline(
@@ -1300,6 +1812,7 @@ mod tests {
                 ..ClosureSnapshot::default()
             }),
             baseline_job_id: None,
+            snapshot_job_id: None,
             repo: None,
             max_issues: None,
             max_pulls: None,

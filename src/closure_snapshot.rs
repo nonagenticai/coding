@@ -4,12 +4,18 @@
 //! requests and added marker lines from an allowlisted repository with the worker's GitHub App
 //! installation token, and returns a bounded `coding.closures/1` document. The audit itself is a
 //! pure function over that snapshot and a source tree.
+//!
+//! Request budget: comments are read only for completed closed issues (the audit never reads
+//! pull comments); pull files only for merged pull requests that close a completed issue. Closing
+//! links come from closing keywords in the pull title/body and, for completed issues still
+//! unlinked, GitHub's `closedByPullRequestsReferences` GraphQL field (a read-only POST).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::closure_audit::{
     CLOSURE_SNAPSHOT_SCHEMA, ClosedIssue, ClosedPull, ClosureAuditSpec, ClosureSnapshot, PullFile,
@@ -21,15 +27,24 @@ use crate::github_app::GitHubApp;
 
 const DEFAULT_MAX_ISSUES: u32 = 500;
 const DEFAULT_MAX_PULLS: u32 = 200;
-const MAX_BODY_CHARS: usize = 16_000;
+/// Complete issue bodies are kept up to this length (conveyor's longest closed body is ~84k).
+const MAX_BODY_CHARS: usize = 100_000;
+/// Body length used when the snapshot budget is under pressure.
+const TRIM_BODY_CHARS: usize = 16_000;
+/// Pull body length used on the second budget attempt.
+const TRIM_PULL_BODY_CHARS: usize = 2_000;
 const MAX_ADDED_LINES_PER_FILE: usize = 100;
 const MAX_PAGES: u32 = 100;
-/// The most conversation comments captured per issue or pull request (one page).
+/// The most conversation comments captured per issue (one page).
 const MAX_COMMENTS_PER_ITEM: usize = 10;
 /// The most characters captured from one comment.
 const MAX_COMMENT_CHARS: usize = 1_000;
 /// The most concurrent comment requests in flight.
-const MAX_COMMENT_CONCURRENCY: usize = 4;
+const MAX_COMMENT_CONCURRENCY: usize = 6;
+/// The most concurrent pull-file requests in flight.
+const MAX_FILE_CONCURRENCY: usize = 4;
+/// The most issues queried in one GraphQL request.
+const GRAPHQL_BATCH_SIZE: usize = 40;
 /// Headroom left below the accepted snapshot cap for the envelope around the items.
 const SNAPSHOT_JSON_HEADROOM: usize = 64 * 1024;
 
@@ -44,7 +59,6 @@ static CLOSING_REF: LazyLock<Regex> = LazyLock::new(|| {
 ///
 /// `github_app_error` when no App is configured, `source_repo_not_allowed` when the repository is
 /// not on the read allowlist, and `github_api_error` for a failed GitHub read.
-#[allow(clippy::too_many_lines)]
 pub async fn fetch(
     github_app: Option<&GitHubApp>,
     spec: &ClosureAuditSpec,
@@ -104,7 +118,7 @@ pub async fn fetch_with_allowlist(
             )
         })?;
 
-    let mut truncated = false;
+    let mut sections: BTreeSet<String> = BTreeSet::new();
     let max_issues = usize::try_from(spec.max_issues.unwrap_or(DEFAULT_MAX_ISSUES)).unwrap_or(500);
     let max_pulls = usize::try_from(spec.max_pulls.unwrap_or(DEFAULT_MAX_PULLS)).unwrap_or(200);
 
@@ -114,7 +128,8 @@ pub async fn fetch_with_allowlist(
         &token,
         &format!("/repos/{repo}/issues?state=closed"),
         max_issues,
-        &mut truncated,
+        "issues",
+        &mut sections,
     )
     .await?;
     let raw_open = list(
@@ -123,7 +138,8 @@ pub async fn fetch_with_allowlist(
         &token,
         &format!("/repos/{repo}/issues?state=open"),
         max_issues,
-        &mut truncated,
+        "open_issues",
+        &mut sections,
     )
     .await?;
     let raw_pulls = list(
@@ -132,7 +148,8 @@ pub async fn fetch_with_allowlist(
         &token,
         &format!("/repos/{repo}/pulls?state=closed"),
         max_pulls,
-        &mut truncated,
+        "pulls",
+        &mut sections,
     )
     .await?;
 
@@ -140,46 +157,36 @@ pub async fn fetch_with_allowlist(
         .iter()
         .filter(|item| item.get("pull_request").is_none())
         .collect();
-    let mut numbers: Vec<u64> = raw_closed_issues
-        .iter()
-        .map(|item| number(item, "number"))
-        .collect();
-    numbers.extend(raw_pulls.iter().map(|item| number(item, "number")));
-    let comments = comments_for_many(&client, &api, &token, repo, numbers, &mut truncated).await?;
-
-    let budget = crate::closure_audit::MAX_SNAPSHOT_BYTES.saturating_sub(SNAPSHOT_JSON_HEADROOM);
-    // Reserve most of the budget for issues, which carry the completion claims and DoD text,
-    // while keeping room for pulls so a large issue history cannot starve PR capture.
-    let issues_budget = budget.saturating_mul(70) / 100;
-    let mut used = 0usize;
-    let mut issues: Vec<ClosedIssue> = Vec::new();
+    let mut completed: BTreeSet<u64> = BTreeSet::new();
+    let mut issues: Vec<ClosedIssue> = Vec::with_capacity(raw_closed_issues.len());
     for item in raw_closed_issues {
         let issue_number = number(item, "number");
-        let (issue_comments, comments_truncated) =
-            comments.get(&issue_number).cloned().unwrap_or_default();
-        truncated |= comments_truncated;
-        let issue = ClosedIssue {
+        let state_reason = item
+            .get("state_reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if state_reason
+            .as_deref()
+            .is_none_or(|reason| reason.eq_ignore_ascii_case("completed"))
+        {
+            completed.insert(issue_number);
+        }
+        let raw_body = item.get("body").and_then(Value::as_str).unwrap_or_default();
+        if raw_body.chars().count() > MAX_BODY_CHARS {
+            sections.insert("bodies".to_owned());
+        }
+        issues.push(ClosedIssue {
             number: issue_number,
             title: bounded_text(
                 item.get("title")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
             ),
-            state_reason: item
-                .get("state_reason")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            body: bounded_text(item.get("body").and_then(Value::as_str).unwrap_or_default()),
-            comments: issue_comments,
+            state_reason,
+            body: bounded_text(raw_body),
+            comments: Vec::new(),
             closing_prs: Vec::new(),
-        };
-        let len = json_len(&issue);
-        if used.saturating_add(len) > issues_budget {
-            truncated = true;
-            break;
-        }
-        used += len;
-        issues.push(issue);
+        });
     }
     let mut open_issues: Vec<u64> = raw_open
         .iter()
@@ -189,89 +196,211 @@ pub async fn fetch_with_allowlist(
     open_issues.sort_unstable();
     open_issues.dedup();
 
-    let mut pulls = Vec::new();
+    let mut pulls: Vec<ClosedPull> = Vec::with_capacity(raw_pulls.len());
     for item in &raw_pulls {
-        let pr_number = number(item, "number");
+        let title = bounded_text(
+            item.get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
         let body = bounded_text(item.get("body").and_then(Value::as_str).unwrap_or_default());
-        let closing_issues = closing_issues(&body);
-        let (pull_comments, comments_truncated) =
-            comments.get(&pr_number).cloned().unwrap_or_default();
-        truncated |= comments_truncated;
-        let mut pull = ClosedPull {
-            number: pr_number,
-            title: bounded_text(
-                item.get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            ),
+        let closing = closing_issues(&format!("{title}\n{body}"));
+        pulls.push(ClosedPull {
+            number: number(item, "number"),
+            title,
             merged: item.get("merged_at").is_some_and(|value| !value.is_null()),
             merge_commit: item
                 .get("merge_commit_sha")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             body,
-            comments: pull_comments,
-            closing_issues,
+            comments: Vec::new(),
+            closing_issues: closing,
             files: Vec::new(),
-        };
-        let base_len = json_len(&pull);
-        if used.saturating_add(base_len) > budget {
-            truncated = true;
-            break;
-        }
-        let (files, files_truncated) = pull_files(&client, &api, &token, repo, pr_number).await?;
-        truncated |= files_truncated;
-        pull.files = files;
-        let len = json_len(&pull);
-        if used.saturating_add(len) > budget {
-            truncated = true;
-            break;
-        }
-        used += len;
-        pulls.push(pull);
+        });
     }
-    let closing_by_issue: std::collections::BTreeMap<u64, Vec<u64>> = {
-        let mut map: std::collections::BTreeMap<u64, Vec<u64>> = std::collections::BTreeMap::new();
-        for pull in &pulls {
-            for issue in &pull.closing_issues {
-                map.entry(*issue).or_default().push(pull.number);
+
+    // Closing links: keywords already parsed per pull; ask GitHub for its authoritative linked
+    // pull requests for completed issues that no keyword linked.
+    let mut closing_by_issue: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for pull in &pulls {
+        for issue_number in &pull.closing_issues {
+            closing_by_issue
+                .entry(*issue_number)
+                .or_default()
+                .push(pull.number);
+        }
+    }
+    let unresolved: Vec<u64> = completed
+        .iter()
+        .copied()
+        .filter(|issue_number| !closing_by_issue.contains_key(issue_number))
+        .collect();
+    let linked =
+        linked_pulls_for_issues(&client, &api, &token, repo, &unresolved, &mut sections).await;
+    for (issue_number, numbers) in linked {
+        closing_by_issue
+            .entry(issue_number)
+            .or_default()
+            .extend(numbers);
+    }
+    for issue in &mut issues {
+        if let Some(numbers) = closing_by_issue.get(&issue.number) {
+            issue.closing_prs = numbers.clone();
+        }
+    }
+
+    let comment_numbers: Vec<u64> = completed.iter().copied().collect();
+    let comments =
+        comments_for_many(&client, &api, &token, repo, comment_numbers, &mut sections).await?;
+    for issue in &mut issues {
+        if let Some(issue_comments) = comments.get(&issue.number) {
+            issue.comments.clone_from(issue_comments);
+        }
+    }
+
+    let completed_closing_prs: BTreeSet<u64> = issues
+        .iter()
+        .filter(|issue| completed.contains(&issue.number))
+        .flat_map(|issue| issue.closing_prs.iter().copied())
+        .collect();
+    let files_for: Vec<u64> = pulls
+        .iter()
+        .filter(|pull| pull.merged && completed_closing_prs.contains(&pull.number))
+        .map(|pull| pull.number)
+        .collect();
+    let files = pull_files_for_many(&client, &api, &token, repo, &files_for, &mut sections).await?;
+    for pull in &mut pulls {
+        if let Some(change_files) = files.get(&pull.number) {
+            pull.files.clone_from(change_files);
+        }
+    }
+
+    let budget = crate::closure_audit::MAX_SNAPSHOT_BYTES.saturating_sub(SNAPSHOT_JSON_HEADROOM);
+    let issues_budget = budget.saturating_mul(80) / 100;
+    let pulls_budget = budget.saturating_sub(issues_budget);
+
+    let (mut assembled_issues, fit) = accumulate_issues(&issues, issues_budget);
+    let assembled_issues = if fit {
+        assembled_issues
+    } else {
+        let mut no_comments = issues.clone();
+        for issue in &mut no_comments {
+            issue.comments.clear();
+        }
+        let (without_comments, fit_without_comments) =
+            accumulate_issues(&no_comments, issues_budget);
+        if fit_without_comments {
+            sections.insert("comments".to_owned());
+            without_comments
+        } else {
+            let mut trimmed = no_comments;
+            for issue in &mut trimmed {
+                if issue.body.chars().count() > TRIM_BODY_CHARS {
+                    issue.body = issue.body.chars().take(TRIM_BODY_CHARS).collect();
+                }
+            }
+            let (trimmed_issues, fit_trimmed) = accumulate_issues(&trimmed, issues_budget);
+            sections.insert("comments".to_owned());
+            sections.insert("bodies".to_owned());
+            if fit_trimmed {
+                trimmed_issues
+            } else {
+                sections.insert("issues".to_owned());
+                trimmed_issues
             }
         }
-        map
     };
-    for issue in &mut issues {
-        if let Some(closing) = closing_by_issue.get(&issue.number) {
-            issue.closing_prs = closing.clone();
-        }
-    }
-    issues.sort_by_key(|issue| issue.number);
-    pulls.sort_by_key(|pull| pull.number);
 
+    let mut assembled_pulls = {
+        let (full, fit_full) = accumulate_pulls(&pulls, pulls_budget);
+        if fit_full {
+            full
+        } else {
+            let mut trimmed = pulls.clone();
+            for pull in &mut trimmed {
+                pull.body = pull.body.chars().take(TRIM_PULL_BODY_CHARS).collect();
+            }
+            let (trimmed_pulls, fit_trimmed) = accumulate_pulls(&trimmed, pulls_budget);
+            sections.insert("bodies".to_owned());
+            if fit_trimmed {
+                trimmed_pulls
+            } else {
+                sections.insert("pulls".to_owned());
+                trimmed_pulls
+            }
+        }
+    };
+
+    assembled_issues.sort_by_key(|issue| issue.number);
+    assembled_pulls.sort_by_key(|pull| pull.number);
+    let mut truncated_sections: Vec<String> = sections.iter().cloned().collect();
     let mut snapshot = ClosureSnapshot {
         schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
         repo: Some(repo.to_owned()),
         as_of: spec.as_of.clone(),
         source_commit: None,
-        issues,
-        pulls,
+        issues: assembled_issues,
+        pulls: assembled_pulls,
         open_issues,
-        truncated,
+        truncated: !truncated_sections.is_empty(),
+        truncated_sections,
     };
     while json_len(&snapshot) > crate::closure_audit::MAX_SNAPSHOT_BYTES {
-        if snapshot.pulls.pop().is_none() && snapshot.issues.pop().is_none() {
+        let section = if snapshot.pulls.pop().is_some() {
+            "pulls"
+        } else if snapshot.issues.pop().is_some() {
+            "issues"
+        } else {
             break;
-        }
+        };
         snapshot.truncated = true;
+        if !snapshot
+            .truncated_sections
+            .iter()
+            .any(|name| name == section)
+        {
+            snapshot.truncated_sections.push(section.to_owned());
+        }
     }
+    snapshot.truncated_sections.sort();
+    snapshot.truncated_sections.dedup();
     Ok(snapshot)
+}
+
+fn accumulate_issues(issues: &[ClosedIssue], budget: usize) -> (Vec<ClosedIssue>, bool) {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for issue in issues {
+        let len = json_len(issue);
+        if used.saturating_add(len) > budget {
+            return (out, false);
+        }
+        used += len;
+        out.push(issue.clone());
+    }
+    (out, true)
+}
+
+fn accumulate_pulls(pulls: &[ClosedPull], budget: usize) -> (Vec<ClosedPull>, bool) {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for pull in pulls {
+        let len = json_len(pull);
+        if used.saturating_add(len) > budget {
+            return (out, false);
+        }
+        used += len;
+        out.push(pull.clone());
+    }
+    (out, true)
 }
 
 fn json_len<T: serde::Serialize>(value: &T) -> usize {
     serde_json::to_string(value).map_or(0, |json| json.len() + 1)
 }
 
-type Comments = (Vec<String>, bool);
-type CommentTask = Result<(u64, Vec<String>, bool), JobError>;
+type Comments = Vec<String>;
 
 async fn comments_for_many(
     client: &reqwest::Client,
@@ -279,9 +408,9 @@ async fn comments_for_many(
     token: &str,
     repo: &str,
     numbers: Vec<u64>,
-    truncated: &mut bool,
-) -> Result<std::collections::BTreeMap<u64, Comments>, JobError> {
-    let mut results = std::collections::BTreeMap::new();
+    sections: &mut BTreeSet<String>,
+) -> Result<BTreeMap<u64, Comments>, JobError> {
+    let mut results = BTreeMap::new();
     if numbers.is_empty() {
         return Ok(results);
     }
@@ -307,8 +436,10 @@ async fn comments_for_many(
                 &format!("a comment reader task failed: {join_error}"),
             )
         })??;
-        *truncated |= was_truncated;
-        results.insert(number, (comments, was_truncated));
+        if was_truncated {
+            sections.insert("comments".to_owned());
+        }
+        results.insert(number, comments);
         if let Some(number) = queue.next() {
             spawn_comments(
                 &mut set,
@@ -324,7 +455,7 @@ async fn comments_for_many(
 }
 
 fn spawn_comments(
-    set: &mut tokio::task::JoinSet<CommentTask>,
+    set: &mut tokio::task::JoinSet<Result<(u64, Comments, bool), JobError>>,
     client: reqwest::Client,
     api: String,
     token: String,
@@ -334,7 +465,7 @@ fn spawn_comments(
     set.spawn(async move {
         let (comments, was_truncated) =
             comments_for_one(&client, &api, &token, &repo, number).await?;
-        Ok::<(u64, Vec<String>, bool), JobError>((number, comments, was_truncated))
+        Ok::<(u64, Comments, bool), JobError>((number, comments, was_truncated))
     });
 }
 
@@ -344,7 +475,7 @@ async fn comments_for_one(
     token: &str,
     repo: &str,
     number: u64,
-) -> Result<Comments, JobError> {
+) -> Result<(Comments, bool), JobError> {
     let path = format!("/repos/{repo}/issues/{number}/comments?per_page=100&page=1");
     let value = get_json(client, api, token, &path).await?;
     let items = value.as_array().cloned().unwrap_or_default();
@@ -360,19 +491,165 @@ async fn comments_for_one(
     Ok((comments, was_truncated))
 }
 
+async fn pull_files_for_many(
+    client: &reqwest::Client,
+    api: &str,
+    token: &str,
+    repo: &str,
+    numbers: &[u64],
+    sections: &mut BTreeSet<String>,
+) -> Result<BTreeMap<u64, Vec<PullFile>>, JobError> {
+    let mut results = BTreeMap::new();
+    if numbers.is_empty() {
+        return Ok(results);
+    }
+    let mut queue = numbers.iter().copied();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..MAX_FILE_CONCURRENCY {
+        let Some(number) = queue.next() else {
+            break;
+        };
+        spawn_pull_files(
+            &mut set,
+            client.clone(),
+            api.to_owned(),
+            token.to_owned(),
+            repo.to_owned(),
+            number,
+        );
+    }
+    while let Some(joined) = set.join_next().await {
+        let (number, files, was_truncated) = joined.map_err(|join_error| {
+            error(
+                "github_api_error",
+                &format!("a pull-file reader task failed: {join_error}"),
+            )
+        })??;
+        if was_truncated {
+            sections.insert("files".to_owned());
+        }
+        results.insert(number, files);
+        if let Some(number) = queue.next() {
+            spawn_pull_files(
+                &mut set,
+                client.clone(),
+                api.to_owned(),
+                token.to_owned(),
+                repo.to_owned(),
+                number,
+            );
+        }
+    }
+    Ok(results)
+}
+
+fn spawn_pull_files(
+    set: &mut tokio::task::JoinSet<Result<(u64, Vec<PullFile>, bool), JobError>>,
+    client: reqwest::Client,
+    api: String,
+    token: String,
+    repo: String,
+    number: u64,
+) {
+    set.spawn(async move {
+        let (files, was_truncated) = pull_files(&client, &api, &token, &repo, number).await?;
+        Ok::<(u64, Vec<PullFile>, bool), JobError>((number, files, was_truncated))
+    });
+}
+
+/// Read GitHub's authoritative linked pull requests for completed issues that no closing
+/// keyword in a pull title or body linked. Read-only GraphQL (`closedByPullRequestsReferences`),
+/// aliased in batches. A failed or errored batch marks the `links` section truncated so absence
+/// claims stay `unverified`.
+async fn linked_pulls_for_issues(
+    client: &reqwest::Client,
+    api: &str,
+    token: &str,
+    repo: &str,
+    issue_numbers: &[u64],
+    sections: &mut BTreeSet<String>,
+) -> BTreeMap<u64, Vec<u64>> {
+    let mut linked: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    if issue_numbers.is_empty() {
+        return linked;
+    }
+    let Some((owner, name)) = repo.split_once('/') else {
+        sections.insert("links".to_owned());
+        return linked;
+    };
+    for chunk in issue_numbers.chunks(GRAPHQL_BATCH_SIZE) {
+        let mut fields = String::new();
+        for issue_number in chunk {
+            fields.push_str(&format!(
+                " i{issue_number}: issue(number: {issue_number}) {{ closedByPullRequestsReferences(first: 20) {{ nodes {{ number }} }} }}"
+            ));
+        }
+        let query = format!(
+            "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields} }} }}"
+        );
+        let body = json!({"query": query, "variables": {"owner": owner, "name": name}});
+        let response = match github(
+            client,
+            api,
+            token,
+            reqwest::Method::POST,
+            "/graphql",
+            Some(&body),
+        )
+        .await
+        {
+            Ok(response) if response.status.is_success() => response,
+            _ => {
+                sections.insert("links".to_owned());
+                continue;
+            }
+        };
+        if response.body.get("errors").is_some() {
+            sections.insert("links".to_owned());
+        }
+        let Some(repository) = response
+            .body
+            .get("data")
+            .and_then(|data| data.get("repository"))
+        else {
+            sections.insert("links".to_owned());
+            continue;
+        };
+        for issue_number in chunk {
+            let Some(nodes) = repository
+                .get(format!("i{issue_number}"))
+                .and_then(|issue| issue.get("closedByPullRequestsReferences"))
+                .and_then(|references| references.get("nodes"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            let numbers: Vec<u64> = nodes
+                .iter()
+                .filter_map(|node| node.get("number").and_then(Value::as_u64))
+                .collect();
+            if !numbers.is_empty() {
+                linked.insert(*issue_number, numbers);
+            }
+        }
+    }
+    linked
+}
+
 async fn list(
     client: &reqwest::Client,
     api: &str,
     token: &str,
     base: &str,
     max_items: usize,
-    truncated: &mut bool,
+    section: &str,
+    sections: &mut BTreeSet<String>,
 ) -> Result<Vec<Value>, JobError> {
     let mut items = Vec::new();
     let mut page = 1u32;
     loop {
         if page > MAX_PAGES {
-            *truncated = true;
+            sections.insert(section.to_owned());
             break;
         }
         let separator = if base.contains('?') { '&' } else { '?' };
@@ -383,13 +660,13 @@ async fn list(
         let remaining = max_items.saturating_sub(items.len());
         if count > remaining {
             items.extend(page_items.into_iter().take(remaining));
-            *truncated = true;
+            sections.insert(section.to_owned());
             break;
         }
         items.extend(page_items);
         if count < 100 || items.len() >= max_items {
             if count == 100 && items.len() >= max_items {
-                *truncated = true;
+                sections.insert(section.to_owned());
             }
             break;
         }
@@ -406,15 +683,18 @@ async fn pull_files(
     number: u64,
 ) -> Result<(Vec<PullFile>, bool), JobError> {
     let mut truncated = false;
+    let mut sections = BTreeSet::new();
     let raw = list(
         client,
         api,
         token,
         &format!("/repos/{repo}/pulls/{number}/files"),
         300,
-        &mut truncated,
+        "files",
+        &mut sections,
     )
     .await?;
+    truncated |= sections.contains("files");
     let mut files = Vec::new();
     for item in raw {
         let Some(path) = item.get("filename").and_then(Value::as_str) else {
@@ -458,11 +738,11 @@ pub fn added_rule_lines(patch: &str) -> Vec<String> {
     lines
 }
 
-/// Issue numbers named by closing keywords in a pull-request body.
+/// Issue numbers named by closing keywords in a pull title or body.
 #[must_use]
-pub fn closing_issues(body: &str) -> Vec<u64> {
+pub fn closing_issues(text: &str) -> Vec<u64> {
     let mut issues: Vec<u64> = CLOSING_REF
-        .captures_iter(body)
+        .captures_iter(text)
         .filter_map(|capture| capture.get(1)?.as_str().parse::<u64>().ok())
         .collect();
     issues.sort_unstable();
@@ -476,9 +756,9 @@ async fn get_json(
     token: &str,
     path: &str,
 ) -> Result<Value, JobError> {
-    // `github` already retries three attempts; the collector doubles that with a longer
-    // exponential backoff because a large snapshot makes thousands of requests and GitHub
-    // answers intermittent 502/503/504 under that load.
+    // `github` already retries three attempts and honours Retry-After and a rate-limit reset;
+    // the collector doubles that with a longer exponential backoff because a large snapshot
+    // makes thousands of requests and GitHub answers intermittent 502/503/504 under that load.
     let mut attempt = 0u32;
     loop {
         let response = github(client, api, token, reqwest::Method::GET, path, None).await?;

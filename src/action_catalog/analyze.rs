@@ -272,7 +272,12 @@ fn closure_audit_fields() -> Vec<FieldDescriptor> {
     fields.push(FieldDescriptor::text(
         "snapshot_json",
         "Closure snapshot JSON",
-        "Optional coding.closures/1 JSON object. Omit for an empty snapshot.",
+        "Optional coding.closures/1 JSON object. Mutually exclusive with snapshot_job_id.",
+    ));
+    fields.push(FieldDescriptor::string(
+        "snapshot_job_id",
+        "Snapshot job",
+        "Completed closure_audit snapshot job id to read the snapshot from; mutually exclusive with snapshot_json.",
     ));
     fields.push(FieldDescriptor::string(
         "baseline_job_id",
@@ -286,6 +291,7 @@ fn build_closure_audit(values: &Map<String, Value>) -> Result<ActionRequest, Act
     build::job_request(JobKind::ClosureAudit, values, |input| {
         let mode = build::string(values, "mode").or(Some("audit".to_owned()));
         let baseline = build::string(values, "baseline_job_id");
+        let snapshot_job_id = build::string(values, "snapshot_job_id");
         if mode.as_deref() == Some("recheck") && baseline.is_none() {
             return Err(ActionError::field(
                 "baseline_job_id",
@@ -299,10 +305,17 @@ fn build_closure_audit(values: &Map<String, Value>) -> Result<ActionRequest, Act
             ),
             None => None,
         };
+        if snapshot.is_some() && snapshot_job_id.is_some() {
+            return Err(ActionError::field(
+                "snapshot_job_id",
+                "is mutually exclusive with snapshot_json",
+            ));
+        }
         input.closure_audit = Some(ClosureAuditSpec {
             mode,
             snapshot,
             baseline_job_id: baseline,
+            snapshot_job_id,
             repo: None,
             max_issues: None,
             max_pulls: None,
@@ -368,6 +381,7 @@ fn build_closure_snapshot(values: &Map<String, Value>) -> Result<ActionRequest, 
             mode: Some("snapshot".to_owned()),
             snapshot: None,
             baseline_job_id: None,
+            snapshot_job_id: None,
             repo: Some(build::required_string(values, "repo")?),
             max_issues: build::u32_field(values, "max_issues")?,
             max_pulls: build::u32_field(values, "max_pulls")?,

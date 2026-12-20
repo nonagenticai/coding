@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use coding::action_catalog;
 use coding::closure_audit::{
     CLOSURE_SNAPSHOT_SCHEMA, ClosedIssue, ClosedPull, ClosureAuditSpec, ClosureSnapshot, Finding,
-    PullFile, build_recheck, scan_tree, validate_spec,
+    PullFile, build_recheck, scan_tree, scan_tree_with, validate_spec,
 };
 use coding::closure_snapshot::fetch_with_allowlist;
 use coding::github_app::GitHubApp;
@@ -478,4 +478,413 @@ async fn collector_refuses_a_repository_off_the_allowlist_and_a_missing_app() {
         .await
         .expect_err("missing app must be refused");
     assert_eq!(no_app.code, "github_app_error");
+}
+
+#[test]
+fn calibration_ignores_out_of_scope_deferrals_and_template_boilerplate() {
+    let template = "- [ ] Every scenario passes at the PR head; the table has one row per scenario.\n\
+                    - [ ] Repo gate green at the exact head (`preflight.yml` for the compile/lint \
+                    verdict, the PR's `ci-public` as the final gate).\n";
+    let tree = tree_of(&[(".github/ISSUE_TEMPLATE/unit.md", template)]);
+    let snapshot = ClosureSnapshot {
+        schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+        issues: vec![
+            // Out of scope is an exclusion, not deferred promised work.
+            issue(
+                40,
+                "## Out of scope\n- Database migration is deferred to later.\n",
+                vec![1],
+            ),
+            // Checklist beside a filled per-@verify evidence table is template scaffolding.
+            issue(
+                41,
+                "## Definition of Done\n\
+                 | Scenario | Evidence at completion | Verify: |\n|---|---|---|\n\
+                 | `@verify=T.1` | passed at abc123 | test_t |\n\n\
+                 - [ ] Every scenario passes at the PR head; the table has one row per scenario.\n\
+                 - [ ] A custom box left open beside the table.\n",
+                vec![1],
+            ),
+            // Without an evidence table, template lines are exempt but a real gap is reported.
+            issue(
+                42,
+                "## Definition of Done\n\
+                 - [ ] Every scenario passes at the PR head; the table has one row per scenario.\n\
+                 - [ ] A genuine custom gap.\n",
+                vec![1],
+            ),
+        ],
+        pulls: vec![merged_pull(1, vec![40, 41, 42], Vec::new())],
+        ..ClosureSnapshot::default()
+    };
+    let findings = rules(&snapshot, &tree);
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.rule_id == "closure.detached_deferral"),
+        "out-of-scope text must not be a deferral: {findings:?}"
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.closed_ref == "issue#41" && f.rule_id == "closure.unchecked_dod"),
+        "a checklist beside a filled evidence table is scaffolding"
+    );
+    let gaps: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.closed_ref == "issue#42" && f.rule_id == "closure.unchecked_dod")
+        .collect();
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert!(gaps[0].evidence.contains("genuine custom gap"));
+}
+
+#[test]
+fn unfilled_dod_evidence_rows_are_reported_with_the_filled_row_skipped() {
+    let snapshot = ClosureSnapshot {
+        schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+        issues: vec![issue(
+            43,
+            "## Definition of Done\n\
+             | Scenario | Evidence at completion | Verify: |\n|---|---|---|\n\
+             | `@verify=A.1` | PENDING | test_a |\n\
+             | `@verify=A.2` | passed at abc123 | test_b |\n\
+             | `@verify=A.3` | — | test_c |\n",
+            vec![1],
+        )],
+        pulls: vec![merged_pull(1, vec![43], Vec::new())],
+        ..ClosureSnapshot::default()
+    };
+    let findings = rules(&snapshot, &tree_of(&[]));
+    let unfilled: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.rule_id == "closure.unfilled_dod")
+        .collect();
+    assert_eq!(unfilled.len(), 2, "{unfilled:?}");
+    assert!(unfilled.iter().any(|f| f.evidence.contains("PENDING")));
+    assert!(unfilled.iter().any(|f| f.evidence.contains("A.3")));
+    assert!(!unfilled.iter().any(|f| f.evidence.contains("A.2")));
+}
+
+#[test]
+fn absence_rules_become_unverified_when_the_snapshot_or_tree_is_truncated() {
+    let snapshot = ClosureSnapshot {
+        schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+        issues: vec![
+            issue(50, "Completed with nothing linked.", Vec::new()),
+            issue(
+                51,
+                "Done: `docs/missing.md`.\n\n## Definition of Done\n- [ ] custom open box\n",
+                vec![1],
+            ),
+            issue(52, "Linked to an uncaptured pull.", vec![9]),
+        ],
+        pulls: vec![merged_pull(1, vec![51], Vec::new())],
+        truncated: true,
+        truncated_sections: vec!["pulls".to_owned(), "open_issues".to_owned()],
+        ..ClosureSnapshot::default()
+    };
+    let findings = scan_tree_with(&tree_of(&[]), &snapshot, true)
+        .expect("scan")
+        .findings;
+    let no_pr = findings
+        .iter()
+        .find(|f| f.closed_ref == "issue#50" && f.rule_id == "closure.no_merged_pr")
+        .expect("no merged PR finding");
+    assert_eq!(no_pr.classification, "unverified", "{no_pr:?}");
+    assert_eq!(no_pr.severity, "low");
+    let unknown_pr = findings
+        .iter()
+        .find(|f| f.closed_ref == "issue#52" && f.rule_id == "closure.unmerged_pr")
+        .expect("unknown closing PR finding");
+    assert_eq!(unknown_pr.classification, "unverified");
+    assert!(
+        unknown_pr
+            .evidence
+            .contains("absent from the snapshot pulls")
+    );
+    let missing = findings
+        .iter()
+        .find(|f| f.closed_ref == "issue#51" && f.rule_id == "claim.missing_path")
+        .expect("missing path");
+    assert_eq!(missing.classification, "unverified");
+    let unchecked = findings
+        .iter()
+        .find(|f| f.closed_ref == "issue#51" && f.rule_id == "closure.unchecked_dod")
+        .expect("unchecked dod");
+    assert_eq!(unchecked.classification, "unverified");
+}
+
+#[test]
+fn legacy_truncated_snapshot_without_sections_is_conservative() {
+    let snapshot = ClosureSnapshot {
+        schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+        issues: vec![issue(60, "Completed.", Vec::new())],
+        truncated: true,
+        ..ClosureSnapshot::default()
+    };
+    let findings = rules(&snapshot, &tree_of(&[]));
+    let finding = findings
+        .iter()
+        .find(|f| f.rule_id == "closure.no_merged_pr")
+        .expect("finding");
+    assert_eq!(finding.classification, "unverified");
+}
+
+#[test]
+fn snapshot_job_id_validation_and_catalog_builder() {
+    let both = ClosureAuditSpec {
+        mode: Some("audit".to_owned()),
+        snapshot: Some(ClosureSnapshot::default()),
+        snapshot_job_id: Some("snap-1".to_owned()),
+        ..ClosureAuditSpec::default()
+    };
+    assert!(validate_spec(&both).is_err());
+    let snapshot_mode = ClosureAuditSpec {
+        mode: Some("snapshot".to_owned()),
+        repo: Some("read/repo".to_owned()),
+        snapshot_job_id: Some("snap-1".to_owned()),
+        ..ClosureAuditSpec::default()
+    };
+    assert!(validate_spec(&snapshot_mode).is_err());
+    let audit_with_repo = ClosureAuditSpec {
+        mode: Some("audit".to_owned()),
+        repo: Some("read/repo".to_owned()),
+        ..ClosureAuditSpec::default()
+    };
+    assert!(validate_spec(&audit_with_repo).is_err());
+    let valid = ClosureAuditSpec {
+        mode: Some("audit".to_owned()),
+        snapshot_job_id: Some("snap-1".to_owned()),
+        ..ClosureAuditSpec::default()
+    };
+    assert!(validate_spec(&valid).is_ok());
+
+    let audit = action_catalog::find("job.closure_audit").expect("job.closure_audit");
+    let mut map = serde_json::Map::new();
+    map.insert("snapshot_job_id".to_owned(), json!("snap-1"));
+    map.insert(
+        "source".to_owned(),
+        json!({"kind": "inline", "files": [{"path": "a.rs", "text": "fn a() {}"}]}),
+    );
+    let request = audit.build_request(&map).expect("snapshot_job_id builds");
+    assert_eq!(
+        request.body["input"]["closure_audit"]["snapshot_job_id"],
+        "snap-1"
+    );
+    map.insert(
+        "snapshot_json".to_owned(),
+        json!({"schema": "coding.closures/1"}),
+    );
+    assert!(
+        audit.build_request(&map).is_err(),
+        "snapshot_json and snapshot_job_id are mutually exclusive"
+    );
+}
+
+#[derive(Clone, Default)]
+struct TreeStub {
+    requests: Arc<Mutex<Vec<String>>>,
+    listing_truncated: bool,
+}
+
+async fn serve_tree_stub(stub: TreeStub) -> String {
+    let app = Router::new().fallback(tree_api).with_state(stub);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{address}")
+}
+
+async fn tree_api(State(stub): State<TreeStub>, request: Request) -> Response {
+    let path = request.uri().path().to_owned();
+    let query = request.uri().query().unwrap_or("").to_owned();
+    stub.requests
+        .lock()
+        .expect("stub")
+        .push(format!("{path}?{query}"));
+    if path.starts_with("/app/installations/") {
+        return Json(json!({"token": "ghs_tree"})).into_response();
+    }
+    if path == "/repos/read/repo/commits/main" {
+        return Json(json!({"sha": "a".repeat(40)})).into_response();
+    }
+    if path == format!("/repos/read/repo/git/trees/{}", "a".repeat(40)) {
+        return Json(json!({
+            "sha": "tree-sha",
+            "truncated": stub.listing_truncated,
+            "tree": [
+                {"path": "src/lib.rs", "mode": "100644", "type": "blob", "sha": "sha-lib", "size": 9},
+                {"path": "src/other.rs", "mode": "100644", "type": "blob", "sha": "sha-other", "size": 10},
+                {"path": "docs/plan.md", "mode": "100644", "type": "blob", "sha": "sha-plan", "size": 5},
+                {"path": ".github/ISSUE_TEMPLATE/unit.md", "mode": "100644", "type": "blob", "sha": "sha-tpl", "size": 6},
+                {"path": "src", "mode": "040000", "type": "tree", "sha": "sha-dir"}
+            ]
+        }))
+        .into_response();
+    }
+    if path == "/repos/read/repo/git/blobs/sha-lib" {
+        return Json(json!({"encoding": "base64", "content": "dG9kbyEoKQo="})).into_response();
+    }
+    if path == "/repos/read/repo/git/blobs/sha-tpl" {
+        return Json(json!({"encoding": "base64", "content": "IyB1bml0Ci0gWyBdIEV2ZXJ5IHNjZW5hcmlvIHBhc3NlcyBhdCB0aGUgUFIgaGVhZDsgdGhlIHRhYmxlIGhhcyBvbmUgcm93IHBlciBzY2VuYXJpby4K"})).into_response();
+    }
+    (StatusCode::NOT_FOUND, format!("unexpected {path}")).into_response()
+}
+
+#[tokio::test]
+async fn selective_git_tree_lists_every_path_and_fetches_only_needed_content() {
+    let stub = TreeStub::default();
+    let base = serve_tree_stub(stub.clone()).await;
+    let app = GitHubApp::with_signer("1", "2", &base, |_| Ok(vec![1u8; 256]));
+    let fetched = coding::workspace_git::fetch_tree_with_paths(
+        Some(&app),
+        &["read/repo".to_owned()],
+        "read/repo",
+        "main",
+        &["src/lib.rs".to_owned()],
+    )
+    .await
+    .expect("selective tree");
+    assert_eq!(fetched.commit, "a".repeat(40));
+    assert!(!fetched.truncated);
+    assert!(fetched.tree.contains_key("src/other.rs"));
+    assert!(fetched.tree.contains_key("docs/plan.md"));
+    assert_eq!(fetched.tree["src/lib.rs"].data, b"todo!()\n");
+    assert_eq!(
+        std::str::from_utf8(&fetched.tree[".github/ISSUE_TEMPLATE/unit.md"].data)
+            .expect("template utf8"),
+        "# unit\n- [ ] Every scenario passes at the PR head; the table has one row per scenario.\n"
+    );
+    assert!(fetched.tree["src/other.rs"].data.is_empty());
+    let requests = stub.requests.lock().expect("stub").clone();
+    assert!(requests.iter().any(|r| r.contains("/git/blobs/sha-lib")));
+    assert!(requests.iter().any(|r| r.contains("/git/blobs/sha-tpl")));
+    assert!(!requests.iter().any(|r| r.contains("/git/blobs/sha-other")));
+    assert!(!requests.iter().any(|r| r.contains("/git/blobs/sha-plan")));
+
+    let refused = coding::workspace_git::fetch_tree_with_paths(
+        Some(&app),
+        &["other/repo".to_owned()],
+        "read/repo",
+        "main",
+        &[],
+    )
+    .await
+    .err()
+    .expect("allowlist refusal");
+    match refused {
+        coding::error::AppError::Coded { code, .. } => {
+            assert_eq!(code, "source_repo_not_allowed");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn collector_uses_authoritative_links_and_skips_unneeded_reads() {
+    #[derive(Clone, Default)]
+    struct GraphStub {
+        inner: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    async fn api(State(stub): State<GraphStub>, request: Request) -> Response {
+        let method = request.method().to_string();
+        let path = request.uri().path().to_owned();
+        let query = request.uri().query().unwrap_or("").to_owned();
+        stub.inner
+            .lock()
+            .expect("stub")
+            .push((method.clone(), format!("{path}?{query}")));
+        if path.starts_with("/app/installations/") {
+            return Json(json!({"token": "ghs_links"})).into_response();
+        }
+        if path == "/graphql" {
+            assert_eq!(method, "POST");
+            return Json(json!({
+                "data": {"repository": {
+                    "i10": {"closedByPullRequestsReferences": {"nodes": [{"number": 20}, {"number": 22}]}}
+                }}
+            }))
+            .into_response();
+        }
+        if method != "GET" {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "non-GET").into_response();
+        }
+        if path == "/repos/read/repo/issues" && query.contains("state=closed") {
+            return Json(json!([
+                {"number": 10, "title": "closed", "state_reason": "completed", "body": "Implemented."}
+            ]))
+            .into_response();
+        }
+        if path == "/repos/read/repo/issues" && query.contains("state=open") {
+            return Json(json!([])).into_response();
+        }
+        if path == "/repos/read/repo/pulls" {
+            return Json(json!([
+                {"number": 20, "title": "Work", "body": "No keyword", "merged_at": "2026-12-19T00:00:00Z", "merge_commit_sha": "m20"},
+                {"number": 21, "title": "Other", "body": "", "merged_at": "2026-12-19T00:00:00Z", "merge_commit_sha": "m21"},
+                {"number": 22, "title": "Attempt", "body": "", "merged_at": null}
+            ]))
+            .into_response();
+        }
+        if path == "/repos/read/repo/issues/10/comments" {
+            return Json(json!([])).into_response();
+        }
+        if path == "/repos/read/repo/pulls/20/files" {
+            return Json(json!([{"filename": "src/a.rs", "patch": "@@ -1 +1 @@\n+todo!()\n"}]))
+                .into_response();
+        }
+        (StatusCode::NOT_FOUND, format!("unexpected {path}")).into_response()
+    }
+    let stub = GraphStub::default();
+    let app = Router::new().fallback(api).with_state(stub.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{address}");
+    let github_app = GitHubApp::with_signer("1", "2", &base, |_| Ok(vec![1u8; 256]));
+    let snapshot = fetch_with_allowlist(
+        Some(&github_app),
+        &snapshot_spec(None),
+        &["read/repo".to_owned()],
+    )
+    .await
+    .expect("snapshot");
+    assert_eq!(snapshot.issues[0].closing_prs, vec![20, 22]);
+    let pull20 = snapshot
+        .pulls
+        .iter()
+        .find(|p| p.number == 20)
+        .expect("pull 20");
+    assert_eq!(pull20.files.len(), 1);
+    let pull21 = snapshot
+        .pulls
+        .iter()
+        .find(|p| p.number == 21)
+        .expect("pull 21");
+    assert!(pull21.files.is_empty());
+    let requests = stub.inner.lock().expect("stub").clone();
+    let targets: Vec<&str> = requests.iter().map(|(_, t)| t.as_str()).collect();
+    assert!(targets.iter().any(|t| t.starts_with("/graphql")));
+    assert!(targets.iter().any(|t| t.contains("/pulls/20/files")));
+    assert!(!targets.iter().any(|t| t.contains("/pulls/21/files")));
+    assert!(!targets.iter().any(|t| t.contains("/pulls/22/files")));
+    assert!(
+        !targets
+            .iter()
+            .any(|t| t.contains("/comments") && t.contains("/pulls/"))
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|(method, target)| method == "GET" || target.starts_with("/graphql?")),
+        "only the read-only GraphQL query may POST: {requests:?}"
+    );
 }
