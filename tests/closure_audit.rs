@@ -125,6 +125,7 @@ fn every_rule_fires_on_its_positive_case_and_not_on_not_planned() {
         ],
         open_issues: vec![99],
         truncated: false,
+        ..ClosureSnapshot::default()
     };
     let tree = tree_of(&[
         ("src/lib.rs", "pub fn done() {\n    todo!()\n}\n"),
