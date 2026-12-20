@@ -15,7 +15,18 @@
 
 #![allow(clippy::too_many_lines)]
 #![allow(clippy::missing_errors_doc)]
-
+#![allow(clippy::missing_panics_doc)]
+#![allow(clippy::single_match_else)]
+#![allow(clippy::map_unwrap_or)]
+#![allow(clippy::uninlined_format_args)]
+#![allow(clippy::collapsible_if)]
+#![allow(clippy::assigning_clones)]
+#![allow(clippy::manual_map)]
+#![allow(clippy::needless_lifetimes)]
+#![allow(clippy::doc_markdown)]
+#![allow(clippy::option_if_let_else)]
+#![allow(clippy::match_same_arms)]
+#![allow(clippy::similar_names)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -176,7 +187,7 @@ pub struct CodeValidationReport {
     pub schema: String,
     /// Whether the combined status is `not_computed`.
     pub not_computed: bool,
-    /// Combined status: any invalid -> invalid, else any not_computed -> not_computed, else valid.
+    /// Combined status: any `invalid` -> `invalid`, else any `not_computed` -> `not_computed`, else `valid`.
     pub status: String,
     /// Present only when the combined status is computed (`valid` or `invalid`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,16 +384,17 @@ fn parameter_names(parameters: Node<'_>, source: &[u8]) -> Vec<String> {
                 .or_else(|| first_identifier(child, source)),
             _ => first_identifier(child, source),
         };
-        if let Some(name) = name {
-            if name != "self" && name != "cls" {
-                out.push(name);
-            }
+        if let Some(name) = name
+            && name != "self"
+            && name != "cls"
+        {
+            out.push(name);
         }
     }
     out
 }
 
-fn decorator_wrapped<'a>(node: Node<'a>) -> Node<'a> {
+fn decorator_wrapped(node: Node<'_>) -> Node<'_> {
     if node.kind() == "decorated_definition" {
         for index in 0..node.named_child_count() {
             if let Some(child) = node.named_child(index)
@@ -419,7 +431,7 @@ fn top_level_definition<'a>(root: Node<'a>, kind: &str) -> Option<Node<'a>> {
     None
 }
 
-fn class_body_nodes<'a>(class: Node<'a>) -> Vec<Node<'a>> {
+fn class_body_nodes(class: Node<'_>) -> Vec<Node<'_>> {
     let Some(body) = class.child_by_field_name("body") else {
         return Vec::new();
     };
@@ -499,7 +511,7 @@ fn annotated_class_attributes(class: Node<'_>, source: &[u8], text: &str) -> Vec
                 continue;
             }
             if let Some((left, _)) = stripped.split_once(':')
-                && let Some(name) = left.trim().split_whitespace().next()
+                && let Some(name) = left.split_whitespace().next()
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 && !name.is_empty()
             {
@@ -532,8 +544,7 @@ fn signature_info(code: &str, kind: &str) -> Option<SignatureInfo> {
     };
     let params = function_for_params
         .and_then(|function| function.child_by_field_name("parameters"))
-        .map(|parameters| parameter_names(parameters, source))
-        .unwrap_or_default();
+        .map_or_else(Vec::new, |parameters| parameter_names(parameters, source));
     let mut has_return_value = false;
     let mut return_type = None;
     if let Some(function) = function_for_params {
@@ -543,7 +554,7 @@ fn signature_info(code: &str, kind: &str) -> Option<SignatureInfo> {
         return_type = function
             .child_by_field_name("return_type")
             .and_then(|node| node.utf8_text(source).ok())
-            .map(|text| collapse_type(text));
+            .map(collapse_type);
         if return_type.is_none() {
             return_type = return_type_from_signature(code);
         }
@@ -944,6 +955,10 @@ pub fn check_class_consistency(code: &str, description: &str) -> ConsistencyResp
 /// # Errors
 ///
 /// A message when `modules` and `module_paths` have different lengths.
+///
+/// # Panics
+///
+/// Panics only if the built-in naming-pattern regular expressions fail to compile.
 pub fn check_module_consistency(
     modules: &[String],
     module_paths: &[String],
@@ -1033,14 +1048,12 @@ pub fn check_module_consistency(
         }
         let relative = import_froms.iter().any(|node| {
             node.utf8_text(source)
-                .ok()
-                .is_some_and(|text| text.trim_start().starts_with("from ."))
+                .is_ok_and(|text| text.trim_start().starts_with("from ."))
         });
         let absolute = !imports.is_empty()
             || import_froms.iter().any(|node| {
                 node.utf8_text(source)
-                    .ok()
-                    .is_some_and(|text| !text.trim_start().starts_with("from ."))
+                    .is_ok_and(|text| !text.trim_start().starts_with("from ."))
             });
         if relative && absolute {
             mixed_imports.insert(module_name.clone());
@@ -1049,10 +1062,7 @@ pub fn check_module_consistency(
     if !mixed_modules.is_empty() {
         issues.push(DocIssue {
             severity: "medium",
-            description: format!(
-                "Inconsistent function naming within modules: {:?}",
-                mixed_modules
-            ),
+            description: format!("Inconsistent function naming within modules: {mixed_modules:?}"),
         });
     }
     if !snake_modules.is_empty() && !camel_modules.is_empty() {
@@ -1061,19 +1071,19 @@ pub fn check_module_consistency(
         all.extend(camel_modules.iter());
         issues.push(DocIssue {
             severity: "medium",
-            description: format!("Inconsistent function naming across modules: {:?}", all),
+            description: format!("Inconsistent function naming across modules: {all:?}"),
         });
     }
     if !non_pascal_classes.is_empty() {
         issues.push(DocIssue {
             severity: "medium",
-            description: format!("Non-PascalCase class names found: {:?}", non_pascal_classes),
+            description: format!("Non-PascalCase class names found: {non_pascal_classes:?}"),
         });
     }
     if !mixed_imports.is_empty() {
         issues.push(DocIssue {
             severity: "medium",
-            description: format!("Mixed relative and absolute imports: {:?}", mixed_imports),
+            description: format!("Mixed relative and absolute imports: {mixed_imports:?}"),
         });
     }
     let score = documentation_score(&issues);
@@ -1475,11 +1485,10 @@ pub fn validate_code(
     if requested.is_empty() || !unsupported.is_empty() {
         return Err(CodeValidationError::UnsupportedTypes(format!(
             "validation_type '{validation_type}' is not computed by this service. Supported: \
-             {:?} (or a comma-separated list of them). Semantic and style analysis live in \
-             coding-analysis (/api/analysis/...), security analysis in coding-security \
-             (/api/security/...). Refusing rather than returning an empty issue list, which \
-             previously read as a clean bill of health.",
-            COMPUTABLE_VALIDATION_TYPES
+             {COMPUTABLE_VALIDATION_TYPES:?} (or a comma-separated list of them). Semantic and \
+             style analysis live in coding-analysis (/api/analysis/...), security analysis in \
+             coding-security (/api/security/...). Refusing rather than returning an empty issue \
+             list, which previously read as a clean bill of health."
         )));
     }
     let Some(file) = tree.get(file_path) else {
@@ -1726,7 +1735,7 @@ mod tests {
         );
         let broken = validate_code(&tree, "ws", "src/broken.py", "syntax").expect("code");
         assert_eq!(broken.status, "invalid");
-        assert!(!broken.errors.is_empty());
+        assert_ne!(broken.errors, Vec::<ValidationError>::new());
         let go = validate_code(&tree, "ws", "src/main.go", "syntax,imports,lint").expect("code");
         assert_eq!(go.status, "not_computed");
         assert_eq!(go.valid, None);

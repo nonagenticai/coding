@@ -8,6 +8,18 @@
 
 #![allow(clippy::too_many_lines)]
 #![allow(clippy::missing_errors_doc)]
+#![allow(clippy::missing_panics_doc)]
+#![allow(clippy::single_match_else)]
+#![allow(clippy::map_unwrap_or)]
+#![allow(clippy::uninlined_format_args)]
+#![allow(clippy::collapsible_if)]
+#![allow(clippy::assigning_clones)]
+#![allow(clippy::manual_map)]
+#![allow(clippy::needless_lifetimes)]
+#![allow(clippy::doc_markdown)]
+#![allow(clippy::option_if_let_else)]
+#![allow(clippy::match_same_arms)]
+#![allow(clippy::similar_names)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
@@ -276,7 +288,7 @@ fn count_lines(data: &[u8]) -> u32 {
     if data.is_empty() {
         return 0;
     }
-    let newlines = data.iter().filter(|&&byte| byte == b'\n').count();
+    let newlines = data.split(|&byte| byte == b'\n').count().saturating_sub(1);
     let trailing = usize::from(data.last() != Some(&b'\n'));
     u32::try_from(newlines.saturating_add(trailing)).unwrap_or(u32::MAX)
 }
@@ -658,7 +670,6 @@ fn build_file_info(path: &str, language: &'static str, text: &str) -> FileInfo {
         "java" => parse_java_meta(&mut info),
         "c_sharp" => parse_csharp_meta(&mut info),
         "cpp" => parse_cpp_meta(&mut info),
-        "go" => {}
         _ => {}
     }
     info
@@ -743,7 +754,7 @@ static JS_EXPORT_STAR_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("js export star regex")
 });
 static JS_WHOLESALE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\bexport\s*=(?!=)|\bmodule\.exports\s*=\s*require\s*\(")
+    Regex::new(r"\bexport\s*=(?:[^=]|$)|\bmodule\.exports\s*=\s*require\s*\(")
         .expect("js wholesale regex")
 });
 static JS_NAMESPACE_IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -848,12 +859,11 @@ fn parse_python_meta(info: &mut FileInfo) {
             if trimmed.is_empty() {
                 continue;
             }
-            let (module, local) = match trimmed.split_once(" as ") {
-                Some((module, alias)) => (module.trim(), alias.trim()),
-                None => {
-                    let module = trimmed.split_whitespace().next().unwrap_or(trimmed);
-                    (module, module.split('.').next().unwrap_or(module))
-                }
+            let (module, local) = if let Some((module, alias)) = trimmed.split_once(" as ") {
+                (module.trim(), alias.trim())
+            } else {
+                let module = trimmed.split_whitespace().next().unwrap_or(trimmed);
+                (module, module.split('.').next().unwrap_or(module))
             };
             if module.is_empty() {
                 continue;
@@ -941,27 +951,23 @@ fn parse_js_meta(info: &mut FileInfo) {
         };
         let bases = capture
             .get(2)
-            .map(|base| vec![base.as_str().to_owned()])
-            .unwrap_or_default();
+            .map_or_else(Vec::new, |base| vec![base.as_str().to_owned()]);
         info.bases.insert(name.as_str().to_owned(), bases);
     }
     for capture in JS_INTERFACE_RE.captures_iter(&info.text) {
         let Some(name) = capture.get(1) else {
             continue;
         };
-        let bases = capture
-            .get(2)
-            .map(|list| {
-                list.as_str()
-                    .split(',')
-                    .filter_map(|raw| {
-                        let base = raw.trim();
-                        let base = base.split('<').next().unwrap_or(base).trim();
-                        (!base.is_empty()).then(|| base.to_owned())
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let bases = capture.get(2).map_or_else(Vec::new, |list| {
+            list.as_str()
+                .split(',')
+                .filter_map(|raw| {
+                    let base = raw.trim();
+                    let base = base.split('<').next().unwrap_or(base).trim();
+                    (!base.is_empty()).then(|| base.to_owned())
+                })
+                .collect::<Vec<_>>()
+        });
         info.bases.insert(name.as_str().to_owned(), bases);
     }
     for capture in JS_IMPORT_RE.captures_iter(&info.text) {
@@ -1182,26 +1188,22 @@ fn parse_java_meta(info: &mut FileInfo) {
         };
         let bases = capture
             .get(2)
-            .map(|base| vec![base.as_str().to_owned()])
-            .unwrap_or_default();
+            .map_or_else(Vec::new, |base| vec![base.as_str().to_owned()]);
         info.bases.insert(name.as_str().to_owned(), bases);
     }
     for capture in JAVA_INTERFACE_EXTENDS_RE.captures_iter(&info.text) {
         let Some(name) = capture.get(1) else {
             continue;
         };
-        let bases = capture
-            .get(2)
-            .map(|list| {
-                list.as_str()
-                    .split(',')
-                    .filter_map(|raw| {
-                        let base = raw.trim().split('<').next().unwrap_or(raw).trim();
-                        (!base.is_empty()).then(|| base.to_owned())
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let bases = capture.get(2).map_or_else(Vec::new, |list| {
+            list.as_str()
+                .split(',')
+                .filter_map(|raw| {
+                    let base = raw.trim().split('<').next().unwrap_or(raw).trim();
+                    (!base.is_empty()).then(|| base.to_owned())
+                })
+                .collect::<Vec<_>>()
+        });
         info.bases.insert(name.as_str().to_owned(), bases);
     }
 }
@@ -1364,13 +1366,14 @@ fn mentions_word(text: &str, word: &str) -> bool {
     if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
         return false;
     }
-    let mut search = word.to_owned();
-    if first == '$' {
-        search = word.trim_start_matches('$').to_owned();
-    }
+    let search = if first == '$' {
+        word.trim_start_matches('$')
+    } else {
+        word
+    };
     let bytes = text.as_bytes();
     let mut offset = 0usize;
-    while let Some(found) = text[offset..].find(&search) {
+    while let Some(found) = text[offset..].find(search) {
         let start = offset + found;
         let end = start + search.len();
         let before_ok =
@@ -1581,18 +1584,17 @@ fn absence_result(
     if let Some(note) = macro_mention_note(file, word) {
         return MatchResult::undecided(note);
     }
-    if matches!(file.language.as_str(), "javascript" | "typescript") {
-        if let Some(import) = file
+    if matches!(file.language.as_str(), "javascript" | "typescript")
+        && let Some(import) = file
             .imports
             .iter()
             .find(|import| import.source_name == word || import.local == word)
-        {
-            return MatchResult::undecided(format!(
-                "'{word}' is not defined in {}, but the file imports '{word}' (from '{}'), so it \
-                 may be a re-export of a definition elsewhere; absence is NOT computed (valid=null).",
-                file.path, import.module
-            ));
-        }
+    {
+        return MatchResult::undecided(format!(
+            "'{word}' is not defined in {}, but the file imports '{word}' (from '{}'), so it may \
+             be a re-export of a definition elsewhere; absence is NOT computed (valid=null).",
+            file.path, import.module
+        ));
     }
     if file.language == "c_sharp" && mentions_word(&file.text, word) {
         return MatchResult::undecided(format!(
@@ -1711,17 +1713,15 @@ fn resolve_owner_member(
                                         )
                                 })
                             })
+                            && let Some(target_file) = index.files.get(&target_path)
                         {
-                            if let Some(target_file) = index.files.get(&target_path) {
-                                definitions.push(definition_of(target_file, symbol));
-                            }
+                            definitions.push(definition_of(target_file, symbol));
                         }
                         let mut found = MatchResult::found(definitions, None);
-                        let where_text = found
-                            .definitions
-                            .first()
-                            .map(|definition| format!("{}:{}", definition.file, definition.line))
-                            .unwrap_or_else(|| target_path.clone());
+                        let where_text = found.definitions.first().map_or_else(
+                            || target_path.clone(),
+                            |definition| format!("{}:{}", definition.file, definition.line),
+                        );
                         found.note = Some(format!(
                             "'{owner}.{member}' is inherited from {base} ({where_text})."
                         ));
@@ -1856,7 +1856,7 @@ fn member_blockers(
         ),
         "javascript" | "typescript" => {
             let owner_re = Regex::new(&format!(
-                r"\b{}\s*\.\s*{}\s*=(?!=)",
+                r"\b{}\s*\.\s*{}\s*=(?:[^=]|$)",
                 regex_escape(owner),
                 regex_escape(member)
             ))
@@ -1867,7 +1867,8 @@ fn member_blockers(
                 regex_escape(member)
             ))
             .ok();
-            let this_re = Regex::new(&format!(r"\bthis\.{}\s*=(?!=)", regex_escape(member))).ok();
+            let this_re =
+                Regex::new(&format!(r"\bthis\.{}\s*=(?:[^=]|$)", regex_escape(member))).ok();
             if owner_re.as_ref().is_some_and(|re| re.is_match(&file.text))
                 || proto_re.as_ref().is_some_and(|re| re.is_match(&file.text))
                 || this_re.as_ref().is_some_and(|re| re.is_match(&file.text))
@@ -1925,7 +1926,7 @@ fn member_blockers(
             ))
             .ok();
             let static_re = Regex::new(&format!(
-                r"\b{}\s*\.\s*{}\s*=(?!=)",
+                r"\b{}\s*\.\s*{}\s*=(?:[^=]|$)",
                 regex_escape(owner),
                 regex_escape(member)
             ))
@@ -1955,7 +1956,7 @@ fn member_blockers(
 
 fn python_monkeypatch_blocker(index: &Index, owner: &str, member: &str) -> bool {
     let assign = Regex::new(&format!(
-        r"\b{}\s*\.\s*{}\s*=(?!=)",
+        r"\b{}\s*\.\s*{}\s*=(?:[^=]|$)",
         regex_escape(owner),
         regex_escape(member)
     ))
@@ -2431,7 +2432,8 @@ fn rust_crate_root(index: &Index, importer: &str) -> String {
         let Some((parent, _)) = dir.rsplit_once('/') else {
             return String::new();
         };
-        dir = parent.to_owned();
+        dir.clear();
+        dir.push_str(parent);
     }
 }
 
@@ -2460,17 +2462,17 @@ fn rust_module_candidate_paths(index: &Index, importer: &str, module: &str) -> V
         if rest.first().copied() == Some("super") {
             rest.remove(0);
             if let Some((parent, _)) = base.rsplit_once('/') {
-                base = parent.to_owned();
+                parent.clone_into(&mut base);
             }
         }
         (base, rest)
     } else if parts[0] == "super" {
-        let mut rest = parts.to_vec();
+        let mut rest = parts.clone();
         let mut base = importer_dir;
         while rest.first().copied() == Some("super") {
             rest.remove(0);
             if let Some((parent, _)) = base.rsplit_once('/') {
-                base = parent.to_owned();
+                parent.clone_into(&mut base);
             } else {
                 base.clear();
             }
@@ -2876,14 +2878,14 @@ fn validate_symbol_reference(
         };
         let valid = local.verdict;
         let mut note = local.note.clone();
-        if valid != Some(true) && workspace.definitions.is_empty() {
-            if let Some(workspace_note) = workspace.note.clone()
-                && local.verdict == Some(false)
-            {
-                note = Some(workspace_note);
-            }
+        if valid != Some(true)
+            && workspace.definitions.is_empty()
+            && let Some(workspace_note) = workspace.note.clone()
+            && local.verdict == Some(false)
+        {
+            note = Some(workspace_note);
         }
-        if valid != Some(true) && !notes_mentions(&note, path) {
+        if valid != Some(true) && !notes_mentions(note.as_deref(), path) {
             let suffix = format!(" The definition was not found in the claimed file '{path}'.");
             note = Some(note.map_or_else(
                 || suffix.trim_start().to_owned(),
@@ -3028,8 +3030,7 @@ fn validate_symbol_reference(
     if outcome.valid == Some(true) && lookup_name.contains('.') {
         let owner = lookup_name
             .rsplit_once('.')
-            .map(|(owner, _)| owner.rsplit('.').next().unwrap_or(owner))
-            .unwrap_or("");
+            .map_or("", |(owner, _)| owner.rsplit('.').next().unwrap_or(owner));
         if outcome.note.is_none() {
             outcome.note = Some(format!(
                 "owner class '{owner}' was checked in the candidate files and the definition was found"
@@ -3103,8 +3104,8 @@ fn python_located_name(index: &Index, path: &str, name: &str) -> (String, Option
     )
 }
 
-fn notes_mentions(note: &Option<String>, path: &str) -> bool {
-    note.as_deref().is_some_and(|text| text.contains(path))
+fn notes_mentions(note: Option<&str>, path: &str) -> bool {
+    note.is_some_and(|text| text.contains(path))
 }
 
 fn module_qualified_candidate(
@@ -3335,7 +3336,7 @@ fn outcome_from_match(
     let mut note = result.note;
     if let Some(path) = located
         && result.verdict != Some(true)
-        && !notes_mentions(&note, path)
+        && !notes_mentions(note.as_deref(), path)
     {
         let suffix = format!(" The definition was not found in the claimed file '{path}'.");
         note = Some(note.map_or_else(

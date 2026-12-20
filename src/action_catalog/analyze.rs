@@ -621,9 +621,17 @@ fn build_validation_class_consistency(
 fn build_validation_module_consistency(
     values: &Map<String, Value>,
 ) -> Result<ActionRequest, ActionError> {
+    let modules = build::string_list(values, "modules");
+    let module_paths = build::string_list(values, "module_paths");
+    if modules.len() != module_paths.len() {
+        return Err(ActionError::field(
+            "module_paths",
+            "must have the same length as modules",
+        ));
+    }
     let body = json!({
-        "modules": build::string_list(values, "modules"),
-        "module_paths": build::string_list(values, "module_paths"),
+        "modules": modules,
+        "module_paths": module_paths,
     });
     Ok(ActionRequest {
         method: "POST",

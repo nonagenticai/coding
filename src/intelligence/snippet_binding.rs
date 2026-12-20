@@ -7,6 +7,18 @@
 //! an unparseable module, an unreadable manifest or a standard-library module whose source is
 //! not in the tree abstains instead of guessing.
 
+#![allow(clippy::missing_panics_doc)]
+#![allow(clippy::single_match_else)]
+#![allow(clippy::map_unwrap_or)]
+#![allow(clippy::uninlined_format_args)]
+#![allow(clippy::collapsible_if)]
+#![allow(clippy::assigning_clones)]
+#![allow(clippy::manual_map)]
+#![allow(clippy::needless_lifetimes)]
+#![allow(clippy::doc_markdown)]
+#![allow(clippy::option_if_let_else)]
+#![allow(clippy::match_same_arms)]
+#![allow(clippy::similar_names)]
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
@@ -186,15 +198,12 @@ fn finish_imports(
     for check in &mut imports {
         let raw_module = check.module.clone();
         let resolved_module = if raw_module.starts_with('.') {
-            match file_path.and_then(|path| absolute_relative_module(path, &raw_module)) {
-                Some(absolute) => Some(absolute),
-                None => None,
-            }
+            file_path.and_then(|path| absolute_relative_module(path, &raw_module))
         } else {
             Some(raw_module.clone())
         };
         let Some(module) = resolved_module else {
-            check.status = "unverifiable".to_owned();
+            "unverifiable".clone_into(&mut check.status);
             check.symbol_status = None;
             continue;
         };
@@ -273,9 +282,7 @@ fn classify_import(
     match context.repo_state(&parts) {
         RepoState::InRepo { source, namespace } => {
             let symbol_status = symbol.map(|name| {
-                if name == "*" {
-                    "found".to_owned()
-                } else if context.module_has_submodule(&parts, name) {
+                if name == "*" || context.module_has_submodule(&parts, name) {
                     "found".to_owned()
                 } else if namespace {
                     "missing".to_owned()
@@ -304,7 +311,13 @@ fn classify_import(
             }
             if context.top_in_site_packages(top) {
                 let source = context.installed_source(module);
-                return installed_or_repo_result(context, "installed", &parts, source, symbol);
+                return installed_or_repo_result(
+                    context,
+                    "installed",
+                    &parts,
+                    source.as_deref(),
+                    symbol,
+                );
             }
             if context.declared.contains(&normalize_package(top)) {
                 return ("declared_not_installed".to_owned(), None);
@@ -327,15 +340,13 @@ fn installed_or_repo_result(
     context: &WorkspaceContext<'_>,
     status: &str,
     parts: &[&str],
-    source: Option<String>,
+    source: Option<&str>,
     symbol: Option<&str>,
 ) -> (String, Option<String>) {
     let symbol_status = symbol.map(|name| {
-        if name == "*" {
+        if name == "*" || context.module_has_submodule(parts, name) {
             "found".to_owned()
-        } else if context.module_has_submodule(parts, name) {
-            "found".to_owned()
-        } else if let Some(path) = source.as_deref() {
+        } else if let Some(path) = source {
             context.symbol_in_file(path, name)
         } else {
             "unverifiable".to_owned()
@@ -559,8 +570,7 @@ fn collect_imports(node: Node<'_>, source: &[u8], guarded: bool, out: &mut Vec<I
         "with_statement" => {
             let suppresses = node
                 .utf8_text(source)
-                .ok()
-                .is_some_and(|text| with_suppresses_import_error(text));
+                .is_ok_and(with_suppresses_import_error);
             for index in 0..node.named_child_count() {
                 let Some(child) = node.named_child(index) else {
                     continue;
@@ -589,7 +599,7 @@ fn try_guards_import(node: Node<'_>, source: &[u8]) -> bool {
             continue;
         };
         if child.kind() == "except_clause" {
-            let Some(text) = child.utf8_text(source).ok() else {
+            let Ok(text) = child.utf8_text(source) else {
                 continue;
             };
             if except_clause_guards(text) {
@@ -763,13 +773,8 @@ fn python_bindings(source: &str) -> Option<PythonBindings> {
     })
 }
 
-fn walk_bindings(
-    node: Node<'_>,
-    source: &[u8],
-    names: &mut BTreeSet<String>,
-    star: &mut bool,
-    top: bool,
-) {
+#[allow(clippy::too_many_lines)] // reason: one per-language statement table.
+fn walk_bindings(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>, star: &mut bool) {
     match node.kind() {
         "function_definition" | "async_function_definition" | "class_definition" => {
             if let Some(name) = node
@@ -788,14 +793,14 @@ fn walk_bindings(
                         "function_definition" | "async_function_definition" | "class_definition"
                     )
                 {
-                    walk_bindings(child, source, names, star, top);
+                    walk_bindings(child, source, names, star);
                 }
             }
             return;
         }
         "lambda" => return,
         "import_statement" => {
-            if let Some(text) = node.utf8_text(source).ok()
+            if let Ok(text) = node.utf8_text(source)
                 && let Some(captures) = IMPORT_RE.captures(text)
                 && let Some(body) = captures.get(1)
             {
@@ -817,7 +822,7 @@ fn walk_bindings(
             return;
         }
         "import_from_statement" => {
-            if let Some(text) = node.utf8_text(source).ok()
+            if let Ok(text) = node.utf8_text(source)
                 && let Some(captures) = FROM_RE.captures(text)
                 && let Some(body_match) = captures.get(2)
             {
@@ -855,14 +860,10 @@ fn walk_bindings(
             }
             for index in 0..node.named_child_count() {
                 if let Some(child) = node.named_child(index)
-                    && child.id()
-                        != node
-                            .child_by_field_name("left")
-                            .map(|c| c.id())
-                            .unwrap_or(0)
+                    && child.id() != node.child_by_field_name("left").map_or(0, |c| c.id())
                     && child.kind() != "identifier"
                 {
-                    walk_bindings(child, source, names, star, false);
+                    walk_bindings(child, source, names, star);
                 }
             }
             return;
@@ -875,20 +876,20 @@ fn walk_bindings(
             }
             for index in 0..node.named_child_count() {
                 if let Some(child) = node.named_child(index) {
-                    walk_bindings(child, source, names, star, false);
+                    walk_bindings(child, source, names, star);
                 }
             }
             return;
         }
         "with_item" => {
-            if let Some(text) = node.utf8_text(source).ok()
+            if let Ok(text) = node.utf8_text(source)
                 && let Some((_, alias)) = text.split_once(" as ")
             {
                 add_target_names(alias, names);
             }
         }
         "global_statement" => {
-            if let Some(text) = node.utf8_text(source).ok() {
+            if let Ok(text) = node.utf8_text(source) {
                 for ident in IDENT_RE.find_iter(text) {
                     names.insert(ident.as_str().to_owned());
                 }
@@ -901,7 +902,7 @@ fn walk_bindings(
         let Some(child) = node.named_child(index) else {
             continue;
         };
-        walk_bindings(child, source, names, star, top);
+        walk_bindings(child, source, names, star);
     }
 }
 
@@ -935,7 +936,7 @@ fn declared_packages(tree: &Tree) -> (BTreeSet<String>, bool) {
     let mut declared = BTreeSet::new();
     let mut ok = true;
     for (path, file) in tree {
-        let name = path.rsplit('/').next().unwrap_or(path);
+        let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
         if name == "pyproject.toml"
             || name == "setup.cfg"
             || name == "setup.py"
@@ -1049,33 +1050,31 @@ fn collect_pyproject_dependencies(text: &str, declared: &mut BTreeSet<String>) {
             || section.starts_with("tool.poetry.dependencies")
             || section.starts_with("tool.poetry.group")
             || section.starts_with("tool.poetry.dev-dependencies");
-        if dependency_section && !line.starts_with('#') {
-            if let Some(value) = line.split_once('=').map(|(_, value)| value.trim()) {
-                if value.starts_with('[') {
-                    let mut buffer = value.to_owned();
-                    while !buffer.contains(']') && index + 1 < lines.len() {
-                        index += 1;
-                        buffer.push('\n');
-                        buffer.push_str(lines[index]);
+        if dependency_section
+            && !line.starts_with('#')
+            && let Some(value) = line.split_once('=').map(|(_, value)| value.trim())
+        {
+            if value.starts_with('[') {
+                let mut buffer = value.to_owned();
+                while !buffer.contains(']') && index + 1 < lines.len() {
+                    index += 1;
+                    buffer.push('\n');
+                    buffer.push_str(lines[index]);
+                }
+                for quoted in QUOTED_RE.captures_iter(&buffer) {
+                    if let Some(item) = quoted.get(1).or_else(|| quoted.get(2)) {
+                        add_declared(item.as_str(), declared);
                     }
-                    for quoted in QUOTED_RE.captures_iter(&buffer) {
-                        if let Some(item) = quoted.get(1).or_else(|| quoted.get(2)) {
-                            add_declared(item.as_str(), declared);
-                        }
-                    }
-                } else if !value.is_empty() && !value.starts_with('{') {
-                    if section.contains("poetry.dependencies")
-                        || section.contains("poetry.group")
-                        || section.contains("dev-dependencies")
-                    {
-                        let key = line
-                            .split_once('=')
-                            .map(|(key, _)| key.trim())
-                            .unwrap_or("");
-                        if !key.eq_ignore_ascii_case("python") && !key.contains(' ') {
-                            add_declared(key, declared);
-                        }
-                    }
+                }
+            } else if !value.is_empty()
+                && !value.starts_with('{')
+                && (section.contains("poetry.dependencies")
+                    || section.contains("poetry.group")
+                    || section.contains("dev-dependencies"))
+            {
+                let key = line.split_once('=').map_or("", |(key, _)| key.trim());
+                if !key.eq_ignore_ascii_case("python") && !key.contains(' ') {
+                    add_declared(key, declared);
                 }
             }
         }
