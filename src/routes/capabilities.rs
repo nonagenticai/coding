@@ -479,6 +479,7 @@ const SCHEMAS: &[&str] = &[
     "coding.code_validation/1",
     "coding.closure_audit/1",
     "coding.closures/1",
+    "coding.closures.export/1",
 ];
 
 /// Duplication discovery modes supported by this runner/engine build.

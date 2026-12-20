@@ -14,6 +14,7 @@ import { languageLabel, languagesForFamily } from './capabilities';
 export type ResultViewKind =
 	| 'analysis'
 	| 'checks'
+	| 'closure'
 	| 'hunt'
 	| 'command'
 	| 'intelligence'
@@ -75,6 +76,7 @@ export function resultKind(result: unknown): ResultViewKind {
 	const record = asRecord(result);
 	if (!record) return 'generic';
 	if (nonEmptyArray(record.analysis)) return 'analysis';
+	if (isClosureResultRecord(record)) return 'closure';
 	if (isHuntResultRecord(record)) return 'hunt';
 	if (intelligenceKind(record)) return 'intelligence';
 	if (hasParity(record)) return 'parity';
@@ -85,6 +87,15 @@ export function resultKind(result: unknown): ResultViewKind {
 	if (hasFiles(record)) return 'files';
 	if (nonEmptyArray(record.checks)) return 'checks';
 	return 'generic';
+}
+
+function isClosureResultRecord(record: Record<string, unknown>): boolean {
+	const schema = typeof record.schema === 'string' ? record.schema : '';
+	return (
+		schema === 'coding.closure_audit/1' ||
+		schema.startsWith('coding.closure_audit/') ||
+		schema === 'coding.closures.export/1'
+	);
 }
 
 function isHuntResultRecord(record: Record<string, unknown>): boolean {
@@ -1073,6 +1084,190 @@ export function resultHunt(result: unknown): HuntResultView | null {
 		truncated: record.truncated === true,
 		digest: optionalString(record.digest),
 		recheck: recheckRecord ? normalizeRecheckRecord(recheckRecord) : null,
+	};
+}
+
+// ── Closure audit results (`coding.closure_audit/1`, `coding.closures.export/1`) ────────────
+
+export interface ClosureFindingView {
+	rule_id: string;
+	severity: string;
+	category: string;
+	classification: string;
+	message: string;
+	closed_ref: string;
+	path: string;
+	line: number | null;
+	evidence: string;
+	fingerprint: string;
+}
+
+export interface ClosureUnchangedView {
+	fingerprint: string;
+	rule_id: string;
+	severity: string;
+	closed_ref: string;
+	path: string;
+	line: number | null;
+}
+
+export interface ClosureRecheckView {
+	baseline_job_id: string;
+	baseline_findings: number;
+	current_findings: number;
+	counts: { new: number; fixed: number; unchanged: number };
+	new_findings: ClosureFindingView[];
+	fixed_findings: ClosureFindingView[];
+	unchanged: ClosureUnchangedView[];
+}
+
+export interface ClosureSnapshotSummaryView {
+	issues: number;
+	pulls: number;
+	open_issues: number;
+	truncated: boolean;
+	truncated_sections: string[];
+}
+
+export interface ClosureAuditView {
+	schema: string | null;
+	mode: string;
+	repo: string | null;
+	as_of: string | null;
+	source_commit: string | null;
+	snapshot_digest: string | null;
+	rule_set: string | null;
+	findings: ClosureFindingView[];
+	summary: {
+		total: number;
+		by_severity: Record<string, number>;
+		by_rule: Record<string, number>;
+		by_classification: Record<string, number>;
+	};
+	files_scanned: number;
+	items_checked: number;
+	truncated: boolean;
+	source_truncated: boolean;
+	digest: string | null;
+	recheck: ClosureRecheckView | null;
+	snapshot: ClosureSnapshotSummaryView | null;
+}
+
+function normalizeClosureFinding(raw: unknown): ClosureFindingView | null {
+	const record = asRecord(raw);
+	if (!record) return null;
+	return {
+		rule_id: safeString(record.rule_id),
+		severity: safeString(record.severity, 'unknown'),
+		category: safeString(record.category),
+		classification: safeString(record.classification, 'confirmed'),
+		message: safeString(record.message),
+		closed_ref: safeString(record.closed_ref),
+		path: safeString(record.path),
+		line: optionalCount(record.line),
+		evidence: safeString(record.evidence),
+		fingerprint: safeString(record.fingerprint),
+	};
+}
+
+function normalizeClosureFindings(value: unknown): ClosureFindingView[] {
+	const out: ClosureFindingView[] = [];
+	for (const item of Array.isArray(value) ? value : []) {
+		const finding = normalizeClosureFinding(item);
+		if (finding) out.push(finding);
+	}
+	return out;
+}
+
+function normalizeClosureRecheck(record: Record<string, unknown>): ClosureRecheckView {
+	const newFindings = normalizeClosureFindings(record.new);
+	const fixedFindings = normalizeClosureFindings(record.fixed);
+	const unchanged: ClosureUnchangedView[] = [];
+	for (const item of Array.isArray(record.unchanged) ? record.unchanged : []) {
+		const row = asRecord(item);
+		if (!row) continue;
+		unchanged.push({
+			fingerprint: safeString(row.fingerprint),
+			rule_id: safeString(row.rule_id),
+			severity: safeString(row.severity, 'unknown'),
+			closed_ref: safeString(row.closed_ref),
+			path: safeString(row.path),
+			line: optionalCount(row.line),
+		});
+	}
+	const countsRecord = asRecord(record.counts);
+	return {
+		baseline_job_id: safeString(record.baseline_job_id),
+		baseline_findings: optionalCount(record.baseline_findings) ?? 0,
+		current_findings: optionalCount(record.current_findings) ?? 0,
+		counts: {
+			new: optionalCount(countsRecord?.new) ?? newFindings.length,
+			fixed: optionalCount(countsRecord?.fixed) ?? fixedFindings.length,
+			unchanged: optionalCount(countsRecord?.unchanged) ?? unchanged.length,
+		},
+		new_findings: newFindings,
+		fixed_findings: fixedFindings,
+		unchanged,
+	};
+}
+
+/** Normalize a closure audit or closure snapshot export result; null for any other shape. */
+export function resultClosure(result: unknown): ClosureAuditView | null {
+	const record = asRecord(result);
+	if (!record || !isClosureResultRecord(record)) return null;
+	const findings = normalizeClosureFindings(record.findings);
+	const summaryRecord = asRecord(record.summary);
+	const bySeverity = numberMap(summaryRecord?.by_severity);
+	const byRule = numberMap(summaryRecord?.by_rule);
+	const byClassification = numberMap(summaryRecord?.by_classification);
+	if (Object.keys(bySeverity).length === 0) {
+		for (const finding of findings) {
+			bySeverity[finding.severity] = (bySeverity[finding.severity] ?? 0) + 1;
+		}
+	}
+	if (Object.keys(byRule).length === 0) {
+		for (const finding of findings) {
+			if (!finding.rule_id) continue;
+			byRule[finding.rule_id] = (byRule[finding.rule_id] ?? 0) + 1;
+		}
+	}
+	if (Object.keys(byClassification).length === 0) {
+		for (const finding of findings) {
+			byClassification[finding.classification] = (byClassification[finding.classification] ?? 0) + 1;
+		}
+	}
+	const snapshotRecord = asRecord(record.snapshot);
+	const recheckRecord = asRecord(record.recheck);
+	return {
+		schema: optionalString(record.schema),
+		mode: safeString(record.mode, snapshotRecord ? 'snapshot' : 'audit'),
+		repo: optionalString(record.repo),
+		as_of: optionalString(record.as_of),
+		source_commit: optionalString(record.source_commit),
+		snapshot_digest: optionalString(record.snapshot_digest),
+		rule_set: optionalString(record.rule_set),
+		findings,
+		summary: {
+			total: optionalCount(summaryRecord?.total) ?? findings.length,
+			by_severity: bySeverity,
+			by_rule: byRule,
+			by_classification: byClassification,
+		},
+		files_scanned: safeCount(record.files_scanned),
+		items_checked: safeCount(record.items_checked),
+		truncated: record.truncated === true,
+		source_truncated: record.source_truncated === true,
+		digest: optionalString(record.digest),
+		recheck: recheckRecord ? normalizeClosureRecheck(recheckRecord) : null,
+		snapshot: snapshotRecord
+			? {
+					issues: Array.isArray(snapshotRecord.issues) ? snapshotRecord.issues.length : 0,
+					pulls: Array.isArray(snapshotRecord.pulls) ? snapshotRecord.pulls.length : 0,
+					open_issues: Array.isArray(snapshotRecord.open_issues) ? snapshotRecord.open_issues.length : 0,
+					truncated: snapshotRecord.truncated === true,
+					truncated_sections: stringList(snapshotRecord.truncated_sections),
+				}
+			: null,
 	};
 }
 

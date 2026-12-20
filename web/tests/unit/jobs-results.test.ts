@@ -2,6 +2,7 @@ import { cleanup, render, screen } from '@testing-library/svelte';
 import { afterEach, describe, expect, it } from 'vitest';
 import JobResult from '../../src/lib/jobs/JobResult.svelte';
 import {
+	resultClosure,
 	resultCommand,
 	resultCrateMaps,
 	resultFiles,
@@ -78,6 +79,41 @@ const RECHECK_RESULT = {
 		],
 		counts: { new: 1, fixed: 1, unchanged: 1 },
 	},
+};
+
+const CLOSURE_FINDING = {
+	rule_id: 'closure.unchecked_dod',
+	severity: 'medium',
+	category: 'completeness',
+	classification: 'unverified',
+	message: 'Definition of Done contains an unchecked task box.',
+	closed_ref: 'issue#42',
+	path: '',
+	line: 9,
+	evidence: '- [ ] not done',
+	fingerprint: 'c'.repeat(64),
+};
+
+const CLOSURE_AUDIT_RESULT = {
+	status: 'succeeded',
+	schema: 'coding.closure_audit/1',
+	mode: 'audit',
+	repo: 'nonagenticai/conveyor',
+	source_commit: 'abc123',
+	snapshot_digest: 'd'.repeat(64),
+	rule_set: 'v2',
+	findings: [CLOSURE_FINDING],
+	summary: {
+		total: 1,
+		by_severity: { medium: 1 },
+		by_rule: { 'closure.unchecked_dod': 1 },
+		by_classification: { unverified: 1 },
+	},
+	files_scanned: 6522,
+	items_checked: 1644,
+	truncated: true,
+	source_truncated: false,
+	digest: 'a'.repeat(64),
 };
 
 describe('result shape classification and normalisation', () => {
@@ -500,6 +536,59 @@ describe('result shape classification and normalisation', () => {
 });
 
 describe('JobResult renders structured views for non-analysis shapes', () => {
+	it('renders closure audit findings, classification and truncation', () => {
+		expect(resultKind(CLOSURE_AUDIT_RESULT)).toBe('closure');
+		const view = resultClosure(CLOSURE_AUDIT_RESULT);
+		expect(view?.summary.by_classification.unverified).toBe(1);
+		expect(view?.truncated).toBe(true);
+		render(JobResult, { result: CLOSURE_AUDIT_RESULT });
+		expect(screen.getByTestId('closure-result')).toBeTruthy();
+		expect(screen.getAllByTestId('closure-finding').length).toBe(1);
+		const body = document.body.textContent ?? '';
+		expect(body).toContain('Closure audit');
+		expect(body).toContain('closure.unchecked_dod');
+		expect(body).toContain('unverified');
+		expect(body).toContain('issue#42');
+		expect(body).toContain('rules v2');
+		expect(body).toContain('Closure audit incomplete');
+		expect(screen.queryByText(/No structured view matches/)).toBeNull();
+	});
+
+	it('renders closure snapshot exports and recheck comparisons', () => {
+		const snapshotResult = {
+			status: 'succeeded',
+			schema: 'coding.closures.export/1',
+			snapshot_digest: 'e'.repeat(64),
+			snapshot: {
+				schema: 'coding.closures/1',
+				repo: 'nonagenticai/conveyor',
+				issues: [{ number: 1 }, { number: 2 }],
+				pulls: [{ number: 3 }],
+				open_issues: [4],
+				truncated: false,
+			},
+		};
+		expect(resultKind(snapshotResult)).toBe('closure');
+		expect(resultClosure(snapshotResult)?.snapshot?.issues).toBe(2);
+		const recheckResult = {
+			...CLOSURE_AUDIT_RESULT,
+			mode: 'recheck',
+			recheck: {
+				baseline_job_id: 'job-base',
+				baseline_findings: 2,
+				current_findings: 1,
+				counts: { new: 1, fixed: 0, unchanged: 0 },
+				new: [CLOSURE_FINDING],
+				fixed: [],
+				unchanged: [],
+			},
+		};
+		expect(resultClosure(recheckResult)?.recheck?.counts.new).toBe(1);
+		render(JobResult, { result: recheckResult });
+		expect(screen.getByTestId('closure-recheck')).toBeTruthy();
+		expect(document.body.textContent ?? '').toContain('job-base');
+	});
+
 	it('renders hunt findings, summary, files scanned and recheck comparison', () => {
 		render(JobResult, { result: RECHECK_RESULT });
 		expect(screen.getByTestId('hunt-result')).toBeTruthy();

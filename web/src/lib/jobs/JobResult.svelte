@@ -4,6 +4,7 @@
 	import type { Capabilities } from '$lib/api/types';
 	import AnalysisResult from './AnalysisResult.svelte';
 	import ChecksResult from './ChecksResult.svelte';
+	import ClosureAuditResult from './ClosureAuditResult.svelte';
 	import CommandResult from './CommandResult.svelte';
 	import CrateMapResult from './CrateMapResult.svelte';
 	import FilesResult from './FilesResult.svelte';
@@ -16,6 +17,7 @@
 		auxiliaryChecks,
 		resultAnalysis,
 		resultChecks,
+		resultClosure,
 		resultCommand,
 		resultCrateMaps,
 		resultFiles,
@@ -39,6 +41,7 @@
 	const analysis = $derived(resultAnalysis(result));
 	const checks = $derived(resultChecks(result));
 	const extraChecks = $derived(auxiliaryChecks(result));
+	const closure = $derived(resultClosure(result));
 	const hunt = $derived(resultHunt(result));
 	const command = $derived(resultCommand(result));
 	const intelligence = $derived(resultIntelligence(result));
@@ -58,6 +61,7 @@
 	const hasStructured = $derived(
 		analysis.length > 0 ||
 			checks.length > 0 ||
+			closure !== null ||
 			hunt !== null ||
 			command !== null ||
 			intelligence !== null ||
@@ -99,6 +103,9 @@
 		<ChecksResult {checks} />
 	{/if}
 
+	{#if closure}
+		<ClosureAuditResult view={closure} />
+	{/if}
 	{#if hunt}
 		<HuntResult view={hunt} />
 	{/if}

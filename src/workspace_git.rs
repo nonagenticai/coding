@@ -143,6 +143,303 @@ pub async fn fetch_tree(
     })
 }
 
+/// A selectively materialised repository tree: every blob path from the git-tree listing is
+/// present (so existence checks are exact), while contents are fetched only for the named paths
+/// plus the issue templates.
+pub struct SelectiveTree {
+    pub commit: String,
+    pub tree: Tree,
+    /// The listing was truncated by GitHub, or a needed content blob was skipped by a cap.
+    pub truncated: bool,
+}
+
+struct ListedBlob {
+    path: String,
+    sha: String,
+    size: u64,
+    executable: bool,
+    symlink: bool,
+}
+
+/// The most concurrent blob reads for a selective tree.
+const SELECTIVE_CONTENT_CONCURRENCY: usize = 4;
+
+/// Fetch the repository's complete path list at `git_ref` and only the contents of
+/// `content_paths` and `.github/ISSUE_TEMPLATE/**`, instead of downloading the whole tarball.
+///
+/// # Errors
+///
+/// The same classes as [`fetch_tree`], plus `workspace_git_unavailable` for a failed blob read.
+#[allow(clippy::too_many_lines)]
+pub async fn fetch_tree_with_paths(
+    github_app: Option<&GitHubApp>,
+    allowlist: &[String],
+    repo: &str,
+    git_ref: &str,
+    content_paths: &[String],
+) -> Result<SelectiveTree, AppError> {
+    validate_repo(repo)?;
+    if !crate::allowlist::repo_allowed(allowlist, repo) {
+        return Err(git_error(
+            "source_repo_not_allowed",
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{repo} is not on {}; a workspace may only import an allowlisted repository",
+                crate::allowlist::SOURCE_REPOS_ENV
+            ),
+        ));
+    }
+    if git_ref.is_empty() || git_ref.len() > 255 || git_ref.contains(char::is_whitespace) {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "workspace_invalid",
+            "input.from.ref must be 1..=255 non-whitespace characters",
+        ));
+    }
+    let app = github_app.ok_or_else(|| {
+        git_error(
+            "workspace_git_not_configured",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the GitHub App is not configured, so a repository cannot be imported",
+        )
+    })?;
+    let (token, api) = app
+        .token_and_api_for(repo)
+        .await
+        .map_err(|err| git_error("github_app_error", StatusCode::BAD_GATEWAY, err))?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .redirect(redirect::Policy::none())
+        .build()
+        .map_err(|err| {
+            git_error(
+                "workspace_git_unavailable",
+                StatusCode::BAD_GATEWAY,
+                format!("could not build the GitHub client: {err}"),
+            )
+        })?;
+    let commit = resolve_commit(&client, &api, &token, repo, git_ref).await?;
+    let url = format!("{api}/repos/{repo}/git/trees/{commit}?recursive=1");
+    let response = client
+        .get(&url)
+        .bearer_auth(&token)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "coding")
+        .send()
+        .await
+        .map_err(|err| {
+            git_error(
+                "workspace_git_unavailable",
+                StatusCode::BAD_GATEWAY,
+                format!("could not list the tree for {repo}@{commit}: {err}"),
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err(git_error(
+            "workspace_git_unavailable",
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "GitHub answered {} for the tree of {repo}@{commit}",
+                response.status()
+            ),
+        ));
+    }
+    let body: Value = response.json().await.map_err(|err| {
+        git_error(
+            "workspace_git_unavailable",
+            StatusCode::BAD_GATEWAY,
+            format!("GitHub returned an unreadable tree for {repo}@{commit}: {err}"),
+        )
+    })?;
+    let mut truncated = body["truncated"].as_bool().unwrap_or(false);
+    let mut entries: Vec<ListedBlob> = Vec::new();
+    if let Some(items) = body["tree"].as_array() {
+        for item in items {
+            if item["type"].as_str() != Some("blob") {
+                continue;
+            }
+            let Some(path) = item["path"].as_str() else {
+                continue;
+            };
+            let mode = item["mode"].as_str().unwrap_or("100644");
+            entries.push(ListedBlob {
+                path: path.to_owned(),
+                sha: item["sha"].as_str().unwrap_or_default().to_owned(),
+                size: item["size"].as_u64().unwrap_or(0),
+                executable: mode == "100755",
+                symlink: mode == "120000",
+            });
+        }
+    }
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    let by_path: std::collections::BTreeMap<&str, &ListedBlob> = entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let wanted_owned: std::collections::BTreeSet<String> = content_paths
+        .iter()
+        .cloned()
+        .chain(
+            entries
+                .iter()
+                .filter(|entry| entry.path.starts_with(".github/ISSUE_TEMPLATE/"))
+                .map(|entry| entry.path.clone()),
+        )
+        .collect();
+    let mut wanted: Vec<(&ListedBlob, String)> = Vec::new();
+    let mut total: u64 = 0;
+    for path in wanted_owned {
+        let Some(entry) = by_path.get(path.as_str()) else {
+            continue;
+        };
+        if entry.symlink || entry.sha.is_empty() {
+            continue;
+        }
+        if !limits::file_fits(entry.size) {
+            truncated = true;
+            continue;
+        }
+        total = total.saturating_add(entry.size);
+        if total > u64::try_from(limits::MAX_COMPRESSED_BYTES).unwrap_or(u64::MAX) {
+            truncated = true;
+            break;
+        }
+        wanted.push((entry, entry.sha.clone()));
+    }
+    let mut contents: std::collections::BTreeMap<String, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    let mut queue = wanted.into_iter();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..SELECTIVE_CONTENT_CONCURRENCY {
+        let Some((entry, sha)) = queue.next() else {
+            break;
+        };
+        spawn_blob(
+            &mut set,
+            &client,
+            &api,
+            &token,
+            repo,
+            entry.path.clone(),
+            sha,
+        );
+    }
+    while let Some(joined) = set.join_next().await {
+        let (path, data) = joined.map_err(|err| {
+            git_error(
+                "workspace_git_unavailable",
+                StatusCode::BAD_GATEWAY,
+                format!("a blob reader task failed: {err}"),
+            )
+        })??;
+        contents.insert(path, data);
+        if let Some((entry, sha)) = queue.next() {
+            spawn_blob(
+                &mut set,
+                &client,
+                &api,
+                &token,
+                repo,
+                entry.path.clone(),
+                sha,
+            );
+        }
+    }
+    let mut tree = Tree::new();
+    for entry in entries {
+        let data = contents.remove(&entry.path).unwrap_or_default();
+        tree.insert(
+            entry.path,
+            TreeFile {
+                data,
+                executable: entry.executable && !entry.symlink,
+                symlink: entry.symlink,
+            },
+        );
+    }
+    Ok(SelectiveTree {
+        commit,
+        tree,
+        truncated,
+    })
+}
+
+fn spawn_blob(
+    set: &mut tokio::task::JoinSet<Result<(String, Vec<u8>), AppError>>,
+    client: &reqwest::Client,
+    api: &str,
+    token: &str,
+    repo: &str,
+    path: String,
+    sha: String,
+) {
+    let client = client.clone();
+    let api = api.to_owned();
+    let token = token.to_owned();
+    let repo = repo.to_owned();
+    set.spawn(async move {
+        let data = fetch_blob(&client, &api, &token, &repo, &sha).await?;
+        Ok::<(String, Vec<u8>), AppError>((path, data))
+    });
+}
+
+async fn fetch_blob(
+    client: &reqwest::Client,
+    api: &str,
+    token: &str,
+    repo: &str,
+    sha: &str,
+) -> Result<Vec<u8>, AppError> {
+    let url = format!("{api}/repos/{repo}/git/blobs/{sha}");
+    let response = client
+        .get(&url)
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "coding")
+        .send()
+        .await
+        .map_err(|err| {
+            git_error(
+                "workspace_git_unavailable",
+                StatusCode::BAD_GATEWAY,
+                format!("could not read blob {sha} of {repo}: {err}"),
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err(git_error(
+            "workspace_git_unavailable",
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "GitHub answered {} for blob {sha} of {repo}",
+                response.status()
+            ),
+        ));
+    }
+    let body: Value = response.json().await.map_err(|err| {
+        git_error(
+            "workspace_git_unavailable",
+            StatusCode::BAD_GATEWAY,
+            format!("GitHub returned an unreadable blob {sha} of {repo}: {err}"),
+        )
+    })?;
+    let encoded = body["content"].as_str().ok_or_else(|| {
+        git_error(
+            "workspace_git_unavailable",
+            StatusCode::BAD_GATEWAY,
+            format!("GitHub returned no content for blob {sha} of {repo}"),
+        )
+    })?;
+    let cleaned: String = encoded.chars().filter(|ch| !ch.is_whitespace()).collect();
+    crate::github_app::base64_decode(&cleaned).map_err(|err| {
+        git_error(
+            "workspace_git_unavailable",
+            StatusCode::BAD_GATEWAY,
+            format!("blob {sha} of {repo} is not valid base64: {err}"),
+        )
+    })
+}
+
 /// The validated result of one repository tarball, before its commit is known.
 pub struct ImportedTarball {
     pub tree: Tree,

@@ -479,17 +479,32 @@ exposure, and container health routes.
 ## Closure audit (Rust-only, 2026-12-20)
 
 `closure_audit` is a worker-side kind added in the Rust service with no Python counterpart:
-`mode: snapshot` captures closed issues, closed PRs, bounded conversation comments (one page of up to 10 comments per item, 1000 chars each, bodies bounded to 16000 chars), changed paths and marker-bearing added lines from
-an allowlisted repository as a deterministic `coding.closures/1` document; `mode: audit` (the
-default) is a pure rule engine over that snapshot and a source tree producing
-`coding.closure_audit/1` findings; `mode: recheck` compares finding fingerprints against a
-completed audit job. Rules are lexical/structural: `closure.no_merged_pr`,
-`closure.unmerged_pr`, `closure.unchecked_dod`, `closure.detached_deferral`,
-`claim.missing_path`, `code.stub_in_claimed_path` and `gate.softened_gate`, classified
-`confirmed` or `tracked_debt` (an open tracking issue is named). Known limits: closing links are
-parsed from PR bodies (`Closes/Fixes/Resolves #n`), not GitHub timeline/UI-linked references;
-PR review-comment threads are not captured; a snapshot larger than the 32 MiB inline cap is
-truncated and flagged `truncated` rather than persisted as an artifact.
+`mode: snapshot` captures closed issues, closed PRs, comments for completed issues (one page of
+up to 10 comments per issue, 1000 chars each; issue bodies up to 100000 chars so a Definition of
+Done at the end of a long body survives), changed paths and marker-bearing added lines from an
+allowlisted repository as a deterministic `coding.closures/1` document. Closing links come from
+closing keywords in the pull title/body and, for completed issues still unlinked, GitHub's
+`closedByPullRequestsReferences` GraphQL field (a read-only query). Pull files are read only for
+merged PRs that close a completed issue; pull comments are not read because no rule uses them.
+Any cap sets a named `truncated_sections` entry (`issues`, `pulls`, `open_issues`, `comments`,
+`files`, `links`, `bodies`). `mode: audit` (the default) is a pure rule engine (rule set `v2`)
+over that snapshot and a source tree producing `coding.closure_audit/1` findings; `recheck`
+compares finding fingerprints against a completed audit job. `input.closure_audit` accepts the
+snapshot inline or by `snapshot_job_id` (a completed snapshot job of the same tenant), never
+both. A git source materialises the repository's complete path listing plus only the contents
+the rules read (pull files with marker lines and `.github/ISSUE_TEMPLATE/**`), so a large repo
+(conveyor: 23k files, 438 MB) is not downloaded whole; listing truncation is reported as
+`source_truncated`. Rules are lexical/structural: `closure.no_merged_pr`,
+`closure.unmerged_pr`, `closure.unchecked_dod`, `closure.unfilled_dod`,
+`closure.detached_deferral`, `claim.missing_path`, `code.stub_in_claimed_path` and
+`gate.softened_gate`, classified `confirmed`, `tracked_debt` (an open tracking issue is named)
+or `unverified` (the snapshot or tree was truncated, so an absence claim cannot be confirmed).
+`closure.unchecked_dod` ignores checklist lines derived from the repository's issue templates
+and checklists sitting beside a filled per-`@verify` evidence table; `closure.detached_deferral`
+excludes `Out of scope`/`Non-goals` sections. Known limits: a manual close with no GitHub link
+and no closing keyword remains a finding; PR review-comment threads are not captured; a snapshot
+larger than the 32 MiB cap has its cuts recorded in `truncated_sections` rather than persisted
+as an artifact.
 
 ## Method / evidence
 
