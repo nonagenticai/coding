@@ -406,17 +406,70 @@ fn section_truncated(snapshot: &ClosureSnapshot, section: &str) -> bool {
 
 static STUB_MARKER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?ix)\b(?:TODO|FIXME|XXX|HACK)\b|\b(?:todo|unimplemented)!\s*\(|\bNotImplemented(?:Error)?\b|raise\s+NotImplementedError|throw\s+new\s+Error\(\s*['"]not implemented"#,
+        r#"(?x)
+        \b(?:todo|unimplemented)!\s*\(
+        | \braise\s+NotImplementedError\b
+        | \bNotImplementedError\s*\(
+        | throw\s+new\s+Error\(\s*['"]not implemented
+        | (?:^|\s)(?://[/!]?|/\*+|\*|#|--|<!--)\s*(?:TODO|FIXME|XXX|HACK)\b
+        "#,
     )
     .expect("stub marker regex compiles")
 });
 
 static GATE_BYPASS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?ix)\#\[ignore\b|\b(?:it|test|describe)\.skip\s*\(|\b(?:pytest\.mark\.(?:skip|xfail)|@unittest\.skip)\b|\bcontinue-on-error\s*:\s*true\b|\bif\s*:\s*false\b|\bxfail\b",
+        r#"(?x)
+        ^\s*\#\[ignore\s*\]
+        | \b(?:it|test|describe)\.skip\s*\(\s*(?:['"`]|\))
+        | @?pytest\.mark\.(?:skip|xfail)\b
+        | @unittest\.skip\b
+        | \bcontinue-on-error\s*:\s*true\b
+        | ^\s*if\s*:\s*false\b
+        "#,
     )
     .expect("gate bypass regex compiles")
 });
+
+/// Whether a changed path can carry a code-level closure marker. Documentation, evidence and
+/// data files mention markers (`todo` statuses, `#[ignore]` prose) without being unfinished
+/// code; only source files and workflow files are read by the code rules.
+#[must_use]
+pub fn is_rule_scope_path(path: &str) -> bool {
+    let extension = path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    let source = matches!(
+        extension.as_str(),
+        "rs" | "py"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "mjs"
+            | "cjs"
+            | "go"
+            | "java"
+            | "cs"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "hpp"
+            | "rb"
+            | "php"
+            | "swift"
+            | "kt"
+            | "kts"
+            | "scala"
+            | "sh"
+            | "bash"
+            | "sql"
+    );
+    source
+        || (path.starts_with(".github/workflows/") && matches!(extension.as_str(), "yml" | "yaml"))
+}
 
 /// Whether an added line is relevant to one of the code-level closure rules.
 #[must_use]
@@ -425,16 +478,31 @@ pub(crate) fn is_rule_relevant_added_line(line: &str) -> bool {
 }
 
 /// Explicit deferral phrases. A heading or an `Out of scope` section is not a deferral, and
-/// bare "partially"/"remaining work" occurrences were mostly descriptions of finished work.
+/// bare "deferred", "follow-up" (including the template's "follow-up unit" wording) or "phase 2"
+/// occurrences were mostly prose mentions rather than deferred work.
 const DEFERRAL_TERMS: &[&str] = &[
-    "deferred",
-    "defer to",
-    "deferring",
-    "follow-up",
-    "phase 2",
-    "future work",
+    "deferred to",
+    "deferred until",
+    "deferred for",
+    "deferred after",
+    "is deferred",
+    "are deferred",
+    "be deferred",
+    "was deferred",
+    "were deferred",
+    "remains deferred",
+    "still deferred",
+    "deferred:",
+    "deferred;",
+    "deferred (",
+    "**deferred",
     "not implemented yet",
     "not yet implemented",
+    "follow-up issue",
+    "follow-up task",
+    "follow-up work",
+    "in a follow-up",
+    "follow-up:",
 ];
 
 /// Run the fixed closure rules over one tree and one snapshot.
@@ -623,7 +691,12 @@ pub fn scan_tree_with(
             ));
         }
 
-        for path in promised_paths(&issue.body) {
+        let dod_text = dod
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for path in promised_paths(&dod_text) {
             if !tree.contains_key(&path) {
                 let classification = if tree_incomplete {
                     "unverified"
@@ -648,6 +721,9 @@ pub fn scan_tree_with(
 
         for pull in merged {
             for file in &pull.files {
+                if !is_rule_scope_path(&file.path) {
+                    continue;
+                }
                 let Some(entry) = tree.get(&file.path) else {
                     continue;
                 };
@@ -1138,6 +1214,9 @@ fn is_promised_path(token: &str) -> bool {
     if token.len() <= 2
         || token.len() > 240
         || !token.contains('/')
+        || token.starts_with('/')
+        || token.starts_with('~')
+        || token.contains('$')
         || token.contains("://")
         || token.contains(char::is_whitespace)
         || token.contains('*')
@@ -1169,7 +1248,8 @@ fn promised_paths(body: &str) -> BTreeSet<String> {
         let Some(end) = rest.find('`') else {
             break;
         };
-        let token = rest[..end].trim().trim_start_matches("./");
+        let token = rest[..end].trim();
+        let token = token.strip_prefix("./").unwrap_or(token);
         rest = &rest[end + 1..];
         if is_promised_path(token) {
             paths.insert(token.to_owned());
@@ -1597,7 +1677,11 @@ mod tests {
     fn deferral_with_open_tracker_is_tracked_debt_not_confirmed() {
         let snapshot = ClosureSnapshot {
             schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
-            issues: vec![issue(12, "This is deferred; follow-up in #99.", Vec::new())],
+            issues: vec![issue(
+                12,
+                "This is deferred to phase 2; follow-up issue in #99.",
+                Vec::new(),
+            )],
             open_issues: vec![99],
             ..ClosureSnapshot::default()
         };
@@ -1679,7 +1763,11 @@ mod tests {
     fn missing_promised_path_is_reported() {
         let snapshot = ClosureSnapshot {
             schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
-            issues: vec![issue(15, "Done: `docs/plan.md`.", vec![4])],
+            issues: vec![issue(
+                15,
+                "## Definition of Done\nDone: `docs/plan.md`.",
+                vec![4],
+            )],
             pulls: vec![ClosedPull {
                 number: 4,
                 merged: true,
@@ -1796,13 +1884,18 @@ mod tests {
 
     #[test]
     fn promised_paths_exclude_branches_symbols_and_templates() {
-        let body = "Paths: `docs/plan.md`, `src/lib.rs`. Not paths: `issue/3114-governance`, \
+        let body = "Paths: `docs/plan.md`, `./src/lib.rs`, `.github/workflows/ci.yml`. \
+                    Not paths: `issue/3114-governance`, \
                     `crates/a/src/lib.rs::some_test`, `crate::Mod:fn_name`, `issue/<n>-<slug>`, \
-                    `fix/retry-on-502`.";
+                    `fix/retry-on-502`, `/abs/path.md`, `~/home/a.md`.";
         let paths = promised_paths(body);
         assert_eq!(
             paths.into_iter().collect::<Vec<_>>(),
-            vec!["docs/plan.md".to_owned(), "src/lib.rs".to_owned()]
+            vec![
+                ".github/workflows/ci.yml".to_owned(),
+                "docs/plan.md".to_owned(),
+                "src/lib.rs".to_owned()
+            ]
         );
     }
 
