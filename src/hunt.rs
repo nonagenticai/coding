@@ -134,6 +134,19 @@ pub struct RecheckReport {
     pub counts: RecheckCounts,
 }
 
+/// One tree entry the hunt did not scan, with the reason why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotScanned {
+    /// Workspace-relative path.
+    pub path: String,
+    /// `symlink`, `non_text`, `excluded_by_filter`, `unsupported_extension`,
+    /// `profile_filtered`, `scope_cap` or `not_selected`.
+    pub reason: String,
+}
+
+/// The most not-scanned entries a result lists.
+pub const MAX_NOT_SCANNED: usize = 200;
+
 /// The pure result of scanning one tree with one hunt spec.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HuntScan {
@@ -149,6 +162,12 @@ pub struct HuntScan {
     pub files_scanned: u64,
     /// Tree entries not scanned.
     pub files_skipped: u64,
+    /// Bounded list of not-scanned entries with the reason each was skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_scanned: Vec<NotScanned>,
+    /// Whether the not-scanned list was capped at [`MAX_NOT_SCANNED`].
+    #[serde(default)]
+    pub not_scanned_truncated: bool,
     /// Whether a file, byte, raw-finding or output cap truncated the scan.
     pub truncated: bool,
     /// Digest over the normalized findings.
@@ -174,6 +193,12 @@ pub struct HuntResult {
     pub files_scanned: u64,
     /// Tree entries not scanned.
     pub files_skipped: u64,
+    /// Bounded list of not-scanned entries with the reason each was skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_scanned: Vec<NotScanned>,
+    /// Whether the not-scanned list was capped at [`MAX_NOT_SCANNED`].
+    #[serde(default)]
+    pub not_scanned_truncated: bool,
     /// Whether any cap truncated this run.
     pub truncated: bool,
     /// Digest over `findings`.
@@ -261,12 +286,15 @@ pub fn scan_tree(tree: &Tree, spec: &HuntSpec) -> Result<HuntScan, String> {
         exclude: spec.exclude.clone(),
         languages: Vec::new(),
     };
+    let filter = crate::workspace::PathFilter::new(None, &spec.include, &spec.exclude)
+        .map_err(|error| error.to_string())?;
     let selected = scope.select(tree)?;
     let selected_bytes: usize = selected.values().map(|text| text.len()).sum();
     let mut raw: Vec<RawFinding> = Vec::new();
     let mut raw_truncated = false;
     let mut profiles_applied: BTreeSet<String> = BTreeSet::new();
     let mut files_scanned: usize = 0;
+    let mut scanned_paths: BTreeSet<String> = BTreeSet::new();
     for (path, text) in &selected {
         let file_profile = match explicit {
             Some(profile) => {
@@ -282,8 +310,12 @@ pub fn scan_tree(tree: &Tree, spec: &HuntSpec) -> Result<HuntScan, String> {
             continue;
         };
         files_scanned += 1;
+        scanned_paths.insert((*path).to_owned());
         profiles_applied.insert(profile.to_owned());
-        for detected in detectors::detect(profile, path, text) {
+        let detected_all = detectors::detect(profile, path, text)
+            .into_iter()
+            .chain(detectors::detect_structural(profile, path, text));
+        for detected in detected_all {
             if raw.len() < MAX_RAW_FINDINGS {
                 raw.push(RawFinding {
                     rule_id: detected.rule_id,
@@ -298,6 +330,38 @@ pub fn scan_tree(tree: &Tree, spec: &HuntSpec) -> Result<HuntScan, String> {
             } else {
                 raw_truncated = true;
             }
+        }
+    }
+    let mut not_scanned = Vec::new();
+    let mut not_scanned_truncated = false;
+    let cap_reached = selected.len() >= crate::intelligence::MAX_INTELLIGENCE_FILES
+        || selected_bytes >= usize::try_from(MAX_INTELLIGENCE_BYTES).unwrap_or(usize::MAX);
+    for (path, file) in tree {
+        if scanned_paths.contains(path) {
+            continue;
+        }
+        let reason = if file.symlink {
+            "symlink"
+        } else if std::str::from_utf8(&file.data).is_err() || file.data.contains(&0) {
+            "non_text"
+        } else if !filter.matches(path) {
+            "excluded_by_filter"
+        } else if detectors::profile_for_path(path).is_none() {
+            "unsupported_extension"
+        } else if explicit.is_some_and(|wanted| detectors::profile_for_path(path) != Some(wanted)) {
+            "profile_filtered"
+        } else if cap_reached {
+            "scope_cap"
+        } else {
+            "not_selected"
+        };
+        if not_scanned.len() < MAX_NOT_SCANNED {
+            not_scanned.push(NotScanned {
+                path: path.clone(),
+                reason: reason.to_owned(),
+            });
+        } else {
+            not_scanned_truncated = true;
         }
     }
     raw.sort_by(|a, b| {
@@ -360,6 +424,8 @@ pub fn scan_tree(tree: &Tree, spec: &HuntSpec) -> Result<HuntScan, String> {
         summary,
         files_scanned: u64::try_from(files_scanned).unwrap_or(u64::MAX),
         files_skipped: u64::try_from(files_skipped).unwrap_or(u64::MAX),
+        not_scanned,
+        not_scanned_truncated,
         truncated,
         digest,
     })
@@ -531,6 +597,8 @@ pub async fn execute(
         summary: scan.summary,
         files_scanned: scan.files_scanned,
         files_skipped: scan.files_skipped,
+        not_scanned: scan.not_scanned,
+        not_scanned_truncated: scan.not_scanned_truncated,
         truncated: scan.truncated,
         digest: scan.digest,
         recheck,

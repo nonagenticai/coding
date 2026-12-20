@@ -425,6 +425,74 @@ fn strip_comment<'a>(line: &'a str, profile: &str) -> &'a str {
     line
 }
 
+/// The function-length threshold for `common.oversized_function` (the hunt-agent v1 rule).
+pub const MAX_FUNCTION_LINES: u32 = 100;
+/// The most functions parsed per file for the structural pass.
+const MAX_FUNCTIONS_PER_FILE: usize = 1_000;
+/// The most syntax-error findings emitted per file.
+const MAX_SYNTAX_FINDINGS_PER_FILE: usize = 20;
+
+/// Run the structural (tree-sitter) detectors for one file: syntax errors and oversized
+/// functions. These complement the line-based table above and reuse the same grammars as the
+/// outline and syntax validator.
+#[must_use]
+#[allow(clippy::too_many_lines)] // reason: one bounded structural pass over the parsed file.
+pub fn detect_structural(profile: &str, path: &str, text: &str) -> Vec<Detected> {
+    let mut out = Vec::new();
+    let (_, issues, _) = crate::intelligence::validation::syntax_issues_for_path(
+        path,
+        text,
+        MAX_SYNTAX_FINDINGS_PER_FILE,
+    );
+    let lines: Vec<&str> = text.lines().collect();
+    for issue in issues.into_iter().take(MAX_SYNTAX_FINDINGS_PER_FILE) {
+        let source_line = usize::try_from(issue.line.saturating_sub(1))
+            .ok()
+            .and_then(|index| lines.get(index))
+            .map_or_else(String::new, |line| line.trim().to_owned());
+        let evidence = if source_line.is_empty() {
+            truncate(&format!("{}: {}", issue.kind, issue.message), 160)
+        } else {
+            truncate(&format!("{source_line} ({})", issue.message), 160)
+        };
+        out.push(Detected {
+            rule_id: "common.syntax_error",
+            severity: "high",
+            category: "correctness",
+            message: "source does not parse cleanly under tree-sitter",
+            line: issue.line,
+            column: issue.column,
+            evidence,
+        });
+    }
+    if !PROFILES.contains(&profile) {
+        return out;
+    }
+    for metric in crate::symbols::function_metrics(path, text, MAX_FUNCTIONS_PER_FILE) {
+        if metric.lines <= MAX_FUNCTION_LINES {
+            continue;
+        }
+        let name = if metric.name.is_empty() {
+            "<anonymous>".to_owned()
+        } else {
+            metric.name
+        };
+        out.push(Detected {
+            rule_id: "common.oversized_function",
+            severity: "low",
+            category: "maintainability",
+            message: "function exceeds the 100-line threshold; consider splitting it",
+            line: metric.start_line,
+            column: 1,
+            evidence: truncate(
+                &format!("{name} ({} lines, {})", metric.lines, metric.kind),
+                160,
+            ),
+        });
+    }
+    out
+}
+
 /// Run every detector for `profile` over one file's text.
 #[must_use]
 pub fn detect(profile: &str, _path: &str, text: &str) -> Vec<Detected> {
