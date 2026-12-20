@@ -411,7 +411,7 @@ static STUB_MARKER: LazyLock<Regex> = LazyLock::new(|| {
         | \braise\s+NotImplementedError\b
         | \bNotImplementedError\s*\(
         | throw\s+new\s+Error\(\s*['"]not implemented
-        | (?:^|\s)(?://[/!]?|/\*+|\*|#|--|<!--)\s*(?:TODO|FIXME|XXX|HACK)\b
+        | (?:^|\s)(?://[/!]?|/\*+|\*|\#|--|<!--)\s*(?:TODO|FIXME|XXX|HACK)\b
         "#,
     )
     .expect("stub marker regex compiles")
@@ -438,8 +438,7 @@ static GATE_BYPASS: LazyLock<Regex> = LazyLock::new(|| {
 pub fn is_rule_scope_path(path: &str) -> bool {
     let extension = path
         .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default();
+        .map_or_else(String::new, |(_, ext)| ext.to_ascii_lowercase());
     let source = matches!(
         extension.as_str(),
         "rs" | "py"
