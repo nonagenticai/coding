@@ -8,6 +8,7 @@ use crate::action_catalog::{
     ActionBinding, ActionBuilder, ActionEntry, ActionGroup, Endpoint, ExecutionTarget,
     FieldDescriptor, FieldLimits,
 };
+use crate::closure_audit::{ClosureAuditSpec, ClosureSnapshot};
 use crate::domain::MAX_ANALYZE_SCOPE_GLOBS;
 use crate::domain::{AnalyzeFamily, AnalyzeScope, AnalyzeSpec, JobKind};
 use crate::hunt::HuntSpec;
@@ -252,6 +253,125 @@ fn build_hunt_recheck(values: &Map<String, Value>) -> Result<ActionRequest, Acti
             include: build::string_list(values, "include"),
             exclude: build::string_list(values, "exclude"),
             baseline_job_id: Some(baseline),
+        });
+        Ok(())
+    })
+}
+
+fn closure_audit_fields() -> Vec<FieldDescriptor> {
+    let mut fields = hunt_common_fields();
+    fields.push(
+        FieldDescriptor::choice(
+            "mode",
+            "Mode",
+            "audit runs the closure rules; recheck compares fingerprints against baseline_job_id.",
+            &["audit", "recheck"],
+        )
+        .default_value(json!("audit")),
+    );
+    fields.push(FieldDescriptor::text(
+        "snapshot_json",
+        "Closure snapshot JSON",
+        "Optional coding.closures/1 JSON object. Omit for an empty snapshot.",
+    ));
+    fields.push(FieldDescriptor::string(
+        "baseline_job_id",
+        "Baseline job",
+        "Completed closure_audit job id; required for mode recheck.",
+    ));
+    fields
+}
+
+fn build_closure_audit(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    build::job_request(JobKind::ClosureAudit, values, |input| {
+        let mode = build::string(values, "mode").or(Some("audit".to_owned()));
+        let baseline = build::string(values, "baseline_job_id");
+        if mode.as_deref() == Some("recheck") && baseline.is_none() {
+            return Err(ActionError::field(
+                "baseline_job_id",
+                "is required for mode recheck",
+            ));
+        }
+        let snapshot = match build::string(values, "snapshot_json") {
+            Some(text) => Some(
+                serde_json::from_str::<ClosureSnapshot>(&text)
+                    .map_err(|error| ActionError::field("snapshot_json", error.to_string()))?,
+            ),
+            None => None,
+        };
+        input.closure_audit = Some(ClosureAuditSpec {
+            mode,
+            snapshot,
+            baseline_job_id: baseline,
+            repo: None,
+            max_issues: None,
+            max_pulls: None,
+            as_of: None,
+        });
+        Ok(())
+    })
+}
+
+fn closure_snapshot_fields() -> Vec<FieldDescriptor> {
+    vec![
+        FieldDescriptor::repo(
+            "repo",
+            "Repository",
+            "Allowlisted owner/name repository to snapshot.",
+        )
+        .required(),
+        FieldDescriptor::choice(
+            "mode",
+            "Mode",
+            "snapshot reads closed issues and pull requests from GitHub.",
+            &["snapshot"],
+        )
+        .default_value(json!("snapshot")),
+        FieldDescriptor::integer(
+            "max_issues",
+            "Max issues",
+            "Most closed issues to capture, 1..=5000.",
+            1,
+            5000,
+        ),
+        FieldDescriptor::integer(
+            "max_pulls",
+            "Max pull requests",
+            "Most closed pull requests to capture, 1..=2000.",
+            1,
+            2000,
+        ),
+        FieldDescriptor::string(
+            "as_of",
+            "Snapshot time",
+            "Optional caller-supplied snapshot time label.",
+        ),
+        FieldDescriptor::integer(
+            "timeout_seconds",
+            "Timeout (seconds)",
+            "Job timeout in seconds, 1..=86400.",
+            1,
+            86_400,
+        )
+        .default_value(json!(900)),
+        FieldDescriptor::string(
+            "idempotency_key",
+            "Idempotency key",
+            "Replay with the same key returns the original job for this tenant.",
+        ),
+    ]
+}
+
+fn build_closure_snapshot(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    build::job_request(JobKind::ClosureAudit, values, |input| {
+        input.closure_audit = Some(ClosureAuditSpec {
+            mode: Some("snapshot".to_owned()),
+            snapshot: None,
+            baseline_job_id: None,
+            repo: Some(build::required_string(values, "repo")?),
+            max_issues: build::u32_field(values, "max_issues")?,
+            max_pulls: build::u32_field(values, "max_pulls")?,
+            as_of: build::string(values, "as_of"),
         });
         Ok(())
     })
@@ -558,6 +678,31 @@ pub fn entries() -> Vec<ActionEntry> {
         )
         .fields(hunt_recheck_fields())
         .requires_source(),
+        ActionEntry::new(
+            "job.closure_audit",
+            ActionGroup::Analysis,
+            "Closure audit",
+            "Audit closed GitHub work against a source tree with fixed deterministic rules; \
+             returns evidence-backed findings with stable fingerprints, no LLM and no Pod.",
+            ExecutionTarget::Job,
+            ActionBinding::Job(JobKind::ClosureAudit),
+            JOB_ENDPOINT,
+            build_closure_audit,
+        )
+        .fields(closure_audit_fields())
+        .requires_source(),
+        ActionEntry::new(
+            "job.closure_snapshot",
+            ActionGroup::Analysis,
+            "Closure snapshot",
+            "Capture closed issues, closed pull requests and marker-bearing patch lines from an \
+             allowlisted GitHub repository as a deterministic coding.closures/1 snapshot.",
+            ExecutionTarget::Job,
+            ActionBinding::Job(JobKind::ClosureAudit),
+            JOB_ENDPOINT,
+            build_closure_snapshot,
+        )
+        .fields(closure_snapshot_fields()),
         route_entry(
             "validation.syntax",
             "Syntax validation",

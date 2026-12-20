@@ -125,7 +125,12 @@ cancellation within one 200 ms cancel poll.
   (worker-side reads from allowlisted repositories), `ci_wait` (worker-side bounded poll of
   GitHub check runs/Actions runs; missing checks are never success), `hunt` (worker-side
   deterministic line-based bug-hunter detectors and `recheck` against a baseline job's
-  fingerprints; `input.hunt` closed spec), and `contract` (in-Pod pure-Rust contract scanner,
+  fingerprints; `input.hunt` closed spec), `closure_audit` (worker-side; `snapshot` captures
+  closed issues/closed PRs and marker-bearing added lines from an allowlisted repository as
+  `coding.closures/1` (bounded comments per item; PR-body closing links only; snapshot size
+  capped, excess flagged `truncated`); `audit` is pure over a source tree plus that snapshot and returns
+  `coding.closure_audit/1` findings with stable fingerprints; `recheck` compares against a
+  baseline; no LLM and no Pod), and `contract` (in-Pod pure-Rust contract scanner,
   `input.contract {mode: check|dead_surface|flow|graphql, paths?}` (paths ≤ 100 safe relative
   paths), output schema `coding.contracts/1`). A single-source `contract` job carries the typed
   report in `result.contracts` (bounded 32 KiB); violations and warnings also become check
@@ -1131,6 +1136,7 @@ storage.
 | `project_store.rs`, `projects.rs` | tenant-scoped project groups of workspaces; pure combined graph, statistics and architecture composition (`coding.project_graph/1`, `coding.project_stats/1`, `coding.project_architecture/1`) |
 | `contracts.rs`, `contracts/*` | pure-Rust contract scanning (`check`, `dead_surface`, `flow`, `graphql`) and the `coding.contracts/1` report, run inside the runner Pod |
 | `hunt.rs`, `hunt/detectors.rs` | `hunt` job kind: deterministic line-based bug-hunter detectors, normalized findings with fingerprints, and `recheck` against a baseline |
+| `closure_audit.rs`, `closure_snapshot.rs` | `closure_audit` job kind: read-only GitHub closure snapshot capture (`coding.closures/1`) and pure closed-work audit rules (`coding.closure_audit/1`) with fingerprints and `recheck` |
 | `security/` | in-process regex pattern catalog and validation, workspace redacted scan/grading/hotspots, dependency inventory with explicit degraded outdated/vulnerable responses, advisory sandbox recommendations, async scan store |
 | `testing/` | static test discovery, job-backed test/coverage requests, durable suite DAGs, run history/metrics/trends/flaky/selection/impact/recommendations, report parsers, quality scoring and history |
 | `sessions/` | opt-in TTL-bounded workspace session Pods: model/validation, Kubernetes REST + WebSocket exec client, runtime lifecycle, services, sync/reap and Postgres store |
