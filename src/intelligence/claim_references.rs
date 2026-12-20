@@ -2429,11 +2429,11 @@ fn rust_crate_root(index: &Index, importer: &str) -> String {
         if index.all_paths.contains(&manifest) {
             return dir;
         }
-        let Some((parent, _)) = dir.rsplit_once('/') else {
+        let Some(parent) = dir.rsplit_once('/').map(|(parent, _)| parent.to_owned()) else {
             return String::new();
         };
         dir.clear();
-        dir.push_str(parent);
+        dir.push_str(&parent);
     }
 }
 
@@ -2461,8 +2461,8 @@ fn rust_module_candidate_paths(index: &Index, importer: &str, module: &str) -> V
         }
         if rest.first().copied() == Some("super") {
             rest.remove(0);
-            if let Some((parent, _)) = base.rsplit_once('/') {
-                parent.clone_into(&mut base);
+            if let Some(index) = base.rfind('/') {
+                base.truncate(index);
             }
         }
         (base, rest)
@@ -2471,8 +2471,8 @@ fn rust_module_candidate_paths(index: &Index, importer: &str, module: &str) -> V
         let mut base = importer_dir;
         while rest.first().copied() == Some("super") {
             rest.remove(0);
-            if let Some((parent, _)) = base.rsplit_once('/') {
-                parent.clone_into(&mut base);
+            if let Some(index) = base.rfind('/') {
+                base.truncate(index);
             } else {
                 base.clear();
             }
