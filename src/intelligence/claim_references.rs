@@ -877,7 +877,7 @@ fn clean_js_specifier(spec: &str) -> &str {
         .unwrap_or(spec)
 }
 
-fn parse_js_import_clause(clause: &str, module: &str, info: &mut FileInfo) {
+fn parse_js_import_clause(clause: &str, module: &str, imports: &mut Vec<ParsedImport>) {
     let mut rest = clause.trim().to_owned();
     if let Some(named_start) = rest.find('{')
         && let Some(named_end) = rest[named_start..].find('}')
@@ -896,7 +896,7 @@ fn parse_js_import_clause(clause: &str, module: &str, info: &mut FileInfo) {
             if source_name.is_empty() || local.is_empty() {
                 continue;
             }
-            info.imports.push(ParsedImport {
+            imports.push(ParsedImport {
                 module: module.to_owned(),
                 source_name: source_name.to_owned(),
                 local: local.trim().to_owned(),
@@ -910,7 +910,7 @@ fn parse_js_import_clause(clause: &str, module: &str, info: &mut FileInfo) {
     if let Some(capture) = JS_NAMESPACE_IMPORT_RE.captures(&rest)
         && let Some(local) = capture.get(1)
     {
-        info.imports.push(ParsedImport {
+        imports.push(ParsedImport {
             module: module.to_owned(),
             source_name: "*".to_owned(),
             local: local.as_str().to_owned(),
@@ -925,7 +925,7 @@ fn parse_js_import_clause(clause: &str, module: &str, info: &mut FileInfo) {
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
     });
     if let Some(local) = default {
-        info.imports.push(ParsedImport {
+        imports.push(ParsedImport {
             module: module.to_owned(),
             source_name: local.to_owned(),
             local: local.to_owned(),
@@ -971,7 +971,11 @@ fn parse_js_meta(info: &mut FileInfo) {
         let Some(module) = capture.get(2) else {
             continue;
         };
-        parse_js_import_clause(clause.as_str(), clean_js_specifier(module.as_str()), info);
+        parse_js_import_clause(
+            clause.as_str(),
+            clean_js_specifier(module.as_str()),
+            &mut info.imports,
+        );
     }
     for capture in JS_IMPORT_EQUALS_RE.captures_iter(&info.text) {
         let Some(local) = capture.get(1) else {
