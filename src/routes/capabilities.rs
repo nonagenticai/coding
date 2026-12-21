@@ -379,6 +379,17 @@ const JOB_KINDS: &[JobKindCapability] = &[
     job_kind("traceability", "worker"),
     job_kind("impact", "worker"),
     JobKindCapability {
+        name: "redundancy",
+        execution: "worker",
+        title: Some("Structural redundancy"),
+        description: Some(
+            "Deterministic structural-redundancy candidates (symbol, component and scenario \
+             signatures) in the worker process, with no Pod and no LLM.",
+        ),
+        source_kinds: Some(SOURCE_KINDS),
+        requires_source: Some(true),
+    },
+    JobKindCapability {
         name: "contract",
         execution: "pod",
         title: Some("Contract check"),
