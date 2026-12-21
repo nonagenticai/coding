@@ -4707,7 +4707,7 @@ async fn analyze_duplication_runs_on_manifest_less_python_tree() {
     let source = inline_source(&[
         ("src/a.py", duplicate),
         ("src/b.py", duplicate),
-        ("index.html", "<html><body>docs</body></html>\n"),
+        ("notes.txt", "plain notes\n"),
     ]);
     let mut cancel = Cancellation::new().expect("signal handler");
     let result = exec::run_in_with(
