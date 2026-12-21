@@ -34,7 +34,7 @@ pub const CLOSURE_SNAPSHOT_SCHEMA: &str = "coding.closures/1";
 /// Schema identifier of a `closure_audit` snapshot job's result, which an audit can reference.
 pub const CLOSURE_SNAPSHOT_EXPORT_SCHEMA: &str = "coding.closures.export/1";
 /// Stable rule-set version, included in every result so a rule change is visible.
-pub const RULE_SET: &str = "v2";
+pub const RULE_SET: &str = "v3";
 /// Largest snapshot accepted. The snapshot is bounded facts, not full diffs; 64 MiB holds a
 /// full conveyor history (1.5k issues and 1.5k pull bodies averaging ~12k chars).
 pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
@@ -580,6 +580,8 @@ pub fn scan_tree_with(
     // incomplete, so only the materialiser's own completeness bounds `claim.missing_path`.
     let tree_incomplete = source_truncated;
     let template_lines = template_checklist_lines(tree);
+    let tree_suffixes = tree_path_suffixes(tree);
+    let tree_top_levels = tree_top_levels(tree);
     let mut findings = Vec::new();
 
     for issue in &snapshot.issues {
@@ -693,7 +695,15 @@ pub fn scan_tree_with(
                 claim,
             ));
         }
+        // An issue's DoD evidence table often stays at its template placeholders while the
+        // closing merged PR body records the scenario result. That is recorded evidence, not a
+        // gap, so a row whose `@verify` scenario id appears beside a pass/evidence marker in a
+        // merged closing PR body or an issue comment is not reported.
+        let closing_evidence = closing_evidence_text(&merged, issue);
         for (line, row) in &table.unfilled {
+            if verify_row_evidenced(row, &closing_evidence) {
+                continue;
+            }
             findings.push(make_finding(
                 "closure.unfilled_dod",
                 "medium",
@@ -729,32 +739,35 @@ pub fn scan_tree_with(
             ));
         }
 
-        let dod_text = dod
-            .iter()
-            .map(|(_, line)| line.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        for path in promised_paths(&dod_text) {
-            if !tree.contains_key(&path) {
-                let classification = if tree_incomplete {
-                    "unverified"
-                } else {
-                    tracker_class
-                };
-                findings.push(make_finding(
-                    "claim.missing_path",
-                    "low",
-                    "completeness",
-                    classification,
-                    &closed_ref,
-                    String::new(),
-                    0,
-                    None,
-                    None,
-                    "A path named in the closed issue's Definition of Done is absent from the tree.",
-                    path,
-                ));
+        for path in dod_promised_paths(&dod) {
+            // A DoD path is satisfied when it exists at the root, is a fragment of a real tree
+            // path (relative references such as `routes/channels.rs`), or names a path under a
+            // leading directory the tree does not have (a cross-repository or runtime path).
+            // A path the DoD promises to delete or retire is absent by design.
+            if tree.contains_key(&path)
+                || tree_suffixes.contains(&path)
+                || !starts_with_tree_top_level(&path, &tree_top_levels)
+            {
+                continue;
             }
+            let classification = if tree_incomplete {
+                "unverified"
+            } else {
+                tracker_class
+            };
+            findings.push(make_finding(
+                "claim.missing_path",
+                "low",
+                "completeness",
+                classification,
+                &closed_ref,
+                String::new(),
+                0,
+                None,
+                None,
+                "A path named in the closed issue's Definition of Done is absent from the tree.",
+                path,
+            ));
         }
 
         for pull in merged {
@@ -1265,7 +1278,15 @@ fn is_promised_path(token: &str) -> bool {
         || token.contains('<')
         || token.contains('>')
         || token.contains(':')
+        || token.contains("...")
+        || token.contains('…')
+        || token.contains('@')
         || token.ends_with('/')
+        || token
+            .split('/')
+            .rev()
+            .skip(1)
+            .any(is_extension_list_segment)
     {
         return false;
     }
@@ -1278,6 +1299,17 @@ fn is_promised_path(token: &str) -> bool {
     !extension.is_empty()
         && extension.len() <= 8
         && extension.chars().all(|ch| ch.is_ascii_alphanumeric())
+}
+
+/// A path-like list of bare extensions (`foo.py/.sh/.rs`) is prose, not a promised file path.
+fn is_extension_list_segment(segment: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        ".py", ".sh", ".rs", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".cs", ".c", ".h",
+        ".rb", ".php", ".md", ".json", ".yaml", ".yml", ".toml", ".html", ".css", ".sql",
+    ];
+    EXTENSIONS
+        .iter()
+        .any(|extension| segment.eq_ignore_ascii_case(extension))
 }
 
 fn promised_paths(body: &str) -> BTreeSet<String> {
@@ -1296,6 +1328,118 @@ fn promised_paths(body: &str) -> BTreeSet<String> {
         }
     }
     paths
+}
+
+/// Removal wording: a Definition of Done line that promises deleting or retiring a path
+/// expects that path to be absent from the tree.
+static REMOVAL_PROMISE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:delete[sd]?|deleting|remov(?:e|es|ed|ing)|retire[sd]?|retiring)\b")
+        .expect("removal promise regex compiles")
+});
+
+/// Promised paths from the Definition of Done lines, excluding a path named only on lines
+/// that promise deleting or retiring it.
+fn dod_promised_paths(lines: &[(u32, String)]) -> BTreeSet<String> {
+    let mut seen: BTreeMap<String, bool> = BTreeMap::new();
+    for (_, line) in lines {
+        let removal = REMOVAL_PROMISE.is_match(line);
+        for path in promised_paths(line) {
+            *seen.entry(path).or_default() |= !removal;
+        }
+    }
+    seen.into_iter()
+        .filter_map(|(path, kept)| kept.then_some(path))
+        .collect()
+}
+
+/// Every suffix of every tree path after its leading segments (`a/b/c.rs` -> `b/c.rs`,
+/// `c.rs`), used to resolve a DoD path written relative to a directory rather than the root.
+fn tree_path_suffixes(tree: &Tree) -> BTreeSet<String> {
+    let mut suffixes = BTreeSet::new();
+    for key in tree.keys() {
+        let mut rest = key.as_str();
+        while let Some((_, tail)) = rest.split_once('/') {
+            suffixes.insert(tail.to_owned());
+            rest = tail;
+        }
+    }
+    suffixes
+}
+
+fn tree_top_levels(tree: &Tree) -> BTreeSet<String> {
+    tree.keys()
+        .map(|key| {
+            key.split('/')
+                .next()
+                .map_or_else(String::new, str::to_owned)
+        })
+        .filter(|top| !top.is_empty())
+        .collect()
+}
+
+fn starts_with_tree_top_level(path: &str, top_levels: &BTreeSet<String>) -> bool {
+    if top_levels.is_empty() {
+        return true;
+    }
+    path.split('/')
+        .next()
+        .is_some_and(|top| top_levels.contains(top))
+}
+
+/// Merged closing pull bodies and issue comments joined by newlines for evidence lookups.
+fn closing_evidence_text(merged: &[&ClosedPull], issue: &ClosedIssue) -> String {
+    let mut corpus = String::new();
+    for pull in merged {
+        corpus.push_str(&pull.body);
+        corpus.push('\n');
+    }
+    for comment in &issue.comments {
+        corpus.push_str(comment);
+        corpus.push('\n');
+    }
+    corpus
+}
+
+static VERIFY_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"@verify=([A-Za-z0-9][A-Za-z0-9._-]*)").expect("verify id regex compiles")
+});
+static EVIDENCE_INDICATOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:pass(?:es|ed)?|ok|green|exit\s*0|verified|succeeded|evidence)\b")
+        .expect("evidence indicator regex compiles")
+});
+
+fn contains_id_token(line: &str, id: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut start = 0usize;
+    while let Some(offset) = line[start..].find(id) {
+        let index = start + offset;
+        let end = index + id.len();
+        let before_ok = index == 0
+            || !bytes[index - 1].is_ascii_alphanumeric()
+                && !matches!(bytes[index - 1], b'.' | b'_' | b'-');
+        let after_ok = end == bytes.len()
+            || !bytes[end].is_ascii_alphanumeric() && !matches!(bytes[end], b'.' | b'_' | b'-');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = index + id.len().max(1);
+    }
+    false
+}
+
+/// Whether a `@verify` DoD table row's scenario is recorded in the closing-PR bodies or issue
+/// comments: a line carries the scenario id beside a pass/evidence marker.
+fn verify_row_evidenced(row: &str, corpus: &str) -> bool {
+    let ids: Vec<&str> = VERIFY_ID
+        .captures_iter(row)
+        .filter_map(|capture| capture.get(1).map(regex::Match::as_str))
+        .collect();
+    if ids.is_empty() {
+        return false;
+    }
+    corpus.lines().any(|line| {
+        EVIDENCE_INDICATOR.is_match(line) && ids.iter().any(|id| contains_id_token(line, id))
+    })
 }
 
 /// Compare current findings' fingerprints against a baseline.
@@ -1822,6 +1966,45 @@ mod tests {
                 .iter()
                 .any(|finding| finding.rule_id == "claim.missing_path")
         );
+    }
+
+    #[test]
+    fn missing_promised_path_calibration_excludes_resolved_fragments_and_deletions() {
+        let snapshot = ClosureSnapshot {
+            schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+            issues: vec![issue(
+                16,
+                "## Definition of Done\n\
+                 - [x] path fragment `routes/channels.rs` exists under crates/api\n\
+                 - [x] cross-repo path `gitops-production/deploy/app.yaml`\n\
+                 - [x] delete the retired script `scripts/ci/retired.py`\n\
+                 - [x] extension list `foo.py/.sh/.rs` and ellipsis `.../out/artifact.d`\n\
+                 - [ ] genuinely missing `docs/absent.md`\n",
+                vec![5],
+            )],
+            pulls: vec![ClosedPull {
+                number: 5,
+                merged: true,
+                closing_issues: vec![16],
+                ..ClosedPull::default()
+            }],
+            ..ClosureSnapshot::default()
+        };
+        let tree = tree_of(&[
+            (
+                "crates/api/src/routes/channels.rs",
+                "pub fn channels() {}\n",
+            ),
+            ("docs/README.md", "readme\n"),
+        ]);
+        let scan = scan_tree(&tree, &snapshot).expect("scan");
+        let missing: Vec<&Finding> = scan
+            .findings
+            .iter()
+            .filter(|finding| finding.rule_id == "claim.missing_path")
+            .collect();
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert_eq!(missing[0].evidence, "docs/absent.md");
     }
 
     #[test]

@@ -566,6 +566,34 @@ fn unfilled_dod_evidence_rows_are_reported_with_the_filled_row_skipped() {
 }
 
 #[test]
+fn unfilled_dod_rows_recorded_in_the_closing_pull_body_are_not_reported() {
+    let mut pull = merged_pull(2, vec![44], Vec::new());
+    pull.body = "| `@verify=B1.1` | Passes at head abc (exit 0) | cmd1 |\n\
+                 | B1.2 is mentioned here without a result |\n"
+        .to_owned();
+    let snapshot = ClosureSnapshot {
+        schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+        issues: vec![issue(
+            44,
+            "## Definition of Done\n\
+             | Scenario | Evidence at completion | Verify: |\n|---|---|---|\n\
+             | `@verify=B1.1` | — | cmd1 |\n\
+             | `@verify=B1.2` | PENDING | cmd2 |\n",
+            vec![2],
+        )],
+        pulls: vec![pull],
+        ..ClosureSnapshot::default()
+    };
+    let findings = rules(&snapshot, &tree_of(&[]));
+    let unfilled: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.rule_id == "closure.unfilled_dod")
+        .collect();
+    assert_eq!(unfilled.len(), 1, "{unfilled:?}");
+    assert!(unfilled[0].evidence.contains("B1.2"), "{unfilled:?}");
+}
+
+#[test]
 fn absence_rules_become_unverified_when_the_snapshot_or_tree_is_truncated() {
     let snapshot = ClosureSnapshot {
         schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
