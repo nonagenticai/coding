@@ -453,11 +453,6 @@ impl GitHubApp {
         })
     }
 
-    /// The App identity serving `repo` (`owner/name`): sandbox owners route to the public App.
-    fn identity_for(&self, repo: &str) -> Option<&Identity> {
-        self.public_identity_for(repo).or(self.primary.as_ref())
-    }
-
     /// The primary API base (github.com, or a test stub).
     #[must_use]
     pub fn api_base(&self) -> &str {
