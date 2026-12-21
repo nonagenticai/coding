@@ -1430,10 +1430,12 @@ fn contains_id_token(line: &str, id: &str) -> bool {
 /// Whether a `@verify` DoD table row's scenario is recorded in the closing-PR bodies or issue
 /// comments: a line carries the scenario id beside a pass/evidence marker.
 fn verify_row_evidenced(row: &str, corpus: &str) -> bool {
-    let ids: Vec<&str> = VERIFY_ID
-        .captures_iter(row)
-        .filter_map(|capture| capture.get(1).map(regex::Match::as_str))
-        .collect();
+    let mut ids: Vec<&str> = Vec::new();
+    for capture in VERIFY_ID.captures_iter(row) {
+        if let Some(matched) = capture.get(1) {
+            ids.push(matched.as_str());
+        }
+    }
     if ids.is_empty() {
         return false;
     }
