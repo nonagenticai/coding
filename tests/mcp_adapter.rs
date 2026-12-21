@@ -172,6 +172,7 @@ async fn stdio_jsonrpc_and_tools_list() {
         "github_call",
         "grep",
         "job_apply_files",
+        "job_artifact",
         "job_cancel",
         "job_events",
         "job_files_list",
