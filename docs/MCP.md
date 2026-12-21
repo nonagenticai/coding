@@ -375,6 +375,7 @@ a deterministic `Idempotency-Key` (unless the caller supplies one) recorded in t
 | `job_cancel` | `POST /api/jobs/cancel` |
 | `jobs_list` | `POST /api/jobs/list` (keyset cursor, optional `kind`/`status`) |
 | `job_files_list` | `POST /api/jobs/files` (paged stored changed-file artifacts) |
+| `job_artifact` | `POST /api/jobs/artifacts` (complete stored report artifact JSON; `kind` defaults to `duplication_report`) |
 | `job_apply_files` | `POST /api/jobs/status` → decode + verify `result.files[]` → one pinned `POST /api/workspaces/apply` |
 
 Gate/test run helpers pass `skip_doc_tests`, `test_filter`, `coverage`, `list_tests` and `race`

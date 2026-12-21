@@ -10,7 +10,11 @@ use crate::action_catalog::{
 };
 use crate::closure_audit::{ClosureAuditSpec, ClosureSnapshot};
 use crate::domain::MAX_ANALYZE_SCOPE_GLOBS;
-use crate::domain::{AnalyzeFamily, AnalyzeScope, AnalyzeSpec, JobKind};
+use crate::domain::{
+    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, DuplicationBudget, DuplicationConfigMode,
+    DuplicationGranularity, DuplicationKind, DuplicationMode, DuplicationOptions,
+    DuplicationReportMode, JobKind,
+};
 use crate::hunt::HuntSpec;
 use crate::hunt::detectors;
 
@@ -71,9 +75,180 @@ fn fields() -> Vec<FieldDescriptor> {
     ]
 }
 
+fn duplication_fields() -> Vec<FieldDescriptor> {
+    vec![
+        FieldDescriptor::choice(
+            "mode",
+            "Discovery mode",
+            "bounded (default; the /5 caps and quotas) or exhaustive (complete discovery, coding.duplication/6).",
+            &["bounded", "exhaustive"],
+        ),
+        FieldDescriptor::integer(
+            "budget_max_pairs_verified",
+            "Verification pair budget",
+            "Exhaustive only: maximum verification pairs before a resumable partial result (discovery.cursor).",
+            1,
+            100_000_000,
+        ),
+        FieldDescriptor::string(
+            "cursor",
+            "Resume cursor",
+            "Exhaustive only: opaque discovery.cursor from a budget-exhausted partial result.",
+        ),
+        FieldDescriptor::choice(
+            "granularity",
+            "Granularity",
+            "symbol (default), block (AST statement windows) or both. Block requires runner_capabilities.analyze_blocks.",
+            &["symbol", "block", "both"],
+        ),
+        FieldDescriptor::integer(
+            "block_min_tokens",
+            "Block minimum tokens",
+            "Minimum normalised tokens for a block unit (default 30).",
+            1,
+            10_000,
+        ),
+        FieldDescriptor::integer(
+            "block_min_lines",
+            "Block minimum lines",
+            "Minimum line span for a block unit (default 3).",
+            1,
+            1_000,
+        ),
+        FieldDescriptor::choice(
+            "report",
+            "Report mode",
+            "inline (top-30 clusters, default) or artifact (complete report fetched with POST /api/jobs/artifacts).",
+            &["inline", "artifact"],
+        ),
+        FieldDescriptor::choice(
+            "config",
+            "Config source",
+            "off (default; ignore .jscpd.json) or repo (read its bounded declarative subset).",
+            &["off", "repo"],
+        ),
+        FieldDescriptor::integer(
+            "min_tokens",
+            "Minimum tokens",
+            "Minimum normalised tokens for a unit (1..=100000).",
+            1,
+            100_000,
+        ),
+        FieldDescriptor::integer(
+            "min_lines",
+            "Minimum lines",
+            "Minimum line count for a unit (1..=10000).",
+            1,
+            10_000,
+        ),
+        FieldDescriptor::integer(
+            "min_similarity_bp",
+            "Near similarity (bp)",
+            "Minimum near-similarity in basis points (default 6500; lowering is recorded).",
+            0,
+            10_000,
+        ),
+        FieldDescriptor::list(
+            "kinds",
+            "Clone kinds",
+            "Subset of exact, normalized and near; empty means all three.",
+        )
+        .item_kind(crate::action_catalog::FieldKind::Enum)
+        .enum_values(&["exact", "normalized", "near"]),
+        FieldDescriptor::integer(
+            "threshold_bp",
+            "Gate threshold (bp)",
+            "Optional duplication-ratio threshold in basis points; reports a gate verdict, never fails the job.",
+            0,
+            10_000,
+        ),
+        FieldDescriptor::boolean(
+            "use_default_excludes",
+            "Use default excludes",
+            "Apply the built-in generated/snapshot/locale/minified exclusions.",
+        ),
+    ]
+}
+
+fn duplication_options(values: &Map<String, Value>) -> Result<DuplicationOptions, ActionError> {
+    let parse = |name: &str, raw: &str| -> Result<(), ActionError> {
+        Err(ActionError::field(
+            name,
+            format!("unsupported value {raw:?}"),
+        ))
+    };
+    let config = match build::string(values, "config").as_deref() {
+        None | Some("off") => DuplicationConfigMode::Off,
+        Some("repo") => DuplicationConfigMode::Repo,
+        Some(other) => return parse("config", other).map(|()| DuplicationConfigMode::Off),
+    };
+    let mode = match build::string(values, "mode").as_deref() {
+        None | Some("bounded") => DuplicationMode::Bounded,
+        Some("exhaustive") => DuplicationMode::Exhaustive,
+        Some(other) => return parse("mode", other).map(|()| DuplicationMode::Bounded),
+    };
+    let report = match build::string(values, "report").as_deref() {
+        None | Some("inline") => DuplicationReportMode::Inline,
+        Some("artifact") => DuplicationReportMode::Artifact,
+        Some(other) => return parse("report", other).map(|()| DuplicationReportMode::Inline),
+    };
+    let granularity = match build::string(values, "granularity").as_deref() {
+        None | Some("symbol") => DuplicationGranularity::Symbol,
+        Some("block") => DuplicationGranularity::Block,
+        Some("both") => DuplicationGranularity::Both,
+        Some(other) => {
+            return parse("granularity", other).map(|()| DuplicationGranularity::Symbol);
+        }
+    };
+    let kinds = build::string_list(values, "kinds")
+        .into_iter()
+        .map(|raw| match raw.as_str() {
+            "exact" => Ok(DuplicationKind::Exact),
+            "normalized" => Ok(DuplicationKind::Normalized),
+            "near" => Ok(DuplicationKind::Near),
+            other => Err(ActionError::field(
+                "kinds",
+                format!("unsupported kind {other:?}; use exact, normalized or near"),
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let min_similarity_bp = build::u32_field(values, "min_similarity_bp")?
+        .map(|value| {
+            u16::try_from(value)
+                .map_err(|_| ActionError::field("min_similarity_bp", "must be between 0 and 10000"))
+        })
+        .transpose()?;
+    let budget = build::u64_field(values, "budget_max_pairs_verified")?
+        .map(|max_pairs_verified| DuplicationBudget { max_pairs_verified });
+    Ok(DuplicationOptions {
+        config,
+        mode,
+        budget,
+        cursor: build::string(values, "cursor"),
+        min_tokens: build::u32_field(values, "min_tokens")?,
+        min_lines: build::u32_field(values, "min_lines")?,
+        min_similarity_bp,
+        kinds,
+        threshold_bp: build::u32_field(values, "threshold_bp")?,
+        report,
+        granularity,
+        block_min_tokens: build::u32_field(values, "block_min_tokens")?,
+        block_min_lines: build::u32_field(values, "block_min_lines")?,
+        use_default_excludes: build::boolean(values, "use_default_excludes"),
+    })
+}
+
 fn build_family(
     family: AnalyzeFamily,
     values: &Map<String, Value>,
+) -> Result<ActionRequest, ActionError> {
+    build_family_with(family, values, DuplicationOptions::default())
+}
+
+fn build_family_with(
+    family: AnalyzeFamily,
+    values: &Map<String, Value>,
+    duplication: DuplicationOptions,
 ) -> Result<ActionRequest, ActionError> {
     build::job_request(JobKind::Analyze, values, |input| {
         input.analyze = Some(AnalyzeSpec {
@@ -84,7 +259,7 @@ fn build_family(
                 exclude: build::string_list(values, "exclude"),
                 languages: build::string_list(values, "languages"),
             },
-            duplication: crate::domain::DuplicationOptions::default(),
+            duplication: duplication.clone(),
         });
         Ok(())
     })
@@ -99,7 +274,11 @@ fn build_complexity(values: &Map<String, Value>) -> Result<ActionRequest, Action
 }
 
 fn build_duplication(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
-    build_family(AnalyzeFamily::Duplication, values)
+    build_family_with(
+        AnalyzeFamily::Duplication,
+        values,
+        duplication_options(values)?,
+    )
 }
 
 fn build_dependency(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
@@ -120,6 +299,10 @@ fn entry(
     description: &str,
     builder: ActionBuilder,
 ) -> ActionEntry {
+    let mut fields = fields();
+    if family == AnalyzeFamily::Duplication {
+        fields.extend(duplication_fields());
+    }
     ActionEntry::new(
         format!("analyze.{}", family.as_str()),
         ActionGroup::Analysis,
@@ -130,7 +313,7 @@ fn entry(
         JOB_ENDPOINT,
         builder,
     )
-    .fields(fields())
+    .fields(fields)
     .requires_source()
 }
 
@@ -1253,4 +1436,105 @@ pub fn entries() -> Vec<ActionEntry> {
             build_analysis_docs,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn map(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().expect("object")
+    }
+
+    #[test]
+    fn duplication_action_exposes_the_deep_scan_options_and_other_families_do_not() {
+        let actions = entries();
+        let duplication = actions
+            .iter()
+            .find(|entry| entry.id == "analyze.duplication")
+            .expect("duplication action");
+        let names: Vec<&str> = duplication.fields.iter().map(|field| field.name).collect();
+        for expected in [
+            "mode",
+            "granularity",
+            "report",
+            "config",
+            "kinds",
+            "cursor",
+            "budget_max_pairs_verified",
+            "block_min_tokens",
+            "block_min_lines",
+            "min_tokens",
+            "min_lines",
+            "min_similarity_bp",
+            "threshold_bp",
+            "use_default_excludes",
+        ] {
+            assert!(names.contains(&expected), "missing {expected}: {names:?}");
+        }
+        let structure = actions
+            .iter()
+            .find(|entry| entry.id == "analyze.structure")
+            .expect("structure action");
+        assert!(!structure.fields.iter().any(|field| field.name == "mode"));
+    }
+
+    #[test]
+    fn duplication_options_parse_the_exhaustive_profile() {
+        let values = map(json!({
+            "mode": "exhaustive",
+            "granularity": "both",
+            "report": "artifact",
+            "config": "repo",
+            "kinds": ["exact", "normalized", "near"],
+            "budget_max_pairs_verified": 5000,
+            "cursor": "pairs:5000",
+            "min_tokens": 50,
+            "min_lines": 6,
+            "min_similarity_bp": 6500,
+            "threshold_bp": 100,
+            "block_min_tokens": 30,
+            "block_min_lines": 3,
+            "use_default_excludes": true
+        }));
+        let options = duplication_options(&values).expect("valid options");
+        assert_eq!(options.mode, DuplicationMode::Exhaustive);
+        assert_eq!(options.granularity, DuplicationGranularity::Both);
+        assert_eq!(options.report, DuplicationReportMode::Artifact);
+        assert_eq!(options.config, DuplicationConfigMode::Repo);
+        assert_eq!(
+            options.kinds,
+            vec![
+                DuplicationKind::Exact,
+                DuplicationKind::Normalized,
+                DuplicationKind::Near
+            ]
+        );
+        assert_eq!(
+            options.budget,
+            Some(DuplicationBudget {
+                max_pairs_verified: 5000
+            })
+        );
+        assert_eq!(options.cursor.as_deref(), Some("pairs:5000"));
+        assert_eq!(options.min_tokens, Some(50));
+        assert_eq!(options.min_lines, Some(6));
+        assert_eq!(options.min_similarity_bp, Some(6500));
+        assert_eq!(options.threshold_bp, Some(100));
+        assert_eq!(options.block_min_tokens, Some(30));
+        assert_eq!(options.block_min_lines, Some(3));
+        assert_eq!(options.use_default_excludes, Some(true));
+    }
+
+    #[test]
+    fn duplication_options_default_and_refuse_unknown_values() {
+        let defaults = duplication_options(&map(json!({}))).expect("defaults");
+        assert_eq!(defaults, DuplicationOptions::default());
+        let error = duplication_options(&map(json!({"mode": "fast"}))).expect_err("refused");
+        assert!(error.message.contains("mode"), "{}", error.message);
+        let error =
+            duplication_options(&map(json!({"kinds": ["exact", "fuzzy"]}))).expect_err("refused");
+        assert!(error.message.contains("kinds"), "{}", error.message);
+    }
 }
