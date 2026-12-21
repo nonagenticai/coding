@@ -3005,7 +3005,32 @@ struct JinjaRegion {
 struct OpenElement {
     tag: String,
     start_line: u32,
+    start_byte: usize,
     open_end: usize,
+    marker: bool,
+}
+
+/// Maximum line span of one emitted HTML element unit; larger elements are page wrappers, not
+/// reusable components, and carrying their complete shingle sets in exhaustive mode blows the
+/// Pod's memory budget.
+const MAX_HTML_UNIT_LINES: u32 = 400;
+/// Maximum HTML element units emitted per file (non-overlapping, leaf-most marked elements).
+const MAX_HTML_UNITS_PER_FILE: usize = 512;
+/// Tags whose elements are component candidates even without an `id`/`class` attribute.
+const HTML_COMPONENT_TAGS: &[&str] = &[
+    "form", "table", "section", "nav", "header", "footer", "main", "article", "aside", "dialog",
+    "template", "ul", "ol", "dl",
+];
+/// Wrapper tags that are never emitted as units themselves.
+const HTML_WRAPPER_TAGS: &[&str] = &["html", "head", "body"];
+
+fn html_marked_attributes(bytes: &[u8], tag_end: usize) -> bool {
+    let text = String::from_utf8_lossy(&bytes[..tag_end]).to_ascii_lowercase();
+    text.contains("class=")
+        || text.contains("class =")
+        || text.contains("id=")
+        || text.contains("id =")
+        || text.contains("name=")
 }
 
 fn extract_html_seeds(text: &str, out: &mut LocalExtraction) {
@@ -3187,6 +3212,7 @@ fn find_raw_element_close(bytes: &[u8], start: usize, tag: &str) -> Option<(usiz
 fn extract_html_elements(text: &str, lines: &LineIndex, out: &mut LocalExtraction) {
     let bytes = text.as_bytes();
     let mut stack: Vec<OpenElement> = Vec::new();
+    let mut selected: Vec<(usize, usize)> = Vec::new();
     let mut index = 0usize;
     while index < bytes.len() {
         if bytes[index] == b'{' && matches!(bytes.get(index + 1).copied(), Some(b'%' | b'{' | b'#'))
@@ -3223,22 +3249,40 @@ fn extract_html_elements(text: &str, lines: &LineIndex, out: &mut LocalExtractio
                 }
             }
             if let Some(open) = matched {
-                let symbol = Some(truncate_symbol_text(&open.tag, MAX_LOCAL_SYMBOL_CHARS));
-                out.symbol_seeds.push(Seed {
-                    start_line: open.start_line,
-                    end_line: lines.line_at(tag_end.saturating_sub(1)),
-                    symbol: symbol.clone(),
-                    scope: UnitScope::Symbol,
-                });
-                if let Some((start_line, end_line)) =
-                    line_range_for(text, open.open_end, index, lines)
+                let end_line = lines.line_at(tag_end.saturating_sub(1));
+                let span_lines = end_line.saturating_sub(open.start_line) + 1;
+                let structural = HTML_COMPONENT_TAGS.contains(&open.tag.as_str());
+                let is_wrapper = HTML_WRAPPER_TAGS.contains(&open.tag.as_str());
+                let nested_in_selected = selected
+                    .iter()
+                    .any(|&(start, end)| start >= open.start_byte && end <= tag_end);
+                let byte_span = tag_end.saturating_sub(open.start_byte);
+                let selected_count = selected.len();
+                if !is_wrapper
+                    && (open.marker || structural)
+                    && !nested_in_selected
+                    && span_lines <= MAX_HTML_UNIT_LINES
+                    && byte_span <= 65_536
+                    && selected_count < MAX_HTML_UNITS_PER_FILE
                 {
-                    out.block_seeds.push(Seed {
-                        start_line,
+                    selected.push((open.start_byte, tag_end));
+                    let symbol = Some(truncate_symbol_text(&open.tag, MAX_LOCAL_SYMBOL_CHARS));
+                    out.symbol_seeds.push(Seed {
+                        start_line: open.start_line,
                         end_line,
-                        symbol,
-                        scope: UnitScope::Block,
+                        symbol: symbol.clone(),
+                        scope: UnitScope::Symbol,
                     });
+                    if let Some((start_line, end_line)) =
+                        line_range_for(text, open.open_end, index, lines)
+                    {
+                        out.block_seeds.push(Seed {
+                            start_line,
+                            end_line,
+                            symbol,
+                            scope: UnitScope::Block,
+                        });
+                    }
                 }
             }
             index = tag_end;
@@ -3258,10 +3302,16 @@ fn extract_html_elements(text: &str, lines: &LineIndex, out: &mut LocalExtractio
         }
         if matches!(name.as_str(), "script" | "style" | "textarea") {
             if let Some((close_start, close_end)) = find_raw_element_close(bytes, tag_end, &name) {
+                let start_line = lines.line_at(index);
+                let end_line = lines.line_at(close_end.saturating_sub(1));
+                if end_line.saturating_sub(start_line) + 1 > MAX_HTML_UNIT_LINES {
+                    index = close_end;
+                    continue;
+                }
                 let symbol = Some(truncate_symbol_text(&name, MAX_LOCAL_SYMBOL_CHARS));
                 out.symbol_seeds.push(Seed {
-                    start_line: lines.line_at(index),
-                    end_line: lines.line_at(close_end.saturating_sub(1)),
+                    start_line,
+                    end_line,
                     symbol: symbol.clone(),
                     scope: UnitScope::Symbol,
                 });
@@ -3281,10 +3331,13 @@ fn extract_html_elements(text: &str, lines: &LineIndex, out: &mut LocalExtractio
             index = tag_end;
             continue;
         }
+        let marker = html_marked_attributes(&bytes[index..tag_end]);
         stack.push(OpenElement {
             tag: name,
             start_line: lines.line_at(index),
+            start_byte: index,
             open_end: tag_end,
+            marker,
         });
         index = tag_end;
     }
