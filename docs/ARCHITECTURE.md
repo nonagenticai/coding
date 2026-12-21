@@ -906,7 +906,9 @@ blobs referenced by revision manifests as well as by the current tree and base s
   again; the same key with a different request is `409 idempotency_conflict`.
 - Repository allowlists are split: `CODING_SOURCE_REPOS` authorises reads (`from: git`, `import`,
   `repo_tree`, `repo_file`); `CODING_OUTPUT_REPOS` authorises `github_op` deliveries. Both accept
-  exact `owner/name` entries and `owner/*` organisation patterns.
+  exact `owner/name` entries, `owner/*` organisation patterns, and `*/*` for any repository the
+  configured GitHub credential can access (the credential is then the access boundary).
+  `CODING_CREATE_ORGS` accepts `*` for any organisation.
 
 Workspace routes are a static-path `POST` with JSON body on purpose: conveyor's external action
 engine cannot template a path and sends no body on a GET.
@@ -993,15 +995,17 @@ unknown ops and fields are refused.
 
 ### GitHub App identities
 
-Every GitHub call that mints an installation token — git clone, `repo_tree`/`repo_file`, workspace
-git import, `github_op` delivery and `repo_create` — selects the App identity by the target
-repository's owner. The primary App (`CODING_GITHUB_APP_*`, installed on `nonagenticai`) serves
-every owner not named in `CODING_GITHUB_PUBLIC_APP_OWNERS`; owners listed there (the
-`conveyor-coding` sandbox) use the public App (`CODING_GITHUB_PUBLIC_APP_*`, installation
-`170529260` of App `5029921`, which carries `administration: write` for repository creation).
-Each identity keeps its own installation token cache. The public trio and the owner list are
-all-or-nothing: a partial configuration or an owner list without the App refuses startup rather
-than silently downgrading to the primary identity.
+Every GitHub call — git clone, `repo_tree`/`repo_file`, workspace git import, `github_op`
+delivery, the gateway and `repo_create` — uses the user-scoped token (`CODING_GITHUB_USER_TOKEN_FILE`
+or `CODING_GITHUB_USER_TOKEN`) when one is configured, except owners served by the public App:
+the repositories available are exactly those the user can access, and no App key is needed.
+Without a user token the App identity is selected by the target repository's owner. The primary App (`CODING_GITHUB_APP_*`, installed on
+`nonagenticai`) serves every owner not named in `CODING_GITHUB_PUBLIC_APP_OWNERS`; owners listed
+there (the `conveyor-coding` sandbox) use the public App (`CODING_GITHUB_PUBLIC_APP_*`,
+installation `170529260` of App `5029921`, which carries `administration: write` for repository
+creation). Each identity keeps its own installation token cache. The public trio and the owner
+list are all-or-nothing: a partial configuration or an owner list without the App refuses startup
+rather than silently downgrading to the primary identity.
 
 ## Web console (`web/`)
 

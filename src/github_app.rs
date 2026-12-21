@@ -43,6 +43,15 @@ pub const PUBLIC_PRIVATE_KEY_PATH_ENV: &str = "CODING_GITHUB_PUBLIC_APP_PRIVATE_
 /// `CODING_GITHUB_PUBLIC_APP_OWNERS`: comma/space-separated owners routed to the public App
 /// (for example `conveyor-coding`). Every other owner keeps the primary App.
 pub const PUBLIC_APP_OWNERS_ENV: &str = "CODING_GITHUB_PUBLIC_APP_OWNERS";
+/// `CODING_GITHUB_USER_TOKEN_FILE`: a user-scoped GitHub token (a fine-grained or classic PAT)
+/// in a mounted file. When set, it is used for every GitHub call the service makes — clones,
+/// workspace imports, reads, gateway calls and deliveries — so the repositories available are
+/// exactly those the user can access. Unlike an App installation token it is not an hourly
+/// installation token; it is read once at startup and never logged.
+pub const USER_TOKEN_FILE_ENV: &str = "CODING_GITHUB_USER_TOKEN_FILE";
+/// `CODING_GITHUB_USER_TOKEN`: the same user-scoped token as a direct environment value
+/// (used when [`USER_TOKEN_FILE_ENV`] is unset).
+pub const USER_TOKEN_ENV: &str = "CODING_GITHUB_USER_TOKEN";
 
 /// How long a minted installation token is reused. GitHub issues them for an hour; the margin
 /// covers clock skew and the longest clone.
@@ -193,10 +202,15 @@ struct PublicIdentity {
     identity: Identity,
 }
 
-/// The App identities, with one cached installation token per identity.
+/// The GitHub credentials: an optional user-scoped token, an optional primary App and an
+/// optional public App. A user token, when configured, is preferred for every repository; the
+/// App identities remain for a deployment that only holds App keys.
 pub struct GitHubApp {
-    primary: Identity,
+    primary: Option<Identity>,
     public: Option<PublicIdentity>,
+    user_token: Option<String>,
+    /// The API base used with a user token (github.com, or a test stub).
+    api_base: String,
 }
 
 impl GitHubApp {
@@ -217,7 +231,19 @@ impl GitHubApp {
                 .filter(|value| !value.is_empty())
         };
         let public_owners = read(PUBLIC_APP_OWNERS_ENV);
-        Self::from_parts_with_public(
+        let user_token = match read(USER_TOKEN_FILE_ENV) {
+            Some(path) => {
+                let value = std::fs::read_to_string(&path)
+                    .map_err(|err| format!("{USER_TOKEN_FILE_ENV} {path} cannot be read: {err}"))?;
+                let value = value.trim().to_owned();
+                if value.is_empty() {
+                    return Err(format!("{USER_TOKEN_FILE_ENV} {path} is empty"));
+                }
+                Some(value)
+            }
+            None => read(USER_TOKEN_ENV),
+        };
+        Self::from_parts_full(
             (
                 read(APP_ID_ENV),
                 read(INSTALLATION_ID_ENV),
@@ -229,6 +255,7 @@ impl GitHubApp {
                 read(PUBLIC_PRIVATE_KEY_PATH_ENV),
             ),
             public_owners.as_deref(),
+            user_token,
         )
     }
 
@@ -263,6 +290,25 @@ impl GitHubApp {
         public: (Option<String>, Option<String>, Option<String>),
         public_owners: Option<&str>,
     ) -> Result<Option<Self>, String> {
+        Self::from_parts_full(primary, public, public_owners, None)
+    }
+
+    /// The full configuration rule: primary App, public App and a user-scoped token. At least
+    /// one credential must be configured; a token-only deployment (no App) is valid.
+    ///
+    /// # Errors
+    ///
+    /// The same classes as [`Self::from_parts_with_public`], plus an App key that cannot be
+    /// read or is not an RSA key.
+    pub fn from_parts_full(
+        primary: (Option<String>, Option<String>, Option<String>),
+        public: (Option<String>, Option<String>, Option<String>),
+        public_owners: Option<&str>,
+        user_token: Option<String>,
+    ) -> Result<Option<Self>, String> {
+        let user_token = user_token
+            .map(|token| token.trim().to_owned())
+            .filter(|token| !token.is_empty());
         let primary = Identity::from_parts(
             primary.0,
             primary.1,
@@ -281,6 +327,24 @@ impl GitHubApp {
                 PUBLIC_PRIVATE_KEY_PATH_ENV,
             ),
         )?;
+        let api_base = std::env::var("CODING_GITHUB_API_BASE")
+            .unwrap_or_else(|_| "https://api.github.com".to_owned())
+            .trim_end_matches('/')
+            .to_owned();
+        if primary.is_none() && user_token.is_some() {
+            if public_configured || !owners.is_empty() {
+                return Err(format!(
+                    "{PUBLIC_APP_ID_ENV} needs the primary App ({APP_ID_ENV}, \
+                     {INSTALLATION_ID_ENV}, {PRIVATE_KEY_PATH_ENV})"
+                ));
+            }
+            return Ok(Some(Self {
+                primary: None,
+                public: None,
+                user_token,
+                api_base,
+            }));
+        }
         let Some(primary) = primary else {
             if public_configured || !owners.is_empty() {
                 return Err(format!(
@@ -306,7 +370,12 @@ impl GitHubApp {
                 ));
             }
         };
-        Ok(Some(Self { primary, public }))
+        Ok(Some(Self {
+            primary: Some(primary),
+            public,
+            user_token,
+            api_base,
+        }))
     }
 
     /// A test App pointed at a local API, with a caller-supplied signer.
@@ -316,15 +385,36 @@ impl GitHubApp {
         api_base: &str,
         sign: impl Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static,
     ) -> Self {
+        let api_base = api_base.trim_end_matches('/').to_owned();
         Self {
-            primary: Identity {
+            primary: Some(Identity {
                 app_id: app_id.to_owned(),
                 installation_id: installation_id.to_owned(),
                 sign: Box::new(sign),
-                api_base: api_base.trim_end_matches('/').to_owned(),
+                api_base: api_base.clone(),
                 cached: Mutex::new(None),
-            },
+            }),
             public: None,
+            user_token: None,
+            api_base,
+        }
+    }
+
+    /// Use a user-scoped GitHub token for every call (tests and composition).
+    #[must_use]
+    pub fn with_user_token(mut self, token: &str) -> Self {
+        self.user_token = Some(token.to_owned());
+        self
+    }
+
+    /// A token-only credential (no App), for tests and token-only deployments.
+    #[must_use]
+    pub fn with_user_token_only(token: &str, api_base: &str) -> Self {
+        Self {
+            primary: None,
+            public: None,
+            user_token: Some(token.to_owned()),
+            api_base: api_base.trim_end_matches('/').to_owned(),
         }
     }
 
@@ -351,58 +441,101 @@ impl GitHubApp {
         self
     }
 
-    /// The identity serving `repo` (`owner/name`): sandbox owners route to the public App.
-    fn identity_for(&self, repo: &str) -> &Identity {
+    /// The public App identity when `repo`'s owner is one it serves.
+    fn public_identity_for(&self, repo: &str) -> Option<&Identity> {
         let owner = repo.split_once('/').map_or(repo, |(owner, _)| owner);
-        if let Some(public) = &self.public
-            && public
+        self.public.as_ref().and_then(|public| {
+            public
                 .owners
                 .iter()
                 .any(|allowed| allowed.eq_ignore_ascii_case(owner))
-        {
-            return &public.identity;
-        }
-        &self.primary
+                .then_some(&public.identity)
+        })
+    }
+
+    /// The App identity serving `repo` (`owner/name`): sandbox owners route to the public App.
+    fn identity_for(&self, repo: &str) -> Option<&Identity> {
+        self.public_identity_for(repo).or(self.primary.as_ref())
     }
 
     /// The primary API base (github.com, or a test stub).
     #[must_use]
     pub fn api_base(&self) -> &str {
-        self.primary.api_base()
+        self.primary
+            .as_ref()
+            .map_or(self.api_base.as_str(), Identity::api_base)
     }
 
     /// The API base serving `repo` (github.com, or a test stub).
     #[must_use]
     pub fn api_base_for(&self, repo: &str) -> &str {
-        self.identity_for(repo).api_base()
+        if let Some(public) = self.public_identity_for(repo) {
+            return public.api_base();
+        }
+        if self.user_token.is_some() {
+            return self.api_base.as_str();
+        }
+        self.primary
+            .as_ref()
+            .map_or(self.api_base.as_str(), Identity::api_base)
     }
 
-    /// The primary installation token (kept for callers with no repository owner).
+    /// The primary token: the user token when configured, else the primary App's installation
+    /// token (kept for callers with no repository owner).
     ///
     /// # Errors
     ///
-    /// The same classes as [`Self::installation_token_for`].
+    /// The same classes as [`Self::installation_token_for`], plus `no GitHub credential is
+    /// configured`.
     pub async fn installation_token(&self) -> Result<String, String> {
-        self.primary.installation_token().await
+        if let Some(token) = &self.user_token {
+            return Ok(token.clone());
+        }
+        let identity = self
+            .primary
+            .as_ref()
+            .ok_or_else(|| "no GitHub credential is configured".to_owned())?;
+        identity.installation_token().await
     }
 
-    /// An installation token for `repo` (`owner/name`), selected by its owner.
+    /// A token for `repo` (`owner/name`): the user token when configured, else the App
+    /// installation selected by its owner.
     ///
     /// # Errors
     ///
     /// A `String` naming the failure when the app JWT cannot be signed, the token request
     /// fails or is refused, or the response is unreadable or carries an empty token.
     pub async fn installation_token_for(&self, repo: &str) -> Result<String, String> {
-        self.identity_for(repo).installation_token().await
+        if let Some(public) = self.public_identity_for(repo) {
+            return public.installation_token().await;
+        }
+        if let Some(token) = &self.user_token {
+            return Ok(token.clone());
+        }
+        let identity = self
+            .primary
+            .as_ref()
+            .ok_or_else(|| "no GitHub credential is configured".to_owned())?;
+        identity.installation_token().await
     }
 
-    /// The installation token and trimmed API base for `repo`, from the identity by its owner.
+    /// The token and trimmed API base for `repo`.
     ///
     /// # Errors
     ///
     /// The same classes as [`Self::installation_token_for`].
     pub async fn token_and_api_for(&self, repo: &str) -> Result<(String, String), String> {
-        let identity = self.identity_for(repo);
+        if let Some(public) = self.public_identity_for(repo) {
+            let token = public.installation_token().await?;
+            return Ok((token, public.api_base().trim_end_matches('/').to_owned()));
+        }
+        if let Some(token) = &self.user_token {
+            return Ok((token.clone(), self.api_base.clone()));
+        }
+        let identity = self
+            .primary
+            .as_ref()
+            .ok_or_else(|| "no GitHub credential is configured".to_owned())?;
         let token = identity.installation_token().await?;
         Ok((token, identity.api_base().trim_end_matches('/').to_owned()))
     }
@@ -411,10 +544,13 @@ impl GitHubApp {
     ///
     /// # Errors
     ///
-    /// A `String` naming the failure when the system clock is before the Unix epoch or the
-    /// signer rejects the signing input.
+    /// A `String` naming the failure when no App is configured, the system clock is before the
+    /// Unix epoch, or the signer rejects the signing input.
     pub fn jwt(&self) -> Result<String, String> {
-        self.primary.jwt()
+        self.primary
+            .as_ref()
+            .ok_or_else(|| "no GitHub App is configured".to_owned())?
+            .jwt()
     }
 }
 
@@ -889,6 +1025,49 @@ mod tests {
         assert_eq!(token, "primary-131797507");
         assert_eq!(api, primary);
         assert_eq!(app.api_base_for("nonagenticai/coding"), primary);
+    }
+
+    #[tokio::test]
+    async fn a_user_token_serves_any_repository_without_an_app() {
+        let app = GitHubApp::with_user_token_only("user-pat", "https://api.example");
+        let (token, api) = app
+            .token_and_api_for("NetCare-B-V/planningstool-videoafspraken")
+            .await
+            .expect("a user token needs no App mint");
+        assert_eq!(token, "user-pat");
+        assert_eq!(api, "https://api.example");
+        assert_eq!(
+            app.installation_token_for("NetCare-B-V/planningstool-videoafspraken")
+                .await
+                .expect("user token"),
+            "user-pat"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_user_token_is_preferred_over_a_configured_app() {
+        let base = token_stub("primary").await;
+        let app =
+            GitHubApp::with_signer("1", "2", &base, |_| Ok(vec![1])).with_user_token("user-pat");
+        let (token, api) = app
+            .token_and_api_for("NetCare-B-V/planningstool-videoafspraken")
+            .await
+            .expect("user token");
+        assert_eq!(token, "user-pat");
+        assert_eq!(api, base);
+    }
+
+    #[test]
+    fn a_token_only_configuration_is_valid_without_app_keys() {
+        let app = GitHubApp::from_parts_full(
+            (None, None, None),
+            (None, None, None),
+            None,
+            Some("pat".to_owned()),
+        )
+        .expect("valid")
+        .expect("configured");
+        assert_eq!(app.api_base(), "https://api.github.com");
     }
 
     #[test]

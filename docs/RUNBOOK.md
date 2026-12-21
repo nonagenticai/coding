@@ -23,8 +23,8 @@ built for.
 | `DATABASE_URL`, `BIND_ADDR` | api, worker | required; no default port |
 | `DATABASE_MIGRATE_URL` | api | direct connection for migrations (session advisory lock) |
 | `CODING_DEFAULT_TENANT` | api | tenant for clients that send no header |
-| `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import, github.com git job sources and `repo_tree`/`repo_file`; `owner/name` or `owner/*`, comma-separated |
-| `CODING_OUTPUT_REPOS` | api, worker | write allowlist for `github_op` delivery; `owner/name` or `owner/*`, comma-separated |
+| `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import, github.com git job sources and `repo_tree`/`repo_file`; `owner/name`, `owner/*`, or `*/*` for any repository the credential can access, comma-separated |
+| `CODING_OUTPUT_REPOS` | api, worker | write allowlist for `github_op` delivery; `owner/name`, `owner/*`, or `*/*`, comma-separated |
 | `CODING_API_URL` | worker | where the worker reports; also the base for the runner's changed-file artifact upload |
 | `CODING_WORKER_CONCURRENCY` | worker | default 4, max 8 (bounded by the kata quota) |
 | `CODING_RUNS_NAMESPACE` | worker | where job Pods are created (`coding-runs`) |
@@ -47,12 +47,14 @@ built for.
 | `CODING_GITHUB_APP_ID`, `CODING_GITHUB_APP_INSTALLATION_ID`, `CODING_GITHUB_APP_PRIVATE_KEY_PATH` | api, worker | primary App identity (installed on `nonagenticai`) |
 | `CODING_GITHUB_PUBLIC_APP_ID`, `CODING_GITHUB_PUBLIC_APP_INSTALLATION_ID`, `CODING_GITHUB_PUBLIC_APP_PRIVATE_KEY_PATH` | api, worker | public App identity for sandbox-org repositories (installed on `conveyor-coding` with `administration: write`); all three set together |
 | `CODING_GITHUB_PUBLIC_APP_OWNERS` | api, worker | comma/space-separated repository owners routed to the public App (e.g. `conveyor-coding`); all other owners keep the primary App |
+| `CODING_GITHUB_USER_TOKEN_FILE` | api, worker | a user-scoped GitHub token (fine-grained or classic PAT) in a mounted file; when set it is preferred for every clone, workspace import, read, gateway call and delivery, so access is exactly the user's repository access; token-only deployments need no App |
+| `CODING_GITHUB_USER_TOKEN` | api, worker | the same user token as a direct environment value, used when `CODING_GITHUB_USER_TOKEN_FILE` is unset |
 | `CODING_GITHUB_API_BASE` | worker | optional; GitHub Enterprise API base |
 | `CODING_SCCACHE_BUCKET` | worker | unset/empty disables the compilation cache |
 | `CODING_SCCACHE_ENDPOINT` | worker | **required** with a bucket; the S3 endpoint (this repo is public, so no default address is compiled in) |
 | `CODING_SCCACHE_KEY_PREFIX` | worker | base prefix, default `coding/`; a job writes `<base>git/` or `<base>uploads/` |
 | `CODING_SCCACHE_WRITE_REPOS` | worker | comma-separated repo URLs that use the trusted `git/` namespace; everything else uses `uploads/` |
-| `CODING_CREATE_ORGS` | api, worker | organisations a `repo_create` job may create repositories in (never implied by `CODING_OUTPUT_REPOS`) |
+| `CODING_CREATE_ORGS` | api, worker | organisations a `repo_create` job may create repositories in (never implied by `CODING_OUTPUT_REPOS`); `*` allows any |
 | `CODING_WORKSPACE_RETENTION_SECONDS` | worker | age after which an untouched, unreferenced workspace is reaped (default 7 days) |
 | `CODING_JOB_SPEC` | runner | the one-job spec; set by the worker, never by a caller |
 | `CODING_URL`, `CODING_TENANT`, `CODING_TOKEN` | `coding-mcp` | coding API base URL, `X-Tenant-Id` (default `local`) and optional licence bearer |
