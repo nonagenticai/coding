@@ -2190,7 +2190,7 @@ async fn analyze_typescript_uses_semgrep() {
 }
 
 #[tokio::test]
-async fn analyze_keeps_html_and_shell_unsupported() {
+async fn analyze_accepts_html_duplication_and_keeps_shell_unsupported() {
     let work = WorkDir::new("analyze-static-shell");
     let tools = tools_with(
         work.source(),
@@ -2199,25 +2199,45 @@ async fn analyze_keeps_html_and_shell_unsupported() {
         "echo '{}'; exit 0",
         "echo '[]'; exit 0",
     );
-    for (file, text, expected) in [
-        (
-            "index.html",
-            "<html><body>hi</body></html>\n",
-            "static/HTML",
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let html = exec::run_in_with(
+        &tools,
+        &spec(
+            JobKind::Analyze,
+            Some(inline_source(&[(
+                "index.html",
+                "<html><body><p>hi</p></body></html>\n",
+            )])),
         ),
-        ("deploy.sh", "#!/bin/sh\necho hi\n", "shell"),
-    ] {
-        let mut cancel = Cancellation::new().expect("signal handler");
-        let result = exec::run_in_with(
-            &tools,
-            &spec(JobKind::Analyze, Some(inline_source(&[(file, text)]))),
-            &mut cancel,
-            work.source(),
-        )
-        .await;
-        assert_eq!(result.status, Status::Unsupported, "{result:?}");
-        assert!(result.summary.contains(expected), "{}", result.summary);
-    }
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(html.status, Status::Succeeded, "{html:?}");
+    let duplication = html
+        .checks
+        .iter()
+        .find(|check| check.name == "analysis:duplication")
+        .expect("an analysis:duplication check");
+    assert_eq!(
+        duplication.status,
+        coding::runner::result::CheckStatus::Passed,
+        "{duplication:?}"
+    );
+
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let shell = exec::run_in_with(
+        &tools,
+        &spec(
+            JobKind::Analyze,
+            Some(inline_source(&[("deploy.sh", "#!/bin/sh\necho hi\n")])),
+        ),
+        &mut cancel,
+        work.source(),
+    )
+    .await;
+    assert_eq!(shell.status, Status::Unsupported, "{shell:?}");
+    assert!(shell.summary.contains("shell"), "{}", shell.summary);
 }
 
 #[tokio::test]
