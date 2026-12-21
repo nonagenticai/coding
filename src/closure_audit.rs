@@ -1353,7 +1353,7 @@ fn dod_promised_paths(lines: &[(u32, String)]) -> BTreeSet<String> {
 }
 
 /// Every suffix of every tree path after its leading segments (`a/b/c.rs` -> `b/c.rs`,
-/// `c.rs`), used to resolve a DoD path written relative to a directory rather than the root.
+/// `c.rs`), used to resolve a `DoD` path written relative to a directory rather than the root.
 fn tree_path_suffixes(tree: &Tree) -> BTreeSet<String> {
     let mut suffixes = BTreeSet::new();
     for key in tree.keys() {
@@ -1427,7 +1427,7 @@ fn contains_id_token(line: &str, id: &str) -> bool {
     false
 }
 
-/// Whether a `@verify` DoD table row's scenario is recorded in the closing-PR bodies or issue
+/// Whether a `@verify` `DoD` table row's scenario is recorded in the closing-PR bodies or issue
 /// comments: a line carries the scenario id beside a pass/evidence marker.
 fn verify_row_evidenced(row: &str, corpus: &str) -> bool {
     let mut ids: Vec<&str> = Vec::new();
