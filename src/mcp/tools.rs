@@ -502,6 +502,21 @@ pub(crate) fn definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "workspace_redundancy",
+            "description": "Return deterministic structural-redundancy candidates (coding.redundancy/1) for a workspace snapshot: similar symbol signatures, component dependency/route sets and Gherkin step shingles. Candidates for adjudication only, not semantic equivalence.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "path_prefix": {"type": "string"},
+                    "include": {"type": "array", "items": {"type": "string"}},
+                    "exclude": {"type": "array", "items": {"type": "string"}},
+                    "languages": {"type": "array", "items": {"type": "string"}}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "write",
             "description": "Create or replace a file in a workspace with a pinned expected_revision.",
             "inputSchema": {
@@ -991,6 +1006,9 @@ pub(crate) async fn call(ctx: &Context, name: &str, args: &Value) -> Result<Valu
                 &["paths", "include_workspace_diff"],
             )
             .await
+        }
+        "workspace_redundancy" => {
+            intelligence_tool(ctx, map, "/api/workspaces/redundancy", &[]).await
         }
         "run_check" => run_gate(ctx, "check", map).await,
         "run_test" => run_gate(ctx, "test", map).await,
@@ -3929,7 +3947,7 @@ mod tests {
         let tools = definitions();
         assert_eq!(
             tools.len(),
-            51 + crate::action_catalog::catalog().actions.len()
+            52 + crate::action_catalog::catalog().actions.len()
         );
         let mut marked = 0usize;
         for tool in &tools {

@@ -290,6 +290,7 @@ mid-document. Resources read no local filesystem.
 | `workspace_diagrams` | `POST /api/workspaces/diagrams` (class/package/component/sequence/er/use_case → conveyor-uml/mermaid/plantuml/dot) |
 | `workspace_traceability` | `POST /api/workspaces/traceability` (Gherkin scenarios + artifact anchors + conformance gaps) |
 | `workspace_impact` | `POST /api/workspaces/impact` (affected symbols/components/routes/tests/scenarios for changed paths) |
+| `workspace_redundancy` | `POST /api/workspaces/redundancy` (structural redundancy candidates: symbol signatures, component dependency/route sets, Gherkin step shingles; candidates only, not semantic equivalence) |
 
 `workspace_open` and `workspace_import` accept `read_only: true`; `/api/workspaces/status`
 returns the workspace's `roots[]` with each root's origin and `read_only` flag. A mutation under
@@ -390,13 +391,13 @@ supported.
 `job_wait` returns a terminal job; a job still queued/running at the deadline is returned with
 `wait_timed_out: true`. `job_submit` accepts every job kind the coding service accepts,
 including `command` (bounded allowlisted argv), `github` (PR feedback loop) and the
-worker-side code-intelligence batch kinds `graph`, `diagram`, `architecture`, `traceability`
-and `impact` (no Pod; options in `input.intelligence` — `path_prefix`/`include`/`exclude`/
-`languages` plus `analyses`, `diagrams`, `anchors`, `paths`, `include_workspace_diff`; the
-result document matches the corresponding workspace route, with `status` and, for a workspace
-source, `workspaces` added). `workspace_graph`, `workspace_architecture`, `workspace_diagrams`,
-`workspace_traceability` and `workspace_impact` remain the direct route-backed tools for a
-workspace snapshot. The adapter's journal remains the job index for `job_apply_files` revision
+worker-side code-intelligence batch kinds `graph`, `diagram`, `architecture`, `traceability`,
+`impact` and `redundancy` (no Pod; options in `input.intelligence` — `path_prefix`/`include`/
+`exclude`/`languages` plus `analyses`, `diagrams`, `anchors`, `paths`, `include_workspace_diff`;
+the result document matches the corresponding workspace route, with `status` and, for a
+workspace source, `workspaces` added). `workspace_graph`, `workspace_architecture`,
+`workspace_diagrams`, `workspace_traceability`, `workspace_impact` and `workspace_redundancy`
+remain the direct route-backed tools for a workspace snapshot. The adapter's journal remains the job index for `job_apply_files` revision
 snapshots.
 
 Run helpers submit a job against the current/named workspace and wait bounded to 45 s:

@@ -1,5 +1,5 @@
-//! Worker-side code-intelligence batch jobs: `graph`, `diagram`, `architecture`, `traceability`
-//! and `impact`.
+//! Worker-side code-intelligence batch jobs: `graph`, `diagram`, `architecture`, `traceability`,
+//! `impact` and `redundancy`.
 //!
 //! They run in the WORKER over the job's pinned source tree with no Pod and no process execution.
 //! The document is produced by the same [`crate::intelligence`] pipeline functions the workspace
@@ -30,7 +30,8 @@ struct Materialized {
     workspace_id: Option<String>,
 }
 
-/// Execute one `graph`, `diagram`, `architecture`, `traceability` or `impact` job in the worker.
+/// Execute one `graph`, `diagram`, `architecture`, `traceability`, `impact` or `redundancy` job
+/// in the worker.
 ///
 /// # Errors
 ///
@@ -49,6 +50,7 @@ pub async fn execute(
             | JobKind::Architecture
             | JobKind::Traceability
             | JobKind::Impact
+            | JobKind::Redundancy
     ) {
         let kind_name = claim.kind.as_str();
         return Err(invalid_spec(format!(
@@ -79,6 +81,10 @@ pub async fn execute(
         )
         .map_err(|error| serialize_error(&error))?,
         JobKind::Impact => impact_document(pool, &claim, &source, &scope, &spec).await?,
+        JobKind::Redundancy => serde_json::to_value(
+            crate::intelligence::redundancy_document(&source.tree, &scope).map_err(invalid_spec)?,
+        )
+        .map_err(|error| serialize_error(&error))?,
         other => {
             let kind_name = other.as_str();
             return Err(invalid_spec(format!(
