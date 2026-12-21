@@ -487,7 +487,7 @@ closing keywords in the pull title/body and, for completed issues still unlinked
 `closedByPullRequestsReferences` GraphQL field (a read-only query). Pull files are read only for
 merged PRs that close a completed issue; pull comments are not read because no rule uses them.
 Any cap sets a named `truncated_sections` entry (`issues`, `pulls`, `open_issues`, `comments`,
-`files`, `links`, `bodies`). `mode: audit` (the default) is a pure rule engine (rule set `v2`)
+`files`, `links`, `bodies`). `mode: audit` (the default) is a pure rule engine (rule set `v3`)
 over that snapshot and a source tree producing `coding.closure_audit/1` findings; `recheck`
 compares finding fingerprints against a completed audit job. `input.closure_audit` accepts the
 snapshot inline or by `snapshot_job_id` (a completed snapshot job of the same tenant), never
