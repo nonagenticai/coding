@@ -3082,14 +3082,22 @@ fn extract_jinja_regions(text: &str, lines: &LineIndex, out: &mut LocalExtractio
                 if let Some(position) = stack.iter().rposition(|region| region.kind == kind) {
                     let region = stack.remove(position);
                     stack.truncate(position);
+                    let start_line = lines.line_at(region.start);
+                    let end_line = lines.line_at(tag_end.saturating_sub(1));
+                    let too_large = end_line.saturating_sub(start_line) + 1 > MAX_HTML_UNIT_LINES
+                        || tag_end.saturating_sub(region.start) > 65_536
+                        || out.symbol_seeds.len() >= MAX_HTML_UNITS_PER_FILE * 2;
+                    if too_large {
+                        continue;
+                    }
                     let symbol = if region.name.is_empty() {
                         None
                     } else {
                         Some(region.name.clone())
                     };
                     out.symbol_seeds.push(Seed {
-                        start_line: lines.line_at(region.start),
-                        end_line: lines.line_at(tag_end.saturating_sub(1)),
+                        start_line,
+                        end_line,
                         symbol: symbol.clone(),
                         scope: UnitScope::Symbol,
                     });
