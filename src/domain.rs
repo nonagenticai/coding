@@ -81,6 +81,9 @@ pub enum JobKind {
     /// Change impact (`coding.impact/1`) for changed paths over a source tree
     /// (worker-side; no Pod).
     Impact,
+    /// Structural redundancy candidates (`coding.redundancy/1`) over a source tree
+    /// (worker-side; no Pod).
+    Redundancy,
     /// Check a source tree against declared contracts (`coding.contracts/1`); runs in the
     /// runner Pod because it parses untrusted source.
     Contract,
@@ -127,6 +130,7 @@ impl JobKind {
             Self::Architecture => "architecture",
             Self::Traceability => "traceability",
             Self::Impact => "impact",
+            Self::Redundancy => "redundancy",
             Self::Contract => "contract",
             Self::CiWait => "ci_wait",
             Self::Hunt => "hunt",
@@ -168,6 +172,7 @@ impl JobKind {
             "architecture" => Self::Architecture,
             "traceability" => Self::Traceability,
             "impact" => Self::Impact,
+            "redundancy" => Self::Redundancy,
             "contract" => Self::Contract,
             "ci_wait" => Self::CiWait,
             "hunt" => Self::Hunt,
@@ -1063,7 +1068,7 @@ pub struct IntelligenceDiagram {
 }
 
 /// The code-intelligence options for the batch kinds `graph`, `diagram`, `architecture`,
-/// `traceability` and `impact`. Closed and `deny_unknown_fields`: scope fields apply to all five
+/// `traceability`, `impact` and `redundancy`. Closed and `deny_unknown_fields`: scope fields apply to all five
 /// and each kind-specific field is refused for the other kinds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -2611,6 +2616,7 @@ fn needs_source(kind: JobKind) -> bool {
             | JobKind::Architecture
             | JobKind::Traceability
             | JobKind::Impact
+            | JobKind::Redundancy
             | JobKind::Contract
             | JobKind::Hunt
     )
@@ -2625,6 +2631,7 @@ fn is_intelligence_kind(kind: JobKind) -> bool {
             | JobKind::Architecture
             | JobKind::Traceability
             | JobKind::Impact
+            | JobKind::Redundancy
     )
 }
 
@@ -3411,7 +3418,7 @@ impl JobInput {
         Ok(())
     }
 
-    /// `input.intelligence` is only for the five code-intelligence batch kinds; diagram kinds
+    /// `input.intelligence` is only for the six code-intelligence batch kinds; diagram kinds
     /// and formats and analysis names are closed, and a source is required (single form).
     #[allow(clippy::too_many_lines)] // reason: one closed per-kind schema check; splitting hides the rules.
     fn validate_intelligence(&self, kind: JobKind) -> Result<(), InputError> {
@@ -3419,7 +3426,7 @@ impl JobInput {
             if self.intelligence.is_some() {
                 return Err(InputError::new(format!(
                     "kind {} must not set input.intelligence; only graph, diagram, architecture, \
-                     traceability and impact read code intelligence",
+                     traceability, impact and redundancy read code intelligence",
                     kind.as_str()
                 )));
             }
@@ -4280,6 +4287,7 @@ mod tests {
             (JobKind::Architecture, "architecture"),
             (JobKind::Traceability, "traceability"),
             (JobKind::Impact, "impact"),
+            (JobKind::Redundancy, "redundancy"),
         ] {
             assert_eq!(kind.as_str(), name);
             assert_eq!(JobKind::parse(name), Some(kind));
@@ -4298,6 +4306,7 @@ mod tests {
         assert!(bare.validate(JobKind::Architecture).is_ok());
         assert!(bare.validate(JobKind::Traceability).is_ok());
         assert!(bare.validate(JobKind::Impact).is_ok());
+        assert!(bare.validate(JobKind::Redundancy).is_ok());
         assert!(
             bare.validate(JobKind::Diagram).is_err(),
             "diagram requires at least one diagram"

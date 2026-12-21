@@ -818,6 +818,10 @@ fn build_scope_call_graph(values: &Map<String, Value>) -> Result<ActionRequest, 
     build_scope_route("/api/analysis/call-graph", values)
 }
 
+fn build_scope_redundancy(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    build_scope_route("/api/workspaces/redundancy", values)
+}
+
 fn build_analysis_docs(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
     let mut map = Map::new();
     insert_scope(&mut map, values)?;
@@ -1424,6 +1428,16 @@ pub fn entries() -> Vec<ActionEntry> {
             "/api/analysis/call-graph",
             scope_fields(),
             build_scope_call_graph,
+        ),
+        route_entry(
+            "analysis.redundancy",
+            "Semantic redundancy candidates",
+            "Deterministic structural redundancy candidates (symbol signatures, component \
+             dependency/route sets, Gherkin step shingles); candidates for human or agent \
+             adjudication, not proof of semantic equivalence.",
+            "/api/workspaces/redundancy",
+            scope_fields(),
+            build_scope_redundancy,
         ),
         route_entry(
             "analysis.docs",

@@ -658,6 +658,7 @@ fn openapi_documents_the_workspace_surface() {
         "/api/workspaces/diagrams",
         "/api/workspaces/traceability",
         "/api/workspaces/impact",
+        "/api/workspaces/redundancy",
     ] {
         assert!(
             spec["paths"][path]["post"].is_object(),

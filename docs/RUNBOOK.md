@@ -269,6 +269,33 @@ unsupported ecosystem family reports `unsupported` with the reason — never a s
 and imports with aggregate caps across files; an unsupported file language is named in
 `unsupported[]`.
 
+### Semantic-redundancy candidates
+
+`POST /api/workspaces/redundancy` (body `{id, path_prefix?, include?, exclude?, languages?}`;
+catalog action `analysis.redundancy`; job kind `redundancy` with the same scope options in
+`input.intelligence`; MCP tools `workspace_redundancy` and the generated
+`coding_action_analysis_redundancy`) returns `coding.redundancy/1` over a pinned workspace
+snapshot. It complements the token-based duplication engine by pairing symbols whose structural
+signature matches (same callee target ids, imported file ids, route ids, data entity ids and
+linked test/scenario ids) even when their tokens differ, plus component dependency/route
+candidates and Gherkin step-shingle scenario candidates. Thresholds are fixed and echoed in
+`limits`: structural pairs need at least 3 shared features and containment >= 60% (6000 bp) in
+the same ecosystem; component pairs at least 2 shared dependency/route features and >= 60%;
+scenario pairs at least 2 shared normalized step bigrams and >= 60%. Output is deterministic and
+bounded (`truncated`, stable candidate ids independent of line moves, `digest`).
+
+**What it proves:** only that two endpoints share those structural features above the fixed
+thresholds. It does **not** prove semantic equivalence, duplicate behaviour, dead code or a
+safe merge — a human or agent must adjudicate each candidate (and inspect the code) before
+acting on it. A section with no data (for example no `.feature` files) is empty, never
+fabricated; the route never calls an LLM, network or Pod.
+
+Limitations: symbol signatures derive from static graph edges (candidate-confidence call edges
+are excluded, imports are file-level, and data-entity links are name/span token matches rather
+than type-resolved SQL usage); language groupings are lexical (JS/TS share one ecosystem); the
+candidate pool is capped at 500 symbols/components/scenarios, 125 000 pairwise comparisons, 100
+candidates per kind and 300 total, after which `truncated` is set.
+
 The report kinds answer beside them: `crate_map` (a `uv.lock` tree's direct `PyPI` dependencies
 against the compiled-in crate table), `dependency_upgrade` (newest release of each direct
 dependency), `sbom` (syft, `CycloneDX`) and `image_scan` (trivy over `input.image`, OS packages

@@ -203,6 +203,7 @@ async fn stdio_jsonrpc_and_tools_list() {
         "workspace_diagrams",
         "workspace_graph",
         "workspace_impact",
+        "workspace_redundancy",
         "workspace_traceability",
         "workspace_diff",
         "workspace_blob",

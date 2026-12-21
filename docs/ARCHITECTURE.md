@@ -761,7 +761,7 @@ the JSON body):
 ### Action catalog
 
 `GET /api/actions` serves the static, compiled-in action catalog (`src/action_catalog/`,
-contract version `1`): 248 actions grouped as `execution` (29), `analysis` (28), `security`
+contract version `1`): 250 actions grouped as `execution` (30), `analysis` (29), `security`
 (16), `github` (66), `workspace` (27), `contracts` (6), `testing` (31), `quality` (3),
 `sessions` (10), `packages` (13), `annotations` (10) and `projects` (9). Field kinds include
 `edits` (typed `EditOp` objects) and `test_cases` (record-case objects) beside the scalar, list,
@@ -785,7 +785,7 @@ field schema, plus four bounded resource templates. Both MCP transports expose t
 
 ## Code intelligence
 
-Five read-only POST routes over a pinned workspace snapshot (`src/intelligence/`) expose
+Six read-only POST routes over a pinned workspace snapshot (`src/intelligence/`) expose
 deterministic code facts to agents without bash:
 
 - `POST /api/workspaces/graph` — `coding.graph/1`: nodes (file, module, symbol, test, route,
@@ -806,20 +806,34 @@ deterministic code facts to agents without bash:
   gaps (scenario/test mismatches, code routes vs `openapi.json`).
 - `POST /api/workspaces/impact` — `coding.impact/1`: affected files, symbols (reverse call
   closure), components, routes, tests and scenarios for changed paths and/or the workspace diff.
+- `POST /api/workspaces/redundancy` — `coding.redundancy/1`: deterministic structural-redundancy
+  candidate pairs (`kind: structural|component|scenario`) with stable ids, `shared_features`,
+  `similarity_bp` (containment in basis points), shared feature ids in `evidence`, a `reason`,
+  echoed `scope`, `symbols_considered`, `truncated`, fixed `limits` and a `digest`. Structural
+  symbol signatures come from graph data only (callee target ids, imported file ids, route ids,
+  data entity ids matched against the symbol's source span/name, and linked test/scenario ids),
+  ignoring the symbol's own name and tokens; pairs are compared within the same ecosystem
+  (JS/TS grouped) and emitted at >= 3 shared features and containment >= 60%. Component candidates
+  compare architecture dependency/route sets (>= 2 shared, >= 60% containment); scenario
+  candidates compare normalized Gherkin step bigram shingles (>= 2 shared, >= 60% containment)
+  and are empty when no `.feature` scenarios exist. **A candidate is structural evidence, not
+  proof of semantic equivalence** — it complements token-based duplication, and a human or agent
+  must adjudicate every pair before treating it as duplicate, dead or mergeable code.
 
-All five are pure over the workspace `Tree`: deterministic ordering, bounded caps with
-`truncated`, no network and no execution. `coding-mcp` exposes them as `workspace_graph`,
-`workspace_architecture`, `workspace_diagrams`, `workspace_traceability` and
-`workspace_impact`.
+All six are pure over the workspace `Tree`: deterministic ordering, bounded caps with
+`truncated`, no network, no LLM and no execution. `coding-mcp` exposes them as `workspace_graph`,
+`workspace_architecture`, `workspace_diagrams`, `workspace_traceability`,
+`workspace_impact` and `workspace_redundancy`; the catalog action `analysis.redundancy` also
+generates the `coding_action_analysis_redundancy` MCP tool.
 
 The same documents are available as worker-side batch job kinds (no Pod, no process execution):
-`graph`, `diagram`, `architecture`, `traceability` and `impact`. The worker materialises the
-job's single source (inline, uploaded archive, workspace snapshot or github.com git tree via the
-App), calls the same `src/intelligence/` pipeline functions the routes call, and returns the
-route's JSON document — same schema id, caps and deterministic digest — with `status:
-"succeeded"` and `workspaces: [{id, revision}]` added for a workspace source. Options ride in
-`input.intelligence` (scope filters plus `analyses` / `diagrams` / `anchors` / `paths` /
-`include_workspace_diff`); `job_submit` accepts the five kinds, and the workspace MCP tools above
+`graph`, `diagram`, `architecture`, `traceability`, `impact` and `redundancy`. The worker
+materialises the job's single source (inline, uploaded archive, workspace snapshot or github.com
+git tree via the App), calls the same `src/intelligence/` pipeline functions the routes call,
+and returns the route's JSON document — same schema id, caps and deterministic digest — with
+`status: "succeeded"` and `workspaces: [{id, revision}]` added for a workspace source. Options
+ride in `input.intelligence` (scope filters plus `analyses` / `diagrams` / `anchors` / `paths` /
+`include_workspace_diff`); `job_submit` accepts the six kinds, and the workspace MCP tools above
 remain the direct route-backed alternative.
 
 ## Workspaces
@@ -1136,7 +1150,7 @@ storage.
 |---|---|
 | `domain.rs` | the closed contract and its validation |
 | `routes/` | route modules mounted from `routes/mod.rs`: `actions`, `annotations`, `artifacts`, `capabilities`, `contracts`, `git`, `github`, `health`, `jobs`, `mcp`, `packages`, `projects`, `security`, `sessions`, `sources`, `testing`, `validation`, `webhooks`, `workspaces` |
-| `action_catalog/` | static action catalog: 14 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `projects`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders; 248 actions incl. `contract.scan`/`contract.capabilities`, `packages.system_script` and the 9 `projects.*` routes |
+| `action_catalog/` | static action catalog: 14 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `projects`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders; 250 actions incl. `contract.scan`/`contract.capabilities`, `packages.system_script`, `analysis.redundancy` and the 9 `projects.*` routes |
 | `store.rs` | tenant-scoped PostgreSQL access; the source reaper |
 | `worker.rs` | claim → prepare → create → reap → record; concurrency, lease, reapers |
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |
