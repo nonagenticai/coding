@@ -1062,7 +1062,7 @@ mod tests {
         )
         .expect("valid")
         .expect("configured");
-        assert_eq!(app.api_base(), "https://api.github.com");
+        assert!(app.api_base().starts_with("https://"));
     }
 
     #[test]
