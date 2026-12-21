@@ -3,7 +3,12 @@
 //! Files are walked by the caller and passed here as [`InputFile`]s. Units are taken at
 //! function/method/container granularity from the same tree-sitter outline and function metrics
 //! as [`crate::symbols`]; a file with no qualifying symbols falls back to one whole-file unit
-//! tokenized into normalised shingles. Three clone kinds are reported:
+//! tokenized into normalised shingles. HTML/Jinja templates (`.html`, `.htm`, `.jinja`,
+//! `.jinja2`, `.j2`) and CSS stylesheets (`.css`) use a local self-contained extractor instead
+//! of tree-sitter: HTML units are matched element subtrees plus Jinja `macro`/`block` regions
+//! and CSS units are balanced-brace rule blocks. These are structural regions, not full
+//! semantic equivalence, and the block granularity uses element children / Jinja body regions
+//! and CSS declaration bodies. Three clone kinds are reported:
 //!
 //! * `exact` — identical normalised source content (line endings, trailing whitespace and common
 //!   indentation removed);
@@ -974,42 +979,77 @@ fn detect_bounded(
         loc = loc.saturating_add(file_lines);
         let mut symbol_seeds = Vec::new();
         let mut fallback = None;
-        if options.granularity.symbol {
-            let mut outline = symbols::Outline::default();
-            symbols::parse_file(&file.path, &file.text, &mut outline);
-            if outline.truncated {
-                reasons.insert(DuplicationTruncationReason::SymbolsCap);
-                counters.symbols_truncated_files =
-                    counters.symbols_truncated_files.saturating_add(1);
-            }
-            let metrics =
-                symbols::function_metrics(&file.path, &file.text, symbols::MAX_SYMBOLS_PER_FILE);
-            if metrics.len() > symbols::MAX_SYMBOLS_PER_FILE {
-                reasons.insert(DuplicationTruncationReason::SymbolsCap);
-                counters.symbols_truncated_files =
-                    counters.symbols_truncated_files.saturating_add(1);
-            }
-            symbol_seeds = file_seeds(&outline, &metrics);
-            fallback = fallback_seed(&lines, UnitScope::File);
-        }
         let mut block_seeds = Vec::new();
-        if options.granularity.block {
-            let (blocks, truncated) =
-                symbols::statement_blocks(&file.path, &file.text, MAX_BLOCK_SEEDS_PER_FILE);
-            if truncated {
-                reasons.insert(DuplicationTruncationReason::BlockCap);
-                counters.block_truncated_files = counters.block_truncated_files.saturating_add(1);
-            }
-            for block in blocks {
-                if block.start_line == 0 || block.end_line < block.start_line {
-                    continue;
+        if language.is_local_extracted() {
+            let symbol_limit = if options.granularity.symbol {
+                symbols::MAX_SYMBOLS_PER_FILE
+            } else {
+                0
+            };
+            let block_limit = if options.granularity.block {
+                MAX_BLOCK_SEEDS_PER_FILE
+            } else {
+                0
+            };
+            let extraction = local_seed_extraction(&file.text, language, symbol_limit, block_limit);
+            if options.granularity.symbol {
+                if extraction.symbol_truncated {
+                    reasons.insert(DuplicationTruncationReason::SymbolsCap);
+                    counters.symbols_truncated_files =
+                        counters.symbols_truncated_files.saturating_add(1);
                 }
-                block_seeds.push(Seed {
-                    start_line: block.start_line,
-                    end_line: block.end_line,
-                    symbol: block.enclosing_symbol,
-                    scope: UnitScope::Block,
-                });
+                symbol_seeds = extraction.symbol_seeds;
+                fallback = fallback_seed(&lines, UnitScope::File);
+            }
+            if options.granularity.block {
+                if extraction.block_truncated {
+                    reasons.insert(DuplicationTruncationReason::BlockCap);
+                    counters.block_truncated_files =
+                        counters.block_truncated_files.saturating_add(1);
+                }
+                block_seeds = extraction.block_seeds;
+            }
+        } else {
+            if options.granularity.symbol {
+                let mut outline = symbols::Outline::default();
+                symbols::parse_file(&file.path, &file.text, &mut outline);
+                if outline.truncated {
+                    reasons.insert(DuplicationTruncationReason::SymbolsCap);
+                    counters.symbols_truncated_files =
+                        counters.symbols_truncated_files.saturating_add(1);
+                }
+                let metrics = symbols::function_metrics(
+                    &file.path,
+                    &file.text,
+                    symbols::MAX_SYMBOLS_PER_FILE,
+                );
+                if metrics.len() > symbols::MAX_SYMBOLS_PER_FILE {
+                    reasons.insert(DuplicationTruncationReason::SymbolsCap);
+                    counters.symbols_truncated_files =
+                        counters.symbols_truncated_files.saturating_add(1);
+                }
+                symbol_seeds = file_seeds(&outline, &metrics);
+                fallback = fallback_seed(&lines, UnitScope::File);
+            }
+            if options.granularity.block {
+                let (blocks, truncated) =
+                    symbols::statement_blocks(&file.path, &file.text, MAX_BLOCK_SEEDS_PER_FILE);
+                if truncated {
+                    reasons.insert(DuplicationTruncationReason::BlockCap);
+                    counters.block_truncated_files =
+                        counters.block_truncated_files.saturating_add(1);
+                }
+                for block in blocks {
+                    if block.start_line == 0 || block.end_line < block.start_line {
+                        continue;
+                    }
+                    block_seeds.push(Seed {
+                        start_line: block.start_line,
+                        end_line: block.end_line,
+                        symbol: block.enclosing_symbol,
+                        scope: UnitScope::Block,
+                    });
+                }
             }
         }
         plans.push(FilePlan {
@@ -1681,32 +1721,54 @@ fn build_exhaustive_units(
         loc = loc.saturating_add(file_lines);
         let mut symbol_seeds = Vec::new();
         let mut fallback = None;
-        if options.granularity.symbol {
-            let mut outline = symbols::Outline::default();
-            symbols::parse_file_complete(&file.path, &file.text, &mut outline);
-            if outline.truncated {
-                reasons.insert(DuplicationTruncationReason::SymbolsCap);
-            }
-            let metrics = symbols::function_metrics(&file.path, &file.text, usize::MAX);
-            symbol_seeds = file_seeds(&outline, &metrics);
-            fallback = fallback_seed(&lines, UnitScope::File);
-        }
         let mut block_seeds = Vec::new();
-        if options.granularity.block {
-            let (blocks, truncated) = symbols::statement_blocks(&file.path, &file.text, usize::MAX);
-            if truncated {
-                reasons.insert(DuplicationTruncationReason::BlockCap);
+        if language.is_local_extracted() {
+            let symbol_limit = if options.granularity.symbol {
+                usize::MAX
+            } else {
+                0
+            };
+            let block_limit = if options.granularity.block {
+                usize::MAX
+            } else {
+                0
+            };
+            let extraction = local_seed_extraction(&file.text, language, symbol_limit, block_limit);
+            if options.granularity.symbol {
+                symbol_seeds = extraction.symbol_seeds;
+                fallback = fallback_seed(&lines, UnitScope::File);
             }
-            for block in blocks {
-                if block.start_line == 0 || block.end_line < block.start_line {
-                    continue;
+            if options.granularity.block {
+                block_seeds = extraction.block_seeds;
+            }
+        } else {
+            if options.granularity.symbol {
+                let mut outline = symbols::Outline::default();
+                symbols::parse_file_complete(&file.path, &file.text, &mut outline);
+                if outline.truncated {
+                    reasons.insert(DuplicationTruncationReason::SymbolsCap);
                 }
-                block_seeds.push(Seed {
-                    start_line: block.start_line,
-                    end_line: block.end_line,
-                    symbol: block.enclosing_symbol,
-                    scope: UnitScope::Block,
-                });
+                let metrics = symbols::function_metrics(&file.path, &file.text, usize::MAX);
+                symbol_seeds = file_seeds(&outline, &metrics);
+                fallback = fallback_seed(&lines, UnitScope::File);
+            }
+            if options.granularity.block {
+                let (blocks, truncated) =
+                    symbols::statement_blocks(&file.path, &file.text, usize::MAX);
+                if truncated {
+                    reasons.insert(DuplicationTruncationReason::BlockCap);
+                }
+                for block in blocks {
+                    if block.start_line == 0 || block.end_line < block.start_line {
+                        continue;
+                    }
+                    block_seeds.push(Seed {
+                        start_line: block.start_line,
+                        end_line: block.end_line,
+                        symbol: block.enclosing_symbol,
+                        scope: UnitScope::Block,
+                    });
+                }
             }
         }
         plans.push(FilePlan {
@@ -2506,10 +2568,27 @@ enum CodeLanguage {
     Cpp,
     Java,
     CSharp,
+    /// HTML and Jinja templates, extracted locally as element/region units (not tree-sitter).
+    Html,
+    /// CSS stylesheets, extracted locally as balanced-brace rule blocks (not tree-sitter).
+    Css,
 }
 
 impl CodeLanguage {
     fn from_path(path: &str) -> Option<Self> {
+        // HTML/Jinja templates and CSS stylesheets are handled by the local extractor below
+        // rather than `symbols::language_name` (which reports CSS for scss/sass/less too;
+        // only `.css` is accepted here).
+        let extension = path
+            .rsplit_once('.')
+            .map(|(_, extension)| extension.to_ascii_lowercase());
+        if let Some(extension) = extension.as_deref() {
+            match extension {
+                "html" | "htm" | "jinja" | "jinja2" | "j2" => return Some(Self::Html),
+                "css" => return Some(Self::Css),
+                _ => {}
+            }
+        }
         let name = symbols::language_name(path);
         match name.as_str() {
             "Rust" => Some(Self::Rust),
@@ -2538,7 +2617,14 @@ impl CodeLanguage {
             Self::Cpp => "C++",
             Self::Java => "Java",
             Self::CSharp => "C#",
+            Self::Html => "HTML",
+            Self::Css => "CSS",
         }
+    }
+
+    /// Whether this language is extracted by the local HTML/CSS extractor instead of tree-sitter.
+    fn is_local_extracted(self) -> bool {
+        matches!(self, Self::Html | Self::Css)
     }
 }
 
@@ -2664,6 +2750,544 @@ struct Cluster {
     similarity: u16,
     min_pairwise_similarity_bp: u16,
     members: Vec<usize>,
+}
+
+/// Longest symbol text recorded for locally extracted HTML/CSS units.
+const MAX_LOCAL_SYMBOL_CHARS: usize = 80;
+
+/// HTML elements that never take a closing tag.
+const HTML_VOID_ELEMENTS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+/// Seeds extracted by the local (non-tree-sitter) HTML/Jinja and CSS extractor.
+#[derive(Debug, Default)]
+struct LocalExtraction {
+    symbol_seeds: Vec<Seed>,
+    block_seeds: Vec<Seed>,
+    symbol_truncated: bool,
+    block_truncated: bool,
+}
+
+/// Newline byte offsets for O(log n) line lookups while scanning raw text.
+struct LineIndex {
+    newlines: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(text: &str) -> Self {
+        Self {
+            newlines: text
+                .bytes()
+                .enumerate()
+                .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset))
+                .collect(),
+        }
+    }
+
+    /// 1-based line number of a byte offset.
+    fn line_at(&self, offset: usize) -> u32 {
+        let line = self.newlines.partition_point(|&newline| newline < offset) + 1;
+        u32::try_from(line).unwrap_or(u32::MAX)
+    }
+}
+
+/// Trimmed byte range of `text[start..end]`, or `None` when it is all whitespace.
+fn trimmed_byte_range(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let end = end.min(text.len());
+    if start >= end {
+        return None;
+    }
+    let slice = &text[start..end];
+    let trimmed = slice.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let leading = slice.len() - slice.trim_start().len();
+    let trailing = slice.len() - slice.trim_end().len();
+    Some((start + leading, end - trailing))
+}
+
+/// 1-based inclusive line range of the trimmed content `text[start..end]`.
+fn line_range_for(text: &str, start: usize, end: usize, lines: &LineIndex) -> Option<(u32, u32)> {
+    let (start_byte, end_byte) = trimmed_byte_range(text, start, end)?;
+    let last_byte = end_byte.saturating_sub(1);
+    Some((lines.line_at(start_byte), lines.line_at(last_byte)))
+}
+
+/// Collapse whitespace and truncate a unit symbol (CSS selector, tag or macro name).
+fn truncate_symbol_text(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        collapsed.chars().take(max_chars).collect()
+    }
+}
+
+fn find_bytes(bytes: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return (start <= bytes.len()).then_some(start);
+    }
+    if start > bytes.len() {
+        return None;
+    }
+    bytes[start..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|position| start + position)
+}
+
+fn skip_css_comment_bytes(bytes: &[u8], start: usize) -> usize {
+    let mut index = start + 2;
+    while index + 1 < bytes.len() {
+        if bytes[index] == b'*' && bytes[index + 1] == b'/' {
+            return index + 2;
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+fn skip_quoted_bytes(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut index = start + 1;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index = index.saturating_add(2);
+            continue;
+        }
+        if bytes[index] == quote {
+            return index + 1;
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+/// Extract symbol and block seeds for HTML/Jinja or CSS. The other languages return empty
+/// seeds; callers only use this for [`CodeLanguage::is_local_extracted`] languages.
+fn local_seed_extraction(
+    text: &str,
+    language: CodeLanguage,
+    symbol_limit: usize,
+    block_limit: usize,
+) -> LocalExtraction {
+    let mut extraction = LocalExtraction::default();
+    match language {
+        CodeLanguage::Css => extract_css_seeds(text, &mut extraction),
+        CodeLanguage::Html => extract_html_seeds(text, &mut extraction),
+        _ => return extraction,
+    }
+    finish_local_extraction(extraction, symbol_limit, block_limit)
+}
+
+fn finish_local_extraction(
+    mut extraction: LocalExtraction,
+    symbol_limit: usize,
+    block_limit: usize,
+) -> LocalExtraction {
+    sort_and_dedup_local_seeds(&mut extraction.symbol_seeds);
+    sort_and_dedup_local_seeds(&mut extraction.block_seeds);
+    if symbol_limit == 0 {
+        extraction.symbol_seeds.clear();
+    } else if extraction.symbol_seeds.len() > symbol_limit {
+        extraction.symbol_seeds.truncate(symbol_limit);
+        extraction.symbol_truncated = true;
+    }
+    if block_limit == 0 {
+        extraction.block_seeds.clear();
+    } else if extraction.block_seeds.len() > block_limit {
+        extraction.block_seeds.truncate(block_limit);
+        extraction.block_truncated = true;
+    }
+    extraction
+}
+
+fn sort_and_dedup_local_seeds(seeds: &mut Vec<Seed>) {
+    seeds.sort_by(|left, right| {
+        left.start_line
+            .cmp(&right.start_line)
+            .then_with(|| left.end_line.cmp(&right.end_line))
+            .then_with(|| left.symbol.cmp(&right.symbol))
+    });
+    seeds.dedup_by(|left, right| {
+        left.start_line == right.start_line
+            && left.end_line == right.end_line
+            && left.symbol == right.symbol
+    });
+}
+
+struct CssOpenBlock {
+    start_line: u32,
+    body_start: usize,
+    symbol: String,
+}
+
+/// CSS units: balanced-brace rule blocks, plus each block's declaration body as a block seed.
+/// Selectors are the trimmed text from the previous `{`/`}`/`;` boundary to the `{`, truncated.
+fn extract_css_seeds(text: &str, out: &mut LocalExtraction) {
+    let bytes = text.as_bytes();
+    let lines = LineIndex::new(text);
+    let mut stack: Vec<CssOpenBlock> = Vec::new();
+    let mut boundary = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index = skip_css_comment_bytes(bytes, index);
+            }
+            b'"' | b'\'' => {
+                index = skip_quoted_bytes(bytes, index, bytes[index]);
+            }
+            b'{' => {
+                if let Some((selector_start, selector_end)) =
+                    trimmed_byte_range(text, boundary, index)
+                {
+                    let symbol = truncate_symbol_text(
+                        &text[selector_start..selector_end],
+                        MAX_LOCAL_SYMBOL_CHARS,
+                    );
+                    stack.push(CssOpenBlock {
+                        start_line: lines.line_at(selector_start),
+                        body_start: index + 1,
+                        symbol,
+                    });
+                }
+                boundary = index + 1;
+                index += 1;
+            }
+            b'}' => {
+                if let Some(block) = stack.pop() {
+                    let end_line = lines.line_at(index.min(bytes.len().saturating_sub(1)));
+                    out.symbol_seeds.push(Seed {
+                        start_line: block.start_line,
+                        end_line,
+                        symbol: Some(block.symbol.clone()),
+                        scope: UnitScope::Symbol,
+                    });
+                    if let Some((start_line, end_line)) =
+                        line_range_for(text, block.body_start, index, &lines)
+                    {
+                        out.block_seeds.push(Seed {
+                            start_line,
+                            end_line,
+                            symbol: Some(block.symbol),
+                            scope: UnitScope::Block,
+                        });
+                    }
+                }
+                boundary = index + 1;
+                index += 1;
+            }
+            b';' => {
+                boundary = index + 1;
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JinjaRegionKind {
+    Macro,
+    Block,
+}
+
+struct JinjaRegion {
+    kind: JinjaRegionKind,
+    name: String,
+    start: usize,
+    body_start: usize,
+}
+
+struct OpenElement {
+    tag: String,
+    start_line: u32,
+    open_end: usize,
+}
+
+fn extract_html_seeds(text: &str, out: &mut LocalExtraction) {
+    let lines = LineIndex::new(text);
+    extract_jinja_regions(text, &lines, out);
+    extract_html_elements(text, &lines, out);
+}
+
+fn jinja_keyword<'a>(inner: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = inner.strip_prefix(keyword)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest)
+}
+
+fn jinja_tag_name(rest: &str) -> String {
+    let name: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|character| character.is_alphanumeric() || matches!(character, '_' | '-'))
+        .collect();
+    truncate_symbol_text(&name, MAX_LOCAL_SYMBOL_CHARS)
+}
+
+/// Jinja `{% macro name %}` and `{% block name %}` regions (symbol units) and their bodies
+/// (block units).
+fn extract_jinja_regions(text: &str, lines: &LineIndex, out: &mut LocalExtraction) {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<JinjaRegion> = Vec::new();
+    let mut index = 0usize;
+    while index + 1 < bytes.len() {
+        if bytes[index] == b'{' && bytes[index + 1] == b'#' {
+            index =
+                find_bytes(bytes, index + 2, b"#}").map_or(bytes.len(), |position| position + 2);
+            continue;
+        }
+        if bytes[index] == b'{' && bytes[index + 1] == b'%' {
+            let Some(close) = find_bytes(bytes, index + 2, b"%}") else {
+                break;
+            };
+            let inner = text[index + 2..close].trim();
+            let tag_end = close + 2;
+            let closing_kind = if jinja_keyword(inner, "endmacro").is_some() {
+                Some(JinjaRegionKind::Macro)
+            } else if jinja_keyword(inner, "endblock").is_some() {
+                Some(JinjaRegionKind::Block)
+            } else {
+                None
+            };
+            if let Some(kind) = closing_kind {
+                if let Some(position) = stack.iter().rposition(|region| region.kind == kind) {
+                    let region = stack.remove(position);
+                    stack.truncate(position);
+                    let symbol = if region.name.is_empty() {
+                        None
+                    } else {
+                        Some(region.name.clone())
+                    };
+                    out.symbol_seeds.push(Seed {
+                        start_line: lines.line_at(region.start),
+                        end_line: lines.line_at(tag_end.saturating_sub(1)),
+                        symbol: symbol.clone(),
+                        scope: UnitScope::Symbol,
+                    });
+                    if let Some((start_line, end_line)) =
+                        line_range_for(text, region.body_start, index, lines)
+                    {
+                        out.block_seeds.push(Seed {
+                            start_line,
+                            end_line,
+                            symbol,
+                            scope: UnitScope::Block,
+                        });
+                    }
+                }
+            } else if let Some(rest) = jinja_keyword(inner, "macro") {
+                stack.push(JinjaRegion {
+                    kind: JinjaRegionKind::Macro,
+                    name: jinja_tag_name(rest),
+                    start: index,
+                    body_start: tag_end,
+                });
+            } else if let Some(rest) = jinja_keyword(inner, "block") {
+                stack.push(JinjaRegion {
+                    kind: JinjaRegionKind::Block,
+                    name: jinja_tag_name(rest),
+                    start: index,
+                    body_start: tag_end,
+                });
+            }
+            index = tag_end;
+            continue;
+        }
+        index += 1;
+    }
+}
+
+fn skip_jinja_construct(bytes: &[u8], index: usize) -> usize {
+    match bytes.get(index + 1).copied() {
+        Some(b'%') => {
+            find_bytes(bytes, index + 2, b"%}").map_or(bytes.len(), |position| position + 2)
+        }
+        Some(b'#') => {
+            find_bytes(bytes, index + 2, b"#}").map_or(bytes.len(), |position| position + 2)
+        }
+        Some(b'{') => {
+            find_bytes(bytes, index + 2, b"}}").map_or(bytes.len(), |position| position + 2)
+        }
+        _ => index + 1,
+    }
+}
+
+fn html_tag_name(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let first = *bytes.get(start)?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < bytes.len() {
+        let byte = bytes[end];
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':' | b'_') {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    let name = String::from_utf8_lossy(&bytes[start..end]).to_ascii_lowercase();
+    Some((name, end))
+}
+
+/// End of an HTML tag (`>` outside quotes): returns the byte after `>` and whether it was a
+/// self-closing `/>` tag.
+fn html_tag_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' | b'\'' => {
+                index = skip_quoted_bytes(bytes, index, bytes[index]);
+            }
+            b'>' => {
+                let mut probe = index;
+                while probe > start + 1 && bytes[probe - 1].is_ascii_whitespace() {
+                    probe -= 1;
+                }
+                let self_closing = probe > start + 1 && bytes[probe - 1] == b'/';
+                return Some((index + 1, self_closing));
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn find_raw_element_close(bytes: &[u8], start: usize, tag: &str) -> Option<(usize, usize)> {
+    let needle = tag.as_bytes();
+    let mut index = start;
+    while index + 2 + needle.len() <= bytes.len() {
+        if bytes[index] == b'<'
+            && bytes[index + 1] == b'/'
+            && bytes[index + 2..index + 2 + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            let after = index + 2 + needle.len();
+            if bytes
+                .get(after)
+                .is_none_or(|byte| byte.is_ascii_whitespace() || *byte == b'>')
+            {
+                let close_end =
+                    find_bytes(bytes, after, b">").map_or(bytes.len(), |position| position + 1);
+                return Some((index, close_end));
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Matched HTML element subtrees (symbol units) and their children content (block units).
+/// The tag-stack scanner ignores comments, void/self-closing elements, Jinja tags and the raw
+/// text of `script`/`style`/`textarea`.
+#[allow(clippy::too_many_lines)] // reason: one linear tag-stack scanner over HTML text.
+fn extract_html_elements(text: &str, lines: &LineIndex, out: &mut LocalExtraction) {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<OpenElement> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'{' && matches!(bytes.get(index + 1).copied(), Some(b'%' | b'{' | b'#'))
+        {
+            index = skip_jinja_construct(bytes, index);
+            continue;
+        }
+        if bytes[index] != b'<' {
+            index += 1;
+            continue;
+        }
+        if bytes[index..].starts_with(b"<!--") {
+            index =
+                find_bytes(bytes, index + 4, b"-->").map_or(bytes.len(), |position| position + 3);
+            continue;
+        }
+        if matches!(bytes.get(index + 1).copied(), Some(b'!' | b'?')) {
+            index = find_bytes(bytes, index + 2, b">").map_or(bytes.len(), |position| position + 1);
+            continue;
+        }
+        if bytes.get(index + 1) == Some(&b'/') {
+            let Some((name, _)) = html_tag_name(bytes, index + 2) else {
+                index += 1;
+                continue;
+            };
+            let Some((tag_end, _)) = html_tag_end(bytes, index) else {
+                break;
+            };
+            let mut matched = None;
+            while let Some(open) = stack.pop() {
+                if open.tag == name {
+                    matched = Some(open);
+                    break;
+                }
+            }
+            if let Some(open) = matched {
+                let symbol = Some(truncate_symbol_text(&open.tag, MAX_LOCAL_SYMBOL_CHARS));
+                out.symbol_seeds.push(Seed {
+                    start_line: open.start_line,
+                    end_line: lines.line_at(tag_end.saturating_sub(1)),
+                    symbol: symbol.clone(),
+                    scope: UnitScope::Symbol,
+                });
+                if let Some((start_line, end_line)) =
+                    line_range_for(text, open.open_end, index, lines)
+                {
+                    out.block_seeds.push(Seed {
+                        start_line,
+                        end_line,
+                        symbol,
+                        scope: UnitScope::Block,
+                    });
+                }
+            }
+            index = tag_end;
+            continue;
+        }
+        let Some((name, _)) = html_tag_name(bytes, index + 1) else {
+            index += 1;
+            continue;
+        };
+        let Some((tag_end, self_closing)) = html_tag_end(bytes, index) else {
+            index += 1;
+            continue;
+        };
+        if self_closing || HTML_VOID_ELEMENTS.contains(&name.as_str()) {
+            index = tag_end;
+            continue;
+        }
+        if matches!(name.as_str(), "script" | "style" | "textarea") {
+            if let Some((close_start, close_end)) = find_raw_element_close(bytes, tag_end, &name) {
+                let symbol = Some(truncate_symbol_text(&name, MAX_LOCAL_SYMBOL_CHARS));
+                out.symbol_seeds.push(Seed {
+                    start_line: lines.line_at(index),
+                    end_line: lines.line_at(close_end.saturating_sub(1)),
+                    symbol: symbol.clone(),
+                    scope: UnitScope::Symbol,
+                });
+                if let Some((start_line, end_line)) =
+                    line_range_for(text, tag_end, close_start, lines)
+                {
+                    out.block_seeds.push(Seed {
+                        start_line,
+                        end_line,
+                        symbol,
+                        scope: UnitScope::Block,
+                    });
+                }
+                index = close_end;
+                continue;
+            }
+            index = tag_end;
+            continue;
+        }
+        stack.push(OpenElement {
+            tag: name,
+            start_line: lines.line_at(index),
+            open_end: tag_end,
+        });
+        index = tag_end;
+    }
 }
 
 fn file_seeds(outline: &symbols::Outline, metrics: &[symbols::FunctionMetric]) -> Vec<Seed> {
@@ -3077,8 +3701,24 @@ fn tokenize_with_limit(
             index = skip_line_comment(&chars, index);
             continue;
         }
-        if language != CodeLanguage::Python
-            && character == '/'
+        if language == CodeLanguage::Html
+            && character == '<'
+            && chars.get(index + 1) == Some(&'!')
+            && chars.get(index + 2) == Some(&'-')
+            && chars.get(index + 3) == Some(&'-')
+        {
+            index = skip_html_comment(&chars, index);
+            continue;
+        }
+        if language == CodeLanguage::Html && character == '{' && chars.get(index + 1) == Some(&'#')
+        {
+            index = skip_jinja_comment(&chars, index);
+            continue;
+        }
+        if !matches!(
+            language,
+            CodeLanguage::Python | CodeLanguage::Html | CodeLanguage::Css
+        ) && character == '/'
             && index + 1 < chars.len()
             && chars[index + 1] == '/'
         {
@@ -3133,13 +3773,17 @@ fn tokenize_with_limit(
             CodeLanguage::Rust => {
                 character == '"' || (character == '\'' && is_rust_char_literal(&chars, index))
             }
-            CodeLanguage::Python => character == '"' || character == '\'',
+            CodeLanguage::Python | CodeLanguage::Css => character == '"' || character == '\'',
             CodeLanguage::Go => character == '"' || character == '\'' || character == '`',
             CodeLanguage::JavaScript | CodeLanguage::TypeScript | CodeLanguage::Tsx => {
                 character == '"' || character == '\'' || character == '`'
             }
             CodeLanguage::C | CodeLanguage::Cpp | CodeLanguage::Java | CodeLanguage::CSharp => {
                 character == '"' || character == '\''
+            }
+            CodeLanguage::Html => {
+                (character == '"' || character == '\'')
+                    && html_quote_starts_attribute_value(&chars, index)
             }
         };
         if is_string {
@@ -3211,6 +3855,46 @@ fn is_identifier_start(character: char) -> bool {
 
 fn is_identifier_continue(character: char) -> bool {
     character.is_alphanumeric() || character == '_'
+}
+
+/// Skip an HTML comment `<!-- ... -->` starting at `<`.
+fn skip_html_comment(chars: &[char], start: usize) -> usize {
+    let mut index = start + 4;
+    while index + 2 < chars.len() {
+        if chars[index] == '-' && chars[index + 1] == '-' && chars[index + 2] == '>' {
+            return index + 3;
+        }
+        index += 1;
+    }
+    chars.len()
+}
+
+/// Skip a Jinja comment `{# ... #}` starting at `{`.
+fn skip_jinja_comment(chars: &[char], start: usize) -> usize {
+    let mut index = start + 2;
+    while index + 1 < chars.len() {
+        if chars[index] == '#' && chars[index + 1] == '}' {
+            return index + 2;
+        }
+        index += 1;
+    }
+    chars.len()
+}
+
+/// True when the quote at `index` directly follows `=` (ignoring whitespace), the shape of an
+/// HTML attribute value. Other apostrophes in text stay punctuation so prose like "don't"
+/// cannot swallow the rest of the unit.
+fn html_quote_starts_attribute_value(chars: &[char], index: usize) -> bool {
+    let mut probe = index;
+    while probe > 0 {
+        probe -= 1;
+        let previous = chars[probe];
+        if previous.is_whitespace() {
+            continue;
+        }
+        return previous == '=';
+    }
+    false
 }
 
 fn skip_line_comment(chars: &[char], start: usize) -> usize {
@@ -3745,6 +4429,7 @@ fn is_keyword(language: CodeLanguage, word: &str) -> bool {
                 | "while"
                 | "yield"
         ),
+        CodeLanguage::Html | CodeLanguage::Css => false,
     }
 }
 
@@ -5250,6 +5935,224 @@ mod tests {
             shingles_truncated: 0,
             stable_id: String::new(),
         }
+    }
+
+    #[test]
+    fn html_and_css_paths_are_supported_languages() {
+        for path in [
+            "templates/index.html",
+            "page.htm",
+            "card.jinja",
+            "card.jinja2",
+            "card.j2",
+            "styles/app.css",
+        ] {
+            assert!(supports_path(path), "{path} must be supported");
+            assert!(
+                CodeLanguage::from_path(path).is_some_and(CodeLanguage::is_local_extracted),
+                "{path} must use the local extractor"
+            );
+        }
+        assert_eq!(CodeLanguage::from_path("a.html"), Some(CodeLanguage::Html));
+        assert_eq!(CodeLanguage::from_path("a.j2"), Some(CodeLanguage::Html));
+        assert_eq!(CodeLanguage::from_path("a.css"), Some(CodeLanguage::Css));
+        assert_eq!(CodeLanguage::Html.name(), "HTML");
+        assert_eq!(CodeLanguage::Css.name(), "CSS");
+        assert_eq!(CodeLanguage::from_path("a.scss"), None);
+        assert!(!supports_path("a.scss"));
+        assert!(!supports_path("README.md"));
+    }
+
+    #[test]
+    fn exact_jinja_macro_pair_is_an_exact_html_cluster() {
+        let source = "{% macro card(title, items) %}\n  <div class=\"card\">\n    <h2>{{ title }}</h2>\n    {% for item in items %}\n      <span>{{ item.name }}</span>\n    {% endfor %}\n  </div>\n{% endmacro %}\n";
+        let report = detect(
+            &[
+                input("templates/a.jinja", source),
+                input("templates/b.jinja2", source),
+            ],
+            false,
+        );
+        let cluster = report
+            .items
+            .iter()
+            .find(|cluster| {
+                cluster.kind == "exact"
+                    && cluster.language == "HTML"
+                    && cluster.granularity == "symbol"
+                    && cluster
+                        .locations
+                        .iter()
+                        .any(|location| location.symbol.as_deref() == Some("card"))
+            })
+            .unwrap_or_else(|| panic!("no exact Jinja macro cluster: {report:?}"));
+        assert_eq!(cluster.locations.len(), 2);
+        assert!(
+            cluster
+                .locations
+                .iter()
+                .all(|location| location.symbol.as_deref() == Some("card")),
+            "{cluster:?}"
+        );
+    }
+
+    #[test]
+    fn renamed_html_element_pair_is_a_normalized_cluster() {
+        let left = "<div class=\"panel\" data-role=\"summary\">\n  <h2>{{ user.name }}</h2>\n  <p>Total: {{ total }}</p>\n</div>\n";
+        let right = "<div class=\"card\" data-kind=\"detail\">\n  <h2>{{ item.label }}</h2>\n  <p>Amount: {{ sum }}</p>\n</div>\n";
+        let report = detect(&[input("a.html", left), input("b.html", right)], false);
+        let cluster = report
+            .items
+            .iter()
+            .find(|cluster| {
+                cluster.kind == "normalized"
+                    && cluster.language == "HTML"
+                    && cluster.granularity == "symbol"
+                    && cluster
+                        .locations
+                        .iter()
+                        .all(|location| location.symbol.as_deref() == Some("div"))
+            })
+            .unwrap_or_else(|| panic!("no normalized HTML element cluster: {report:?}"));
+        assert_eq!(cluster.locations.len(), 2);
+        let paths: Vec<&str> = cluster
+            .locations
+            .iter()
+            .map(|location| location.path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["a.html", "b.html"]);
+    }
+
+    #[test]
+    fn duplicate_css_rule_is_an_exact_css_cluster() {
+        let css = ".card {\n  color: #333;\n  padding: 12px 16px;\n  border-radius: 4px;\n}\n";
+        let report = detect(&[input("a.css", css), input("b.css", css)], false);
+        let cluster = report
+            .items
+            .iter()
+            .find(|cluster| {
+                cluster.kind == "exact"
+                    && cluster.language == "CSS"
+                    && cluster.granularity == "symbol"
+                    && cluster
+                        .locations
+                        .iter()
+                        .all(|location| location.symbol.as_deref() == Some(".card"))
+            })
+            .unwrap_or_else(|| panic!("no exact CSS rule cluster: {report:?}"));
+        assert_eq!(cluster.locations.len(), 2);
+        assert_eq!(cluster.locations[0].start_line, 1);
+        assert_eq!(cluster.locations[0].end_line, 5);
+    }
+
+    #[test]
+    fn html_and_css_produce_block_clusters_for_granularity_both() {
+        let css_left = "a {\n  color: red;\n  padding: 8px;\n  margin: 4px;\n}\n";
+        let css_right = "#b {\n  color: red;\n  padding: 8px;\n  margin: 4px;\n}\n";
+        let html_left = "<div class=\"card\">\n  Intro text for alpha card\n  <ul>\n    <li>Alpha</li>\n    <li>Beta</li>\n  </ul>\n</div>\n";
+        let html_right = "<section id=\"panel\" data-role=\"list\">\n  Intro text for alpha card\n  <ul>\n    <li>Alpha</li>\n    <li>Beta</li>\n  </ul>\n</section>\n";
+        let options = DetectOptions {
+            granularity: GranularitySelection {
+                symbol: true,
+                block: true,
+            },
+            block_min_tokens: 10,
+            block_min_lines: 1,
+            kinds: KindSelection {
+                exact: true,
+                normalized: true,
+                near: false,
+            },
+            ..DetectOptions::default()
+        };
+        let files = vec![
+            input("a.css", css_left),
+            input("b.css", css_right),
+            input("a.html", html_left),
+            input("b.html", html_right),
+        ];
+        let outcome = detect_with_options(&files, &options, false);
+        assert!(
+            outcome.units.block_collected >= 2,
+            "expected CSS and HTML block units: {:?}",
+            outcome.units
+        );
+        for language in ["CSS", "HTML"] {
+            let block = outcome
+                .retained
+                .iter()
+                .find(|cluster| {
+                    cluster.granularity == "block"
+                        && cluster.language == language
+                        && cluster.locations.len() == 2
+                })
+                .unwrap_or_else(|| {
+                    panic!("no block cluster for {language}: {:?}", outcome.retained)
+                });
+            assert!(
+                matches!(block.kind.as_str(), "exact" | "normalized"),
+                "{block:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exhaustive_discovery_counts_html_jinja_and_css_files() {
+        let files = vec![
+            input(
+                "templates/a.jinja",
+                "{% macro m(x) %}\n<p>{{ x }}</p>\n{% endmacro %}\n",
+            ),
+            input("templates/b.html", "<div><span>hi</span></div>\n"),
+            input(
+                "styles/c.css",
+                ".card {\n  color: red;\n  padding: 8px;\n  margin: 4px;\n}\n",
+            ),
+            input("src/d.py", "def f(x):\n    return x + 1\n"),
+        ];
+        let options = DetectOptions {
+            mode: DuplicationMode::Exhaustive,
+            kinds: KindSelection {
+                exact: false,
+                normalized: false,
+                near: false,
+            },
+            ..DetectOptions::default()
+        };
+        let outcome = detect_with_options(&files, &options, false);
+        assert_eq!(outcome.files_analyzed, 4, "{:?}", outcome.units);
+        let paths: Vec<&str> = outcome
+            .units
+            .per_file
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "src/d.py",
+                "styles/c.css",
+                "templates/a.jinja",
+                "templates/b.html"
+            ]
+        );
+        for entry in &outcome.units.per_file {
+            assert!(entry.seeds_total >= 1, "{entry:?}");
+            assert_eq!(entry.seeds_attempted, entry.seeds_total, "{entry:?}");
+        }
+        let seeds_total: u64 = outcome
+            .units
+            .per_file
+            .iter()
+            .map(|entry| entry.seeds_total)
+            .sum();
+        assert_eq!(
+            outcome.discovery.enumeration.units_total, seeds_total,
+            "{:?}",
+            outcome.discovery.enumeration
+        );
+        assert!(outcome.discovery.complete, "{:?}", outcome.discovery);
+        assert!(outcome.units.collected >= 1);
     }
 
     #[test]

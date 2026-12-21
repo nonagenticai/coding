@@ -20,6 +20,7 @@ pub mod diagrams;
 pub mod graph;
 pub mod impact;
 pub mod imports;
+pub mod redundancy;
 pub mod rules;
 pub mod snippet_binding;
 pub mod stats;
@@ -424,6 +425,18 @@ pub fn impact_document(
     let selected = scope.select(tree)?;
     let graph = graph::build(tree, &selected);
     Ok(impact::compute(&graph, changed))
+}
+
+/// Compute semantic-redundancy candidates (`coding.redundancy/1`) for the files `scope` selects.
+///
+/// # Errors
+///
+/// A message when the scope's globs or prefix are invalid.
+pub fn redundancy_document(
+    tree: &Tree,
+    scope: &Scope,
+) -> Result<redundancy::RedundancyReport, String> {
+    redundancy::document(tree, scope)
 }
 
 /// Canonical finalisation: sort nodes and edges, cap them, and seal the digest.

@@ -432,7 +432,13 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
   - `duplication` — deterministic exact/normalized/near clone clusters over
     function/container units from the tree-sitter outline plus normalized-token shingles for
     symbol-less files, plus (with `granularity: block|both`) AST statement-block units from
-    tree-sitter function bodies, class/container bodies and module top level. Engine
+    tree-sitter function bodies, class/container bodies and module top level. HTML/Jinja
+    templates (`.html`, `.htm`, `.jinja`, `.jinja2`, `.j2`) and CSS stylesheets (`.css`) use a
+    local self-contained extractor instead of tree-sitter: HTML units are matched element
+    subtrees plus Jinja `macro`/`block` regions, and CSS units are balanced-brace rule blocks;
+    these are structural regions (not full semantic equivalence), with block granularity using
+    element children / Jinja body regions and CSS declaration bodies. The analysis file cap is
+    5,000 files (512 KiB per file, 50,000-file raw walk cap unchanged). Engine
     `coding-duplication` 6.0.0, contract `coding.duplication/6`. Request
     `input.analyze.duplication` is additive over `/5`: **bounded** (default; exact `/5` behavior:
     caps, quotas and defaults unchanged) or **exhaustive** (`mode: "exhaustive"`, removing the
@@ -559,9 +565,10 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     community ruleset for the other semgrep languages (JavaScript/TypeScript, Go, Java, Ruby, PHP,
     C#, C/C++). A missing ruleset is `unsupported`, naming the ecosystem.
   A family an ecosystem cannot run (C/C++ quality/dependency; Ruby/PHP structure/complexity/
-  duplication; HTML/shell) is never in the default set and answers `unsupported` with a reason
-  when requested. An HTML-only or shell-only tree with no default family is `unsupported`, naming
-  what was detected.
+  duplication; HTML/CSS structure/complexity; shell) is never in the default set and answers
+  `unsupported` with a reason when requested. HTML and CSS trees support only the `duplication`
+  family (element/Jinja-region and rule-block units); a shell-only tree with no default family is
+  `unsupported`, naming what was detected.
 - Findings live on the check and the family report (`findings {count, truncated, items}`); each
   item carries the rule (`id`), message (`title`), file/target path (`path`, relative to the tree
   root) and `line` when the tool reports one. Finding, report and inventory lists are bounded, and
@@ -602,7 +609,7 @@ forgotten:
 | patterns catalogue | not ported | rules are the pinned tool rulesets (semgrep community rules, betterleaks); a database-backed catalogue would make a verdict depend on mutable state. |
 | async scan/poll/report model | not ported | a job already is the async unit — POST, `POST /api/jobs/status`, events; a nested scan lifecycle would duplicate it. |
 | system-dependency file generation | ported as deterministic text | `/api/packages/system/{known,detect,dockerfile,ci,script}` generate Dockerfile, CI and shell install text from the bounded known mapping and workspace evidence; nothing is executed, the runner toolchain stays fixed at image build time, and script generation supports `apt-get`, `apk`, `dnf`, `yum`, `brew`, `pacman` and `zypper` with honest `unavailable`/`no_known_matches`/`degraded` states. |
-| HTML/shell SAST | not ported | the pinned ruleset has no dependable rules for them; `analyze` answers `unsupported` naming the tree instead of a misleading pass. |
+| HTML/shell SAST | not ported | the pinned ruleset has no dependable rules for them; `analyze` answers `unsupported` for hunts on those trees instead of a misleading pass (HTML duplication is supported). |
 | grype dependency scanning | adopted | `sbom_vulns` runs syft + grype; trivy remains for OS image CVEs, IaC and fallback lockfiles. |
 
 ## Sandbox
@@ -754,7 +761,7 @@ the JSON body):
 ### Action catalog
 
 `GET /api/actions` serves the static, compiled-in action catalog (`src/action_catalog/`,
-contract version `1`): 248 actions grouped as `execution` (29), `analysis` (28), `security`
+contract version `1`): 250 actions grouped as `execution` (30), `analysis` (29), `security`
 (16), `github` (66), `workspace` (27), `contracts` (6), `testing` (31), `quality` (3),
 `sessions` (10), `packages` (13), `annotations` (10) and `projects` (9). Field kinds include
 `edits` (typed `EditOp` objects) and `test_cases` (record-case objects) beside the scalar, list,
@@ -778,7 +785,7 @@ field schema, plus four bounded resource templates. Both MCP transports expose t
 
 ## Code intelligence
 
-Five read-only POST routes over a pinned workspace snapshot (`src/intelligence/`) expose
+Six read-only POST routes over a pinned workspace snapshot (`src/intelligence/`) expose
 deterministic code facts to agents without bash:
 
 - `POST /api/workspaces/graph` — `coding.graph/1`: nodes (file, module, symbol, test, route,
@@ -799,20 +806,34 @@ deterministic code facts to agents without bash:
   gaps (scenario/test mismatches, code routes vs `openapi.json`).
 - `POST /api/workspaces/impact` — `coding.impact/1`: affected files, symbols (reverse call
   closure), components, routes, tests and scenarios for changed paths and/or the workspace diff.
+- `POST /api/workspaces/redundancy` — `coding.redundancy/1`: deterministic structural-redundancy
+  candidate pairs (`kind: structural|component|scenario`) with stable ids, `shared_features`,
+  `similarity_bp` (containment in basis points), shared feature ids in `evidence`, a `reason`,
+  echoed `scope`, `symbols_considered`, `truncated`, fixed `limits` and a `digest`. Structural
+  symbol signatures come from graph data only (callee target ids, imported file ids, route ids,
+  data entity ids matched against the symbol's source span/name, and linked test/scenario ids),
+  ignoring the symbol's own name and tokens; pairs are compared within the same ecosystem
+  (JS/TS grouped) and emitted at >= 3 shared features and containment >= 60%. Component candidates
+  compare architecture dependency/route sets (>= 2 shared, >= 60% containment); scenario
+  candidates compare normalized Gherkin step bigram shingles (>= 2 shared, >= 60% containment)
+  and are empty when no `.feature` scenarios exist. **A candidate is structural evidence, not
+  proof of semantic equivalence** — it complements token-based duplication, and a human or agent
+  must adjudicate every pair before treating it as duplicate, dead or mergeable code.
 
-All five are pure over the workspace `Tree`: deterministic ordering, bounded caps with
-`truncated`, no network and no execution. `coding-mcp` exposes them as `workspace_graph`,
-`workspace_architecture`, `workspace_diagrams`, `workspace_traceability` and
-`workspace_impact`.
+All six are pure over the workspace `Tree`: deterministic ordering, bounded caps with
+`truncated`, no network, no LLM and no execution. `coding-mcp` exposes them as `workspace_graph`,
+`workspace_architecture`, `workspace_diagrams`, `workspace_traceability`,
+`workspace_impact` and `workspace_redundancy`; the catalog action `analysis.redundancy` also
+generates the `coding_action_analysis_redundancy` MCP tool.
 
 The same documents are available as worker-side batch job kinds (no Pod, no process execution):
-`graph`, `diagram`, `architecture`, `traceability` and `impact`. The worker materialises the
-job's single source (inline, uploaded archive, workspace snapshot or github.com git tree via the
-App), calls the same `src/intelligence/` pipeline functions the routes call, and returns the
-route's JSON document — same schema id, caps and deterministic digest — with `status:
-"succeeded"` and `workspaces: [{id, revision}]` added for a workspace source. Options ride in
-`input.intelligence` (scope filters plus `analyses` / `diagrams` / `anchors` / `paths` /
-`include_workspace_diff`); `job_submit` accepts the five kinds, and the workspace MCP tools above
+`graph`, `diagram`, `architecture`, `traceability`, `impact` and `redundancy`. The worker
+materialises the job's single source (inline, uploaded archive, workspace snapshot or github.com
+git tree via the App), calls the same `src/intelligence/` pipeline functions the routes call,
+and returns the route's JSON document — same schema id, caps and deterministic digest — with
+`status: "succeeded"` and `workspaces: [{id, revision}]` added for a workspace source. Options
+ride in `input.intelligence` (scope filters plus `analyses` / `diagrams` / `anchors` / `paths` /
+`include_workspace_diff`); `job_submit` accepts the six kinds, and the workspace MCP tools above
 remain the direct route-backed alternative.
 
 ## Workspaces
@@ -906,7 +927,9 @@ blobs referenced by revision manifests as well as by the current tree and base s
   again; the same key with a different request is `409 idempotency_conflict`.
 - Repository allowlists are split: `CODING_SOURCE_REPOS` authorises reads (`from: git`, `import`,
   `repo_tree`, `repo_file`); `CODING_OUTPUT_REPOS` authorises `github_op` deliveries. Both accept
-  exact `owner/name` entries and `owner/*` organisation patterns.
+  exact `owner/name` entries, `owner/*` organisation patterns, and `*/*` for any repository the
+  configured GitHub credential can access (the credential is then the access boundary).
+  `CODING_CREATE_ORGS` accepts `*` for any organisation.
 
 Workspace routes are a static-path `POST` with JSON body on purpose: conveyor's external action
 engine cannot template a path and sends no body on a GET.
@@ -993,15 +1016,17 @@ unknown ops and fields are refused.
 
 ### GitHub App identities
 
-Every GitHub call that mints an installation token — git clone, `repo_tree`/`repo_file`, workspace
-git import, `github_op` delivery and `repo_create` — selects the App identity by the target
-repository's owner. The primary App (`CODING_GITHUB_APP_*`, installed on `nonagenticai`) serves
-every owner not named in `CODING_GITHUB_PUBLIC_APP_OWNERS`; owners listed there (the
-`conveyor-coding` sandbox) use the public App (`CODING_GITHUB_PUBLIC_APP_*`, installation
-`170529260` of App `5029921`, which carries `administration: write` for repository creation).
-Each identity keeps its own installation token cache. The public trio and the owner list are
-all-or-nothing: a partial configuration or an owner list without the App refuses startup rather
-than silently downgrading to the primary identity.
+Every GitHub call — git clone, `repo_tree`/`repo_file`, workspace git import, `github_op`
+delivery, the gateway and `repo_create` — uses the user-scoped token (`CODING_GITHUB_USER_TOKEN_FILE`
+or `CODING_GITHUB_USER_TOKEN`) when one is configured, except owners served by the public App:
+the repositories available are exactly those the user can access, and no App key is needed.
+Without a user token the App identity is selected by the target repository's owner. The primary App (`CODING_GITHUB_APP_*`, installed on
+`nonagenticai`) serves every owner not named in `CODING_GITHUB_PUBLIC_APP_OWNERS`; owners listed
+there (the `conveyor-coding` sandbox) use the public App (`CODING_GITHUB_PUBLIC_APP_*`,
+installation `170529260` of App `5029921`, which carries `administration: write` for repository
+creation). Each identity keeps its own installation token cache. The public trio and the owner
+list are all-or-nothing: a partial configuration or an owner list without the App refuses startup
+rather than silently downgrading to the primary identity.
 
 ## Web console (`web/`)
 
@@ -1125,7 +1150,7 @@ storage.
 |---|---|
 | `domain.rs` | the closed contract and its validation |
 | `routes/` | route modules mounted from `routes/mod.rs`: `actions`, `annotations`, `artifacts`, `capabilities`, `contracts`, `git`, `github`, `health`, `jobs`, `mcp`, `packages`, `projects`, `security`, `sessions`, `sources`, `testing`, `validation`, `webhooks`, `workspaces` |
-| `action_catalog/` | static action catalog: 14 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `projects`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders; 248 actions incl. `contract.scan`/`contract.capabilities`, `packages.system_script` and the 9 `projects.*` routes |
+| `action_catalog/` | static action catalog: 14 group modules (`analyze`, `annotations`, `contracts`, `gateway`, `git`, `github`, `jobs`, `packages`, `projects`, `quality`, `security`, `sessions`, `testing`, `workspace`) plus `build.rs` field validation and typed request builders; 250 actions incl. `contract.scan`/`contract.capabilities`, `packages.system_script`, `analysis.redundancy` and the 9 `projects.*` routes |
 | `store.rs` | tenant-scoped PostgreSQL access; the source reaper |
 | `worker.rs` | claim → prepare → create → reap → record; concurrency, lease, reapers |
 | `sandbox.rs` | the job Pod: manifest, create/reattach, state, logs, delete |

@@ -659,6 +659,7 @@ fn openapi_documents_all_validation_and_analysis_routes() {
         "/api/analysis/service-graph",
         "/api/analysis/call-graph",
         "/api/analysis/docs",
+        "/api/workspaces/redundancy",
     ] {
         assert!(
             spec["paths"][path]["post"].is_object(),
@@ -724,7 +725,7 @@ fn catalog_hunt_and_route_entries_build_the_real_requests() {
 
     // Route entries produce bodies accepted by the real request structs.
     #[allow(clippy::type_complexity)] // reason: one table of route cases.
-    let cases: [(&str, Vec<(&str, Value)>, fn(Value) -> bool); 16] = [
+    let cases: [(&str, Vec<(&str, Value)>, fn(Value) -> bool); 17] = [
         (
             "validation.syntax",
             vec![("id", json!("ws")), ("path", json!("src/lib.rs"))],
@@ -788,6 +789,18 @@ fn catalog_hunt_and_route_entries_build_the_real_requests() {
         ("analysis.call_graph", vec![("id", json!("ws"))], |body| {
             serde_json::from_value::<coding::routes::validation::ScopeRequest>(body).is_ok()
         }),
+        (
+            "analysis.redundancy",
+            vec![
+                ("id", json!("ws")),
+                ("path_prefix", json!("src")),
+                ("languages", json!(["rust"])),
+            ],
+            |body| {
+                serde_json::from_value::<coding::routes::workspaces::RedundancyRequest>(body)
+                    .is_ok()
+            },
+        ),
         (
             "validation.file_reference",
             vec![
