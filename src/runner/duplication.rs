@@ -3257,8 +3257,8 @@ fn extract_html_elements(text: &str, lines: &LineIndex, out: &mut LocalExtractio
                     break;
                 }
             }
-            if let Some(open) = matched {
-                if let Some(candidate) = html_candidate(
+            if let Some(open) = matched
+                && let Some(candidate) = html_candidate(
                     text,
                     lines,
                     &open.tag,
@@ -3267,9 +3267,9 @@ fn extract_html_elements(text: &str, lines: &LineIndex, out: &mut LocalExtractio
                     open.start_byte,
                     tag_end,
                     line_range_for(text, open.open_end, index, lines),
-                ) {
-                    candidates.push(candidate);
-                }
+                )
+            {
+                candidates.push(candidate);
             }
             index = tag_end;
             continue;
