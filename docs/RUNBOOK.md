@@ -226,7 +226,7 @@ known lockfile) and, when the tree carries IaC files, an `iac` check (`trivy con
 `duplication`, `dependency`, `quality`, `hunts`; omitted/empty = all applicable to the detected
 ecosystem). Optional `input.analyze.scope` (`path_prefix`, `include`, `exclude`, `languages`)
 applies to the file-walking families (`structure`, `complexity`, `duplication`) and is recorded
-per family as `scope_applied`; filtering happens before the 1,000-file analysis cap. Optional
+per family as `scope_applied`; filtering happens before the 5,000-file analysis cap (512 KiB per file, 50,000-file raw walk cap). Optional
 `input.analyze.duplication` carries `config: "repo"` (bounded `.jscpd.json` subset:
 `path`, `ignore`, `minTokens`, `minLines`, `threshold`; never executed; entries accept `./` and
 trailing `/`; recognized but unimplemented keys such as `gitignore` are listed in
@@ -238,7 +238,8 @@ trailing `/`; recognized but unimplemented keys such as `gitignore` are listed i
 config over defaults and the report records provenance. `result.analysis[]` reports each family
 as `ran`, `failed` or `unsupported` with a reason: `structure` (files/symbols/LOC), `complexity`
 (bounded top-N per-function metrics), `duplication` (deterministic exact/normalized/near
-clusters with stable `cluster_id`, `granularity`, `similarity_metric`, `locations_total`/`locations_omitted`,
+clusters over tree-sitter units plus HTML/Jinja element/macro/block regions and CSS rule blocks
+with stable `cluster_id`, `granularity`, `similarity_metric`, `locations_total`/`locations_omitted`,
 per-location spans, `duplicated_lines`, `ratio_bp`, `removable_lines`, exact+normalized subset
 metrics, `files_with_duplicates`, `units`, `by_kind[]`, report-level `complete`, `truncated`,
 closed `truncation_reasons` plus numeric `truncation_details[]`, optional `gate`, `coverage`
@@ -300,7 +301,7 @@ trixie apt set; the image build smoke-checks every version.
 | `sandbox_not_configured` | the kind is not enabled on this worker's runner image; refused before a Pod was created |
 | check `failed` | a scanner started but did not run or its report did not parse — infrastructure or tooling, not a verdict about the tree |
 | check `unavailable` | there is nothing for that scanner to do (no IaC marker, no supported manifest); other checks may still decide the job |
-| job `unsupported` | no scanner exists for this tree at all (an HTML-only analyze, a tree without a resolved lock); nothing ran |
+| job `unsupported` | no scanner exists for this tree at all (a shell-only analyze, a tree without a resolved lock); nothing ran |
 | family `unsupported` | `analyze` requested a family the ecosystem cannot run or the runner image lacks its tool/ruleset; `reason` names the gap |
 
 ### `image_scan` limitation

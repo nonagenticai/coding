@@ -432,7 +432,13 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
   - `duplication` — deterministic exact/normalized/near clone clusters over
     function/container units from the tree-sitter outline plus normalized-token shingles for
     symbol-less files, plus (with `granularity: block|both`) AST statement-block units from
-    tree-sitter function bodies, class/container bodies and module top level. Engine
+    tree-sitter function bodies, class/container bodies and module top level. HTML/Jinja
+    templates (`.html`, `.htm`, `.jinja`, `.jinja2`, `.j2`) and CSS stylesheets (`.css`) use a
+    local self-contained extractor instead of tree-sitter: HTML units are matched element
+    subtrees plus Jinja `macro`/`block` regions, and CSS units are balanced-brace rule blocks;
+    these are structural regions (not full semantic equivalence), with block granularity using
+    element children / Jinja body regions and CSS declaration bodies. The analysis file cap is
+    5,000 files (512 KiB per file, 50,000-file raw walk cap unchanged). Engine
     `coding-duplication` 6.0.0, contract `coding.duplication/6`. Request
     `input.analyze.duplication` is additive over `/5`: **bounded** (default; exact `/5` behavior:
     caps, quotas and defaults unchanged) or **exhaustive** (`mode: "exhaustive"`, removing the
@@ -559,9 +565,10 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     community ruleset for the other semgrep languages (JavaScript/TypeScript, Go, Java, Ruby, PHP,
     C#, C/C++). A missing ruleset is `unsupported`, naming the ecosystem.
   A family an ecosystem cannot run (C/C++ quality/dependency; Ruby/PHP structure/complexity/
-  duplication; HTML/shell) is never in the default set and answers `unsupported` with a reason
-  when requested. An HTML-only or shell-only tree with no default family is `unsupported`, naming
-  what was detected.
+  duplication; HTML/CSS structure/complexity; shell) is never in the default set and answers
+  `unsupported` with a reason when requested. HTML and CSS trees support only the `duplication`
+  family (element/Jinja-region and rule-block units); a shell-only tree with no default family is
+  `unsupported`, naming what was detected.
 - Findings live on the check and the family report (`findings {count, truncated, items}`); each
   item carries the rule (`id`), message (`title`), file/target path (`path`, relative to the tree
   root) and `line` when the tool reports one. Finding, report and inventory lists are bounded, and
@@ -602,7 +609,7 @@ forgotten:
 | patterns catalogue | not ported | rules are the pinned tool rulesets (semgrep community rules, betterleaks); a database-backed catalogue would make a verdict depend on mutable state. |
 | async scan/poll/report model | not ported | a job already is the async unit — POST, `POST /api/jobs/status`, events; a nested scan lifecycle would duplicate it. |
 | system-dependency file generation | ported as deterministic text | `/api/packages/system/{known,detect,dockerfile,ci,script}` generate Dockerfile, CI and shell install text from the bounded known mapping and workspace evidence; nothing is executed, the runner toolchain stays fixed at image build time, and script generation supports `apt-get`, `apk`, `dnf`, `yum`, `brew`, `pacman` and `zypper` with honest `unavailable`/`no_known_matches`/`degraded` states. |
-| HTML/shell SAST | not ported | the pinned ruleset has no dependable rules for them; `analyze` answers `unsupported` naming the tree instead of a misleading pass. |
+| HTML/shell SAST | not ported | the pinned ruleset has no dependable rules for them; `analyze` answers `unsupported` for hunts on those trees instead of a misleading pass (HTML duplication is supported). |
 | grype dependency scanning | adopted | `sbom_vulns` runs syft + grype; trivy remains for OS image CVEs, IaC and fallback lockfiles. |
 
 ## Sandbox
