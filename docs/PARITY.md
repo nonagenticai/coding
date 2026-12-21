@@ -457,7 +457,7 @@ The workspace-facing families from the retired fleet now exist in Rust, all tena
   package dependencies, never similarity or filename guessing. Deleting a project never deletes
   its workspaces. All nine routes are catalogued (`projects.create`/`list`/`get`/`delete`/
   `add_repo`/`remove_repo`/`graph`/`stats`/`architecture`).
-- **Catalog, CLI and job context** — the action catalog now holds 248 entries (groups: `github`
+- **Catalog, CLI and job context** — the action catalog now holds 250 entries (groups: `github`
   66, `contracts` 6 incl. `contract.scan`/`contract.capabilities`, `packages` 13 incl.
   `packages.system_script`, `projects` 9, etc.) with `edits` and `test_cases` field kinds;
   `POST /api/webhooks/github` stays deliberately not catalogued. The CLI reaches the catalog

@@ -428,7 +428,7 @@ async fn mcpt_2_tools_list_marks_only_the_sixteen_task_augmentable_tools() {
     // catalog entry (241 at the time of writing); none of the generated tools is task-augmentable.
     assert_eq!(
         tools.len(),
-        50 + coding::action_catalog::catalog().actions.len()
+        52 + coding::action_catalog::catalog().actions.len()
     );
     let _ = std::fs::remove_file(&journal);
 }

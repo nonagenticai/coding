@@ -1,0 +1,1253 @@
+//! Deterministic semantic-redundancy candidate analysis (`coding.redundancy/1`).
+//!
+//! This complements the token-based duplication engine: two symbols can be structurally similar
+//! (same behaviour shape — callees, imported files, routes, data entities and linked
+//! tests/scenarios) while their tokens differ. Everything here is **pure** over the existing
+//! [`super::Graph`] built from a workspace [`Tree`]: no LLM, no network, no process execution.
+//!
+//! A candidate is structural evidence, **not** proof of semantic equivalence. A human or agent
+//! must adjudicate every pair before treating it as duplicate, dead or mergeable code.
+//!
+//! Fixed thresholds (echoed in [`RedundancyLimits`] on every document):
+//! - structural symbol pairs (same ecosystem): at least 3 shared signature features and
+//!   containment of at least 60% (`6000` basis points);
+//! - component pairs: at least 2 shared dependency/route features and containment >= 60%;
+//! - scenario pairs: at least 2 shared normalized step shingles (bigrams) and containment >= 60%.
+//!
+//! Containment is `|intersection| / min(|left|, |right|)` in basis points `0..=10000`; a smaller
+//! signature fully contained in a larger one scores `10000`. Jaccard is not a gate and is only
+//! noted in each candidate's `reason` for orientation.
+//!
+//! Symbol signatures are derived from graph data only: callee target ids (`calls` edges),
+//! imported file ids (`imports` edges of the symbol's file), route ids (`route_handler` edges),
+//! data entity ids (graph `data_entity` nodes matched against the symbol's own source span or
+//! name, not parsed tokens), and linked test/scenario ids (tests calling the symbol plus
+//! scenarios verifying those tests). The symbol's own name/tokens are never a feature.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Confidence, EdgeKind, Graph, GraphNode, NodeKind, Scope, architecture, digest_value, graph,
+    normalize_id, traceability,
+};
+use crate::workspace::{Tree, sha256_hex};
+
+/// Schema identifier of the redundancy candidate document.
+pub const REDUNDANCY_SCHEMA: &str = "coding.redundancy/1";
+
+/// Most symbol signatures entering the pairwise comparison.
+pub const MAX_REDUNDANCY_SYMBOLS: usize = 500;
+/// Most component records entering the pairwise comparison.
+pub const MAX_REDUNDANCY_COMPONENTS: usize = 500;
+/// Most parsed scenarios entering the pairwise comparison.
+pub const MAX_REDUNDANCY_SCENARIOS: usize = 500;
+/// Most pairwise comparisons (across every kind) one request evaluates.
+pub const MAX_PAIR_COMPARISONS: usize = 125_000;
+/// Most candidates kept per kind.
+pub const MAX_CANDIDATES_PER_KIND: usize = 100;
+/// Most candidates emitted in total across all kinds.
+pub const MAX_CANDIDATES: usize = 300;
+
+/// Minimum shared signature features for a structural symbol candidate.
+pub const MIN_STRUCTURAL_SHARED_FEATURES: usize = 3;
+/// Minimum containment (basis points) for a structural symbol candidate.
+pub const MIN_STRUCTURAL_CONTAINMENT_BP: u32 = 6_000;
+/// Minimum shared features for a component candidate.
+pub const MIN_COMPONENT_SHARED_FEATURES: usize = 2;
+/// Minimum containment (basis points) for a component candidate.
+pub const MIN_COMPONENT_CONTAINMENT_BP: u32 = 6_000;
+/// Minimum normalized step shingle size for scenarios.
+pub const SCENARIO_SHINGLE_TOKENS: usize = 2;
+/// Minimum shared shingles for a scenario candidate.
+pub const MIN_SCENARIO_SHARED_FEATURES: usize = 2;
+/// Minimum containment (basis points) for a scenario candidate.
+pub const MIN_SCENARIO_CONTAINMENT_BP: u32 = 6_000;
+
+/// The scope filter echoed back on the document.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedundancyScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+}
+
+impl From<&Scope> for RedundancyScope {
+    fn from(scope: &Scope) -> Self {
+        Self {
+            path_prefix: scope.path_prefix.clone(),
+            include: scope.include.clone(),
+            exclude: scope.exclude.clone(),
+            languages: scope.languages.clone(),
+        }
+    }
+}
+
+/// Fixed thresholds and caps that produced a document (also documented in the module docs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedundancyLimits {
+    pub max_symbols: usize,
+    pub max_components: usize,
+    pub max_scenarios: usize,
+    pub max_pair_comparisons: usize,
+    pub max_candidates_per_kind: usize,
+    pub max_candidates: usize,
+    pub min_shared_features: usize,
+    pub min_containment_bp: u32,
+    pub component_min_shared_features: usize,
+    pub component_min_containment_bp: u32,
+    pub scenario_shingle_tokens: usize,
+    pub scenario_min_shared_features: usize,
+    pub scenario_min_containment_bp: u32,
+}
+
+#[must_use]
+pub fn limits() -> RedundancyLimits {
+    RedundancyLimits {
+        max_symbols: MAX_REDUNDANCY_SYMBOLS,
+        max_components: MAX_REDUNDANCY_COMPONENTS,
+        max_scenarios: MAX_REDUNDANCY_SCENARIOS,
+        max_pair_comparisons: MAX_PAIR_COMPARISONS,
+        max_candidates_per_kind: MAX_CANDIDATES_PER_KIND,
+        max_candidates: MAX_CANDIDATES,
+        min_shared_features: MIN_STRUCTURAL_SHARED_FEATURES,
+        min_containment_bp: MIN_STRUCTURAL_CONTAINMENT_BP,
+        component_min_shared_features: MIN_COMPONENT_SHARED_FEATURES,
+        component_min_containment_bp: MIN_COMPONENT_CONTAINMENT_BP,
+        scenario_shingle_tokens: SCENARIO_SHINGLE_TOKENS,
+        scenario_min_shared_features: MIN_SCENARIO_SHARED_FEATURES,
+        scenario_min_containment_bp: MIN_SCENARIO_CONTAINMENT_BP,
+    }
+}
+
+/// What two endpoints of a candidate are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedundancyKind {
+    /// Two symbols with similar structural signatures in the same ecosystem.
+    Structural,
+    /// Two architecture components with similar dependency/route sets.
+    Component,
+    /// Two Gherkin scenarios with similar normalized step shingles.
+    Scenario,
+}
+
+impl RedundancyKind {
+    /// Stable wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Structural => "structural",
+            Self::Component => "component",
+            Self::Scenario => "scenario",
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::Structural => 0,
+            Self::Component => 1,
+            Self::Scenario => 2,
+        }
+    }
+}
+
+/// One side of a candidate pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedundancyEndpoint {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// Inclusive `[start_line, end_line]`; `[0, 0]` when the endpoint is not line-anchored
+    /// (architecture components).
+    pub lines: [u32; 2],
+}
+
+/// Shared graph/feature ids backing a candidate (`...ids` in the wire contract).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedundancyEvidence {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_entities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenarios: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_shingles: Vec<String>,
+}
+
+/// One structural-redundancy candidate pair. Candidate only, never a verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedundancyCandidate {
+    pub id: String,
+    pub kind: RedundancyKind,
+    pub left: RedundancyEndpoint,
+    pub right: RedundancyEndpoint,
+    pub shared_features: usize,
+    pub similarity_bp: u32,
+    pub evidence: RedundancyEvidence,
+    pub reason: String,
+}
+
+/// The `coding.redundancy/1` document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedundancyReport {
+    pub schema: String,
+    pub digest: String,
+    pub scope: RedundancyScope,
+    pub symbols_considered: usize,
+    pub candidates: Vec<RedundancyCandidate>,
+    pub truncated: bool,
+    pub limits: RedundancyLimits,
+}
+
+/// Build the redundancy document for the files `scope` selects from `tree`.
+///
+/// # Errors
+///
+/// A message when the scope's globs or prefix are invalid.
+pub fn document(tree: &Tree, scope: &Scope) -> Result<RedundancyReport, String> {
+    let selected = scope.select(tree)?;
+    let graph = graph::build(tree, &selected);
+    Ok(compute(&graph, &selected, scope))
+}
+
+/// Compute the redundancy report from an already-built graph and the selected files.
+#[must_use]
+#[allow(clippy::too_many_lines)] // reason: one bounded pipeline over three candidate families.
+pub fn compute(graph_doc: &Graph, files: &BTreeMap<&str, &str>, scope: &Scope) -> RedundancyReport {
+    let mut truncated = graph_doc.truncated;
+    let mut remaining_pairs = MAX_PAIR_COMPARISONS;
+
+    let (signatures, symbols_considered, symbols_truncated) =
+        build_symbol_signatures(graph_doc, files);
+    truncated |= symbols_truncated;
+
+    let mut candidates = structural_candidates(&signatures, &mut remaining_pairs, &mut truncated);
+    candidates.extend(component_candidates(
+        graph_doc,
+        files,
+        &mut remaining_pairs,
+        &mut truncated,
+    ));
+    candidates.extend(scenario_candidates(
+        files,
+        &mut remaining_pairs,
+        &mut truncated,
+    ));
+
+    candidates.sort_by(compare_candidates);
+    candidates.dedup_by(|a, b| a.id == b.id);
+    if candidates.len() > MAX_CANDIDATES {
+        candidates.truncate(MAX_CANDIDATES);
+        truncated = true;
+    }
+
+    let mut report = RedundancyReport {
+        schema: REDUNDANCY_SCHEMA.to_owned(),
+        digest: String::new(),
+        scope: RedundancyScope::from(scope),
+        symbols_considered,
+        candidates,
+        truncated,
+        limits: limits(),
+    };
+    if let Ok(digest) = digest_value(&report) {
+        report.digest = digest;
+    }
+    report
+}
+
+fn compare_candidates(
+    left: &RedundancyCandidate,
+    right: &RedundancyCandidate,
+) -> std::cmp::Ordering {
+    right
+        .similarity_bp
+        .cmp(&left.similarity_bp)
+        .then_with(|| right.shared_features.cmp(&left.shared_features))
+        .then_with(|| left.kind.rank().cmp(&right.kind.rank()))
+        .then_with(|| left.id.cmp(&right.id))
+}
+
+fn ratio_bp(numerator: usize, denominator: usize) -> u32 {
+    if denominator == 0 {
+        return 0;
+    }
+    let scaled = numerator.saturating_mul(10_000) / denominator;
+    u32::try_from(scaled.min(10_000)).unwrap_or(10_000)
+}
+
+fn stable_candidate_id(kind: &str, left_key: &str, right_key: &str) -> String {
+    let (first, second) = if left_key <= right_key {
+        (left_key, right_key)
+    } else {
+        (right_key, left_key)
+    };
+    let digest = sha256_hex(format!("{kind}\n{first}\n{second}").as_bytes());
+    format!("{kind}:{}", &digest[..16])
+}
+
+fn ecosystem(language: Option<&str>) -> String {
+    let lower = language.unwrap_or("unknown").to_ascii_lowercase();
+    match lower.as_str() {
+        "javascript" | "typescript" | "tsx" | "jsx" => "javascript".to_owned(),
+        _ => lower,
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Structural symbol signatures
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct SymbolSignature {
+    node_id: String,
+    path: String,
+    symbol: String,
+    language: String,
+    lines: [u32; 2],
+    calls: BTreeSet<String>,
+    imports: BTreeSet<String>,
+    routes: BTreeSet<String>,
+    data_entities: BTreeSet<String>,
+    tests: BTreeSet<String>,
+    scenarios: BTreeSet<String>,
+    features: BTreeSet<String>,
+}
+
+#[allow(clippy::too_many_lines)] // reason: one graph index pass building every symbol signature.
+fn build_symbol_signatures(
+    graph_doc: &Graph,
+    files: &BTreeMap<&str, &str>,
+) -> (Vec<SymbolSignature>, usize, bool) {
+    let node_kind: BTreeMap<&str, NodeKind> = graph_doc
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node.kind))
+        .collect();
+
+    let mut file_imports: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut route_handlers: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut symbol_calls: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut test_calls: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut scenario_stable: BTreeMap<&str, String> = BTreeMap::new();
+    let mut test_scenarios: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for node in &graph_doc.nodes {
+        if node.kind == NodeKind::Scenario {
+            scenario_stable.insert(node.id.as_str(), scenario_stable_id(node));
+        }
+    }
+
+    for edge in &graph_doc.edges {
+        match edge.kind {
+            EdgeKind::Imports => {
+                if let Some(from_file) = edge.from.strip_prefix("file:") {
+                    file_imports
+                        .entry(from_file)
+                        .or_default()
+                        .insert(edge.to.clone());
+                }
+            }
+            EdgeKind::RouteHandler => {
+                if edge.confidence != Confidence::Candidate {
+                    route_handlers
+                        .entry(edge.to.as_str())
+                        .or_default()
+                        .insert(edge.from.clone());
+                }
+            }
+            EdgeKind::Calls => {
+                if edge.confidence == Confidence::Candidate {
+                    continue;
+                }
+                symbol_calls
+                    .entry(edge.from.as_str())
+                    .or_default()
+                    .insert(edge.to.clone());
+                if node_kind.get(edge.from.as_str()) == Some(&NodeKind::Test) {
+                    test_calls
+                        .entry(edge.to.as_str())
+                        .or_default()
+                        .insert(edge.from.clone());
+                }
+            }
+            EdgeKind::Verifies => {
+                if let Some(stable) = scenario_stable.get(edge.from.as_str()) {
+                    test_scenarios
+                        .entry(edge.to.clone())
+                        .or_default()
+                        .insert(stable.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let entities: Vec<(String, String)> = graph_doc
+        .nodes
+        .iter()
+        .filter(|node| node.kind == NodeKind::DataEntity)
+        .map(|node| (node.id.clone(), node.name.clone()))
+        .collect();
+
+    let mut signatures: Vec<SymbolSignature> = Vec::new();
+    for node in &graph_doc.nodes {
+        if node.kind != NodeKind::Symbol {
+            continue;
+        }
+        let path = node.path.clone().unwrap_or_default();
+        let calls = symbol_calls
+            .get(node.id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        let imports = file_imports.get(path.as_str()).cloned().unwrap_or_default();
+        let routes = route_handlers
+            .get(node.id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        let tests = test_calls
+            .get(node.id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        let mut scenarios = BTreeSet::new();
+        for test_id in &tests {
+            if let Some(linked) = test_scenarios.get(test_id) {
+                scenarios.extend(linked.iter().cloned());
+            }
+        }
+        let data_entities = match_data_entities(node, files, &entities);
+
+        let mut features = BTreeSet::new();
+        for id in &calls {
+            features.insert(format!("call|{id}"));
+        }
+        for id in &imports {
+            features.insert(format!("import|{id}"));
+        }
+        for id in &routes {
+            features.insert(format!("route|{id}"));
+        }
+        for id in &data_entities {
+            features.insert(format!("data|{id}"));
+        }
+        for id in &tests {
+            features.insert(format!("test|{id}"));
+        }
+        for id in &scenarios {
+            features.insert(format!("scenario|{id}"));
+        }
+        if features.is_empty() {
+            continue;
+        }
+        let start = node.start_line.unwrap_or(0);
+        let end = node.end_line.unwrap_or(start);
+        signatures.push(SymbolSignature {
+            node_id: node.id.clone(),
+            path,
+            symbol: node.qualified.clone().unwrap_or_else(|| node.name.clone()),
+            language: ecosystem(node.language.as_deref()),
+            lines: [start, end],
+            calls,
+            imports,
+            routes,
+            data_entities,
+            tests,
+            scenarios,
+            features,
+        });
+    }
+
+    signatures.sort_by(|a, b| {
+        (a.language.as_str(), a.node_id.as_str()).cmp(&(b.language.as_str(), b.node_id.as_str()))
+    });
+    let mut truncated = false;
+    if signatures.len() > MAX_REDUNDANCY_SYMBOLS {
+        signatures.truncate(MAX_REDUNDANCY_SYMBOLS);
+        truncated = true;
+    }
+    let considered = signatures.len();
+    (signatures, considered, truncated)
+}
+
+fn scenario_stable_id(node: &GraphNode) -> String {
+    let slug = node
+        .attrs
+        .get("verify")
+        .cloned()
+        .unwrap_or_else(|| normalize_id(&node.name));
+    let path = node.path.as_deref().unwrap_or("");
+    format!("scenario:{path}#{slug}")
+}
+
+fn match_data_entities(
+    node: &GraphNode,
+    files: &BTreeMap<&str, &str>,
+    entities: &[(String, String)],
+) -> BTreeSet<String> {
+    let mut matched = BTreeSet::new();
+    if entities.is_empty() {
+        return matched;
+    }
+    let mut text = format!(
+        "{} {}",
+        node.name,
+        node.qualified.as_deref().unwrap_or_default()
+    );
+    if let Some(path) = node.path.as_deref()
+        && let Some(source) = files.get(path)
+    {
+        let start = node.start_line.unwrap_or(1).saturating_sub(1);
+        let end = node.end_line.unwrap_or(start.saturating_add(1));
+        let lines: Vec<&str> = source.lines().collect();
+        let start_usize = usize::try_from(start)
+            .unwrap_or(usize::MAX)
+            .min(lines.len());
+        let end_usize = usize::try_from(end).unwrap_or(usize::MAX).min(lines.len());
+        if start_usize < end_usize {
+            text.push('\n');
+            text.push_str(&lines[start_usize..end_usize].join("\n"));
+        }
+    }
+    let tokens = token_lookup(&text);
+    for (id, name) in entities {
+        let normalized = normalize_name(name);
+        if normalized.is_empty() {
+            continue;
+        }
+        let singular = singularize(&normalized);
+        if tokens.contains(&normalized) || tokens.contains(&singular) {
+            matched.insert(id.clone());
+        }
+    }
+    matched
+}
+
+fn normalize_name(text: &str) -> String {
+    text.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+fn singularize(name: &str) -> String {
+    if let Some(stem) = name.strip_suffix("ies")
+        && name.len() > 3
+    {
+        return format!("{stem}y");
+    }
+    if let Some(stem) = name.strip_suffix("es")
+        && name.len() > 4
+        && (stem.ends_with('s') || stem.ends_with('x') || stem.ends_with('z'))
+    {
+        return stem.to_owned();
+    }
+    if let Some(stem) = name.strip_suffix('s')
+        && name.len() > 3
+        && !stem.ends_with('s')
+    {
+        return stem.to_owned();
+    }
+    name.to_owned()
+}
+
+fn token_lookup(text: &str) -> BTreeSet<String> {
+    let tokens = ident_tokens(text);
+    let mut set = BTreeSet::new();
+    for (index, token) in tokens.iter().enumerate() {
+        set.insert(token.clone());
+        set.insert(singularize(token));
+        if let Some(next) = tokens.get(index + 1) {
+            let pair = format!("{token}{next}");
+            set.insert(singularize(&pair));
+            set.insert(pair);
+        }
+    }
+    set
+}
+
+fn ident_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut previous_lower_or_digit = false;
+    for character in text.chars() {
+        if character.is_alphanumeric() {
+            if character.is_uppercase() && previous_lower_or_digit && !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            for lower in character.to_lowercase() {
+                current.push(lower);
+            }
+            previous_lower_or_digit = character.is_lowercase() || character.is_ascii_digit();
+        } else {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            previous_lower_or_digit = false;
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+#[allow(clippy::too_many_lines)] // reason: bounded pairwise loop with evidence construction.
+fn structural_candidates(
+    signatures: &[SymbolSignature],
+    remaining_pairs: &mut usize,
+    truncated: &mut bool,
+) -> Vec<RedundancyCandidate> {
+    let mut by_ecosystem: BTreeMap<&str, Vec<&SymbolSignature>> = BTreeMap::new();
+    for signature in signatures {
+        by_ecosystem
+            .entry(signature.language.as_str())
+            .or_default()
+            .push(signature);
+    }
+    let mut candidates: Vec<RedundancyCandidate> = Vec::new();
+    'groups: for group in by_ecosystem.values() {
+        for i in 0..group.len() {
+            for j in (i + 1)..group.len() {
+                if *remaining_pairs == 0 {
+                    *truncated = true;
+                    break 'groups;
+                }
+                *remaining_pairs -= 1;
+                let left = group[i];
+                let right = group[j];
+                let shared = left.features.intersection(&right.features).count();
+                if shared < MIN_STRUCTURAL_SHARED_FEATURES {
+                    continue;
+                }
+                let min_len = left.features.len().min(right.features.len());
+                let similarity_bp = ratio_bp(shared, min_len);
+                if similarity_bp < MIN_STRUCTURAL_CONTAINMENT_BP {
+                    continue;
+                }
+                if candidates.len() >= MAX_CANDIDATES_PER_KIND {
+                    *truncated = true;
+                    break 'groups;
+                }
+                let union_len = left.features.len() + right.features.len() - shared;
+                let jaccard_bp = ratio_bp(shared, union_len);
+                let (left_sig, right_sig) = if left.node_id <= right.node_id {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                let evidence = RedundancyEvidence {
+                    calls: shared_sorted(&left_sig.calls, &right_sig.calls),
+                    imports: shared_sorted(&left_sig.imports, &right_sig.imports),
+                    routes: shared_sorted(&left_sig.routes, &right_sig.routes),
+                    data_entities: shared_sorted(&left_sig.data_entities, &right_sig.data_entities),
+                    tests: shared_sorted(&left_sig.tests, &right_sig.tests),
+                    scenarios: shared_sorted(&left_sig.scenarios, &right_sig.scenarios),
+                    ..RedundancyEvidence::default()
+                };
+                candidates.push(RedundancyCandidate {
+                    id: stable_candidate_id("structural", &left.node_id, &right.node_id),
+                    kind: RedundancyKind::Structural,
+                    left: RedundancyEndpoint {
+                        path: left_sig.path.clone(),
+                        symbol: Some(left_sig.symbol.clone()),
+                        lines: left_sig.lines,
+                    },
+                    right: RedundancyEndpoint {
+                        path: right_sig.path.clone(),
+                        symbol: Some(right_sig.symbol.clone()),
+                        lines: right_sig.lines,
+                    },
+                    shared_features: shared,
+                    similarity_bp,
+                    evidence,
+                    reason: format!(
+                        "{shared} shared structural features of min({}, {}) \
+                         ({similarity_bp} bp containment, {jaccard_bp} bp jaccard); structural \
+                         candidate only, not semantic equivalence — adjudicate before merging",
+                        left_sig.features.len(),
+                        right_sig.features.len()
+                    ),
+                });
+            }
+        }
+    }
+    candidates
+}
+
+fn shared_sorted(left: &BTreeSet<String>, right: &BTreeSet<String>) -> Vec<String> {
+    left.intersection(right).cloned().collect()
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Component dependency/route candidates
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct ComponentSignature {
+    key: String,
+    path: String,
+    symbol: String,
+    dependencies: BTreeSet<String>,
+    routes: BTreeSet<String>,
+    features: BTreeSet<String>,
+}
+
+#[allow(clippy::too_many_lines)] // reason: one architecture build plus bounded pairwise loop.
+fn component_candidates(
+    graph_doc: &Graph,
+    files: &BTreeMap<&str, &str>,
+    remaining_pairs: &mut usize,
+    truncated: &mut bool,
+) -> Vec<RedundancyCandidate> {
+    let bundle = architecture::build(graph_doc, files);
+    let mut routes_by_component: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for interface in &bundle.interfaces {
+        if let Some(component) = interface.component.as_deref() {
+            routes_by_component
+                .entry(component)
+                .or_default()
+                .insert(interface.id.clone());
+        }
+    }
+    let mut signatures: Vec<ComponentSignature> = Vec::new();
+    for component in &bundle.components {
+        let dependencies: BTreeSet<String> = component.dependencies.iter().cloned().collect();
+        let routes = routes_by_component
+            .get(component.id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        let mut features = BTreeSet::new();
+        for id in &dependencies {
+            features.insert(format!("dependency|{id}"));
+        }
+        for id in &routes {
+            features.insert(format!("route|{id}"));
+        }
+        if features.is_empty() {
+            continue;
+        }
+        signatures.push(ComponentSignature {
+            key: component.id.clone(),
+            path: component.path.clone(),
+            symbol: component.name.clone(),
+            dependencies,
+            routes,
+            features,
+        });
+    }
+    signatures.sort_by(|a, b| a.key.cmp(&b.key));
+    if signatures.len() > MAX_REDUNDANCY_COMPONENTS {
+        signatures.truncate(MAX_REDUNDANCY_COMPONENTS);
+        *truncated = true;
+    }
+
+    let mut candidates: Vec<RedundancyCandidate> = Vec::new();
+    'pairs: for i in 0..signatures.len() {
+        for j in (i + 1)..signatures.len() {
+            if *remaining_pairs == 0 {
+                *truncated = true;
+                break 'pairs;
+            }
+            *remaining_pairs -= 1;
+            let left = &signatures[i];
+            let right = &signatures[j];
+            let shared = left.features.intersection(&right.features).count();
+            if shared < MIN_COMPONENT_SHARED_FEATURES {
+                continue;
+            }
+            let min_len = left.features.len().min(right.features.len());
+            let similarity_bp = ratio_bp(shared, min_len);
+            if similarity_bp < MIN_COMPONENT_CONTAINMENT_BP {
+                continue;
+            }
+            if candidates.len() >= MAX_CANDIDATES_PER_KIND {
+                *truncated = true;
+                break 'pairs;
+            }
+            let union_len = left.features.len() + right.features.len() - shared;
+            let jaccard_bp = ratio_bp(shared, union_len);
+            candidates.push(RedundancyCandidate {
+                id: stable_candidate_id("component", &left.key, &right.key),
+                kind: RedundancyKind::Component,
+                left: RedundancyEndpoint {
+                    path: left.path.clone(),
+                    symbol: Some(left.symbol.clone()),
+                    lines: [0, 0],
+                },
+                right: RedundancyEndpoint {
+                    path: right.path.clone(),
+                    symbol: Some(right.symbol.clone()),
+                    lines: [0, 0],
+                },
+                shared_features: shared,
+                similarity_bp,
+                evidence: RedundancyEvidence {
+                    dependencies: shared_sorted(&left.dependencies, &right.dependencies),
+                    routes: shared_sorted(&left.routes, &right.routes),
+                    ..RedundancyEvidence::default()
+                },
+                reason: format!(
+                    "{shared} shared component dependency/route features of min({}, {}) \
+                     ({similarity_bp} bp containment, {jaccard_bp} bp jaccard); component \
+                     candidate only, not semantic equivalence — adjudicate before merging",
+                    left.features.len(),
+                    right.features.len()
+                ),
+            });
+        }
+    }
+    candidates
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Gherkin scenario step-shingle candidates
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct RawScenario {
+    path: String,
+    name: String,
+    verify: Option<String>,
+    line: u32,
+    shingles: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ScenarioSignature {
+    key: String,
+    path: String,
+    name: String,
+    line: u32,
+    shingles: BTreeSet<String>,
+}
+
+fn scenario_step_shingles(steps: &[String]) -> BTreeSet<String> {
+    let mut shingles = BTreeSet::new();
+    for step in steps {
+        let tokens: Vec<String> = step
+            .split(|character: char| !character.is_alphanumeric())
+            .filter(|token| !token.is_empty())
+            .map(|token| {
+                if token.chars().all(|character| character.is_ascii_digit()) {
+                    "#".to_owned()
+                } else {
+                    token.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        if tokens.len() < SCENARIO_SHINGLE_TOKENS {
+            shingles.insert(tokens[0].clone());
+        } else {
+            for window in tokens.windows(SCENARIO_SHINGLE_TOKENS) {
+                shingles.insert(window.join(" "));
+            }
+        }
+    }
+    shingles
+}
+
+#[allow(clippy::too_many_lines)] // reason: one parse, stable-key pass and bounded pairwise loop.
+fn scenario_candidates(
+    files: &BTreeMap<&str, &str>,
+    remaining_pairs: &mut usize,
+    truncated: &mut bool,
+) -> Vec<RedundancyCandidate> {
+    let docs = traceability::parse_features(files);
+    let mut raw: Vec<RawScenario> = Vec::new();
+    for feature in docs {
+        for scenario in feature.scenarios {
+            let shingles = scenario_step_shingles(&scenario.steps);
+            if shingles.is_empty() {
+                continue;
+            }
+            raw.push(RawScenario {
+                path: scenario.path,
+                name: scenario.name,
+                verify: scenario.verify,
+                line: scenario.line,
+                shingles,
+            });
+        }
+    }
+    raw.sort_by(|a, b| {
+        (a.path.as_str(), a.line, a.name.as_str()).cmp(&(b.path.as_str(), b.line, b.name.as_str()))
+    });
+
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut signatures: Vec<ScenarioSignature> = Vec::new();
+    for scenario in raw {
+        let base = format!(
+            "{}#{}#{}",
+            scenario.path,
+            normalize_id(&scenario.name),
+            scenario
+                .verify
+                .as_deref()
+                .map_or_else(String::new, normalize_id)
+        );
+        let count = seen.entry(base.clone()).or_insert(0);
+        *count += 1;
+        let key = if *count == 1 {
+            base
+        } else {
+            format!("{base}#{}", *count)
+        };
+        signatures.push(ScenarioSignature {
+            key,
+            path: scenario.path,
+            name: scenario.name,
+            line: scenario.line,
+            shingles: scenario.shingles,
+        });
+    }
+    signatures.sort_by(|a, b| a.key.cmp(&b.key));
+    if signatures.len() > MAX_REDUNDANCY_SCENARIOS {
+        signatures.truncate(MAX_REDUNDANCY_SCENARIOS);
+        *truncated = true;
+    }
+
+    let mut candidates: Vec<RedundancyCandidate> = Vec::new();
+    'pairs: for i in 0..signatures.len() {
+        for j in (i + 1)..signatures.len() {
+            if *remaining_pairs == 0 {
+                *truncated = true;
+                break 'pairs;
+            }
+            *remaining_pairs -= 1;
+            let left = &signatures[i];
+            let right = &signatures[j];
+            let shared = left.shingles.intersection(&right.shingles).count();
+            if shared < MIN_SCENARIO_SHARED_FEATURES {
+                continue;
+            }
+            let min_len = left.shingles.len().min(right.shingles.len());
+            let similarity_bp = ratio_bp(shared, min_len);
+            if similarity_bp < MIN_SCENARIO_CONTAINMENT_BP {
+                continue;
+            }
+            if candidates.len() >= MAX_CANDIDATES_PER_KIND {
+                *truncated = true;
+                break 'pairs;
+            }
+            let union_len = left.shingles.len() + right.shingles.len() - shared;
+            let jaccard_bp = ratio_bp(shared, union_len);
+            candidates.push(RedundancyCandidate {
+                id: stable_candidate_id("scenario", &left.key, &right.key),
+                kind: RedundancyKind::Scenario,
+                left: RedundancyEndpoint {
+                    path: left.path.clone(),
+                    symbol: Some(left.name.clone()),
+                    lines: [left.line, left.line],
+                },
+                right: RedundancyEndpoint {
+                    path: right.path.clone(),
+                    symbol: Some(right.name.clone()),
+                    lines: [right.line, right.line],
+                },
+                shared_features: shared,
+                similarity_bp,
+                evidence: RedundancyEvidence {
+                    step_shingles: shared_sorted(&left.shingles, &right.shingles),
+                    ..RedundancyEvidence::default()
+                },
+                reason: format!(
+                    "{shared} shared normalized step shingles of min({}, {}) \
+                     ({similarity_bp} bp containment, {jaccard_bp} bp jaccard); scenario \
+                     candidate only, not semantic equivalence — adjudicate before merging",
+                    left.shingles.len(),
+                    right.shingles.len()
+                ),
+            });
+        }
+    }
+    candidates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intelligence::Scope;
+    use crate::intelligence::tests::tree_of;
+
+    fn report_for(files: &[(&str, &str)]) -> RedundancyReport {
+        let tree = tree_of(files);
+        document(&tree, &Scope::default()).expect("redundancy")
+    }
+
+    #[test]
+    fn structurally_similar_methods_with_different_tokens_yield_a_candidate() {
+        let files: Vec<(&'static str, &'static str)> = vec![
+            (
+                "migrations/0001.sql",
+                "CREATE TABLE items (\n  id uuid PRIMARY KEY,\n  name text NOT NULL\n);\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn helper_a() {}\n\
+                 pub fn helper_b() {}\n\
+                 pub fn list_one() {\n\
+                     helper_a();\n\
+                     helper_b();\n\
+                     let _label = \"items\";\n\
+                 }\n\
+                 pub fn list_two() {\n\
+                     helper_a();\n\
+                     helper_b();\n\
+                     let _other = \"items\";\n\
+                 }\n\
+                 pub fn unrelated() {\n\
+                     helper_a();\n\
+                 }\n",
+            ),
+        ];
+        let report = report_for(&files);
+        assert_eq!(report.schema, "coding.redundancy/1");
+        assert_eq!(report.candidates.len(), 1, "{:?}", report.candidates);
+        let candidate = &report.candidates[0];
+        assert_eq!(candidate.kind, RedundancyKind::Structural);
+        let left_symbol = candidate.left.symbol.as_deref().unwrap_or_default();
+        let right_symbol = candidate.right.symbol.as_deref().unwrap_or_default();
+        assert!(
+            (left_symbol == "list_one" && right_symbol == "list_two")
+                || (left_symbol == "list_two" && right_symbol == "list_one")
+        );
+        assert_eq!(candidate.left.path, "src/lib.rs");
+        assert_eq!(candidate.right.path, "src/lib.rs");
+        assert_eq!(candidate.shared_features, 3);
+        assert_eq!(candidate.similarity_bp, 10_000);
+        assert!(
+            candidate
+                .evidence
+                .data_entities
+                .iter()
+                .any(|id| id == "table:items")
+        );
+        assert_eq!(candidate.evidence.calls.len(), 2);
+        assert!(candidate.reason.contains("not semantic equivalence"));
+        assert_eq!(report.symbols_considered, 3);
+        assert!(!report.truncated);
+        assert_eq!(report.limits.min_shared_features, 3);
+        assert_eq!(report.limits.min_containment_bp, 6_000);
+        assert_eq!(report.digest.len(), 64);
+    }
+
+    #[test]
+    fn unrelated_methods_do_not_produce_a_candidate() {
+        let files: Vec<(&'static str, &'static str)> = vec![
+            (
+                "migrations/0001.sql",
+                "CREATE TABLE items (id uuid PRIMARY KEY);\nCREATE TABLE orders (id uuid PRIMARY KEY);\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn alpha() {}\n\
+                 pub fn beta() {}\n\
+                 pub fn one() { alpha(); let _ = \"items\"; }\n\
+                 pub fn two() { beta(); let _ = \"orders\"; }\n",
+            ),
+        ];
+        let report = report_for(&files);
+        assert!(report.candidates.is_empty(), "{:?}", report.candidates);
+    }
+
+    #[test]
+    fn digest_and_candidate_ids_are_deterministic_across_line_moves() {
+        let base: Vec<(&'static str, &'static str)> = vec![
+            (
+                "migrations/0001.sql",
+                "CREATE TABLE items (\n  id uuid PRIMARY KEY\n);\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn helper_a() {}\n\
+                 pub fn helper_b() {}\n\
+                 pub fn list_one() { helper_a(); helper_b(); let _ = \"items\"; }\n\
+                 pub fn list_two() { helper_a(); helper_b(); let _ = \"items\"; }\n",
+            ),
+        ];
+        let first = report_for(&base);
+        let second = report_for(&base);
+        assert_eq!(first, second);
+        assert_eq!(first.digest, second.digest);
+        let first_id = first.candidates[0].id.clone();
+
+        let shifted: Vec<(&'static str, &'static str)> = vec![
+            base[0],
+            (
+                "src/lib.rs",
+                "// a leading comment moved every line down\n\
+                 // and another\n\
+                 pub fn helper_a() {}\n\
+                 pub fn helper_b() {}\n\
+                 pub fn list_one() { helper_a(); helper_b(); let _ = \"items\"; }\n\
+                 pub fn list_two() { helper_a(); helper_b(); let _ = \"items\"; }\n",
+            ),
+        ];
+        let moved = report_for(&shifted);
+        assert_eq!(moved.candidates.len(), 1);
+        assert_eq!(moved.candidates[0].id, first_id);
+        assert_ne!(
+            moved.candidates[0].left.lines,
+            first.candidates[0].left.lines
+        );
+    }
+
+    #[test]
+    fn empty_tree_returns_an_empty_document_with_no_fabricated_sections() {
+        let report = report_for(&[]);
+        assert_eq!(report.schema, "coding.redundancy/1");
+        assert_eq!(report.candidates, Vec::<RedundancyCandidate>::new());
+        assert_eq!(report.symbols_considered, 0);
+        assert!(!report.truncated);
+        assert_eq!(report.scope, RedundancyScope::default());
+        assert_eq!(report.digest.len(), 64);
+    }
+
+    #[test]
+    fn candidate_output_truncates_deterministically_at_the_per_kind_cap() {
+        use std::fmt::Write as _;
+        let mut source = String::from("pub fn helper_a() {}\npub fn helper_b() {}\n");
+        for index in 0..20 {
+            let _ = writeln!(
+                source,
+                "pub fn f{index}() {{ helper_a(); helper_b(); let _ = \"items\"; }}"
+            );
+        }
+        let files = vec![
+            (
+                "migrations/0001.sql",
+                "CREATE TABLE items (id uuid PRIMARY KEY);\n",
+            ),
+            ("src/lib.rs", source.as_str()),
+        ];
+        let report = report_for(&files);
+        assert!(report.truncated);
+        assert_eq!(report.candidates.len(), MAX_CANDIDATES_PER_KIND);
+        assert!(
+            report
+                .candidates
+                .iter()
+                .all(|c| c.kind == RedundancyKind::Structural)
+        );
+        let again = report_for(&files);
+        assert_eq!(report, again);
+    }
+
+    #[test]
+    fn component_candidates_compare_dependency_and_route_sets() {
+        let files: Vec<(&'static str, &'static str)> = vec![
+            ("a/pyproject.toml", "[project]\nname = \"a\"\n"),
+            ("b/pyproject.toml", "[project]\nname = \"b\"\n"),
+            ("x/pyproject.toml", "[project]\nname = \"x\"\n"),
+            ("y/pyproject.toml", "[project]\nname = \"y\"\n"),
+            ("x/helper.py", "def hx():\n    return 1\n"),
+            ("y/helper.py", "def hy():\n    return 2\n"),
+            (
+                "a/app.py",
+                "import x.helper\nimport y.helper\ndef a():\n    return 1\n",
+            ),
+            (
+                "b/app.py",
+                "import x.helper\nimport y.helper\ndef b():\n    return 2\n",
+            ),
+        ];
+        let report = report_for(&files);
+        let components: Vec<&RedundancyCandidate> = report
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.kind == RedundancyKind::Component)
+            .collect();
+        assert!(!components.is_empty(), "{:?}", report.candidates);
+        let candidate = components[0];
+        assert_eq!(candidate.shared_features, 2);
+        assert_eq!(candidate.similarity_bp, 10_000);
+        assert_eq!(candidate.left.lines, [0, 0]);
+        assert_eq!(candidate.evidence.routes, Vec::<String>::new());
+        assert_eq!(candidate.evidence.dependencies.len(), 2);
+        assert!(candidate.reason.contains("component candidate only"));
+    }
+
+    #[test]
+    fn scenario_candidates_use_normalized_step_shingles() {
+        let files: Vec<(&'static str, &'static str)> = vec![
+            (
+                "specs/a.feature",
+                "Feature: A\n  Scenario: first\n    Given a user\n    When they save the item\n    Then the item exists\n",
+            ),
+            (
+                "specs/b.feature",
+                "Feature: B\n  Scenario: second\n    Given a user\n    When they save the item\n    Then the item exists\n",
+            ),
+            (
+                "specs/c.feature",
+                "Feature: C\n  Scenario: unrelated\n    Given a browser opens the invoice page\n    Then totals render\n",
+            ),
+        ];
+        let report = report_for(&files);
+        let scenarios: Vec<&RedundancyCandidate> = report
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.kind == RedundancyKind::Scenario)
+            .collect();
+        assert_eq!(scenarios.len(), 1, "{:?}", report.candidates);
+        let candidate = scenarios[0];
+        assert!(candidate.shared_features >= 3, "{candidate:?}");
+        assert_eq!(
+            candidate.shared_features,
+            candidate.evidence.step_shingles.len(),
+            "shared feature count matches the recorded shingles"
+        );
+        assert_eq!(candidate.similarity_bp, 10_000);
+        assert!(candidate.reason.contains("scenario candidate only"));
+        assert_eq!(candidate.left.path, "specs/a.feature");
+        assert_eq!(candidate.right.path, "specs/b.feature");
+    }
+
+    #[test]
+    fn scope_filters_are_echoed_and_invalid_globs_are_refused() {
+        let files: Vec<(&'static str, &'static str)> = vec![
+            (
+                "migrations/0001.sql",
+                "CREATE TABLE items (id uuid PRIMARY KEY);\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn h() {}\npub fn one() { h(); let _ = \"items\"; }\npub fn two() { h(); let _ = \"items\"; }\n",
+            ),
+        ];
+        let tree = tree_of(&files);
+        let scope = Scope {
+            path_prefix: Some("src".to_owned()),
+            languages: vec!["rust".to_owned()],
+            ..Scope::default()
+        };
+        let report = document(&tree, &scope).expect("scoped report");
+        assert_eq!(report.scope.path_prefix.as_deref(), Some("src"));
+        assert_eq!(report.scope.languages, vec!["rust".to_owned()]);
+        assert_eq!(report.candidates, Vec::<RedundancyCandidate>::new());
+        let bad = Scope {
+            include: vec!["[".to_owned()],
+            ..Scope::default()
+        };
+        assert!(document(&tree, &bad).is_err());
+    }
+}
