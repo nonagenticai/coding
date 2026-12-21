@@ -3024,13 +3024,14 @@ const HTML_COMPONENT_TAGS: &[&str] = &[
 /// Wrapper tags that are never emitted as units themselves.
 const HTML_WRAPPER_TAGS: &[&str] = &["html", "head", "body"];
 
-fn html_marked_attributes(bytes: &[u8], tag_end: usize) -> bool {
-    let text = String::from_utf8_lossy(&bytes[..tag_end]).to_ascii_lowercase();
+fn html_marked_attributes(tag: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(tag).to_ascii_lowercase();
     text.contains("class=")
         || text.contains("class =")
         || text.contains("id=")
         || text.contains("id =")
         || text.contains("name=")
+        || text.contains("name =")
 }
 
 fn extract_html_seeds(text: &str, out: &mut LocalExtraction) {
