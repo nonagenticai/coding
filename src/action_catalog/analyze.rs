@@ -171,33 +171,45 @@ fn duplication_fields() -> Vec<FieldDescriptor> {
 }
 
 fn duplication_options(values: &Map<String, Value>) -> Result<DuplicationOptions, ActionError> {
-    let parse = |name: &str, raw: &str| -> Result<(), ActionError> {
-        Err(ActionError::field(
-            name,
-            format!("unsupported value {raw:?}"),
-        ))
-    };
     let config = match build::string(values, "config").as_deref() {
         None | Some("off") => DuplicationConfigMode::Off,
         Some("repo") => DuplicationConfigMode::Repo,
-        Some(other) => return parse("config", other).map(|()| DuplicationConfigMode::Off),
+        Some(other) => {
+            return Err(ActionError::field(
+                "config",
+                format!("unsupported value {other:?}; use off or repo"),
+            ));
+        }
     };
     let mode = match build::string(values, "mode").as_deref() {
         None | Some("bounded") => DuplicationMode::Bounded,
         Some("exhaustive") => DuplicationMode::Exhaustive,
-        Some(other) => return parse("mode", other).map(|()| DuplicationMode::Bounded),
+        Some(other) => {
+            return Err(ActionError::field(
+                "mode",
+                format!("unsupported value {other:?}; use bounded or exhaustive"),
+            ));
+        }
     };
     let report = match build::string(values, "report").as_deref() {
         None | Some("inline") => DuplicationReportMode::Inline,
         Some("artifact") => DuplicationReportMode::Artifact,
-        Some(other) => return parse("report", other).map(|()| DuplicationReportMode::Inline),
+        Some(other) => {
+            return Err(ActionError::field(
+                "report",
+                format!("unsupported value {other:?}; use inline or artifact"),
+            ));
+        }
     };
     let granularity = match build::string(values, "granularity").as_deref() {
         None | Some("symbol") => DuplicationGranularity::Symbol,
         Some("block") => DuplicationGranularity::Block,
         Some("both") => DuplicationGranularity::Both,
         Some(other) => {
-            return parse("granularity", other).map(|()| DuplicationGranularity::Symbol);
+            return Err(ActionError::field(
+                "granularity",
+                format!("unsupported value {other:?}; use symbol, block or both"),
+            ));
         }
     };
     let kinds = build::string_list(values, "kinds")
