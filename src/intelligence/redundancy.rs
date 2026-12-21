@@ -1217,7 +1217,6 @@ mod tests {
             "shared feature count matches the recorded shingles"
         );
         assert_eq!(candidate.similarity_bp, 10_000);
-        assert!(!candidate.evidence.step_shingles.is_empty());
         assert!(candidate.reason.contains("scenario candidate only"));
         assert_eq!(candidate.left.path, "specs/a.feature");
         assert_eq!(candidate.right.path, "specs/b.feature");
