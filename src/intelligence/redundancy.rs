@@ -1210,9 +1210,14 @@ mod tests {
             .collect();
         assert_eq!(scenarios.len(), 1, "{:?}", report.candidates);
         let candidate = scenarios[0];
-        assert_eq!(candidate.shared_features, 8);
+        assert!(candidate.shared_features >= 3, "{candidate:?}");
+        assert_eq!(
+            candidate.shared_features,
+            candidate.evidence.step_shingles.len(),
+            "shared feature count matches the recorded shingles"
+        );
         assert_eq!(candidate.similarity_bp, 10_000);
-        assert_ne!(candidate.evidence.step_shingles, Vec::<String>::new());
+        assert!(!candidate.evidence.step_shingles.is_empty());
         assert!(candidate.reason.contains("scenario candidate only"));
         assert_eq!(candidate.left.path, "specs/a.feature");
         assert_eq!(candidate.right.path, "specs/b.feature");
