@@ -87,7 +87,7 @@ fn every_rule_fires_on_its_positive_case_and_not_on_not_planned() {
             // Unchecked DoD box plus a promised path that does not exist.
             issue(
                 13,
-                "## Definition of Done\n- [x] done\n- [ ] not done\nSee `docs/missing.md`.\n",
+                "## Definition of Done\n- [x] done\n- [ ] not done\nSee `src/missing.rs`.\n",
                 vec![2],
             ),
             // Detached deferral: no open tracker is named anywhere.
