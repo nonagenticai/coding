@@ -902,8 +902,7 @@ fn scenario_candidates(
             scenario
                 .verify
                 .as_deref()
-                .map(normalize_id)
-                .unwrap_or_default()
+                .map_or_else(String::new, normalize_id)
         );
         let count = seen.entry(base.clone()).or_insert(0);
         *count += 1;
@@ -1116,7 +1115,7 @@ mod tests {
     fn empty_tree_returns_an_empty_document_with_no_fabricated_sections() {
         let report = report_for(&[]);
         assert_eq!(report.schema, "coding.redundancy/1");
-        assert!(report.candidates.is_empty());
+        assert_eq!(report.candidates, Vec::<RedundancyCandidate>::new());
         assert_eq!(report.symbols_considered, 0);
         assert!(!report.truncated);
         assert_eq!(report.scope, RedundancyScope::default());
@@ -1125,11 +1124,13 @@ mod tests {
 
     #[test]
     fn candidate_output_truncates_deterministically_at_the_per_kind_cap() {
+        use std::fmt::Write as _;
         let mut source = String::from("pub fn helper_a() {}\npub fn helper_b() {}\n");
         for index in 0..20 {
-            source.push_str(&format!(
-                "pub fn f{index}() {{ helper_a(); helper_b(); let _ = \"items\"; }}\n"
-            ));
+            let _ = writeln!(
+                source,
+                "pub fn f{index}() {{ helper_a(); helper_b(); let _ = \"items\"; }}"
+            );
         }
         let files = vec![
             (
@@ -1180,7 +1181,7 @@ mod tests {
         assert_eq!(candidate.shared_features, 2);
         assert_eq!(candidate.similarity_bp, 10_000);
         assert_eq!(candidate.left.lines, [0, 0]);
-        assert!(candidate.evidence.routes.is_empty());
+        assert_eq!(candidate.evidence.routes, Vec::<String>::new());
         assert_eq!(candidate.evidence.dependencies.len(), 2);
         assert!(candidate.reason.contains("component candidate only"));
     }
@@ -1211,7 +1212,7 @@ mod tests {
         let candidate = scenarios[0];
         assert_eq!(candidate.shared_features, 8);
         assert_eq!(candidate.similarity_bp, 10_000);
-        assert!(!candidate.evidence.step_shingles.is_empty());
+        assert_ne!(candidate.evidence.step_shingles, Vec::<String>::new());
         assert!(candidate.reason.contains("scenario candidate only"));
         assert_eq!(candidate.left.path, "specs/a.feature");
         assert_eq!(candidate.right.path, "specs/b.feature");
@@ -1238,7 +1239,7 @@ mod tests {
         let report = document(&tree, &scope).expect("scoped report");
         assert_eq!(report.scope.path_prefix.as_deref(), Some("src"));
         assert_eq!(report.scope.languages, vec!["rust".to_owned()]);
-        assert!(report.candidates.is_empty());
+        assert_eq!(report.candidates, Vec::<RedundancyCandidate>::new());
         let bad = Scope {
             include: vec!["[".to_owned()],
             ..Scope::default()
