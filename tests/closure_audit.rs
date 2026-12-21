@@ -87,7 +87,7 @@ fn every_rule_fires_on_its_positive_case_and_not_on_not_planned() {
             // Unchecked DoD box plus a promised path that does not exist.
             issue(
                 13,
-                "## Definition of Done\n- [x] done\n- [ ] not done\nSee `docs/missing.md`.\n",
+                "## Definition of Done\n- [x] done\n- [ ] not done\nSee `src/missing.rs`.\n",
                 vec![2],
             ),
             // Detached deferral: no open tracker is named anywhere.
@@ -563,6 +563,34 @@ fn unfilled_dod_evidence_rows_are_reported_with_the_filled_row_skipped() {
     assert!(unfilled.iter().any(|f| f.evidence.contains("PENDING")));
     assert!(unfilled.iter().any(|f| f.evidence.contains("A.3")));
     assert!(!unfilled.iter().any(|f| f.evidence.contains("A.2")));
+}
+
+#[test]
+fn unfilled_dod_rows_recorded_in_the_closing_pull_body_are_not_reported() {
+    let mut pull = merged_pull(2, vec![44], Vec::new());
+    pull.body = "| `@verify=B1.1` | Passes at head abc (exit 0) | cmd1 |\n\
+                 | B1.2 is mentioned here without a result |\n"
+        .to_owned();
+    let snapshot = ClosureSnapshot {
+        schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+        issues: vec![issue(
+            44,
+            "## Definition of Done\n\
+             | Scenario | Evidence at completion | Verify: |\n|---|---|---|\n\
+             | `@verify=B1.1` | — | cmd1 |\n\
+             | `@verify=B1.2` | PENDING | cmd2 |\n",
+            vec![2],
+        )],
+        pulls: vec![pull],
+        ..ClosureSnapshot::default()
+    };
+    let findings = rules(&snapshot, &tree_of(&[]));
+    let unfilled: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.rule_id == "closure.unfilled_dod")
+        .collect();
+    assert_eq!(unfilled.len(), 1, "{unfilled:?}");
+    assert!(unfilled[0].evidence.contains("B1.2"), "{unfilled:?}");
 }
 
 #[test]
