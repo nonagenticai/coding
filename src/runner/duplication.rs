@@ -3773,7 +3773,7 @@ fn tokenize_with_limit(
             CodeLanguage::Rust => {
                 character == '"' || (character == '\'' && is_rust_char_literal(&chars, index))
             }
-            CodeLanguage::Python => character == '"' || character == '\'',
+            CodeLanguage::Python | CodeLanguage::Css => character == '"' || character == '\'',
             CodeLanguage::Go => character == '"' || character == '\'' || character == '`',
             CodeLanguage::JavaScript | CodeLanguage::TypeScript | CodeLanguage::Tsx => {
                 character == '"' || character == '\'' || character == '`'
@@ -3785,7 +3785,6 @@ fn tokenize_with_limit(
                 (character == '"' || character == '\'')
                     && html_quote_starts_attribute_value(&chars, index)
             }
-            CodeLanguage::Css => character == '"' || character == '\'',
         };
         if is_string {
             sink.push("lit");
