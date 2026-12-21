@@ -3013,7 +3013,7 @@ struct OpenElement {
 /// Maximum line span of one emitted HTML element unit; larger elements are page wrappers, not
 /// reusable components, and carrying their complete shingle sets in exhaustive mode blows the
 /// Pod's memory budget.
-const MAX_HTML_UNIT_LINES: u32 = 400;
+const MAX_HTML_UNIT_LINES: u32 = 120;
 /// Maximum HTML element units emitted per file (non-overlapping, leaf-most marked elements).
 const MAX_HTML_UNITS_PER_FILE: usize = 512;
 /// Tags whose elements are component candidates even without an `id`/`class` attribute.
@@ -3086,7 +3086,7 @@ fn extract_jinja_regions(text: &str, lines: &LineIndex, out: &mut LocalExtractio
                     let start_line = lines.line_at(region.start);
                     let end_line = lines.line_at(tag_end.saturating_sub(1));
                     let too_large = end_line.saturating_sub(start_line) + 1 > MAX_HTML_UNIT_LINES
-                        || tag_end.saturating_sub(region.start) > 65_536
+                        || tag_end.saturating_sub(region.start) > 16_384
                         || out.symbol_seeds.len() >= MAX_HTML_UNITS_PER_FILE * 2;
                     if too_large {
                         continue;
@@ -3392,7 +3392,7 @@ fn html_candidate(
     if HTML_WRAPPER_TAGS.contains(&tag)
         || !(marker || structural)
         || span_lines > MAX_HTML_UNIT_LINES
-        || end_byte.saturating_sub(start_byte) > 65_536
+        || end_byte.saturating_sub(start_byte) > 16_384
     {
         return None;
     }
