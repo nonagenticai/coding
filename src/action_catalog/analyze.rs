@@ -254,13 +254,13 @@ fn build_family(
     family: AnalyzeFamily,
     values: &Map<String, Value>,
 ) -> Result<ActionRequest, ActionError> {
-    build_family_with(family, values, DuplicationOptions::default())
+    build_family_with(family, values, &DuplicationOptions::default())
 }
 
 fn build_family_with(
     family: AnalyzeFamily,
     values: &Map<String, Value>,
-    duplication: DuplicationOptions,
+    duplication: &DuplicationOptions,
 ) -> Result<ActionRequest, ActionError> {
     build::job_request(JobKind::Analyze, values, |input| {
         input.analyze = Some(AnalyzeSpec {
@@ -289,7 +289,7 @@ fn build_duplication(values: &Map<String, Value>) -> Result<ActionRequest, Actio
     build_family_with(
         AnalyzeFamily::Duplication,
         values,
-        duplication_options(values)?,
+        &duplication_options(values)?,
     )
 }
 
@@ -1455,7 +1455,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn map(value: Value) -> Map<String, Value> {
+    fn map(value: &Value) -> Map<String, Value> {
         value.as_object().cloned().expect("object")
     }
 
@@ -1494,7 +1494,7 @@ mod tests {
 
     #[test]
     fn duplication_options_parse_the_exhaustive_profile() {
-        let values = map(json!({
+        let values = map(&json!({
             "mode": "exhaustive",
             "granularity": "both",
             "report": "artifact",
@@ -1541,12 +1541,12 @@ mod tests {
 
     #[test]
     fn duplication_options_default_and_refuse_unknown_values() {
-        let defaults = duplication_options(&map(json!({}))).expect("defaults");
+        let defaults = duplication_options(&map(&json!({}))).expect("defaults");
         assert_eq!(defaults, DuplicationOptions::default());
-        let error = duplication_options(&map(json!({"mode": "fast"}))).expect_err("refused");
+        let error = duplication_options(&map(&json!({"mode": "fast"}))).expect_err("refused");
         assert!(error.message.contains("mode"), "{}", error.message);
         let error =
-            duplication_options(&map(json!({"kinds": ["exact", "fuzzy"]}))).expect_err("refused");
+            duplication_options(&map(&json!({"kinds": ["exact", "fuzzy"]}))).expect_err("refused");
         assert!(error.message.contains("kinds"), "{}", error.message);
     }
 }
