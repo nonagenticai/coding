@@ -407,7 +407,7 @@ async fn tools_list_matches_stdio_and_marks_the_sixteen_task_tools() {
     let tools = result["tools"].as_array().expect("tools array");
     assert_eq!(
         tools.len(),
-        50 + coding::action_catalog::catalog().actions.len()
+        51 + coding::action_catalog::catalog().actions.len()
     );
     let mut marked = BTreeSet::new();
     for tool in tools {
