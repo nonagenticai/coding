@@ -2010,7 +2010,7 @@ pub async fn workspace_symbols(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Code intelligence: graph, analyses, architecture, diagrams, traceability, impact
+// Code intelligence: graph, analyses, architecture, diagrams, traceability, impact, redundancy
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub use crate::intelligence::GraphResponse;
@@ -2019,6 +2019,7 @@ use crate::intelligence::analyses::AnalysisKind;
 use crate::intelligence::architecture::ArchitectureBundle;
 use crate::intelligence::diagrams::{self, DiagramDocument, DiagramFormat, DiagramKind};
 use crate::intelligence::impact::ImpactReport;
+use crate::intelligence::redundancy::RedundancyReport;
 use crate::intelligence::traceability::{AnchorInput, TraceabilityReport};
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -2098,6 +2099,20 @@ pub struct ImpactRequest {
     pub paths: Vec<String>,
     #[serde(default = "default_true")]
     pub include_workspace_diff: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RedundancyRequest {
+    pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2363,5 +2378,45 @@ pub async fn workspace_impact(
     let changed: Vec<String> = changed.into_iter().collect();
     let report = crate::intelligence::impact_document(&tree, &scope, &changed)
         .map_err(AppError::BadRequest)?;
+    Ok(Json(report))
+}
+
+/// Compute deterministic structural-redundancy candidates for a pinned workspace snapshot.
+///
+/// Candidates are structural evidence only (similar symbol signatures, component
+/// dependency/route sets and Gherkin step shingles), not proof of semantic equivalence;
+/// a human or agent adjudicates each pair.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404); `invalid_request` (400) for an invalid scope.
+#[utoipa::path(
+    post,
+    path = "/api/workspaces/redundancy",
+    tag = "workspaces",
+    params(TenantHeader),
+    request_body = RedundancyRequest,
+    responses(
+        (status = 200, description = "Redundancy candidate document (coding.redundancy/1)"),
+        (status = 400, description = "Invalid scope"),
+        (status = 404, description = "Workspace not found"),
+    )
+)]
+pub async fn workspace_redundancy(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<RedundancyRequest>, JsonRejection>,
+) -> Result<Json<RedundancyReport>, AppError> {
+    let req = parse_body(payload)?;
+    let scope = intelligence_scope(
+        req.path_prefix.as_deref(),
+        &req.include,
+        &req.exclude,
+        &req.languages,
+    );
+    let (_meta, tree) =
+        workspace_store::load_snapshot(&state.pool, tenant.as_str(), &req.id).await?;
+    let report =
+        crate::intelligence::redundancy_document(&tree, &scope).map_err(AppError::BadRequest)?;
     Ok(Json(report))
 }

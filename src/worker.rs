@@ -184,6 +184,7 @@ pub fn sandbox_executor(
                     | crate::domain::JobKind::Architecture
                     | crate::domain::JobKind::Traceability
                     | crate::domain::JobKind::Impact
+                    | crate::domain::JobKind::Redundancy
             ) {
                 crate::intelligence_jobs::execute(&pool, github_app.as_deref(), claim).await
             } else {
@@ -1392,6 +1393,7 @@ const fn is_worker_side(kind: JobKind) -> bool {
             | JobKind::Architecture
             | JobKind::Traceability
             | JobKind::Impact
+            | JobKind::Redundancy
             | JobKind::CiWait
             | JobKind::Hunt
             | JobKind::ClosureAudit
@@ -1933,6 +1935,7 @@ mod tests {
             JobKind::Architecture,
             JobKind::Traceability,
             JobKind::Impact,
+            JobKind::Redundancy,
             JobKind::CiWait,
             JobKind::Hunt,
             JobKind::ClosureAudit,

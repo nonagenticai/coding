@@ -12,6 +12,10 @@
 //! `owner/*`, matching any repository directly under that owner.
 
 /// Whether `repo` (`owner/name`) is allowed by any entry in `allowlist`.
+///
+/// `*/*` (or `*`) means "any repository the credential can access" — the access boundary is
+/// then the GitHub credential itself, not a second list. `owner/*` matches any repository
+/// directly under that owner; an exact `owner/name` matches one repository.
 #[must_use]
 pub fn repo_allowed(allowlist: &[String], repo: &str) -> bool {
     let Some((owner, name)) = repo.split_once('/') else {
@@ -21,12 +25,23 @@ pub fn repo_allowed(allowlist: &[String], repo: &str) -> bool {
         return false;
     }
     allowlist.iter().any(|allowed| {
+        if allowed == "*" || allowed == "*/*" {
+            return true;
+        }
         if let Some(org) = allowed.strip_suffix("/*") {
-            org.eq_ignore_ascii_case(owner)
+            org == "*" || org.eq_ignore_ascii_case(owner)
         } else {
             allowed.eq_ignore_ascii_case(repo)
         }
     })
+}
+
+/// Whether `org` is allowed by an organisation list (`CODING_CREATE_ORGS`). `*` allows any.
+#[must_use]
+pub fn org_allowed(allowlist: &[String], org: &str) -> bool {
+    allowlist
+        .iter()
+        .any(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(org))
 }
 
 /// Parse a comma- or whitespace-separated list, dropping empty entries.
@@ -80,6 +95,25 @@ mod tests {
     #[test]
     fn an_empty_allowlist_allows_nothing() {
         assert!(!repo_allowed(&[], "owner/repo"));
+    }
+
+    #[test]
+    fn a_wildcard_allows_any_valid_repository() {
+        let wildcard = list(&["*/*"]);
+        assert!(repo_allowed(
+            &wildcard,
+            "NetCare-B-V/planningstool-videoafspraken"
+        ));
+        assert!(repo_allowed(&wildcard, "someone/else"));
+        assert!(!repo_allowed(&wildcard, "owner/"));
+        assert!(!repo_allowed(&wildcard, "no-slash"));
+    }
+
+    #[test]
+    fn an_org_wildcard_accepts_any_org_and_star_accepts_all() {
+        assert!(org_allowed(&list(&["nonagenticai"]), "NonAgenticAI"));
+        assert!(!org_allowed(&list(&["nonagenticai"]), "NetCare-B-V"));
+        assert!(org_allowed(&list(&["*"]), "NetCare-B-V"));
     }
 
     #[test]

@@ -23,8 +23,8 @@ built for.
 | `DATABASE_URL`, `BIND_ADDR` | api, worker | required; no default port |
 | `DATABASE_MIGRATE_URL` | api | direct connection for migrations (session advisory lock) |
 | `CODING_DEFAULT_TENANT` | api | tenant for clients that send no header |
-| `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import, github.com git job sources and `repo_tree`/`repo_file`; `owner/name` or `owner/*`, comma-separated |
-| `CODING_OUTPUT_REPOS` | api, worker | write allowlist for `github_op` delivery; `owner/name` or `owner/*`, comma-separated |
+| `CODING_SOURCE_REPOS` | api, worker | read allowlist for workspace git import, github.com git job sources and `repo_tree`/`repo_file`; `owner/name`, `owner/*`, or `*/*` for any repository the credential can access, comma-separated |
+| `CODING_OUTPUT_REPOS` | api, worker | write allowlist for `github_op` delivery; `owner/name`, `owner/*`, or `*/*`, comma-separated |
 | `CODING_API_URL` | worker | where the worker reports; also the base for the runner's changed-file artifact upload |
 | `CODING_WORKER_CONCURRENCY` | worker | default 4, max 8 (bounded by the kata quota) |
 | `CODING_RUNS_NAMESPACE` | worker | where job Pods are created (`coding-runs`) |
@@ -47,12 +47,14 @@ built for.
 | `CODING_GITHUB_APP_ID`, `CODING_GITHUB_APP_INSTALLATION_ID`, `CODING_GITHUB_APP_PRIVATE_KEY_PATH` | api, worker | primary App identity (installed on `nonagenticai`) |
 | `CODING_GITHUB_PUBLIC_APP_ID`, `CODING_GITHUB_PUBLIC_APP_INSTALLATION_ID`, `CODING_GITHUB_PUBLIC_APP_PRIVATE_KEY_PATH` | api, worker | public App identity for sandbox-org repositories (installed on `conveyor-coding` with `administration: write`); all three set together |
 | `CODING_GITHUB_PUBLIC_APP_OWNERS` | api, worker | comma/space-separated repository owners routed to the public App (e.g. `conveyor-coding`); all other owners keep the primary App |
+| `CODING_GITHUB_USER_TOKEN_FILE` | api, worker | a user-scoped GitHub token (fine-grained or classic PAT) in a mounted file; when set it is preferred for every clone, workspace import, read, gateway call and delivery, so access is exactly the user's repository access; token-only deployments need no App |
+| `CODING_GITHUB_USER_TOKEN` | api, worker | the same user token as a direct environment value, used when `CODING_GITHUB_USER_TOKEN_FILE` is unset |
 | `CODING_GITHUB_API_BASE` | worker | optional; GitHub Enterprise API base |
 | `CODING_SCCACHE_BUCKET` | worker | unset/empty disables the compilation cache |
 | `CODING_SCCACHE_ENDPOINT` | worker | **required** with a bucket; the S3 endpoint (this repo is public, so no default address is compiled in) |
 | `CODING_SCCACHE_KEY_PREFIX` | worker | base prefix, default `coding/`; a job writes `<base>git/` or `<base>uploads/` |
 | `CODING_SCCACHE_WRITE_REPOS` | worker | comma-separated repo URLs that use the trusted `git/` namespace; everything else uses `uploads/` |
-| `CODING_CREATE_ORGS` | api, worker | organisations a `repo_create` job may create repositories in (never implied by `CODING_OUTPUT_REPOS`) |
+| `CODING_CREATE_ORGS` | api, worker | organisations a `repo_create` job may create repositories in (never implied by `CODING_OUTPUT_REPOS`); `*` allows any |
 | `CODING_WORKSPACE_RETENTION_SECONDS` | worker | age after which an untouched, unreferenced workspace is reaped (default 7 days) |
 | `CODING_JOB_SPEC` | runner | the one-job spec; set by the worker, never by a caller |
 | `CODING_URL`, `CODING_TENANT`, `CODING_TOKEN` | `coding-mcp` | coding API base URL, `X-Tenant-Id` (default `local`) and optional licence bearer |
@@ -224,7 +226,7 @@ known lockfile) and, when the tree carries IaC files, an `iac` check (`trivy con
 `duplication`, `dependency`, `quality`, `hunts`; omitted/empty = all applicable to the detected
 ecosystem). Optional `input.analyze.scope` (`path_prefix`, `include`, `exclude`, `languages`)
 applies to the file-walking families (`structure`, `complexity`, `duplication`) and is recorded
-per family as `scope_applied`; filtering happens before the 1,000-file analysis cap. Optional
+per family as `scope_applied`; filtering happens before the 5,000-file analysis cap (512 KiB per file, 50,000-file raw walk cap). Optional
 `input.analyze.duplication` carries `config: "repo"` (bounded `.jscpd.json` subset:
 `path`, `ignore`, `minTokens`, `minLines`, `threshold`; never executed; entries accept `./` and
 trailing `/`; recognized but unimplemented keys such as `gitignore` are listed in
@@ -236,7 +238,8 @@ trailing `/`; recognized but unimplemented keys such as `gitignore` are listed i
 config over defaults and the report records provenance. `result.analysis[]` reports each family
 as `ran`, `failed` or `unsupported` with a reason: `structure` (files/symbols/LOC), `complexity`
 (bounded top-N per-function metrics), `duplication` (deterministic exact/normalized/near
-clusters with stable `cluster_id`, `granularity`, `similarity_metric`, `locations_total`/`locations_omitted`,
+clusters over tree-sitter units plus HTML/Jinja element/macro/block regions and CSS rule blocks
+with stable `cluster_id`, `granularity`, `similarity_metric`, `locations_total`/`locations_omitted`,
 per-location spans, `duplicated_lines`, `ratio_bp`, `removable_lines`, exact+normalized subset
 metrics, `files_with_duplicates`, `units`, `by_kind[]`, report-level `complete`, `truncated`,
 closed `truncation_reasons` plus numeric `truncation_details[]`, optional `gate`, `coverage`
@@ -265,6 +268,33 @@ unsupported ecosystem family reports `unsupported` with the reason — never a s
 `POST /api/workspaces/symbols` outlines Rust, Python, JS/TS, Go, C/C++, Java and C# definitions
 and imports with aggregate caps across files; an unsupported file language is named in
 `unsupported[]`.
+
+### Semantic-redundancy candidates
+
+`POST /api/workspaces/redundancy` (body `{id, path_prefix?, include?, exclude?, languages?}`;
+catalog action `analysis.redundancy`; job kind `redundancy` with the same scope options in
+`input.intelligence`; MCP tools `workspace_redundancy` and the generated
+`coding_action_analysis_redundancy`) returns `coding.redundancy/1` over a pinned workspace
+snapshot. It complements the token-based duplication engine by pairing symbols whose structural
+signature matches (same callee target ids, imported file ids, route ids, data entity ids and
+linked test/scenario ids) even when their tokens differ, plus component dependency/route
+candidates and Gherkin step-shingle scenario candidates. Thresholds are fixed and echoed in
+`limits`: structural pairs need at least 3 shared features and containment >= 60% (6000 bp) in
+the same ecosystem; component pairs at least 2 shared dependency/route features and >= 60%;
+scenario pairs at least 2 shared normalized step bigrams and >= 60%. Output is deterministic and
+bounded (`truncated`, stable candidate ids independent of line moves, `digest`).
+
+**What it proves:** only that two endpoints share those structural features above the fixed
+thresholds. It does **not** prove semantic equivalence, duplicate behaviour, dead code or a
+safe merge — a human or agent must adjudicate each candidate (and inspect the code) before
+acting on it. A section with no data (for example no `.feature` files) is empty, never
+fabricated; the route never calls an LLM, network or Pod.
+
+Limitations: symbol signatures derive from static graph edges (candidate-confidence call edges
+are excluded, imports are file-level, and data-entity links are name/span token matches rather
+than type-resolved SQL usage); language groupings are lexical (JS/TS share one ecosystem); the
+candidate pool is capped at 500 symbols/components/scenarios, 125 000 pairwise comparisons, 100
+candidates per kind and 300 total, after which `truncated` is set.
 
 The report kinds answer beside them: `crate_map` (a `uv.lock` tree's direct `PyPI` dependencies
 against the compiled-in crate table), `dependency_upgrade` (newest release of each direct
@@ -298,7 +328,7 @@ trixie apt set; the image build smoke-checks every version.
 | `sandbox_not_configured` | the kind is not enabled on this worker's runner image; refused before a Pod was created |
 | check `failed` | a scanner started but did not run or its report did not parse — infrastructure or tooling, not a verdict about the tree |
 | check `unavailable` | there is nothing for that scanner to do (no IaC marker, no supported manifest); other checks may still decide the job |
-| job `unsupported` | no scanner exists for this tree at all (an HTML-only analyze, a tree without a resolved lock); nothing ran |
+| job `unsupported` | no scanner exists for this tree at all (a shell-only analyze, a tree without a resolved lock); nothing ran |
 | family `unsupported` | `analyze` requested a family the ecosystem cannot run or the runner image lacks its tool/ruleset; `reason` names the gap |
 
 ### `image_scan` limitation

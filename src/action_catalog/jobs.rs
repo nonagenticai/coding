@@ -414,6 +414,10 @@ fn build_impact(values: &Map<String, Value>) -> Result<ActionRequest, ActionErro
     build_intelligence(JobKind::Impact, values)
 }
 
+fn build_redundancy(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    build_intelligence(JobKind::Redundancy, values)
+}
+
 /// A parity job compares a target source against at least one origin source.
 const MIN_PARITY_SOURCES: usize = 2;
 
@@ -881,6 +885,14 @@ pub fn entries() -> Vec<ActionEntry> {
             "Change impact (coding.impact/1) for changed paths over a source tree.",
             intelligence_fields(false, false),
             build_impact,
+        )
+        .requires_source(),
+        entry(
+            JobKind::Redundancy,
+            "Redundancy candidates",
+            "Structural redundancy candidates (coding.redundancy/1) over a source tree; candidates for adjudication, not semantic equivalence.",
+            intelligence_fields(false, false),
+            build_redundancy,
         )
         .requires_source(),
     ]
