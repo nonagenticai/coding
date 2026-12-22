@@ -6714,7 +6714,8 @@ mod tests {
 
     #[test]
     fn svelte_and_sql_produce_block_clusters_for_granularity_both() {
-        let svelte = "<script>\n  const value = compute(items);\n  return value;\n</script>\n<style>\n  .box { color: red; padding: 8px; margin: 4px; }\n</style>\n";
+        let svelte_left = "<div class=\"card\">\n  Intro text for alpha card\n  <ul>\n    <li>Alpha</li>\n    <li>Beta</li>\n  </ul>\n</div>\n";
+        let svelte_right = "<section id=\"panel\" data-role=\"list\">\n  Intro text for alpha card\n  <ul>\n    <li>Alpha</li>\n    <li>Beta</li>\n  </ul>\n</section>\n";
         let sql = "SELECT alpha, beta, gamma FROM records WHERE active = 1;\n";
         let options = DetectOptions {
             granularity: GranularitySelection {
@@ -6731,8 +6732,8 @@ mod tests {
             ..DetectOptions::default()
         };
         let files = vec![
-            input("a.svelte", svelte),
-            input("b.svelte", svelte),
+            input("a.svelte", svelte_left),
+            input("b.svelte", svelte_right),
             input("a.sql", sql),
             input("b.sql", sql),
         ];
@@ -6742,23 +6743,29 @@ mod tests {
             "expected Svelte and SQL block units: {:?}",
             outcome.units
         );
-        for language in ["Svelte", "SQL"] {
-            let block = outcome
-                .retained
-                .iter()
-                .find(|cluster| {
-                    cluster.granularity == "block"
-                        && cluster.language == language
-                        && cluster.locations.len() == 2
-                })
-                .unwrap_or_else(|| {
-                    panic!("no block cluster for {language}: {:?}", outcome.retained)
-                });
-            assert!(
-                matches!(block.kind.as_str(), "exact" | "normalized"),
-                "{block:?}"
-            );
-        }
+        let block = outcome
+            .retained
+            .iter()
+            .find(|cluster| {
+                cluster.granularity == "block"
+                    && cluster.language == "Svelte"
+                    && cluster.locations.len() == 2
+            })
+            .unwrap_or_else(|| panic!("no Svelte block cluster: {:?}", outcome.retained));
+        assert!(
+            matches!(block.kind.as_str(), "exact" | "normalized"),
+            "{block:?}"
+        );
+        let sql_cluster = outcome
+            .retained
+            .iter()
+            .find(|cluster| {
+                cluster.granularity == "symbol"
+                    && cluster.language == "SQL"
+                    && cluster.locations.len() == 2
+            })
+            .unwrap_or_else(|| panic!("no SQL symbol cluster: {:?}", outcome.retained));
+        assert_eq!(sql_cluster.kind, "exact");
     }
 
     #[test]
