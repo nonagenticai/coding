@@ -1367,7 +1367,7 @@ static NEGATIVE_EXISTENCE_PROMISE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Illustrative Gherkin `Given`/`When` clauses describe example inputs or actions, not
-/// promised artefacts, so paths named there are not DoD path promises.
+/// promised artefacts, so paths named there are not `DoD` path promises.
 static ILLUSTRATIVE_GHERKIN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*(?:[-*+]\s*)?(?:\[[ xX]\]\s*)?(?:Given|When)\b")
         .expect("illustrative Gherkin regex compiles")
@@ -2152,7 +2152,7 @@ mod tests {
     fn negative_existence_and_illustrative_gherkin_paths_are_not_promised() {
         // Issue #1721 B09.3 wording: the Verify line names the taxonomy and role-map files and
         // also says no vocabulary file exists under conveyor; the And line says never writes.
-        let issue_1721 = r#"## Parts and acceptance criteria
+        let issue_1721 = r"## Parts and acceptance criteria
 
 ```gherkin
   @verify=B09.3
@@ -2163,9 +2163,9 @@ mod tests {
     And conveyor records the taxonomy and role-map digests and never writes either file
   Verify: `cargo-guard.py test -p conveyor-blog --test vocabulary -- unknown_label_refused_and_digests_recorded` reports `vocab.unknown_topic`, `vocab.unknown_role`, `roles.too_many_primary`, `vocab.unknown_stance`; `contract-evidence.json` carries the sha256 of `docs/blog/taxonomy.json` and `docs/blog/role-map.md` at content_ref, and no vocabulary file exists under conveyor.
 ```
-"#;
+";
         // Issue #2017 SK1 wording: the Given clause names an intentionally absent script.
-        let issue_2017 = r#"## Parts and acceptance criteria
+        let issue_2017 = r"## Parts and acceptance criteria
 
 ```gherkin
   @verify=SK1
@@ -2174,7 +2174,7 @@ mod tests {
     When the build reads `docs/illustrative/input.json`
     Then it exits 1 and names the missing path
 ```
-"#;
+";
         let snapshot = ClosureSnapshot {
             schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
             issues: vec![
