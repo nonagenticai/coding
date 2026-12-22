@@ -703,7 +703,7 @@ fn first_error_line(root: Node<'_>) -> Option<u32> {
         if !node.has_error() {
             continue;
         }
-        for index in (0..node.named_child_count()).rev() {
+        for index in (0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX)).rev() {
             if let Some(child) = node.named_child(index) {
                 stack.push(child);
             }

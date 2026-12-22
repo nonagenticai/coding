@@ -4,11 +4,14 @@
 //! function/method/container granularity from the same tree-sitter outline and function metrics
 //! as [`crate::symbols`]; a file with no qualifying symbols falls back to one whole-file unit
 //! tokenized into normalised shingles. HTML/Jinja templates (`.html`, `.htm`, `.jinja`,
-//! `.jinja2`, `.j2`) and CSS stylesheets (`.css`) use a local self-contained extractor instead
-//! of tree-sitter: HTML units are matched element subtrees plus Jinja `macro`/`block` regions
-//! and CSS units are balanced-brace rule blocks. These are structural regions, not full
-//! semantic equivalence, and the block granularity uses element children / Jinja body regions
-//! and CSS declaration bodies. Three clone kinds are reported:
+//! `.jinja2`, `.j2`), CSS stylesheets (`.css`), Svelte components (`.svelte`) and SQL scripts
+//! (`.sql`) use a local self-contained extractor instead of tree-sitter: HTML units are matched
+//! element subtrees plus Jinja `macro`/`block` regions, CSS units are balanced-brace rule blocks,
+//! Svelte units are HTML markup elements plus `<script>`/`<style>` block contents tokenized as
+//! JavaScript/TypeScript and CSS, and SQL units are top-level `;`-separated statements. These
+//! are structural regions, not full semantic equivalence, and the block granularity uses element
+//! children / Jinja body regions, CSS declaration bodies, Svelte script/style bodies and SQL
+//! statements. Three clone kinds are reported:
 //!
 //! * `exact` — identical normalised source content (line endings, trailing whitespace and common
 //!   indentation removed);
@@ -1048,6 +1051,7 @@ fn detect_bounded(
                         end_line: block.end_line,
                         symbol: block.enclosing_symbol,
                         scope: UnitScope::Block,
+                        token_language: None,
                     });
                 }
             }
@@ -1607,7 +1611,7 @@ fn build_unit_exhaustive(
         meaningful,
         shingles: raw_shingles,
         ordered_four: _,
-    } = tokenize_complete(&unit_text, language);
+    } = tokenize_complete(&unit_text, seed.token_language.unwrap_or(language));
     let (min_tokens, min_lines) = match seed.scope {
         UnitScope::Block => (options.block_min_tokens, options.block_min_lines),
         UnitScope::Symbol | UnitScope::File => (options.min_tokens, options.min_lines),
@@ -1767,6 +1771,7 @@ fn build_exhaustive_units(
                         end_line: block.end_line,
                         symbol: block.enclosing_symbol,
                         scope: UnitScope::Block,
+                        token_language: None,
                     });
                 }
             }
@@ -2572,6 +2577,10 @@ enum CodeLanguage {
     Html,
     /// CSS stylesheets, extracted locally as balanced-brace rule blocks (not tree-sitter).
     Css,
+    /// Svelte components: HTML element markup plus `<script>`/`<style>` content units.
+    Svelte,
+    /// SQL scripts: top-level `;`-separated statements.
+    Sql,
 }
 
 impl CodeLanguage {
@@ -2586,6 +2595,8 @@ impl CodeLanguage {
             match extension {
                 "html" | "htm" | "jinja" | "jinja2" | "j2" => return Some(Self::Html),
                 "css" => return Some(Self::Css),
+                "svelte" => return Some(Self::Svelte),
+                "sql" => return Some(Self::Sql),
                 _ => {}
             }
         }
@@ -2619,12 +2630,14 @@ impl CodeLanguage {
             Self::CSharp => "C#",
             Self::Html => "HTML",
             Self::Css => "CSS",
+            Self::Svelte => "Svelte",
+            Self::Sql => "SQL",
         }
     }
 
-    /// Whether this language is extracted by the local HTML/CSS extractor instead of tree-sitter.
+    /// Whether this language is extracted by the local extractor instead of tree-sitter.
     fn is_local_extracted(self) -> bool {
-        matches!(self, Self::Html | Self::Css)
+        matches!(self, Self::Html | Self::Css | Self::Svelte | Self::Sql)
     }
 }
 
@@ -2719,6 +2732,10 @@ struct Seed {
     end_line: u32,
     symbol: Option<String>,
     scope: UnitScope,
+    /// Tokenizer language override for a seed extracted from an embedded language
+    /// (for example a `<script>` block inside a `.svelte` component). `None` uses the
+    /// plan's file language.
+    token_language: Option<CodeLanguage>,
 }
 
 struct Unit {
@@ -2761,7 +2778,7 @@ const HTML_VOID_ELEMENTS: &[&str] = &[
     "track", "wbr",
 ];
 
-/// Seeds extracted by the local (non-tree-sitter) HTML/Jinja and CSS extractor.
+/// Seeds extracted by the local (non-tree-sitter) HTML/Jinja, CSS, Svelte and SQL extractor.
 #[derive(Debug, Default)]
 struct LocalExtraction {
     symbol_seeds: Vec<Seed>,
@@ -2865,8 +2882,155 @@ fn skip_quoted_bytes(bytes: &[u8], start: usize, quote: u8) -> usize {
     bytes.len()
 }
 
-/// Extract symbol and block seeds for HTML/Jinja or CSS. The other languages return empty
-/// seeds; callers only use this for [`CodeLanguage::is_local_extracted`] languages.
+/// Skip a balanced `{ ... }` region in HTML/Jinja/Svelte markup, returning the byte after the
+/// matching `}` (or `bytes.len()` when unbalanced). Quotes inside the region are skipped so
+/// braces in string literals do not close it early.
+fn skip_brace_bytes(bytes: &[u8], start: usize) -> usize {
+    let mut index = start + 1;
+    let mut depth = 1usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' | b'\'' | b'`' => {
+                index = skip_quoted_bytes(bytes, index, bytes[index]);
+            }
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                index += 1;
+                if depth == 0 {
+                    return index;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn skip_sql_line_comment_bytes(bytes: &[u8], start: usize) -> usize {
+    let mut index = start + 2;
+    while index < bytes.len() && bytes[index] != b'\n' {
+        index += 1;
+    }
+    if index < bytes.len() {
+        index + 1
+    } else {
+        index
+    }
+}
+
+fn skip_sql_block_comment_bytes(bytes: &[u8], start: usize) -> usize {
+    let mut index = start + 2;
+    let mut depth = 1usize;
+    while index + 1 < bytes.len() {
+        if bytes[index] == b'/' && bytes[index + 1] == b'*' {
+            depth += 1;
+            index += 2;
+        } else if bytes[index] == b'*' && bytes[index + 1] == b'/' {
+            depth -= 1;
+            index += 2;
+            if depth == 0 {
+                return index;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    bytes.len()
+}
+
+/// Skip a SQL quoted span (`'...'` string, `"..."` identifier or `` `...` `` identifier),
+/// honouring doubled-quote escapes (`''`, `""`).
+fn skip_sql_quoted_bytes(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut index = start + 1;
+    while index < bytes.len() {
+        if bytes[index] == quote {
+            if bytes.get(index + 1) == Some(&quote) {
+                index += 2;
+                continue;
+            }
+            return index + 1;
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+fn push_sql_statement(
+    text: &str,
+    start: usize,
+    end: usize,
+    lines: &LineIndex,
+    out: &mut LocalExtraction,
+) {
+    let Some((start_line, end_line)) = line_range_for(text, start, end, lines) else {
+        return;
+    };
+    let symbol = trimmed_byte_range(text, start, end).map(|(trimmed_start, trimmed_end)| {
+        let raw = &text[trimmed_start..trimmed_end];
+        let first_line = raw.lines().next().unwrap_or("");
+        truncate_symbol_text(first_line, MAX_LOCAL_SYMBOL_CHARS)
+    });
+    out.symbol_seeds.push(Seed {
+        start_line,
+        end_line,
+        symbol: symbol.clone(),
+        scope: UnitScope::Symbol,
+        token_language: None,
+    });
+    out.block_seeds.push(Seed {
+        start_line,
+        end_line,
+        symbol,
+        scope: UnitScope::Block,
+        token_language: None,
+    });
+}
+
+/// SQL statements split on top-level `;` outside strings, quoted identifiers, comments and
+/// parentheses. Each statement is emitted as a symbol unit and a block unit.
+fn extract_sql_seeds(text: &str, out: &mut LocalExtraction) {
+    let bytes = text.as_bytes();
+    let lines = LineIndex::new(text);
+    let mut statement_start = 0usize;
+    let mut index = 0usize;
+    let mut depth = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'-' if bytes.get(index + 1) == Some(&b'-') => {
+                index = skip_sql_line_comment_bytes(bytes, index);
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index = skip_sql_block_comment_bytes(bytes, index);
+            }
+            b'\'' | b'"' | b'`' => {
+                index = skip_sql_quoted_bytes(bytes, index, bytes[index]);
+            }
+            b'(' => {
+                depth = depth.saturating_add(1);
+                index += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            b';' if depth == 0 => {
+                push_sql_statement(text, statement_start, index, &lines, out);
+                statement_start = index + 1;
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    push_sql_statement(text, statement_start, bytes.len(), &lines, out);
+}
+
+/// Extract symbol and block seeds for HTML/Jinja, CSS, Svelte or SQL. The tree-sitter
+/// languages return empty seeds; callers only use this for [`CodeLanguage::is_local_extracted`]
+/// languages.
 fn local_seed_extraction(
     text: &str,
     language: CodeLanguage,
@@ -2877,6 +3041,8 @@ fn local_seed_extraction(
     match language {
         CodeLanguage::Css => extract_css_seeds(text, &mut extraction),
         CodeLanguage::Html => extract_html_seeds(text, &mut extraction),
+        CodeLanguage::Svelte => extract_svelte_seeds(text, &mut extraction),
+        CodeLanguage::Sql => extract_sql_seeds(text, &mut extraction),
         _ => return extraction,
     }
     finish_local_extraction(extraction, symbol_limit, block_limit)
@@ -2965,6 +3131,7 @@ fn extract_css_seeds(text: &str, out: &mut LocalExtraction) {
                         end_line,
                         symbol: Some(block.symbol.clone()),
                         scope: UnitScope::Symbol,
+                        token_language: None,
                     });
                     if let Some((start_line, end_line)) =
                         line_range_for(text, block.body_start, index, &lines)
@@ -2974,6 +3141,7 @@ fn extract_css_seeds(text: &str, out: &mut LocalExtraction) {
                             end_line,
                             symbol: Some(block.symbol),
                             scope: UnitScope::Block,
+                            token_language: None,
                         });
                     }
                 }
@@ -3034,10 +3202,87 @@ fn html_marked_attributes(tag: &[u8]) -> bool {
         || text.contains("name =")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HtmlDialect {
+    HtmlJinja,
+    Svelte,
+}
+
 fn extract_html_seeds(text: &str, out: &mut LocalExtraction) {
     let lines = LineIndex::new(text);
     extract_jinja_regions(text, &lines, out);
-    extract_html_elements(text, &lines, out);
+    extract_html_elements(text, &lines, out, HtmlDialect::HtmlJinja);
+}
+
+/// Svelte components: `<script>` and `<style>` block contents are emitted as units tokenized
+/// as TypeScript and CSS respectively, and the remaining markup is scanned by the HTML element
+/// extractor with Svelte `{...}` expressions skipped (instead of Jinja tags).
+fn extract_svelte_seeds(text: &str, out: &mut LocalExtraction) {
+    let bytes = text.as_bytes();
+    let lines = LineIndex::new(text);
+    let mut masked = bytes.to_vec();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'<' {
+            index += 1;
+            continue;
+        }
+        if bytes[index..].starts_with(b"<!--") {
+            index =
+                find_bytes(bytes, index + 4, b"-->").map_or(bytes.len(), |position| position + 3);
+            continue;
+        }
+        let Some((name, _)) = html_tag_name(bytes, index + 1) else {
+            index += 1;
+            continue;
+        };
+        if name != "script" && name != "style" {
+            index = html_tag_end(bytes, index).map_or(index + 1, |(tag_end, _)| tag_end);
+            continue;
+        }
+        let Some((tag_end, self_closing)) = html_tag_end(bytes, index) else {
+            index += 1;
+            continue;
+        };
+        if self_closing {
+            index = tag_end;
+            continue;
+        }
+        let Some((close_start, close_end)) = find_raw_element_close(bytes, tag_end, &name) else {
+            index = tag_end;
+            continue;
+        };
+        let token_language = if name == "script" {
+            CodeLanguage::TypeScript
+        } else {
+            CodeLanguage::Css
+        };
+        if let Some((start_line, end_line)) = line_range_for(text, tag_end, close_start, &lines) {
+            let symbol = Some(name.clone());
+            out.symbol_seeds.push(Seed {
+                start_line,
+                end_line,
+                symbol: symbol.clone(),
+                scope: UnitScope::Symbol,
+                token_language: Some(token_language),
+            });
+            out.block_seeds.push(Seed {
+                start_line,
+                end_line,
+                symbol,
+                scope: UnitScope::Block,
+                token_language: Some(token_language),
+            });
+        }
+        for byte in &mut masked[index..close_end] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+        index = close_end;
+    }
+    let masked_text = String::from_utf8(masked).unwrap_or_else(|_| text.to_owned());
+    extract_html_elements(&masked_text, &lines, out, HtmlDialect::Svelte);
 }
 
 fn jinja_keyword<'a>(inner: &'a str, keyword: &str) -> Option<&'a str> {
@@ -3101,6 +3346,7 @@ fn extract_jinja_regions(text: &str, lines: &LineIndex, out: &mut LocalExtractio
                         end_line,
                         symbol: symbol.clone(),
                         scope: UnitScope::Symbol,
+                        token_language: None,
                     });
                     if let Some((start_line, end_line)) =
                         line_range_for(text, region.body_start, index, lines)
@@ -3110,6 +3356,7 @@ fn extract_jinja_regions(text: &str, lines: &LineIndex, out: &mut LocalExtractio
                             end_line,
                             symbol,
                             scope: UnitScope::Block,
+                            token_language: None,
                         });
                     }
                 }
@@ -3177,6 +3424,9 @@ fn html_tag_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
             b'"' | b'\'' => {
                 index = skip_quoted_bytes(bytes, index, bytes[index]);
             }
+            b'{' => {
+                index = skip_brace_bytes(bytes, index);
+            }
             b'>' => {
                 let mut probe = index;
                 while probe > start + 1 && bytes[probe - 1].is_ascii_whitespace() {
@@ -3218,16 +3468,31 @@ fn find_raw_element_close(bytes: &[u8], start: usize, tag: &str) -> Option<(usiz
 /// The tag-stack scanner ignores comments, void/self-closing elements, Jinja tags and the raw
 /// text of `script`/`style`/`textarea`.
 #[allow(clippy::too_many_lines)] // reason: one linear tag-stack scanner over HTML text.
-fn extract_html_elements(text: &str, lines: &LineIndex, out: &mut LocalExtraction) {
+fn extract_html_elements(
+    text: &str,
+    lines: &LineIndex,
+    out: &mut LocalExtraction,
+    dialect: HtmlDialect,
+) {
     let bytes = text.as_bytes();
     let mut stack: Vec<OpenElement> = Vec::new();
     let mut candidates: Vec<HtmlElementSeed> = Vec::new();
     let mut index = 0usize;
     while index < bytes.len() {
-        if bytes[index] == b'{' && matches!(bytes.get(index + 1).copied(), Some(b'%' | b'{' | b'#'))
-        {
-            index = skip_jinja_construct(bytes, index);
-            continue;
+        if bytes[index] == b'{' {
+            match dialect {
+                HtmlDialect::HtmlJinja
+                    if matches!(bytes.get(index + 1).copied(), Some(b'%' | b'{' | b'#')) =>
+                {
+                    index = skip_jinja_construct(bytes, index);
+                    continue;
+                }
+                HtmlDialect::Svelte => {
+                    index = skip_brace_bytes(bytes, index);
+                    continue;
+                }
+                HtmlDialect::HtmlJinja => {}
+            }
         }
         if bytes[index] != b'<' {
             index += 1;
@@ -3347,6 +3612,7 @@ fn extract_html_elements(text: &str, lines: &LineIndex, out: &mut LocalExtractio
             end_line: candidate.end_line,
             symbol: symbol.clone(),
             scope: UnitScope::Symbol,
+            token_language: None,
         });
         if let Some((start_line, end_line)) = candidate.body {
             out.block_seeds.push(Seed {
@@ -3354,6 +3620,7 @@ fn extract_html_elements(text: &str, lines: &LineIndex, out: &mut LocalExtractio
                 end_line,
                 symbol,
                 scope: UnitScope::Block,
+                token_language: None,
             });
         }
     }
@@ -3431,6 +3698,7 @@ fn file_seeds(outline: &symbols::Outline, metrics: &[symbols::FunctionMetric]) -
             end_line: metric.end_line,
             symbol,
             scope: UnitScope::Symbol,
+            token_language: None,
         });
     }
     let mut containers: Vec<Seed> = Vec::new();
@@ -3452,6 +3720,7 @@ fn file_seeds(outline: &symbols::Outline, metrics: &[symbols::FunctionMetric]) -
             end_line: symbol.end_line,
             symbol: Some(symbol.name.clone()),
             scope: UnitScope::Symbol,
+            token_language: None,
         });
     }
     containers.sort_by(|left, right| {
@@ -3512,6 +3781,7 @@ fn fallback_seed(lines: &[&str], scope: UnitScope) -> Option<Seed> {
         end_line: last,
         symbol: None,
         scope,
+        token_language: None,
     })
 }
 
@@ -3558,7 +3828,7 @@ fn build_unit(
         meaningful,
         shingles: raw_shingles,
         ordered_four,
-    } = tokenize(&unit_text, language);
+    } = tokenize(&unit_text, seed.token_language.unwrap_or(language));
     // Both thresholds must hold: token count and line count are an explicit conjunction.
     // Block units use their own thresholds so a repo's symbol minLines does not hide short blocks.
     let (min_tokens, min_lines) = match seed.scope {
@@ -3802,6 +4072,146 @@ fn tokenize_complete(text: &str, language: CodeLanguage) -> TokenizedUnit {
     tokenize_with_limit(text, language, None)
 }
 
+/// Lexer mode while tokenizing a Svelte component: markup, or the inside of a `<script>`
+/// (tokenized as JavaScript/TypeScript) or `<style>` (tokenized as CSS) block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SvelteLexMode {
+    Markup,
+    Script,
+    Style,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SvelteBlockKind {
+    Script,
+    Style,
+}
+
+struct SvelteBlock {
+    kind: SvelteBlockKind,
+    content_start: usize,
+    content_end: usize,
+    after_close: usize,
+}
+
+fn chars_start_with_ci(chars: &[char], start: usize, needle: &str) -> bool {
+    let mut offset = 0usize;
+    for byte in needle.bytes() {
+        let Some(character) = chars.get(start + offset) else {
+            return false;
+        };
+        if !character.is_ascii() || !character.eq_ignore_ascii_case(&char::from(byte)) {
+            return false;
+        }
+        offset += 1;
+    }
+    true
+}
+
+/// The script/style block opened by the `<` at `start`, with its content and closing tag
+/// offsets. Returns `None` when the `<` does not open an HTML `<script>` or `<style>` tag.
+fn svelte_block_at(chars: &[char], start: usize) -> Option<SvelteBlock> {
+    if chars.get(start) != Some(&'<') {
+        return None;
+    }
+    let (kind, tag) = if chars_start_with_ci(chars, start, "<script") {
+        (SvelteBlockKind::Script, "script")
+    } else if chars_start_with_ci(chars, start, "<style") {
+        (SvelteBlockKind::Style, "style")
+    } else {
+        return None;
+    };
+    let after = start + 1 + tag.len();
+    match chars.get(after) {
+        Some(character) if character.is_whitespace() || *character == '>' || *character == '/' => {}
+        _ => return None,
+    }
+    let mut index = after;
+    let mut quote: Option<char> = None;
+    while index < chars.len() {
+        let character = chars[index];
+        if let Some(open) = quote {
+            if character == open {
+                quote = None;
+            }
+        } else if character == '"' || character == '\'' {
+            quote = Some(character);
+        } else if character == '>' {
+            break;
+        }
+        index += 1;
+    }
+    if index >= chars.len() {
+        return None;
+    }
+    let open_end = index + 1;
+    let mut probe = index;
+    while probe > after && chars[probe - 1].is_whitespace() {
+        probe -= 1;
+    }
+    if probe > after && chars[probe - 1] == '/' {
+        return Some(SvelteBlock {
+            kind,
+            content_start: open_end,
+            content_end: open_end,
+            after_close: open_end,
+        });
+    }
+    let close_needle = format!("</{tag}");
+    let mut close_index = open_end;
+    while close_index + close_needle.len() <= chars.len() {
+        if chars[close_index] == '<'
+            && chars_start_with_ci(chars, close_index, close_needle.as_str())
+        {
+            let boundary = close_index + close_needle.len();
+            if chars
+                .get(boundary)
+                .is_none_or(|character| character.is_whitespace() || *character == '>')
+            {
+                let mut end = boundary;
+                while end < chars.len() && chars[end] != '>' {
+                    end += 1;
+                }
+                let after_close = if end < chars.len() {
+                    end + 1
+                } else {
+                    chars.len()
+                };
+                return Some(SvelteBlock {
+                    kind,
+                    content_start: open_end,
+                    content_end: close_index,
+                    after_close,
+                });
+            }
+        }
+        close_index += 1;
+    }
+    Some(SvelteBlock {
+        kind,
+        content_start: open_end,
+        content_end: chars.len(),
+        after_close: chars.len(),
+    })
+}
+
+/// Skip a SQL quoted span (`'...'` string, `"..."` or `` `...` `` identifier) over chars,
+/// honouring doubled-quote escapes (`''`, `""`).
+fn skip_sql_quoted_chars(chars: &[char], start: usize, quote: char) -> usize {
+    let mut index = start + 1;
+    while index < chars.len() {
+        if chars[index] == quote {
+            if chars.get(index + 1) == Some(&quote) {
+                index += 2;
+                continue;
+            }
+            return index + 1;
+        }
+        index += 1;
+    }
+    chars.len()
+}
+
 #[allow(clippy::too_many_lines)] // reason: one lexer dispatch over every supported language.
 fn tokenize_with_limit(
     text: &str,
@@ -3813,7 +4223,42 @@ fn tokenize_with_limit(
     let mut meaningful = false;
     let mut word = String::new();
     let mut index = 0usize;
+    let mut lex_language = language;
+    let mut svelte_mode = SvelteLexMode::Markup;
+    let mut svelte_content_end = chars.len();
+    let mut svelte_after_close = chars.len();
     while index < chars.len() {
+        if language == CodeLanguage::Svelte {
+            match svelte_mode {
+                SvelteLexMode::Markup => {
+                    if chars.get(index) == Some(&'<')
+                        && let Some(block) = svelte_block_at(&chars, index)
+                    {
+                        svelte_mode = match block.kind {
+                            SvelteBlockKind::Script => SvelteLexMode::Script,
+                            SvelteBlockKind::Style => SvelteLexMode::Style,
+                        };
+                        lex_language = match block.kind {
+                            SvelteBlockKind::Script => CodeLanguage::TypeScript,
+                            SvelteBlockKind::Style => CodeLanguage::Css,
+                        };
+                        svelte_content_end = block.content_end;
+                        svelte_after_close = block.after_close;
+                        index = block.content_start;
+                        continue;
+                    }
+                }
+                SvelteLexMode::Script | SvelteLexMode::Style => {
+                    if index >= svelte_content_end {
+                        svelte_mode = SvelteLexMode::Markup;
+                        lex_language = CodeLanguage::Svelte;
+                        index = svelte_after_close;
+                        continue;
+                    }
+                }
+            }
+        }
+        let language = lex_language;
         let character = chars[index];
         if character.is_whitespace() {
             index += 1;
@@ -3823,7 +4268,11 @@ fn tokenize_with_limit(
             index = skip_line_comment(&chars, index);
             continue;
         }
-        if language == CodeLanguage::Html
+        if language == CodeLanguage::Sql && character == '-' && chars.get(index + 1) == Some(&'-') {
+            index = skip_line_comment(&chars, index);
+            continue;
+        }
+        if matches!(language, CodeLanguage::Html | CodeLanguage::Svelte)
             && character == '<'
             && chars.get(index + 1) == Some(&'!')
             && chars.get(index + 2) == Some(&'-')
@@ -3839,7 +4288,11 @@ fn tokenize_with_limit(
         }
         if !matches!(
             language,
-            CodeLanguage::Python | CodeLanguage::Html | CodeLanguage::Css
+            CodeLanguage::Python
+                | CodeLanguage::Html
+                | CodeLanguage::Css
+                | CodeLanguage::Svelte
+                | CodeLanguage::Sql
         ) && character == '/'
             && index + 1 < chars.len()
             && chars[index + 1] == '/'
@@ -3847,12 +4300,16 @@ fn tokenize_with_limit(
             index = skip_line_comment(&chars, index);
             continue;
         }
-        if language != CodeLanguage::Python
+        if !matches!(language, CodeLanguage::Python | CodeLanguage::Svelte)
             && character == '/'
             && index + 1 < chars.len()
             && chars[index + 1] == '*'
         {
-            index = skip_block_comment(&chars, index, language == CodeLanguage::Rust);
+            index = skip_block_comment(
+                &chars,
+                index,
+                matches!(language, CodeLanguage::Rust | CodeLanguage::Sql),
+            );
             continue;
         }
         if language == CodeLanguage::Rust
@@ -3891,6 +4348,16 @@ fn tokenize_with_limit(
             index = skip_triple_quoted(&chars, index, character);
             continue;
         }
+        if language == CodeLanguage::Sql && matches!(character, '\'' | '"' | '`') {
+            if character == '\'' {
+                sink.push("lit");
+            } else {
+                sink.push("id");
+                meaningful = true;
+            }
+            index = skip_sql_quoted_chars(&chars, index, character);
+            continue;
+        }
         let is_string = match language {
             CodeLanguage::Rust => {
                 character == '"' || (character == '\'' && is_rust_char_literal(&chars, index))
@@ -3903,10 +4370,11 @@ fn tokenize_with_limit(
             CodeLanguage::C | CodeLanguage::Cpp | CodeLanguage::Java | CodeLanguage::CSharp => {
                 character == '"' || character == '\''
             }
-            CodeLanguage::Html => {
+            CodeLanguage::Html | CodeLanguage::Svelte => {
                 (character == '"' || character == '\'')
                     && html_quote_starts_attribute_value(&chars, index)
             }
+            CodeLanguage::Sql => false,
         };
         if is_string {
             sink.push("lit");
@@ -4551,7 +5019,74 @@ fn is_keyword(language: CodeLanguage, word: &str) -> bool {
                 | "while"
                 | "yield"
         ),
-        CodeLanguage::Html | CodeLanguage::Css => false,
+        CodeLanguage::Sql => {
+            let lower = word.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "all"
+                    | "alter"
+                    | "and"
+                    | "as"
+                    | "asc"
+                    | "begin"
+                    | "between"
+                    | "by"
+                    | "case"
+                    | "check"
+                    | "column"
+                    | "commit"
+                    | "constraint"
+                    | "create"
+                    | "default"
+                    | "delete"
+                    | "desc"
+                    | "distinct"
+                    | "drop"
+                    | "else"
+                    | "end"
+                    | "exists"
+                    | "foreign"
+                    | "from"
+                    | "full"
+                    | "group"
+                    | "having"
+                    | "in"
+                    | "index"
+                    | "inner"
+                    | "insert"
+                    | "into"
+                    | "is"
+                    | "join"
+                    | "key"
+                    | "left"
+                    | "limit"
+                    | "not"
+                    | "null"
+                    | "offset"
+                    | "on"
+                    | "or"
+                    | "order"
+                    | "outer"
+                    | "primary"
+                    | "references"
+                    | "returning"
+                    | "right"
+                    | "rollback"
+                    | "select"
+                    | "set"
+                    | "table"
+                    | "then"
+                    | "union"
+                    | "unique"
+                    | "update"
+                    | "values"
+                    | "view"
+                    | "when"
+                    | "where"
+                    | "with"
+            )
+        }
+        CodeLanguage::Html | CodeLanguage::Css | CodeLanguage::Svelte => false,
     }
 }
 
@@ -5763,6 +6298,7 @@ mod tests {
             end_line: 8,
             symbol: Some("long_function".to_owned()),
             scope: UnitScope::Symbol,
+            token_language: None,
         };
         let lines: Vec<&str> = source.lines().collect();
         let mut reasons = BTreeSet::new();
@@ -5826,18 +6362,21 @@ mod tests {
             end_line: 50,
             symbol: Some("big".to_owned()),
             scope: UnitScope::Symbol,
+            token_language: None,
         };
         let small_prod = Seed {
             start_line: 1,
             end_line: 10,
             symbol: Some("small".to_owned()),
             scope: UnitScope::Symbol,
+            token_language: None,
         };
         let big_test = Seed {
             start_line: 1,
             end_line: 100,
             symbol: Some("test".to_owned()),
             scope: UnitScope::Symbol,
+            token_language: None,
         };
         assert_eq!(
             compare_seed_priority("src/a.py", &big_prod, "tests/a.py", &big_test),
@@ -6068,6 +6607,8 @@ mod tests {
             "card.jinja2",
             "card.j2",
             "styles/app.css",
+            "src/App.svelte",
+            "migrations/0001_create_users.sql",
         ] {
             assert!(supports_path(path), "{path} must be supported");
             assert!(
@@ -6078,11 +6619,148 @@ mod tests {
         assert_eq!(CodeLanguage::from_path("a.html"), Some(CodeLanguage::Html));
         assert_eq!(CodeLanguage::from_path("a.j2"), Some(CodeLanguage::Html));
         assert_eq!(CodeLanguage::from_path("a.css"), Some(CodeLanguage::Css));
+        assert_eq!(
+            CodeLanguage::from_path("a.svelte"),
+            Some(CodeLanguage::Svelte)
+        );
+        assert_eq!(CodeLanguage::from_path("a.sql"), Some(CodeLanguage::Sql));
         assert_eq!(CodeLanguage::Html.name(), "HTML");
         assert_eq!(CodeLanguage::Css.name(), "CSS");
+        assert_eq!(CodeLanguage::Svelte.name(), "Svelte");
+        assert_eq!(CodeLanguage::Sql.name(), "SQL");
         assert_eq!(CodeLanguage::from_path("a.scss"), None);
         assert!(!supports_path("a.scss"));
         assert!(!supports_path("README.md"));
+    }
+
+    #[test]
+    fn svelte_script_style_and_markup_units_are_local_clusters() {
+        let left = "<script lang=\"ts\">\n  // alpha comment\n  export let items = [];\n  const total = items.reduce((acc, item) => acc + item.price, 0);\n  return total;\n</script>\n\n<style>\n  .card { padding: 12px 16px; border: 1px solid #ddd; }\n  .title { color: #333; font-weight: 600; }\n</style>\n\n<section class=\"panel\">\n  <p>Static summary content</p>\n</section>\n";
+        let right = "<script>\n  export let rows = [];\n  const sum = rows.reduce((carry, row) => carry + row.price, 0);\n  return sum;\n</script>\n\n<style>\n  .card { padding: 12px 16px; border: 1px solid #ddd; }\n  .title { color: #333; font-weight: 600; }\n</style>\n\n<section class=\"panel\">\n  <p>Static summary content</p>\n</section>\n";
+        let report = detect(
+            &[input("src/a.svelte", left), input("src/b.svelte", right)],
+            false,
+        );
+        let script = report
+            .items
+            .iter()
+            .find(|cluster| {
+                cluster.kind == "normalized"
+                    && cluster.language == "Svelte"
+                    && cluster.granularity == "symbol"
+                    && cluster
+                        .locations
+                        .iter()
+                        .all(|location| location.symbol.as_deref() == Some("script"))
+            })
+            .unwrap_or_else(|| panic!("no normalized Svelte script cluster: {report:?}"));
+        assert_eq!(script.locations.len(), 2);
+        for symbol in ["style", "section"] {
+            let cluster = report
+                .items
+                .iter()
+                .find(|cluster| {
+                    cluster.kind == "exact"
+                        && cluster.language == "Svelte"
+                        && cluster.granularity == "symbol"
+                        && cluster
+                            .locations
+                            .iter()
+                            .all(|location| location.symbol.as_deref() == Some(symbol))
+                })
+                .unwrap_or_else(|| panic!("no exact Svelte {symbol} cluster: {report:?}"));
+            assert_eq!(cluster.locations.len(), 2);
+        }
+    }
+
+    #[test]
+    fn duplicate_sql_statements_split_on_top_level_semicolons() {
+        let source = "-- leading; comment\nCREATE TABLE users (\n  id BIGINT PRIMARY KEY,\n  note TEXT DEFAULT 'a; b'' c'\n);\n/* block; comment */\nINSERT INTO audit VALUES ('x; y'' z', \"odd; name\");\n";
+        let extraction = local_seed_extraction(source, CodeLanguage::Sql, 100, 100);
+        assert_eq!(
+            extraction.symbol_seeds.len(),
+            2,
+            "expected two statements: {:?}",
+            extraction.symbol_seeds
+        );
+        assert_eq!(extraction.block_seeds.len(), 2);
+        let spans: Vec<(u32, u32)> = extraction
+            .symbol_seeds
+            .iter()
+            .map(|seed| (seed.start_line, seed.end_line))
+            .collect();
+        assert_eq!(spans, vec![(1, 5), (6, 7)]);
+    }
+
+    #[test]
+    fn renamed_sql_statement_with_comments_and_literals_is_normalized() {
+        let left = "SELECT alpha.id, alpha.name\nFROM accounts AS alpha\nWHERE alpha.status = 'active' AND alpha.note <> 'it''s; fine';\n";
+        let right = "-- different; comment\nSELECT beta.id, beta.name\nFROM accounts AS beta\nWHERE beta.status = 'pending' AND beta.note <> 'other''s; okay';\n";
+        let report = detect(
+            &[input("sql/a.sql", left), input("sql/b.sql", right)],
+            false,
+        );
+        let cluster = report
+            .items
+            .iter()
+            .find(|cluster| {
+                cluster.kind == "normalized"
+                    && cluster.language == "SQL"
+                    && cluster.granularity == "symbol"
+            })
+            .unwrap_or_else(|| panic!("no normalized SQL cluster: {report:?}"));
+        assert_eq!(cluster.locations.len(), 2);
+        assert_eq!(cluster.locations[0].path, "sql/a.sql");
+        assert_eq!(cluster.locations[1].path, "sql/b.sql");
+    }
+
+    #[test]
+    fn svelte_and_sql_produce_block_clusters_for_granularity_both() {
+        let svelte = "<script>\n  const value = compute(items);\n  return value;\n</script>\n<style>\n  .box { color: red; padding: 8px; margin: 4px; }\n</style>\n";
+        let sql = "SELECT alpha, beta, gamma FROM records WHERE active = 1;\n";
+        let options = DetectOptions {
+            granularity: GranularitySelection {
+                symbol: true,
+                block: true,
+            },
+            block_min_tokens: 10,
+            block_min_lines: 1,
+            kinds: KindSelection {
+                exact: true,
+                normalized: true,
+                near: false,
+            },
+            ..DetectOptions::default()
+        };
+        let files = vec![
+            input("a.svelte", svelte),
+            input("b.svelte", svelte),
+            input("a.sql", sql),
+            input("b.sql", sql),
+        ];
+        let outcome = detect_with_options(&files, &options, false);
+        assert!(
+            outcome.units.block_collected >= 4,
+            "expected Svelte and SQL block units: {:?}",
+            outcome.units
+        );
+        for language in ["Svelte", "SQL"] {
+            let block = outcome
+                .retained
+                .iter()
+                .find(|cluster| {
+                    cluster.granularity == "block"
+                        && cluster.language == language
+                        && cluster.locations.len() == 2
+                })
+                .unwrap_or_else(|| {
+                    panic!("no block cluster for {language}: {:?}", outcome.retained)
+                });
+            assert!(
+                matches!(block.kind.as_str(), "exact" | "normalized"),
+                "{block:?}"
+            );
+        }
     }
 
     #[test]
@@ -6231,6 +6909,14 @@ mod tests {
                 ".card {\n  color: red;\n  padding: 8px;\n  margin: 4px;\n}\n",
             ),
             input("src/d.py", "def f(x):\n    return x + 1\n"),
+            input(
+                "src/e.svelte",
+                "<script>\n  const total = items.length;\n</script>\n<section class=\"panel\">\n  <p>{total}</p>\n</section>\n",
+            ),
+            input(
+                "sql/f.sql",
+                "SELECT id, email FROM users WHERE active = 1;\n",
+            ),
         ];
         let options = DetectOptions {
             mode: DuplicationMode::Exhaustive,
@@ -6242,7 +6928,7 @@ mod tests {
             ..DetectOptions::default()
         };
         let outcome = detect_with_options(&files, &options, false);
-        assert_eq!(outcome.files_analyzed, 4, "{:?}", outcome.units);
+        assert_eq!(outcome.files_analyzed, 6, "{:?}", outcome.units);
         let paths: Vec<&str> = outcome
             .units
             .per_file
@@ -6252,7 +6938,9 @@ mod tests {
         assert_eq!(
             paths,
             vec![
+                "sql/f.sql",
                 "src/d.py",
+                "src/e.svelte",
                 "styles/c.css",
                 "templates/a.jinja",
                 "templates/b.html"
@@ -6735,6 +7423,7 @@ mod exhaustive_tests {
             end_line,
             symbol: Some("huge".to_owned()),
             scope: UnitScope::Symbol,
+            token_language: None,
         };
         let options = DetectOptions::default();
         let BuildUnitOutcome::Built(exhaustive_unit) =

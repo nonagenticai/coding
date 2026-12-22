@@ -444,7 +444,7 @@ pub fn changed_symbols(head: &Tree, files: &ChangedFiles) -> Vec<symbols::Symbol
     found
 }
 
-fn added_lines<'a>(old: &'a str, new: &'a str) -> Vec<(u32, &'a str)> {
+fn added_lines(old: &str, new: &str) -> Vec<(u32, String)> {
     let mut out = Vec::new();
     let diff = TextDiff::from_lines(old, new);
     for change in diff.iter_all_changes() {
@@ -459,7 +459,7 @@ fn added_lines<'a>(old: &'a str, new: &'a str) -> Vec<(u32, &'a str)> {
         }
         out.push((
             u32::try_from(line_number + 1).unwrap_or(u32::MAX),
-            change.value(),
+            change.value().to_owned(),
         ));
     }
     out

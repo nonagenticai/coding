@@ -439,8 +439,12 @@ actually ran and its JSON report parsed — never by the tool's own notion of "f
     templates (`.html`, `.htm`, `.jinja`, `.jinja2`, `.j2`) and CSS stylesheets (`.css`) use a
     local self-contained extractor instead of tree-sitter: HTML units are matched element
     subtrees plus Jinja `macro`/`block` regions, and CSS units are balanced-brace rule blocks;
-    these are structural regions (not full semantic equivalence), with block granularity using
-    element children / Jinja body regions and CSS declaration bodies. The analysis file cap is
+    Svelte components (`.svelte`) reuse the HTML element extractor for markup and capture
+    `<script>`/`<style>` content as units tokenized as JavaScript/TypeScript and CSS, and SQL
+    scripts (`.sql`) extract top-level `;`-separated statements with SQL comments, `'...'`
+    strings (`''` escapes) and `"..."` identifiers; these are structural regions (not full
+    semantic equivalence), with block granularity using element children / Jinja body regions,
+    CSS declaration bodies, Svelte script/style bodies and SQL statements. The analysis file cap is
     5,000 files (512 KiB per file, 50,000-file raw walk cap unchanged). Engine
     `coding-duplication` 6.0.0, contract `coding.duplication/6`. Request
     `input.analyze.duplication` is additive over `/5`: **bounded** (default; exact `/5` behavior:
@@ -590,7 +594,7 @@ commit `a5ad1714f00c9f7fde980cab0ea1d6dc6d414fd2`. Every download is pinned by r
 sha256; the trivy vulnerability DB is fetched per job into `/tmp`, never baked, so a stale image
 cannot serve a stale DB silently.
 
-The language profiles pin their toolchains too: Node.js 22.12.0 (with npm), pnpm 9.15.3,
+The language profiles pin their toolchains too: Node.js 26.15.1 (with npm), pnpm 9.15.3,
 Bun 1.1.38, Go 1.23.4 (go + gofmt), Eclipse Temurin JDK 21.0.5_11, Maven 3.9.9, Gradle 8.10.2,
 google-java-format 1.22.0 (sha256-pinned all-deps jar) and .NET SDK 8.0.404 come from
 version-pinned official images or release assets; CMake/CTest and clang-format come from the

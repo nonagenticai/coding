@@ -188,7 +188,7 @@ fn line_of(node: Node<'_>) -> u32 {
 
 fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
     let mut out = Vec::new();
-    for index in 0..node.named_child_count() {
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
         if let Some(child) = node.named_child(index) {
             out.push(child);
         }

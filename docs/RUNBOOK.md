@@ -238,8 +238,8 @@ trailing `/`; recognized but unimplemented keys such as `gitignore` are listed i
 config over defaults and the report records provenance. `result.analysis[]` reports each family
 as `ran`, `failed` or `unsupported` with a reason: `structure` (files/symbols/LOC), `complexity`
 (bounded top-N per-function metrics), `duplication` (deterministic exact/normalized/near
-clusters over tree-sitter units plus HTML/Jinja element/macro/block regions and CSS rule blocks
-with stable `cluster_id`, `granularity`, `similarity_metric`, `locations_total`/`locations_omitted`,
+clusters over tree-sitter units plus HTML/Jinja element/macro/block regions, CSS rule blocks,
+Svelte script/style/markup units and top-level SQL statements with stable `cluster_id`, `granularity`, `similarity_metric`, `locations_total`/`locations_omitted`,
 per-location spans, `duplicated_lines`, `ratio_bp`, `removable_lines`, exact+normalized subset
 metrics, `files_with_duplicates`, `units`, `by_kind[]`, report-level `complete`, `truncated`,
 closed `truncation_reasons` plus numeric `truncation_details[]`, optional `gate`, `coverage`
@@ -316,7 +316,7 @@ against an old digest is a deployment error, not a job failure.
 The runner image bakes betterleaks 1.10.1, cargo-audit 0.22.2, ruff 0.17.6, pip-audit 2.10.1,
 trivy 0.76.2, syft 1.57.0 and semgrep 1.188.0 with the community ruleset pinned at commit
 `a5ad1714f00c9f7fde980cab0ea1d6dc6d414fd2`; the fleet betterleaks config is vendored at
-`/opt/betterleaks/fleet.toml`. The language toolchains are pinned as Node.js 22.12.0,
+`/opt/betterleaks/fleet.toml`. The language toolchains are pinned as Node.js 26.15.1,
 pnpm 9.15.3, Bun 1.1.38, Go 1.23.4, Eclipse Temurin JDK 21.0.5_11, Maven 3.9.9, Gradle 8.10.2,
 google-java-format 1.22.0 and .NET SDK 8.0.404, with cmake/ctest/clang-format from the Debian
 trixie apt set; the image build smoke-checks every version.
