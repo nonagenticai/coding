@@ -3304,12 +3304,49 @@ const SVELTE_DIRECTIVE_PREFIXES: &[&str] = &[
 ];
 
 /// Whether a Svelte element is genuinely dynamic: its start tag carries a directive, an event
-/// handler, a shorthand `{...}` attribute or an attribute expression (`name={...}`), or its
-/// content holds a Svelte block/control construct (`{#if}`, `{:else}`, `{@render}`, ...) or a
-/// nested child element. Static bare markup — including `class="..."` labels and plain text
-/// interpolation — is not dynamic.
+/// handler, a shorthand `{...}` attribute or any `{...}` expression inside an attribute value
+/// (including quoted attributes like `class="pill {scope}"`), or its content holds any Svelte
+/// mustache expression `{...}` (simple text interpolation included), a block/control construct
+/// (`{#if}`, `{:else}`, `{@render}`, ...) or a nested child element. Static bare markup with no
+/// expressions or directives is not dynamic.
 fn svelte_element_is_dynamic(open_tag: &str, content: &str) -> bool {
     svelte_open_tag_is_dynamic(open_tag) || svelte_content_is_dynamic(content)
+}
+
+/// Whether the `{` at `bytes[start]` is preceded by an odd number of backslashes.
+fn svelte_brace_is_escaped(bytes: &[u8], start: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut cursor = start;
+    while cursor > 0 && bytes[cursor - 1] == b'\\' {
+        backslashes += 1;
+        cursor -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+/// Whether an unescaped, balanced `{...}` mustache expression begins at `bytes[start]`.
+fn svelte_mustache_at(bytes: &[u8], start: usize) -> bool {
+    if bytes.get(start) != Some(&b'{') || svelte_brace_is_escaped(bytes, start) {
+        return false;
+    }
+    let end = skip_brace_bytes(bytes, start);
+    end > start + 1 && end <= bytes.len() && bytes.get(end - 1) == Some(&b'}')
+}
+
+/// Whether a slice contains any unescaped Svelte mustache expression `{...}`.
+fn svelte_has_mustache(bytes: &[u8]) -> bool {
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'{' {
+            if svelte_mustache_at(bytes, index) {
+                return true;
+            }
+            index = skip_brace_bytes(bytes, index).max(index + 1);
+            continue;
+        }
+        index += 1;
+    }
+    false
 }
 
 fn svelte_open_tag_is_dynamic(open_tag: &str) -> bool {
@@ -3356,15 +3393,17 @@ fn svelte_open_tag_is_dynamic(open_tag: &str) -> bool {
                     let value_end = index.saturating_sub(1).max(value_start);
                     dynamic_value = open_tag
                         .get(value_start..value_end)
-                        .is_some_and(|value| value.trim_start().starts_with('{'));
+                        .is_some_and(|value| svelte_has_mustache(value.as_bytes()));
                 }
                 Some(_) => {
+                    let value_start = index;
                     while index < bytes.len()
                         && !bytes[index].is_ascii_whitespace()
                         && bytes[index] != b'>'
                     {
                         index += 1;
                     }
+                    dynamic_value = svelte_has_mustache(&bytes[value_start..index]);
                 }
                 None => {}
             }
@@ -3388,13 +3427,16 @@ fn svelte_content_is_dynamic(content: &str) -> bool {
     while index < bytes.len() {
         match bytes[index] {
             b'{' => {
-                if matches!(
-                    bytes.get(index + 1).copied(),
-                    Some(b'#' | b':' | b'/' | b'@')
-                ) {
+                if !svelte_brace_is_escaped(bytes, index)
+                    && (svelte_mustache_at(bytes, index)
+                        || matches!(
+                            bytes.get(index + 1).copied(),
+                            Some(b'#' | b':' | b'/' | b'@')
+                        ))
+                {
                     return true;
                 }
-                index = skip_brace_bytes(bytes, index);
+                index = skip_brace_bytes(bytes, index).max(index + 1);
             }
             b'<' => {
                 if bytes.get(index + 1).is_some_and(u8::is_ascii_alphabetic) {
@@ -6899,7 +6941,7 @@ mod tests {
 
     #[test]
     fn svelte_static_single_line_tag_markup_is_not_emitted() {
-        let source = "<div class=\"page\">\n  <p class=\"muted\">{t('common.loading')}</p>\n  <span class=\"muted\">—</span>\n  <td class=\"r\">{fmt(cases)}</td>\n  <button class=\"btn\" type=\"button\">Save</button>\n</div>\n";
+        let source = "<div class=\"page\">\n  <p class=\"muted\">Loading…</p>\n  <span class=\"muted\">—</span>\n  <td class=\"r\">12</td>\n  <button class=\"btn\" type=\"button\">Save</button>\n</div>\n";
         let extraction = local_seed_extraction(source, CodeLanguage::Svelte, 100, 100);
         let symbols: Vec<Option<&str>> = extraction
             .symbol_seeds
@@ -6915,6 +6957,59 @@ mod tests {
         assert!(
             symbols.contains(&Some("div")),
             "multi-line container stays an element unit: {symbols:?}"
+        );
+    }
+
+    #[test]
+    fn svelte_single_line_text_interpolation_is_emitted() {
+        let source = "<div class=\"chat\">\n  <span class=\"sk-sender\">{you ? customerName : agentName}</span>\n  <time class=\"sk-ts\">{formatTime(m.at, lang)}</time>\n  <span class=\"onto-pill\">{SCOPE_LABEL[entity.scope] ?? entity.scope}</span>\n  <p class=\"muted\">{t('common.loading')}</p>\n</div>\n";
+        let extraction = local_seed_extraction(source, CodeLanguage::Svelte, 100, 100);
+        let seeds: Vec<(Option<&str>, u32, u32)> = extraction
+            .symbol_seeds
+            .iter()
+            .map(|seed| (seed.symbol.as_deref(), seed.start_line, seed.end_line))
+            .collect();
+        for (tag, line) in [("span", 2), ("time", 3), ("span", 4), ("p", 5)] {
+            assert!(
+                seeds.iter().any(|&(symbol, start, end)| symbol == Some(tag)
+                    && start == line
+                    && end == line),
+                "single-line text interpolation <{tag}> on line {line} must be emitted: {seeds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn svelte_quoted_attribute_interpolation_is_emitted() {
+        let source = "<div class=\"page\">\n  <span class=\"onto-pill {entity.scope}\">Static</span>\n</div>\n";
+        let extraction = local_seed_extraction(source, CodeLanguage::Svelte, 100, 100);
+        let seeds: Vec<(Option<&str>, u32, u32)> = extraction
+            .symbol_seeds
+            .iter()
+            .map(|seed| (seed.symbol.as_deref(), seed.start_line, seed.end_line))
+            .collect();
+        assert!(
+            seeds
+                .iter()
+                .any(|&(symbol, start, end)| symbol == Some("span") && start == 2 && end == 2),
+            "quoted-attribute interpolation <span> must be emitted: {seeds:?}"
+        );
+    }
+
+    #[test]
+    fn svelte_shorthand_attribute_is_emitted() {
+        let source = "<div class=\"page\">\n  <p class=\"field\" {id}>Static</p>\n</div>\n";
+        let extraction = local_seed_extraction(source, CodeLanguage::Svelte, 100, 100);
+        let seeds: Vec<(Option<&str>, u32, u32)> = extraction
+            .symbol_seeds
+            .iter()
+            .map(|seed| (seed.symbol.as_deref(), seed.start_line, seed.end_line))
+            .collect();
+        assert!(
+            seeds
+                .iter()
+                .any(|&(symbol, start, end)| symbol == Some("p") && start == 2 && end == 2),
+            "shorthand-attribute <p> must be emitted: {seeds:?}"
         );
     }
 
