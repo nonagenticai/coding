@@ -1398,7 +1398,7 @@ fn enclosing_loop_count(head_text: &str, line_no: u32) -> usize {
     count
 }
 
-fn performance_findings(path: &str, lines: &[(u32, &str)], head_text: &str) -> Vec<PrFinding> {
+fn performance_findings(path: &str, lines: &[(u32, String)], head_text: &str) -> Vec<PrFinding> {
     let mut findings = Vec::new();
     for (line_no, raw) in lines {
         if findings.len() >= MAX_FINDINGS {
