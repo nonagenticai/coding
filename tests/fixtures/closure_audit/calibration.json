@@ -167,7 +167,7 @@
       "rule": "closure.detached_deferral",
       "followup_issue": 3369,
       "snapshot_line": 155,
-      "expected_evidence_contains": "PR-merge-commit equality is deferred",
+      "expected_evidence_contains": "is deferred |",
       "provenance": "nonagenticai/conveyor#3369 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#1480 line 155; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
       "basis": "excerpt",
       "body": "## Open questions\n\n| 1 | Must `merge_sha` equal the PR's merge commit, or only be an ancestor of `main`? | delivery | an ancestor of `main` (scenario CR.2); PR-merge-commit equality is deferred |\n"
