@@ -2914,7 +2914,10 @@ fn skip_brace_bytes(bytes: &[u8], start: usize) -> Option<usize> {
 /// Skip a quoted attribute value starting at `start` (the opening quote). Balanced `{...}` mustache
 /// regions are skipped with JS-string awareness before looking for the closing delimiter, so a
 /// delimiter quote inside an expression (e.g. `class="x {a ? "b" : "c"}"`) cannot end the value
-/// early. Returns the index after the closing quote (or `bytes.len()`).
+/// early. Returns the index after the closing quote (or `bytes.len()`). Svelte-only: HTML/Jinja
+/// keeps the plain `skip_quoted_bytes` scan, because a lone `{` in an HTML attribute is ordinary
+/// text and pairing its quotes across the real delimiter would swallow the tag. Known limitation:
+/// regex literals inside an expression (`{a ? /"/.test(b) : "d"}`) are not lexed.
 fn skip_quoted_mustache_bytes(bytes: &[u8], start: usize, quote: u8) -> usize {
     let mut index = start + 1;
     while index < bytes.len() {
@@ -3367,15 +3370,8 @@ fn svelte_mustache_at(bytes: &[u8], start: usize) -> bool {
 fn svelte_has_mustache(bytes: &[u8]) -> bool {
     let mut index = 0usize;
     while index < bytes.len() {
-        if bytes[index] == b'{' {
-            match skip_brace_bytes(bytes, index) {
-                Some(end) if end > index + 1 => return true,
-                Some(end) => {
-                    index = end;
-                    continue;
-                }
-                None => {}
-            }
+        if bytes[index] == b'{' && skip_brace_bytes(bytes, index).is_some() {
+            return true;
         }
         index += 1;
     }
@@ -3534,10 +3530,11 @@ fn extract_svelte_seeds(text: &str, out: &mut LocalExtraction) {
             continue;
         };
         if name != "script" && name != "style" {
-            index = html_tag_end(bytes, index).map_or(index + 1, |(tag_end, _)| tag_end);
+            index = html_tag_end(bytes, index, HtmlDialect::Svelte)
+                .map_or(index + 1, |(tag_end, _)| tag_end);
             continue;
         }
-        let Some((tag_end, self_closing)) = html_tag_end(bytes, index) else {
+        let Some((tag_end, self_closing)) = html_tag_end(bytes, index, HtmlDialect::Svelte) else {
             index += 1;
             continue;
         };
@@ -3713,16 +3710,24 @@ fn html_tag_name(bytes: &[u8], start: usize) -> Option<(String, usize)> {
 }
 
 /// End of an HTML tag (`>` outside quotes): returns the byte after `>` and whether it was a
-/// self-closing `/>` tag.
-fn html_tag_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+/// self-closing `/>` tag. Only Svelte uses mustache-aware quoted/unquoted scanning; HTML/Jinja
+/// keeps the pre-existing byte scan so a lone `{` in a quoted attribute cannot pair quotes across
+/// the tag delimiter and hide the element.
+fn html_tag_end(bytes: &[u8], start: usize, dialect: HtmlDialect) -> Option<(usize, bool)> {
     let mut index = start + 1;
     while index < bytes.len() {
         match bytes[index] {
             b'"' | b'\'' => {
-                index = skip_quoted_mustache_bytes(bytes, index, bytes[index]);
+                index = match dialect {
+                    HtmlDialect::Svelte => skip_quoted_mustache_bytes(bytes, index, bytes[index]),
+                    HtmlDialect::HtmlJinja => skip_quoted_bytes(bytes, index, bytes[index]),
+                };
             }
             b'{' => {
-                index = skip_brace_bytes(bytes, index).unwrap_or(index + 1);
+                index = match dialect {
+                    HtmlDialect::Svelte => skip_brace_bytes(bytes, index).unwrap_or(index + 1),
+                    HtmlDialect::HtmlJinja => skip_brace_bytes(bytes, index).unwrap_or(bytes.len()),
+                };
             }
             b'>' => {
                 let mut probe = index;
@@ -3809,7 +3814,7 @@ fn extract_html_elements(
                 index += 1;
                 continue;
             };
-            let Some((tag_end, _)) = html_tag_end(bytes, index) else {
+            let Some((tag_end, _)) = html_tag_end(bytes, index, dialect) else {
                 break;
             };
             let mut matched = None;
@@ -3843,7 +3848,7 @@ fn extract_html_elements(
             index += 1;
             continue;
         };
-        let Some((tag_end, self_closing)) = html_tag_end(bytes, index) else {
+        let Some((tag_end, self_closing)) = html_tag_end(bytes, index, dialect) else {
             index += 1;
             continue;
         };
@@ -7162,11 +7167,18 @@ mod tests {
 
     #[test]
     fn svelte_stray_open_brace_does_not_hide_later_mustache() {
-        let source = "<div class=\"page\">\n  <span class=\"x\">{ stray {value}</span>\n  <span class=\"x { stray {value}\">Text</span>\n</div>\n";
-        assert_svelte_single_line_emitted(source, &[("span", 2), ("span", 3)]);
+        let source = "<div class=\"page\">\n  <span class=\"x\">{ stray {value}</span>\n  <span class=\"x { stray {value}\">Text</span>\n  <span class=\"x\">{ stray {value} tail</span>\n  <span class=\"x { stray {value} tail\">Text</span>\n</div>\n";
+        assert_svelte_single_line_emitted(
+            source,
+            &[("span", 2), ("span", 3), ("span", 4), ("span", 5)],
+        );
         assert!(svelte_content_is_dynamic("{ stray {value}"));
         assert!(svelte_open_tag_is_dynamic(
             "<span class=\"x { stray {value}\">"
+        ));
+        assert!(svelte_content_is_dynamic("{ stray {value} tail"));
+        assert!(svelte_open_tag_is_dynamic(
+            "<span class=\"x { stray {value} tail\">"
         ));
         assert!(!svelte_mustache_at(b"{a{b}", 0));
         assert!(svelte_mustache_at(b"{a{b}}", 0));
@@ -7215,6 +7227,24 @@ mod tests {
         }
         let source = "<div class=\"page\">\n  <span class=\"x {a ? \"b\">Text</span>\n  <p class=\"m\">{after}</p>\n</div>\n";
         let _ = local_seed_extraction(source, CodeLanguage::Svelte, 100, 100);
+    }
+
+    #[test]
+    fn html_quoted_attribute_brace_and_apostrophe_still_emits_element() {
+        for source in [
+            "<div title=\"a { b'\" class=\"x\">it's }</div>\n",
+            "<div title='a { b' class=\"x\">it's a } b</div>\n",
+        ] {
+            let extraction = local_seed_extraction(source, CodeLanguage::Html, 100, 100);
+            assert!(
+                extraction
+                    .symbol_seeds
+                    .iter()
+                    .any(|seed| seed.symbol.as_deref() == Some("div")),
+                "HTML/Jinja element must be emitted for {source:?}: {:?}",
+                extraction.symbol_seeds
+            );
+        }
     }
 
     #[test]
