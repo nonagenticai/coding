@@ -22,6 +22,12 @@ use super::tasks::{TASK_EXTENSION, TASK_PROTOCOL_VERSION};
 use super::tools::Context;
 
 /// Protocol version assumed for a request carrying neither `_meta` nor the protocol header.
+///
+/// This transport's own resolution is already era-safe: an unsupported `_meta` or header version
+/// is refused with 400 rather than answered, and the guess below is legacy-era. It must stay
+/// strictly below the modern era boundary on `protocol::MODERN_PROTOCOL_VERSION`. Answering a
+/// legacy request with a modern-only revision is the defect the shared `initialize` fallback in
+/// `protocol` exists to prevent, and this transport's `initialize` branch shares that fallback.
 const LEGACY_PROTOCOL_VERSION: &str = "2025-03-26";
 const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const META_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";

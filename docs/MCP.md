@@ -108,8 +108,12 @@ The HTTP path never calls the stdio configuration path: it does not read `CODING
 - **Stateless** — no `Mcp-Session-Id` is issued or read (a client-supplied one is ignored).
   `initialize` is pure: its session is not stored, and every subsequent request repeats the
   protocol version and client capabilities in `params._meta`.
-- **Protocol versions** — `2026-07-28` is the latest served version; `initialize` echoes a
-  supported requested version, else the latest. `MCP-Protocol-Version` if present must be
+- **Protocol versions** — `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` and
+  `2026-07-28` are served, `2026-07-28` being the latest. `initialize` echoes a supported
+  requested version; a revision it does not serve — or none at all — is answered with the highest
+  served revision strictly below `2026-07-28`, never with the latest. That boundary is the
+  legacy/modern split: a client proposing an unknown revision is a legacy peer and rejects a
+  modern-only answer, so the fallback stays legacy-era. `MCP-Protocol-Version` if present must be
   supported (else 400 `-32600`); on `initialize` a present header must match
   `params.protocolVersion` (else 400). For a non-initialize request the version comes from
   `params._meta["io.modelcontextprotocol/protocolVersion"]`, else the header, else
@@ -444,7 +448,7 @@ gets a task handle immediately instead of holding a 45 s `tools/call` open and p
 ### Negotiation
 
 - `2026-07-28` is added to the served protocol versions (latest); `initialize` echoes a supported
-  requested version, else the latest.
+  requested version, else the highest served revision strictly below `2026-07-28`.
 - The extension is advertised as
   `capabilities.extensions["io.modelcontextprotocol/tasks"] = {}` only when `CODING_MCP_TASKS` is
   on **and** the client declared the extension in `initialize.params.capabilities.extensions`.
