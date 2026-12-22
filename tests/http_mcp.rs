@@ -390,6 +390,57 @@ async fn initialize_advertises_tools_and_tasks_only_when_negotiated() {
     );
 }
 
+// The deployed endpoint's shape: a client that sends no `MCP-Protocol-Version` header and proposes
+// a revision the server does not serve is a legacy peer. Answering it with the modern revision is
+// what makes such a client reject the handshake, so the fallback stays legacy-era here too. With
+// no header the header/param agreement check does not apply, so both cases reach the shared
+// `initialize` fallback.
+#[tokio::test]
+async fn initialize_fallback_is_legacy_era_without_a_protocol_header() {
+    let pool = test_pool().await;
+    let replica = spawn_replica(&pool, true).await;
+    let tenant = unique_tenant("init-fallback");
+
+    // Unrecognised revision.
+    let unknown = replica
+        .mcp(&tenant, &initialize_body(1, "1999-01-01", true))
+        .await;
+    assert_eq!(unknown.status().as_u16(), 200);
+    let unknown = body_json(unknown).await;
+    let result = assert_rpc_result(&unknown);
+    let answered = result["protocolVersion"]
+        .as_str()
+        .unwrap_or_else(|| panic!("protocolVersion missing: {unknown}"));
+    assert_eq!(answered, "2025-11-25");
+    assert_ne!(answered, TASK_VERSION);
+    assert!(answered < TASK_VERSION, "{answered}");
+    assert!(
+        result["capabilities"].get("extensions").is_none(),
+        "{unknown}"
+    );
+
+    // No `protocolVersion` at all: the same legacy peer.
+    let missing = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "initialize",
+        "params": {
+            "capabilities": {"extensions": {TASK_EXTENSION: {}}},
+            "clientInfo": {"name": "http-mcp-test", "version": "1"}
+        }
+    });
+    let absent = replica.mcp(&tenant, &missing).await;
+    assert_eq!(absent.status().as_u16(), 200);
+    let absent = body_json(absent).await;
+    let result = assert_rpc_result(&absent);
+    let answered = result["protocolVersion"]
+        .as_str()
+        .unwrap_or_else(|| panic!("protocolVersion missing: {absent}"));
+    assert_eq!(answered, "2025-11-25");
+    assert_ne!(answered, TASK_VERSION);
+    assert!(answered < TASK_VERSION, "{answered}");
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 2. tools/list
 // ─────────────────────────────────────────────────────────────────────────────

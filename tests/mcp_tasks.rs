@@ -303,6 +303,71 @@ async fn mcpt_1_older_protocol_has_no_task_capability() {
     let _ = std::fs::remove_file(&journal);
 }
 
+// A client that proposes a revision the server serves is answered with that same revision —
+// including a legacy-era one added after the tasks extension landed.
+#[tokio::test]
+async fn mcpt_1_legacy_revision_is_echoed_back() {
+    let (_mock, url) = spawn_mock().await;
+    let journal = temp_journal("mcpt1-legacy-echo");
+    let mut client = Harness::spawn_with_env(&url, &journal, None, None, TASKS_ENV);
+    let init = initialize(&mut client, "2025-11-25", true).await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+    // Flag on and the extension declared, but a legacy revision never advertises tasks.
+    assert!(init["result"]["capabilities"].get("extensions").is_none());
+    let _ = std::fs::remove_file(&journal);
+}
+
+// The fallback: a revision the server does not serve is a legacy peer, so it is answered with the
+// highest legacy-era revision — never with the modern one, which makes such a client reject the
+// handshake. The session it negotiates stays outside the tasks extension.
+#[tokio::test]
+async fn mcpt_1_unrecognised_version_negotiates_a_legacy_revision() {
+    let (_mock, url) = spawn_mock().await;
+    let journal = temp_journal("mcpt1-unknown-version");
+    let mut client = Harness::spawn_with_env(&url, &journal, None, None, TASKS_ENV);
+    let init = initialize(&mut client, "1999-01-01", true).await;
+    let answered = init["result"]["protocolVersion"]
+        .as_str()
+        .unwrap_or_else(|| panic!("protocolVersion missing: {init}"));
+    assert_eq!(answered, "2025-11-25");
+    assert_ne!(answered, TASK_PROTOCOL_VERSION);
+    assert!(answered < TASK_PROTOCOL_VERSION, "{answered}");
+    assert!(init["result"]["capabilities"].get("extensions").is_none());
+
+    // The negotiated session is not task-capable even though the client declared the extension.
+    let get = client
+        .request("tasks/get", json!({"taskId": JOB_SUBMIT}))
+        .await;
+    assert_missing_capability(&get);
+    let _ = std::fs::remove_file(&journal);
+}
+
+// No `protocolVersion` at all is the same legacy peer: it must not be answered with the modern
+// revision either.
+#[tokio::test]
+async fn mcpt_1_missing_version_negotiates_a_legacy_revision() {
+    let (_mock, url) = spawn_mock().await;
+    let journal = temp_journal("mcpt1-missing-version");
+    let mut client = Harness::spawn_with_env(&url, &journal, None, None, TASKS_ENV);
+    let init = client
+        .request(
+            "initialize",
+            json!({
+                "capabilities": {"extensions": {TASK_EXTENSION: {}}},
+                "clientInfo": {"name": "test", "version": "1"}
+            }),
+        )
+        .await;
+    client.notify("notifications/initialized", json!({})).await;
+    let answered = init["result"]["protocolVersion"]
+        .as_str()
+        .unwrap_or_else(|| panic!("protocolVersion missing: {init}"));
+    assert_eq!(answered, "2025-11-25");
+    assert_ne!(answered, TASK_PROTOCOL_VERSION);
+    assert!(answered < TASK_PROTOCOL_VERSION, "{answered}");
+    let _ = std::fs::remove_file(&journal);
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: three flag/negotiation gates in one matrix.
 async fn mcpt_1_task_rpc_error_gates() {

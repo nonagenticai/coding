@@ -22,9 +22,50 @@ use super::error::{AdapterError, ErrorClass};
 use super::tasks;
 use super::tools::{self, Context};
 
-pub(crate) const PROTOCOL_VERSIONS: [&str; 4] =
-    ["2024-11-05", "2025-03-26", "2025-06-18", "2026-07-28"];
-pub(crate) const LATEST_PROTOCOL_VERSION: &str = "2026-07-28";
+/// Every protocol revision this server serves, oldest first.
+pub(crate) const PROTOCOL_VERSIONS: [&str; 5] = [
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+    "2026-07-28",
+];
+
+/// The boundary between the two MCP protocol eras: `MODERN_PROTOCOL_VERSION` is the first
+/// revision of the modern surface — the revision that defines the SEP-2663 tasks extension — and
+/// every revision before it is legacy-era.
+///
+/// MCP version negotiation answers an `initialize` with a revision the client proposed. A client
+/// that proposes a revision this server does not serve, or proposes none at all, is therefore a
+/// legacy peer, and answering it with a modern-only revision makes that client reject the
+/// handshake outright. A server that serves only modern revisions must not answer a legacy
+/// `initialize` with a modern-only one, so anything that has to guess a revision for such a
+/// client guesses strictly below this boundary.
+pub(crate) const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// The newest revision this server serves. It is the same string as `MODERN_PROTOCOL_VERSION`
+/// because the modern era holds exactly one revision here; the two are named separately because
+/// they answer different questions — what is newest, and where the modern era starts.
+pub(crate) const LATEST_PROTOCOL_VERSION: &str = MODERN_PROTOCOL_VERSION;
+
+/// The revision answered when a client's `protocolVersion` is unrecognised or missing: the
+/// highest revision this server serves that is strictly below `MODERN_PROTOCOL_VERSION`.
+///
+/// Derived from `PROTOCOL_VERSIONS` rather than spelled out a second time, so serving a later
+/// legacy-era revision moves the answer with it instead of leaving a stale constant behind. The
+/// revisions are calendar dates in `YYYY-MM-DD` form and the array is oldest-first, so `<`
+/// compares them chronologically. The array always holds at least one legacy revision, so the
+/// `max()` cannot be empty; the unreachable fallback names the oldest revision rather than
+/// `LATEST_PROTOCOL_VERSION`, because guessing a modern revision is the defect this exists to
+/// prevent.
+fn legacy_fallback_version() -> &'static str {
+    PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .filter(|version| *version < MODERN_PROTOCOL_VERSION)
+        .max()
+        .unwrap_or(PROTOCOL_VERSIONS[0])
+}
 
 /// Negotiation state. The stdio adapter keeps one per connection (`initialize` sets it); the
 /// stateless HTTP transport builds a fresh one per request from `_meta`.
@@ -41,12 +82,16 @@ impl Session {
 }
 
 /// Negotiate `initialize`. Pure: the caller decides whether to keep the returned session.
+///
+/// A `protocolVersion` this server does not serve — or one that is absent — is answered with
+/// `legacy_fallback_version()`, never with a modern-only revision: see the era boundary on
+/// `MODERN_PROTOCOL_VERSION`.
 pub(crate) fn initialize_response(ctx: &Context, id: &Value, params: &Value) -> (Session, Value) {
     let version = params
         .get("protocolVersion")
         .and_then(Value::as_str)
         .filter(|version| PROTOCOL_VERSIONS.contains(version))
-        .unwrap_or(LATEST_PROTOCOL_VERSION);
+        .unwrap_or(legacy_fallback_version());
     let client_tasks = params
         .pointer("/capabilities/extensions")
         .and_then(Value::as_object)

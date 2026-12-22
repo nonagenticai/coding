@@ -146,6 +146,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- MCP `initialize` no longer answers a legacy protocol proposal with the modern revision. A client
+  proposing a revision the server does not serve — or proposing none — is a legacy peer, and
+  replying `2026-07-28` made it reject the handshake ("Server's protocol version is not
+  supported"); that is what a Claude Code session registered against
+  `https://api.nonagentic.ai/coding/mcp` hit after probing `server/discover`, getting `-32601` and
+  falling back to `initialize`. The fallback is now the highest served revision strictly below
+  `2026-07-28` rather than the latest, and `2025-11-25` is served. The tasks extension stays gated
+  to `2026-07-28`, so a legacy-negotiated session advertises no tasks capability.
 - The GitHub App's installation token could be attached to a URL whose real host was not
   github.com (`https://github.com:443@evil.example/…` passed the guard); it now parses the URL and
   requires https, the exact host, no userinfo and the default port.
