@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/svelte';
+import { cleanup, render, screen, within } from '@testing-library/svelte';
 import { afterEach, describe, expect, it } from 'vitest';
 import JobResult from '../../src/lib/jobs/JobResult.svelte';
 import {
@@ -542,15 +542,14 @@ describe('JobResult renders structured views for non-analysis shapes', () => {
 		expect(view?.summary.by_classification.unverified).toBe(1);
 		expect(view?.truncated).toBe(true);
 		render(JobResult, { result: CLOSURE_AUDIT_RESULT });
-		expect(screen.getByTestId('closure-result')).toBeTruthy();
-		expect(screen.getAllByTestId('closure-finding').length).toBe(1);
-		const body = document.body.textContent ?? '';
-		expect(body).toContain('Closure audit');
-		expect(body).toContain('closure.unchecked_dod');
-		expect(body).toContain('unverified');
-		expect(body).toContain('issue#42');
-		expect(body).toContain('rules v2');
-		expect(body).toContain('Closure audit incomplete');
+		const closure = within(screen.getByTestId('closure-result'));
+		expect(closure.getAllByTestId('closure-finding').length).toBe(1);
+		expect(closure.getByText('Closure audit')).toBeTruthy();
+		expect(closure.getByText('closure.unchecked_dod')).toBeTruthy();
+		expect(closure.getByText('unverified')).toBeTruthy();
+		expect(closure.getByText('issue#42')).toBeTruthy();
+		expect(closure.getByText('rules v2')).toBeTruthy();
+		expect(closure.getByText('Closure audit incomplete')).toBeTruthy();
 		expect(screen.queryByText(/No structured view matches/)).toBeNull();
 	});
 
@@ -585,11 +584,11 @@ describe('JobResult renders structured views for non-analysis shapes', () => {
 		};
 		expect(resultClosure(recheckResult)?.recheck?.counts.new).toBe(1);
 		render(JobResult, { result: recheckResult });
-		expect(screen.getByTestId('closure-recheck')).toBeTruthy();
-		expect(document.body.textContent ?? '').toContain('job-base');
-		expect(screen.getByTestId('closure-recheck-new')).toBeTruthy();
-		expect(screen.queryByTestId('closure-recheck-fixed')).toBeNull();
-		expect(screen.queryByTestId('closure-recheck-unchanged')).toBeNull();
+		const recheck = within(screen.getByTestId('closure-recheck'));
+		expect(recheck.getByText('job-base')).toBeTruthy();
+		expect(recheck.getByTestId('closure-recheck-new')).toBeTruthy();
+		expect(recheck.queryByTestId('closure-recheck-fixed')).toBeNull();
+		expect(recheck.queryByTestId('closure-recheck-unchanged')).toBeNull();
 	});
 
 	it('renders closure recheck new, fixed and unchanged finding lists', () => {
@@ -636,25 +635,87 @@ describe('JobResult renders structured views for non-analysis shapes', () => {
 			},
 		};
 		render(JobResult, { result: recheckResult });
-		expect(screen.getByTestId('closure-recheck-new')).toBeTruthy();
-		expect(screen.getByTestId('closure-recheck-fixed')).toBeTruthy();
+		const newSection = screen.getByTestId('closure-recheck-new');
+		const newView = within(newSection);
+		expect(newView.getByText('New findings (1)')).toBeTruthy();
+		expect(newView.getByText('New finding message')).toBeTruthy();
+		expect(newView.getByText('high').className).toContain('chip');
+		expect(newView.getByText('issue#99 · docs/NEW.md:12')).toBeTruthy();
+		expect(newSection.textContent ?? '').not.toContain('Fixed finding message');
+		expect(newSection.textContent ?? '').not.toContain('closure.unchanged_rule');
+
+		const fixedSection = screen.getByTestId('closure-recheck-fixed');
+		const fixedView = within(fixedSection);
+		expect(fixedView.getByText('Fixed findings (1)')).toBeTruthy();
+		expect(fixedView.getByText('Fixed finding message')).toBeTruthy();
+		expect(fixedView.getByText('low').className).toContain('chip');
+		expect(fixedView.getByText('issue#7 · docs/FIXED.md:34')).toBeTruthy();
+		expect(fixedSection.textContent ?? '').not.toContain('New finding message');
+		expect(fixedSection.textContent ?? '').not.toContain('closure.unchanged_rule');
+
 		const unchanged = screen.getByTestId('closure-recheck-unchanged');
 		expect(unchanged.tagName).toBe('DETAILS');
-		expect(unchanged.textContent ?? '').toContain('Unchanged findings (1)');
-		const body = document.body.textContent ?? '';
-		expect(body).toContain('New findings (1)');
-		expect(body).toContain('New finding message');
-		expect(body).toContain('closure.new_rule');
-		expect(body).toContain('issue#99');
-		expect(body).toContain('docs/NEW.md:12');
-		expect(body).toContain('Fixed findings (1)');
-		expect(body).toContain('Fixed finding message');
-		expect(body).toContain('closure.fixed_rule');
-		expect(body).toContain('issue#7');
-		expect(body).toContain('docs/FIXED.md:34');
-		expect(body).toContain('closure.unchanged_rule');
-		expect(body).toContain('issue#5');
-		expect(body).toContain('docs/SAME.md:56');
+		const unchangedView = within(unchanged);
+		expect(unchangedView.getByText('Unchanged findings (1)')).toBeTruthy();
+		expect(unchangedView.getByText('closure.unchanged_rule')).toBeTruthy();
+		expect(unchangedView.getByText('medium').className).toContain('chip');
+		expect(unchangedView.getByText('issue#5 · docs/SAME.md:56')).toBeTruthy();
+		expect(unchanged.textContent ?? '').not.toContain('New finding message');
+		expect(unchanged.textContent ?? '').not.toContain('Fixed finding message');
+	});
+
+	it('renders closure recheck fixed and unchanged lists when new findings are empty', () => {
+		const recheckResult = {
+			...CLOSURE_AUDIT_RESULT,
+			mode: 'recheck',
+			recheck: {
+				baseline_job_id: 'job-base',
+				baseline_findings: 2,
+				current_findings: 1,
+				counts: { new: 0, fixed: 1, unchanged: 1 },
+				new: [],
+				fixed: [
+					{
+						...CLOSURE_FINDING,
+						severity: 'low',
+						message: 'Fixed finding message',
+						rule_id: 'closure.fixed_rule',
+						closed_ref: 'issue#7',
+						path: 'docs/FIXED.md',
+						line: 34,
+					},
+				],
+				unchanged: [
+					{
+						fingerprint: 'e'.repeat(64),
+						rule_id: 'closure.unchanged_rule',
+						severity: 'medium',
+						closed_ref: 'issue#5',
+						path: 'docs/SAME.md',
+						line: 56,
+					},
+				],
+			},
+		};
+		render(JobResult, { result: recheckResult });
+		const recheck = within(screen.getByTestId('closure-recheck'));
+		expect(recheck.getByText('job-base')).toBeTruthy();
+		expect(recheck.queryByTestId('closure-recheck-new')).toBeNull();
+		expect(recheck.queryByText(/New findings/)).toBeNull();
+
+		const fixedView = within(recheck.getByTestId('closure-recheck-fixed'));
+		expect(fixedView.getByText('Fixed findings (1)')).toBeTruthy();
+		expect(fixedView.getByText('Fixed finding message')).toBeTruthy();
+		expect(fixedView.getByText('low').className).toContain('chip');
+		expect(fixedView.getByText('issue#7 · docs/FIXED.md:34')).toBeTruthy();
+
+		const unchanged = recheck.getByTestId('closure-recheck-unchanged');
+		expect(unchanged.tagName).toBe('DETAILS');
+		const unchangedView = within(unchanged);
+		expect(unchangedView.getByText('Unchanged findings (1)')).toBeTruthy();
+		expect(unchangedView.getByText('closure.unchanged_rule')).toBeTruthy();
+		expect(unchangedView.getByText('medium').className).toContain('chip');
+		expect(unchangedView.getByText('issue#5 · docs/SAME.md:56')).toBeTruthy();
 	});
 
 	it('renders hunt findings, summary, files scanned and recheck comparison', () => {
