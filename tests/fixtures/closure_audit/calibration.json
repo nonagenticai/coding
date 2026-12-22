@@ -1,0 +1,242 @@
+{
+  "schema": "coding.closure_audit_calibration/1",
+  "description": "Measured conveyor closure-audit precision and residual false-positive regression basis from issue #171. Future rule calibration is checked against these measured results.",
+  "snapshot": {
+    "job": "b411f430-eab3-454d-9f07-383bbb8fc2af",
+    "closed_issues": 1586,
+    "closed_pull_requests": 1600,
+    "open_issues": 100,
+    "truncated": true,
+    "truncated_sections": [
+      "comments",
+      "files"
+    ]
+  },
+  "audit_runs": {
+    "v2_job": "356fcea4-bb40-421f-a681-386ac4889147",
+    "v2_main": "79fceed790",
+    "v2_findings": {
+      "confirmed": 546,
+      "tracked_debt": 127,
+      "unverified": 2
+    },
+    "v2_verdicts_verified": 548,
+    "v2_verified_real_findings": 14,
+    "v2_verified_real_issues": 12,
+    "v2_rejected_verdicts": 534,
+    "v2_rejected_confirmed": 532,
+    "v3_job": "c2544f5a-bb7e-4396-965d-75574eb9cc9f",
+    "v3_main": "15557e2f084142c1792a33cbff46bd5fe872894c",
+    "v3_findings": {
+      "total": 459,
+      "confirmed": 379,
+      "tracked_debt": 78,
+      "unverified": 2
+    }
+  },
+  "precision": [
+    {
+      "rule": "closure.no_merged_pr",
+      "v2_confirmed": 80,
+      "v2_unverified": 0,
+      "verified_real": 0,
+      "v3_confirmed": 80,
+      "dominant_fp_class": "merged via cross-repo PRs, umbrella/rollup/tranche issues, superseded/duplicate units, content/record publication, pre-public v1 remaps"
+    },
+    {
+      "rule": "closure.unmerged_pr",
+      "v2_confirmed": 19,
+      "v2_unverified": 2,
+      "verified_real": 0,
+      "v3_confirmed": 19,
+      "dominant_fp_class": "superseded or cross-repo merged"
+    },
+    {
+      "rule": "closure.detached_deferral",
+      "v2_confirmed": 45,
+      "v2_unverified": 0,
+      "verified_real": 2,
+      "v3_confirmed": 45,
+      "dominant_fp_class": "delivered later / covered by subsequent work"
+    },
+    {
+      "rule": "closure.unchecked_dod",
+      "v2_confirmed": 173,
+      "v2_unverified": 0,
+      "verified_real": 12,
+      "v3_confirmed": 173,
+      "dominant_fp_class": "stale checkboxes where work is evidenced in PR body/comments/evidence tables"
+    },
+    {
+      "rule": "closure.unfilled_dod",
+      "v2_confirmed": 93,
+      "v2_unverified": 0,
+      "verified_real": 0,
+      "v3_confirmed": 3,
+      "dominant_fp_class": "evidence recorded in merged closing PR body (v3 cut residual to 3)"
+    },
+    {
+      "rule": "claim.missing_path",
+      "v2_confirmed": 136,
+      "v2_unverified": 0,
+      "verified_real": 0,
+      "v3_confirmed": 59,
+      "dominant_fp_class": "design-pack-live generated artefacts, DoD-mandated deletions, moved/renamed paths, cross-repo refs, relative fragments (v3 cut confirmed residual to 59)"
+    }
+  ],
+  "residual_fp_classes_v3": {
+    "claim.missing_path": [
+      "negative-existence promises (never writes / no ... exists / does not exist)",
+      "illustrative Gherkin Given/When paths"
+    ],
+    "closure.unchecked_dod": [
+      "stale checkbox where work is evidenced in PR body/comments/evidence tables"
+    ],
+    "closure.unfilled_dod": [
+      "evidence recorded in merged closing PR body"
+    ],
+    "closure.detached_deferral": [
+      "deferral delivered later / covered by subsequent work"
+    ]
+  },
+  "code_rules_zero_findings": [
+    "code.stub_in_claimed_path",
+    "gate.softened_gate"
+  ],
+  "cases": [
+    {
+      "issue": 1721,
+      "kind": "dropped_false_positive",
+      "rule": "claim.missing_path",
+      "paths": [
+        "docs/blog/role-map.md",
+        "docs/blog/taxonomy.json"
+      ],
+      "fp_class": "negative-existence promise (#1721 B09.3 'never writes either file' / 'no vocabulary file exists under conveyor')",
+      "body": "## Parts and acceptance criteria\n\n```gherkin\n  @verify=B09.3\n  Scenario: Labels come only from the pinned taxonomy and role map\n    Given the vocabulary snapshot loaded from content_ref\n    When an article names an invented topic, an unknown role id, four primary roles, or an unknown RQ stance\n    Then each is refused with a vocabulary rule id\n    And conveyor records the taxonomy and role-map digests and never writes either file\n  Verify: `cargo-guard.py test -p conveyor-blog --test vocabulary -- unknown_label_refused_and_digests_recorded` reports `vocab.unknown_topic`, `vocab.unknown_role`, `roles.too_many_primary`, `vocab.unknown_stance`; `contract-evidence.json` carries the sha256 of `docs/blog/taxonomy.json` and `docs/blog/role-map.md` at content_ref, and no vocabulary file exists under conveyor.\n```\n"
+    },
+    {
+      "issue": 2017,
+      "kind": "dropped_false_positive",
+      "rule": "claim.missing_path",
+      "paths": [
+        "scripts/does-not-exist.sh"
+      ],
+      "fp_class": "illustrative Gherkin Given-clause (#2017 SK1)",
+      "body": "## Parts and acceptance criteria\n\n```gherkin\n  @verify=SK1\n  Scenario: a drifted skill path fails the check\n    Given a skill body naming `scripts/does-not-exist.sh`\n    When `python3 scripts/check-skills.py --check` runs\n    Then it exits 1 and names the missing path\n    And it exits 0 on the real tree\n```\n"
+    },
+    {
+      "issue": 1215,
+      "kind": "kept_real_finding",
+      "rule": "closure.detached_deferral",
+      "paths": [],
+      "body": "## Definition of done\n\n| `@verify=P3.1` | **Deferred to the adoption record** (the kata's second PR, per the issue's \"Small\" row): after this change merges, measure the next 5 pack-touching PRs with the instrument and prediction recorded verbatim in the P1 comment; the owner records adopt/stop. The unit does not edit the instrument or adopt itself. | the 5-PR window and the adoption record |\n"
+    },
+    {
+      "issue": 1480,
+      "kind": "kept_real_finding",
+      "rule": "closure.detached_deferral",
+      "paths": [],
+      "body": "## Open questions\n\n| 1 | Must `merge_sha` equal the PR's merge commit, or only be an ancestor of `main`? | delivery | an ancestor of `main` (scenario CR.2); PR-merge-commit equality is deferred |\n"
+    },
+    {
+      "issue": 11,
+      "kind": "kept_real_finding",
+      "rule": "closure.unchecked_dod",
+      "paths": [],
+      "body": "## Definition of done\n\n- [ ] P1.1–P1.3, P2.1, P3.1, P4.1 pass or are recorded with the live evidence at one sha.\n"
+    },
+    {
+      "issue": 18,
+      "kind": "kept_real_finding",
+      "rule": "closure.unchecked_dod",
+      "paths": [],
+      "body": "## Definition of done\n\n- [ ] Every contradiction row is resolved in a doc or explicitly deferred with a reason and an owner.\n"
+    },
+    {
+      "issue": 20,
+      "kind": "kept_real_finding",
+      "rule": "closure.unchecked_dod",
+      "paths": [],
+      "body": "## Definition of done\n\n- [ ] P1–P3 scenarios pass at the PR head; `Evidence at completion` filled.\n"
+    },
+    {
+      "issue": 572,
+      "kind": "kept_real_finding",
+      "rule": "closure.unchecked_dod",
+      "paths": [],
+      "body": "## Definition of done\n\n- [ ] Every scenario passes at the PR head; `Evidence at completion` has a row per scenario.\n"
+    },
+    {
+      "issue": 916,
+      "kind": "kept_real_finding",
+      "rule": "closure.unchecked_dod",
+      "paths": [],
+      "body": "## Definition of done\n\n- [ ] The retainer is named with a snapshot diff, the fix lands, and the idle control and the five-minute soak both pass.\n"
+    },
+    {
+      "issue": 921,
+      "kind": "kept_real_finding",
+      "rule": "closure.unchecked_dod",
+      "paths": [],
+      "body": "## Definition of done\n\n- [ ] Every scenario passes; the evidence table has one row per scenario.\n"
+    },
+    {
+      "issue": 972,
+      "kind": "kept_real_finding",
+      "rule": "closure.unchecked_dod",
+      "paths": [],
+      "body": "## Definition of done\n\n- [ ] P1 and P2 merged with tests; `preflight` and the PR's `ci-public` green at the head.\n"
+    },
+    {
+      "issue": 1213,
+      "kind": "kept_real_finding",
+      "rule": "closure.unchecked_dod",
+      "paths": [],
+      "body": "## Definition of done\n\n- [ ] Every scenario passes at the PR head — P4.1 is the deployment-gated live audit, recorded after deploy; the table has one row per scenario.\n"
+    },
+    {
+      "issue": 1594,
+      "kind": "kept_real_finding",
+      "rule": "closure.unchecked_dod",
+      "paths": [],
+      "body": "## Definition of done\n\n- [ ] The design-pack publish workflow republishes the page on merge; the published URL is checked after the run.\n"
+    },
+    {
+      "issue": 2505,
+      "kind": "kept_real_finding",
+      "rule": "closure.unchecked_dod",
+      "paths": [],
+      "body": "## Definition of done\n\n- [ ] Every scenario green at the PR head; the table above carries the command, result and SHA.\n"
+    }
+  ],
+  "verified_real_findings": {
+    "total": 14,
+    "issues": 12,
+    "by_rule": {
+      "closure.detached_deferral": {
+        "count": 2,
+        "issues": [
+          1215,
+          1480
+        ]
+      },
+      "closure.unchecked_dod": {
+        "count": 12,
+        "issues": [
+          11,
+          18,
+          20,
+          572,
+          916,
+          921,
+          972,
+          1213,
+          1594,
+          2505
+        ]
+      }
+    },
+    "case_note": "Each verified issue has a representative regression case below; the unchecked_dod count of 12 spans 10 issues (two issues carried two real findings)."
+  }
+}
