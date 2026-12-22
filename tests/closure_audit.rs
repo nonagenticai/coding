@@ -1043,6 +1043,7 @@ fn deferred_phrases_are_explicit_and_promised_paths_are_dod_scoped() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn comment_and_body_truncation_makes_text_dependent_findings_unverified() {
     for section in ["comments", "bodies"] {
         let snapshot = ClosureSnapshot {
