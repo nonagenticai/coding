@@ -1193,7 +1193,8 @@ async fn protocol_versions_and_metadata_are_validated() {
         )
         .await;
     assert_eq!(response.status().as_u16(), 400);
-    let error = assert_rpc_error(&body_json(response).await, -32_022);
+    let body = body_json(response).await;
+    let error = assert_rpc_error(&body, -32_022);
     assert_eq!(error["data"]["requested"], json!("1999-01-01"));
     assert!(
         error["data"]["supported"]
