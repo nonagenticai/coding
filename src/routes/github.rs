@@ -17,8 +17,8 @@ use crate::tenant::{TenantHeader, TenantId};
 
 /// Run one typed GitHub operation (`issues`, `branches`, `commits`, `pulls`, `actions`,
 /// `workflows`). The body is the closed [`GithubRequest`] contract; unknown fields, unknown ops
-/// and out-of-bound values are 400 `invalid_request`. Allowlist refusals, public-repository
-/// writes and default-branch writes are 403 `github_permission_denied` before any GitHub call.
+/// and out-of-bound values are 400 `invalid_request`. Allowlist refusals and default-branch
+/// writes are 403 `github_permission_denied` before any GitHub call.
 ///
 /// # Errors
 ///
@@ -35,7 +35,7 @@ use crate::tenant::{TenantHeader, TenantId};
         (status = 200, description = "GitHub state returned by the operation", body = serde_json::Value),
         (status = 400, description = "Invalid request, unknown op or out-of-bound input"),
         (status = 401, description = "Missing or invalid tenant"),
-        (status = 403, description = "Allowlist, public-repository, default-branch or GitHub permission refusal"),
+        (status = 403, description = "Allowlist, default-branch or GitHub permission refusal"),
         (status = 404, description = "GitHub object not found"),
         (status = 413, description = "Action log over the response cap"),
         (status = 429, description = "GitHub rate limit; retry later"),

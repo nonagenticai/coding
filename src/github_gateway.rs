@@ -2,8 +2,9 @@
 //!
 //! One closed `op` enum selects an operation over the GitHub REST API. The caller never supplies
 //! a URL, a token or a host: this module builds the path, validates the bounded inputs, checks the
-//! allowlist before any GitHub call, refuses public-repository writes and default-branch writes,
-//! and authenticates every request with the GitHub App's installation token. The token lives only
+//! allowlist before any GitHub call, refuses default-branch writes, and authenticates every
+//! request with the GitHub App's installation token. Public and private repositories are both
+//! writable once their owner/repo is on the output allowlist. The token lives only
 //! in this server process and is never handed to a sandbox.
 //!
 //! Authorities:
@@ -1039,13 +1040,14 @@ pub fn is_protected_branch(branch: &str, default_branch: Option<&str>) -> bool {
 /// Execute one gateway request against GitHub using the App installation token.
 ///
 /// Validation and allowlist checks run before the token is minted or any GitHub request is sent.
-/// Write operations fetch the repository metadata first and refuse a public repository (or an
-/// unknown visibility) and a protected default-branch target before any mutation.
+/// Write operations fetch the repository metadata first and refuse a protected default-branch
+/// target before any mutation. Repository visibility is not a write control: the allowlist and
+/// the GitHub credential are the access boundary.
 ///
 /// # Errors
 ///
 /// `AppError::BadRequest` for an invalid request, `AppError::Coded` 403
-/// `github_permission_denied` for an allowlist/public-repository/default-branch refusal or a
+/// `github_permission_denied` for an allowlist/default-branch refusal or a
 /// GitHub 401/403, 404 `github_not_found`, `503 github_not_configured` without the App, and
 /// `github_api_error` for other upstream failures (retryable on 5xx, 429 and transport errors).
 #[allow(clippy::too_many_lines)] // reason: one linear request pipeline plus the closed op dispatch.
@@ -1104,7 +1106,6 @@ pub async fn execute(
     let repo_meta = if req.op.is_write() {
         let path = format!("/repos/{}", req.repo);
         let meta = api.expect_ok(Method::GET, &path, None).await?;
-        ensure_writable_visibility(&meta, &req.repo)?;
         Some(meta)
     } else {
         None
@@ -1597,23 +1598,6 @@ fn unexpected_op(op: GithubOp) -> AppError {
         "{} was routed to the wrong operation group",
         op.as_str()
     ))
-}
-
-fn ensure_writable_visibility(meta: &Value, repo: &str) -> Result<(), AppError> {
-    match meta.get("private") {
-        Some(Value::Bool(true)) => Ok(()),
-        Some(Value::Bool(false)) => Err(permission_denied(format!(
-            "{repo} is a public repository; a public repository is never a conveyor write target"
-        ))),
-        _ => Err(AppError::coded(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "github_api_error",
-            format!(
-                "could not establish the visibility of {repo}; refusing to write without a \
-                 confirmed private repository"
-            ),
-        )),
-    }
 }
 
 fn default_branch_name(meta: &Value) -> Result<&str, AppError> {
@@ -3878,26 +3862,6 @@ mod tests {
         assert_eq!(missing_required["missing_required"], json!(["audit"]));
     }
 
-    #[test]
-    fn writable_visibility_refuses_public_and_unknown() {
-        let public =
-            ensure_writable_visibility(&json!({"private": false}), "o/r").expect_err("public repo");
-        assert_coded(
-            public,
-            StatusCode::FORBIDDEN,
-            "github_permission_denied",
-            false,
-        );
-        let unknown = ensure_writable_visibility(&json!({}), "o/r").expect_err("unknown");
-        assert_coded(
-            unknown,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "github_api_error",
-            false,
-        );
-        assert!(ensure_writable_visibility(&json!({"private": true}), "o/r").is_ok());
-    }
-
     #[derive(Clone)]
     struct StubState {
         private: bool,
@@ -3918,6 +3882,10 @@ mod tests {
     }
 
     async fn stub_issue() -> Json<Value> {
+        Json(json!({"number": 1, "title": "hello", "state": "open"}))
+    }
+
+    async fn stub_issue_create() -> Json<Value> {
         Json(json!({"number": 1, "title": "hello", "state": "open"}))
     }
 
@@ -3957,6 +3925,7 @@ mod tests {
             .route("/repos/{owner}/{repo}", get(stub_repo))
             .route("/orgs/{owner}/repos", get(stub_org_repos))
             .route("/repos/{owner}/{repo}/issues/{number}", get(stub_issue))
+            .route("/repos/{owner}/{repo}/issues", post(stub_issue_create))
             .route(
                 "/repos/{owner}/{repo}/pulls/{number}/files",
                 get(stub_pull_files),
@@ -4034,7 +4003,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_repo_write_is_refused_before_any_mutation() {
+    async fn allowlisted_public_repo_write_is_allowed() {
         let (base, unexpected, _) = stub_server(false).await;
         let app = test_app(&base);
         let (source, output, admin) = lists_for("fixture/gateway");
@@ -4048,21 +4017,16 @@ mod tests {
             "repo": "fixture/gateway",
             "title": "hello"
         }));
-        let error = execute(Some(&app), &lists, &req)
+        let value = execute(Some(&app), &lists, &req)
             .await
-            .expect_err("public repo writes are refused");
-        assert_coded(
-            error,
-            StatusCode::FORBIDDEN,
-            "github_permission_denied",
-            false,
-        );
+            .expect("allowlisted public repo write reaches GitHub");
+        assert_eq!(value["number"], 1);
         assert_eq!(unexpected.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
     async fn default_branch_write_is_refused_before_any_mutation() {
-        let (base, unexpected, _) = stub_server(true).await;
+        let (base, unexpected, _) = stub_server(false).await;
         let app = test_app(&base);
         let (source, output, admin) = lists_for("fixture/gateway");
         let lists = GithubAllowlists {
