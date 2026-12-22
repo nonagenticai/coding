@@ -3290,6 +3290,123 @@ const HTML_COMPONENT_TAGS: &[&str] = &[
 ];
 /// Wrapper tags that are never emitted as units themselves.
 const HTML_WRAPPER_TAGS: &[&str] = &["html", "head", "body"];
+/// Svelte directives (bindings, events, class/style directives, actions, transitions).
+const SVELTE_DIRECTIVE_PREFIXES: &[&str] = &[
+    "on:",
+    "bind:",
+    "class:",
+    "style:",
+    "use:",
+    "transition:",
+    "in:",
+    "out:",
+    "animate:",
+];
+
+/// Whether a Svelte element is genuinely dynamic: its start tag carries a directive, an event
+/// handler, a shorthand `{...}` attribute or an attribute expression (`name={...}`), or its
+/// content holds a Svelte block/control construct (`{#if}`, `{:else}`, `{@render}`, ...) or a
+/// nested child element. Static bare markup — including `class="..."` labels and plain text
+/// interpolation — is not dynamic.
+fn svelte_element_is_dynamic(open_tag: &str, content: &str) -> bool {
+    svelte_open_tag_is_dynamic(open_tag) || svelte_content_is_dynamic(content)
+}
+
+fn svelte_open_tag_is_dynamic(open_tag: &str) -> bool {
+    let bytes = open_tag.as_bytes();
+    let mut index = 1usize;
+    while index < bytes.len() && !bytes[index].is_ascii_whitespace() && bytes[index] != b'>' {
+        index += 1;
+    }
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index].is_ascii_whitespace() || bytes[index] == b'/') {
+            index += 1;
+        }
+        if bytes.get(index).is_none_or(|byte| *byte == b'>') {
+            break;
+        }
+        if bytes[index] == b'{' {
+            return true;
+        }
+        let name_start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b'=' | b'>' | b'/' | b'"' | b'\'')
+        {
+            index += 1;
+        }
+        let name = open_tag[name_start..index].to_ascii_lowercase();
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        let mut dynamic_value = false;
+        if bytes.get(index) == Some(&b'=') {
+            index += 1;
+            while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            match bytes.get(index).copied() {
+                Some(b'{') => {
+                    dynamic_value = true;
+                    index = skip_brace_bytes(bytes, index);
+                }
+                Some(quote @ (b'"' | b'\'')) => {
+                    let value_start = index + 1;
+                    index = skip_quoted_bytes(bytes, index, quote);
+                    let value_end = index.saturating_sub(1).max(value_start);
+                    dynamic_value = open_tag
+                        .get(value_start..value_end)
+                        .is_some_and(|value| value.trim_start().starts_with('{'));
+                }
+                Some(_) => {
+                    while index < bytes.len()
+                        && !bytes[index].is_ascii_whitespace()
+                        && bytes[index] != b'>'
+                    {
+                        index += 1;
+                    }
+                }
+                None => {}
+            }
+            if dynamic_value {
+                return true;
+            }
+        }
+        if SVELTE_DIRECTIVE_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn svelte_content_is_dynamic(content: &str) -> bool {
+    let bytes = content.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' => {
+                if matches!(
+                    bytes.get(index + 1).copied(),
+                    Some(b'#' | b':' | b'/' | b'@')
+                ) {
+                    return true;
+                }
+                index = skip_brace_bytes(bytes, index);
+            }
+            b'<' => {
+                if bytes.get(index + 1).is_some_and(u8::is_ascii_alphabetic) {
+                    return true;
+                }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    false
+}
 
 fn html_marked_attributes(tag: &[u8]) -> bool {
     let text = String::from_utf8_lossy(tag).to_ascii_lowercase();
@@ -3315,7 +3432,9 @@ fn extract_html_seeds(text: &str, out: &mut LocalExtraction) {
 
 /// Svelte components: `<script>` and `<style>` block contents are emitted as units tokenized
 /// as TypeScript and CSS respectively, and the remaining markup is scanned by the HTML element
-/// extractor with Svelte `{...}` expressions skipped (instead of Jinja tags).
+/// extractor with Svelte `{...}` expressions skipped (instead of Jinja tags). Single-line
+/// elements whose markup is static (no dynamic attribute/directive/event, block construct or
+/// nested child) are dropped so one-line tag noise is not an actionable unit.
 fn extract_svelte_seeds(text: &str, out: &mut LocalExtraction) {
     let bytes = text.as_bytes();
     let lines = LineIndex::new(text);
@@ -3631,6 +3750,9 @@ fn extract_html_elements(
                     open.start_byte,
                     tag_end,
                     line_range_for(text, open.open_end, index, lines),
+                    dialect,
+                    open.open_end,
+                    index,
                 )
             {
                 candidates.push(candidate);
@@ -3661,6 +3783,9 @@ fn extract_html_elements(
                     index,
                     close_end,
                     line_range_for(text, tag_end, close_start, lines),
+                    dialect,
+                    tag_end,
+                    close_start,
                 ) {
                     candidates.push(candidate);
                 }
@@ -3751,6 +3876,9 @@ fn html_candidate(
     start_byte: usize,
     end_byte: usize,
     body: Option<(u32, u32)>,
+    dialect: HtmlDialect,
+    content_start: usize,
+    content_end: usize,
 ) -> Option<HtmlElementSeed> {
     let end_line = lines.line_at(end_byte.saturating_sub(1));
     let span_lines = end_line.saturating_sub(start_line) + 1;
@@ -3762,11 +3890,19 @@ fn html_candidate(
     {
         return None;
     }
+    if dialect == HtmlDialect::Svelte
+        && span_lines == 1
+        && !svelte_element_is_dynamic(
+            &text[start_byte..content_start],
+            &text[content_start..content_end],
+        )
+    {
+        return None;
+    }
     let body = body.and_then(|(body_start, body_end)| {
         let body_lines = body_end.saturating_sub(body_start) + 1;
         (body_lines <= MAX_HTML_UNIT_LINES).then_some((body_start, body_end))
     });
-    let _ = text;
     Some(HtmlElementSeed {
         tag: tag.to_owned(),
         marker,
@@ -6759,6 +6895,100 @@ mod tests {
                 .unwrap_or_else(|| panic!("no exact Svelte {symbol} cluster: {report:?}"));
             assert_eq!(cluster.locations.len(), 2);
         }
+    }
+
+    #[test]
+    fn svelte_static_single_line_tag_markup_is_not_emitted() {
+        let source = "<div class=\"page\">\n  <p class=\"muted\">{t('common.loading')}</p>\n  <span class=\"muted\">—</span>\n  <td class=\"r\">{fmt(cases)}</td>\n  <button class=\"btn\" type=\"button\">Save</button>\n</div>\n";
+        let extraction = local_seed_extraction(source, CodeLanguage::Svelte, 100, 100);
+        let symbols: Vec<Option<&str>> = extraction
+            .symbol_seeds
+            .iter()
+            .map(|seed| seed.symbol.as_deref())
+            .collect();
+        for tag in ["p", "span", "td", "button"] {
+            assert!(
+                !symbols.contains(&Some(tag)),
+                "static single-line <{tag}> must not be emitted: {symbols:?}"
+            );
+        }
+        assert!(
+            symbols.contains(&Some("div")),
+            "multi-line container stays an element unit: {symbols:?}"
+        );
+    }
+
+    #[test]
+    fn svelte_elements_with_bindings_and_directives_are_emitted() {
+        let source = "<div class=\"page\">\n  <textarea rows=\"1\" bind:value={text}></textarea>\n  <button class=\"btn\" onclick={save}>Save</button>\n  <span class:active={on}>State</span>\n  <div data-id={id}>Row</div>\n  <button on:click={legacy}>Legacy</button>\n  <div>{@render children()}</div>\n</div>\n";
+        let extraction = local_seed_extraction(source, CodeLanguage::Svelte, 100, 100);
+        let seeds: Vec<(Option<&str>, u32, u32)> = extraction
+            .symbol_seeds
+            .iter()
+            .map(|seed| (seed.symbol.as_deref(), seed.start_line, seed.end_line))
+            .collect();
+        for (tag, line) in [
+            ("textarea", 2),
+            ("button", 3),
+            ("span", 4),
+            ("div", 5),
+            ("button", 6),
+            ("div", 7),
+        ] {
+            assert!(
+                seeds.iter().any(|&(symbol, start, end)| symbol == Some(tag)
+                    && start == line
+                    && end == line),
+                "dynamic <{tag}> on line {line} must be emitted: {seeds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn svelte_script_and_style_blocks_survive_the_static_markup_filter() {
+        let source = "<script lang=\"ts\">\n  const total = items.length;\n</script>\n<style>\n  .card { color: red; }\n</style>\n<div class=\"page\">\n  <span class=\"muted\">—</span>\n</div>\n";
+        let extraction = local_seed_extraction(source, CodeLanguage::Svelte, 100, 100);
+        for block in ["script", "style"] {
+            assert!(
+                extraction
+                    .symbol_seeds
+                    .iter()
+                    .any(|seed| seed.symbol.as_deref() == Some(block)
+                        && seed.token_language.is_some()),
+                "symbol {block} block must be emitted: {:?}",
+                extraction.symbol_seeds
+            );
+            assert!(
+                extraction
+                    .block_seeds
+                    .iter()
+                    .any(|seed| seed.symbol.as_deref() == Some(block)),
+                "block {block} block must be emitted: {:?}",
+                extraction.block_seeds
+            );
+        }
+        assert!(
+            extraction
+                .symbol_seeds
+                .iter()
+                .all(|seed| seed.symbol.as_deref() != Some("span")),
+            "static span still filtered: {:?}",
+            extraction.symbol_seeds
+        );
+    }
+
+    #[test]
+    fn html_static_single_line_marked_markup_is_still_emitted() {
+        let source = "<div class=\"page\">\n  <span class=\"muted\">—</span>\n</div>\n";
+        let extraction = local_seed_extraction(source, CodeLanguage::Html, 100, 100);
+        assert!(
+            extraction
+                .symbol_seeds
+                .iter()
+                .any(|seed| seed.symbol.as_deref() == Some("span")),
+            "HTML/Jinja extraction is unchanged: {:?}",
+            extraction.symbol_seeds
+        );
     }
 
     #[test]
