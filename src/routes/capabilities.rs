@@ -738,8 +738,8 @@ const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
     AnalyzeFamilyCapability {
         name: "duplication",
         description: "Deterministic exact, normalized and near duplicate code clusters across \
-                      functions, methods, files, HTML/Jinja element/template regions and CSS \
-                      rule blocks.",
+                      functions, methods, files, HTML/Jinja element/template regions, CSS \
+                      rule blocks, Svelte script/style/markup units and SQL statements.",
         result_key: "duplication",
         supported_ecosystems: DUPLICATION_ECOSYSTEMS,
         thresholds: DUPLICATION_THRESHOLDS,

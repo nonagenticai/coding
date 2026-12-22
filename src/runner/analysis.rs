@@ -197,13 +197,13 @@ impl AnalyzeEcosystem {
             (Self::Html | Self::Css, AnalyzeFamily::Structure | AnalyzeFamily::Complexity) => {
                 format!(
                     "no tree-sitter outline/complexity for {} trees; only duplication supports them \
-                 (HTML element/Jinja region and CSS rule-block units)",
+                 (HTML element/Jinja region, CSS rule-block, Svelte script/style/markup and SQL statement units)",
                     self.display()
                 )
             }
             (Self::Shell | Self::Unknown, AnalyzeFamily::Duplication) => format!(
                 "no source parser for {} trees; duplication supports Rust, Python, JavaScript, \
-                 TypeScript, Go, C/C++, Java, C#, HTML/Jinja and CSS",
+                 TypeScript, Go, C/C++, Java, C#, HTML/Jinja, CSS, Svelte and SQL",
                 self.display()
             ),
             _ => format!(
@@ -5291,11 +5291,21 @@ mod tests {
             ".card {\n  color: red;\n  padding: 8px;\n  margin: 4px;\n}\n",
         )
         .expect("css");
+        std::fs::write(
+            dir.join("App.svelte"),
+            "<script>\n  const total = items.length;\n</script>\n<section class=\"card\">\n  <p>{total}</p>\n</section>\n",
+        )
+        .expect("svelte");
+        std::fs::write(
+            dir.join("schema.sql"),
+            "SELECT id, email FROM users WHERE active = 1;\n",
+        )
+        .expect("sql");
         std::fs::write(dir.join("notes.txt"), "not code\n").expect("txt");
         let report = run_duplication(&dir, &AnalyzeSpec::default())
             .duplication
             .expect("report");
-        assert_eq!(report.files, 3, "{report:?}");
+        assert_eq!(report.files, 5, "{report:?}");
         assert_eq!(report.coverage.files_skipped.unsupported_language, 1);
         let extensions: Vec<&str> = report
             .coverage
@@ -5309,7 +5319,10 @@ mod tests {
                 .coverage
                 .unsupported_extensions
                 .iter()
-                .any(|entry| matches!(entry.extension.as_str(), "html" | "jinja" | "css")),
+                .any(|entry| matches!(
+                    entry.extension.as_str(),
+                    "html" | "jinja" | "css" | "svelte" | "sql"
+                )),
             "{report:?}"
         );
         assert!(report.coverage.partition_valid());

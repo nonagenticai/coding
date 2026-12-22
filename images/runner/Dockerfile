@@ -26,7 +26,7 @@
 # RUST_TOOLCHAIN must equal rust-toolchain.toml and the control-plane Dockerfile.
 ARG RUST_TOOLCHAIN=1.100.0
 # Pinned language toolchains for the js, go, c, java and csharp profiles.
-ARG NODE_VERSION=22.12.0
+ARG NODE_VERSION=26.15.1
 ARG PNPM_VERSION=9.15.3
 ARG ESLINT_VERSION=9.39.5
 ARG PRETTIER_VERSION=3.10.3
@@ -48,12 +48,11 @@ ARG RUST_TOOLCHAIN
 ARG CARGO_LLVM_COV_VERSION
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # build-essential/ca-certificates/cmake/perl/pkg-config: linking the control plane's deps
-# (aws-lc-sys). git: `[patch.crates-io]` in Cargo.toml pins sqlx-sqlite to a git rev, so the
-# build fetches one repository.
+# (aws-lc-sys).
 # hadolint ignore=DL3008
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates cmake curl git perl pkg-config \
+        build-essential ca-certificates cmake curl perl pkg-config \
     && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
