@@ -6795,7 +6795,7 @@ mod tests {
 
     #[test]
     fn sql_dollar_quoted_bodies_stay_one_statement() {
-        let source = "-- create function\nDO $$\nBEGIN\n  PERFORM 1;\n  PERFORM 2;\nEND $$;\n/* second */\n$body$CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $body$ SELECT 1 $body$;\n";
+        let source = "-- create function\nDO $$\nBEGIN\n  PERFORM 1;\n  PERFORM 2;\nEND $$;\n/* second */\nCREATE FUNCTION f() RETURNS int LANGUAGE sql AS $body$SELECT 1$body$;\n";
         let extraction = local_seed_extraction(source, CodeLanguage::Sql, 100, 100);
         assert_eq!(
             extraction.symbol_seeds.len(),
@@ -6819,7 +6819,7 @@ mod tests {
             vec![
                 Some("DO $$".to_string()),
                 Some(
-                    "$body$CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $body$ SELECT 1 $body$"
+                    "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $body$SELECT 1$body$"
                         .to_string()
                 ),
             ]
