@@ -34,7 +34,7 @@ pub const CLOSURE_SNAPSHOT_SCHEMA: &str = "coding.closures/1";
 /// Schema identifier of a `closure_audit` snapshot job's result, which an audit can reference.
 pub const CLOSURE_SNAPSHOT_EXPORT_SCHEMA: &str = "coding.closures.export/1";
 /// Stable rule-set version, included in every result so a rule change is visible.
-pub const RULE_SET: &str = "v4";
+pub const RULE_SET: &str = "v5";
 /// Largest snapshot accepted. The snapshot is bounded facts, not full diffs; 64 MiB holds a
 /// full conveyor history (1.5k issues and 1.5k pull bodies averaging ~12k chars).
 pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
@@ -93,7 +93,8 @@ pub struct ClosureSnapshot {
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
     /// Sections cut by a capture cap (`issues`, `pulls`, `open_issues`, `comments`, `files`,
-    /// `links`). An empty list with `truncated=true` is treated conservatively as all sections.
+    /// `links`, `bodies`). An empty list with `truncated=true` is treated conservatively as all
+    /// sections.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub truncated_sections: Vec<String>,
 }
@@ -675,14 +676,9 @@ pub fn scan_tree_with(
 
         let issue_text = joined_text(issue);
         let tracker = referenced_open_issue(&issue_text, &open);
-        let tracker_class = if tracker.is_some() {
-            "tracked_debt"
-        } else if open_truncated {
-            "unverified"
-        } else {
-            "confirmed"
-        };
-        // Text-dependent findings also lose confirmation when comment or body capture was cut.
+        // Text-dependent findings (including `claim.missing_path`, whose promised paths come
+        // from `issue.body`) lose confirmation when comment or body capture was cut. An open
+        // tracker still wins as `tracked_debt`.
         let text_class = if tracker.is_some() {
             "tracked_debt"
         } else if open_truncated || text_truncated {
@@ -766,7 +762,7 @@ pub fn scan_tree_with(
             let classification = if tree_incomplete {
                 "unverified"
             } else {
-                tracker_class
+                text_class
             };
             findings.push(make_finding(
                 "claim.missing_path",
@@ -1373,19 +1369,58 @@ static ILLUSTRATIVE_GHERKIN: LazyLock<Regex> = LazyLock::new(|| {
         .expect("illustrative Gherkin regex compiles")
 });
 
-/// Promised paths from the Definition of Done lines, excluding a path named only on lines
-/// that promise deleting, retiring or never writing it, and paths named in illustrative
+/// Split a Definition of Done line into clauses on top-level `;` and sentence-ending `. `
+/// outside backticked spans. Suppression applies to the clause naming a path, not every path
+/// on the line.
+fn line_clauses(line: &str) -> Vec<&str> {
+    let mut clauses = Vec::new();
+    let bytes = line.as_bytes();
+    let mut start = 0usize;
+    let mut in_backticks = false;
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        match byte {
+            b'`' => in_backticks = !in_backticks,
+            b';' if !in_backticks => {
+                if index > start {
+                    clauses.push(&line[start..index]);
+                }
+                start = index + 1;
+            }
+            b'.' if !in_backticks
+                && (index + 1 == bytes.len() || bytes[index + 1].is_ascii_whitespace()) =>
+            {
+                if index + 1 > start {
+                    clauses.push(&line[start..=index]);
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < line.len() {
+        clauses.push(&line[start..]);
+    }
+    if clauses.is_empty() {
+        clauses.push(line);
+    }
+    clauses
+}
+
+/// Promised paths from the Definition of Done lines, excluding a path named only in a clause
+/// that promises deleting, retiring or never writing it, and paths named in illustrative
 /// Gherkin `Given`/`When` clauses.
 fn dod_promised_paths(lines: &[(u32, String)]) -> BTreeSet<String> {
     let mut seen: BTreeMap<String, bool> = BTreeMap::new();
     for (_, line) in lines {
-        if ILLUSTRATIVE_GHERKIN.is_match(line) {
-            continue;
-        }
-        let absent_promise =
-            REMOVAL_PROMISE.is_match(line) || NEGATIVE_EXISTENCE_PROMISE.is_match(line);
-        for path in promised_paths(line) {
-            *seen.entry(path).or_default() |= !absent_promise;
+        for clause in line_clauses(line) {
+            if ILLUSTRATIVE_GHERKIN.is_match(clause) {
+                continue;
+            }
+            let absent_promise =
+                REMOVAL_PROMISE.is_match(clause) || NEGATIVE_EXISTENCE_PROMISE.is_match(clause);
+            for path in promised_paths(clause) {
+                *seen.entry(path).or_default() |= !absent_promise;
+            }
         }
     }
     seen.into_iter()
@@ -2215,6 +2250,18 @@ mod tests {
             );
         }
         assert!(missing.contains(&"docs/absent/real.md"), "{missing:?}");
+    }
+
+    #[test]
+    fn negative_existence_and_illustrative_suppression_is_clause_scoped() {
+        let body = "## Definition of Done\n\
+                    - [ ] writes `src/committed.rs`; never writes `docs/never-written.json`\n\
+                    - [ ] Given a skill body naming `scripts/does-not-exist.sh`; Then the checker writes `docs/check-report.json`\n";
+        let paths = dod_promised_paths(&dod_lines(body));
+        assert!(paths.contains("src/committed.rs"), "{paths:?}");
+        assert!(paths.contains("docs/check-report.json"), "{paths:?}");
+        assert!(!paths.contains("docs/never-written.json"), "{paths:?}");
+        assert!(!paths.contains("scripts/does-not-exist.sh"), "{paths:?}");
     }
 
     #[test]
