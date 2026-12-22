@@ -587,6 +587,74 @@ describe('JobResult renders structured views for non-analysis shapes', () => {
 		render(JobResult, { result: recheckResult });
 		expect(screen.getByTestId('closure-recheck')).toBeTruthy();
 		expect(document.body.textContent ?? '').toContain('job-base');
+		expect(screen.getByTestId('closure-recheck-new')).toBeTruthy();
+		expect(screen.queryByTestId('closure-recheck-fixed')).toBeNull();
+		expect(screen.queryByTestId('closure-recheck-unchanged')).toBeNull();
+	});
+
+	it('renders closure recheck new, fixed and unchanged finding lists', () => {
+		const recheckResult = {
+			...CLOSURE_AUDIT_RESULT,
+			mode: 'recheck',
+			recheck: {
+				baseline_job_id: 'job-base',
+				baseline_findings: 3,
+				current_findings: 2,
+				counts: { new: 1, fixed: 1, unchanged: 1 },
+				new: [
+					{
+						...CLOSURE_FINDING,
+						severity: 'high',
+						message: 'New finding message',
+						rule_id: 'closure.new_rule',
+						closed_ref: 'issue#99',
+						path: 'docs/NEW.md',
+						line: 12,
+					},
+				],
+				fixed: [
+					{
+						...CLOSURE_FINDING,
+						severity: 'low',
+						message: 'Fixed finding message',
+						rule_id: 'closure.fixed_rule',
+						closed_ref: 'issue#7',
+						path: 'docs/FIXED.md',
+						line: 34,
+					},
+				],
+				unchanged: [
+					{
+						fingerprint: 'e'.repeat(64),
+						rule_id: 'closure.unchanged_rule',
+						severity: 'medium',
+						closed_ref: 'issue#5',
+						path: 'docs/SAME.md',
+						line: 56,
+					},
+				],
+			},
+		};
+		render(JobResult, { result: recheckResult });
+		expect(screen.getByTestId('closure-recheck-new')).toBeTruthy();
+		expect(screen.getByTestId('closure-recheck-fixed')).toBeTruthy();
+		const unchanged = screen.getByTestId('closure-recheck-unchanged');
+		expect(unchanged.tagName).toBe('DETAILS');
+		expect(unchanged.textContent ?? '').toContain('Unchanged findings (1)');
+		const body = document.body.textContent ?? '';
+		expect(body).toContain('New findings (1)');
+		expect(body).toContain('New finding message');
+		expect(body).toContain('closure.new_rule');
+		expect(body).toContain('issue#99');
+		expect(body).toContain('docs/NEW.md:12');
+		expect(body).toContain('Fixed findings (1)');
+		expect(body).toContain('Fixed finding message');
+		expect(body).toContain('closure.fixed_rule');
+		expect(body).toContain('issue#7');
+		expect(body).toContain('docs/FIXED.md:34');
+		expect(body).toContain('closure.unchanged_rule');
+		expect(body).toContain('issue#5');
+		expect(body).toContain('docs/SAME.md:56');
 	});
 
 	it('renders hunt findings, summary, files scanned and recheck comparison', () => {
