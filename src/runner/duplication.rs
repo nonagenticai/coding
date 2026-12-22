@@ -4095,15 +4095,13 @@ struct SvelteBlock {
 }
 
 fn chars_start_with_ci(chars: &[char], start: usize, needle: &str) -> bool {
-    let mut offset = 0usize;
-    for byte in needle.bytes() {
+    for (offset, byte) in needle.bytes().enumerate() {
         let Some(character) = chars.get(start + offset) else {
             return false;
         };
         if !character.is_ascii() || !character.eq_ignore_ascii_case(&char::from(byte)) {
             return false;
         }
-        offset += 1;
     }
     true
 }
