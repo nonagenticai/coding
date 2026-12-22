@@ -1,6 +1,19 @@
 {
   "schema": "coding.closure_audit_calibration/1",
-  "description": "Measured conveyor closure-audit precision and residual false-positive regression basis from issue #171. Future rule calibration is checked against these measured results.",
+  "rule_set": "v5",
+  "description": "Measured conveyor closure-audit precision and residual false-positive regression basis from issue #171. All 14 verified real findings are recorded as per-finding excerpt cases; future rule calibration is checked against these measured results. Excerpt-basis only: this is not a full snapshot+tree replay.",
+  "provenance": {
+    "snapshot_job": "b411f430-eab3-454d-9f07-383bbb8fc2af",
+    "snapshot_digest": "e8811d89634acf289afb3e5ee7df5f2387ce5189dee96cf51a6011985b6622a3",
+    "v2_job": "356fcea4-bb40-421f-a681-386ac4889147",
+    "v2_main": "79fceed790",
+    "v2_source_commit": "79fceed7904298b708171a343386509e145b8464",
+    "v3_job": "c2544f5a-bb7e-4396-965d-75574eb9cc9f",
+    "v3_main": "15557e2f084142c1792a33cbff46bd5fe872894c",
+    "followups": "nonagenticai/conveyor issues #3360-#3371 (one per verified issue)",
+    "basis": "excerpt-basis regression only, not a full snapshot+tree replay: the full 1586-issue snapshot JSON and the conveyor tree at 15557e2 are not committed here. Each kept case embeds the exact issue-body excerpt (and snapshot line number) for one verified real finding; the regression test runs the real rule engine over a synthetic ClosureSnapshot assembled from these excerpts and asserts 12 closure.unchecked_dod + 2 closure.detached_deferral findings, with the three dropped confirmed FP paths absent.",
+    "tree_paths_present_note": "The synthetic excerpt tree includes the two conveyor top-level paths needed so the fixture's DoD/path checks are not vacuous: docs/evidence/S17-CORE.md exists at v3 main 15557e2 (issue#11 line 87 names it; follow-up #3360 records it exists without the final receipts), and scripts/check-skills.py exists for the #2017 illustrative path's top-level directory."
+  },
   "snapshot": {
     "job": "b411f430-eab3-454d-9f07-383bbb8fc2af",
     "closed_issues": 1586,
@@ -103,6 +116,10 @@
     "code.stub_in_claimed_path",
     "gate.softened_gate"
   ],
+  "tree_paths_present": [
+    "docs/evidence/S17-CORE.md",
+    "scripts/check-skills.py"
+  ],
   "cases": [
     {
       "issue": 1721,
@@ -113,7 +130,10 @@
         "docs/blog/taxonomy.json"
       ],
       "fp_class": "negative-existence promise (#1721 B09.3 'never writes either file' / 'no vocabulary file exists under conveyor')",
-      "body": "## Parts and acceptance criteria\n\n```gherkin\n  @verify=B09.3\n  Scenario: Labels come only from the pinned taxonomy and role map\n    Given the vocabulary snapshot loaded from content_ref\n    When an article names an invented topic, an unknown role id, four primary roles, or an unknown RQ stance\n    Then each is refused with a vocabulary rule id\n    And conveyor records the taxonomy and role-map digests and never writes either file\n  Verify: `cargo-guard.py test -p conveyor-blog --test vocabulary -- unknown_label_refused_and_digests_recorded` reports `vocab.unknown_topic`, `vocab.unknown_role`, `roles.too_many_primary`, `vocab.unknown_stance`; `contract-evidence.json` carries the sha256 of `docs/blog/taxonomy.json` and `docs/blog/role-map.md` at content_ref, and no vocabulary file exists under conveyor.\n```\n"
+      "body": "## Parts and acceptance criteria\n\n```gherkin\n  @verify=B09.3\n  Scenario: Labels come only from the pinned taxonomy and role map\n    Given the vocabulary snapshot loaded from content_ref\n    When an article names an invented topic, an unknown role id, four primary roles, or an unknown RQ stance\n    Then each is refused with a vocabulary rule id\n    And conveyor records the taxonomy and role-map digests and never writes either file\n  Verify: `cargo-guard.py test -p conveyor-blog --test vocabulary -- unknown_label_refused_and_digests_recorded` reports `vocab.unknown_topic`, `vocab.unknown_role`, `roles.too_many_primary`, `vocab.unknown_stance`; `contract-evidence.json` carries the sha256 of `docs/blog/taxonomy.json` and `docs/blog/role-map.md` at content_ref, and no vocabulary file exists under conveyor.\n```\n",
+      "id": "dropped-fp-1721",
+      "provenance": "v3 audit job c2544f5a-bb7e-4396-965d-75574eb9cc9f confirmed FP; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#1721 excerpt; resolved in rule set v4 and retained in v5",
+      "basis": "excerpt"
     },
     {
       "issue": 2017,
@@ -123,91 +143,178 @@
         "scripts/does-not-exist.sh"
       ],
       "fp_class": "illustrative Gherkin Given-clause (#2017 SK1)",
-      "body": "## Parts and acceptance criteria\n\n```gherkin\n  @verify=SK1\n  Scenario: a drifted skill path fails the check\n    Given a skill body naming `scripts/does-not-exist.sh`\n    When `python3 scripts/check-skills.py --check` runs\n    Then it exits 1 and names the missing path\n    And it exits 0 on the real tree\n```\n"
+      "body": "## Parts and acceptance criteria\n\n```gherkin\n  @verify=SK1\n  Scenario: a drifted skill path fails the check\n    Given a skill body naming `scripts/does-not-exist.sh`\n    When `python3 scripts/check-skills.py --check` runs\n    Then it exits 1 and names the missing path\n    And it exits 0 on the real tree\n```\n",
+      "id": "dropped-fp-2017",
+      "provenance": "v3 audit job c2544f5a-bb7e-4396-965d-75574eb9cc9f confirmed FP; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#2017 excerpt; resolved in rule set v4 and retained in v5",
+      "basis": "excerpt"
     },
     {
-      "issue": 1215,
+      "id": "real-1215-detached-deferral",
       "kind": "kept_real_finding",
+      "issue": 1215,
       "rule": "closure.detached_deferral",
-      "paths": [],
+      "followup_issue": 3368,
+      "snapshot_line": 161,
+      "expected_evidence_contains": "Deferred to the adoption record",
+      "provenance": "nonagenticai/conveyor#3368 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#1215 line 161; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
+      "basis": "excerpt",
       "body": "## Definition of done\n\n| `@verify=P3.1` | **Deferred to the adoption record** (the kata's second PR, per the issue's \"Small\" row): after this change merges, measure the next 5 pack-touching PRs with the instrument and prediction recorded verbatim in the P1 comment; the owner records adopt/stop. The unit does not edit the instrument or adopt itself. | the 5-PR window and the adoption record |\n"
     },
     {
-      "issue": 1480,
+      "id": "real-1480-detached-deferral",
       "kind": "kept_real_finding",
+      "issue": 1480,
       "rule": "closure.detached_deferral",
-      "paths": [],
+      "followup_issue": 3369,
+      "snapshot_line": 155,
+      "expected_evidence_contains": "PR-merge-commit equality is deferred",
+      "provenance": "nonagenticai/conveyor#3369 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#1480 line 155; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
+      "basis": "excerpt",
       "body": "## Open questions\n\n| 1 | Must `merge_sha` equal the PR's merge commit, or only be an ancestor of `main`? | delivery | an ancestor of `main` (scenario CR.2); PR-merge-commit equality is deferred |\n"
     },
     {
+      "id": "real-11-unchecked-dod-line87",
+      "kind": "kept_real_finding",
       "issue": 11,
-      "kind": "kept_real_finding",
       "rule": "closure.unchecked_dod",
-      "paths": [],
-      "body": "## Definition of done\n\n- [ ] P1.1–P1.3, P2.1, P3.1, P4.1 pass or are recorded with the live evidence at one sha.\n"
+      "followup_issue": 3360,
+      "snapshot_line": 87,
+      "expected_evidence": "- [ ] `docs/evidence/S17-CORE.md` carries the live sandbox and control results.",
+      "provenance": "nonagenticai/conveyor#3360 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#11 body line 87; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
+      "basis": "excerpt",
+      "body": "## Definition of done\n\n- [ ] `docs/evidence/S17-CORE.md` carries the live sandbox and control results.\n"
     },
     {
+      "id": "real-18-unchecked-dod-line86",
+      "kind": "kept_real_finding",
       "issue": 18,
-      "kind": "kept_real_finding",
       "rule": "closure.unchecked_dod",
-      "paths": [],
-      "body": "## Definition of done\n\n- [ ] Every contradiction row is resolved in a doc or explicitly deferred with a reason and an owner.\n"
+      "followup_issue": 3361,
+      "snapshot_line": 86,
+      "expected_evidence": "- [ ] Every contradiction row is resolved in a doc or explicitly deferred with a reason and an owner.",
+      "provenance": "nonagenticai/conveyor#3361 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#18 body line 86; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
+      "basis": "excerpt",
+      "body": "## Definition of done\n\n- [ ] Every contradiction row is resolved in a doc or explicitly deferred with a reason and an owner.\n- [ ] No stale count is presented as current; applied migrations preserved.\n- [ ] Every relative link resolves; `git diff --check` clean.\n"
     },
     {
+      "id": "real-18-unchecked-dod-line87",
+      "kind": "kept_real_finding",
+      "issue": 18,
+      "rule": "closure.unchecked_dod",
+      "followup_issue": 3361,
+      "snapshot_line": 87,
+      "expected_evidence": "- [ ] No stale count is presented as current; applied migrations preserved.",
+      "provenance": "nonagenticai/conveyor#3361 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#18 body line 87; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
+      "basis": "excerpt",
+      "body": "## Definition of done\n\n- [ ] Every contradiction row is resolved in a doc or explicitly deferred with a reason and an owner.\n- [ ] No stale count is presented as current; applied migrations preserved.\n- [ ] Every relative link resolves; `git diff --check` clean.\n"
+    },
+    {
+      "id": "real-18-unchecked-dod-line88",
+      "kind": "kept_real_finding",
+      "issue": 18,
+      "rule": "closure.unchecked_dod",
+      "followup_issue": 3361,
+      "snapshot_line": 88,
+      "expected_evidence": "- [ ] Every relative link resolves; `git diff --check` clean.",
+      "provenance": "nonagenticai/conveyor#3361 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#18 body line 88; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
+      "basis": "excerpt",
+      "body": "## Definition of done\n\n- [ ] Every contradiction row is resolved in a doc or explicitly deferred with a reason and an owner.\n- [ ] No stale count is presented as current; applied migrations preserved.\n- [ ] Every relative link resolves; `git diff --check` clean.\n"
+    },
+    {
+      "id": "real-20-unchecked-dod-line70",
+      "kind": "kept_real_finding",
       "issue": 20,
-      "kind": "kept_real_finding",
       "rule": "closure.unchecked_dod",
-      "paths": [],
-      "body": "## Definition of done\n\n- [ ] P1–P3 scenarios pass at the PR head; `Evidence at completion` filled.\n"
+      "followup_issue": 3362,
+      "snapshot_line": 70,
+      "expected_evidence": "- [ ] Timeouts unchanged for the first measured run (`test_timeout_minutes: 55`, `checks_timeout_minutes: 70`); tightened only from the measurement.",
+      "provenance": "nonagenticai/conveyor#3362 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#20 body line 70; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
+      "basis": "excerpt",
+      "body": "## Definition of done\n\n- [ ] Timeouts unchanged for the first measured run (`test_timeout_minutes: 55`, `checks_timeout_minutes: 70`); tightened only from the measurement.\n"
     },
     {
+      "id": "real-572-unchecked-dod-line105",
+      "kind": "kept_real_finding",
       "issue": 572,
-      "kind": "kept_real_finding",
       "rule": "closure.unchecked_dod",
-      "paths": [],
-      "body": "## Definition of done\n\n- [ ] Every scenario passes at the PR head; `Evidence at completion` has a row per scenario.\n"
+      "followup_issue": 3363,
+      "snapshot_line": 105,
+      "expected_evidence": "- [ ] `bash scripts/ci/gate.sh` and the `web` workflow green on the PR.",
+      "provenance": "nonagenticai/conveyor#3363 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#572 body line 105; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
+      "basis": "excerpt",
+      "body": "## Definition of done\n\n- [ ] `bash scripts/ci/gate.sh` and the `web` workflow green on the PR.\n"
     },
     {
+      "id": "real-916-unchecked-dod-line111",
+      "kind": "kept_real_finding",
       "issue": 916,
-      "kind": "kept_real_finding",
       "rule": "closure.unchecked_dod",
-      "paths": [],
-      "body": "## Definition of done\n\n- [ ] The retainer is named with a snapshot diff, the fix lands, and the idle control and the five-minute soak both pass.\n"
+      "followup_issue": 3364,
+      "snapshot_line": 111,
+      "expected_evidence": "- [ ] The PR's `walk` job and the deployed suite are green; the shell bytes are unchanged within noise.",
+      "provenance": "nonagenticai/conveyor#3364 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#916 body line 111; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
+      "basis": "excerpt",
+      "body": "## Definition of done\n\n- [ ] The PR's `walk` job and the deployed suite are green; the shell bytes are unchanged within noise.\n"
     },
     {
+      "id": "real-921-unchecked-dod-line83",
+      "kind": "kept_real_finding",
       "issue": 921,
-      "kind": "kept_real_finding",
       "rule": "closure.unchecked_dod",
-      "paths": [],
-      "body": "## Definition of done\n\n- [ ] Every scenario passes; the evidence table has one row per scenario.\n"
+      "followup_issue": 3365,
+      "snapshot_line": 83,
+      "expected_evidence": "- [ ] The deploy completes: the `migrate` init container succeeds, the pod is ready, the deployed sha is the merge.",
+      "provenance": "nonagenticai/conveyor#3365 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#921 body line 83; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
+      "basis": "excerpt",
+      "body": "## Definition of done\n\n- [ ] The deploy completes: the `migrate` init container succeeds, the pod is ready, the deployed sha is the merge.\n"
     },
     {
+      "id": "real-972-unchecked-dod-line89",
+      "kind": "kept_real_finding",
       "issue": 972,
-      "kind": "kept_real_finding",
       "rule": "closure.unchecked_dod",
-      "paths": [],
-      "body": "## Definition of done\n\n- [ ] P1 and P2 merged with tests; `preflight` and the PR's `ci-public` green at the head.\n"
+      "followup_issue": 3366,
+      "snapshot_line": 89,
+      "expected_evidence": "- [ ] The benchmark capability agent's `timeout_secs` is 1200 live; the fresh arm's five cases are ok.",
+      "provenance": "nonagenticai/conveyor#3366 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#972 body line 89; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
+      "basis": "excerpt",
+      "body": "## Definition of done\n\n- [ ] The benchmark capability agent's `timeout_secs` is 1200 live; the fresh arm's five cases are ok.\n"
     },
     {
+      "id": "real-1213-unchecked-dod-line182",
+      "kind": "kept_real_finding",
       "issue": 1213,
-      "kind": "kept_real_finding",
       "rule": "closure.unchecked_dod",
-      "paths": [],
-      "body": "## Definition of done\n\n- [ ] Every scenario passes at the PR head — P4.1 is the deployment-gated live audit, recorded after deploy; the table has one row per scenario.\n"
+      "followup_issue": 3367,
+      "snapshot_line": 182,
+      "expected_evidence": "- [ ] The fixpoint runs: audit → publish → build-docs → publish → re-audit.",
+      "provenance": "nonagenticai/conveyor#3367 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#1213 body line 182; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
+      "basis": "excerpt",
+      "body": "## Definition of done\n\n- [ ] The fixpoint runs: audit → publish → build-docs → publish → re-audit.\n"
     },
     {
-      "issue": 1594,
+      "id": "real-1594-unchecked-dod-line131",
       "kind": "kept_real_finding",
+      "issue": 1594,
       "rule": "closure.unchecked_dod",
-      "paths": [],
+      "followup_issue": 3370,
+      "snapshot_line": 131,
+      "expected_evidence": "- [ ] The design-pack publish workflow republishes the page on merge; the published URL is checked after the run.",
+      "provenance": "nonagenticai/conveyor#3370 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#1594 body line 131; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
+      "basis": "excerpt",
       "body": "## Definition of done\n\n- [ ] The design-pack publish workflow republishes the page on merge; the published URL is checked after the run.\n"
     },
     {
-      "issue": 2505,
+      "id": "real-2505-unchecked-dod-line175",
       "kind": "kept_real_finding",
+      "issue": 2505,
       "rule": "closure.unchecked_dod",
-      "paths": [],
-      "body": "## Definition of done\n\n- [ ] Every scenario green at the PR head; the table above carries the command, result and SHA.\n"
+      "followup_issue": 3371,
+      "snapshot_line": 175,
+      "expected_evidence": "- [ ] `bash scripts/ci/gate-affected.sh` exit 0 at the exact head.",
+      "provenance": "nonagenticai/conveyor#3371 Current state; snapshot job b411f430-eab3-454d-9f07-383bbb8fc2af issue#2505 body line 175; v2 audit job 356fcea4-bb40-421f-a681-386ac4889147 verified real verdict",
+      "basis": "excerpt",
+      "body": "## Definition of done\n\n- [ ] `bash scripts/ci/gate-affected.sh` exit 0 at the exact head.\n"
     }
   ],
   "verified_real_findings": {
@@ -219,6 +326,18 @@
         "issues": [
           1215,
           1480
+        ],
+        "findings": [
+          {
+            "issue": 1215,
+            "snapshot_line": 161,
+            "followup_issue": 3368
+          },
+          {
+            "issue": 1480,
+            "snapshot_line": 155,
+            "followup_issue": 3369
+          }
         ]
       },
       "closure.unchecked_dod": {
@@ -234,9 +353,72 @@
           1213,
           1594,
           2505
+        ],
+        "findings": [
+          {
+            "issue": 11,
+            "snapshot_line": 87,
+            "followup_issue": 3360
+          },
+          {
+            "issue": 18,
+            "snapshot_line": 86,
+            "followup_issue": 3361
+          },
+          {
+            "issue": 18,
+            "snapshot_line": 87,
+            "followup_issue": 3361
+          },
+          {
+            "issue": 18,
+            "snapshot_line": 88,
+            "followup_issue": 3361
+          },
+          {
+            "issue": 20,
+            "snapshot_line": 70,
+            "followup_issue": 3362
+          },
+          {
+            "issue": 572,
+            "snapshot_line": 105,
+            "followup_issue": 3363
+          },
+          {
+            "issue": 916,
+            "snapshot_line": 111,
+            "followup_issue": 3364
+          },
+          {
+            "issue": 921,
+            "snapshot_line": 83,
+            "followup_issue": 3365
+          },
+          {
+            "issue": 972,
+            "snapshot_line": 89,
+            "followup_issue": 3366
+          },
+          {
+            "issue": 1213,
+            "snapshot_line": 182,
+            "followup_issue": 3367
+          },
+          {
+            "issue": 1594,
+            "snapshot_line": 131,
+            "followup_issue": 3370
+          },
+          {
+            "issue": 2505,
+            "snapshot_line": 175,
+            "followup_issue": 3371
+          }
         ]
       }
     },
-    "case_note": "Each verified issue has a representative regression case below; the unchecked_dod count of 12 spans 10 issues (two issues carried two real findings)."
+    "case_note": "Per-finding entries cover all 14 verified real findings: 2 closure.detached_deferral (#1215, #1480) and 12 closure.unchecked_dod across 10 issues. From the conveyor follow-ups #3360-#3371, issue #18 carried three verified unchecked_dod findings (snapshot lines 86, 87, 88; follow-up #3361 lists all three) and the other nine unchecked_dod issues carried one each; the two findings beyond a one-per-issue baseline are both on #18. The excerpt basis is not a full snapshot+tree replay.",
+    "distribution_note": "Follow-up nonagenticai/conveyor#3361 (the #18 follow-up) records three #18 closure.unchecked_dod findings at snapshot lines 86, 87 and 88 (the three rows of its Current state table), while each of the other nine unchecked_dod follow-ups #3360, #3362-#3367, #3370 and #3371 records exactly one line finding. Thus the 12 unchecked findings are 3 on #18 plus 1 on each other issue; the earlier 'two issues carried two findings' phrasing in the fixture note had no follow-up evidence and is superseded by this provenance."
   }
 }
