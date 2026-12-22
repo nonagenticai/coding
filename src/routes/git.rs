@@ -217,7 +217,7 @@ pub async fn git_branch(
         (status = 200, description = "Branch pushed", body = serde_json::Value),
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Missing or invalid tenant"),
-        (status = 403, description = "Output allowlist, public-repo or protected-branch refusal"),
+        (status = 403, description = "Output allowlist or protected-branch refusal"),
         (status = 404, description = "Workspace, branch or repository not found"),
         (status = 409, description = "Dirty working tree, stale base or truncated remote tree"),
         (status = 502, description = "GitHub API or App failure"),
