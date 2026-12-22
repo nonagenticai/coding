@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0 / MCP protocol handling over stdio.
 //!
-//! Handles `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`,
-//! the SEP-2663 task RPCs (`tasks/get`, `tasks/cancel`), `tasks/list`/`tasks/result`/
+//! Handles `initialize`, `notifications/initialized`, `ping`, `server/discover`, `tools/list`,
+//! `tools/call`, the SEP-2663 task RPCs (`tasks/get`, `tasks/cancel`), `tasks/list`/`tasks/result`/
 //! `tasks/update` (method not found) and `notifications/cancelled`. Every request runs in its
 //! own tokio task and all responses are serialised through one stdout writer task; logs (if any)
 //! go to stderr.
@@ -18,7 +18,7 @@ use tokio::task::AbortHandle;
 
 use super::actions;
 use super::client::clamp_task_ttl_ms;
-use super::error::{AdapterError, ErrorClass};
+use super::error::{AdapterError, ErrorClass, UNSUPPORTED_PROTOCOL_VERSION};
 use super::tasks;
 use super::tools::{self, Context};
 
@@ -148,6 +148,18 @@ pub(crate) async fn handle_request(
         "resources/read" => handle_resource_read(ctx, id, params).await,
         "tasks/get" => handle_task_get(ctx, id, params, session).await,
         "tasks/cancel" => handle_task_cancel(ctx, id, params, session).await,
+        "server/discover" => {
+            let requested = params
+                .pointer("/_meta/io.modelcontextprotocol/protocolVersion")
+                .and_then(Value::as_str);
+            if let Some(version) = requested
+                && !PROTOCOL_VERSIONS.contains(&version)
+            {
+                unsupported_protocol_version(id, version)
+            } else {
+                rpc_result(id, &discover_result(ctx))
+            }
+        }
         "tasks/list" | "tasks/result" | "tasks/update" => tasks::method_not_found_error(id, method),
         _ => rpc_error(
             id,
@@ -156,6 +168,47 @@ pub(crate) async fn handle_request(
             ErrorClass::Unsupported,
         ),
     }
+}
+
+/// Build the `DiscoverResult` for `server/discover` per MCP spec 2026-07-28.
+///
+/// Carries `supportedVersions`, `capabilities`, and `_meta.serverInfo` as the spec requires.
+fn discover_result(ctx: &Context) -> Value {
+    let mut capabilities = json!({"tools": {"listChanged": false}, "resources": {"listChanged": false, "subscribe": false}});
+    if ctx.tasks_enabled {
+        capabilities["extensions"] = json!({tasks::TASK_EXTENSION: {}});
+    }
+    json!({
+        "supportedVersions": PROTOCOL_VERSIONS,
+        "capabilities": capabilities,
+        "_meta": {
+            "io.modelcontextprotocol/serverInfo": {
+                "name": "coding-mcp",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    })
+}
+
+/// Build the `-32022` UnsupportedProtocolVersionError JSON-RPC error response.
+///
+/// Per the spec the `data` payload carries `supported` (the versions this server serves)
+/// and `requested` (the version the client asked for). This is a recognized modern error:
+/// receiving it tells a client the server is modern and it should retry with a supported
+/// version rather than falling back to legacy `initialize`.
+pub(crate) fn unsupported_protocol_version(id: &Value, requested: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": UNSUPPORTED_PROTOCOL_VERSION,
+            "message": "Unsupported protocol version",
+            "data": {
+                "supported": PROTOCOL_VERSIONS,
+                "requested": requested
+            }
+        }
+    })
 }
 
 async fn handle_tool_call(ctx: &Context, id: &Value, params: &Value, session: &Session) -> Value {

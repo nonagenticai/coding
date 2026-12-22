@@ -438,6 +438,64 @@ async fn mcpt_1_task_rpc_error_gates() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// MCPT.1b — server/discover (issue #185)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn mcpt_1_server_discover_returns_result() {
+    let (_mock, url) = spawn_mock().await;
+    let journal = temp_journal("mcpt1-discover");
+    let mut client = Harness::spawn_with_env(&url, &journal, None, None, TASKS_ENV);
+    let response = client.request("server/discover", json!({})).await;
+    let result = response
+        .get("result")
+        .unwrap_or_else(|| panic!("expected result: {response}"));
+    let versions = result["supportedVersions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("supportedVersions missing: {response}"));
+    assert!(versions.contains(&json!("2026-07-28")));
+    assert!(versions.contains(&json!("2024-11-05")));
+    assert!(result["capabilities"]["tools"].is_object());
+    assert!(result["capabilities"]["resources"].is_object());
+    assert!(
+        result["capabilities"]["extensions"]
+            .get("io.modelcontextprotocol/tasks")
+            .is_some()
+    );
+    let server_info = &result["_meta"]["io.modelcontextprotocol/serverInfo"];
+    assert_eq!(server_info["name"], json!("coding-mcp"));
+    assert!(server_info["version"].is_string());
+    let _ = std::fs::remove_file(&journal);
+}
+
+#[tokio::test]
+async fn mcpt_1_server_discover_unsupported_version() {
+    let (_mock, url) = spawn_mock().await;
+    let journal = temp_journal("mcpt1-discover-bad");
+    let mut client = Harness::spawn_with_env(&url, &journal, None, None, TASKS_ENV);
+    let response = client
+        .request(
+            "server/discover",
+            json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "1999-01-01"}}),
+        )
+        .await;
+    let error = response
+        .get("error")
+        .unwrap_or_else(|| panic!("expected error: {response}"));
+    assert_eq!(error["code"], -32_022, "{response}");
+    assert_eq!(
+        error["message"], "Unsupported protocol version",
+        "{response}"
+    );
+    assert_eq!(error["data"]["requested"], json!("1999-01-01"));
+    let supported = error["data"]["supported"]
+        .as_array()
+        .unwrap_or_else(|| panic!("data.supported missing: {response}"));
+    assert!(supported.contains(&json!("2026-07-28")));
+    let _ = std::fs::remove_file(&journal);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // MCPT.2 — job-backed tools return task handles; tool list classification
 // ─────────────────────────────────────────────────────────────────────────────
 
