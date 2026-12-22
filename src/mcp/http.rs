@@ -166,6 +166,7 @@ pub(crate) async fn respond(
 }
 
 /// Why a protocol version was rejected.
+#[derive(Debug)]
 enum VersionRejection {
     /// The requested version is not served — answer with `-32022`.
     Unsupported(String),
@@ -253,7 +254,7 @@ fn protocol_error(id: &Value, message: impl Into<String>) -> Response {
 
 /// Map a [`VersionRejection`] to the HTTP response.
 ///
-/// `Unsupported` produces the spec-recognised `-32022` UnsupportedProtocolVersionError so a
+/// `Unsupported` produces the spec-recognised `-32022` `UnsupportedProtocolVersionError` so a
 /// modern client knows the server is modern and retries with a supported version. `Mismatch`
 /// stays a generic `-32600` invalid-request error.
 fn version_rejection_response(id: &Value, rejection: VersionRejection) -> Response {

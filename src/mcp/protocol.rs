@@ -190,7 +190,7 @@ fn discover_result(ctx: &Context) -> Value {
     })
 }
 
-/// Build the `-32022` UnsupportedProtocolVersionError JSON-RPC error response.
+/// Build the `-32022` `UnsupportedProtocolVersionError` JSON-RPC error response.
 ///
 /// Per the spec the `data` payload carries `supported` (the versions this server serves)
 /// and `requested` (the version the client asked for). This is a recognized modern error:
