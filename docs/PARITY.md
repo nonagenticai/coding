@@ -487,7 +487,7 @@ closing keywords in the pull title/body and, for completed issues still unlinked
 `closedByPullRequestsReferences` GraphQL field (a read-only query). Pull files are read only for
 merged PRs that close a completed issue; pull comments are not read because no rule uses them.
 Any cap sets a named `truncated_sections` entry (`issues`, `pulls`, `open_issues`, `comments`,
-`files`, `links`, `bodies`). `mode: audit` (the default) is a pure rule engine (rule set `v4`)
+`files`, `links`, `bodies`). `mode: audit` (the default) is a pure rule engine (rule set `v5`)
 over that snapshot and a source tree producing `coding.closure_audit/1` findings; `recheck`
 compares finding fingerprints against a completed audit job. `input.closure_audit` accepts the
 snapshot inline or by `snapshot_job_id` (a completed snapshot job of the same tenant), never
@@ -501,14 +501,20 @@ the rules read (pull files with marker lines and `.github/ISSUE_TEMPLATE/**`), s
 or `unverified` (the snapshot or tree was truncated, so an absence claim cannot be confirmed).
 `closure.unchecked_dod` ignores checklist lines derived from the repository's issue templates
 and checklists sitting beside a filled per-`@verify` evidence table; `closure.detached_deferral`
-excludes `Out of scope`/`Non-goals` sections. `claim.missing_path` skips paths named only on
-DoD lines promising deletion/retirement, negative-existence wording (`never writes`,
-`no ... exists`, `does not exist`) and illustrative Gherkin `Given`/`When` clauses. When
-`truncated_sections` names `comments` or `bodies`, comment/body-dependent findings
-(`closure.unchecked_dod`, `closure.unfilled_dod`, `closure.detached_deferral`) classify
-`unverified` rather than `confirmed` unless an open tracker makes them `tracked_debt`; the
-measured precision table and residual false-positive regression cases live in
-`tests/fixtures/closure_audit/calibration.json` and `tests/closure_audit.rs`. Known limits: a
+excludes `Out of scope`/`Non-goals` sections. `claim.missing_path` skips paths named in a
+semicolon/sentence clause that promises deletion/retirement or asserts negative existence
+(`never writes`, `no ... exists`, `does not exist`), and paths named in illustrative Gherkin
+`Given`/`When` clauses; suppression is clause-scoped rather than dropping every path on the
+line. `claim.missing_path` reads promised paths from `issue.body`, and classifies with the
+same text-dependent rule: when `truncated_sections` names `comments` or `bodies`,
+comment/body-dependent findings (`claim.missing_path`, `closure.unchecked_dod`,
+`closure.unfilled_dod`, `closure.detached_deferral`) classify `unverified` rather than
+`confirmed` unless an open tracker makes them `tracked_debt`. The measured precision table,
+residual false-positive classes and an excerpt-basis regression fixture recording all 14
+verified real findings as per-finding cases (2 `closure.detached_deferral` + 12
+`closure.unchecked_dod` across 10 issues) live in
+`tests/fixtures/closure_audit/calibration.json` and `tests/closure_audit.rs`; the fixture
+replays excerpts, not the full 1,586-issue snapshot plus conveyor tree. Known limits: a
 manual close with no GitHub link and no closing keyword remains a finding; PR review-comment
 threads are not captured; a snapshot larger than the 64 MiB cap has its cuts recorded in
 `truncated_sections` rather than persisted as an artifact.
