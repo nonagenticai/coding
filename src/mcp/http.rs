@@ -16,7 +16,7 @@ use sqlx::PgPool;
 use super::error::ErrorClass;
 use super::protocol::{
     Incoming, PROTOCOL_VERSIONS, Session, classify_http_message, handle_request,
-    initialize_response, rpc_error,
+    initialize_response, rpc_error, unsupported_protocol_version,
 };
 use super::tasks::{TASK_EXTENSION, TASK_PROTOCOL_VERSION};
 use super::tools::Context;
@@ -100,9 +100,9 @@ pub(crate) async fn respond(
     if let Some(version) = header_version
         && !PROTOCOL_VERSIONS.contains(&version)
     {
-        return protocol_error(
-            &Value::Null,
-            format!("unsupported protocol version: {version}"),
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &unsupported_protocol_version(&Value::Null, version),
         );
     }
     let Ok(text) = std::str::from_utf8(body) else {
@@ -128,8 +128,8 @@ pub(crate) async fn respond(
         ),
         Incoming::Invalid(error) => json_response(StatusCode::BAD_REQUEST, &error),
         Incoming::Notification { params, .. } => {
-            if let Err(message) = resolve_version(&params, header_version) {
-                return protocol_error(&Value::Null, message);
+            if let Err(rejection) = resolve_version(&params, header_version) {
+                return version_rejection_response(&Value::Null, rejection);
             }
             StatusCode::ACCEPTED.into_response()
         }
@@ -150,7 +150,7 @@ pub(crate) async fn respond(
             }
             let (version, client_tasks) = match resolve_version(&params, header_version) {
                 Ok(resolved) => resolved,
-                Err(message) => return protocol_error(&id, message),
+                Err(rejection) => return version_rejection_response(&id, rejection),
             };
             let session = Session {
                 task_capable: config.tasks_enabled
@@ -165,23 +165,34 @@ pub(crate) async fn respond(
     }
 }
 
+/// Why a protocol version was rejected.
+#[derive(Debug)]
+enum VersionRejection {
+    /// The requested version is not served — answer with `-32022`.
+    Unsupported(String),
+    /// A framing mismatch (header vs `_meta`) — answer with `-32600`.
+    Mismatch(&'static str),
+}
+
 /// Resolve the request's protocol version and whether the client declared the tasks extension.
 fn resolve_version(
     params: &Value,
     header_version: Option<&str>,
-) -> Result<(String, bool), &'static str> {
+) -> Result<(String, bool), VersionRejection> {
     let meta = params.get("_meta");
     let meta_version = meta
         .and_then(|meta| meta.get(META_VERSION_KEY))
         .and_then(Value::as_str);
     if let Some(version) = meta_version {
         if !PROTOCOL_VERSIONS.contains(&version) {
-            return Err("unsupported protocol version in _meta");
+            return Err(VersionRejection::Unsupported(version.to_owned()));
         }
         if let Some(header_value) = header_version
             && header_value != version
         {
-            return Err("MCP-Protocol-Version does not match _meta protocolVersion");
+            return Err(VersionRejection::Mismatch(
+                "MCP-Protocol-Version does not match _meta protocolVersion",
+            ));
         }
     }
     let version = meta_version
@@ -239,6 +250,21 @@ fn protocol_error(id: &Value, message: impl Into<String>) -> Response {
         StatusCode::BAD_REQUEST,
         &rpc_error(id, -32_600, message, ErrorClass::InvalidArgument),
     )
+}
+
+/// Map a [`VersionRejection`] to the HTTP response.
+///
+/// `Unsupported` produces the spec-recognised `-32022` `UnsupportedProtocolVersionError` so a
+/// modern client knows the server is modern and retries with a supported version. `Mismatch`
+/// stays a generic `-32600` invalid-request error.
+fn version_rejection_response(id: &Value, rejection: VersionRejection) -> Response {
+    match rejection {
+        VersionRejection::Unsupported(requested) => json_response(
+            StatusCode::BAD_REQUEST,
+            &unsupported_protocol_version(id, &requested),
+        ),
+        VersionRejection::Mismatch(message) => protocol_error(id, message),
+    }
 }
 
 fn json_response(status: StatusCode, body: &Value) -> Response {

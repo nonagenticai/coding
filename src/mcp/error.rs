@@ -45,6 +45,13 @@ impl ErrorClass {
     }
 }
 
+/// JSON-RPC error code for `UnsupportedProtocolVersionError` (MCP spec 2026-07-28).
+///
+/// Returned by `server/discover` and by the HTTP transport when a request declares a
+/// protocol version the server does not implement. The `data` payload carries
+/// `{"supported": [...], "requested": "..."}` per the spec.
+pub(crate) const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32_022;
+
 /// One adapter error with a stable class and optional structured detail.
 #[derive(Debug, Clone)]
 pub(crate) struct AdapterError {

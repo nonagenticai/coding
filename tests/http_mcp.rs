@@ -1177,7 +1177,7 @@ async fn protocol_versions_and_metadata_are_validated() {
     let replica = spawn_replica(&pool, true).await;
     let tenant = unique_tenant("version");
 
-    // Unknown protocol header.
+    // Unknown protocol header → -32022 UnsupportedProtocolVersionError (not -32600).
     let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}).to_string();
     let response = replica
         .send(
@@ -1193,9 +1193,14 @@ async fn protocol_versions_and_metadata_are_validated() {
         )
         .await;
     assert_eq!(response.status().as_u16(), 400);
-    assert_eq!(
-        assert_rpc_error(&body_json(response).await, -32_600)["code"],
-        -32_600
+    let body = body_json(response).await;
+    let error = assert_rpc_error(&body, -32_022);
+    assert_eq!(error["data"]["requested"], json!("1999-01-01"));
+    assert!(
+        error["data"]["supported"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("2026-07-28"))
     );
 
     // initialize header mismatch.

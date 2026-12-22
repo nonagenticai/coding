@@ -99,12 +99,13 @@ The HTTP path never calls the stdio configuration path: it does not read `CODING
   `application/json` or `*/*` (absent is accepted; `text/event-stream` alone is **406**).
   Responses are always `Content-Type: application/json`. Bodies are capped at 2 MiB (**413**).
 - **JSON-RPC mapping** — a request with an `id` returns **200** with a JSON-RPC result or error
-  (`-32601` unknown method, `-32602` bad params/task not found, `-32021` missing capability);
-  all JSON-RPC errors are 200 with the same bodies as stdio. Notifications (no `id`,
-  including `notifications/initialized` and `notifications/cancelled`) return **202** empty and
-  are discarded. Malformed JSON (`-32700`), a batch array (`-32600` "batch requests are not
-  supported"), a non-object, a wrong `jsonrpc`, or a JSON object with no `id` and no `method`
-  returns **400** with that JSON-RPC error (`-32600`).
+  (`-32601` unknown method, `-32602` bad params/task not found, `-32021` missing capability,
+  `-32022` unsupported protocol version); all JSON-RPC errors are 200 with the same bodies as
+  stdio. Notifications (no `id`, including `notifications/initialized` and
+  `notifications/cancelled`) return **202** empty and are discarded. Malformed JSON (`-32700`),
+  a batch array (`-32600` "batch requests are not supported"), a non-object, a wrong `jsonrpc`,
+  or a JSON object with no `id` and no `method` returns **400** with that JSON-RPC error
+  (`-32600`).
 - **Stateless** — no `Mcp-Session-Id` is issued or read (a client-supplied one is ignored).
   `initialize` is pure: its session is not stored, and every subsequent request repeats the
   protocol version and client capabilities in `params._meta`.
@@ -114,11 +115,15 @@ The HTTP path never calls the stdio configuration path: it does not read `CODING
   served revision strictly below `2026-07-28`, never with the latest. That boundary is the
   legacy/modern split: a client proposing an unknown revision is a legacy peer and rejects a
   modern-only answer, so the fallback stays legacy-era. `MCP-Protocol-Version` if present must be
-  supported (else 400 `-32600`); on `initialize` a present header must match
+  supported (else 400 `-32022` UnsupportedProtocolVersionError with
+  `data: {"supported": [...], "requested": "..."}`); on `initialize` a present header must match
   `params.protocolVersion` (else 400). For a non-initialize request the version comes from
   `params._meta["io.modelcontextprotocol/protocolVersion"]`, else the header, else
-  `"2025-03-26"`; a `_meta`/header mismatch or unsupported version is 400. `Mcp-Method` and
-  `Mcp-Name` are accepted and ignored.
+  `"2025-03-26"`; a `_meta`/header mismatch is 400 `-32600`, an unsupported version is 400
+  `-32022`. `Mcp-Method` and `Mcp-Name` are accepted and ignored. `server/discover` is
+  implemented: it returns a `DiscoverResult` carrying `supportedVersions`, `capabilities`, and
+  `_meta["io.modelcontextprotocol/serverInfo"]`, or `-32022` when the requested version is not
+  served — the spec-recognised error that identifies the server as modern.
 
 ### Tasks extension over HTTP
 
@@ -546,12 +551,15 @@ idempotent, and cancelling a terminal task still acknowledges.
 
 `tasks/list`, `tasks/result` and `tasks/update` are not supported (coding jobs have no
 `input_required` state); they return `-32601` with the method name as the message.
+`server/discover` is implemented and returns a `DiscoverResult`; when the requested protocol
+version is not served it returns `-32022` with `data: {"supported": [...], "requested": "..."}`.
 
 | case | response |
 |---|---|
 | task flag off (`tasks/get`, `tasks/cancel`), or `tasks/list` / `tasks/result` / `tasks/update` | `-32601`, message = method name |
 | tasks on, but the session did not declare the extension, or declared it while negotiating an older protocol version (no extension advertised) | `-32021` `"Missing required client capability"`, `data.requiredCapabilities.extensions["io.modelcontextprotocol/tasks"] = {}` |
 | unknown, malformed, other-tenant or expired task, or missing journal task record | `-32602` `"task not found"` |
+| `server/discover` with a protocol version the server does not serve | `-32022` `"Unsupported protocol version"`, `data.supported` and `data.requested` |
 
 ### TTL and journal records
 
