@@ -1113,6 +1113,7 @@ fn comment_and_body_truncation_makes_text_dependent_findings_unverified() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn calibrated_rules_match_measured_precision_and_replay_truncated_snapshot() {
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/closure_audit/calibration.json"))
