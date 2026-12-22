@@ -6920,7 +6920,7 @@ mod tests {
 
     #[test]
     fn svelte_elements_with_bindings_and_directives_are_emitted() {
-        let source = "<div class=\"page\">\n  <textarea rows=\"1\" bind:value={text}></textarea>\n  <button class=\"btn\" onclick={save}>Save</button>\n  <span class:active={on}>State</span>\n  <div data-id={id}>Row</div>\n  <button on:click={legacy}>Legacy</button>\n  <div>{@render children()}</div>\n</div>\n";
+        let source = "<div class=\"page\">\n  <textarea rows=\"1\" bind:value={text}></textarea>\n  <button class=\"btn\" onclick={save}>Save</button>\n  <span class=\"state\" class:active={on}>State</span>\n  <div data-id={id}>Row</div>\n  <button class=\"btn\" on:click={legacy}>Legacy</button>\n  <div class=\"slot\">{@render children()}</div>\n</div>\n";
         let extraction = local_seed_extraction(source, CodeLanguage::Svelte, 100, 100);
         let seeds: Vec<(Option<&str>, u32, u32)> = extraction
             .symbol_seeds
