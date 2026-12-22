@@ -3,7 +3,7 @@
 	import Chip from '$lib/ui/Chip.svelte';
 	import { fmt } from '$lib/format';
 	import { shortId } from '$lib/helpers';
-	import type { ClosureAuditView, ClosureFindingView } from './results';
+	import type { ClosureAuditView } from './results';
 
 	let { view }: { view: ClosureAuditView } = $props();
 
@@ -21,7 +21,7 @@
 		return 'muted';
 	}
 
-	function location(finding: ClosureFindingView): string {
+	function location(finding: { closed_ref: string; path: string; line: number | null }): string {
 		const parts: string[] = [finding.closed_ref || '—'];
 		if (finding.path) {
 			parts.push(
@@ -111,6 +111,54 @@
 				<dt>Current findings</dt>
 				<dd>{fmt.n(recheck.current_findings)}</dd>
 			</dl>
+			{#if recheck.new_findings.length > 0}
+				<div class="sub-block" data-testid="closure-recheck-new">
+					<h5>New findings ({recheck.new_findings.length})</h5>
+					<ul class="plain-list" aria-label="New findings">
+						{#each recheck.new_findings as finding, index (index)}
+							<li>
+								<span>
+									<Chip text={finding.severity} variant={severityVariant(finding.severity)} />
+									{finding.message || finding.rule_id}
+								</span>
+								<span class="mono muted">{location(finding)}</span>
+							</li>
+						{/each}
+					</ul>
+				</div>
+			{/if}
+			{#if recheck.fixed_findings.length > 0}
+				<div class="sub-block" data-testid="closure-recheck-fixed">
+					<h5>Fixed findings ({recheck.fixed_findings.length})</h5>
+					<ul class="plain-list" aria-label="Fixed findings">
+						{#each recheck.fixed_findings as finding, index (index)}
+							<li>
+								<span>
+									<Chip text={finding.severity} variant={severityVariant(finding.severity)} />
+									{finding.message || finding.rule_id}
+								</span>
+								<span class="mono muted">{location(finding)}</span>
+							</li>
+						{/each}
+					</ul>
+				</div>
+			{/if}
+			{#if recheck.unchanged.length > 0}
+				<details class="unchanged" data-testid="closure-recheck-unchanged">
+					<summary>Unchanged findings ({recheck.unchanged.length})</summary>
+					<ul class="plain-list" aria-label="Unchanged findings">
+						{#each recheck.unchanged as finding, index (index)}
+							<li>
+								<span>
+									<Chip text={finding.severity} variant={severityVariant(finding.severity)} />
+									{finding.rule_id || 'finding'}
+								</span>
+								<span class="mono muted">{location(finding)}</span>
+							</li>
+						{/each}
+					</ul>
+				</details>
+			{/if}
 		</section>
 	{/if}
 
@@ -170,17 +218,41 @@
 		min-width: 0;
 		background: var(--panel);
 	}
-	.recheck h4 {
+	.recheck h4,
+	.sub-block h5 {
 		margin: 0;
 		font-size: 13px;
 	}
-	.finding-list {
+	.sub-block {
+		display: grid;
+		gap: 6px;
+		min-width: 0;
+	}
+	.finding-list,
+	.plain-list {
 		list-style: none;
 		margin: 0;
 		padding: 0;
 		display: grid;
 		gap: 8px;
 		min-width: 0;
+	}
+	.plain-list li {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: space-between;
+		gap: 4px 12px;
+		font-size: 12.5px;
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
+	.unchanged summary {
+		cursor: pointer;
+		font-size: 12.5px;
+		color: var(--muted);
+	}
+	.unchanged[open] summary {
+		margin-bottom: 6px;
 	}
 	.finding {
 		border: 1px solid var(--line);
