@@ -2942,13 +2942,48 @@ fn skip_sql_block_comment_bytes(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
+/// What the SQL scanner needs from a byte or char slice.
+trait SqlChar: Copy + PartialEq {
+    fn is_dollar(self) -> bool;
+    fn is_tag_start(self) -> bool;
+    fn is_tag_continue(self) -> bool;
+}
+
+impl SqlChar for u8 {
+    fn is_dollar(self) -> bool {
+        self == b'$'
+    }
+
+    fn is_tag_start(self) -> bool {
+        self.is_ascii_alphabetic() || self == b'_'
+    }
+
+    fn is_tag_continue(self) -> bool {
+        self.is_ascii_alphanumeric() || self == b'_'
+    }
+}
+
+impl SqlChar for char {
+    fn is_dollar(self) -> bool {
+        self == '$'
+    }
+
+    fn is_tag_start(self) -> bool {
+        self.is_alphabetic() || self == '_'
+    }
+
+    fn is_tag_continue(self) -> bool {
+        self.is_alphanumeric() || self == '_'
+    }
+}
+
 /// Skip a SQL quoted span (`'...'` string, `"..."` identifier or `` `...` `` identifier),
 /// honouring doubled-quote escapes (`''`, `""`).
-fn skip_sql_quoted_bytes(bytes: &[u8], start: usize, quote: u8) -> usize {
+fn skip_sql_quoted<T: Copy + PartialEq>(slice: &[T], start: usize, quote: T) -> usize {
     let mut index = start + 1;
-    while index < bytes.len() {
-        if bytes[index] == quote {
-            if bytes.get(index + 1) == Some(&quote) {
+    while index < slice.len() {
+        if slice[index] == quote {
+            if slice.get(index + 1) == Some(&quote) {
                 index += 2;
                 continue;
             }
@@ -2956,7 +2991,68 @@ fn skip_sql_quoted_bytes(bytes: &[u8], start: usize, quote: u8) -> usize {
         }
         index += 1;
     }
-    bytes.len()
+    slice.len()
+}
+
+/// Length of a Postgres dollar-quote delimiter (`$$` or `$tag$`) starting at `start`, if any.
+fn sql_dollar_quote_delimiter_len<T: SqlChar>(slice: &[T], start: usize) -> Option<usize> {
+    if !slice.get(start).is_some_and(|c| c.is_dollar()) {
+        return None;
+    }
+    match slice.get(start + 1) {
+        Some(&c) if c.is_dollar() => return Some(2),
+        Some(&c) if c.is_tag_start() => {}
+        _ => return None,
+    }
+    let mut index = start + 2;
+    while index < slice.len() && slice[index].is_tag_continue() {
+        index += 1;
+    }
+    if slice.get(index).is_some_and(|c| c.is_dollar()) {
+        Some(index + 1 - start)
+    } else {
+        None
+    }
+}
+
+/// Skip a Postgres dollar-quoted body (`$$...$$`, `$tag$...$tag$`) starting at `start`.
+fn skip_sql_dollar_quoted<T: Copy + PartialEq>(
+    slice: &[T],
+    start: usize,
+    delim_len: usize,
+) -> usize {
+    let mut index = start + delim_len;
+    while index + delim_len <= slice.len() {
+        if slice[index..index + delim_len] == slice[start..start + delim_len] {
+            return index + delim_len;
+        }
+        index += 1;
+    }
+    slice.len()
+}
+
+/// The first code line of a SQL statement: leading whitespace and comments are skipped so a
+/// header comment never becomes the statement's symbol label.
+fn sql_statement_label(text: &str, start: usize, end: usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut index = start;
+    while index < end {
+        match bytes[index] {
+            b if b.is_ascii_whitespace() => index += 1,
+            b'-' if bytes.get(index + 1) == Some(&b'-') => {
+                index = skip_sql_line_comment_bytes(bytes, index).min(end);
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index = skip_sql_block_comment_bytes(bytes, index).min(end);
+            }
+            _ => break,
+        }
+    }
+    if index >= end {
+        return None;
+    }
+    let first_line = text[index..end].lines().next().unwrap_or("").trim_end();
+    Some(truncate_symbol_text(first_line, MAX_LOCAL_SYMBOL_CHARS))
 }
 
 fn push_sql_statement(
@@ -2969,11 +3065,7 @@ fn push_sql_statement(
     let Some((start_line, end_line)) = line_range_for(text, start, end, lines) else {
         return;
     };
-    let symbol = trimmed_byte_range(text, start, end).map(|(trimmed_start, trimmed_end)| {
-        let raw = &text[trimmed_start..trimmed_end];
-        let first_line = raw.lines().next().unwrap_or("");
-        truncate_symbol_text(first_line, MAX_LOCAL_SYMBOL_CHARS)
-    });
+    let symbol = sql_statement_label(text, start, end);
     out.symbol_seeds.push(Seed {
         start_line,
         end_line,
@@ -3007,7 +3099,14 @@ fn extract_sql_seeds(text: &str, out: &mut LocalExtraction) {
                 index = skip_sql_block_comment_bytes(bytes, index);
             }
             b'\'' | b'"' | b'`' => {
-                index = skip_sql_quoted_bytes(bytes, index, bytes[index]);
+                index = skip_sql_quoted(bytes, index, bytes[index]);
+            }
+            b'$' => {
+                if let Some(delim_len) = sql_dollar_quote_delimiter_len(bytes, index) {
+                    index = skip_sql_dollar_quoted(bytes, index, delim_len);
+                } else {
+                    index += 1;
+                }
             }
             b'(' => {
                 depth = depth.saturating_add(1);
@@ -4193,23 +4292,6 @@ fn svelte_block_at(chars: &[char], start: usize) -> Option<SvelteBlock> {
     })
 }
 
-/// Skip a SQL quoted span (`'...'` string, `"..."` or `` `...` `` identifier) over chars,
-/// honouring doubled-quote escapes (`''`, `""`).
-fn skip_sql_quoted_chars(chars: &[char], start: usize, quote: char) -> usize {
-    let mut index = start + 1;
-    while index < chars.len() {
-        if chars[index] == quote {
-            if chars.get(index + 1) == Some(&quote) {
-                index += 2;
-                continue;
-            }
-            return index + 1;
-        }
-        index += 1;
-    }
-    chars.len()
-}
-
 #[allow(clippy::too_many_lines)] // reason: one lexer dispatch over every supported language.
 fn tokenize_with_limit(
     text: &str,
@@ -4353,7 +4435,15 @@ fn tokenize_with_limit(
                 sink.push("id");
                 meaningful = true;
             }
-            index = skip_sql_quoted_chars(&chars, index, character);
+            index = skip_sql_quoted(&chars, index, character);
+            continue;
+        }
+        if language == CodeLanguage::Sql
+            && character == '$'
+            && let Some(delim_len) = sql_dollar_quote_delimiter_len(&chars, index)
+        {
+            sink.push("lit");
+            index = skip_sql_dollar_quoted(&chars, index, delim_len);
             continue;
         }
         let is_string = match language {
@@ -6688,6 +6778,78 @@ mod tests {
             .map(|seed| (seed.start_line, seed.end_line))
             .collect();
         assert_eq!(spans, vec![(1, 5), (6, 7)]);
+        let symbols: Vec<Option<String>> = extraction
+            .symbol_seeds
+            .iter()
+            .map(|seed| seed.symbol.clone())
+            .collect();
+        assert_eq!(
+            symbols,
+            vec![
+                Some("CREATE TABLE users (".to_string()),
+                Some("INSERT INTO audit VALUES ('x; y'' z', \"odd; name\")".to_string()),
+            ],
+            "statement labels must skip leading comment lines"
+        );
+    }
+
+    #[test]
+    fn sql_dollar_quoted_bodies_stay_one_statement() {
+        let source = "-- create function\nDO $$\nBEGIN\n  PERFORM 1;\n  PERFORM 2;\nEND $$;\n/* second */\n$body$CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $body$ SELECT 1 $body$;\n";
+        let extraction = local_seed_extraction(source, CodeLanguage::Sql, 100, 100);
+        assert_eq!(
+            extraction.symbol_seeds.len(),
+            2,
+            "dollar-quoted bodies must not split on inner semicolons: {:?}",
+            extraction.symbol_seeds
+        );
+        let spans: Vec<(u32, u32)> = extraction
+            .symbol_seeds
+            .iter()
+            .map(|seed| (seed.start_line, seed.end_line))
+            .collect();
+        assert_eq!(spans, vec![(1, 6), (7, 8)]);
+        let symbols: Vec<Option<String>> = extraction
+            .symbol_seeds
+            .iter()
+            .map(|seed| seed.symbol.clone())
+            .collect();
+        assert_eq!(
+            symbols,
+            vec![
+                Some("DO $$".to_string()),
+                Some(
+                    "$body$CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $body$ SELECT 1 $body$"
+                        .to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn dollar_quoted_sql_bodies_tokenize_as_literals() {
+        let left = "DO $$\nBEGIN\n  PERFORM 1;\nEND $$;\n";
+        let right = "DO $body$\nBEGIN\n  PERFORM 2;\nEND $body$;\n";
+        let options = DetectOptions {
+            min_tokens: 3,
+            block_min_tokens: 3,
+            block_min_lines: 1,
+            ..DetectOptions::default()
+        };
+        let outcome = detect_with_options(
+            &[input("sql/a.sql", left), input("sql/b.sql", right)],
+            &options,
+            false,
+        );
+        assert!(
+            outcome.retained.iter().any(|cluster| {
+                cluster.language == "SQL"
+                    && matches!(cluster.kind.as_str(), "exact" | "normalized")
+                    && cluster.locations.len() == 2
+            }),
+            "expected a SQL cluster across dollar-quoted bodies: {:?}",
+            outcome.retained
+        );
     }
 
     #[test]
