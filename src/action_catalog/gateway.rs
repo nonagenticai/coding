@@ -711,15 +711,13 @@ fn op_description(op: GithubOp) -> String {
             "Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS)."
         }
         GithubAccess::Write => {
-            "Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS) and must \
-             be private; public repositories and protected default branches are refused before \
-             any GitHub call."
+            "Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); \
+             protected default branches are refused before any GitHub call."
         }
         GithubAccess::Admin => {
             "Elevated write: the repository must be on the admin allowlist \
-             (CODING_GITHUB_ADMIN_REPOS, falling back to CODING_OUTPUT_REPOS) and must be private; \
-             public repositories and protected default branches are refused before any GitHub \
-             call."
+             (CODING_GITHUB_ADMIN_REPOS, falling back to CODING_OUTPUT_REPOS); protected default \
+             branches are refused before any GitHub call."
         }
     };
     format!("{} {access}", op_intent(op))

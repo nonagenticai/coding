@@ -605,7 +605,7 @@ async fn git_stub_api(AxumState(stub): AxumState<GitStub>, request: Request<Body
             .into_response();
     }
     if method == Method::GET && path == "/repos/write/repo" {
-        return Json(json!({"private": true, "default_branch": "main"})).into_response();
+        return Json(json!({"private": false, "default_branch": "main"})).into_response();
     }
     if method == Method::GET && path == "/repos/write/repo/git/ref/heads/main" {
         return Json(json!({"object": {"sha": BASE_COMMIT}})).into_response();
@@ -710,7 +710,7 @@ async fn fetch_imports_allowlisted_tree_and_explicit_push_writes_to_output_repo(
     assert_eq!(refused["error"]["code"], "source_repo_not_allowed");
     assert_eq!(requests.lock().expect("requests").len(), before);
 
-    // Explicit push to the allowlisted private output repo creates the remote branch.
+    // Explicit push to the allowlisted public output repo creates the remote branch.
     let (status, pushed) = post_json_at(
         &state,
         TENANT,
