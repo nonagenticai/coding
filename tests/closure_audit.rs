@@ -1,6 +1,7 @@
 //! Closure audit rules, determinism, recheck, action catalog contract and the GitHub collector
 //! against a local stub API. No database: the audit is pure and the collector is worker-side.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Request, State};
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 use coding::action_catalog;
 use coding::closure_audit::{
     CLOSURE_SNAPSHOT_SCHEMA, ClosedIssue, ClosedPull, ClosureAuditSpec, ClosureSnapshot, Finding,
-    PullFile, build_recheck, scan_tree, scan_tree_with, validate_spec,
+    PullFile, RULE_SET, build_recheck, scan_tree, scan_tree_with, validate_spec,
 };
 use coding::closure_snapshot::fetch_with_allowlist;
 use coding::github_app::GitHubApp;
@@ -1042,6 +1043,7 @@ fn deferred_phrases_are_explicit_and_promised_paths_are_dod_scoped() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn comment_and_body_truncation_makes_text_dependent_findings_unverified() {
     for section in ["comments", "bodies"] {
         let snapshot = ClosureSnapshot {
@@ -1066,8 +1068,30 @@ fn comment_and_body_truncation_makes_text_dependent_findings_unverified() {
                     "The remaining work is deferred to phase 2; tracked in #99.",
                     vec![1],
                 ),
+                // Body-derived missing path: `claim.missing_path` reads `issue.body` and must
+                // not be confirmed while bodies capture (or comments capture) is truncated.
+                issue(
+                    74,
+                    "## Definition of Done\nDone: `docs/missing.md`.\n",
+                    vec![1],
+                ),
+                // An open tracker still wins as tracked_debt over truncation.
+                issue(
+                    75,
+                    "## Definition of Done\n- [ ] custom open box\nDone: `docs/missing.md`; follow-up tracked in #99.\n",
+                    vec![1],
+                ),
+                issue(
+                    76,
+                    "## Definition of Done\n\
+                     | Scenario | Evidence at completion | Verify: |\n\
+                     |---|---|---|\n\
+                     | `@verify=T.1` | PENDING | test_t |\n\n\
+                     Follow-up tracked in #99.\n",
+                    vec![1],
+                ),
             ],
-            pulls: vec![merged_pull(1, vec![70, 71, 72, 73], Vec::new())],
+            pulls: vec![merged_pull(1, vec![70, 71, 72, 73, 74, 75, 76], Vec::new())],
             open_issues: vec![99],
             truncated: true,
             truncated_sections: vec![section.to_owned()],
@@ -1078,6 +1102,7 @@ fn comment_and_body_truncation_makes_text_dependent_findings_unverified() {
             (70, "closure.unchecked_dod"),
             (71, "closure.unfilled_dod"),
             (72, "closure.detached_deferral"),
+            (74, "claim.missing_path"),
         ] {
             let closed_ref = format!("issue#{number}");
             let finding = findings
@@ -1089,6 +1114,23 @@ fn comment_and_body_truncation_makes_text_dependent_findings_unverified() {
             assert_eq!(
                 finding.classification, "unverified",
                 "{section} truncation must not confirm {rule}: {finding:?}"
+            );
+        }
+        for (number, rule) in [
+            (75, "closure.unchecked_dod"),
+            (75, "claim.missing_path"),
+            (76, "closure.unfilled_dod"),
+        ] {
+            let closed_ref = format!("issue#{number}");
+            let finding = findings
+                .iter()
+                .find(|f| f.closed_ref == closed_ref && f.rule_id == rule)
+                .unwrap_or_else(|| {
+                    panic!("{rule} missing for {closed_ref} under {section} truncation")
+                });
+            assert_eq!(
+                finding.classification, "tracked_debt",
+                "{section} truncation must keep the open-tracker tracked_debt precedence for {rule}: {finding:?}"
             );
         }
         assert!(
@@ -1109,12 +1151,20 @@ fn comment_and_body_truncation_makes_text_dependent_findings_unverified() {
             .find(|f| f.closed_ref == "issue#70" && f.rule_id == "closure.unchecked_dod")
             .expect("unchecked dod finding");
         assert_eq!(confirmed.classification, "confirmed");
+        let missing_confirmed = clean_findings
+            .iter()
+            .find(|f| f.closed_ref == "issue#74" && f.rule_id == "claim.missing_path")
+            .expect("missing path finding");
+        assert_eq!(missing_confirmed.classification, "confirmed");
     }
 }
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn calibrated_rules_match_measured_precision_and_replay_truncated_snapshot() {
+fn calibrated_rules_match_measured_precision_and_excerpt_basis_regression() {
+    // Excerpt-basis regression, not a full snapshot+tree replay: the fixture embeds one exact
+    // issue-body excerpt per verified real finding from snapshot job b411f430; this test runs
+    // the real rule engine over a synthetic `ClosureSnapshot` assembled from those excerpts.
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/closure_audit/calibration.json"))
             .expect("calibration fixture parses");
@@ -1122,25 +1172,50 @@ fn calibrated_rules_match_measured_precision_and_replay_truncated_snapshot() {
         fixture["schema"].as_str(),
         Some("coding.closure_audit_calibration/1")
     );
+    assert_eq!(fixture["rule_set"].as_str(), Some(RULE_SET));
+    assert_eq!(RULE_SET, "v5");
+    let basis = fixture["provenance"]["basis"]
+        .as_str()
+        .expect("fixture provenance basis");
+    assert!(basis.contains("excerpt-basis"), "{basis}");
+    assert!(basis.contains("not a full snapshot+tree replay"), "{basis}");
+    assert_eq!(
+        fixture["provenance"]["snapshot_job"].as_str(),
+        Some("b411f430-eab3-454d-9f07-383bbb8fc2af")
+    );
+    assert_eq!(
+        fixture["provenance"]["v2_job"].as_str(),
+        Some("356fcea4-bb40-421f-a681-386ac4889147")
+    );
+    assert_eq!(
+        fixture["provenance"]["v3_job"].as_str(),
+        Some("c2544f5a-bb7e-4396-965d-75574eb9cc9f")
+    );
+    let truncated_sections: Vec<&str> = fixture["snapshot"]["truncated_sections"]
+        .as_array()
+        .expect("snapshot truncated_sections")
+        .iter()
+        .map(|section| section.as_str().expect("section name"))
+        .collect();
+    assert_eq!(truncated_sections, vec!["comments", "files"]);
 
-    // Measured precision table from the verified conveyor sweep (issue #171).
+    let cases = fixture["cases"].as_array().expect("cases");
+    assert_eq!(
+        cases.len(),
+        16,
+        "2 dropped-FP cases (3 paths) + 14 per-finding kept cases"
+    );
+
+    // Precision table and residual false-positive classes are asserted against the fixture's
+    // measured totals and per-finding cases rather than a duplicate hard-coded table.
     let precision = fixture["precision"].as_array().expect("precision table");
-    let expected_precision = [
-        ("closure.no_merged_pr", 80, 0),
-        ("closure.unmerged_pr", 19, 0),
-        ("closure.detached_deferral", 45, 2),
-        ("closure.unchecked_dod", 173, 12),
-        ("closure.unfilled_dod", 93, 0),
-        ("claim.missing_path", 136, 0),
-    ];
-    assert_eq!(precision.len(), expected_precision.len());
-    for (rule, v2_confirmed, verified_real) in expected_precision {
-        let row = precision
-            .iter()
-            .find(|row| row["rule"].as_str() == Some(rule))
-            .unwrap_or_else(|| panic!("precision row for {rule}"));
-        assert_eq!(row["v2_confirmed"].as_u64(), Some(v2_confirmed), "{rule}");
-        assert_eq!(row["verified_real"].as_u64(), Some(verified_real), "{rule}");
+    let mut precision_by_rule: BTreeMap<&str, &Value> = BTreeMap::new();
+    for row in precision {
+        let rule = row["rule"].as_str().expect("precision rule");
+        assert!(
+            precision_by_rule.insert(rule, row).is_none(),
+            "duplicate precision row for {rule}"
+        );
         assert!(
             row["dominant_fp_class"]
                 .as_str()
@@ -1148,106 +1223,345 @@ fn calibrated_rules_match_measured_precision_and_replay_truncated_snapshot() {
             "{rule} needs a recorded FP class"
         );
     }
-    assert_eq!(
-        fixture["verified_real_findings"]["total"].as_u64(),
-        Some(14)
+    let residual = fixture["residual_fp_classes_v3"]
+        .as_object()
+        .expect("residual_fp_classes_v3 object");
+    assert!(!residual.is_empty());
+    for (rule, classes) in residual {
+        let list = classes.as_array().expect("residual classes array");
+        assert!(!list.is_empty(), "{rule} needs at least one residual class");
+        assert!(
+            list.iter()
+                .all(|class| class.as_str().is_some_and(|text| !text.is_empty())),
+            "{rule} residual classes must be non-empty strings"
+        );
+        assert!(
+            precision_by_rule.contains_key(rule.as_str()),
+            "{rule} residual class must have a precision row"
+        );
+    }
+    for expected_rule in [
+        "claim.missing_path",
+        "closure.unchecked_dod",
+        "closure.unfilled_dod",
+        "closure.detached_deferral",
+    ] {
+        assert!(
+            residual.contains_key(expected_rule),
+            "missing residual classes for {expected_rule}"
+        );
+    }
+    let missing_classes = residual["claim.missing_path"]
+        .as_array()
+        .expect("claim residual classes");
+    assert!(
+        missing_classes.iter().any(|class| class
+            .as_str()
+            .is_some_and(|text| text.contains("negative-existence"))),
+        "claim.missing_path residual classes must name negative-existence promises"
     );
-    assert_eq!(
-        fixture["verified_real_findings"]["by_rule"]["closure.detached_deferral"]["count"].as_u64(),
-        Some(2)
-    );
-    assert_eq!(
-        fixture["verified_real_findings"]["by_rule"]["closure.unchecked_dod"]["count"].as_u64(),
-        Some(12)
+    assert!(
+        missing_classes
+            .iter()
+            .any(|class| class.as_str().is_some_and(|text| text.contains("Gherkin"))),
+        "claim.missing_path residual classes must name illustrative Gherkin"
     );
 
-    let cases = fixture["cases"].as_array().expect("cases");
-    let mut numbers = std::collections::BTreeSet::new();
-    let mut bodies = std::collections::BTreeMap::new();
+    // Build one issue body per case issue from the per-finding entries. Entries that share an
+    // issue (issue#18's three findings) must carry the same excerpt.
+    let mut issue_bodies: BTreeMap<u64, String> = BTreeMap::new();
     for case in cases {
-        let number = case["issue"].as_u64().expect("issue number");
-        assert!(
-            numbers.insert(number),
-            "duplicate calibration case {number}"
-        );
-        bodies.insert(number, case["body"].as_str().expect("case body").to_owned());
+        let issue = case["issue"].as_u64().expect("issue number");
+        let body = case["body"].as_str().expect("case body");
+        if let Some(existing) = issue_bodies.get(&issue) {
+            assert_eq!(
+                existing.as_str(),
+                body,
+                "case excerpts disagree for issue#{issue}"
+            );
+        } else {
+            issue_bodies.insert(issue, body.to_owned());
+        }
     }
+    assert_eq!(
+        issue_bodies.len(),
+        14,
+        "12 verified issues plus the 2 dropped-FP issues"
+    );
     let snapshot_for = |truncated: bool| ClosureSnapshot {
         schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
-        issues: numbers
+        issues: issue_bodies
             .iter()
-            .map(|number| {
-                issue(
-                    *number,
-                    bodies.get(number).map_or("", String::as_str),
-                    vec![1],
-                )
-            })
+            .map(|(number, body)| issue(*number, body, vec![1]))
             .collect(),
         pulls: vec![merged_pull(
             1,
-            numbers.iter().copied().collect(),
+            issue_bodies.keys().copied().collect(),
             Vec::new(),
         )],
         truncated,
         truncated_sections: if truncated {
-            vec!["comments".to_owned(), "files".to_owned()]
+            truncated_sections
+                .iter()
+                .map(|section| (*section).to_owned())
+                .collect()
         } else {
             Vec::new()
         },
         ..ClosureSnapshot::default()
     };
-    let clean = scan_tree(&tree_of(&[]), &snapshot_for(false))
+    let tree_files: Vec<(&str, &str)> = fixture["tree_paths_present"]
+        .as_array()
+        .expect("tree_paths_present")
+        .iter()
+        .map(|path| (path.as_str().expect("tree path"), ""))
+        .collect();
+    let tree = tree_of(&tree_files);
+    let clean = scan_tree(&tree, &snapshot_for(false))
         .expect("clean scan")
         .findings;
-    let truncated = scan_tree(&tree_of(&[]), &snapshot_for(true))
+    let truncated = scan_tree(&tree, &snapshot_for(true))
         .expect("truncated scan")
         .findings;
 
-    let mut dropped = 0usize;
-    let mut kept = 0usize;
+    // The real rule engine over the fixture produces exactly the 14 verified real findings:
+    // 12 closure.unchecked_dod + 2 closure.detached_deferral, and no other rule.
+    let mut clean_rule_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for finding in &clean {
+        *clean_rule_counts
+            .entry(finding.rule_id.as_str())
+            .or_default() += 1;
+    }
+    assert_eq!(clean.len(), 14, "clean fixture scan findings: {clean:#?}");
+    assert_eq!(clean_rule_counts.get("closure.unchecked_dod"), Some(&12));
+    assert_eq!(clean_rule_counts.get("closure.detached_deferral"), Some(&2));
+    assert_eq!(
+        clean_rule_counts.len(),
+        2,
+        "unexpected rule output: {clean_rule_counts:?}"
+    );
+    assert!(
+        clean
+            .iter()
+            .all(|finding| finding.classification == "confirmed"),
+        "{clean:#?}"
+    );
+    assert_eq!(
+        truncated.len(),
+        14,
+        "truncated fixture scan findings: {truncated:#?}"
+    );
+    assert!(
+        truncated
+            .iter()
+            .all(|finding| finding.classification == "unverified"),
+        "{truncated:#?}"
+    );
+
+    let mut dropped_paths = BTreeSet::new();
+    let mut kept_findings = 0usize;
+    let mut kept_issues = BTreeSet::new();
+    let mut kept_by_rule: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut unchecked_issues = BTreeSet::new();
+    let mut unchecked_per_issue: BTreeMap<u64, usize> = BTreeMap::new();
     for case in cases {
-        let number = case["issue"].as_u64().expect("issue number");
+        let issue_number = case["issue"].as_u64().expect("issue number");
         let rule = case["rule"].as_str().expect("rule");
-        let closed_ref = format!("issue#{number}");
+        let closed_ref = format!("issue#{issue_number}");
         match case["kind"].as_str() {
             Some("dropped_false_positive") => {
+                assert!(
+                    !clean.iter().any(|f| f.closed_ref == closed_ref),
+                    "{closed_ref} must produce no finding on the clean fixture scan"
+                );
+                assert!(
+                    !truncated.iter().any(|f| f.closed_ref == closed_ref),
+                    "{closed_ref} must produce no finding on the truncated fixture scan"
+                );
                 for path in case["paths"].as_array().expect("paths") {
                     let path = path.as_str().expect("path");
-                    dropped += 1;
+                    dropped_paths.insert(path.to_owned());
                     assert!(
                         !clean.iter().any(|f| f.rule_id == rule
                             && f.closed_ref == closed_ref
-                            && f.evidence.as_str() == path),
+                            && f.evidence == path),
                         "{closed_ref} {path} must not be confirmed as {rule}"
                     );
                     assert!(
                         !truncated.iter().any(|f| f.rule_id == rule
                             && f.closed_ref == closed_ref
-                            && f.evidence.as_str() == path),
+                            && f.evidence == path),
                         "{closed_ref} {path} must stay dropped on the truncated snapshot"
                     );
                 }
             }
             Some("kept_real_finding") => {
-                kept += 1;
+                kept_findings += 1;
+                kept_issues.insert(issue_number);
+                *kept_by_rule.entry(rule).or_default() += 1;
+                if rule == "closure.unchecked_dod" {
+                    unchecked_issues.insert(issue_number);
+                    *unchecked_per_issue.entry(issue_number).or_default() += 1;
+                } else {
+                    assert_eq!(rule, "closure.detached_deferral");
+                }
+                assert!(
+                    case["snapshot_line"].as_u64().is_some_and(|line| line > 0),
+                    "{} needs a snapshot line",
+                    case["id"]
+                );
+                let matches_finding = |finding: &&Finding| -> bool {
+                    if finding.closed_ref != closed_ref || finding.rule_id != rule {
+                        return false;
+                    }
+                    match rule {
+                        "closure.unchecked_dod" => case["expected_evidence"]
+                            .as_str()
+                            .is_some_and(|expected| finding.evidence == expected),
+                        "closure.detached_deferral" => case["expected_evidence_contains"]
+                            .as_str()
+                            .is_some_and(|expected| finding.evidence.contains(expected)),
+                        other => panic!("unexpected kept rule {other}"),
+                    }
+                };
+                let case_id = case["id"].as_str().expect("case id");
                 let confirmed = clean
                     .iter()
-                    .find(|f| f.rule_id == rule && f.closed_ref == closed_ref)
-                    .unwrap_or_else(|| panic!("{rule} must fire for {closed_ref}"));
-                assert_eq!(confirmed.classification, "confirmed", "{closed_ref} {rule}");
+                    .find(|f| matches_finding(f))
+                    .unwrap_or_else(|| panic!("{rule} must fire for {closed_ref} ({case_id})"));
+                assert_eq!(
+                    confirmed.classification, "confirmed",
+                    "{closed_ref} {rule} ({case_id})"
+                );
                 let retained = truncated
                     .iter()
-                    .find(|f| f.rule_id == rule && f.closed_ref == closed_ref)
-                    .unwrap_or_else(|| panic!("{rule} must be kept for {closed_ref}"));
+                    .find(|f| matches_finding(f))
+                    .unwrap_or_else(|| panic!("{rule} must be kept for {closed_ref} ({case_id})"));
                 assert_eq!(
                     retained.classification, "unverified",
-                    "truncated comments must not confirm {closed_ref} {rule}"
+                    "truncated comments must not confirm {closed_ref} {rule} ({case_id})"
                 );
             }
             other => panic!("unknown calibration case kind {other:?}"),
         }
     }
-    assert_eq!(dropped, 3, "three confirmed false positives dropped");
-    assert_eq!(kept, 12, "one representative case per verified real issue");
+    assert_eq!(
+        dropped_paths,
+        BTreeSet::from([
+            "docs/blog/role-map.md".to_owned(),
+            "docs/blog/taxonomy.json".to_owned(),
+            "scripts/does-not-exist.sh".to_owned(),
+        ]),
+        "the three dropped confirmed FP paths (#1721 and #2017)"
+    );
+    assert_eq!(kept_findings, 14, "all 14 verified real findings recorded");
+    assert_eq!(kept_issues.len(), 12, "14 findings span 12 verified issues");
+    assert_eq!(unchecked_issues.len(), 10, "unchecked_dod spans 10 issues");
+    assert_eq!(unchecked_per_issue.values().sum::<usize>(), 12);
+    assert_eq!(
+        unchecked_per_issue.get(&18),
+        Some(&3),
+        "follow-up conveyor#3361 records three #18 unchecked_dod findings (lines 86, 87, 88)"
+    );
+    assert_eq!(
+        unchecked_per_issue.len(),
+        10,
+        "the other verified unchecked_dod issues carry one finding each"
+    );
+    assert_eq!(kept_by_rule.get("closure.unchecked_dod"), Some(&12));
+    assert_eq!(kept_by_rule.get("closure.detached_deferral"), Some(&2));
+
+    // The fixture's verified-real declaration agrees with its per-finding cases.
+    let declared = &fixture["verified_real_findings"];
+    assert_eq!(declared["total"].as_u64(), Some(14));
+    assert_eq!(declared["issues"].as_u64(), Some(12));
+    assert_eq!(
+        declared["by_rule"]["closure.unchecked_dod"]["count"].as_u64(),
+        Some(12)
+    );
+    assert_eq!(
+        declared["by_rule"]["closure.detached_deferral"]["count"].as_u64(),
+        Some(2)
+    );
+    let declared_unchecked_issues: BTreeSet<u64> =
+        declared["by_rule"]["closure.unchecked_dod"]["issues"]
+            .as_array()
+            .expect("declared unchecked issues")
+            .iter()
+            .map(|number| number.as_u64().expect("issue number"))
+            .collect();
+    assert_eq!(declared_unchecked_issues, unchecked_issues);
+    let declared_detached_issues: BTreeSet<u64> = declared["by_rule"]["closure.detached_deferral"]
+        ["issues"]
+        .as_array()
+        .expect("declared detached issues")
+        .iter()
+        .map(|number| number.as_u64().expect("issue number"))
+        .collect();
+    let declared_all_issues: BTreeSet<u64> = declared_unchecked_issues
+        .union(&declared_detached_issues)
+        .copied()
+        .collect();
+    assert_eq!(declared_all_issues, kept_issues);
+    assert_eq!(
+        declared["by_rule"]["closure.unchecked_dod"]["findings"]
+            .as_array()
+            .expect("declared unchecked findings")
+            .len(),
+        12
+    );
+
+    // Precision table values are derived from the fixture's kept cases and measured totals.
+    let precision_sum = |field: &str| -> u64 {
+        precision
+            .iter()
+            .map(|row| {
+                row[field]
+                    .as_u64()
+                    .unwrap_or_else(|| panic!("numeric precision field {field}"))
+            })
+            .sum()
+    };
+    for (rule, row) in &precision_by_rule {
+        let fixture_real = kept_by_rule.get(*rule).copied().unwrap_or(0);
+        assert_eq!(
+            row["verified_real"].as_u64(),
+            Some(fixture_real),
+            "{rule} verified_real must equal the fixture's kept cases"
+        );
+        let v2_confirmed = row["v2_confirmed"].as_u64().expect("v2_confirmed");
+        let v2_unverified = row["v2_unverified"].as_u64().expect("v2_unverified");
+        let v3_confirmed = row["v3_confirmed"].as_u64().expect("v3_confirmed");
+        assert!(
+            v2_confirmed > 0 || v2_unverified > 0 || v3_confirmed > 0,
+            "{rule} measured counts must not all be zero"
+        );
+    }
+    for rule in kept_by_rule.keys() {
+        assert!(
+            precision_by_rule.contains_key(rule),
+            "precision table missing kept rule {rule}"
+        );
+    }
+    let audit_v2 = &fixture["audit_runs"]["v2_findings"];
+    let audit_v3 = &fixture["audit_runs"]["v3_findings"];
+    assert_eq!(
+        precision_sum("v2_confirmed"),
+        audit_v2["confirmed"].as_u64().expect("v2 confirmed")
+    );
+    assert_eq!(
+        precision_sum("v2_unverified"),
+        audit_v2["unverified"].as_u64().expect("v2 unverified")
+    );
+    assert_eq!(
+        precision_sum("v3_confirmed"),
+        audit_v3["confirmed"].as_u64().expect("v3 confirmed")
+    );
+    let v3_total = audit_v3["total"].as_u64().expect("v3 total");
+    assert_eq!(
+        v3_total,
+        audit_v3["confirmed"].as_u64().expect("v3 confirmed")
+            + audit_v3["tracked_debt"].as_u64().expect("v3 tracked_debt")
+            + audit_v3["unverified"].as_u64().expect("v3 unverified")
+    );
 }
