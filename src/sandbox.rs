@@ -1604,8 +1604,10 @@ impl Sandbox {
 #[must_use]
 pub fn resources_for(kind: JobKind) -> Value {
     let (request_cpu, request_memory, limit_cpu, limit_memory_mib) = match kind {
-        JobKind::Build | JobKind::Test | JobKind::Check => ("1", "2Gi", "4", 10_240),
-        JobKind::Lint | JobKind::Analyze | JobKind::Command => ("1", "2Gi", "4", 7_168),
+        JobKind::Build | JobKind::Test | JobKind::Check | JobKind::Analyze => {
+            ("1", "2Gi", "4", 10_240)
+        }
+        JobKind::Lint | JobKind::Command => ("1", "2Gi", "4", 7_168),
         _ => ("500m", "1Gi", "1", 2_048),
     };
     let limit_memory = format!("{limit_memory_mib}Mi");
@@ -1830,8 +1832,14 @@ mod tests {
             let resources = resources_for(kind);
             assert_eq!(resources["requests"]["memory"], "2Gi");
             assert_eq!(resources["limits"]["cpu"], "4");
-            assert_eq!(resources["limits"]["memory"], "7168Mi", "{kind:?}");
         }
+        // Exhaustive duplication discovery is the heaviest non-compile job: it gets the compile
+        // tier's 10 GiB limit (measured OOM at 7 GiB on the planningstool tree).
+        assert_eq!(
+            resources_for(JobKind::Analyze)["limits"]["memory"],
+            "10240Mi"
+        );
+        assert_eq!(resources_for(JobKind::Lint)["limits"]["memory"], "7168Mi");
         // The single-tool kinds stay where they were.
         assert_eq!(resources_for(JobKind::Scan)["limits"]["memory"], "2048Mi");
     }

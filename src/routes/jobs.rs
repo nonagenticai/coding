@@ -85,11 +85,7 @@ pub async fn create_job(
             .as_ref()
             .and_then(|spec| spec.repo.split_once('/'))
             .map_or("", |(org, _)| org);
-        if !state
-            .create_orgs
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(org))
-        {
+        if !crate::allowlist::org_allowed(&state.create_orgs, org) {
             return AppError::coded(
                 StatusCode::BAD_REQUEST,
                 "create_org_not_allowed",

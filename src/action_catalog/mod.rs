@@ -1051,10 +1051,11 @@ mod tests {
             JobKind::Architecture => 26,
             JobKind::Traceability => 27,
             JobKind::Impact => 28,
-            JobKind::Contract => 29,
-            JobKind::CiWait => 30,
-            JobKind::Hunt => 31,
-            JobKind::ClosureAudit => 32,
+            JobKind::Redundancy => 29,
+            JobKind::Contract => 30,
+            JobKind::CiWait => 31,
+            JobKind::Hunt => 32,
+            JobKind::ClosureAudit => 33,
         }
     }
 
@@ -1090,6 +1091,7 @@ mod tests {
             JobKind::Architecture,
             JobKind::Traceability,
             JobKind::Impact,
+            JobKind::Redundancy,
             JobKind::Contract,
             JobKind::CiWait,
             JobKind::Hunt,

@@ -52,7 +52,7 @@ use crate::runner::security::{self, ToolRun, Tools};
 use crate::symbols;
 
 /// The most files the structure, complexity and duplication families analyze from one tree.
-pub const MAX_ANALYSIS_FILES: usize = 1_000;
+pub const MAX_ANALYSIS_FILES: usize = 5_000;
 /// The raw walk cap before scope/language/policy filtering; generous so unsupported files do
 /// not consume the analysis cap. Exceeding it is reported as `walk_cap`.
 pub const MAX_ANALYSIS_WALK_FILES: usize = 50_000;
@@ -75,6 +75,7 @@ pub(crate) enum AnalyzeEcosystem {
     Php,
     CSharp,
     Html,
+    Css,
     Shell,
     Unknown,
 }
@@ -93,6 +94,7 @@ impl AnalyzeEcosystem {
             Self::Php => "php",
             Self::CSharp => "csharp",
             Self::Html => "html",
+            Self::Css => "css",
             Self::Shell => "shell",
             Self::Unknown => "unknown",
         }
@@ -111,6 +113,7 @@ impl AnalyzeEcosystem {
             Self::Php => "PHP",
             Self::CSharp => "C#",
             Self::Html => "static/HTML",
+            Self::Css => "CSS",
             Self::Shell => "shell",
             Self::Unknown => "unknown",
         }
@@ -142,12 +145,14 @@ impl AnalyzeEcosystem {
             AnalyzeFamily::Hunts,
         ];
         const HUNTS_ONLY: &[AnalyzeFamily] = &[AnalyzeFamily::Hunts];
+        const DUPLICATION_ONLY: &[AnalyzeFamily] = &[AnalyzeFamily::Duplication];
         match self {
             Self::Rust | Self::Python | Self::JavaScript | Self::TypeScript | Self::Go => FULL,
             Self::C => C_FAMILIES,
             Self::Java | Self::CSharp => JAVA_CSHARP_FAMILIES,
             Self::Ruby | Self::Php => HUNTS_ONLY,
-            Self::Html | Self::Shell | Self::Unknown => &[],
+            Self::Html | Self::Css => DUPLICATION_ONLY,
+            Self::Shell | Self::Unknown => &[],
         }
     }
 
@@ -189,9 +194,16 @@ impl AnalyzeEcosystem {
                     self.display()
                 )
             }
-            (Self::Html | Self::Shell | Self::Unknown, AnalyzeFamily::Duplication) => format!(
+            (Self::Html | Self::Css, AnalyzeFamily::Structure | AnalyzeFamily::Complexity) => {
+                format!(
+                    "no tree-sitter outline/complexity for {} trees; only duplication supports them \
+                 (HTML element/Jinja region, CSS rule-block, Svelte script/style/markup and SQL statement units)",
+                    self.display()
+                )
+            }
+            (Self::Shell | Self::Unknown, AnalyzeFamily::Duplication) => format!(
                 "no source parser for {} trees; duplication supports Rust, Python, JavaScript, \
-                 TypeScript, Go, C/C++, Java and C#",
+                 TypeScript, Go, C/C++, Java, C#, HTML/Jinja, CSS, Svelte and SQL",
                 self.display()
             ),
             _ => format!(
@@ -291,7 +303,11 @@ const SOURCE_EXTENSION_ECOSYSTEMS: &[(AnalyzeEcosystem, &[&str])] = &[
     (AnalyzeEcosystem::CSharp, &["cs"]),
     (AnalyzeEcosystem::Ruby, &["rb"]),
     (AnalyzeEcosystem::Php, &["php"]),
-    (AnalyzeEcosystem::Html, &["html", "htm"]),
+    (
+        AnalyzeEcosystem::Html,
+        &["html", "htm", "jinja", "jinja2", "j2"],
+    ),
+    (AnalyzeEcosystem::Css, &["css"]),
     (AnalyzeEcosystem::Shell, &["sh", "bash", "zsh"]),
 ];
 
@@ -4174,6 +4190,10 @@ mod tests {
             ("php", AnalyzeEcosystem::Php),
             ("html", AnalyzeEcosystem::Html),
             ("htm", AnalyzeEcosystem::Html),
+            ("jinja", AnalyzeEcosystem::Html),
+            ("jinja2", AnalyzeEcosystem::Html),
+            ("j2", AnalyzeEcosystem::Html),
+            ("css", AnalyzeEcosystem::Css),
             ("sh", AnalyzeEcosystem::Shell),
             ("bash", AnalyzeEcosystem::Shell),
             ("zsh", AnalyzeEcosystem::Shell),
@@ -4356,7 +4376,14 @@ mod tests {
                 .applicable()
                 .contains(&AnalyzeFamily::Dependency)
         );
-        assert_eq!(AnalyzeEcosystem::Html.applicable().len(), 0);
+        assert_eq!(
+            AnalyzeEcosystem::Html.applicable(),
+            &[AnalyzeFamily::Duplication]
+        );
+        assert_eq!(
+            AnalyzeEcosystem::Css.applicable(),
+            &[AnalyzeFamily::Duplication]
+        );
         assert_eq!(AnalyzeEcosystem::Shell.applicable().len(), 0);
         let java_families = &[
             AnalyzeFamily::Structure,
@@ -4372,10 +4399,16 @@ mod tests {
 
     #[test]
     fn duplication_is_unadvertised_for_unsupported_ecosystems() {
+        for ecosystem in [AnalyzeEcosystem::Html, AnalyzeEcosystem::Css] {
+            assert!(
+                ecosystem.supports(AnalyzeFamily::Duplication),
+                "{} should support duplication",
+                ecosystem.display()
+            );
+        }
         for ecosystem in [
             AnalyzeEcosystem::Ruby,
             AnalyzeEcosystem::Php,
-            AnalyzeEcosystem::Html,
             AnalyzeEcosystem::Shell,
             AnalyzeEcosystem::Unknown,
         ] {
@@ -5201,25 +5234,27 @@ mod tests {
             },
         };
         let report = run_duplication(&dir, &spec).duplication.expect("report");
-        assert_eq!(report.files, 2, "{report:?}");
+        assert_eq!(report.files, 3, "{report:?}");
         let coverage = &report.coverage;
-        // Nine files are walked: the seven paths plus src/page.html and .jscpd.json, which is
-        // outside the request scope like outside/other.py.
+        // Nine files are walked: the seven paths plus src/page.html (now supported as HTML) and
+        // .jscpd.json, which is outside the request scope like outside/other.py.
         assert_eq!(coverage.files_walked, 9);
         assert_eq!(coverage.files_eligible, 7);
         assert_eq!(coverage.files_outside_scope, 2);
-        assert_eq!(coverage.files_analyzed, 2);
+        assert_eq!(coverage.files_analyzed, 3);
         assert_eq!(coverage.files_skipped.excluded_scope, 1);
         assert_eq!(coverage.files_skipped.excluded_config, 2);
         assert_eq!(coverage.files_skipped.excluded_default, 1);
-        assert_eq!(coverage.files_skipped.unsupported_language, 1);
+        assert_eq!(coverage.files_skipped.unsupported_language, 0);
         assert_eq!(coverage.files_skipped.too_large, 0);
         assert_eq!(coverage.files_skipped.unreadable, 0);
         assert_eq!(coverage.files_skipped.cap, 0);
         assert!(coverage.partition_valid());
-        assert_eq!(coverage.unsupported_extensions.len(), 1);
-        assert_eq!(coverage.unsupported_extensions[0].extension, "html");
-        assert_eq!(coverage.unsupported_extensions[0].files, 1);
+        assert!(
+            coverage.unsupported_extensions.is_empty(),
+            "HTML and CSS are supported, not listed as unsupported: {:?}",
+            coverage.unsupported_extensions
+        );
         let matched = |pattern: &str| {
             report
                 .exclusions
@@ -5235,6 +5270,62 @@ mod tests {
         assert_eq!(matched("**/ignored/**"), 1);
         assert_eq!(matched("**/snapshots/**"), 2);
         assert_eq!(matched("src/generated/**"), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplication_walk_analyzes_html_jinja_and_css_and_omits_them_from_unsupported() {
+        let dir = temp_tree("html-css-supported");
+        std::fs::write(
+            dir.join("page.html"),
+            "<html><body><div class=\"x\">Hello</div></body></html>\n",
+        )
+        .expect("html");
+        std::fs::write(
+            dir.join("card.jinja"),
+            "{% macro card(x) %}\n<p>{{ x }}</p>\n{% endmacro %}\n",
+        )
+        .expect("jinja");
+        std::fs::write(
+            dir.join("style.css"),
+            ".card {\n  color: red;\n  padding: 8px;\n  margin: 4px;\n}\n",
+        )
+        .expect("css");
+        std::fs::write(
+            dir.join("App.svelte"),
+            "<script>\n  const total = items.length;\n</script>\n<section class=\"card\">\n  <p>{total}</p>\n</section>\n",
+        )
+        .expect("svelte");
+        std::fs::write(
+            dir.join("schema.sql"),
+            "SELECT id, email FROM users WHERE active = 1;\n",
+        )
+        .expect("sql");
+        std::fs::write(dir.join("notes.txt"), "not code\n").expect("txt");
+        let report = run_duplication(&dir, &AnalyzeSpec::default())
+            .duplication
+            .expect("report");
+        assert_eq!(report.files, 5, "{report:?}");
+        assert_eq!(report.coverage.files_skipped.unsupported_language, 1);
+        let extensions: Vec<&str> = report
+            .coverage
+            .unsupported_extensions
+            .iter()
+            .map(|entry| entry.extension.as_str())
+            .collect();
+        assert_eq!(extensions, vec!["txt"], "{report:?}");
+        assert!(
+            !report
+                .coverage
+                .unsupported_extensions
+                .iter()
+                .any(|entry| matches!(
+                    entry.extension.as_str(),
+                    "html" | "jinja" | "css" | "svelte" | "sql"
+                )),
+            "{report:?}"
+        );
+        assert!(report.coverage.partition_valid());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1040,7 +1040,7 @@ async fn reaper_keeps_multi_source_workspace_refs() {
     db.finish().await;
 }
 
-/// The five code-intelligence batch kinds run worker-side with no Pod and return the same
+/// The six code-intelligence batch kinds run worker-side with no Pod and return the same
 /// JSON document (schema, caps, deterministic digest) as the matching workspace route for the
 /// same tree. Inline and uploaded sources yield the same graph document too.
 #[allow(clippy::too_many_lines)] // reason: one equivalence journey across all five kinds and source forms.
@@ -1117,6 +1117,12 @@ async fn intelligence_batch_jobs_match_the_workspace_routes() {
                 "include_workspace_diff": false
             }),
             "coding.impact/1",
+        ),
+        (
+            JobKind::Redundancy,
+            "/api/workspaces/redundancy",
+            json!({}),
+            "coding.redundancy/1",
         ),
     ];
 

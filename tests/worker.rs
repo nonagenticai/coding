@@ -614,6 +614,7 @@ async fn cancel_stops_every_worker_side_kind() {
         JobKind::Architecture,
         JobKind::Traceability,
         JobKind::Impact,
+        JobKind::Redundancy,
     ];
     for kind in kinds {
         let baseline = started.load(Ordering::SeqCst);

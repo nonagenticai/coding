@@ -159,7 +159,7 @@ pub fn supports_path(path: &str) -> bool {
 /// Lowercase file extensions the tree-sitter parsers and duplication tokenizer support.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "rs", "py", "js", "jsx", "mjs", "cjs", "ts", "mts", "cts", "tsx", "go", "c", "h", "cc", "cpp",
-    "cxx", "hpp", "hh", "hxx", "java", "cs",
+    "cxx", "hpp", "hh", "hxx", "java", "cs", "svelte", "sql",
 ];
 
 /// The supported source-file extensions for report `unsupported_extensions` accounting.
@@ -205,6 +205,7 @@ pub fn language_name(path: &str) -> String {
         "xml" => "XML".to_owned(),
         "html" | "htm" => "HTML".to_owned(),
         "css" | "scss" | "sass" | "less" => "CSS".to_owned(),
+        "svelte" => "Svelte".to_owned(),
         "sh" | "bash" | "zsh" | "fish" => "Shell".to_owned(),
         "rb" => "Ruby".to_owned(),
         "kt" | "kts" => "Kotlin".to_owned(),
@@ -667,7 +668,7 @@ fn walk(node: Node<'_>, ctx: &mut Walk<'_>, parent: Option<&str>) {
         return;
     }
     let mut sibling_parent = next_parent;
-    for index in 0..node.named_child_count() {
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
         let Some(child) = node.named_child(index) else {
             continue;
         };
@@ -841,7 +842,7 @@ impl Walk<'_> {
 
 fn declarator_names(node: Node<'_>, source: &[u8]) -> Vec<String> {
     let mut names = Vec::new();
-    for index in 0..node.named_child_count() {
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
         let Some(child) = node.named_child(index) else {
             continue;
         };
@@ -852,7 +853,7 @@ fn declarator_names(node: Node<'_>, source: &[u8]) -> Vec<String> {
                 }
             }
             "variable_declaration" => {
-                for inner in 0..child.named_child_count() {
+                for inner in 0..u32::try_from(child.named_child_count()).unwrap_or(u32::MAX) {
                     let Some(declarator) = child.named_child(inner) else {
                         continue;
                     };
@@ -1015,7 +1016,7 @@ fn first_token(text: &str) -> Option<&str> {
 
 fn branch_count(node: Node<'_>, lang: Lang, source: &[u8]) -> u32 {
     let mut count: u32 = 0;
-    for index in 0..node.named_child_count() {
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
         let Some(child) = node.named_child(index) else {
             continue;
         };
@@ -1163,7 +1164,7 @@ fn collect_statement_blocks(
             .or_else(|| node.child(node.child_count().saturating_sub(1)));
         if let Some(body) = body {
             emit_block_windows(lang, body, enclosing, limit, blocks, truncated, seen);
-            for index in 0..body.named_child_count() {
+            for index in 0..u32::try_from(body.named_child_count()).unwrap_or(u32::MAX) {
                 if blocks.len() >= limit {
                     *truncated = true;
                     break;
@@ -1185,7 +1186,7 @@ fn collect_statement_blocks(
         if let Some(body) = body {
             emit_block_windows(lang, body, name.as_deref(), limit, blocks, truncated, seen);
         }
-        for index in 0..node.named_child_count() {
+        for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
             if blocks.len() >= limit {
                 *truncated = true;
                 break;
@@ -1196,7 +1197,7 @@ fn collect_statement_blocks(
             if let Some(body) = body
                 && child.id() == body.id()
             {
-                for inner in 0..body.named_child_count() {
+                for inner in 0..u32::try_from(body.named_child_count()).unwrap_or(u32::MAX) {
                     if blocks.len() >= limit {
                         *truncated = true;
                         break;
@@ -1216,7 +1217,7 @@ fn collect_statement_blocks(
     if is_root || is_module_root(lang, kind) {
         emit_block_windows(lang, node, None, limit, blocks, truncated, seen);
     }
-    for index in 0..node.named_child_count() {
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
         if blocks.len() >= limit {
             *truncated = true;
             break;
@@ -1284,7 +1285,7 @@ fn container_body(node: Node<'_>) -> Option<Node<'_>> {
         return Some(body);
     }
     // Class-like nodes whose body is a `_body`/`declaration_list` child.
-    for index in 0..node.named_child_count() {
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
         let Some(child) = node.named_child(index) else {
             continue;
         };
@@ -1341,7 +1342,7 @@ fn emit_block_windows(
     // declaration span case). Comments and `pass` stay inside a run without joining it.
     let mut runs: Vec<Vec<Node<'_>>> = Vec::new();
     let mut current: Vec<Node<'_>> = Vec::new();
-    for index in 0..scope.named_child_count() {
+    for index in 0..u32::try_from(scope.named_child_count()).unwrap_or(u32::MAX) {
         let Some(child) = scope.named_child(index) else {
             continue;
         };
@@ -1455,7 +1456,7 @@ fn collect_metrics(
         });
         return;
     }
-    for index in 0..node.named_child_count() {
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
         if metrics.len() >= limit {
             return;
         }
@@ -1892,8 +1893,14 @@ mod tests {
     fn supported_extension_helpers_report_unsupported_languages() {
         assert!(supported_extensions().contains(&"rs"));
         assert!(supported_extensions().contains(&"tsx"));
+        assert!(supported_extensions().contains(&"svelte"));
+        assert!(supported_extensions().contains(&"sql"));
         assert!(is_supported_extension(".py"));
         assert!(is_supported_extension("JAVA"));
+        assert!(is_supported_extension("SVELTE"));
+        assert!(is_supported_extension("sql"));
+        assert!(supported_extensions().contains(&"svelte"));
+        assert_eq!(language_name("src/App.svelte"), "Svelte");
         assert!(!is_supported_extension("html"));
         assert!(!is_supported_extension("rb"));
         assert_eq!(file_extension("src/lib.rs").as_deref(), Some("rs"));

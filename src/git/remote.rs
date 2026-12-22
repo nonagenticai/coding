@@ -3,9 +3,9 @@
 //!
 //! Fetch reuses [`crate::workspace_git::fetch_tree`] (the same App auth, source allowlist and
 //! archive caps as workspace import). Push is only reachable through the dedicated explicit
-//! request, requires the branch to be on the output allowlist, requires the target repository to
-//! be private, refuses protected/default branches and refuses to overwrite a remote head that
-//! moved since the recorded base/push. No other workspace git action touches GitHub.
+//! request, requires the branch to be on the output allowlist (public and private repositories
+//! alike), refuses protected/default branches and refuses to overwrite a remote head that moved
+//! since the recorded base/push. No other workspace git action touches GitHub.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -498,26 +498,6 @@ pub async fn push(
     let repo_meta = rest
         .expect_ok(Method::GET, &format!("/repos/{}", req.repo), None)
         .await?;
-    match repo_meta.get("private") {
-        Some(Value::Bool(true)) => {}
-        Some(Value::Bool(false)) => {
-            return Err(permission_denied(format!(
-                "{} is a public repository; a public repository is never a push target",
-                req.repo
-            )));
-        }
-        _ => {
-            return Err(AppError::coded(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "github_api_error",
-                format!(
-                    "could not establish the visibility of {}; refusing to push without a \
-                     confirmed private repository",
-                    req.repo
-                ),
-            ));
-        }
-    }
     let default_branch = repo_meta
         .get("default_branch")
         .and_then(Value::as_str)

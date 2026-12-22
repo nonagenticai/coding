@@ -195,6 +195,7 @@ fn workspace_router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::workspaces::workspace_diagrams))
         .routes(routes!(routes::workspaces::workspace_traceability))
         .routes(routes!(routes::workspaces::workspace_impact))
+        .routes(routes!(routes::workspaces::workspace_redundancy))
         .layer(axum::extract::DefaultBodyLimit::max(
             limits::MAX_WORKSPACE_REQUEST_BYTES,
         ))

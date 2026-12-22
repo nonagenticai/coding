@@ -69,10 +69,7 @@ pub async fn execute_with_allowlist(
         .repo
         .split_once('/')
         .ok_or_else(|| invalid("repo_create.repo must be owner/name".to_owned()))?;
-    if !allowlist
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(org))
-    {
+    if !crate::allowlist::org_allowed(allowlist, org) {
         return Err(JobError {
             code: "create_org_not_allowed".to_owned(),
             message: format!(

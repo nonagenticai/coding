@@ -539,7 +539,7 @@ fn collect_imports(node: Node<'_>, source: &[u8], guarded: bool, out: &mut Vec<I
         "try_statement" => {
             let body_guarded = guarded || try_guards_import(node, source);
             let mut visited_body = false;
-            for index in 0..node.named_child_count() {
+            for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
                 let Some(child) = node.named_child(index) else {
                     continue;
                 };
@@ -571,7 +571,7 @@ fn collect_imports(node: Node<'_>, source: &[u8], guarded: bool, out: &mut Vec<I
             let suppresses = node
                 .utf8_text(source)
                 .is_ok_and(with_suppresses_import_error);
-            for index in 0..node.named_child_count() {
+            for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
                 let Some(child) = node.named_child(index) else {
                     continue;
                 };
@@ -585,7 +585,7 @@ fn collect_imports(node: Node<'_>, source: &[u8], guarded: bool, out: &mut Vec<I
         }
         _ => {}
     }
-    for index in 0..node.named_child_count() {
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
         let Some(child) = node.named_child(index) else {
             continue;
         };
@@ -594,7 +594,7 @@ fn collect_imports(node: Node<'_>, source: &[u8], guarded: bool, out: &mut Vec<I
 }
 
 fn try_guards_import(node: Node<'_>, source: &[u8]) -> bool {
-    for index in 0..node.named_child_count() {
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
         let Some(child) = node.named_child(index) else {
             continue;
         };
@@ -780,7 +780,7 @@ fn walk_bindings(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>, st
             return;
         }
         "decorated_definition" => {
-            for index in 0..node.named_child_count() {
+            for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
                 if let Some(child) = node.named_child(index)
                     && matches!(
                         child.kind(),
@@ -852,7 +852,7 @@ fn walk_bindings(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>, st
             {
                 add_target_names(text, names);
             }
-            for index in 0..node.named_child_count() {
+            for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
                 if let Some(child) = node.named_child(index)
                     && child.id() != node.child_by_field_name("left").map_or(0, |c| c.id())
                     && child.kind() != "identifier"
@@ -868,7 +868,7 @@ fn walk_bindings(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>, st
             {
                 add_target_names(text, names);
             }
-            for index in 0..node.named_child_count() {
+            for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
                 if let Some(child) = node.named_child(index) {
                     walk_bindings(child, source, names, star);
                 }
@@ -892,7 +892,7 @@ fn walk_bindings(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>, st
         }
         _ => {}
     }
-    for index in 0..node.named_child_count() {
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
         let Some(child) = node.named_child(index) else {
             continue;
         };
@@ -1392,7 +1392,7 @@ fn has_imports_walk(node: Node<'_>, found: &mut bool) {
         *found = true;
         return;
     }
-    for index in 0..node.named_child_count() {
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
         if let Some(child) = node.named_child(index) {
             has_imports_walk(child, found);
         }

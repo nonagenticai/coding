@@ -98,7 +98,7 @@ library.
 | Family (routes) | Rust status | Verdict |
 |---|---|---|
 | Workspace lifecycle: list/create/get/status/delete, mkdir/touch/write-file/files/search/move/delete (`/api/workspaces/*`) | **ported** — `/api/workspaces/*` routes (`src/routes/workspaces.rs`) create, read, search, apply, import, diff and delete workspaces; `apply` includes `mkdir` and directory-prefix `move`/`delete`; a job consumes `source: {kind: "workspace", id}` and runs in one ephemeral Pod | **ported** |
-| Workspace git: status/diff/commit/restore/branch/fetch/push | **ported** — `POST /api/git/{status,diff,commit,restore,branch,push,fetch}` (`src/routes/git.rs`, `src/workspace_git.rs` via `src/git/{state,remote}.rs`). Git state is metadata over durable workspace revisions in Postgres (branches → commits → revision, remote base/last push), no local checkout; `push` is explicit, requires the output allowlist and a private repo, refuses protected/default branches and a moved remote head; `fetch` requires the source allowlist | **ported** |
+| Workspace git: status/diff/commit/restore/branch/fetch/push | **ported** — `POST /api/git/{status,diff,commit,restore,branch,push,fetch}` (`src/routes/git.rs`, `src/workspace_git.rs` via `src/git/{state,remote}.rs`). Git state is metadata over durable workspace revisions in Postgres (branches → commits → revision, remote base/last push), no local checkout; `push` is explicit, requires the output allowlist (public or private), refuses protected/default branches and a moved remote head; `fetch` requires the source allowlist | **ported** |
 | `install-dependencies`, `dependency-status`, `package-upgrade`, `package-modify` | **ported** — `/api/packages/*` (`src/routes/packages.rs`, `src/packages/`) exposes deterministic status/inventory and manifest add/remove/replace edits (Cargo, Python, JS/TS), install via a bounded `command` job, in-range upgrade via `dependency_upgrade`; `/api/packages/upgrade/{major,cve}` accept explicit edits but registry/advisory lookups return `unavailable` with a reason (no registry/advisory source); `/api/packages/system/{known,detect,dockerfile,ci,script}` generate deterministic system-dependency text (Dockerfile, CI, shell install script for `apt-get`/`apk`/`dnf`/`yum`/`brew`/`pacman`/`zypper` from explicit safe package names or workspace detection; nothing is executed) with honest `unavailable`/`no_known_matches`/`degraded` states | **ported** (workspace package routes) |
 | `exec`, `exec/async`, `exec/jobs/{id}` (arbitrary allowlisted command) | **partial** — the runner runs compiled-in plans (`src/runner/mod.rs`) plus the bounded `command` job kind; interactive execution exists only inside opt-in, TTL-bounded session Pods (`POST /api/sessions/exec`, allowlisted argv, no shell) | **ported as sessions / command kind** |
 | `execute-agent` (Claude Code / Codex), `agent-capabilities` | **absent** | **drop** — conveyor runs agents itself |
@@ -457,7 +457,7 @@ The workspace-facing families from the retired fleet now exist in Rust, all tena
   package dependencies, never similarity or filename guessing. Deleting a project never deletes
   its workspaces. All nine routes are catalogued (`projects.create`/`list`/`get`/`delete`/
   `add_repo`/`remove_repo`/`graph`/`stats`/`architecture`).
-- **Catalog, CLI and job context** — the action catalog now holds 248 entries (groups: `github`
+- **Catalog, CLI and job context** — the action catalog now holds 250 entries (groups: `github`
   66, `contracts` 6 incl. `contract.scan`/`contract.capabilities`, `packages` 13 incl.
   `packages.system_script`, `projects` 9, etc.) with `edits` and `test_cases` field kinds;
   `POST /api/webhooks/github` stays deliberately not catalogued. The CLI reaches the catalog
@@ -487,7 +487,7 @@ closing keywords in the pull title/body and, for completed issues still unlinked
 `closedByPullRequestsReferences` GraphQL field (a read-only query). Pull files are read only for
 merged PRs that close a completed issue; pull comments are not read because no rule uses them.
 Any cap sets a named `truncated_sections` entry (`issues`, `pulls`, `open_issues`, `comments`,
-`files`, `links`, `bodies`). `mode: audit` (the default) is a pure rule engine (rule set `v2`)
+`files`, `links`, `bodies`). `mode: audit` (the default) is a pure rule engine (rule set `v3`)
 over that snapshot and a source tree producing `coding.closure_audit/1` findings; `recheck`
 compares finding fingerprints against a completed audit job. `input.closure_audit` accepts the
 snapshot inline or by `snapshot_job_id` (a completed snapshot job of the same tenant), never

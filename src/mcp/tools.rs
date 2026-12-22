@@ -502,6 +502,21 @@ pub(crate) fn definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "workspace_redundancy",
+            "description": "Return deterministic structural-redundancy candidates (coding.redundancy/1) for a workspace snapshot: similar symbol signatures, component dependency/route sets and Gherkin step shingles. Candidates for adjudication only, not semantic equivalence.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "path_prefix": {"type": "string"},
+                    "include": {"type": "array", "items": {"type": "string"}},
+                    "exclude": {"type": "array", "items": {"type": "string"}},
+                    "languages": {"type": "array", "items": {"type": "string"}}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "write",
             "description": "Create or replace a file in a workspace with a pinned expected_revision.",
             "inputSchema": {
@@ -686,6 +701,20 @@ pub(crate) fn definitions() -> Vec<Value> {
                     "job": {"type": "string"},
                     "after": {"type": "integer"},
                     "limit": {"type": "integer"}
+                },
+                "required": ["job"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "job_artifact",
+            "description": "Fetch a job's complete stored report artifact as JSON (for duplication: kind duplication_report; the full cluster list, may be large).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job": {"type": "string"},
+                    "kind": {"type": "string", "description": "Artifact kind; defaults to duplication_report."},
+                    "source": {"type": "string", "description": "Named source for a multi-source job."}
                 },
                 "required": ["job"],
                 "additionalProperties": false
@@ -955,6 +984,7 @@ pub(crate) async fn call(ctx: &Context, name: &str, args: &Value) -> Result<Valu
         "job_cancel" => job_cancel(ctx, map).await,
         "jobs_list" => jobs_list(ctx, map).await,
         "job_files_list" => job_files_list(ctx, map).await,
+        "job_artifact" => job_artifact(ctx, map).await,
         "github_call" => github_call(ctx, map).await,
         "workspace_graph" => {
             intelligence_tool(ctx, map, "/api/workspaces/graph", &["analyses"]).await
@@ -976,6 +1006,9 @@ pub(crate) async fn call(ctx: &Context, name: &str, args: &Value) -> Result<Valu
                 &["paths", "include_workspace_diff"],
             )
             .await
+        }
+        "workspace_redundancy" => {
+            intelligence_tool(ctx, map, "/api/workspaces/redundancy", &[]).await
         }
         "run_check" => run_gate(ctx, "check", map).await,
         "run_test" => run_gate(ctx, "test", map).await,
@@ -2964,6 +2997,25 @@ async fn job_files_list(ctx: &Context, map: &Map<String, Value>) -> Result<Value
         .await
 }
 
+async fn job_artifact(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
+    check_keys(map, &["job", "kind", "source"])?;
+    let job_id = req_nonempty(map, "job")?;
+    let mut body = Map::new();
+    body.insert("id".to_owned(), json!(job_id));
+    body.insert(
+        "kind".to_owned(),
+        json!(opt_str(map, "kind")?.unwrap_or("duplication_report")),
+    );
+    insert_opt(
+        &mut body,
+        "source",
+        opt_str(map, "source")?.map(Value::from),
+    );
+    ctx.http
+        .post("/api/jobs/artifacts", &Value::Object(body), None)
+        .await
+}
+
 async fn github_call(ctx: &Context, map: &Map<String, Value>) -> Result<Value, AdapterError> {
     req_nonempty(map, "op")?;
     req_nonempty(map, "repo")?;
@@ -3895,7 +3947,7 @@ mod tests {
         let tools = definitions();
         assert_eq!(
             tools.len(),
-            50 + crate::action_catalog::catalog().actions.len()
+            52 + crate::action_catalog::catalog().actions.len()
         );
         let mut marked = 0usize;
         for tool in &tools {

@@ -379,6 +379,17 @@ const JOB_KINDS: &[JobKindCapability] = &[
     job_kind("traceability", "worker"),
     job_kind("impact", "worker"),
     JobKindCapability {
+        name: "redundancy",
+        execution: "worker",
+        title: Some("Structural redundancy"),
+        description: Some(
+            "Deterministic structural-redundancy candidates (symbol, component and scenario \
+             signatures) in the worker process, with no Pod and no LLM.",
+        ),
+        source_kinds: Some(SOURCE_KINDS),
+        requires_source: Some(true),
+    },
+    JobKindCapability {
         name: "contract",
         execution: "pod",
         title: Some("Contract check"),
@@ -496,6 +507,19 @@ const PARSED_ECOSYSTEMS: &[&str] = &[
     "java",
     "csharp",
 ];
+/// Ecosystems with duplication units: tree-sitter languages plus HTML/Jinja and CSS templates.
+const DUPLICATION_ECOSYSTEMS: &[&str] = &[
+    "rust",
+    "python",
+    "javascript",
+    "typescript",
+    "go",
+    "c",
+    "java",
+    "csharp",
+    "html",
+    "css",
+];
 /// Ecosystems with a dependency inventory and a quality linter.
 const INVENTORY_ECOSYSTEMS: &[&str] = &[
     "rust",
@@ -523,7 +547,7 @@ const HUNTS_ECOSYSTEMS: &[&str] = &[
 const STRUCTURE_CAPS: &[LimitCapability] = &[
     LimitCapability {
         name: "max_files",
-        value: 1_000,
+        value: 5_000,
         unit: "files",
         description: "Maximum source files read from one tree.",
     },
@@ -544,7 +568,7 @@ const STRUCTURE_CAPS: &[LimitCapability] = &[
 const COMPLEXITY_CAPS: &[LimitCapability] = &[
     LimitCapability {
         name: "max_files",
-        value: 1_000,
+        value: 5_000,
         unit: "files",
         description: "Maximum source files read from one tree.",
     },
@@ -616,7 +640,7 @@ const DUPLICATION_THRESHOLDS: &[LimitCapability] = &[
 const DUPLICATION_CAPS: &[LimitCapability] = &[
     LimitCapability {
         name: "max_files",
-        value: 1_000,
+        value: 5_000,
         unit: "files",
         description: "Maximum source files read from one tree.",
     },
@@ -714,9 +738,10 @@ const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
     AnalyzeFamilyCapability {
         name: "duplication",
         description: "Deterministic exact, normalized and near duplicate code clusters across \
-                      functions, methods and files.",
+                      functions, methods, files, HTML/Jinja element/template regions, CSS \
+                      rule blocks, Svelte script/style/markup units and SQL statements.",
         result_key: "duplication",
-        supported_ecosystems: PARSED_ECOSYSTEMS,
+        supported_ecosystems: DUPLICATION_ECOSYSTEMS,
         thresholds: DUPLICATION_THRESHOLDS,
         caps: DUPLICATION_CAPS,
     },
@@ -1093,7 +1118,13 @@ mod tests {
         assert!(duplication.supported_ecosystems.contains(&"python"));
         assert!(duplication.supported_ecosystems.contains(&"c"));
         assert!(!duplication.supported_ecosystems.contains(&"ruby"));
-        assert!(!duplication.supported_ecosystems.contains(&"html"));
+        assert!(duplication.supported_ecosystems.contains(&"html"));
+        assert!(duplication.supported_ecosystems.contains(&"css"));
+        assert!(
+            !family(&doc, "structure")
+                .supported_ecosystems
+                .contains(&"html")
+        );
         assert_eq!(
             limit(duplication.thresholds, "min_unit_tokens").value,
             u64::from(MIN_UNIT_TOKENS)

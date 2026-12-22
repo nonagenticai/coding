@@ -357,7 +357,7 @@ fn first_identifier(node: Node<'_>, source: &[u8]) -> Option<String> {
     if node.kind() == "identifier" {
         return node.utf8_text(source).ok().map(str::to_owned);
     }
-    for index in 0..node.named_child_count() {
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
         let child = node.named_child(index)?;
         if let Some(found) = first_identifier(child, source) {
             return Some(found);
@@ -368,7 +368,7 @@ fn first_identifier(node: Node<'_>, source: &[u8]) -> Option<String> {
 
 fn parameter_names(parameters: Node<'_>, source: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
-    for index in 0..parameters.named_child_count() {
+    for index in 0..u32::try_from(parameters.named_child_count()).unwrap_or(u32::MAX) {
         let Some(child) = parameters.named_child(index) else {
             continue;
         };
@@ -396,7 +396,7 @@ fn parameter_names(parameters: Node<'_>, source: &[u8]) -> Vec<String> {
 
 fn decorator_wrapped(node: Node<'_>) -> Node<'_> {
     if node.kind() == "decorated_definition" {
-        for index in 0..node.named_child_count() {
+        for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
             if let Some(child) = node.named_child(index)
                 && matches!(
                     child.kind(),
@@ -411,7 +411,7 @@ fn decorator_wrapped(node: Node<'_>) -> Node<'_> {
 }
 
 fn top_level_definition<'a>(root: Node<'a>, kind: &str) -> Option<Node<'a>> {
-    for index in 0..root.named_child_count() {
+    for index in 0..u32::try_from(root.named_child_count()).unwrap_or(u32::MAX) {
         let Some(child) = root.named_child(index) else {
             continue;
         };
@@ -435,7 +435,7 @@ fn class_body_nodes(class: Node<'_>) -> Vec<Node<'_>> {
     let Some(body) = class.child_by_field_name("body") else {
         return Vec::new();
     };
-    (0..body.named_child_count())
+    (0..u32::try_from(body.named_child_count()).unwrap_or(u32::MAX))
         .filter_map(|index| body.named_child(index))
         .collect()
 }
@@ -461,7 +461,7 @@ fn collect_descendants<'a>(node: Node<'a>, kind: &str, out: &mut Vec<Node<'a>>) 
     if node.kind() == kind {
         out.push(node);
     }
-    for index in 0..node.named_child_count() {
+    for index in 0..u32::try_from(node.named_child_count()).unwrap_or(u32::MAX) {
         if let Some(child) = node.named_child(index) {
             collect_descendants(child, kind, out);
         }

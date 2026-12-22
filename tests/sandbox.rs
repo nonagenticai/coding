@@ -234,7 +234,8 @@ fn manifest_is_restricted_and_carries_the_spec() {
     assert_eq!(lint["limits"]["cpu"], "4");
     assert_eq!(lint["limits"]["memory"], "7168Mi");
 
-    // `analyze` compiles for clippy, so it shares lint's profile and tier.
+    // `analyze` compiles for clippy and runs exhaustive duplication discovery; it needs the
+    // compile tier's 10 GiB so a large tree is not OOM-killed during exhaustive verification.
     let analyze = sandbox
         .pod_manifest("job-analyze", "tenant-a", JobKind::Analyze, &json!({}))
         .expect("analyze manifest");
@@ -242,7 +243,7 @@ fn manifest_is_restricted_and_carries_the_spec() {
     let analyze = &analyze["spec"]["containers"][0]["resources"];
     assert_eq!(analyze["requests"]["memory"], "2Gi");
     assert_eq!(analyze["limits"]["cpu"], "4");
-    assert_eq!(analyze["limits"]["memory"], "7168Mi");
+    assert_eq!(analyze["limits"]["memory"], "10240Mi");
 
     // Only the single-tool kinds take the small profile, so an isolated 5 ms tool run does not
     // pay for a 9 GiB boot.

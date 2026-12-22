@@ -328,8 +328,8 @@ pub fn gateway_entries() -> Vec<ActionEntry> {
         gateway_entry(
             GithubOp::PullsMarkReady,
             "Mark pull request ready",
-            "Marks a draft pull request ready for review on an allowlisted private output \
-             repository; public repositories and protected branches are refused.",
+            "Marks a draft pull request ready for review on an allowlisted output repository; \
+             protected branches are refused.",
             vec![
                 FieldDescriptor::repo("repo", "Repository", "Allowlisted output repository.")
                     .required()
@@ -763,8 +763,8 @@ pub fn entries() -> Vec<ActionEntry> {
         route_entry(
             "git.push",
             "Push workspace branch",
-            "Explicitly pushes a committed branch to a private allowlisted output repository; \
-             refuses public repositories, protected/default branches and stale remotes.",
+            "Explicitly pushes a committed branch to an allowlisted output repository; refuses \
+             protected/default branches and stale remotes.",
             GIT_PUSH_ENDPOINT,
             vec![
                 workspace_id(),
