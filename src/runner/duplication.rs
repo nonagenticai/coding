@@ -2914,47 +2914,39 @@ fn skip_brace_bytes(bytes: &[u8], start: usize) -> Option<usize> {
 /// Skip a quoted attribute value starting at `start` (the opening quote). Balanced `{...}` mustache
 /// regions are skipped with JS-string awareness before looking for the closing delimiter, so a
 /// delimiter quote inside an expression (e.g. `class="x {a ? "b" : "c"}"`) cannot end the value
-/// early. Returns the index after the closing quote (or `bytes.len()`) and whether a balanced
-/// mustache was seen.
-fn skip_quoted_mustache_bytes(bytes: &[u8], start: usize, quote: u8) -> (usize, bool) {
+/// early. Returns the index after the closing quote (or `bytes.len()`).
+fn skip_quoted_mustache_bytes(bytes: &[u8], start: usize, quote: u8) -> usize {
     let mut index = start + 1;
-    let mut has_mustache = false;
     while index < bytes.len() {
         match bytes[index] {
             b'{' => match skip_brace_bytes(bytes, index) {
-                Some(end) => {
-                    has_mustache = true;
-                    index = end;
-                }
+                Some(end) => index = end,
                 None => index += 1,
             },
-            byte if byte == quote => return (index + 1, has_mustache),
+            byte if byte == quote => return index + 1,
             _ => index += 1,
         }
     }
-    (bytes.len(), has_mustache)
+    bytes.len()
 }
 
 /// Skip an unquoted attribute value starting at `start`, stopping at whitespace or `>`. Balanced
-/// `{...}` mustaches are skipped whole (including JS strings with spaces) and mark the value
-/// dynamic. Always advances at least one byte when called on a valid value start.
-fn skip_unquoted_mustache_bytes(bytes: &[u8], start: usize) -> (usize, bool) {
+/// `{...}` mustaches are skipped whole (including JS strings with spaces) so the caller can see
+/// them via `svelte_has_mustache`. Always advances at least one byte when called on a valid value
+/// start.
+fn skip_unquoted_mustache_bytes(bytes: &[u8], start: usize) -> usize {
     let mut index = start;
-    let mut has_mustache = false;
     while index < bytes.len() {
         match bytes[index] {
             b'{' => match skip_brace_bytes(bytes, index) {
-                Some(end) => {
-                    has_mustache = true;
-                    index = end;
-                }
+                Some(end) => index = end,
                 None => index += 1,
             },
             byte if byte.is_ascii_whitespace() || byte == b'>' => break,
             _ => index += 1,
         }
     }
-    (index, has_mustache)
+    index
 }
 
 fn skip_sql_line_comment_bytes(bytes: &[u8], start: usize) -> usize {
@@ -3435,13 +3427,16 @@ fn svelte_open_tag_is_dynamic(open_tag: &str) -> bool {
                     index = skip_brace_bytes(bytes, index).unwrap_or(index + 1);
                 }
                 Some(quote @ (b'"' | b'\'')) => {
-                    let (end, has_mustache) = skip_quoted_mustache_bytes(bytes, index, quote);
-                    dynamic_value = has_mustache;
+                    let value_start = index + 1;
+                    let end = skip_quoted_mustache_bytes(bytes, index, quote);
+                    let value_end = end.saturating_sub(1).max(value_start);
+                    dynamic_value = svelte_has_mustache(&bytes[value_start..value_end]);
                     index = end;
                 }
                 Some(_) => {
-                    let (end, has_mustache) = skip_unquoted_mustache_bytes(bytes, index);
-                    dynamic_value = has_mustache;
+                    let value_start = index;
+                    let end = skip_unquoted_mustache_bytes(bytes, index);
+                    dynamic_value = svelte_has_mustache(&bytes[value_start..end]);
                     index = end;
                 }
                 None => {}
@@ -3724,7 +3719,7 @@ fn html_tag_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
     while index < bytes.len() {
         match bytes[index] {
             b'"' | b'\'' => {
-                index = skip_quoted_mustache_bytes(bytes, index, bytes[index]).0;
+                index = skip_quoted_mustache_bytes(bytes, index, bytes[index]);
             }
             b'{' => {
                 index = skip_brace_bytes(bytes, index).unwrap_or(index + 1);
