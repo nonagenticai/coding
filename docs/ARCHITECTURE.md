@@ -131,12 +131,15 @@ cancellation within one 200 ms cancel poll.
   links from PR title/body keywords plus GitHub's `closedByPullRequestsReferences`, pull files
   only for merged PRs closing a completed issue; named `truncated_sections` flag every cut;
   `audit` is pure over a source tree plus that snapshot, accepts an inline snapshot or a
-  completed snapshot job via `snapshot_job_id`, and returns rule-set `v3`
+  completed snapshot job via `snapshot_job_id`, and returns rule-set `v4`
   `coding.closure_audit/1` findings (including `closure.unfilled_dod`) with stable fingerprints
   and `confirmed`/`tracked_debt`/`unverified` classifications (v3: a `@verify` row whose
   scenario is recorded beside a pass/evidence marker in a merged closing PR body or issue
   comment is not unfilled, and promised paths resolve relative fragments, cross-top-level
-  references, extension lists and DoD deletion promises); a git source fetches the path
+  references, extension lists and DoD deletion promises; v4: promised paths also exclude
+  negative-existence wording and illustrative Gherkin `Given`/`When` clauses, and
+  comment/body-dependent findings are `unverified` when `comments` or `bodies` capture was
+  truncated); a git source fetches the path
   listing plus only the contents the rules read, so a large repository is never downloaded
   whole; `recheck` compares against a baseline; no LLM and no Pod), and `contract` (in-Pod pure-Rust contract scanner,
   `input.contract {mode: check|dead_surface|flow|graphql, paths?}` (paths ≤ 100 safe relative

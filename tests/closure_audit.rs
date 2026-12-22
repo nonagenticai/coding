@@ -1040,3 +1040,213 @@ fn deferred_phrases_are_explicit_and_promised_paths_are_dod_scoped() {
         "paths outside the Definition of Done are not promised artefacts: {findings:?}"
     );
 }
+
+#[test]
+fn comment_and_body_truncation_makes_text_dependent_findings_unverified() {
+    for section in ["comments", "bodies"] {
+        let snapshot = ClosureSnapshot {
+            schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+            issues: vec![
+                issue(
+                    70,
+                    "## Definition of Done\n- [ ] custom open box\n",
+                    vec![1],
+                ),
+                issue(
+                    71,
+                    "## Definition of Done\n\
+                     | Scenario | Evidence at completion | Verify: |\n\
+                     |---|---|---|\n\
+                     | `@verify=C.1` | PENDING | test_c |\n",
+                    vec![1],
+                ),
+                issue(72, "The remaining work is deferred to phase 2.", vec![1]),
+                issue(
+                    73,
+                    "The remaining work is deferred to phase 2; tracked in #99.",
+                    vec![1],
+                ),
+            ],
+            pulls: vec![merged_pull(1, vec![70, 71, 72, 73], Vec::new())],
+            open_issues: vec![99],
+            truncated: true,
+            truncated_sections: vec![section.to_owned()],
+            ..ClosureSnapshot::default()
+        };
+        let findings = scan_tree(&tree_of(&[]), &snapshot).expect("scan").findings;
+        for (number, rule) in [
+            (70, "closure.unchecked_dod"),
+            (71, "closure.unfilled_dod"),
+            (72, "closure.detached_deferral"),
+        ] {
+            let closed_ref = format!("issue#{number}");
+            let finding = findings
+                .iter()
+                .find(|f| f.closed_ref == closed_ref && f.rule_id == rule)
+                .unwrap_or_else(|| {
+                    panic!("{rule} missing for {closed_ref} under {section} truncation")
+                });
+            assert_eq!(
+                finding.classification, "unverified",
+                "{section} truncation must not confirm {rule}: {finding:?}"
+            );
+        }
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.closed_ref == "issue#73" && f.rule_id == "closure.detached_deferral"),
+            "an open tracker remains tracked debt, not a detached deferral"
+        );
+
+        let mut clean = snapshot.clone();
+        clean.truncated = false;
+        clean.truncated_sections.clear();
+        let clean_findings = scan_tree(&tree_of(&[]), &clean)
+            .expect("clean scan")
+            .findings;
+        let confirmed = clean_findings
+            .iter()
+            .find(|f| f.closed_ref == "issue#70" && f.rule_id == "closure.unchecked_dod")
+            .expect("unchecked dod finding");
+        assert_eq!(confirmed.classification, "confirmed");
+    }
+}
+
+#[test]
+fn calibrated_rules_match_measured_precision_and_replay_truncated_snapshot() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/closure_audit/calibration.json"))
+            .expect("calibration fixture parses");
+    assert_eq!(
+        fixture["schema"].as_str(),
+        Some("coding.closure_audit_calibration/1")
+    );
+
+    // Measured precision table from the verified conveyor sweep (issue #171).
+    let precision = fixture["precision"].as_array().expect("precision table");
+    let expected_precision = [
+        ("closure.no_merged_pr", 80, 0),
+        ("closure.unmerged_pr", 19, 0),
+        ("closure.detached_deferral", 45, 2),
+        ("closure.unchecked_dod", 173, 12),
+        ("closure.unfilled_dod", 93, 0),
+        ("claim.missing_path", 136, 0),
+    ];
+    assert_eq!(precision.len(), expected_precision.len());
+    for (rule, v2_confirmed, verified_real) in expected_precision {
+        let row = precision
+            .iter()
+            .find(|row| row["rule"].as_str() == Some(rule))
+            .unwrap_or_else(|| panic!("precision row for {rule}"));
+        assert_eq!(row["v2_confirmed"].as_u64(), Some(v2_confirmed), "{rule}");
+        assert_eq!(row["verified_real"].as_u64(), Some(verified_real), "{rule}");
+        assert!(
+            row["dominant_fp_class"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{rule} needs a recorded FP class"
+        );
+    }
+    assert_eq!(
+        fixture["verified_real_findings"]["total"].as_u64(),
+        Some(14)
+    );
+    assert_eq!(
+        fixture["verified_real_findings"]["by_rule"]["closure.detached_deferral"]["count"].as_u64(),
+        Some(2)
+    );
+    assert_eq!(
+        fixture["verified_real_findings"]["by_rule"]["closure.unchecked_dod"]["count"].as_u64(),
+        Some(12)
+    );
+
+    let cases = fixture["cases"].as_array().expect("cases");
+    let mut numbers = std::collections::BTreeSet::new();
+    let mut bodies = std::collections::BTreeMap::new();
+    for case in cases {
+        let number = case["issue"].as_u64().expect("issue number");
+        assert!(
+            numbers.insert(number),
+            "duplicate calibration case {number}"
+        );
+        bodies.insert(number, case["body"].as_str().expect("case body").to_owned());
+    }
+    let snapshot_for = |truncated: bool| ClosureSnapshot {
+        schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+        issues: numbers
+            .iter()
+            .map(|number| {
+                issue(
+                    *number,
+                    bodies.get(number).map_or("", String::as_str),
+                    vec![1],
+                )
+            })
+            .collect(),
+        pulls: vec![merged_pull(
+            1,
+            numbers.iter().copied().collect(),
+            Vec::new(),
+        )],
+        truncated,
+        truncated_sections: if truncated {
+            vec!["comments".to_owned(), "files".to_owned()]
+        } else {
+            Vec::new()
+        },
+        ..ClosureSnapshot::default()
+    };
+    let clean = scan_tree(&tree_of(&[]), &snapshot_for(false))
+        .expect("clean scan")
+        .findings;
+    let truncated = scan_tree(&tree_of(&[]), &snapshot_for(true))
+        .expect("truncated scan")
+        .findings;
+
+    let mut dropped = 0usize;
+    let mut kept = 0usize;
+    for case in cases {
+        let number = case["issue"].as_u64().expect("issue number");
+        let rule = case["rule"].as_str().expect("rule");
+        let closed_ref = format!("issue#{number}");
+        match case["kind"].as_str() {
+            Some("dropped_false_positive") => {
+                for path in case["paths"].as_array().expect("paths") {
+                    let path = path.as_str().expect("path");
+                    dropped += 1;
+                    assert!(
+                        !clean.iter().any(|f| f.rule_id == rule
+                            && f.closed_ref == closed_ref
+                            && f.evidence.as_str() == path),
+                        "{closed_ref} {path} must not be confirmed as {rule}"
+                    );
+                    assert!(
+                        !truncated.iter().any(|f| f.rule_id == rule
+                            && f.closed_ref == closed_ref
+                            && f.evidence.as_str() == path),
+                        "{closed_ref} {path} must stay dropped on the truncated snapshot"
+                    );
+                }
+            }
+            Some("kept_real_finding") => {
+                kept += 1;
+                let confirmed = clean
+                    .iter()
+                    .find(|f| f.rule_id == rule && f.closed_ref == closed_ref)
+                    .unwrap_or_else(|| panic!("{rule} must fire for {closed_ref}"));
+                assert_eq!(confirmed.classification, "confirmed", "{closed_ref} {rule}");
+                let retained = truncated
+                    .iter()
+                    .find(|f| f.rule_id == rule && f.closed_ref == closed_ref)
+                    .unwrap_or_else(|| panic!("{rule} must be kept for {closed_ref}"));
+                assert_eq!(
+                    retained.classification, "unverified",
+                    "truncated comments must not confirm {closed_ref} {rule}"
+                );
+            }
+            other => panic!("unknown calibration case kind {other:?}"),
+        }
+    }
+    assert_eq!(dropped, 3, "three confirmed false positives dropped");
+    assert_eq!(kept, 12, "one representative case per verified real issue");
+}

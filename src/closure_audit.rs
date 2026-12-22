@@ -34,7 +34,7 @@ pub const CLOSURE_SNAPSHOT_SCHEMA: &str = "coding.closures/1";
 /// Schema identifier of a `closure_audit` snapshot job's result, which an audit can reference.
 pub const CLOSURE_SNAPSHOT_EXPORT_SCHEMA: &str = "coding.closures.export/1";
 /// Stable rule-set version, included in every result so a rule change is visible.
-pub const RULE_SET: &str = "v3";
+pub const RULE_SET: &str = "v4";
 /// Largest snapshot accepted. The snapshot is bounded facts, not full diffs; 64 MiB holds a
 /// full conveyor history (1.5k issues and 1.5k pull bodies averaging ~12k chars).
 pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
@@ -576,6 +576,11 @@ pub fn scan_tree_with(
     let open_truncated = section_truncated(&snapshot, "open_issues");
     let pulls_truncated = section_truncated(&snapshot, "pulls");
     let links_truncated = section_truncated(&snapshot, "links");
+    // Issue bodies, issue comments and closing PR bodies are the text the DoD, deferral and
+    // evidence rules read. When that capture was cut, the missing tail may hold the open
+    // tracker or the closing evidence, so a text-dependent finding cannot be `confirmed`.
+    let text_truncated =
+        section_truncated(&snapshot, "comments") || section_truncated(&snapshot, "bodies");
     // `files` truncation caps a pull's changed-file list; it does not make the source tree
     // incomplete, so only the materialiser's own completeness bounds `claim.missing_path`.
     let tree_incomplete = source_truncated;
@@ -677,6 +682,14 @@ pub fn scan_tree_with(
         } else {
             "confirmed"
         };
+        // Text-dependent findings also lose confirmation when comment or body capture was cut.
+        let text_class = if tracker.is_some() {
+            "tracked_debt"
+        } else if open_truncated || text_truncated {
+            "unverified"
+        } else {
+            "confirmed"
+        };
 
         let dod = dod_lines(&issue.body);
         let table = parse_dod_table(&dod);
@@ -685,7 +698,7 @@ pub fn scan_tree_with(
                 "closure.unchecked_dod",
                 "medium",
                 "completeness",
-                tracker_class,
+                text_class,
                 &closed_ref,
                 String::new(),
                 line,
@@ -708,7 +721,7 @@ pub fn scan_tree_with(
                 "closure.unfilled_dod",
                 "medium",
                 "completeness",
-                tracker_class,
+                text_class,
                 &closed_ref,
                 String::new(),
                 *line,
@@ -726,7 +739,7 @@ pub fn scan_tree_with(
                 "closure.detached_deferral",
                 "medium",
                 "completeness",
-                tracker_class,
+                text_class,
                 &closed_ref,
                 String::new(),
                 0,
@@ -1337,14 +1350,42 @@ static REMOVAL_PROMISE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("removal promise regex compiles")
 });
 
+/// Negative-existence wording: a Definition of Done line that promises a path is absent
+/// (`never writes`, `no ... exists`, `does not exist`) expects that path to be absent from
+/// the tree rather than present in it.
+static NEGATIVE_EXISTENCE_PROMISE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)
+        \bnever \s+ (?: writes? | writing | creates? | creating | vendors? | vendoring
+                      | stores? | storing | commits? | committing ) \b
+        | \b (?: does | do | did | must | should | will | can ) \s+ not \s+ exists? \b
+        | \b doesn't \s+ exist \b
+        | \b no \b [^.;\n]{0,80}? \b exists? \b
+        ",
+    )
+    .expect("negative existence promise regex compiles")
+});
+
+/// Illustrative Gherkin `Given`/`When` clauses describe example inputs or actions, not
+/// promised artefacts, so paths named there are not DoD path promises.
+static ILLUSTRATIVE_GHERKIN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:[-*+]\s*)?(?:\[[ xX]\]\s*)?(?:Given|When)\b")
+        .expect("illustrative Gherkin regex compiles")
+});
+
 /// Promised paths from the Definition of Done lines, excluding a path named only on lines
-/// that promise deleting or retiring it.
+/// that promise deleting, retiring or never writing it, and paths named in illustrative
+/// Gherkin `Given`/`When` clauses.
 fn dod_promised_paths(lines: &[(u32, String)]) -> BTreeSet<String> {
     let mut seen: BTreeMap<String, bool> = BTreeMap::new();
     for (_, line) in lines {
-        let removal = REMOVAL_PROMISE.is_match(line);
+        if ILLUSTRATIVE_GHERKIN.is_match(line) {
+            continue;
+        }
+        let absent_promise =
+            REMOVAL_PROMISE.is_match(line) || NEGATIVE_EXISTENCE_PROMISE.is_match(line);
         for path in promised_paths(line) {
-            *seen.entry(path).or_default() |= !removal;
+            *seen.entry(path).or_default() |= !absent_promise;
         }
     }
     seen.into_iter()
@@ -2105,6 +2146,75 @@ mod tests {
         assert_eq!(report.counts.fixed, 1);
         assert_eq!(report.counts.unchanged, 1);
         assert_eq!(report.new[0].fingerprint, new.fingerprint);
+    }
+
+    #[test]
+    fn negative_existence_and_illustrative_gherkin_paths_are_not_promised() {
+        // Issue #1721 B09.3 wording: the Verify line names the taxonomy and role-map files and
+        // also says no vocabulary file exists under conveyor; the And line says never writes.
+        let issue_1721 = r#"## Parts and acceptance criteria
+
+```gherkin
+  @verify=B09.3
+  Scenario: Labels come only from the pinned taxonomy and role map
+    Given the vocabulary snapshot loaded from content_ref
+    When an article names an invented topic, an unknown role id, four primary roles, or an unknown RQ stance
+    Then each is refused with a vocabulary rule id
+    And conveyor records the taxonomy and role-map digests and never writes either file
+  Verify: `cargo-guard.py test -p conveyor-blog --test vocabulary -- unknown_label_refused_and_digests_recorded` reports `vocab.unknown_topic`, `vocab.unknown_role`, `roles.too_many_primary`, `vocab.unknown_stance`; `contract-evidence.json` carries the sha256 of `docs/blog/taxonomy.json` and `docs/blog/role-map.md` at content_ref, and no vocabulary file exists under conveyor.
+```
+"#;
+        // Issue #2017 SK1 wording: the Given clause names an intentionally absent script.
+        let issue_2017 = r#"## Parts and acceptance criteria
+
+```gherkin
+  @verify=SK1
+  Scenario: a drifted skill path fails the check
+    Given a skill body naming `scripts/does-not-exist.sh`
+    When the build reads `docs/illustrative/input.json`
+    Then it exits 1 and names the missing path
+```
+"#;
+        let snapshot = ClosureSnapshot {
+            schema: Some(CLOSURE_SNAPSHOT_SCHEMA.to_owned()),
+            issues: vec![
+                issue(1721, issue_1721, vec![1]),
+                issue(2017, issue_2017, vec![1]),
+                issue(
+                    1722,
+                    "## Definition of Done\n\
+                     - [x] `docs/absent/never.md` does not exist\n\
+                     - [ ] genuinely promised `docs/absent/real.md`\n",
+                    vec![1],
+                ),
+            ],
+            pulls: vec![ClosedPull {
+                number: 1,
+                merged: true,
+                closing_issues: vec![1721, 2017, 1722],
+                ..ClosedPull::default()
+            }],
+            ..ClosureSnapshot::default()
+        };
+        let findings = scan_tree(&tree_of(&[]), &snapshot).expect("scan").findings;
+        let missing: Vec<&str> = findings
+            .iter()
+            .filter(|finding| finding.rule_id == "claim.missing_path")
+            .map(|finding| finding.evidence.as_str())
+            .collect();
+        for excluded in [
+            "docs/blog/taxonomy.json",
+            "docs/blog/role-map.md",
+            "scripts/does-not-exist.sh",
+            "docs/illustrative/input.json",
+            "docs/absent/never.md",
+        ] {
+            assert!(
+                !missing.contains(&excluded),
+                "{excluded} must not be a promised path: {missing:?}"
+            );
+        }
+        assert!(missing.contains(&"docs/absent/real.md"), "{missing:?}");
     }
 
     #[test]
