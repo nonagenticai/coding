@@ -39,6 +39,9 @@ pub const REDUNDANCY_SCHEMA: &str = "coding.redundancy/1";
 
 /// Most symbol signatures entering the pairwise comparison.
 pub const MAX_REDUNDANCY_SYMBOLS: usize = 500;
+/// How symbol signatures are selected when more than [`MAX_REDUNDANCY_SYMBOLS`] exist:
+/// round-robin across ecosystems so one large language cannot starve the others.
+pub const SYMBOL_SELECTION_STRATEGY: &str = "round_robin_by_ecosystem";
 /// Most component records entering the pairwise comparison.
 pub const MAX_REDUNDANCY_COMPONENTS: usize = 500;
 /// Most parsed scenarios entering the pairwise comparison.
@@ -105,6 +108,9 @@ pub struct RedundancyLimits {
     pub scenario_shingle_tokens: usize,
     pub scenario_min_shared_features: usize,
     pub scenario_min_containment_bp: u32,
+    /// Symbol selection strategy when the symbol cap applies (additive field).
+    #[serde(default)]
+    pub symbol_selection: String,
 }
 
 #[must_use]
@@ -123,6 +129,7 @@ pub fn limits() -> RedundancyLimits {
         scenario_shingle_tokens: SCENARIO_SHINGLE_TOKENS,
         scenario_min_shared_features: MIN_SCENARIO_SHARED_FEATURES,
         scenario_min_containment_bp: MIN_SCENARIO_CONTAINMENT_BP,
+        symbol_selection: SYMBOL_SELECTION_STRATEGY.to_owned(),
     }
 }
 
@@ -203,6 +210,21 @@ pub struct RedundancyCandidate {
     pub reason: String,
 }
 
+/// Per-language (ecosystem) symbol selection coverage; additive to `coding.redundancy/1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedundancyLanguageSymbols {
+    /// Ecosystem label (`javascript` covers js/ts/jsx/tsx; other languages use their lowercased
+    /// language name).
+    pub language: String,
+    /// Symbol signatures with features available before the symbol cap was applied.
+    pub symbols_available: usize,
+    /// Symbol signatures selected into structural comparison for this language.
+    pub symbols_considered: usize,
+    /// True when this language lost symbols to the cap.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 /// The `coding.redundancy/1` document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedundancyReport {
@@ -210,6 +232,9 @@ pub struct RedundancyReport {
     pub digest: String,
     pub scope: RedundancyScope,
     pub symbols_considered: usize,
+    /// Per-language symbol coverage (additive field; empty when no symbols were considered).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbols_by_language: Vec<RedundancyLanguageSymbols>,
     pub candidates: Vec<RedundancyCandidate>,
     pub truncated: bool,
     pub limits: RedundancyLimits,
@@ -233,11 +258,11 @@ pub fn compute(graph_doc: &Graph, files: &BTreeMap<&str, &str>, scope: &Scope) -
     let mut truncated = graph_doc.truncated;
     let mut remaining_pairs = MAX_PAIR_COMPARISONS;
 
-    let (signatures, symbols_considered, symbols_truncated) =
-        build_symbol_signatures(graph_doc, files);
-    truncated |= symbols_truncated;
+    let selection = build_symbol_signatures(graph_doc, files);
+    truncated |= selection.truncated;
 
-    let mut candidates = structural_candidates(&signatures, &mut remaining_pairs, &mut truncated);
+    let mut candidates =
+        structural_candidates(&selection.signatures, &mut remaining_pairs, &mut truncated);
     candidates.extend(component_candidates(
         graph_doc,
         files,
@@ -261,7 +286,8 @@ pub fn compute(graph_doc: &Graph, files: &BTreeMap<&str, &str>, scope: &Scope) -
         schema: REDUNDANCY_SCHEMA.to_owned(),
         digest: String::new(),
         scope: RedundancyScope::from(scope),
-        symbols_considered,
+        symbols_considered: selection.considered,
+        symbols_by_language: selection.by_language,
         candidates,
         truncated,
         limits: limits(),
@@ -330,11 +356,73 @@ struct SymbolSignature {
     features: BTreeSet<String>,
 }
 
+struct SymbolSelection {
+    signatures: Vec<SymbolSignature>,
+    considered: usize,
+    truncated: bool,
+    by_language: Vec<RedundancyLanguageSymbols>,
+}
+
+/// Pick up to [`MAX_REDUNDANCY_SYMBOLS`] signatures round-robin across ecosystems, preserving
+/// each ecosystem's deterministic `node_id` order. Total selected stays capped, so pairwise
+/// comparisons remain within [`MAX_PAIR_COMPARISONS`] (`C(500, 2) = 124_750`).
+fn select_fair_symbols(signatures: Vec<SymbolSignature>) -> SymbolSelection {
+    let mut groups: BTreeMap<String, Vec<SymbolSignature>> = BTreeMap::new();
+    for signature in signatures {
+        groups
+            .entry(signature.language.clone())
+            .or_default()
+            .push(signature);
+    }
+    let keys: Vec<String> = groups.keys().cloned().collect();
+    let mut cursors = vec![0usize; keys.len()];
+    let mut selected: Vec<SymbolSignature> = Vec::with_capacity(MAX_REDUNDANCY_SYMBOLS);
+    while selected.len() < MAX_REDUNDANCY_SYMBOLS {
+        let mut progressed = false;
+        for (position, key) in keys.iter().enumerate() {
+            if selected.len() >= MAX_REDUNDANCY_SYMBOLS {
+                break;
+            }
+            let Some(group) = groups.get(key) else {
+                continue;
+            };
+            if let Some(signature) = group.get(cursors[position]) {
+                selected.push(signature.clone());
+                cursors[position] += 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    selected.sort_by(|a, b| {
+        (a.language.as_str(), a.node_id.as_str()).cmp(&(b.language.as_str(), b.node_id.as_str()))
+    });
+    let mut by_language = Vec::with_capacity(keys.len());
+    let mut truncated = false;
+    for (position, key) in keys.iter().enumerate() {
+        let available = groups.get(key).map_or(0, Vec::len);
+        let considered = cursors[position].min(available);
+        let language_truncated = considered < available;
+        truncated |= language_truncated;
+        by_language.push(RedundancyLanguageSymbols {
+            language: key.clone(),
+            symbols_available: available,
+            symbols_considered: considered,
+            truncated: language_truncated,
+        });
+    }
+    SymbolSelection {
+        considered: selected.len(),
+        signatures: selected,
+        truncated,
+        by_language,
+    }
+}
+
 #[allow(clippy::too_many_lines)] // reason: one graph index pass building every symbol signature.
-fn build_symbol_signatures(
-    graph_doc: &Graph,
-    files: &BTreeMap<&str, &str>,
-) -> (Vec<SymbolSignature>, usize, bool) {
+fn build_symbol_signatures(graph_doc: &Graph, files: &BTreeMap<&str, &str>) -> SymbolSelection {
     let node_kind: BTreeMap<&str, NodeKind> = graph_doc
         .nodes
         .iter()
@@ -476,13 +564,7 @@ fn build_symbol_signatures(
     signatures.sort_by(|a, b| {
         (a.language.as_str(), a.node_id.as_str()).cmp(&(b.language.as_str(), b.node_id.as_str()))
     });
-    let mut truncated = false;
-    if signatures.len() > MAX_REDUNDANCY_SYMBOLS {
-        signatures.truncate(MAX_REDUNDANCY_SYMBOLS);
-        truncated = true;
-    }
-    let considered = signatures.len();
-    (signatures, considered, truncated)
+    select_fair_symbols(signatures)
 }
 
 fn scenario_stable_id(node: &GraphNode) -> String {
@@ -1220,6 +1302,72 @@ mod tests {
         assert!(candidate.reason.contains("scenario candidate only"));
         assert_eq!(candidate.left.path, "specs/a.feature");
         assert_eq!(candidate.right.path, "specs/b.feature");
+    }
+
+    #[test]
+    fn fair_symbol_selection_represents_every_ecosystem_under_the_cap() {
+        use std::fmt::Write as _;
+        let mut typescript = String::from("function helper() {}\n");
+        for index in 0..620 {
+            let _ = writeln!(typescript, "function f{index}() {{ helper(); }}");
+        }
+        let files = vec![
+            (
+                "migrations/0001.sql",
+                "CREATE TABLE items (id uuid PRIMARY KEY);\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn helper_a() {}\n\
+                 pub fn helper_b() {}\n\
+                 pub fn rust_one() { helper_a(); helper_b(); let _ = \"items\"; }\n\
+                 pub fn rust_two() { helper_a(); helper_b(); let _ = \"items\"; }\n",
+            ),
+            ("web/app.ts", typescript.as_str()),
+        ];
+        let report = report_for(&files);
+        assert!(report.truncated);
+        assert_eq!(report.symbols_considered, MAX_REDUNDANCY_SYMBOLS);
+        assert_eq!(
+            report.limits.symbol_selection,
+            SYMBOL_SELECTION_STRATEGY.to_owned()
+        );
+        let by_language: BTreeMap<&str, &RedundancyLanguageSymbols> = report
+            .symbols_by_language
+            .iter()
+            .map(|entry| (entry.language.as_str(), entry))
+            .collect();
+        let javascript = by_language.get("javascript").expect("javascript stats");
+        assert_eq!(javascript.symbols_available, 620);
+        assert_eq!(javascript.symbols_considered, MAX_REDUNDANCY_SYMBOLS - 2);
+        assert!(javascript.truncated);
+        let rust = by_language.get("rust").expect("rust stats");
+        assert_eq!(rust.symbols_available, 2);
+        assert_eq!(rust.symbols_considered, 2);
+        assert!(!rust.truncated);
+        let rust_candidate = report
+            .candidates
+            .iter()
+            .find(|candidate| {
+                candidate.kind == RedundancyKind::Structural
+                    && candidate.left.path == "src/lib.rs"
+                    && candidate.right.path == "src/lib.rs"
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "rust symbols were starved out of structural comparison: {:?}",
+                    report.candidates
+                )
+            });
+        let symbols = [
+            rust_candidate.left.symbol.as_deref().unwrap_or_default(),
+            rust_candidate.right.symbol.as_deref().unwrap_or_default(),
+        ];
+        assert!(
+            symbols.contains(&"rust_one") && symbols.contains(&"rust_two"),
+            "unexpected rust candidate endpoints: {symbols:?}"
+        );
+        assert_eq!(report, report_for(&files));
     }
 
     #[test]
