@@ -150,7 +150,7 @@ pub(crate) async fn handle_request(
         "tasks/cancel" => handle_task_cancel(ctx, id, params, session).await,
         "server/discover" => {
             let requested = params
-                .pointer("/_meta/io.modelcontextprotocol/protocolVersion")
+                .pointer("/_meta/io.modelcontextprotocol~1protocolVersion")
                 .and_then(Value::as_str);
             if let Some(version) = requested
                 && !PROTOCOL_VERSIONS.contains(&version)
