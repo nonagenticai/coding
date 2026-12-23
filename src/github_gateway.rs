@@ -854,7 +854,7 @@ impl GithubRequest {
                 required_text("title", self.title.as_deref(), MAX_TITLE_BYTES)?;
                 reject_all_state(self.state)?;
             }
-            GithubOp::BranchesGet | GithubOp::BranchesDelete => {
+            GithubOp::BranchesGet | GithubOp::BranchesDelete | GithubOp::BranchesClaim => {
                 required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
             }
             GithubOp::BranchesCreate => {
@@ -862,9 +862,6 @@ impl GithubRequest {
                 if self.sha.is_some() && self.base.is_some() {
                     return Err(bad("branches_create takes sha or base, not both".to_owned()));
                 }
-            }
-            GithubOp::BranchesClaim => {
-                required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
             }
             GithubOp::CommitsGet | GithubOp::CommitsFiles | GithubOp::CommitsChecks => {
                 required_text("sha", self.sha.as_deref(), MAX_REF_BYTES)?;
