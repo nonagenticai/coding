@@ -31,6 +31,10 @@ concurrency:
   group: 'preflight-${{ github.ref }}'
   cancel-in-progress: true
 
+# Read-only: the reusable workflow only reads the repository (same as care-bus preflight.yml).
+permissions:
+  contents: read
+
 jobs:
   preflight:
     # Pinned to ci-workflows main@d2ae87a4 (2026-11-20). A moving branch would let an unreviewed
