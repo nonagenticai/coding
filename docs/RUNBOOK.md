@@ -281,11 +281,19 @@ linked test/scenario ids) even when their tokens differ, plus component dependen
 candidates and Gherkin step-shingle scenario candidates. Thresholds are fixed and echoed in
 `limits`: structural pairs need at least 3 shared features and containment >= 60% (6000 bp) in
 the same ecosystem; component pairs at least 2 shared dependency/route features and >= 60%;
-scenario pairs at least 2 shared normalized step bigrams and >= 60%. Output is deterministic and
-bounded (`truncated`, stable candidate ids independent of line moves, `digest`). Symbol selection
-and structural candidate selection are round-robin across ecosystems (`limits.symbol_selection`
-and `limits.candidate_selection` are `round_robin_by_ecosystem`); `symbols_by_language` and
-`candidates_by_language` report per-language available/considered/truncated counts.
+scenario pairs at least 2 shared normalized step bigrams and >= 60%. Pairwise comparisons are
+partitioned into fixed per-phase shares of the 125 000 total so one dense phase cannot starve the
+others: structural symbols 62 500 (50%), components 31 250 (25%), scenarios 31 250 (25%), echoed
+in `limits.max_structural_pair_comparisons`, `limits.max_component_pair_comparisons` and
+`limits.max_scenario_pair_comparisons` (their sum equals `max_pair_comparisons`; unused share is
+not carried between phases, and a phase that hits its share sets `truncated`). Output is
+deterministic and bounded (`truncated`, stable candidate ids independent of line moves, `digest`).
+Symbol selection, structural pair scanning and structural candidate selection are round-robin
+across ecosystems (`limits.symbol_selection` and `limits.candidate_selection` are
+`round_robin_by_ecosystem`) so one ecosystem cannot exhaust the structural share or fill the
+per-kind cap alone; `symbols_by_language` and `candidates_by_language` report per-language
+available/considered/truncated counts (including a language whose structural pair scan stopped at
+the structural share).
 
 **What it proves:** only that two endpoints share those structural features above the fixed
 thresholds. It does **not** prove semantic equivalence, duplicate behaviour, dead code or a
@@ -296,10 +304,11 @@ fabricated; the route never calls an LLM, network or Pod.
 Limitations: symbol signatures derive from static graph edges (candidate-confidence call edges
 are excluded, imports are file-level, and data-entity links are name/span token matches rather
 than type-resolved SQL usage); language groupings are lexical (JS/TS share one ecosystem); the
-candidate pool is capped at 500 symbols/components/scenarios, 125 000 pairwise comparisons, 100
-candidates per kind and 300 total; structural candidates fill the 100-per-kind cap round-robin
-across ecosystems (per-language accounting in `candidates_by_language`), after which `truncated`
-is set.
+candidate pool is capped at 500 symbols/components/scenarios, 125 000 pairwise comparisons split
+into fixed per-phase shares (62 500 structural, 31 250 component, 31 250 scenario), 100 candidates
+per kind and 300 total; structural pairs are scanned and candidates fill the 100-per-kind cap
+round-robin across ecosystems (per-language accounting in `candidates_by_language`), after which
+`truncated` is set.
 
 The report kinds answer beside them: `crate_map` (a `uv.lock` tree's direct `PyPI` dependencies
 against the compiled-in crate table), `dependency_upgrade` (newest release of each direct

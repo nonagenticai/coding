@@ -14,6 +14,13 @@
 //! - component pairs: at least 2 shared dependency/route features and containment >= 60%;
 //! - scenario pairs: at least 2 shared normalized step shingles (bigrams) and containment >= 60%.
 //!
+//! Pair comparisons are partitioned into fixed per-phase shares of [`MAX_PAIR_COMPARISONS`]:
+//! structural symbols get 50%, components 25% and scenarios 25% (echoed as
+//! `max_structural_pair_comparisons`, `max_component_pair_comparisons` and
+//! `max_scenario_pair_comparisons` in [`RedundancyLimits`]), so one dense phase cannot starve
+//! the others. Structural pair scans round-robin across ecosystems so one language cannot
+//! exhaust the structural share before the others are compared.
+//!
 //! Containment is `|intersection| / min(|left|, |right|)` in basis points `0..=10000`; a smaller
 //! signature fully contained in a larger one scores `10000`. Jaccard is not a gate and is only
 //! noted in each candidate's `reason` for orientation.
@@ -54,8 +61,17 @@ pub const CANDIDATE_SELECTION_STRATEGY: &str = "round_robin_by_ecosystem";
 pub const MAX_REDUNDANCY_COMPONENTS: usize = 500;
 /// Most parsed scenarios entering the pairwise comparison.
 pub const MAX_REDUNDANCY_SCENARIOS: usize = 500;
-/// Most pairwise comparisons (across every kind) one request evaluates.
+/// Most pairwise comparisons (across every kind) one request evaluates; split into the fixed
+/// per-phase shares below.
 pub const MAX_PAIR_COMPARISONS: usize = 125_000;
+/// Fixed share of [`MAX_PAIR_COMPARISONS`] for structural symbol pairs (50%).
+pub const MAX_STRUCTURAL_PAIR_COMPARISONS: usize = MAX_PAIR_COMPARISONS / 2;
+/// Fixed share of [`MAX_PAIR_COMPARISONS`] for component pairs (25%).
+pub const MAX_COMPONENT_PAIR_COMPARISONS: usize = MAX_PAIR_COMPARISONS / 4;
+/// Fixed share of [`MAX_PAIR_COMPARISONS`] for scenario pairs (25%; the remainder so the shares
+/// always sum exactly to [`MAX_PAIR_COMPARISONS`]).
+pub const MAX_SCENARIO_PAIR_COMPARISONS: usize =
+    MAX_PAIR_COMPARISONS - MAX_STRUCTURAL_PAIR_COMPARISONS - MAX_COMPONENT_PAIR_COMPARISONS;
 /// Most candidates kept per kind.
 pub const MAX_CANDIDATES_PER_KIND: usize = 100;
 /// Most candidates emitted in total across all kinds.
@@ -107,6 +123,15 @@ pub struct RedundancyLimits {
     pub max_components: usize,
     pub max_scenarios: usize,
     pub max_pair_comparisons: usize,
+    /// Fixed maximum structural symbol pair comparisons (additive; 50% share).
+    #[serde(default)]
+    pub max_structural_pair_comparisons: usize,
+    /// Fixed maximum component pair comparisons (additive; 25% share).
+    #[serde(default)]
+    pub max_component_pair_comparisons: usize,
+    /// Fixed maximum scenario pair comparisons (additive; 25% share).
+    #[serde(default)]
+    pub max_scenario_pair_comparisons: usize,
     pub max_candidates_per_kind: usize,
     pub max_candidates: usize,
     pub min_shared_features: usize,
@@ -131,6 +156,9 @@ pub fn limits() -> RedundancyLimits {
         max_components: MAX_REDUNDANCY_COMPONENTS,
         max_scenarios: MAX_REDUNDANCY_SCENARIOS,
         max_pair_comparisons: MAX_PAIR_COMPARISONS,
+        max_structural_pair_comparisons: MAX_STRUCTURAL_PAIR_COMPARISONS,
+        max_component_pair_comparisons: MAX_COMPONENT_PAIR_COMPARISONS,
+        max_scenario_pair_comparisons: MAX_SCENARIO_PAIR_COMPARISONS,
         max_candidates_per_kind: MAX_CANDIDATES_PER_KIND,
         max_candidates: MAX_CANDIDATES,
         min_shared_features: MIN_STRUCTURAL_SHARED_FEATURES,
@@ -287,6 +315,8 @@ pub fn document(tree: &Tree, scope: &Scope) -> Result<RedundancyReport, String> 
 #[allow(clippy::too_many_lines)] // reason: one bounded pipeline over three candidate families.
 pub fn compute(graph_doc: &Graph, files: &BTreeMap<&str, &str>, scope: &Scope) -> RedundancyReport {
     let mut truncated = graph_doc.truncated;
+    // One shared pool; each phase is capped inside itself at its fixed share of
+    // MAX_PAIR_COMPARISONS (structural, component, scenario), so no phase can starve another.
     let mut remaining_pairs = MAX_PAIR_COMPARISONS;
 
     let selection = build_symbol_signatures(graph_doc, files);
@@ -397,8 +427,9 @@ struct SymbolSelection {
 }
 
 /// Pick up to [`MAX_REDUNDANCY_SYMBOLS`] signatures round-robin across ecosystems, preserving
-/// each ecosystem's deterministic `node_id` order. Total selected stays capped, so pairwise
-/// comparisons remain within [`MAX_PAIR_COMPARISONS`] (`C(500, 2) = 124_750`).
+/// each ecosystem's deterministic `node_id` order. Total selected stays capped, so structural
+/// pairwise comparisons remain within `C(500, 2) = 124_750` and the structural phase's fixed
+/// share [`MAX_STRUCTURAL_PAIR_COMPARISONS`] bounds actual comparisons.
 fn select_fair_symbols(signatures: Vec<SymbolSignature>) -> SymbolSelection {
     let mut groups: BTreeMap<String, Vec<SymbolSignature>> = BTreeMap::new();
     for signature in signatures {
@@ -759,57 +790,92 @@ fn structural_candidates(
         });
     }
 
-    // Phase 1: deterministic qualifying-pair scan per ecosystem. Only compact indices and
-    // scores are queued (never full candidates), so memory stays bounded by the pair budget.
-    let mut hits: BTreeMap<&str, Vec<StructuralPairHit>> = BTreeMap::new();
-    let mut incomplete: BTreeSet<&str> = BTreeSet::new();
-    for (language, group) in &by_ecosystem {
-        let mut language_hits: Vec<StructuralPairHit> = Vec::new();
-        'pairs: for i in 0..group.len() {
-            for j in (i + 1)..group.len() {
-                if *remaining_pairs == 0 {
-                    *truncated = true;
-                    incomplete.insert(*language);
-                    break 'pairs;
-                }
-                *remaining_pairs -= 1;
-                let left = group[i];
-                let right = group[j];
-                let shared = left.features.intersection(&right.features).count();
-                if shared < MIN_STRUCTURAL_SHARED_FEATURES {
-                    continue;
-                }
+    // Phase 1: deterministic qualifying-pair scan. Only compact indices and scores are queued
+    // (never full candidates), so memory stays bounded by the structural pair budget. Pairs
+    // are yielded round-robin across ecosystems in deterministic language order so one dense
+    // ecosystem cannot exhaust the structural share before the others are compared.
+    let languages: Vec<&str> = by_ecosystem.keys().copied().collect();
+    let groups: Vec<&[&SymbolSignature]> = languages
+        .iter()
+        .map(|language| by_ecosystem.get(*language).map_or(&[][..], Vec::as_slice))
+        .collect();
+    let totals: Vec<usize> = groups
+        .iter()
+        .map(|group| group.len().saturating_mul(group.len().saturating_sub(1)) / 2)
+        .collect();
+    let mut cursors: Vec<Option<(usize, usize)>> = groups
+        .iter()
+        .map(|group| if group.len() >= 2 { Some((0, 1)) } else { None })
+        .collect();
+    let mut compared = vec![0usize; languages.len()];
+    let mut hit_lists: Vec<Vec<StructuralPairHit>> = vec![Vec::new(); languages.len()];
+    let mut phase_budget = (*remaining_pairs).min(MAX_STRUCTURAL_PAIR_COMPARISONS);
+    let phase_start = phase_budget;
+    loop {
+        let mut progressed = false;
+        for (position, group) in groups.iter().enumerate() {
+            if phase_budget == 0 {
+                break;
+            }
+            let Some((i, j)) = cursors[position] else {
+                continue;
+            };
+            progressed = true;
+            let left = group[i];
+            let right = group[j];
+            phase_budget -= 1;
+            compared[position] += 1;
+            let shared = left.features.intersection(&right.features).count();
+            if shared >= MIN_STRUCTURAL_SHARED_FEATURES {
                 let min_len = left.features.len().min(right.features.len());
                 let similarity_bp = ratio_bp(shared, min_len);
-                if similarity_bp < MIN_STRUCTURAL_CONTAINMENT_BP {
-                    continue;
+                if similarity_bp >= MIN_STRUCTURAL_CONTAINMENT_BP {
+                    hit_lists[position].push(StructuralPairHit {
+                        left: i,
+                        right: j,
+                        shared,
+                        similarity_bp,
+                    });
                 }
-                language_hits.push(StructuralPairHit {
-                    left: i,
-                    right: j,
-                    shared,
-                    similarity_bp,
-                });
             }
+            let len = group.len();
+            cursors[position] = if j + 1 < len {
+                Some((i, j + 1))
+            } else if i + 2 < len {
+                Some((i + 1, i + 2))
+            } else {
+                None
+            };
         }
-        hits.insert(*language, language_hits);
+        if !progressed || phase_budget == 0 {
+            break;
+        }
+    }
+    *remaining_pairs = (*remaining_pairs).saturating_sub(phase_start - phase_budget);
+    let incomplete: BTreeSet<&str> = languages
+        .iter()
+        .enumerate()
+        .filter_map(|(position, language)| {
+            (compared[position] < totals[position]).then_some(*language)
+        })
+        .collect();
+    if !incomplete.is_empty() {
+        *truncated = true;
     }
 
     // Phase 2: round-robin across ecosystems in deterministic language order so every language
     // with qualifying pairs gets its turn before any one fills the per-kind cap.
-    let languages: Vec<&str> = by_ecosystem.keys().copied().collect();
-    let mut cursors = vec![0usize; languages.len()];
-    let mut selected: Vec<(&str, StructuralPairHit)> = Vec::new();
+    let mut selection_cursors = vec![0usize; languages.len()];
+    let mut selected: Vec<(usize, StructuralPairHit)> = Vec::new();
     while selected.len() < MAX_CANDIDATES_PER_KIND {
         let mut progressed = false;
-        for (position, language) in languages.iter().enumerate() {
+        for (position, queue) in hit_lists.iter().enumerate() {
             if selected.len() >= MAX_CANDIDATES_PER_KIND {
                 break;
             }
-            let queue = hits.get(language).map_or(&[][..], Vec::as_slice);
-            if let Some(hit) = queue.get(cursors[position]).copied() {
-                cursors[position] += 1;
-                selected.push((*language, hit));
+            if let Some(hit) = queue.get(selection_cursors[position]).copied() {
+                selection_cursors[position] += 1;
+                selected.push((position, hit));
                 progressed = true;
             }
         }
@@ -819,10 +885,8 @@ fn structural_candidates(
     }
 
     let mut candidates: Vec<RedundancyCandidate> = Vec::with_capacity(selected.len());
-    for (language, hit) in selected {
-        let Some(group) = by_ecosystem.get(language) else {
-            continue;
-        };
+    for (position, hit) in selected {
+        let group = groups[position];
         let left = group[hit.left];
         let right = group[hit.right];
         let union_len = left.features.len() + right.features.len() - hit.shared;
@@ -871,8 +935,8 @@ fn structural_candidates(
 
     let mut by_language = Vec::with_capacity(languages.len());
     for (position, language) in languages.iter().enumerate() {
-        let available = hits.get(language).map_or(0, Vec::len);
-        let considered = cursors[position];
+        let available = hit_lists[position].len();
+        let considered = selection_cursors[position];
         let language_truncated = considered < available || incomplete.contains(language);
         if language_truncated {
             *truncated = true;
@@ -958,14 +1022,16 @@ fn component_candidates(
         *truncated = true;
     }
 
+    let mut phase_budget = (*remaining_pairs).min(MAX_COMPONENT_PAIR_COMPARISONS);
+    let phase_start = phase_budget;
     let mut candidates: Vec<RedundancyCandidate> = Vec::new();
     'pairs: for i in 0..signatures.len() {
         for j in (i + 1)..signatures.len() {
-            if *remaining_pairs == 0 {
+            if phase_budget == 0 {
                 *truncated = true;
                 break 'pairs;
             }
-            *remaining_pairs -= 1;
+            phase_budget -= 1;
             let left = &signatures[i];
             let right = &signatures[j];
             let shared = left.features.intersection(&right.features).count();
@@ -1013,6 +1079,7 @@ fn component_candidates(
             });
         }
     }
+    *remaining_pairs = (*remaining_pairs).saturating_sub(phase_start - phase_budget);
     candidates
 }
 
@@ -1126,14 +1193,16 @@ fn scenario_candidates(
         *truncated = true;
     }
 
+    let mut phase_budget = (*remaining_pairs).min(MAX_SCENARIO_PAIR_COMPARISONS);
+    let phase_start = phase_budget;
     let mut candidates: Vec<RedundancyCandidate> = Vec::new();
     'pairs: for i in 0..signatures.len() {
         for j in (i + 1)..signatures.len() {
-            if *remaining_pairs == 0 {
+            if phase_budget == 0 {
                 *truncated = true;
                 break 'pairs;
             }
-            *remaining_pairs -= 1;
+            phase_budget -= 1;
             let left = &signatures[i];
             let right = &signatures[j];
             let shared = left.shingles.intersection(&right.shingles).count();
@@ -1180,6 +1249,7 @@ fn scenario_candidates(
             });
         }
     }
+    *remaining_pairs = (*remaining_pairs).saturating_sub(phase_start - phase_budget);
     candidates
 }
 
@@ -1705,6 +1775,232 @@ mod tests {
         assert!(truncated);
         assert_eq!(forward.candidates, reversed.candidates);
         assert_eq!(forward.by_language, reversed.by_language);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // reason: dense fixture setup plus per-phase assertions.
+    fn dense_single_ecosystem_structural_scan_keeps_component_and_scenario_candidates() {
+        use std::fmt::Write as _;
+        let mut dense = String::from("function h1() {}\nfunction h2() {}\nfunction h3() {}\n");
+        for index in 0..500 {
+            let _ = writeln!(dense, "function f{index}() {{ h1(); h2(); h3(); }}");
+        }
+        let mut feature = String::from("Feature: Dense scenarios\n");
+        for index in 0..49 {
+            let _ = writeln!(
+                feature,
+                "  Scenario: aa_{index:02}\n    Given alpha{index:02}x beta{index:02}x\n    Then gamma{index:02}x delta{index:02}x"
+            );
+        }
+        feature.push_str(
+            r"  Scenario: zz_shared_a
+    Given shared one
+    When shared two
+    Then shared three
+  Scenario: zz_shared_b
+    Given shared one
+    When shared two
+    Then shared three
+",
+        );
+        let files: Vec<(&str, &str)> = vec![
+            ("a/pyproject.toml", "[project]\nname = \"a\"\n"),
+            ("b/pyproject.toml", "[project]\nname = \"b\"\n"),
+            ("x/pyproject.toml", "[project]\nname = \"x\"\n"),
+            ("y/pyproject.toml", "[project]\nname = \"y\"\n"),
+            ("x/helper.py", "def hx():\n    return 1\n"),
+            ("y/helper.py", "def hy():\n    return 2\n"),
+            (
+                "a/app.py",
+                "import x.helper\nimport y.helper\ndef a():\n    return 1\n",
+            ),
+            (
+                "b/app.py",
+                "import x.helper\nimport y.helper\ndef b():\n    return 2\n",
+            ),
+            ("web/dense.ts", dense.as_str()),
+            ("specs/dense.feature", feature.as_str()),
+        ];
+        let report = report_for(&files);
+        assert!(report.truncated);
+        let structural = report
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.kind == RedundancyKind::Structural)
+            .count();
+        assert_eq!(structural, MAX_CANDIDATES_PER_KIND);
+        let components = report
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.kind == RedundancyKind::Component)
+            .count();
+        assert_eq!(
+            components, 1,
+            "component candidates starved: {:?}",
+            report.candidates
+        );
+        let scenarios: Vec<&RedundancyCandidate> = report
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.kind == RedundancyKind::Scenario)
+            .collect();
+        assert_eq!(
+            scenarios.len(),
+            1,
+            "scenario candidates starved: {:?}",
+            report.candidates
+        );
+        assert!(scenarios[0].evidence.step_shingles.len() >= 2);
+        let accounting: BTreeMap<&str, &RedundancyLanguageCandidates> = report
+            .candidates_by_language
+            .iter()
+            .map(|entry| (entry.language.as_str(), entry))
+            .collect();
+        let javascript = accounting
+            .get("javascript")
+            .expect("javascript candidate accounting");
+        assert_eq!(javascript.candidates_considered, MAX_CANDIDATES_PER_KIND);
+        assert!(javascript.candidates_available > MAX_CANDIDATES_PER_KIND);
+        assert!(javascript.truncated);
+        let python = accounting
+            .get("python")
+            .expect("python candidate accounting");
+        assert_eq!(python.candidates_available, 0);
+        assert_eq!(python.candidates_considered, 0);
+        assert!(!python.truncated);
+        assert_eq!(
+            report.limits.max_structural_pair_comparisons,
+            MAX_STRUCTURAL_PAIR_COMPARISONS
+        );
+        assert_eq!(
+            report.limits.max_component_pair_comparisons,
+            MAX_COMPONENT_PAIR_COMPARISONS
+        );
+        assert_eq!(
+            report.limits.max_scenario_pair_comparisons,
+            MAX_SCENARIO_PAIR_COMPARISONS
+        );
+        assert_eq!(report, report_for(&files));
+    }
+
+    #[test]
+    fn limits_echo_fixed_per_phase_pair_budgets() {
+        assert_eq!(
+            MAX_STRUCTURAL_PAIR_COMPARISONS
+                + MAX_COMPONENT_PAIR_COMPARISONS
+                + MAX_SCENARIO_PAIR_COMPARISONS,
+            MAX_PAIR_COMPARISONS
+        );
+        let echoed = limits();
+        assert_eq!(echoed.max_pair_comparisons, MAX_PAIR_COMPARISONS);
+        assert_eq!(
+            echoed.max_structural_pair_comparisons,
+            MAX_STRUCTURAL_PAIR_COMPARISONS
+        );
+        assert_eq!(
+            echoed.max_component_pair_comparisons,
+            MAX_COMPONENT_PAIR_COMPARISONS
+        );
+        assert_eq!(
+            echoed.max_scenario_pair_comparisons,
+            MAX_SCENARIO_PAIR_COMPARISONS
+        );
+        let report = report_for(&[]);
+        assert_eq!(report.limits, echoed);
+
+        let mut legacy = serde_json::to_value(echoed).expect("limits json");
+        let object = legacy.as_object_mut().expect("limits object");
+        object.remove("max_structural_pair_comparisons");
+        object.remove("max_component_pair_comparisons");
+        object.remove("max_scenario_pair_comparisons");
+        let parsed: RedundancyLimits = serde_json::from_value(legacy).expect("legacy limits");
+        assert_eq!(parsed.max_structural_pair_comparisons, 0);
+        assert_eq!(parsed.max_component_pair_comparisons, 0);
+        assert_eq!(parsed.max_scenario_pair_comparisons, 0);
+    }
+
+    #[test]
+    fn structural_pair_scan_marks_incomplete_and_charges_only_used_budget() {
+        let signatures: Vec<SymbolSignature> = (0..4)
+            .map(|index| {
+                synthetic_signature(
+                    &format!("symbol:n{index}"),
+                    &format!("src/f{index}.rs"),
+                    u32::try_from(index + 1).expect("line"),
+                    &["call|a", "call|b", "call|c"],
+                )
+            })
+            .collect();
+        let mut remaining_pairs = 5usize;
+        let mut truncated = false;
+        let selection = structural_candidates(&signatures, &mut remaining_pairs, &mut truncated);
+        assert!(truncated);
+        assert_eq!(remaining_pairs, 0);
+        assert_eq!(selection.candidates.len(), 5);
+        assert_eq!(selection.by_language.len(), 1);
+        let accounting = &selection.by_language[0];
+        assert_eq!(accounting.candidates_available, 5);
+        assert_eq!(accounting.candidates_considered, 5);
+        assert!(accounting.truncated);
+    }
+
+    #[test]
+    fn scenario_phase_caps_pair_scan_at_its_fixed_share() {
+        use std::fmt::Write as _;
+        let mut feature = String::from("Feature: Many scenarios\n");
+        for index in 0..251 {
+            let _ = writeln!(
+                feature,
+                "  Scenario: s{index:03}\n    Given alpha{index:03}x beta{index:03}x\n    Then gamma{index:03}x delta{index:03}x"
+            );
+        }
+        let mut files: BTreeMap<&str, &str> = BTreeMap::new();
+        files.insert("specs/many.feature", feature.as_str());
+        let mut remaining_pairs = MAX_PAIR_COMPARISONS;
+        let mut truncated = false;
+        let candidates = scenario_candidates(&files, &mut remaining_pairs, &mut truncated);
+        assert!(truncated);
+        assert_eq!(candidates, Vec::<RedundancyCandidate>::new());
+        assert_eq!(
+            remaining_pairs,
+            MAX_PAIR_COMPARISONS - MAX_SCENARIO_PAIR_COMPARISONS
+        );
+    }
+
+    #[test]
+    fn component_phase_charges_pair_budget_and_truncates_when_exhausted() {
+        let files: Vec<(&str, &str)> = vec![
+            ("a/pyproject.toml", "[project]\nname = \"a\"\n"),
+            ("b/pyproject.toml", "[project]\nname = \"b\"\n"),
+            ("x/pyproject.toml", "[project]\nname = \"x\"\n"),
+            ("y/pyproject.toml", "[project]\nname = \"y\"\n"),
+            ("x/helper.py", "def hx():\n    return 1\n"),
+            ("y/helper.py", "def hy():\n    return 2\n"),
+            (
+                "a/app.py",
+                "import x.helper\nimport y.helper\ndef a():\n    return 1\n",
+            ),
+            (
+                "b/app.py",
+                "import x.helper\nimport y.helper\ndef b():\n    return 2\n",
+            ),
+        ];
+        let tree = tree_of(&files);
+        let selected = Scope::default().select(&tree).expect("select");
+        let graph_doc = graph::build(&tree, &selected);
+        let mut remaining_pairs = MAX_PAIR_COMPARISONS;
+        let mut truncated = false;
+        let candidates =
+            component_candidates(&graph_doc, &selected, &mut remaining_pairs, &mut truncated);
+        assert!(!truncated);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(remaining_pairs, MAX_PAIR_COMPARISONS - 1);
+        let mut exhausted = 0usize;
+        let mut truncated = false;
+        let starved = component_candidates(&graph_doc, &selected, &mut exhausted, &mut truncated);
+        assert!(truncated);
+        assert_eq!(starved, Vec::<RedundancyCandidate>::new());
+        assert_eq!(exhausted, 0);
     }
 
     #[test]
