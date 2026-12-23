@@ -34,6 +34,17 @@ pub const MAX_COVERAGE_JSON_BYTES: usize = 32 * 1024 * 1024;
 /// The most files one normalized report lists; the rest are counted in `files_clipped`.
 pub const MAX_COVERAGE_FILES: usize = 500;
 
+/// Reject coverage JSON text over [`MAX_COVERAGE_JSON_BYTES`] before any parser reads it.
+fn oversized_coverage_json(label: &str, text: &str) -> Option<CoverageReport> {
+    if text.len() > MAX_COVERAGE_JSON_BYTES {
+        return Some(CoverageReport::uncomputed(format!(
+            "{label} is {} bytes, over the {MAX_COVERAGE_JSON_BYTES}-byte cap",
+            text.len()
+        )));
+    }
+    None
+}
+
 /// Report file written relative to a source's plan directory for each profile.
 pub const PYTEST_JSON_REPORT: &str = ".coding-coverage-pytest.json";
 pub const RUST_LCOV_REPORT: &str = ".coding-coverage.lcov";
@@ -237,11 +248,8 @@ fn json_metrics_pair(
 /// Parse coverage.py's JSON report (`pytest --cov-report=json:…`).
 #[must_use]
 pub fn parse_pytest_json(text: &str) -> CoverageReport {
-    if text.len() > MAX_COVERAGE_JSON_BYTES {
-        return CoverageReport::uncomputed(format!(
-            "pytest coverage JSON is {} bytes, over the {MAX_COVERAGE_JSON_BYTES}-byte cap",
-            text.len()
-        ));
+    if let Some(report) = oversized_coverage_json("pytest coverage JSON", text) {
+        return report;
     }
     let doc: serde_json::Value = match serde_json::from_str(text) {
         Ok(value) => value,
@@ -400,11 +408,8 @@ fn llvm_metrics(
 /// Parse `cargo llvm-cov export --format=json` (llvm.coverage.json.export).
 #[must_use]
 pub fn parse_llvm_cov_json(text: &str) -> CoverageReport {
-    if text.len() > MAX_COVERAGE_JSON_BYTES {
-        return CoverageReport::uncomputed(format!(
-            "llvm-cov JSON is {} bytes, over the {MAX_COVERAGE_JSON_BYTES}-byte cap",
-            text.len()
-        ));
+    if let Some(report) = oversized_coverage_json("llvm-cov JSON", text) {
+        return report;
     }
     let doc: serde_json::Value = match serde_json::from_str(text) {
         Ok(value) => value,
@@ -504,11 +509,8 @@ fn istanbul_summary_metric(entry: &serde_json::Value) -> Option<CoverageMetric> 
 /// `coverage-summary.json` (`lines`/`functions`/`branches` with `total`/`covered`).
 #[must_use]
 pub fn parse_istanbul_json(text: &str) -> CoverageReport {
-    if text.len() > MAX_COVERAGE_JSON_BYTES {
-        return CoverageReport::uncomputed(format!(
-            "Istanbul coverage JSON is {} bytes, over the {MAX_COVERAGE_JSON_BYTES}-byte cap",
-            text.len()
-        ));
+    if let Some(report) = oversized_coverage_json("Istanbul coverage JSON", text) {
+        return report;
     }
     let doc: serde_json::Value = match serde_json::from_str(text) {
         Ok(value) => value,
