@@ -91,6 +91,8 @@ pub const MAX_FILE_CONTENT_BYTES: usize = 512 * 1024;
 pub const MAX_SEARCH_ITEMS: usize = 100;
 /// Largest number of CI check runs / Actions runs returned by `ci_snapshot`.
 pub const MAX_CI_RUNS: usize = 200;
+/// Commit message of the empty marker commit created by `branches_claim`.
+const LANE_MARKER_MESSAGE: &str = "lane: start";
 
 const MAX_REPO_BYTES: usize = 140;
 const MAX_REF_BYTES: usize = 255;
@@ -156,6 +158,9 @@ pub enum GithubOp {
     /// Create a branch from a commit or a base branch.
     #[serde(rename = "branches_create")]
     BranchesCreate,
+    /// Claim a lane branch with an empty marker commit; refuses an existing branch.
+    #[serde(rename = "branches_claim")]
+    BranchesClaim,
     /// Delete a non-default branch.
     #[serde(rename = "branches_delete")]
     BranchesDelete,
@@ -255,7 +260,7 @@ pub enum GithubOp {
 }
 
 /// Every [`GithubOp`], in declaration order.
-pub const ALL_OPS: [GithubOp; 47] = [
+pub const ALL_OPS: [GithubOp; 48] = [
     GithubOp::IssuesCreate,
     GithubOp::IssuesGet,
     GithubOp::IssuesList,
@@ -271,6 +276,7 @@ pub const ALL_OPS: [GithubOp; 47] = [
     GithubOp::BranchesList,
     GithubOp::BranchesGet,
     GithubOp::BranchesCreate,
+    GithubOp::BranchesClaim,
     GithubOp::BranchesDelete,
     GithubOp::CommitsGet,
     GithubOp::CommitsFiles,
@@ -336,6 +342,7 @@ impl GithubOp {
             Self::BranchesList => "branches_list",
             Self::BranchesGet => "branches_get",
             Self::BranchesCreate => "branches_create",
+            Self::BranchesClaim => "branches_claim",
             Self::BranchesDelete => "branches_delete",
             Self::CommitsGet => "commits_get",
             Self::CommitsFiles => "commits_files",
@@ -856,6 +863,9 @@ impl GithubRequest {
                     return Err(bad("branches_create takes sha or base, not both".to_owned()));
                 }
             }
+            GithubOp::BranchesClaim => {
+                required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
+            }
             GithubOp::CommitsGet | GithubOp::CommitsFiles | GithubOp::CommitsChecks => {
                 required_text("sha", self.sha.as_deref(), MAX_REF_BYTES)?;
             }
@@ -1113,7 +1123,10 @@ pub async fn execute(
 
     if matches!(
         req.op,
-        GithubOp::BranchesCreate | GithubOp::BranchesDelete | GithubOp::CommitsCreateFileChanges
+        GithubOp::BranchesCreate
+            | GithubOp::BranchesClaim
+            | GithubOp::BranchesDelete
+            | GithubOp::CommitsCreateFileChanges
     ) {
         let meta = repo_meta.as_ref().ok_or_else(|| {
             AppError::Unavailable("repository metadata is missing for a write".to_owned())
@@ -1137,6 +1150,7 @@ pub async fn execute(
         GithubOp::BranchesList
         | GithubOp::BranchesGet
         | GithubOp::BranchesCreate
+        | GithubOp::BranchesClaim
         | GithubOp::BranchesDelete => branches_group(&api, req, repo_meta.as_ref()).await,
         GithubOp::CommitsGet
         | GithubOp::CommitsFiles
@@ -1888,6 +1902,122 @@ async fn branches_group(
                 })),
             )
             .await
+        }
+        GithubOp::BranchesClaim => {
+            let branch = normalize_branch(need(req.branch.as_deref(), "branch")?);
+            if branch.is_empty() {
+                return Err(bad("branch is empty after normalization".to_owned()));
+            }
+            let existing_path = format!("/repos/{repo}/git/ref/heads/{}", encode_path(&branch));
+            let existing = api.call(Method::GET, &existing_path, None).await?;
+            if existing.status.is_success() {
+                let existing_sha = existing.body["object"]["sha"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            StatusCode::BAD_GATEWAY,
+                            "github_api_error",
+                            format!(
+                                "GitHub returned no head sha for existing branch {branch:?} on \
+                                 {repo}"
+                            ),
+                        )
+                    })?;
+                return Err(AppError::coded(
+                    StatusCode::CONFLICT,
+                    "branch_exists",
+                    format!(
+                        "branch {branch:?} already exists on {repo} at {existing_sha}; refusing \
+                         to claim it"
+                    ),
+                )
+                .with_details(json!({
+                    "repo": repo,
+                    "branch": &branch,
+                    "sha": &existing_sha,
+                })));
+            }
+            if existing.status != StatusCode::NOT_FOUND {
+                return Err(map_failure(&existing, &existing_path));
+            }
+            let base = if let Some(base) = &req.base {
+                normalize_branch(base)
+            } else {
+                let meta = repo_meta.ok_or_else(|| {
+                    AppError::Unavailable(
+                        "repository metadata is missing for a branch claim".to_owned(),
+                    )
+                })?;
+                default_branch_name(meta)?.to_owned()
+            };
+            let base_ref_path = format!("/repos/{repo}/git/ref/heads/{}", encode_path(&base));
+            let base_ref = api.expect_ok(Method::GET, &base_ref_path, None).await?;
+            let base_sha = base_ref["object"]["sha"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    AppError::coded(
+                        StatusCode::BAD_GATEWAY,
+                        "github_api_error",
+                        format!("GitHub returned no commit sha for base branch {base:?}"),
+                    )
+                })?;
+            let base_commit = api
+                .expect_ok(
+                    Method::GET,
+                    &format!("/repos/{repo}/git/commits/{}", encode_path(&base_sha)),
+                    None,
+                )
+                .await?;
+            let tree_sha = base_commit["tree"]["sha"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    AppError::coded(
+                        StatusCode::BAD_GATEWAY,
+                        "github_api_error",
+                        format!("GitHub returned no tree sha for base commit {base_sha:?}"),
+                    )
+                })?;
+            let marker = api
+                .expect_ok(
+                    Method::POST,
+                    &format!("/repos/{repo}/git/commits"),
+                    Some(&json!({
+                        "message": LANE_MARKER_MESSAGE,
+                        "tree": &tree_sha,
+                        "parents": [&base_sha],
+                    })),
+                )
+                .await?;
+            let marker_sha = marker["sha"].as_str().map(str::to_owned).ok_or_else(|| {
+                AppError::coded(
+                    StatusCode::BAD_GATEWAY,
+                    "github_api_error",
+                    format!("GitHub returned no sha for the marker commit on {repo}"),
+                )
+            })?;
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/git/refs"),
+                Some(&json!({
+                    "ref": format!("refs/heads/{branch}"),
+                    "sha": &marker_sha,
+                })),
+            )
+            .await?;
+            Ok(json!({
+                "repo": repo,
+                "branch": branch,
+                "base": base,
+                "base_sha": base_sha,
+                "sha": marker_sha,
+                "tree_sha": tree_sha,
+                "message": LANE_MARKER_MESSAGE,
+                "created": true,
+                "marker": true,
+            }))
         }
         GithubOp::BranchesDelete => {
             let branch = normalize_branch(need(req.branch.as_deref(), "branch")?);
@@ -3392,7 +3522,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use axum::extract::{OriginalUri, State};
+    use axum::body::to_bytes;
+    use axum::extract::{OriginalUri, Request, State};
+    use axum::response::{IntoResponse, Response};
     use axum::routing::{get, post};
     use axum::{Json, Router};
 
@@ -4053,6 +4185,11 @@ mod tests {
                 "branch": "master",
                 "sha": "0123456789abcdef0123456789abcdef01234567"
             }),
+            json!({
+                "op": "branches_claim",
+                "repo": "fixture/gateway",
+                "branch": "main"
+            }),
         ] {
             let req = parse_request(body);
             let error = execute(Some(&app), &lists, &req)
@@ -4194,6 +4331,368 @@ mod tests {
                 .validate()
                 .is_err(),
             "page bounds still apply"
+        );
+    }
+
+    const CLAIM_BASE_SHA: &str = "1111111111111111111111111111111111111111";
+    const CLAIM_TREE_SHA: &str = "3333333333333333333333333333333333333333";
+    const CLAIM_MARKER_SHA: &str = "2222222222222222222222222222222222222222";
+    const CLAIM_EXISTING_SHA: &str = "4444444444444444444444444444444444444444";
+
+    #[derive(Clone)]
+    enum RefLookup {
+        Missing,
+        Existing(String),
+        ServerError,
+    }
+
+    #[derive(Clone)]
+    struct ClaimStubState {
+        base_branch: String,
+        base_sha: String,
+        base_tree_sha: String,
+        marker_sha: String,
+        ref_lookup: RefLookup,
+        requests: Arc<Mutex<Vec<RecordedClaimRequest>>>,
+        unexpected: Arc<AtomicUsize>,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct RecordedClaimRequest {
+        method: String,
+        path: String,
+        body: Option<Value>,
+    }
+
+    async fn claim_stub_handler(State(stub): State<ClaimStubState>, request: Request) -> Response {
+        let method = request.method().as_str().to_owned();
+        let path = request.uri().path().to_owned();
+        let bytes = to_bytes(request.into_body(), 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let body = if bytes.is_empty() {
+            None
+        } else {
+            serde_json::from_slice::<Value>(&bytes[..]).ok()
+        };
+        if method == "POST" && path.starts_with("/app/installations/") {
+            return (StatusCode::OK, Json(json!({"token": "ghs_test"}))).into_response();
+        }
+        stub.requests
+            .lock()
+            .expect("stub mutex")
+            .push(RecordedClaimRequest {
+                method: method.clone(),
+                path: path.clone(),
+                body: body.clone(),
+            });
+        if method == "GET" && path == "/repos/fixture/gateway" {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "full_name": "fixture/gateway",
+                    "private": true,
+                    "default_branch": "main",
+                })),
+            )
+                .into_response();
+        }
+        if method == "GET"
+            && let Some(branch) = path.strip_prefix("/repos/fixture/gateway/git/ref/heads/")
+        {
+            if branch == stub.base_branch.as_str() {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ref": format!("refs/heads/{branch}"),
+                        "object": {"sha": &stub.base_sha},
+                    })),
+                )
+                    .into_response();
+            }
+            return match &stub.ref_lookup {
+                RefLookup::Missing => {
+                    (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response()
+                }
+                RefLookup::Existing(sha) => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ref": format!("refs/heads/{branch}"),
+                        "object": {"sha": sha},
+                    })),
+                )
+                    .into_response(),
+                RefLookup::ServerError => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"message": "stub failure"})),
+                )
+                    .into_response(),
+            };
+        }
+        if method == "GET"
+            && let Some(sha) = path.strip_prefix("/repos/fixture/gateway/git/commits/")
+            && sha == stub.base_sha.as_str()
+        {
+            return (
+                StatusCode::OK,
+                Json(json!({"sha": sha, "tree": {"sha": &stub.base_tree_sha}})),
+            )
+                .into_response();
+        }
+        if method == "POST" && path == "/repos/fixture/gateway/git/commits" {
+            return (StatusCode::CREATED, Json(json!({"sha": &stub.marker_sha}))).into_response();
+        }
+        if method == "POST" && path == "/repos/fixture/gateway/git/refs" {
+            let ref_name = body.as_ref().and_then(|value| value.get("ref")).cloned();
+            let sha = body.as_ref().and_then(|value| value.get("sha")).cloned();
+            return (
+                StatusCode::CREATED,
+                Json(json!({"ref": ref_name, "object": {"sha": sha}})),
+            )
+                .into_response();
+        }
+        stub.unexpected.fetch_add(1, Ordering::Relaxed);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"message": format!("unexpected {method} {path}")})),
+        )
+            .into_response()
+    }
+
+    async fn claim_stub_server(
+        ref_lookup: RefLookup,
+        base_branch: &str,
+    ) -> (String, ClaimStubState) {
+        let state = ClaimStubState {
+            base_branch: base_branch.to_owned(),
+            base_sha: CLAIM_BASE_SHA.to_owned(),
+            base_tree_sha: CLAIM_TREE_SHA.to_owned(),
+            marker_sha: CLAIM_MARKER_SHA.to_owned(),
+            ref_lookup,
+            requests: Arc::new(Mutex::new(Vec::new())),
+            unexpected: Arc::new(AtomicUsize::new(0)),
+        };
+        let router = Router::new()
+            .fallback(claim_stub_handler)
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let address = listener.local_addr().expect("stub address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{address}"), state)
+    }
+
+    async fn run_claim(base: &str, body: Value) -> Result<Value, AppError> {
+        let app = test_app(base);
+        let (source, output, admin) = lists_for("fixture/gateway");
+        let lists = GithubAllowlists {
+            source: &source,
+            output: &output,
+            admin: &admin,
+        };
+        let req = parse_request(body);
+        execute(Some(&app), &lists, &req).await
+    }
+
+    #[tokio::test]
+    async fn branches_claim_creates_an_empty_marker_commit_on_a_fresh_branch() {
+        let (base, stub) = claim_stub_server(RefLookup::Missing, "main").await;
+        let value = run_claim(
+            &base,
+            json!({
+                "op": "branches_claim",
+                "repo": "fixture/gateway",
+                "branch": "refs/heads/lane/fresh"
+            }),
+        )
+        .await
+        .expect("fresh branch claim");
+        assert_eq!(
+            value,
+            json!({
+                "repo": "fixture/gateway",
+                "branch": "lane/fresh",
+                "base": "main",
+                "base_sha": CLAIM_BASE_SHA,
+                "sha": CLAIM_MARKER_SHA,
+                "tree_sha": CLAIM_TREE_SHA,
+                "message": "lane: start",
+                "created": true,
+                "marker": true,
+            })
+        );
+        let requests = stub.requests.lock().expect("stub mutex").clone();
+        assert_eq!(requests.len(), 6, "{requests:?}");
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/repos/fixture/gateway");
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(
+            requests[1].path,
+            "/repos/fixture/gateway/git/ref/heads/lane/fresh"
+        );
+        assert_eq!(requests[2].method, "GET");
+        assert_eq!(
+            requests[2].path,
+            "/repos/fixture/gateway/git/ref/heads/main"
+        );
+        assert_eq!(requests[3].method, "GET");
+        assert_eq!(
+            requests[3].path,
+            format!("/repos/fixture/gateway/git/commits/{CLAIM_BASE_SHA}")
+        );
+        assert_eq!(requests[4].method, "POST");
+        assert_eq!(requests[4].path, "/repos/fixture/gateway/git/commits");
+        assert_eq!(
+            requests[4].body,
+            Some(json!({
+                "message": "lane: start",
+                "tree": CLAIM_TREE_SHA,
+                "parents": [CLAIM_BASE_SHA],
+            }))
+        );
+        assert_eq!(requests[5].method, "POST");
+        assert_eq!(requests[5].path, "/repos/fixture/gateway/git/refs");
+        assert_eq!(
+            requests[5].body,
+            Some(json!({
+                "ref": "refs/heads/lane/fresh",
+                "sha": CLAIM_MARKER_SHA,
+            }))
+        );
+        assert_eq!(stub.unexpected.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn branches_claim_uses_the_explicit_normalized_base() {
+        let (base, stub) = claim_stub_server(RefLookup::Missing, "trunk").await;
+        let value = run_claim(
+            &base,
+            json!({
+                "op": "branches_claim",
+                "repo": "fixture/gateway",
+                "branch": "lane/from-trunk",
+                "base": "refs/heads/trunk"
+            }),
+        )
+        .await
+        .expect("explicit base claim");
+        assert_eq!(value["base"], "trunk");
+        assert_eq!(value["base_sha"], CLAIM_BASE_SHA);
+        let requests = stub.requests.lock().expect("stub mutex").clone();
+        assert_eq!(requests.len(), 6, "{requests:?}");
+        assert_eq!(
+            requests[2].path,
+            "/repos/fixture/gateway/git/ref/heads/trunk"
+        );
+        assert_eq!(
+            requests[4].body,
+            Some(json!({
+                "message": "lane: start",
+                "tree": CLAIM_TREE_SHA,
+                "parents": [CLAIM_BASE_SHA],
+            }))
+        );
+        assert_eq!(stub.unexpected.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn branches_claim_refuses_an_existing_branch_with_409_and_no_writes() {
+        let (base, stub) =
+            claim_stub_server(RefLookup::Existing(CLAIM_EXISTING_SHA.to_owned()), "main").await;
+        let error = run_claim(
+            &base,
+            json!({
+                "op": "branches_claim",
+                "repo": "fixture/gateway",
+                "branch": "lane/taken"
+            }),
+        )
+        .await
+        .expect_err("an existing branch is refused");
+        match error {
+            AppError::Coded {
+                status,
+                code,
+                message,
+                details,
+                retryable,
+            } => {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(code, "branch_exists");
+                assert!(!retryable);
+                assert!(
+                    message.contains(CLAIM_EXISTING_SHA),
+                    "message names the existing head sha: {message}"
+                );
+                let details = details.expect("branch_exists carries details");
+                assert_eq!(details["repo"], "fixture/gateway");
+                assert_eq!(details["branch"], "lane/taken");
+                assert_eq!(details["sha"], CLAIM_EXISTING_SHA);
+            }
+            other => panic!("expected a coded conflict, got {other:?}"),
+        }
+        let requests = stub.requests.lock().expect("stub mutex").clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[0].path, "/repos/fixture/gateway");
+        assert_eq!(
+            requests[1].path,
+            "/repos/fixture/gateway/git/ref/heads/lane/taken"
+        );
+        assert!(
+            requests.iter().all(|entry| entry.method == "GET"),
+            "no commit or ref write was issued: {requests:?}"
+        );
+        assert_eq!(stub.unexpected.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn branches_claim_propagates_a_non_404_ref_lookup_failure() {
+        let (base, stub) = claim_stub_server(RefLookup::ServerError, "main").await;
+        let error = run_claim(
+            &base,
+            json!({
+                "op": "branches_claim",
+                "repo": "fixture/gateway",
+                "branch": "lane/fresh"
+            }),
+        )
+        .await
+        .expect_err("a 500 on the existence check is not a free branch");
+        assert_coded(error, StatusCode::BAD_GATEWAY, "github_api_error", true);
+        let requests = stub.requests.lock().expect("stub mutex").clone();
+        assert_eq!(
+            requests.len(),
+            2,
+            "no create request follows the failed lookup: {requests:?}"
+        );
+        assert!(requests.iter().all(|entry| entry.method == "GET"));
+        assert_eq!(stub.unexpected.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn branches_claim_validates_repo_branch_and_base() {
+        assert!(bad_message(json!({"op": "branches_claim", "repo": "o/r"})).contains("branch"));
+        assert!(bad_message(json!({"op": "branches_claim", "branch": "lane/x"})).contains("repo"));
+        assert!(
+            bad_message(json!({"op": "branches_claim", "repo": "o/r", "branch": ""}))
+                .contains("branch")
+        );
+        assert!(
+            bad_message(json!({
+                "op": "branches_claim",
+                "repo": "o/r",
+                "branch": "lane/x",
+                "base": "bad ref"
+            }))
+            .contains("base")
+        );
+        assert!(
+            parse_request(json!({"op": "branches_claim", "repo": "o/r", "branch": "lane/x"}))
+                .validate()
+                .is_ok()
         );
     }
 }
