@@ -182,8 +182,12 @@ async fn run_check(args: CheckArgs) -> Result<u8, ClientError> {
         pack::PackError::Usage(message) => ClientError::Usage(message),
         pack::PackError::Io(message) => ClientError::Infra(message),
     })?;
-    for path in &tree.skipped_secrets {
-        eprintln!("warning: not sending {path}: it looks like a credential");
+    let skipped_secrets = tree.skipped_secrets.len();
+    if skipped_secrets > 0 {
+        eprintln!(
+            "warning: skipped {skipped_secrets} secret-shaped file(s): they look like credentials \
+             and were not sent"
+        );
     }
     for path in &tree.skipped_irregular {
         eprintln!("warning: not sending {path}: not a regular file");

@@ -7,6 +7,7 @@
 // plus test controls: GET /__health, GET /__stats, GET /__key, POST /__control.
 import { createHash, createSign, generateKeyPairSync, randomBytes } from 'node:crypto';
 import http from 'node:http';
+import { assertSafeRedirectLocation } from './redirect-location.ts';
 
 const PORT = Number(process.env.PORT || 3412);
 const WEB_ORIGIN = (process.env.WEB_ORIGIN || 'http://127.0.0.1:3410').replace(/\/+$/, '');
@@ -69,7 +70,10 @@ function sendJson(res, status, body) {
 }
 
 function redirect(res, status, location) {
-	res.writeHead(status, { location, 'content-length': 0 });
+	// Callers hand in a same-origin relative path; validation refuses anything that could
+	// escape WEB_ORIGIN or inject header characters before it is written.
+	const safePath = assertSafeRedirectLocation(location);
+	res.writeHead(status, { location: `${WEB_ORIGIN}${safePath}`, 'content-length': 0 });
 	res.end();
 }
 
@@ -221,7 +225,7 @@ const server = http.createServer(async (req, res) => {
 			}
 			if (control.denyNextAuth) {
 				control.denyNextAuth = false;
-				redirect(res, 302, `${redirectUri}?error=access_denied&state=${encodeURIComponent(state)}`);
+				redirect(res, 302, `/auth/callback?error=access_denied&state=${encodeURIComponent(state)}`);
 				return;
 			}
 			const code = `code-${++sequence}-${randomBytes(8).toString('hex')}`;
@@ -236,7 +240,7 @@ const server = http.createServer(async (req, res) => {
 			redirect(
 				res,
 				302,
-				`${redirectUri}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+				`/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
 			);
 			return;
 		}
@@ -310,7 +314,7 @@ const server = http.createServer(async (req, res) => {
 					sendJson(res, 400, { error: 'invalid_request', error_description: 'bad post_logout_redirect_uri' });
 					return;
 				}
-				redirect(res, 302, postLogout);
+				redirect(res, 302, postLogout.slice(WEB_ORIGIN.length));
 				return;
 			}
 			sendJson(res, 200, { ok: true });

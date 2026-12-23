@@ -622,8 +622,8 @@ mod tests {
         assert!(
             tree.skipped_secrets
                 .contains(&"certs/server.pem".to_owned()),
-            "the caller must be told what was left out: {:?}",
-            tree.skipped_secrets
+            "the caller must be told what was left out: {} skipped",
+            tree.skipped_secrets.len()
         );
         let link = tree
             .files

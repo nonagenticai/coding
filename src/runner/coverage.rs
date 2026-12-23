@@ -28,8 +28,22 @@ use crate::runner::{CBuild, JsManager};
 
 /// The largest coverage report read into memory.
 pub const MAX_COVERAGE_REPORT_BYTES: u64 = 32 * 1024 * 1024;
+/// Largest JSON coverage report text handed to a parser; rejected before deserialization so a
+/// caller cannot make `serde_json` allocate or scan without bound.
+pub const MAX_COVERAGE_JSON_BYTES: usize = 32 * 1024 * 1024;
 /// The most files one normalized report lists; the rest are counted in `files_clipped`.
 pub const MAX_COVERAGE_FILES: usize = 500;
+
+/// Reject coverage JSON text over [`MAX_COVERAGE_JSON_BYTES`] before any parser reads it.
+fn oversized_coverage_json(label: &str, text: &str) -> Option<CoverageReport> {
+    if text.len() > MAX_COVERAGE_JSON_BYTES {
+        return Some(CoverageReport::uncomputed(format!(
+            "{label} is {} bytes, over the {MAX_COVERAGE_JSON_BYTES}-byte cap",
+            text.len()
+        )));
+    }
+    None
+}
 
 /// Report file written relative to a source's plan directory for each profile.
 pub const PYTEST_JSON_REPORT: &str = ".coding-coverage-pytest.json";
@@ -234,6 +248,9 @@ fn json_metrics_pair(
 /// Parse coverage.py's JSON report (`pytest --cov-report=json:…`).
 #[must_use]
 pub fn parse_pytest_json(text: &str) -> CoverageReport {
+    if let Some(report) = oversized_coverage_json("pytest coverage JSON", text) {
+        return report;
+    }
     let doc: serde_json::Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(error) => {
@@ -391,6 +408,9 @@ fn llvm_metrics(
 /// Parse `cargo llvm-cov export --format=json` (llvm.coverage.json.export).
 #[must_use]
 pub fn parse_llvm_cov_json(text: &str) -> CoverageReport {
+    if let Some(report) = oversized_coverage_json("llvm-cov JSON", text) {
+        return report;
+    }
     let doc: serde_json::Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(error) => {
@@ -489,6 +509,9 @@ fn istanbul_summary_metric(entry: &serde_json::Value) -> Option<CoverageMetric> 
 /// `coverage-summary.json` (`lines`/`functions`/`branches` with `total`/`covered`).
 #[must_use]
 pub fn parse_istanbul_json(text: &str) -> CoverageReport {
+    if let Some(report) = oversized_coverage_json("Istanbul coverage JSON", text) {
+        return report;
+    }
     let doc: serde_json::Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(error) => {
@@ -1153,6 +1176,27 @@ mod tests {
         assert!(!report.computed);
         assert!(report.error.is_some());
         assert_eq!(report.files.len(), 0);
+    }
+
+    #[test]
+    fn oversized_json_coverage_reports_are_rejected_before_parsing() {
+        let oversized = " ".repeat(MAX_COVERAGE_JSON_BYTES + 1);
+        for report in [
+            parse_pytest_json(&oversized),
+            parse_llvm_cov_json(&oversized),
+            parse_istanbul_json(&oversized),
+        ] {
+            assert!(!report.computed);
+            assert!(
+                report
+                    .error
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("over the")),
+                "expected an input-size refusal: {:?}",
+                report.error
+            );
+            assert_eq!(report.files.len(), 0);
+        }
     }
 
     #[test]

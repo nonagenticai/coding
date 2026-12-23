@@ -521,6 +521,15 @@ async fn ensure_workspace(pool: &PgPool, tenant: &str, workspace_id: &str) -> Re
     Ok(())
 }
 
+fn validate_case_count(count: usize) -> Result<(), AppError> {
+    if count == 0 || count > MAX_RECORD_CASES {
+        return Err(AppError::BadRequest(format!(
+            "cases must carry 1..={MAX_RECORD_CASES} entries"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_limit(limit: Option<u32>, default: u32) -> Result<i64, AppError> {
     let limit = limit.unwrap_or(default);
     if limit == 0 || limit > MAX_RUN_LIMIT {
@@ -691,11 +700,7 @@ pub(crate) async fn record_run(
     req: &RecordRunRequest,
 ) -> Result<TestRunDetail, AppError> {
     ensure_workspace(pool, tenant, &req.workspace_id).await?;
-    if req.cases.is_empty() || req.cases.len() > MAX_RECORD_CASES {
-        return Err(AppError::BadRequest(format!(
-            "cases must carry 1..={MAX_RECORD_CASES} entries"
-        )));
-    }
+    validate_case_count(req.cases.len())?;
     if let Some(job_id) = &req.job_id {
         crate::domain::validate_uuid(job_id, "job_id")
             .map_err(|error| AppError::BadRequest(error.message))?;
@@ -739,7 +744,9 @@ pub(crate) async fn record_run(
         other => other.clone(),
     };
     let mut names = BTreeSet::new();
-    let mut cases = Vec::with_capacity(req.cases.len());
+    // Bounded even though the count was validated above: the capacity never derives from an
+    // unclamped request value.
+    let mut cases = Vec::with_capacity(req.cases.len().min(MAX_RECORD_CASES));
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut skipped = 0usize;
@@ -2024,6 +2031,17 @@ mod tests {
             })
             .collect();
         history_run
+    }
+
+    #[test]
+    fn record_run_rejects_more_cases_than_the_limit() {
+        assert!(validate_case_count(0).is_err());
+        assert!(validate_case_count(MAX_RECORD_CASES).is_ok());
+        let error = validate_case_count(MAX_RECORD_CASES + 1).expect_err("over limit");
+        assert!(
+            matches!(error, AppError::BadRequest(ref message) if message.contains("cases must carry")),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[test]
