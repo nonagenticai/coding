@@ -1960,7 +1960,7 @@ mod tests {
         let mut truncated = false;
         let candidates = scenario_candidates(&files, &mut remaining_pairs, &mut truncated);
         assert!(truncated);
-        assert!(candidates.is_empty());
+        assert_eq!(candidates, Vec::<RedundancyCandidate>::new());
         assert_eq!(
             remaining_pairs,
             MAX_PAIR_COMPARISONS - MAX_SCENARIO_PAIR_COMPARISONS
@@ -1999,7 +1999,7 @@ mod tests {
         let mut truncated = false;
         let starved = component_candidates(&graph_doc, &selected, &mut exhausted, &mut truncated);
         assert!(truncated);
-        assert!(starved.is_empty());
+        assert_eq!(starved, Vec::<RedundancyCandidate>::new());
         assert_eq!(exhausted, 0);
     }
 
