@@ -108,7 +108,7 @@
 							<span class="mono">{row.repo}</span>: {row.contracts.error}
 						</Callout>
 					{:else if row.contracts.data}
-						{@const jobs = row.contracts.data}
+						{const jobs = $derived(row.contracts.data)}
 						{#if jobs.length === 0}
 							{#if contractInfo?.truncated}
 								<Callout kind="info" title="No matching contract job in the loaded slice">

@@ -199,9 +199,9 @@
 		{:else}
 			<div class="grid g2">
 				{#each repos as repo (repo.workspace_id)}
-					{@const stat = repoStatsFor(data.stats, repo.name)}
-					{@const failure = repoErrorFor(data.stats, repo.name)}
-					{@const repoLanguages = languageRows(stat, 3)}
+					{const stat = $derived(repoStatsFor(data.stats, repo.name))}
+					{const failure = $derived(repoErrorFor(data.stats, repo.name))}
+					{const repoLanguages = $derived(languageRows(stat, 3))}
 					<Card title={repo.name} sub={repoSourceLabel(repo)}>
 						{#if failure}
 							<Callout kind="err" title="Analysis failed">{failure}</Callout>

@@ -37,8 +37,8 @@
 								<span class="mono">{row.repo}</span>: {row.analyses.rules.error}
 							</Callout>
 						{:else if row.analyses.rules.data}
-							{@const rules = row.analyses.rules.data}
-							{@const ruleRows = list(rules.rules)}
+							{const rules = $derived(row.analyses.rules.data)}
+							{const ruleRows = $derived(list(rules.rules))}
 							{#if rules.config_error}
 								<Callout kind="err" title="Rule configuration error">{rules.config_error}</Callout>
 							{/if}
@@ -138,8 +138,8 @@
 								<span class="mono">{row.repo}</span>: {row.analyses.apiSurface.error}
 							</Callout>
 						{:else if row.analyses.apiSurface.data}
-							{@const surface = row.analyses.apiSurface.data}
-							{@const routes = list(surface.routes)}
+							{const surface = $derived(row.analyses.apiSurface.data)}
+							{const routes = $derived(list(surface.routes))}
 							<div class="chips">
 								<span class="chip accent">
 									routes · {(surface.routes_total ?? routes.length).toLocaleString('en-GB')}
@@ -192,8 +192,8 @@
 								<span class="mono">{row.repo}</span>: {row.analyses.entrypoints.error}
 							</Callout>
 						{:else if row.analyses.entrypoints.data}
-							{@const entryData = row.analyses.entrypoints.data}
-							{@const entrypoints = list(entryData.entrypoints)}
+							{const entryData = $derived(row.analyses.entrypoints.data)}
+							{const entrypoints = $derived(list(entryData.entrypoints))}
 							<div class="chips">
 								<span class="chip accent">
 									entrypoints · {(entryData.total ?? entrypoints.length).toLocaleString('en-GB')}
@@ -251,9 +251,9 @@
 								<span class="mono">{row.repo}</span>: {row.analyses.dataModels.error}
 							</Callout>
 						{:else if row.analyses.dataModels.data}
-							{@const models = row.analyses.dataModels.data}
-							{@const tables = list(models.tables)}
-							{@const modelRows = list(models.models)}
+							{const models = $derived(row.analyses.dataModels.data)}
+							{const tables = $derived(list(models.tables))}
+							{const modelRows = $derived(list(models.models))}
 							<div class="chips">
 								<span class="chip accent">
 									tables · {(models.tables_total ?? tables.length).toLocaleString('en-GB')}
@@ -335,9 +335,9 @@
 									<span class="mono">{row.repo}</span>: {row.analyses.serviceGraph.error}
 								</Callout>
 							{:else if row.analyses.serviceGraph.data}
-								{@const serviceGraph = row.analyses.serviceGraph.data}
-								{@const nodes = list(serviceGraph.nodes)}
-								{@const edges = list(serviceGraph.edges)}
+								{const serviceGraph = $derived(row.analyses.serviceGraph.data)}
+								{const nodes = $derived(list(serviceGraph.nodes))}
+								{const edges = $derived(list(serviceGraph.edges))}
 								<div class="chips">
 									<span class="chip accent">
 										nodes · {(serviceGraph.nodes_total ?? nodes.length).toLocaleString('en-GB')}
@@ -390,9 +390,9 @@
 									<span class="mono">{row.repo}</span>: {row.analyses.callGraph.error}
 								</Callout>
 							{:else if row.analyses.callGraph.data}
-								{@const callGraph = row.analyses.callGraph.data}
-								{@const callNodes = list(callGraph.nodes)}
-								{@const callEdges = list(callGraph.edges)}
+								{const callGraph = $derived(row.analyses.callGraph.data)}
+								{const callNodes = $derived(list(callGraph.nodes))}
+								{const callEdges = $derived(list(callGraph.edges))}
 								<div class="chips">
 									<span class="chip accent">
 										nodes · {(callGraph.nodes_total ?? callNodes.length).toLocaleString('en-GB')}

@@ -48,21 +48,29 @@
 								<span class="mono">{row.repo}</span>: {row.security.report.error}
 							</Callout>
 						{:else if row.security.report.data}
-							{@const report = row.security.report.data}
-							{@const result = report.result ?? null}
-							{@const degraded = securityReportDegraded(report)}
-							{@const reasons = securityDegradedReasons(report)}
-							{@const checks = list(report.checks).length > 0 ? list(report.checks) : list(result?.checks)}
-							{@const findings = list(result?.findings)}
-							{@const hotspots =
-								list(report.hotspots).length > 0 ? list(report.hotspots) : list(result?.hotspots)}
-							{@const recommendations =
+							{const report = $derived(row.security.report.data)}
+							{const result = $derived(report.result ?? null)}
+							{const degraded = $derived(securityReportDegraded(report))}
+							{const reasons = $derived(securityDegradedReasons(report))}
+							{const checks = $derived(
+								list(report.checks).length > 0 ? list(report.checks) : list(result?.checks),
+							)}
+							{const findings = $derived(list(result?.findings))}
+							{const hotspots = $derived(
+								list(report.hotspots).length > 0 ? list(report.hotspots) : list(result?.hotspots),
+							)}
+							{const recommendations = $derived(
 								list(report.recommendations).length > 0
 									? list(report.recommendations)
-									: list(result?.recommendations)}
-							{@const status = report.status ?? result?.status ?? 'unknown'}
-							{@const coverageComplete = report.coverage_complete ?? result?.coverage_complete ?? false}
-							{@const findingsTruncated = result?.findings_truncated === true || result?.truncated === true}
+									: list(result?.recommendations),
+							)}
+							{const status = $derived(report.status ?? result?.status ?? 'unknown')}
+							{const coverageComplete = $derived(
+								report.coverage_complete ?? result?.coverage_complete ?? false,
+							)}
+							{const findingsTruncated = $derived(
+								result?.findings_truncated === true || result?.truncated === true,
+							)}
 
 							{#if degraded}
 								<Callout kind="gap" title="Security scan degraded — not a clean result">
@@ -298,14 +306,14 @@
 								<span class="mono">{row.repo}</span>: {row.security.dependencies.error}
 							</Callout>
 						{:else if row.security.dependencies.data}
-							{@const deps = row.security.dependencies.data}
-							{@const inventory = deps.inventory ?? null}
-							{@const outdated = deps.outdated ?? null}
-							{@const vulnerable = deps.vulnerable ?? null}
-							{@const scanners = list(deps.scanners)}
-							{@const degraded = dependencyReportDegraded(deps)}
-							{@const reasons = dependencyDegradedReasons(deps)}
-							{@const packages = list(inventory?.packages)}
+							{const deps = $derived(row.security.dependencies.data)}
+							{const inventory = $derived(deps.inventory ?? null)}
+							{const outdated = $derived(deps.outdated ?? null)}
+							{const vulnerable = $derived(deps.vulnerable ?? null)}
+							{const scanners = $derived(list(deps.scanners))}
+							{const degraded = $derived(dependencyReportDegraded(deps))}
+							{const reasons = $derived(dependencyDegradedReasons(deps))}
+							{const packages = $derived(list(inventory?.packages))}
 
 							{#if degraded}
 								<Callout kind="gap" title="Dependency analysis degraded — not a clean result">

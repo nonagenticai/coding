@@ -50,8 +50,8 @@
 				{/if}
 
 				{#if check.findings}
-					{@const findings = check.findings}
-					{@const items = Array.isArray(findings.items) ? findings.items : []}
+					{const findings = $derived(check.findings)}
+					{const items = $derived(Array.isArray(findings.items) ? findings.items : [])}
 					<div class="findings">
 						<p class="findings-summary">
 							Findings: <b>{fmt.n(findings.count ?? items.length)}</b>

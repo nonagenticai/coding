@@ -340,8 +340,7 @@
 		<div class="seg" role="group" aria-label="Repository source">
 			<button
 				type="button"
-				class="tab"
-				class:on={mode === 'upload'}
+				class={['tab', { on: mode === 'upload' }]}
 				aria-pressed={mode === 'upload'}
 				onclick={() => switchMode('upload')}
 			>
@@ -349,8 +348,7 @@
 			</button>
 			<button
 				type="button"
-				class="tab"
-				class:on={mode === 'git'}
+				class={['tab', { on: mode === 'git' }]}
 				aria-pressed={mode === 'git'}
 				onclick={() => switchMode('git')}
 			>
@@ -358,8 +356,7 @@
 			</button>
 			<button
 				type="button"
-				class="tab"
-				class:on={mode === 'empty'}
+				class={['tab', { on: mode === 'empty' }]}
 				aria-pressed={mode === 'empty'}
 				onclick={() => switchMode('empty')}
 			>

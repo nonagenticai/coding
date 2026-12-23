@@ -428,8 +428,7 @@
 		<div class="seg" role="group" aria-label="File operation">
 			<button
 				type="button"
-				class="tab"
-				class:on={mode === 'write'}
+				class={['tab', { on: mode === 'write' }]}
 				aria-pressed={mode === 'write'}
 				onclick={() => switchMode('write')}
 			>
@@ -437,8 +436,7 @@
 			</button>
 			<button
 				type="button"
-				class="tab"
-				class:on={mode === 'upload'}
+				class={['tab', { on: mode === 'upload' }]}
 				aria-pressed={mode === 'upload'}
 				onclick={() => switchMode('upload')}
 			>
@@ -446,8 +444,7 @@
 			</button>
 			<button
 				type="button"
-				class="tab"
-				class:on={mode === 'mkdir'}
+				class={['tab', { on: mode === 'mkdir' }]}
 				aria-pressed={mode === 'mkdir'}
 				onclick={() => switchMode('mkdir')}
 			>
@@ -455,8 +452,7 @@
 			</button>
 			<button
 				type="button"
-				class="tab"
-				class:on={mode === 'copy'}
+				class={['tab', { on: mode === 'copy' }]}
 				aria-pressed={mode === 'copy'}
 				onclick={() => switchMode('copy')}
 			>
@@ -464,8 +460,7 @@
 			</button>
 			<button
 				type="button"
-				class="tab"
-				class:on={mode === 'move'}
+				class={['tab', { on: mode === 'move' }]}
 				aria-pressed={mode === 'move'}
 				onclick={() => switchMode('move')}
 			>
@@ -473,8 +468,7 @@
 			</button>
 			<button
 				type="button"
-				class="tab"
-				class:on={mode === 'delete'}
+				class={['tab', { on: mode === 'delete' }]}
 				aria-pressed={mode === 'delete'}
 				onclick={() => switchMode('delete')}
 			>

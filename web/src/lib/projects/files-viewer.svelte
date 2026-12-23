@@ -245,11 +245,13 @@
 				{:else}
 					<div class="code-view" data-testid="files-code-view">
 						{#each textLines as line, index (index)}
-							{@const number = index + 1}
+							{const number = $derived(index + 1)}
 							<button
 								type="button"
-								class="code-line"
-								class:sel={startLine !== null && endLine !== null && number >= startLine && number <= endLine}
+								class={[
+									'code-line',
+									{ sel: startLine !== null && endLine !== null && number >= startLine && number <= endLine },
+								]}
 								title={`Line ${number} — click to select, shift-click to extend`}
 								onclick={(event) => selectLine(number, event)}
 							>
@@ -327,8 +329,7 @@
 						<div class="seg" role="group" aria-label="Edit operation type">
 							<button
 								type="button"
-								class="tab"
-								class:on={mode === 'auto'}
+								class={['tab', { on: mode === 'auto' }]}
 								aria-pressed={mode === 'auto'}
 								onclick={() => (mode = 'auto')}
 							>
@@ -336,8 +337,7 @@
 							</button>
 							<button
 								type="button"
-								class="tab"
-								class:on={mode === 'edit'}
+								class={['tab', { on: mode === 'edit' }]}
 								aria-pressed={mode === 'edit'}
 								onclick={() => (mode = 'edit')}
 							>
@@ -345,8 +345,7 @@
 							</button>
 							<button
 								type="button"
-								class="tab"
-								class:on={mode === 'patch'}
+								class={['tab', { on: mode === 'patch' }]}
 								aria-pressed={mode === 'patch'}
 								onclick={() => (mode = 'patch')}
 							>

@@ -43,9 +43,9 @@
 			<nav class="nav" aria-label="Main navigation">
 				<div class="nav-group">
 					<span>Workspace</span>
-					<a href="/projects" class:on={onProjects}>Projects</a>
-					<a href="/jobs" class:on={onJobs}>Jobs</a>
-					<a href="/access" class:on={onAccess}>Access</a>
+					<a href="/projects" class={{ on: onProjects }}>Projects</a>
+					<a href="/jobs" class={{ on: onJobs }}>Jobs</a>
+					<a href="/access" class={{ on: onAccess }}>Access</a>
 				</div>
 			</nav>
 			<div class="side-foot">

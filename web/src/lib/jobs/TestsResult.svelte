@@ -61,7 +61,7 @@
 	{/if}
 
 	{#if view.coverage}
-		{@const coverage = view.coverage}
+		{const coverage = $derived(view.coverage)}
 		<div class="block" data-testid="coverage-result">
 			<h3>Coverage</h3>
 			{#if !coverage.computed}
@@ -111,7 +111,7 @@
 	{/if}
 
 	{#if view.list_tests}
-		{@const list = view.list_tests}
+		{const list = $derived(view.list_tests)}
 		<div class="block" data-testid="list-tests-result">
 			<h3>Discovered tests</h3>
 			<p class="muted">

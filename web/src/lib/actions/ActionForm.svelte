@@ -232,7 +232,7 @@
 				{:else}
 					<div class="form-grid">
 						{#each action.fields as field (field.name)}
-							<div class="slot" class:wide={wideKinds.has(field.kind)}>
+							<div class={['slot', { wide: wideKinds.has(field.kind) }]}>
 								<ActionField
 									{field}
 									value={formState[field.name]}

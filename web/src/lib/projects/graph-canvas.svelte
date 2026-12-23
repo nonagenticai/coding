@@ -70,10 +70,15 @@
 		<g class="edges">
 			{#each edges as item (item.key)}
 				<path
-					class="edge kind-{item.edge.kind}"
-					class:selected={item.key === selectedEdgeKey}
-					class:dim={active && !edgeActive(item)}
-					class:cross={item.edge.crossRepo}
+					class={[
+						'edge',
+						`kind-${item.edge.kind}`,
+						{
+							selected: item.key === selectedEdgeKey,
+							dim: active && !edgeActive(item),
+							cross: item.edge.crossRepo,
+						},
+					]}
 					d={item.d}
 				/>
 				<path
@@ -95,15 +100,19 @@
 
 		<g class="nodes">
 			{#each layout.nodes as item (item.node.id)}
-				{@const selected =
-					selectedNodeId === item.node.id || (selectedEdge !== null && focusNodeId === item.node.id)}
-				{@const endpoint =
+				{const selected = $derived(
+					selectedNodeId === item.node.id || (selectedEdge !== null && focusNodeId === item.node.id),
+				)}
+				{const endpoint = $derived(
 					selectedEdge !== null &&
-					(selectedEdge.edge.from === item.node.id || selectedEdge.edge.to === item.node.id)}
+						(selectedEdge.edge.from === item.node.id || selectedEdge.edge.to === item.node.id),
+				)}
 				<g
-					class="node kind-{item.node.kind}"
-					class:selected={selected || endpoint}
-					class:dim={active && !nodeActive(item)}
+					class={[
+						'node',
+						`kind-${item.node.kind}`,
+						{ selected: selected || endpoint, dim: active && !nodeActive(item) },
+					]}
 					transform={`translate(${item.x},${item.y})`}
 					role="button"
 					tabindex="0"

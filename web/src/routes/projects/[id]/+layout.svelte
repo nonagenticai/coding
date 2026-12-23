@@ -33,8 +33,7 @@
 <nav class="tabs" aria-label="Project sections">
 	{#each PROJECT_TABS as tab (tab.id)}
 		<a
-			class="tab"
-			class:on={activeTab === tab.id}
+			class={['tab', { on: activeTab === tab.id }]}
 			href={projectPath(data.project.id, tab.id)}
 			aria-current={activeTab === tab.id ? 'page' : undefined}
 			data-testid={`project-tab-${tab.id}`}

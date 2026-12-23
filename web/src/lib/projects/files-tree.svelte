@@ -254,8 +254,7 @@
 					{:else}
 						<button
 							type="button"
-							class="tree-row file"
-							class:on={selectedPath === row.path}
+							class={['tree-row file', { on: selectedPath === row.path }]}
 							style={`padding-left:${8 + row.depth * 14 + (filtering ? 0 : 16)}px`}
 							title={row.path}
 							aria-current={selectedPath === row.path ? 'true' : undefined}

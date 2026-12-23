@@ -198,7 +198,7 @@
 				</thead>
 				<tbody>
 					{#each data.jobs as job (job.id)}
-						{@const ctx = extractJobContext(job)}
+						{const ctx = $derived(extractJobContext(job))}
 						<tr class="clickable" data-testid={`job-row-${job.id}`}>
 							<td class="mono">
 								<a href="/jobs/{encodeURIComponent(job.id)}" title={job.id}>{shortId(job.id, 12)}</a>

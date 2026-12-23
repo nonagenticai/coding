@@ -42,7 +42,7 @@
 					<p class="muted empty">No families were reported for this source.</p>
 				{:else}
 					{#each sourceReport.families as family, familyIndex (familyIndex)}
-						{@const languages = supportedLanguages(capabilities, family.family)}
+						{const languages = $derived(supportedLanguages(capabilities, family.family))}
 						<article class="family" data-testid="analysis-family">
 							<header class="family-head">
 								<h4>{family.family}</h4>
@@ -70,7 +70,7 @@
 							{#if family.family === 'duplication'}
 								<DuplicationReport report={family.duplication} />
 							{:else if family.family === 'structure' && family.structure}
-								{@const structure = family.structure}
+								{const structure = $derived(family.structure)}
 								<dl class="kvs">
 									<dt>Files</dt>
 									<dd>{fmt.n(structure.files)}</dd>
@@ -93,7 +93,7 @@
 									</Callout>
 								{/if}
 							{:else if family.family === 'complexity' && family.complexity}
-								{@const complexity = family.complexity}
+								{const complexity = $derived(family.complexity)}
 								<dl class="kvs">
 									<dt>Functions analysed</dt>
 									<dd>{fmt.n(complexity.functions)}</dd>
@@ -117,7 +117,7 @@
 									</ul>
 								{/if}
 							{:else if family.family === 'dependency' && family.dependencies}
-								{@const deps = family.dependencies}
+								{const deps = $derived(family.dependencies)}
 								<dl class="kvs">
 									<dt>Ecosystem</dt>
 									<dd>{deps.ecosystem ?? '—'}</dd>
@@ -147,7 +147,7 @@
 									</ul>
 								{/if}
 							{:else if family.findings}
-								{@const findings = family.findings}
+								{const findings = $derived(family.findings)}
 								<p class="muted">
 									Findings: {findingsCount(findings.count, findings.items)}
 									{#if findings.truncated}

@@ -290,7 +290,7 @@
 	{:else}
 		<ol class="timeline pad" aria-label="Job events" aria-live="polite">
 			{#each events as event (event.seq)}
-				{@const summary = eventSummary(event)}
+				{const summary = $derived(eventSummary(event))}
 				<li class="event">
 					<div class="event-head">
 						<span class="mono seq">#{event.seq}</span>

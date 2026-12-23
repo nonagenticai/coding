@@ -39,9 +39,9 @@
 								<span class="mono">{row.repo}</span>: {row.testing.discover.error}
 							</Callout>
 						{:else if row.testing.discover.data}
-							{@const discovery = row.testing.discover.data}
-							{@const profiles = list(discovery.profiles)}
-							{@const testTypes = list(discovery.test_types)}
+							{const discovery = $derived(row.testing.discover.data)}
+							{const profiles = $derived(list(discovery.profiles))}
+							{const testTypes = $derived(list(discovery.test_types))}
 							{#if !discovery.primary_detected}
 								<Callout kind="gap" title="No primary test toolchain detected">
 									Static discovery found primary profile
@@ -116,8 +116,8 @@
 								<span class="mono">{row.repo}</span>: {row.testing.metrics.error}
 							</Callout>
 						{:else if row.testing.metrics.data}
-							{@const metrics = row.testing.metrics.data}
-							{@const runsCount = metrics.runs ?? 0}
+							{const metrics = $derived(row.testing.metrics.data)}
+							{const runsCount = $derived(metrics.runs ?? 0)}
 							{#if runsCount === 0}
 								<Callout kind="info" title="No recorded test runs">
 									No test runs have been recorded for this repository yet. Run tests from
@@ -168,7 +168,7 @@
 								<span class="mono">{row.repo}</span>: {row.testing.runs.error}
 							</Callout>
 						{:else if row.testing.runs.data}
-							{@const runs = list(row.testing.runs.data.runs)}
+							{const runs = $derived(list(row.testing.runs.data.runs))}
 							{#if runs.length > 0}
 								<div class="tbl-wrap">
 									<table class="tbl dense">
@@ -224,8 +224,8 @@
 								<span class="mono">{row.repo}</span>: {row.testing.flaky.error}
 							</Callout>
 						{:else if row.testing.flaky.data}
-							{@const flaky = row.testing.flaky.data}
-							{@const flakyTests = list(flaky.tests)}
+							{const flaky = $derived(row.testing.flaky.data)}
+							{const flakyTests = $derived(list(flaky.tests))}
 							<div class="chips">
 								<span class="chip muted">
 									runs considered · {(flaky.runs_considered ?? 0).toLocaleString('en-GB')}
@@ -282,17 +282,17 @@
 								<span class="mono">{row.repo}</span>: {row.testing.quality.error}
 							</Callout>
 						{:else if row.testing.quality.data}
-							{@const quality = row.testing.quality.data}
-							{@const scores = list(quality.scores)}
+							{const quality = $derived(row.testing.quality.data)}
+							{const scores = $derived(list(quality.scores))}
 							{#if scores.length === 0}
 								<Callout kind="info" title="No quality checks recorded">
 									No persisted quality score exists for this repository yet. Run a quality check from
 									<a href={actionsHref}>Actions → Quality</a>; absent data is not a pass.
 								</Callout>
 							{:else}
-								{@const latest = scores[0]}
+								{const latest = $derived(scores[0])}
 								{#if latest}
-									{@const missing = list(latest.missing_signals)}
+									{const missing = $derived(list(latest.missing_signals))}
 									{#if latest.grade === 'insufficient_data' || latest.score == null}
 										<Callout kind="gap" title="Quality score has insufficient data">
 											No weighted score could be computed (grade {latest.grade || 'insufficient_data'}).

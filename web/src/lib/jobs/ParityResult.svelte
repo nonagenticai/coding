@@ -22,7 +22,7 @@
 
 <section class="result-view" data-testid="parity-result" aria-label="Parity comparison">
 	{#if view.openapi}
-		{@const report = view.openapi}
+		{const report = $derived(view.openapi)}
 		<article class="report" data-testid="parity-openapi">
 			<header class="report-head">
 				<h4>OpenAPI parity</h4>
@@ -98,7 +98,7 @@
 	{/if}
 
 	{#if view.schema}
-		{@const report = view.schema}
+		{const report = $derived(view.schema)}
 		<article class="report" data-testid="parity-schema">
 			<header class="report-head">
 				<h4>Database schema parity</h4>
@@ -174,7 +174,7 @@
 	{/if}
 
 	{#if view.behaviour}
-		{@const report = view.behaviour}
+		{const report = $derived(view.behaviour)}
 		<article class="report" data-testid="parity-behaviour">
 			<header class="report-head">
 				<h4>Behaviour parity</h4>
