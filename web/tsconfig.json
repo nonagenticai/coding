@@ -16,5 +16,11 @@
 		"noUncheckedIndexedAccess": true,
 		"skipLibCheck": true,
 		"allowImportingTsExtensions": true
-	}
+	},
+	"contentMappers": [
+		{
+			"package": "@sveltejs/ts-content-mapper",
+			"include": ["src/**/*", "tests/**/*"]
+		}
+	]
 }

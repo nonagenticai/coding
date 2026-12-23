@@ -169,7 +169,9 @@ pub(crate) fn build_batch_requests(
             "timeout_seconds must be between 1 and 86400".to_owned(),
         ));
     }
-    let mut requests = Vec::with_capacity(req.filters.len());
+    // Bounded even though the count was validated above: the capacity never derives from an
+    // unclamped request value.
+    let mut requests = Vec::with_capacity(req.filters.len().min(MAX_BATCH_RUNS));
     for filter in &req.filters {
         let input = JobInput {
             profile,
@@ -246,4 +248,49 @@ pub(crate) fn build_step_job_request(
         timeout_seconds,
         context: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::InlineFile;
+
+    fn batch_request(filters: Vec<String>) -> BatchRunRequest {
+        BatchRunRequest {
+            source: Source::Inline {
+                files: vec![InlineFile {
+                    path: "src/lib.rs".to_owned(),
+                    text: "pub fn x() {}\n".to_owned(),
+                }],
+            },
+            profile: None,
+            filters,
+            integration: false,
+            race: false,
+            skip_doc_tests: false,
+            timeout_seconds: None,
+        }
+    }
+
+    #[test]
+    fn batch_rejects_more_filters_than_the_limit() {
+        let filters: Vec<String> = (0..=MAX_BATCH_RUNS)
+            .map(|index| format!("test_{index}"))
+            .collect();
+        let error = build_batch_requests(&batch_request(filters)).expect_err("over limit");
+        assert!(
+            matches!(error, AppError::BadRequest(ref message) if message.contains("filters must carry")),
+            "unexpected error: {error:?}"
+        );
+        assert!(build_batch_requests(&batch_request(Vec::new())).is_err());
+        let at_limit: Vec<String> = (0..MAX_BATCH_RUNS)
+            .map(|index| format!("test_{index}"))
+            .collect();
+        assert_eq!(
+            build_batch_requests(&batch_request(at_limit))
+                .expect("at the limit")
+                .len(),
+            MAX_BATCH_RUNS
+        );
+    }
 }
