@@ -49,7 +49,7 @@
 	{/if}
 
 	{#if view.kind === 'graph' && view.graph}
-		{@const graph = view.graph}
+		{const graph = $derived(view.graph)}
 		<dl class="kvs">
 			<dt>Files parsed</dt>
 			<dd>{fmt.n(graph.files_parsed)}</dd>
@@ -130,7 +130,7 @@
 			</div>
 		{/if}
 		{#if graph.analyses}
-			{@const analyses = graph.analyses}
+			{const analyses = $derived(graph.analyses)}
 			<div class="sub-block" data-testid="graph-analyses">
 				<h4>Graph analyses</h4>
 				{#if analyses.requested.length > 0}
@@ -142,7 +142,7 @@
 					</Callout>
 				{/if}
 				{#if analyses.cycles}
-					{@const cycles = analyses.cycles}
+					{const cycles = $derived(analyses.cycles)}
 					<p class="muted">
 						Cycles: {fmt.n(cycles.cycles.length)} over {fmt.n(cycles.modules)} modules and {fmt.n(
 							cycles.edges,
@@ -191,7 +191,7 @@
 					{/if}
 				{/if}
 				{#if analyses.dead_code}
-					{@const dead = analyses.dead_code}
+					{const dead = $derived(analyses.dead_code)}
 					<p class="muted">
 						Dead-code candidates: {fmt.n(dead.total)} ({dead.candidates.length} shown)
 						{#if dead.method}· method {dead.method}{/if}
@@ -220,7 +220,7 @@
 					{/if}
 				{/if}
 				{#if analyses.boundaries}
-					{@const boundaries = analyses.boundaries}
+					{const boundaries = $derived(analyses.boundaries)}
 					<p class="muted">
 						Boundary rules checked: {fmt.n(boundaries.rules_checked)} · violations: {fmt.n(
 							boundaries.violations.length,
@@ -249,7 +249,7 @@
 	{/if}
 
 	{#if view.kind === 'diagram' && view.diagram}
-		{@const diagrams = view.diagram.diagrams}
+		{const diagrams = $derived(view.diagram.diagrams)}
 		{#if diagrams.length === 0}
 			<p class="muted empty">No diagrams were generated.</p>
 		{/if}
@@ -305,7 +305,7 @@
 	{/if}
 
 	{#if view.kind === 'architecture' && view.architecture}
-		{@const arch = view.architecture}
+		{const arch = $derived(view.architecture)}
 		<dl class="kvs">
 			<dt>Components</dt>
 			<dd>{fmt.n(arch.components.length)}</dd>
@@ -466,7 +466,7 @@
 	{/if}
 
 	{#if view.kind === 'traceability' && view.traceability}
-		{@const trace = view.traceability}
+		{const trace = $derived(view.traceability)}
 		<dl class="kvs">
 			<dt>Scenarios</dt>
 			<dd>{fmt.n(trace.counts.scenarios)}</dd>
@@ -558,7 +558,7 @@
 	{/if}
 
 	{#if view.kind === 'impact' && view.impact}
-		{@const impact = view.impact}
+		{const impact = $derived(view.impact)}
 		<dl class="kvs">
 			<dt>Changed paths</dt>
 			<dd>{fmt.n(impact.counts.changed_paths)}</dd>

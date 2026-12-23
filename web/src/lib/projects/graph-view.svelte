@@ -150,8 +150,7 @@
 				<div class="seg" role="group" aria-label="Graph view mode">
 					<button
 						type="button"
-						class="tab"
-						class:on={effectiveView === 'clusters'}
+						class={['tab', { on: effectiveView === 'clusters' }]}
 						aria-pressed={effectiveView === 'clusters'}
 						onclick={() => (viewOverride = 'clusters')}
 					>
@@ -159,8 +158,7 @@
 					</button>
 					<button
 						type="button"
-						class="tab"
-						class:on={effectiveView === 'detail'}
+						class={['tab', { on: effectiveView === 'detail' }]}
 						aria-pressed={effectiveView === 'detail'}
 						onclick={() => (viewOverride = 'detail')}
 					>
@@ -239,8 +237,7 @@
 					<div class="seg" role="group" aria-label="Cluster grouping">
 						<button
 							type="button"
-							class="tab"
-							class:on={groupBy === 'repo'}
+							class={['tab', { on: groupBy === 'repo' }]}
 							aria-pressed={groupBy === 'repo'}
 							onclick={() => (groupBy = 'repo')}
 						>
@@ -248,8 +245,7 @@
 						</button>
 						<button
 							type="button"
-							class="tab"
-							class:on={groupBy === 'kind'}
+							class={['tab', { on: groupBy === 'kind' }]}
 							aria-pressed={groupBy === 'kind'}
 							onclick={() => (groupBy = 'kind')}
 						>

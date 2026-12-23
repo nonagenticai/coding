@@ -40,7 +40,7 @@
 							<span class="mono">{row.repo}</span>: {row.annotations.error}
 						</Callout>
 					{:else if row.annotations.data}
-						{@const annotations = list(row.annotations.data.annotations)}
+						{const annotations = $derived(list(row.annotations.data.annotations))}
 						{#if annotations.length === 0}
 							<Callout kind="info" title="No annotations recorded yet">
 								No active annotations are attached to this repository. Add a note, review, proposal or

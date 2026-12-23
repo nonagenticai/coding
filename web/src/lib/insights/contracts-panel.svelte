@@ -275,7 +275,7 @@
 	{/if}
 
 	{#if report.allowlist}
-		{@const allowlist = report.allowlist}
+		{const allowlist = $derived(report.allowlist)}
 		<section class="report-section" data-testid="contract-allowlist">
 			<h3>Allowlist</h3>
 			<div class="chips">
@@ -298,7 +298,7 @@
 	{/if}
 
 	{#if report.ratchet}
-		{@const ratchet = report.ratchet}
+		{const ratchet = $derived(report.ratchet)}
 		<section class="report-section" data-testid="contract-ratchet">
 			<h3>Ratchet</h3>
 			<div class="chips">

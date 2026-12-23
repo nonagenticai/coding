@@ -63,9 +63,8 @@
 	<div class="seg" role="tablist" aria-label="Graph sections">
 		<button
 			type="button"
-			class="tab"
+			class={['tab', { on: tab === 'graph' }]}
 			role="tab"
-			class:on={tab === 'graph'}
 			aria-selected={tab === 'graph'}
 			data-testid="graph-tab-graph"
 			onclick={() => (tab = 'graph')}
@@ -74,9 +73,8 @@
 		</button>
 		<button
 			type="button"
-			class="tab"
+			class={['tab', { on: tab === 'architecture' }]}
 			role="tab"
-			class:on={tab === 'architecture'}
 			aria-selected={tab === 'architecture'}
 			data-testid="graph-tab-architecture"
 			onclick={() => (tab = 'architecture')}

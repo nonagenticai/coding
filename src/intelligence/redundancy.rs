@@ -1739,6 +1739,65 @@ mod tests {
         }
     }
 
+    fn signature_groups(groups: &[(&str, usize)]) -> Vec<SymbolSignature> {
+        let mut signatures = Vec::new();
+        let mut index = 0usize;
+        for (language, count) in groups {
+            for _ in 0..*count {
+                let feature = format!("call|unique_{index}");
+                let mut signature = synthetic_signature(
+                    &format!("symbol:n{index:04}"),
+                    &format!("src/f{index:04}.rs"),
+                    u32::try_from(index + 1).expect("line"),
+                    &[feature.as_str()],
+                );
+                signature.language = (*language).to_owned();
+                signatures.push(signature);
+                index += 1;
+            }
+        }
+        signatures
+    }
+
+    #[test]
+    fn structural_share_allows_exactly_max_structural_pairs_before_truncating() {
+        // [354, 6, 3, 2] compares 62481 + 15 + 3 + 1 = 62500 = MAX_STRUCTURAL_PAIR_COMPARISONS.
+        let exact = signature_groups(&[("a", 354), ("b", 6), ("c", 3), ("d", 2)]);
+        let mut remaining_pairs = MAX_PAIR_COMPARISONS;
+        let mut truncated = false;
+        let selection = structural_candidates(&exact, &mut remaining_pairs, &mut truncated);
+        assert!(!truncated);
+        assert_eq!(selection.candidates, Vec::<RedundancyCandidate>::new());
+        assert_eq!(
+            remaining_pairs,
+            MAX_PAIR_COMPARISONS - MAX_STRUCTURAL_PAIR_COMPARISONS
+        );
+        for accounting in &selection.by_language {
+            assert_eq!(accounting.candidates_available, 0);
+            assert_eq!(accounting.candidates_considered, 0);
+            assert!(!accounting.truncated, "{accounting:?}");
+        }
+
+        // One more pair (62501) is refused at the fixed share and reported truncated.
+        let above = signature_groups(&[("a", 354), ("b", 6), ("c", 3), ("d", 2), ("e", 2)]);
+        let mut remaining_pairs = MAX_PAIR_COMPARISONS;
+        let mut truncated = false;
+        let selection = structural_candidates(&above, &mut remaining_pairs, &mut truncated);
+        assert!(truncated);
+        assert_eq!(selection.candidates, Vec::<RedundancyCandidate>::new());
+        assert_eq!(
+            remaining_pairs,
+            MAX_PAIR_COMPARISONS - MAX_STRUCTURAL_PAIR_COMPARISONS
+        );
+        let incomplete: Vec<&str> = selection
+            .by_language
+            .iter()
+            .filter(|entry| entry.truncated)
+            .map(|entry| entry.language.as_str())
+            .collect();
+        assert_eq!(incomplete, vec!["a"]);
+    }
+
     #[test]
     fn structural_selection_orders_each_ecosystem_by_path_and_line_deterministically() {
         let mut signatures: Vec<SymbolSignature> = (0..16)
@@ -2001,6 +2060,99 @@ mod tests {
         assert!(truncated);
         assert_eq!(starved, Vec::<RedundancyCandidate>::new());
         assert_eq!(exhausted, 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // reason: component-dense fixture setup plus per-phase assertions.
+    fn component_dense_fixture_truncates_at_its_share_and_keeps_scenario_candidates() {
+        use std::fmt::Write as _;
+        // 500 packages each depend only on `common`, so every component pair shares one feature
+        // (below the two-feature candidate gate) while C(500, 2) = 124_750 pairs exceed the
+        // 31_250 component share. The dense component scan must stop at its share and leave the
+        // scenario share intact; without the per-phase cap it would consume the pool and starve
+        // the scenario pair at the end of the scenario scan.
+        let mut owned: Vec<(String, String)> = vec![
+            (
+                "common/pyproject.toml".to_owned(),
+                "[project]\nname = \"common\"\n".to_owned(),
+            ),
+            ("common/helper.py".to_owned(), "VALUE = 1\n".to_owned()),
+        ];
+        for index in 0..MAX_REDUNDANCY_COMPONENTS {
+            let package = format!("pkg{index:03}");
+            owned.push((
+                format!("{package}/pyproject.toml"),
+                format!("[project]\nname = \"{package}\"\n"),
+            ));
+            owned.push((
+                format!("{package}/app.py"),
+                "import common.helper\n".to_owned(),
+            ));
+        }
+        let mut feature = String::from("Feature: Dense component scenarios\n");
+        for index in 0..49 {
+            let _ = writeln!(
+                feature,
+                "  Scenario: aa_{index:02}\n    Given alpha{index:02}x beta{index:02}x\n    Then gamma{index:02}x delta{index:02}x"
+            );
+        }
+        feature.push_str(
+            r"  Scenario: zz_shared_a
+    Given shared one
+    When shared two
+    Then shared three
+  Scenario: zz_shared_b
+    Given shared one
+    When shared two
+    Then shared three
+",
+        );
+        owned.push(("specs/dense.feature".to_owned(), feature));
+        let files: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+
+        let tree = tree_of(&files);
+        let selected = Scope::default().select(&tree).expect("select");
+        let graph_doc = graph::build(&tree, &selected);
+        let mut remaining_pairs = MAX_PAIR_COMPARISONS;
+        let mut truncated = false;
+        let candidates =
+            component_candidates(&graph_doc, &selected, &mut remaining_pairs, &mut truncated);
+        assert!(truncated);
+        assert_eq!(candidates, Vec::<RedundancyCandidate>::new());
+        assert_eq!(
+            remaining_pairs,
+            MAX_PAIR_COMPARISONS - MAX_COMPONENT_PAIR_COMPARISONS
+        );
+
+        let report = report_for(&files);
+        assert!(report.truncated);
+        assert_eq!(
+            report.limits.max_component_pair_comparisons,
+            MAX_COMPONENT_PAIR_COMPARISONS
+        );
+        assert!(
+            report
+                .candidates
+                .iter()
+                .all(|candidate| candidate.kind == RedundancyKind::Scenario),
+            "unexpected non-scenario candidates: {:?}",
+            report.candidates
+        );
+        let scenarios: Vec<&RedundancyCandidate> = report
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.kind == RedundancyKind::Scenario)
+            .collect();
+        assert_eq!(
+            scenarios.len(),
+            1,
+            "scenario candidates starved: {:?}",
+            report.candidates
+        );
+        assert!(scenarios[0].evidence.step_shingles.len() >= 2);
     }
 
     #[test]

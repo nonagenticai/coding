@@ -37,8 +37,8 @@
 								<span class="mono">{row.repo}</span>: {row.validation.consistency.error}
 							</Callout>
 						{:else if row.validation.consistency.data}
-							{@const consistency = row.validation.consistency.data}
-							{@const checks = list(consistency.checks)}
+							{const consistency = $derived(row.validation.consistency.data)}
+							{const checks = $derived(list(consistency.checks))}
 							{#if (consistency.not_computed ?? 0) > 0}
 								<Callout kind="gap" title="Some checks were not computed">
 									{consistency.not_computed} check(s) were not computed and are not passes.
@@ -111,7 +111,7 @@
 										</tbody>
 									</table>
 								</div>
-								{@const issueRows = checks.flatMap((check) => list(check.issues))}
+								{const issueRows = $derived(checks.flatMap((check) => list(check.issues)))}
 								{#if issueRows.length > 0}
 									<div class="tbl-wrap">
 										<table class="tbl dense">
@@ -150,10 +150,10 @@
 								<span class="mono">{row.repo}</span>: {row.validation.references.error}
 							</Callout>
 						{:else if row.validation.references.data}
-							{@const refs = row.validation.references.data}
-							{@const unresolvedCalls = list(refs.unresolved_calls)}
-							{@const unresolvedImports = list(refs.imports).filter(
-								(entry) => entry.local === true && !entry.resolved,
+							{const refs = $derived(row.validation.references.data)}
+							{const unresolvedCalls = $derived(list(refs.unresolved_calls))}
+							{const unresolvedImports = $derived(
+								list(refs.imports).filter((entry) => entry.local === true && !entry.resolved),
 							)}
 							{#if refs.truncated}
 								<Callout kind="gap" title="Reference report truncated">
@@ -238,10 +238,10 @@
 								<span class="mono">{row.repo}</span>: {row.validation.stats.error}
 							</Callout>
 						{:else if row.validation.stats.data}
-							{@const graphStats = row.validation.stats.data}
-							{@const topIn = list(graphStats.top_fan_in)}
-							{@const topOut = list(graphStats.top_fan_out)}
-							{@const pagerank = list(graphStats.pagerank)}
+							{const graphStats = $derived(row.validation.stats.data)}
+							{const topIn = $derived(list(graphStats.top_fan_in))}
+							{const topOut = $derived(list(graphStats.top_fan_out))}
+							{const pagerank = $derived(list(graphStats.pagerank))}
 							{#if graphStats.truncated || graphStats.graph_truncated || graphStats.degree_truncated || graphStats.pagerank_truncated}
 								<Callout kind="gap" title="Graph statistics truncated">
 									A server cap trimmed the graph, degree ranking or PageRank; the numbers are partial.

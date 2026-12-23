@@ -134,9 +134,9 @@
 				</thead>
 				<tbody>
 					{#each data.projects as project (project.id)}
-						{@const repos = projectRepos(project)}
-						{@const files = repos.reduce((sum, repo) => sum + (repo.files ?? 0), 0)}
-						{@const bytes = repos.reduce((sum, repo) => sum + (repo.bytes ?? 0), 0)}
+						{const repos = $derived(projectRepos(project))}
+						{const files = $derived(repos.reduce((sum, repo) => sum + (repo.files ?? 0), 0))}
+						{const bytes = $derived(repos.reduce((sum, repo) => sum + (repo.bytes ?? 0), 0))}
 						<tr>
 							<td>
 								<a class="cell-title" href={projectPath(project.id)}>{project.name}</a>

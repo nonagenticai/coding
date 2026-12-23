@@ -86,7 +86,7 @@
 			{:else}
 				<ul class="incident-list">
 					{#each incident.outgoing as item (edgeKey(item))}
-						{@const target = nodeById.get(item.to)}
+						{const target = $derived(nodeById.get(item.to))}
 						<li>
 							<button class="table-action" type="button" onclick={() => onSelectNode(item.to)}>
 								{target?.name ?? item.to}
@@ -117,7 +117,7 @@
 			{:else}
 				<ul class="incident-list">
 					{#each incident.incoming as item (edgeKey(item))}
-						{@const source = nodeById.get(item.from)}
+						{const source = $derived(nodeById.get(item.from))}
 						<li>
 							<button class="table-action" type="button" onclick={() => onSelectNode(item.from)}>
 								{source?.name ?? item.from}

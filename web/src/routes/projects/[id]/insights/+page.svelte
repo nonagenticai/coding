@@ -188,7 +188,7 @@
 					</thead>
 					<tbody>
 						{#each repoRows as row (row.name)}
-							{@const repoLanguages = row.stat ? languageRows(row.stat, 3) : []}
+							{const repoLanguages = $derived(row.stat ? languageRows(row.stat, 3) : [])}
 							<tr>
 								<td>
 									<span class="cell-title">{row.name}</span>

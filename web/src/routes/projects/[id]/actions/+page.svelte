@@ -118,8 +118,7 @@
 								<li>
 									<button
 										type="button"
-										class="action-item"
-										class:on={selectedId === action.id}
+										class={['action-item', { on: selectedId === action.id }]}
 										aria-pressed={selectedId === action.id}
 										data-testid={`action-${action.id}`}
 										onclick={() => (selectedId = action.id)}

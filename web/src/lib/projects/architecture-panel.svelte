@@ -101,9 +101,9 @@
 			</Card>
 		{:else}
 			{#each response.repos as entry (entry.repo)}
-				{@const bundle = entry.bundle}
-				{@const totals = architectureTotals(bundle)}
-				{@const boundaries = boundaryEdges(bundle)}
+				{const bundle = $derived(entry.bundle)}
+				{const totals = $derived(architectureTotals(bundle))}
+				{const boundaries = $derived(boundaryEdges(bundle))}
 				<Card
 					title={entry.repo}
 					sub={`${bundle.schema || 'unknown schema'} · digest ${bundle.digest ? bundle.digest.slice(0, 16) : '—'}`}
@@ -125,8 +125,8 @@
 							</Callout>
 						{/if}
 						{#if bundle.rules}
-							{@const rules = bundle.rules}
-							{@const counts = ruleReportCounts(rules)}
+							{const rules = $derived(bundle.rules)}
+							{const counts = $derived(ruleReportCounts(rules))}
 							<section class="arch-section" data-testid={`architecture-rules-${entry.repo}`}>
 								<h3>Architecture rules · {rules.rules.length}</h3>
 								{#if rules.config_error}
@@ -254,9 +254,13 @@
 													<td class="mono">{component.path || '—'}</td>
 													<td>
 														<span
-															class="chip"
-															class:accent={component.kind === 'component'}
-															class:muted={component.kind !== 'component'}
+															class={[
+																'chip',
+																{
+																	accent: component.kind === 'component',
+																	muted: component.kind !== 'component',
+																},
+															]}
 														>
 															{component.kind || 'unknown'}
 														</span>
@@ -342,7 +346,7 @@
 										</thead>
 										<tbody>
 											{#each bundle.interfaces.slice(0, MAX_ROWS) as iface (iface.id)}
-												{@const href = fileHref(entry.repo, iface.file)}
+												{const href = $derived(fileHref(entry.repo, iface.file))}
 												<tr>
 													<td><span class="chip work">{iface.method || 'ANY'}</span></td>
 													<td class="mono">{iface.route || '—'}</td>
@@ -386,7 +390,7 @@
 										</thead>
 										<tbody>
 											{#each bundle.data.slice(0, MAX_ROWS) as entity (entity.id)}
-												{@const href = fileHref(entry.repo, entity.file)}
+												{const href = $derived(fileHref(entry.repo, entity.file))}
 												<tr>
 													<td class="mono">{entity.name}</td>
 													<td
@@ -432,7 +436,7 @@
 										</thead>
 										<tbody>
 											{#each bundle.external_dependencies.slice(0, MAX_ROWS) as dep (dep.id)}
-												{@const href = dep.manifest ? fileHref(entry.repo, dep.manifest) : null}
+												{const href = $derived(dep.manifest ? fileHref(entry.repo, dep.manifest) : null)}
 												<tr>
 													<td class="mono">{dep.name}</td>
 													<td>{dep.ecosystem || '—'}</td>
@@ -472,7 +476,7 @@
 										</thead>
 										<tbody>
 											{#each bundle.integrations.slice(0, MAX_ROWS) as integration (integration.id)}
-												{@const href = fileHref(entry.repo, integration.file)}
+												{const href = $derived(fileHref(entry.repo, integration.file))}
 												<tr>
 													<td class="mono">{integration.name}</td>
 													<td>{integration.kind || '—'}</td>
@@ -510,7 +514,7 @@
 										</thead>
 										<tbody>
 											{#each bundle.entrypoints.slice(0, MAX_ROWS) as point (point.id)}
-												{@const href = fileHref(entry.repo, point.file)}
+												{const href = $derived(fileHref(entry.repo, point.file))}
 												<tr>
 													<td class="mono">{point.name}</td>
 													<td><span class="chip muted">{point.kind || '—'}</span></td>

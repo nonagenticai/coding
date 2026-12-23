@@ -22,9 +22,7 @@
 <span class="ab">
 	<button
 		type="button"
-		class="btn"
-		class:primary
-		class:sm
+		class={['btn', { primary, sm }]}
 		disabled={!!disabledReason}
 		aria-describedby={disabledReason ? reasonId : undefined}
 		onclick={(e) => {

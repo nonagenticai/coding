@@ -96,7 +96,7 @@
 	{/if}
 
 	{#if view.recheck}
-		{@const recheck = view.recheck}
+		{const recheck = $derived(view.recheck)}
 		<section class="recheck" data-testid="closure-recheck" aria-label="Closure recheck comparison">
 			<h4>Recheck against baseline <span class="mono">{recheck.baseline_job_id || '—'}</span></h4>
 			<dl class="kvs">

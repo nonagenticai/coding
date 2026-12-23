@@ -288,7 +288,7 @@
 			{/if}
 
 			{#if report.allowlist}
-				{@const allowlist = report.allowlist}
+				{const allowlist = $derived(report.allowlist)}
 				<div class="block">
 					<h4>Allowlist</h4>
 					<p class="muted small">
@@ -308,7 +308,7 @@
 			{/if}
 
 			{#if report.ratchet}
-				{@const ratchet = report.ratchet}
+				{const ratchet = $derived(report.ratchet)}
 				<div class="block">
 					<h4>Ratchet</h4>
 					<p class="muted small">
