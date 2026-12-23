@@ -825,10 +825,16 @@ deterministic code facts to agents without bash:
   symbol signatures come from graph data only (callee target ids, imported file ids, route ids,
   data entity ids matched against the symbol's source span/name, and linked test/scenario ids),
   ignoring the symbol's own name and tokens; pairs are compared within the same ecosystem
-  (JS/TS grouped) and emitted at >= 3 shared features and containment >= 60%. Structural
-  candidates fill the per-kind cap round-robin across ecosystems (deterministic path/line order
-  within each), and `symbols_by_language` / `candidates_by_language` report per-language
-  available/considered/`truncated` counts. Component candidates
+  (JS/TS grouped) and emitted at >= 3 shared features and containment >= 60%. Pairwise
+  comparisons share one 125,000 budget split into fixed per-phase shares — 62,500 structural
+  (50%), 31,250 component (25%) and 31,250 scenario (25%) — echoed as
+  `limits.max_structural_pair_comparisons`, `limits.max_component_pair_comparisons` and
+  `limits.max_scenario_pair_comparisons`, so a dense structural phase cannot starve component or
+  scenario candidates; a phase that exhausts its share sets `truncated` and unused share is not
+  carried between phases. Structural pair scans and candidate selection are round-robin across
+  ecosystems (deterministic path/line order within each), and `symbols_by_language` /
+  `candidates_by_language` report per-language available/considered/`truncated` counts
+  (including a language whose pair scan stopped at the structural share). Component candidates
   compare architecture dependency/route sets (>= 2 shared, >= 60% containment); scenario
   candidates compare normalized Gherkin step bigram shingles (>= 2 shared, >= 60% containment)
   and are empty when no `.feature` scenarios exist. **A candidate is structural evidence, not
