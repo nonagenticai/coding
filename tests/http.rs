@@ -1536,6 +1536,7 @@ fn openapi_documents_the_github_gateway() {
         "pulls_files",
         "pulls_commits_list",
         "commits_compare",
+        "branches_claim",
     ] {
         assert!(
             github_op_schema.contains(op),

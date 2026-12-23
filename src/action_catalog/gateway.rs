@@ -429,6 +429,7 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             vec![repo().required(), branch().required()]
         }
         GithubOp::BranchesCreate => vec![repo().required(), branch().required(), sha(), base()],
+        GithubOp::BranchesClaim => vec![repo().required(), branch().required(), base()],
         GithubOp::CommitsGet | GithubOp::CommitsFiles => {
             vec![repo().required(), sha().required()]
         }
@@ -561,6 +562,7 @@ fn op_title(op: GithubOp) -> &'static str {
         GithubOp::BranchesList => "List branches",
         GithubOp::BranchesGet => "Get branch",
         GithubOp::BranchesCreate => "Create branch",
+        GithubOp::BranchesClaim => "Claim a lane branch",
         GithubOp::BranchesDelete => "Delete branch",
         GithubOp::CommitsGet => "Get commit",
         GithubOp::CommitsFiles => "Commit changed files",
@@ -632,6 +634,11 @@ fn op_intent(op: GithubOp) -> &'static str {
         GithubOp::BranchesCreate => {
             "Creates a branch at a commit SHA or from a base branch (sha and base are mutually \
              exclusive)."
+        }
+        GithubOp::BranchesClaim => {
+            "Claims a lane branch by creating an empty marker commit (message \"lane: start\", \
+             identical tree, one parent at base) and pointing the new branch at it; refuses an \
+             existing branch with 409 branch_exists naming the existing head sha."
         }
         GithubOp::BranchesDelete => "Deletes a non-default branch.",
         GithubOp::CommitsGet => "Reads one commit by sha or ref.",
@@ -850,6 +857,7 @@ gateway_ops! {
     BranchesList => build_branches_list,
     BranchesGet => build_branches_get,
     BranchesCreate => build_branches_create,
+    BranchesClaim => build_branches_claim,
     BranchesDelete => build_branches_delete,
     CommitsGet => build_commits_get,
     CommitsFiles => build_commits_files,
