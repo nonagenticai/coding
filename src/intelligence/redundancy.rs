@@ -18,6 +18,11 @@
 //! signature fully contained in a larger one scores `10000`. Jaccard is not a gate and is only
 //! noted in each candidate's `reason` for orientation.
 //!
+//! Structural candidates fill the per-kind cap round-robin across ecosystems (each ecosystem's
+//! signatures are ordered by path, line and node id), and `candidates_by_language` reports
+//! per-language `candidates_available`, `candidates_considered` and `truncated` counts so one
+//! language cannot fill the cap alone and omissions are visible.
+//!
 //! Symbol signatures are derived from graph data only: callee target ids (`calls` edges),
 //! imported file ids (`imports` edges of the symbol's file), route ids (`route_handler` edges),
 //! data entity ids (graph `data_entity` nodes matched against the symbol's own source span or
@@ -42,6 +47,9 @@ pub const MAX_REDUNDANCY_SYMBOLS: usize = 500;
 /// How symbol signatures are selected when more than [`MAX_REDUNDANCY_SYMBOLS`] exist:
 /// round-robin across ecosystems so one large language cannot starve the others.
 pub const SYMBOL_SELECTION_STRATEGY: &str = "round_robin_by_ecosystem";
+/// How structural candidates are selected when more than [`MAX_CANDIDATES_PER_KIND`] qualify:
+/// round-robin across ecosystems so one language cannot fill the per-kind cap alone.
+pub const CANDIDATE_SELECTION_STRATEGY: &str = "round_robin_by_ecosystem";
 /// Most component records entering the pairwise comparison.
 pub const MAX_REDUNDANCY_COMPONENTS: usize = 500;
 /// Most parsed scenarios entering the pairwise comparison.
@@ -111,6 +119,9 @@ pub struct RedundancyLimits {
     /// Symbol selection strategy when the symbol cap applies (additive field).
     #[serde(default)]
     pub symbol_selection: String,
+    /// Structural candidate selection strategy when the per-kind cap applies (additive field).
+    #[serde(default)]
+    pub candidate_selection: String,
 }
 
 #[must_use]
@@ -130,6 +141,7 @@ pub fn limits() -> RedundancyLimits {
         scenario_min_shared_features: MIN_SCENARIO_SHARED_FEATURES,
         scenario_min_containment_bp: MIN_SCENARIO_CONTAINMENT_BP,
         symbol_selection: SYMBOL_SELECTION_STRATEGY.to_owned(),
+        candidate_selection: CANDIDATE_SELECTION_STRATEGY.to_owned(),
     }
 }
 
@@ -225,6 +237,21 @@ pub struct RedundancyLanguageSymbols {
     pub truncated: bool,
 }
 
+/// Per-language (ecosystem) structural candidate coverage; additive to `coding.redundancy/1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedundancyLanguageCandidates {
+    /// Ecosystem label, mirroring [`RedundancyLanguageSymbols::language`].
+    pub language: String,
+    /// Qualifying structural candidate pairs available for this language before the per-kind cap.
+    pub candidates_available: usize,
+    /// Structural candidate pairs selected into the document for this language.
+    pub candidates_considered: usize,
+    /// True when this language lost candidates to the per-kind cap or its pair scan ended at the
+    /// pair budget before every pair was compared.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 /// The `coding.redundancy/1` document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedundancyReport {
@@ -235,6 +262,10 @@ pub struct RedundancyReport {
     /// Per-language symbol coverage (additive field; empty when no symbols were considered).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbols_by_language: Vec<RedundancyLanguageSymbols>,
+    /// Per-language structural candidate coverage (additive field; empty when no symbols were
+    /// considered).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates_by_language: Vec<RedundancyLanguageCandidates>,
     pub candidates: Vec<RedundancyCandidate>,
     pub truncated: bool,
     pub limits: RedundancyLimits,
@@ -261,8 +292,9 @@ pub fn compute(graph_doc: &Graph, files: &BTreeMap<&str, &str>, scope: &Scope) -
     let selection = build_symbol_signatures(graph_doc, files);
     truncated |= selection.truncated;
 
-    let mut candidates =
+    let structural =
         structural_candidates(&selection.signatures, &mut remaining_pairs, &mut truncated);
+    let mut candidates = structural.candidates;
     candidates.extend(component_candidates(
         graph_doc,
         files,
@@ -288,6 +320,7 @@ pub fn compute(graph_doc: &Graph, files: &BTreeMap<&str, &str>, scope: &Scope) -
         scope: RedundancyScope::from(scope),
         symbols_considered: selection.considered,
         symbols_by_language: selection.by_language,
+        candidates_by_language: structural.by_language,
         candidates,
         truncated,
         limits: limits(),
@@ -689,12 +722,25 @@ fn ident_tokens(text: &str) -> Vec<String> {
     tokens
 }
 
-#[allow(clippy::too_many_lines)] // reason: bounded pairwise loop with evidence construction.
+#[derive(Debug, Clone, Copy)]
+struct StructuralPairHit {
+    left: usize,
+    right: usize,
+    shared: usize,
+    similarity_bp: u32,
+}
+
+struct StructuralCandidateSelection {
+    candidates: Vec<RedundancyCandidate>,
+    by_language: Vec<RedundancyLanguageCandidates>,
+}
+
+#[allow(clippy::too_many_lines)] // reason: bounded per-ecosystem scan, fair selection and evidence build.
 fn structural_candidates(
     signatures: &[SymbolSignature],
     remaining_pairs: &mut usize,
     truncated: &mut bool,
-) -> Vec<RedundancyCandidate> {
+) -> StructuralCandidateSelection {
     let mut by_ecosystem: BTreeMap<&str, Vec<&SymbolSignature>> = BTreeMap::new();
     for signature in signatures {
         by_ecosystem
@@ -702,13 +748,29 @@ fn structural_candidates(
             .or_default()
             .push(signature);
     }
-    let mut candidates: Vec<RedundancyCandidate> = Vec::new();
-    'groups: for group in by_ecosystem.values() {
-        for i in 0..group.len() {
+    for group in by_ecosystem.values_mut() {
+        group.sort_by(|a, b| {
+            (a.path.as_str(), a.lines[0], a.lines[1], a.node_id.as_str()).cmp(&(
+                b.path.as_str(),
+                b.lines[0],
+                b.lines[1],
+                b.node_id.as_str(),
+            ))
+        });
+    }
+
+    // Phase 1: deterministic qualifying-pair scan per ecosystem. Only compact indices and
+    // scores are queued (never full candidates), so memory stays bounded by the pair budget.
+    let mut hits: BTreeMap<&str, Vec<StructuralPairHit>> = BTreeMap::new();
+    let mut incomplete: BTreeSet<&str> = BTreeSet::new();
+    for (language, group) in &by_ecosystem {
+        let mut language_hits: Vec<StructuralPairHit> = Vec::new();
+        'pairs: for i in 0..group.len() {
             for j in (i + 1)..group.len() {
                 if *remaining_pairs == 0 {
                     *truncated = true;
-                    break 'groups;
+                    incomplete.insert(*language);
+                    break 'pairs;
                 }
                 *remaining_pairs -= 1;
                 let left = group[i];
@@ -722,54 +784,111 @@ fn structural_candidates(
                 if similarity_bp < MIN_STRUCTURAL_CONTAINMENT_BP {
                     continue;
                 }
-                if candidates.len() >= MAX_CANDIDATES_PER_KIND {
-                    *truncated = true;
-                    break 'groups;
-                }
-                let union_len = left.features.len() + right.features.len() - shared;
-                let jaccard_bp = ratio_bp(shared, union_len);
-                let (left_sig, right_sig) = if left.node_id <= right.node_id {
-                    (left, right)
-                } else {
-                    (right, left)
-                };
-                let evidence = RedundancyEvidence {
-                    calls: shared_sorted(&left_sig.calls, &right_sig.calls),
-                    imports: shared_sorted(&left_sig.imports, &right_sig.imports),
-                    routes: shared_sorted(&left_sig.routes, &right_sig.routes),
-                    data_entities: shared_sorted(&left_sig.data_entities, &right_sig.data_entities),
-                    tests: shared_sorted(&left_sig.tests, &right_sig.tests),
-                    scenarios: shared_sorted(&left_sig.scenarios, &right_sig.scenarios),
-                    ..RedundancyEvidence::default()
-                };
-                candidates.push(RedundancyCandidate {
-                    id: stable_candidate_id("structural", &left.node_id, &right.node_id),
-                    kind: RedundancyKind::Structural,
-                    left: RedundancyEndpoint {
-                        path: left_sig.path.clone(),
-                        symbol: Some(left_sig.symbol.clone()),
-                        lines: left_sig.lines,
-                    },
-                    right: RedundancyEndpoint {
-                        path: right_sig.path.clone(),
-                        symbol: Some(right_sig.symbol.clone()),
-                        lines: right_sig.lines,
-                    },
-                    shared_features: shared,
+                language_hits.push(StructuralPairHit {
+                    left: i,
+                    right: j,
+                    shared,
                     similarity_bp,
-                    evidence,
-                    reason: format!(
-                        "{shared} shared structural features of min({}, {}) \
-                         ({similarity_bp} bp containment, {jaccard_bp} bp jaccard); structural \
-                         candidate only, not semantic equivalence — adjudicate before merging",
-                        left_sig.features.len(),
-                        right_sig.features.len()
-                    ),
                 });
             }
         }
+        hits.insert(*language, language_hits);
     }
-    candidates
+
+    // Phase 2: round-robin across ecosystems in deterministic language order so every language
+    // with qualifying pairs gets its turn before any one fills the per-kind cap.
+    let languages: Vec<&str> = by_ecosystem.keys().copied().collect();
+    let mut cursors = vec![0usize; languages.len()];
+    let mut selected: Vec<(&str, StructuralPairHit)> = Vec::new();
+    while selected.len() < MAX_CANDIDATES_PER_KIND {
+        let mut progressed = false;
+        for (position, language) in languages.iter().enumerate() {
+            if selected.len() >= MAX_CANDIDATES_PER_KIND {
+                break;
+            }
+            let queue = hits.get(language).map_or(&[][..], Vec::as_slice);
+            if let Some(hit) = queue.get(cursors[position]).copied() {
+                cursors[position] += 1;
+                selected.push((*language, hit));
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    let mut candidates: Vec<RedundancyCandidate> = Vec::with_capacity(selected.len());
+    for (language, hit) in selected {
+        let Some(group) = by_ecosystem.get(language) else {
+            continue;
+        };
+        let left = group[hit.left];
+        let right = group[hit.right];
+        let union_len = left.features.len() + right.features.len() - hit.shared;
+        let jaccard_bp = ratio_bp(hit.shared, union_len);
+        let (left_sig, right_sig) = if left.node_id <= right.node_id {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let evidence = RedundancyEvidence {
+            calls: shared_sorted(&left_sig.calls, &right_sig.calls),
+            imports: shared_sorted(&left_sig.imports, &right_sig.imports),
+            routes: shared_sorted(&left_sig.routes, &right_sig.routes),
+            data_entities: shared_sorted(&left_sig.data_entities, &right_sig.data_entities),
+            tests: shared_sorted(&left_sig.tests, &right_sig.tests),
+            scenarios: shared_sorted(&left_sig.scenarios, &right_sig.scenarios),
+            ..RedundancyEvidence::default()
+        };
+        candidates.push(RedundancyCandidate {
+            id: stable_candidate_id("structural", &left.node_id, &right.node_id),
+            kind: RedundancyKind::Structural,
+            left: RedundancyEndpoint {
+                path: left_sig.path.clone(),
+                symbol: Some(left_sig.symbol.clone()),
+                lines: left_sig.lines,
+            },
+            right: RedundancyEndpoint {
+                path: right_sig.path.clone(),
+                symbol: Some(right_sig.symbol.clone()),
+                lines: right_sig.lines,
+            },
+            shared_features: hit.shared,
+            similarity_bp: hit.similarity_bp,
+            evidence,
+            reason: format!(
+                "{} shared structural features of min({}, {}) \
+                 ({} bp containment, {jaccard_bp} bp jaccard); structural \
+                 candidate only, not semantic equivalence — adjudicate before merging",
+                hit.shared,
+                left_sig.features.len(),
+                right_sig.features.len(),
+                hit.similarity_bp
+            ),
+        });
+    }
+
+    let mut by_language = Vec::with_capacity(languages.len());
+    for (position, language) in languages.iter().enumerate() {
+        let available = hits.get(language).map_or(0, Vec::len);
+        let considered = cursors[position];
+        let language_truncated = considered < available || incomplete.contains(language);
+        if language_truncated {
+            *truncated = true;
+        }
+        by_language.push(RedundancyLanguageCandidates {
+            language: (*language).to_owned(),
+            candidates_available: available,
+            candidates_considered: considered,
+            truncated: language_truncated,
+        });
+    }
+
+    StructuralCandidateSelection {
+        candidates,
+        by_language,
+    }
 }
 
 fn shared_sorted(left: &BTreeSet<String>, right: &BTreeSet<String>) -> Vec<String> {
@@ -1129,6 +1248,19 @@ mod tests {
         assert!(!report.truncated);
         assert_eq!(report.limits.min_shared_features, 3);
         assert_eq!(report.limits.min_containment_bp, 6_000);
+        assert_eq!(
+            report.limits.candidate_selection,
+            CANDIDATE_SELECTION_STRATEGY.to_owned()
+        );
+        let accounting: BTreeMap<&str, &RedundancyLanguageCandidates> = report
+            .candidates_by_language
+            .iter()
+            .map(|entry| (entry.language.as_str(), entry))
+            .collect();
+        let rust = accounting.get("rust").expect("rust candidate accounting");
+        assert_eq!(rust.candidates_available, 1);
+        assert_eq!(rust.candidates_considered, 1);
+        assert!(!rust.truncated);
         assert_eq!(report.digest.len(), 64);
     }
 
@@ -1368,6 +1500,211 @@ mod tests {
             "unexpected rust candidate endpoints: {symbols:?}"
         );
         assert_eq!(report, report_for(&files));
+    }
+
+    #[test]
+    fn mixed_rust_and_typescript_structural_candidates_are_both_represented() {
+        use std::fmt::Write as _;
+        let mut typescript = String::from("function h1() {}\nfunction h2() {}\nfunction h3() {}\n");
+        for index in 0..20 {
+            let _ = writeln!(typescript, "function f{index}() {{ h1(); h2(); h3(); }}");
+        }
+        let files = vec![
+            (
+                "migrations/0001.sql",
+                "CREATE TABLE items (id uuid PRIMARY KEY);\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn helper_a() {}\n\
+                 pub fn helper_b() {}\n\
+                 pub fn rust_one() { helper_a(); helper_b(); let _ = \"items\"; }\n\
+                 pub fn rust_two() { helper_a(); helper_b(); let _ = \"items\"; }\n",
+            ),
+            ("web/app.ts", typescript.as_str()),
+        ];
+        let report = report_for(&files);
+        assert!(report.truncated);
+        assert_eq!(
+            report.limits.candidate_selection,
+            CANDIDATE_SELECTION_STRATEGY.to_owned()
+        );
+        assert_eq!(report.candidates.len(), MAX_CANDIDATES_PER_KIND);
+        let rust_candidate = report
+            .candidates
+            .iter()
+            .find(|candidate| {
+                candidate.kind == RedundancyKind::Structural
+                    && candidate.left.path == "src/lib.rs"
+                    && candidate.right.path == "src/lib.rs"
+                    && [
+                        candidate.left.symbol.as_deref(),
+                        candidate.right.symbol.as_deref(),
+                    ]
+                    .contains(&Some("rust_one"))
+                    && [
+                        candidate.left.symbol.as_deref(),
+                        candidate.right.symbol.as_deref(),
+                    ]
+                    .contains(&Some("rust_two"))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "rust structural candidate was starved out of the mixed-language output: {:?}",
+                    report.candidates
+                )
+            });
+        assert_eq!(rust_candidate.shared_features, 3);
+
+        let accounting: BTreeMap<&str, &RedundancyLanguageCandidates> = report
+            .candidates_by_language
+            .iter()
+            .map(|entry| (entry.language.as_str(), entry))
+            .collect();
+        let javascript = accounting
+            .get("javascript")
+            .expect("javascript candidate accounting");
+        assert_eq!(javascript.candidates_available, 190);
+        assert_eq!(
+            javascript.candidates_considered,
+            MAX_CANDIDATES_PER_KIND - 1
+        );
+        assert!(javascript.truncated);
+        let rust = accounting.get("rust").expect("rust candidate accounting");
+        assert_eq!(rust.candidates_available, 1);
+        assert_eq!(rust.candidates_considered, 1);
+        assert!(!rust.truncated);
+        assert_eq!(report, report_for(&files));
+    }
+
+    #[test]
+    fn structural_candidate_cap_is_shared_fairly_across_ecosystems() {
+        use std::fmt::Write as _;
+        let mut typescript = String::from("function h1() {}\nfunction h2() {}\nfunction h3() {}\n");
+        for index in 0..20 {
+            let _ = writeln!(typescript, "function t{index}() {{ h1(); h2(); h3(); }}");
+        }
+        let mut rust = String::from("pub fn helper_a() {}\npub fn helper_b() {}\n");
+        for index in 0..20 {
+            let _ = writeln!(
+                rust,
+                "pub fn r{index}() {{ helper_a(); helper_b(); let _ = \"items\"; }}"
+            );
+        }
+        let files = vec![
+            (
+                "migrations/0001.sql",
+                "CREATE TABLE items (id uuid PRIMARY KEY);\n",
+            ),
+            ("src/lib.rs", rust.as_str()),
+            ("web/app.ts", typescript.as_str()),
+        ];
+        let report = report_for(&files);
+        assert!(report.truncated);
+        assert_eq!(report.candidates.len(), MAX_CANDIDATES_PER_KIND);
+        let accounting: BTreeMap<&str, &RedundancyLanguageCandidates> = report
+            .candidates_by_language
+            .iter()
+            .map(|entry| (entry.language.as_str(), entry))
+            .collect();
+        let javascript = accounting
+            .get("javascript")
+            .expect("javascript candidate accounting");
+        assert_eq!(javascript.candidates_available, 190);
+        assert_eq!(
+            javascript.candidates_considered,
+            MAX_CANDIDATES_PER_KIND / 2
+        );
+        assert!(javascript.truncated);
+        let rust_accounting = accounting.get("rust").expect("rust candidate accounting");
+        assert_eq!(rust_accounting.candidates_available, 190);
+        assert_eq!(
+            rust_accounting.candidates_considered,
+            MAX_CANDIDATES_PER_KIND / 2
+        );
+        assert!(rust_accounting.truncated);
+        let structural_javascript = report
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.kind == RedundancyKind::Structural
+                    && candidate.left.path == "web/app.ts"
+                    && candidate.right.path == "web/app.ts"
+            })
+            .count();
+        let structural_rust = report
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.kind == RedundancyKind::Structural
+                    && candidate.left.path == "src/lib.rs"
+                    && candidate.right.path == "src/lib.rs"
+            })
+            .count();
+        assert_eq!(structural_javascript, MAX_CANDIDATES_PER_KIND / 2);
+        assert_eq!(structural_rust, MAX_CANDIDATES_PER_KIND / 2);
+        assert_eq!(report, report_for(&files));
+    }
+
+    fn synthetic_signature(
+        node_id: &str,
+        path: &str,
+        line: u32,
+        features: &[&str],
+    ) -> SymbolSignature {
+        let features: BTreeSet<String> = features.iter().map(|value| (*value).to_owned()).collect();
+        SymbolSignature {
+            node_id: node_id.to_owned(),
+            path: path.to_owned(),
+            symbol: node_id.to_owned(),
+            language: "rust".to_owned(),
+            lines: [line, line],
+            calls: features.clone(),
+            imports: BTreeSet::new(),
+            routes: BTreeSet::new(),
+            data_entities: BTreeSet::new(),
+            tests: BTreeSet::new(),
+            scenarios: BTreeSet::new(),
+            features,
+        }
+    }
+
+    #[test]
+    fn structural_selection_orders_each_ecosystem_by_path_and_line_deterministically() {
+        let mut signatures: Vec<SymbolSignature> = (0..16)
+            .map(|index| {
+                synthetic_signature(
+                    &format!("symbol:node_{:02}", 15 - index),
+                    &format!("src/file_{index:02}.rs"),
+                    u32::try_from(index + 1).expect("line"),
+                    &["call|a", "call|b", "call|c"],
+                )
+            })
+            .collect();
+        let mut remaining_pairs = MAX_PAIR_COMPARISONS;
+        let mut truncated = false;
+        let forward = structural_candidates(&signatures, &mut remaining_pairs, &mut truncated);
+        assert_eq!(remaining_pairs, MAX_PAIR_COMPARISONS - 120);
+        assert!(truncated);
+        assert_eq!(forward.candidates.len(), MAX_CANDIDATES_PER_KIND);
+        assert_eq!(forward.by_language.len(), 1);
+        let accounting = &forward.by_language[0];
+        assert_eq!(accounting.language, "rust");
+        assert_eq!(accounting.candidates_available, 120);
+        assert_eq!(accounting.candidates_considered, MAX_CANDIDATES_PER_KIND);
+        assert!(accounting.truncated);
+        let first = &forward.candidates[0];
+        let mut first_paths = [first.left.path.as_str(), first.right.path.as_str()];
+        first_paths.sort_unstable();
+        assert_eq!(first_paths, ["src/file_00.rs", "src/file_01.rs"]);
+
+        signatures.reverse();
+        let mut remaining_pairs = MAX_PAIR_COMPARISONS;
+        let mut truncated = false;
+        let reversed = structural_candidates(&signatures, &mut remaining_pairs, &mut truncated);
+        assert!(truncated);
+        assert_eq!(forward.candidates, reversed.candidates);
+        assert_eq!(forward.by_language, reversed.by_language);
     }
 
     #[test]

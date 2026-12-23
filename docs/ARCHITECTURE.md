@@ -825,7 +825,10 @@ deterministic code facts to agents without bash:
   symbol signatures come from graph data only (callee target ids, imported file ids, route ids,
   data entity ids matched against the symbol's source span/name, and linked test/scenario ids),
   ignoring the symbol's own name and tokens; pairs are compared within the same ecosystem
-  (JS/TS grouped) and emitted at >= 3 shared features and containment >= 60%. Component candidates
+  (JS/TS grouped) and emitted at >= 3 shared features and containment >= 60%. Structural
+  candidates fill the per-kind cap round-robin across ecosystems (deterministic path/line order
+  within each), and `symbols_by_language` / `candidates_by_language` report per-language
+  available/considered/`truncated` counts. Component candidates
   compare architecture dependency/route sets (>= 2 shared, >= 60% containment); scenario
   candidates compare normalized Gherkin step bigram shingles (>= 2 shared, >= 60% containment)
   and are empty when no `.feature` scenarios exist. **A candidate is structural evidence, not
