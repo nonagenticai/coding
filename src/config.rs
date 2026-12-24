@@ -2,8 +2,10 @@
 //! `BIND_ADDR` explicitly (gitops onboarding picks the port), so the binary never guesses one.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::github_app::TENANT_KEY_ROOT_ENV;
 use crate::mcp::filter::{TOOLS_ENV, ToolFilter};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -40,6 +42,9 @@ pub struct Config {
     /// `CODING_MCP_TOOLS`: default MCP tool surface — `all` (default), `fixed`, or
     /// `fixed`/action-group tokens. A request's `X-Coding-Mcp-Tools` header overrides it.
     pub mcp_tools: ToolFilter,
+    /// `CODING_GITHUB_TENANT_KEY_ROOT` (optional): root directory for per-tenant GitHub App
+    /// key files (`<root>/<tenant>/<relative path>`). Unset refuses tenant file key references.
+    pub github_key_root: Option<PathBuf>,
 }
 
 impl Config {
@@ -86,6 +91,9 @@ impl Config {
                 reason,
             }
         })?;
+        let github_key_root = get(TENANT_KEY_ROOT_ENV)
+            .map(|value| PathBuf::from(value.trim().to_owned()))
+            .filter(|path| !path.as_os_str().is_empty());
         Ok(Self {
             database_url,
             database_migrate_url: get("DATABASE_MIGRATE_URL"),
@@ -97,6 +105,7 @@ impl Config {
             mcp_tasks_enabled,
             mcp_task_ttl_ms,
             mcp_tools,
+            github_key_root,
         })
     }
 }
@@ -197,6 +206,17 @@ mod tests {
         let c = cfg(&[("DATABASE_URL", "postgres://x"), ("BIND_ADDR", "0.0.0.0:9")]).unwrap();
         assert_eq!(c.bind_addr.port(), 9);
         assert_eq!(c.database_migrate_url, None);
+        assert_eq!(c.github_key_root, None);
+        let keyed = cfg(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("BIND_ADDR", "0.0.0.0:9"),
+            ("CODING_GITHUB_TENANT_KEY_ROOT", " /keys/tenants "),
+        ])
+        .unwrap();
+        assert_eq!(
+            keyed.github_key_root.as_deref(),
+            Some(std::path::Path::new("/keys/tenants"))
+        );
         assert!(!c.mcp_http);
         assert_eq!(c.mcp_http_url, None);
         assert_eq!(c.mcp_poll_interval, Duration::from_millis(500));

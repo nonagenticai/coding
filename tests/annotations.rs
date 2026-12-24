@@ -48,6 +48,7 @@ fn state() -> AppState {
         create_orgs: Vec::new(),
         github_admin_repos: Vec::new(),
         mcp_http: None,
+        github_key_root: None,
     }
 }
 

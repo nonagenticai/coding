@@ -55,6 +55,7 @@ fn state_with(pool: &PgPool, mcp_http: Option<Arc<McpHttpConfig>>) -> AppState {
         create_orgs: Vec::new(),
         github_admin_repos: Vec::new(),
         mcp_http,
+        github_key_root: None,
     }
 }
 

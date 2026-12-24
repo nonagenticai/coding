@@ -51,6 +51,7 @@ built for.
 | `CODING_GITHUB_USER_TOKEN_FILE` | api, worker | a user-scoped GitHub token (fine-grained or classic PAT) in a mounted file; when set it is preferred for every clone, workspace import, read, gateway call and delivery, so access is exactly the user's repository access; token-only deployments need no App |
 | `CODING_GITHUB_USER_TOKEN` | api, worker | the same user token as a direct environment value, used when `CODING_GITHUB_USER_TOKEN_FILE` is unset |
 | `CODING_GITHUB_API_BASE` | worker | optional; GitHub Enterprise API base |
+| `CODING_GITHUB_TENANT_KEY_ROOT` | api, worker | directory holding per-tenant GitHub App PEM keys as `<root>/<tenant>/<relative path>`; a tenant `private_key_ref` file path must be relative and resolve inside its own tenant directory (canonicalized; `..` and symlinks cannot escape); unset refuses tenant file key references |
 | `CODING_SCCACHE_BUCKET` | worker | unset/empty disables the compilation cache |
 | `CODING_SCCACHE_ENDPOINT` | worker | **required** with a bucket; the S3 endpoint (this repo is public, so no default address is compiled in) |
 | `CODING_SCCACHE_KEY_PREFIX` | worker | base prefix, default `coding/`; a job writes `<base>git/` or `<base>uploads/` |

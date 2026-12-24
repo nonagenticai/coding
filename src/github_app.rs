@@ -22,6 +22,7 @@
 //! * The token lives in the Pod spec for one job and expires within the hour; nothing stores it.
 
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -54,6 +55,13 @@ pub const USER_TOKEN_FILE_ENV: &str = "CODING_GITHUB_USER_TOKEN_FILE";
 /// `CODING_GITHUB_USER_TOKEN`: the same user-scoped token as a direct environment value
 /// (used when [`USER_TOKEN_FILE_ENV`] is unset).
 pub const USER_TOKEN_ENV: &str = "CODING_GITHUB_USER_TOKEN";
+/// `CODING_GITHUB_TENANT_KEY_ROOT`: the directory holding per-tenant GitHub App private keys.
+/// A tenant's `private_key_ref` may only name a relative path below `<root>/<tenant>/`. Unset
+/// refuses every file-path tenant key reference (fail closed); the legacy deployment App is
+/// unaffected because its key comes from [`PRIVATE_KEY_PATH_ENV`] and never from tenant input.
+pub const TENANT_KEY_ROOT_ENV: &str = "CODING_GITHUB_TENANT_KEY_ROOT";
+/// Largest tenant PEM file accepted from a tenant key reference.
+const MAX_TENANT_KEY_BYTES: u64 = 64 * 1024;
 
 /// How long a minted installation token is reused. GitHub issues them for an hour; the margin
 /// covers clock skew and the longest clone.
@@ -108,20 +116,23 @@ impl Identity {
         }
     }
 
-    /// Build one App identity from a private-key reference (a mounted PEM file path, or
-    /// `env:NAME` naming an environment variable that holds the PEM).
+    /// Build one App identity from a tenant's private-key reference. The reference is confined
+    /// to the tenant's own key directory (or its own environment variable) by
+    /// [`read_tenant_key_reference`].
     ///
     /// # Errors
     ///
-    /// A `String` naming the failure when the reference cannot be read or is not an RSA key.
-    /// The message never carries key material.
+    /// A `String` naming the failure when the reference is refused, cannot be read, or is not an
+    /// RSA key. The message never carries key material.
     fn from_key_ref(
+        tenant: &str,
         app_id: &str,
         installation_id: &str,
         key_ref: &str,
+        key_root: Option<&Path>,
         api_base: &str,
     ) -> Result<Self, String> {
-        let pem = read_key_reference(key_ref)?;
+        let pem = read_tenant_key_reference(tenant, key_ref, key_root)?;
         let key = parse_private_key(&pem)
             .map_err(|err| format!("private_key_ref {key_ref} is not an RSA key: {err}"))?;
         Ok(Self {
@@ -479,14 +490,15 @@ impl GitHubApp {
     ///
     /// # Errors
     ///
-    /// A `String` naming the failure when the tenant's private-key reference cannot be read or is
-    /// not an RSA key.
+    /// A `String` naming the failure when the tenant's private-key reference is refused, cannot
+    /// be read, or is not an RSA key.
     pub fn tenant_view(
         &self,
         tenant: &str,
         app_id: &str,
         installation_id: &str,
         private_key_ref: &str,
+        key_root: Option<&Path>,
     ) -> Result<Self, String> {
         let key = format!("{tenant}\u{1f}{app_id}\u{1f}{installation_id}\u{1f}{private_key_ref}");
         let identity = {
@@ -498,9 +510,11 @@ impl GitHubApp {
                 Arc::clone(existing)
             } else {
                 let created = Arc::new(Identity::from_key_ref(
+                    tenant,
                     app_id,
                     installation_id,
                     private_key_ref,
+                    key_root,
                     &self.api_base,
                 )?);
                 cache.insert(key, Arc::clone(&created));
@@ -755,36 +769,133 @@ fn rsa_signer(key: RsaKeyPair) -> Signer {
     })
 }
 
-/// Read the PEM bytes a `private_key_ref` names.
+/// The configured per-tenant key root (`CODING_GITHUB_TENANT_KEY_ROOT`), when set and non-empty.
+#[must_use]
+pub fn configured_tenant_key_root() -> Option<PathBuf> {
+    std::env::var(TENANT_KEY_ROOT_ENV)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Whether `tenant` can name one directory directly below the tenant key root.
+fn valid_tenant_key_component(tenant: &str) -> bool {
+    !tenant.is_empty()
+        && tenant.len() <= 128
+        && tenant
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// The single environment variable a tenant's `env:` reference may read.
 ///
-/// Supported references: a filesystem path (optionally prefixed `file:`), typically a Secret
-/// mounted as a file, or `env:NAME` naming an environment variable that carries the PEM.
+/// Derived injectively from the tenant id, so an `env:` reference can never probe another
+/// tenant's or the deployment's environment (`-` becomes `_D`, `_` becomes `_U`).
+fn tenant_key_env_name(tenant: &str) -> String {
+    let mut name = String::from("CODING_TENANT_GITHUB_KEY_");
+    for byte in tenant.bytes() {
+        match byte {
+            b'a'..=b'z' => name.push(char::from(byte - b'a' + b'A')),
+            b'A'..=b'Z' | b'0'..=b'9' => name.push(char::from(byte)),
+            b'-' => name.push_str("_D"),
+            _ => name.push_str("_U"),
+        }
+    }
+    name
+}
+
+/// Read the PEM bytes a tenant's `private_key_ref` names.
+///
+/// Supported references:
+/// * `env:NAME` — only the tenant's own `CODING_TENANT_GITHUB_KEY_<TENANT>` variable (derived
+///   from the tenant id), so an `env:` reference cannot read another tenant's or the
+///   deployment's environment.
+/// * a relative path below `<CODING_GITHUB_TENANT_KEY_ROOT>/<tenant>/` (optionally prefixed
+///   `file:`), typically a Secret mounted for that tenant. Only plain path components are
+///   accepted, the canonicalized target must stay inside the tenant's own directory (so `..`
+///   and symlinks cannot escape it), and it must be a regular file of at most 64 KiB.
+///
+/// Tenant input never reaches `std::fs::read` unconfined (path-injection alert
+/// `rust/path-injection` on this function); the containment below is the fix.
 ///
 /// # Errors
 ///
-/// A `String` naming the failure when the reference cannot be read or the variable is unset or
-/// empty. The message never carries key material.
-fn read_key_reference(key_ref: &str) -> Result<Vec<u8>, String> {
+/// A `String` naming the failure when the reference is refused, cannot be resolved or read, or
+/// the `env:` variable is unset or empty. The message never carries key material.
+pub fn read_tenant_key_reference(
+    tenant: &str,
+    key_ref: &str,
+    key_root: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    if !valid_tenant_key_component(tenant) {
+        return Err("tenant id cannot name a key directory".to_owned());
+    }
     if let Some(name) = key_ref.strip_prefix("env:") {
-        let value =
-            std::env::var(name).map_err(|_| format!("private_key_ref env {name} is not set"))?;
+        let expected = tenant_key_env_name(tenant);
+        if name != expected {
+            return Err(format!(
+                "private_key_ref env {name} is not permitted; only {expected} is readable"
+            ));
+        }
+        let value = std::env::var(&expected)
+            .map_err(|_| format!("private_key_ref env {expected} is not set"))?;
         if value.trim().is_empty() {
-            return Err(format!("private_key_ref env {name} is empty"));
+            return Err(format!("private_key_ref env {expected} is empty"));
         }
         return Ok(value.into_bytes());
     }
-    let path = key_ref.strip_prefix("file:").unwrap_or(key_ref);
-    std::fs::read(path).map_err(|err| format!("private_key_ref {key_ref} cannot be read: {err}"))
+    let root = key_root.ok_or_else(|| {
+        format!("{TENANT_KEY_ROOT_ENV} is not set; a tenant key file reference is refused")
+    })?;
+    let relative = key_ref.strip_prefix("file:").unwrap_or(key_ref);
+    let relative_path = Path::new(relative);
+    let plain_relative = !relative.is_empty()
+        && relative.len() <= 512
+        && relative_path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)));
+    if !plain_relative {
+        return Err(format!(
+            "private_key_ref {key_ref:?} must be a relative path below the tenant key directory"
+        ));
+    }
+    let tenant_dir = std::fs::canonicalize(root.join(tenant))
+        .map_err(|_| format!("the key directory for tenant {tenant} is not available"))?;
+    let candidate = std::fs::canonicalize(tenant_dir.join(relative_path))
+        .map_err(|err| format!("private_key_ref {key_ref} cannot be resolved: {err}"))?;
+    if !candidate.starts_with(&tenant_dir) {
+        return Err(format!(
+            "private_key_ref {key_ref} resolves outside the tenant key directory"
+        ));
+    }
+    let metadata = std::fs::metadata(&candidate)
+        .map_err(|err| format!("private_key_ref {key_ref} cannot be read: {err}"))?;
+    if !metadata.is_file() {
+        return Err(format!("private_key_ref {key_ref} is not a regular file"));
+    }
+    if metadata.len() > MAX_TENANT_KEY_BYTES {
+        return Err(format!(
+            "private_key_ref {key_ref} exceeds the {MAX_TENANT_KEY_BYTES}-byte key cap"
+        ));
+    }
+    std::fs::read(&candidate)
+        .map_err(|err| format!("private_key_ref {key_ref} cannot be read: {err}"))
 }
 
-/// Validate that a `private_key_ref` resolves to a parseable RSA private key without keeping the
-/// material.
+/// Validate that a tenant's `private_key_ref` resolves to a parseable RSA private key without
+/// keeping the material.
 ///
 /// # Errors
 ///
-/// A `String` naming the failure when the reference cannot be read or is not an RSA key.
-pub fn validate_key_reference(key_ref: &str) -> Result<(), String> {
-    let pem = read_key_reference(key_ref)?;
+/// A `String` naming the failure when the reference is refused, cannot be read, or is not an RSA
+/// key.
+pub fn validate_key_reference(
+    tenant: &str,
+    key_ref: &str,
+    key_root: Option<&Path>,
+) -> Result<(), String> {
+    let pem = read_tenant_key_reference(tenant, key_ref, key_root)?;
     parse_private_key(&pem).map(|_| ())
 }
 
@@ -1105,6 +1216,117 @@ mod tests {
         ] {
             assert!(parse_private_key(bad.as_bytes()).is_err(), "{bad:?}");
         }
+    }
+
+    /// A unique temp directory for one key-confinement test, removed on drop.
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "coding-github-key-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp root");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_tenant_key_reference_reads_only_its_own_directory() {
+        let root = TempRoot::new("confine");
+        let a = root.path().join("tenant-a");
+        let b = root.path().join("tenant-b");
+        std::fs::create_dir_all(a.join("sub")).expect("tenant a dir");
+        std::fs::create_dir_all(&b).expect("tenant b dir");
+        std::fs::write(a.join("key.pem"), b"tenant-a-key").expect("write a key");
+        std::fs::write(a.join("sub/other.pem"), b"nested").expect("nested key");
+        std::fs::write(b.join("key.pem"), b"tenant-b-key").expect("write b key");
+        std::fs::create_dir_all(a.join("dir.pem")).expect("a directory named like a key");
+
+        assert_eq!(
+            read_tenant_key_reference("tenant-a", "key.pem", Some(root.path())).unwrap(),
+            b"tenant-a-key"
+        );
+        assert_eq!(
+            read_tenant_key_reference("tenant-a", "file:sub/other.pem", Some(root.path())).unwrap(),
+            b"nested"
+        );
+
+        for hostile in [
+            "../tenant-b/key.pem",
+            "sub/../../tenant-b/key.pem",
+            "./key.pem",
+            "/etc/passwd",
+            "file:/etc/passwd",
+            "",
+        ] {
+            let error = read_tenant_key_reference("tenant-a", hostile, Some(root.path()))
+                .expect_err(hostile);
+            assert!(error.contains("relative path"), "{hostile}: {error}");
+        }
+        let not_file = read_tenant_key_reference("tenant-a", "dir.pem", Some(root.path()))
+            .expect_err("a directory is not a key file");
+        assert!(not_file.contains("regular file"), "{not_file}");
+        let unconfigured = read_tenant_key_reference("tenant-a", "key.pem", None)
+            .expect_err("no configured root refuses file references");
+        assert!(unconfigured.contains(TENANT_KEY_ROOT_ENV), "{unconfigured}");
+        let bad_tenant = read_tenant_key_reference("../tenant-a", "key.pem", Some(root.path()))
+            .expect_err("a tenant id with separators cannot name a directory");
+        assert!(bad_tenant.contains("tenant id"), "{bad_tenant}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tenant_key_symlink_cannot_escape_its_directory() {
+        let root = TempRoot::new("symlink");
+        let a = root.path().join("tenant-a");
+        let b = root.path().join("tenant-b");
+        std::fs::create_dir_all(&a).expect("tenant a dir");
+        std::fs::create_dir_all(&b).expect("tenant b dir");
+        std::fs::write(b.join("key.pem"), b"tenant-b-key").expect("write b key");
+        std::os::unix::fs::symlink(b.join("key.pem"), a.join("escape.pem")).expect("symlink");
+        let error = read_tenant_key_reference("tenant-a", "escape.pem", Some(root.path()))
+            .expect_err("a symlink escape must be refused");
+        assert!(
+            error.contains("outside the tenant key directory"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn env_key_references_are_scoped_to_the_tenant() {
+        assert_eq!(
+            tenant_key_env_name("tenant-a"),
+            "CODING_TENANT_GITHUB_KEY_TENANT_DA"
+        );
+        assert_eq!(
+            tenant_key_env_name("tenant_a"),
+            "CODING_TENANT_GITHUB_KEY_TENANT_UA"
+        );
+        assert_ne!(tenant_key_env_name("a-b"), tenant_key_env_name("a_b"));
+        let error =
+            read_tenant_key_reference("tenant-a", "env:CODING_GITHUB_APP_PRIVATE_KEY_PATH", None)
+                .expect_err("a deployment variable is not a tenant key reference");
+        assert!(error.contains("not permitted"), "{error}");
+        let own = format!("env:{}", tenant_key_env_name("tenant-a"));
+        let unset = read_tenant_key_reference("tenant-a", &own, None)
+            .expect_err("an unset tenant variable is refused");
+        assert!(unset.contains("is not set"), "{unset}");
     }
 
     /// A token endpoint that names itself and the installation id, so a test can tell which
