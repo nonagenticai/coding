@@ -1354,6 +1354,7 @@ async fn auto_merge_and_queue_arm_disarm() {
     assert_eq!(events[4]["tenant"], TENANT);
     assert_eq!(events[4]["outcome"], "error");
     assert_eq!(events[4]["error_code"], "github_auto_merge_unavailable");
+    let _ = fake.take_requests();
 
     let (value, requests) = run_ok(
         &fake,
