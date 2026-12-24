@@ -490,12 +490,14 @@ async fn merge_base_fast_forward_and_merge_commit() {
         .expect("base head commit")
         .to_owned();
     assert_ne!(commit_fetched, commit_ours);
+    let tarball_request = format!("GET /repos/read/repo/tarball/{FETCHED_COMMIT}");
     assert!(
         requests
             .lock()
             .expect("requests")
             .iter()
-            .any(|line| line == format!("GET /repos/read/repo/tarball/{FETCHED_COMMIT}"))
+            .any(|line| line == &tarball_request),
+        "{FETCHED_COMMIT} tarball was not requested"
     );
 
     let (_, before) = post_json_at(
