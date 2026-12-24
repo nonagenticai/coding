@@ -447,7 +447,7 @@ fn breaking_call_sites(
                 }
                 let confidence = import_edges
                     .get(&(path.to_owned(), target_path.to_owned()))
-                    .map_or(Confidence::Syntactic, |(_, confidence)| *confidence);
+                    .map_or(Confidence::Syntactic, |&(_, confidence)| confidence);
                 sites.insert(BreakingSite {
                     path: path.to_owned(),
                     line: check.line,
@@ -476,7 +476,7 @@ fn breaking_call_sites(
                 let Some(name) = captures.get(1).map(|matched| matched.as_str()) else {
                     continue;
                 };
-                if sensitive.contains(name) {
+                if sensitive.contains(&name) {
                     dynamic_reason = Some(format!(
                         "dynamic access to `{name}` in `{path}` cannot be resolved by the graph"
                     ));
