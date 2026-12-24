@@ -7,6 +7,8 @@
 
 #![allow(clippy::too_many_lines, clippy::similar_names)] // reason: end-to-end resolution scenarios read as linear flows over HTTP and SQL.
 
+use std::io::Read as _;
+use std::process::Command;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,9 +23,13 @@ use sqlx::{AssertSqlSafe, PgPool};
 use tower::ServiceExt;
 
 use coding::dev_env::MANIFEST_PATH;
-use coding::workspace::{Tree, TreeFile, sha256_hex};
+use coding::source_archive::{self, PackFile};
+use coding::workspace::{EditOp, Tree, TreeFile, sha256_hex};
 use coding::workspace_store::{self, NewWorkspaceBase};
 use coding::{AppState, app, db};
+
+#[path = "support/dev_kube.rs"]
+mod dev_kube;
 
 const TENANT: &str = "dev-env-test";
 const DIGEST_A: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -656,6 +662,1020 @@ async fn dev_env_unallowlisted_image_refused() {
     assert_eq!(body["error"]["details"]["registry"], "evil.example");
     assert_eq!(dev_env_rows(&db.pool, &workspace_id).await, 0);
     assert_eq!(build_rows(&db.pool).await, 0, "no image is pulled or built");
+
+    db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// U10 — workspace-bound persistent dev container (mock Kubernetes API + real Postgres)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const OTHER_TENANT: &str = "dev-env-foreign";
+const KUBE_RUNNER_IMAGE: &str = "example.com/coding/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const GIT_BASE_COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SECRET_ENV_MARKERS: &[&str] = &[
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "KEY",
+    "AWS_",
+    "GITHUB",
+    "GOOGLE",
+    "AZURE",
+];
+static CONTAINER_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn configure_kube_env(api_url: &str) {
+    // reason: the dev-container runtime reads the same process environment as the worker
+    // sandbox; CONTAINER_ENV_LOCK serializes the tests in this binary so no request reads while
+    // it is written.
+    unsafe {
+        std::env::set_var("CODING_RUNS_NAMESPACE", "coding-runs");
+        std::env::set_var("CODING_RUNNER_IMAGE", KUBE_RUNNER_IMAGE);
+        std::env::set_var("CODING_RUNS_PULL_SECRET", "registry-pull-secret");
+        std::env::set_var("CODING_KATA_RUNTIME_CLASS", "coding-kata");
+        std::env::set_var("SANDBOX_TOKEN", "test-token");
+        std::env::remove_var("SANDBOX_CA_PATH");
+        std::env::set_var("SANDBOX_API_URL", api_url);
+        std::env::remove_var("CODING_DEV_ENV_HTTP_PROXY");
+        std::env::remove_var("CODING_DEV_ENV_HTTPS_PROXY");
+        std::env::remove_var("CODING_DEV_ENV_NO_PROXY");
+    }
+}
+
+async fn post_as(state: &AppState, tenant: &str, path: &str, body: Value) -> Response {
+    let request = Request::post(path)
+        .header("content-type", "application/json")
+        .header("x-tenant-id", tenant)
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    app(state.clone()).oneshot(request).await.expect("response")
+}
+
+fn manifest_for(resources: Value) -> String {
+    json!({"image": IMAGE_A, "resources": resources}).to_string()
+}
+
+async fn create_manifest_workspace(
+    pool: &PgPool,
+    files: &[(&str, &str)],
+    resources: Value,
+) -> (String, i64) {
+    let manifest = manifest_for(resources);
+    let mut all: Vec<(&str, &str)> = vec![(MANIFEST_PATH, manifest.as_str())];
+    all.extend_from_slice(files);
+    create_workspace(pool, &all).await
+}
+
+async fn apply_write(
+    pool: &PgPool,
+    workspace_id: &str,
+    expected: i64,
+    path: &str,
+    text: &str,
+) -> i64 {
+    let op = EditOp::Write {
+        path: path.to_owned(),
+        text: Some(text.to_owned()),
+        base64: None,
+        encoding: None,
+        executable: None,
+    };
+    let (revision, _) = workspace_store::apply(pool, TENANT, workspace_id, Some(expected), &[op])
+        .await
+        .expect("apply workspace write");
+    revision
+}
+
+async fn workspace_revision(state: &AppState, workspace_id: &str) -> i64 {
+    let response = post_json(state, "/api/workspaces/status", json!({"id": workspace_id})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body_json(response).await["revision"]
+        .as_i64()
+        .expect("workspace revision")
+}
+
+async fn open_container(state: &AppState, workspace_id: &str) -> Value {
+    let response = post_json(
+        state,
+        "/api/dev-envs/open",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    let status = response.status();
+    let body = body_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+fn tar_base64(files: &[(&str, &str)]) -> String {
+    let pack: Vec<PackFile> = files
+        .iter()
+        .map(|(path, text)| PackFile {
+            path: (*path).to_owned(),
+            data: text.as_bytes().to_vec(),
+            executable: false,
+            symlink: false,
+        })
+        .collect();
+    let blob = source_archive::pack(&pack).expect("pack tar");
+    coding::workspace::base64_encode(&blob)
+}
+
+fn decode_sync_file(encoded: &str) -> String {
+    let compressed = coding::workspace::base64_decode(encoded).expect("base64 payload");
+    let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).expect("gunzip payload");
+    String::from_utf8(out).expect("utf-8 sync file")
+}
+
+fn assert_no_secret_env(manifest: &Value) {
+    let env = manifest["spec"]["containers"][0]["env"]
+        .as_array()
+        .expect("container env");
+    for entry in env {
+        let name = entry["name"].as_str().expect("env name");
+        let upper = name.to_ascii_uppercase();
+        for marker in SECRET_ENV_MARKERS {
+            assert!(
+                !upper.contains(marker),
+                "pod env {name} matches secret marker {marker}"
+            );
+        }
+        assert!(
+            entry.get("valueFrom").is_none(),
+            "env {name} uses valueFrom"
+        );
+    }
+}
+
+fn assert_no_credentials_in_manifest(manifest: &Value) {
+    let serialized = manifest.to_string();
+    for forbidden in [
+        "test-token",
+        "GITHUB",
+        "ghp_",
+        "ghs_",
+        "x-access-token",
+        "AWS_",
+        "GOOGLE_",
+        "AZURE_",
+        "-----BEGIN",
+        "secretKeyRef",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "pod manifest contains forbidden credential marker {forbidden}"
+        );
+    }
+    assert_no_secret_env(manifest);
+}
+
+fn run_git(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", dir)
+        .output()
+        .expect("run git");
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    (output.status.success(), text)
+}
+
+fn git_ok(dir: &std::path::Path, args: &[&str]) -> String {
+    let (ok, output) = run_git(dir, args);
+    assert!(ok, "git {args:?} failed: {output}");
+    output
+}
+
+fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let pid = std::process::id();
+    std::env::temp_dir().join(format!("dev-env-{tag}-{pid}-{nanos}"))
+}
+
+// @verify=CC-U10-01
+#[tokio::test]
+async fn dev_container_open_binds_workspace_and_persists() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = create_manifest_workspace(
+        &db.pool,
+        &[("README.md", "# demo\n"), ("notes.txt", "one\n")],
+        json!({}),
+    )
+    .await;
+    assert_eq!(revision, 1);
+    let revision = apply_write(
+        &db.pool,
+        &workspace_id,
+        revision,
+        "README.md",
+        "# demo\nv2\n",
+    )
+    .await;
+    let revision = apply_write(&db.pool, &workspace_id, revision, "notes.txt", "two\n").await;
+    assert_eq!(revision, 3);
+
+    let resolved = resolve(
+        &state,
+        json!({"workspace_id": workspace_id, "revision": revision}),
+    )
+    .await;
+    assert_eq!(resolved.status(), StatusCode::OK);
+    assert_eq!(body_json(resolved).await["revision"], 3);
+
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    let pod_name = opened["pod_name"].as_str().expect("pod name").to_owned();
+    assert_eq!(pod_name, format!("coding-dev-{id}"));
+    assert_eq!(opened["state"], "running");
+    assert_eq!(opened["revision"], 3);
+    assert_eq!(opened["spec_revision"], 3);
+    assert_eq!(opened["synced_revision"], 3);
+    assert_eq!(opened["image"], IMAGE_A);
+    assert_eq!(opened["image_digest"], DIGEST_A);
+    assert_eq!(opened["pod_namespace"], "coding-runs");
+    assert_eq!(opened["pod_ref"], format!("coding-runs/{pod_name}"));
+    assert_eq!(opened["pod_phase"], "running");
+    assert_eq!(opened["reconstructed"], false);
+    assert_eq!(opened["in_memory_state_lost"], false);
+    assert_eq!(opened["reused"], false);
+    assert_eq!(opened["resources"]["cpu"], 2);
+    assert_eq!(opened["resources"]["memory_mi"], 4096);
+    assert_eq!(opened["resources"]["disk_gi"], 20);
+    assert_eq!(opened["workdir"], ".");
+    assert!(
+        opened["started_at"]
+            .as_str()
+            .is_some_and(|value| value.ends_with('Z'))
+    );
+    assert!(
+        opened["last_used_at"]
+            .as_str()
+            .is_some_and(|value| value.ends_with('Z'))
+    );
+    assert!(
+        opened["created_at"]
+            .as_str()
+            .is_some_and(|value| value.ends_with('Z'))
+    );
+    let remaining_idle = opened["remaining_idle_seconds"].as_i64().expect("idle");
+    let remaining_max = opened["remaining_max_seconds"].as_i64().expect("max");
+    assert!((1..=86_400).contains(&remaining_idle), "{remaining_idle}");
+    assert!((1..=604_800).contains(&remaining_max), "{remaining_max}");
+    assert_eq!(mock.manifests().len(), 1);
+    let manifest = &mock.manifests()[0];
+    assert_eq!(manifest["metadata"]["name"], pod_name.as_str());
+    assert_eq!(
+        manifest["metadata"]["annotations"]["coding.io/tenant"],
+        TENANT
+    );
+    assert_eq!(
+        manifest["metadata"]["annotations"]["coding.io/workspace"],
+        workspace_id.as_str()
+    );
+    assert_eq!(
+        manifest["metadata"]["annotations"]["coding.io/revision"],
+        "3"
+    );
+    assert_eq!(manifest["spec"]["containers"][0]["image"], IMAGE_A);
+    assert_eq!(
+        mock.stdins().len(),
+        1,
+        "checkout materialisation archive sent"
+    );
+
+    let status = post_json(&state, "/api/dev-envs/status", json!({"id": id})).await;
+    assert_eq!(status.status(), StatusCode::OK);
+    let status_body = body_json(status).await;
+    assert_eq!(status_body["id"], id.as_str());
+    assert_eq!(status_body["state"], "running");
+    assert_eq!(status_body["revision"], 3);
+    assert_eq!(status_body["image_digest"], DIGEST_A);
+    assert_eq!(status_body["pod_ref"], format!("coding-runs/{pod_name}"));
+    assert_eq!(status_body["started_at"], opened["started_at"]);
+    assert!(
+        status_body["remaining_idle_seconds"]
+            .as_i64()
+            .is_some_and(|value| value <= remaining_idle && value > 0)
+    );
+
+    let reopened = open_container(&state, &workspace_id).await;
+    assert_eq!(reopened["id"], id.as_str());
+    assert_eq!(reopened["reused"], true);
+    assert_eq!(reopened["reconstructed"], false);
+    assert_eq!(reopened["in_memory_state_lost"], false);
+    assert_eq!(
+        mock.manifests().len(),
+        1,
+        "open reused the running container"
+    );
+
+    db.finish().await;
+}
+
+// @verify=CC-U10-02
+#[tokio::test]
+async fn dev_container_close_delete_and_reap_teardown() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, _revision) =
+        create_manifest_workspace(&db.pool, &[("README.md", "# demo\n")], json!({})).await;
+
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    let pod_name = opened["pod_name"].as_str().expect("pod name").to_owned();
+    assert!(mock.pod_exists(&pod_name));
+
+    let closed = post_json(&state, "/api/dev-envs/close", json!({"id": id})).await;
+    assert_eq!(closed.status(), StatusCode::OK);
+    let closed_body = body_json(closed).await;
+    assert_eq!(closed_body["state"], "closed");
+    assert_eq!(closed_body["closed"], true);
+    assert_eq!(closed_body["verified_absent"], true);
+    assert!(!mock.pod_exists(&pod_name), "close deleted the Pod");
+    assert!(mock.deleted().iter().any(|name| name == &pod_name));
+
+    let status = post_json(&state, "/api/dev-envs/status", json!({"id": id})).await;
+    assert_eq!(status.status(), StatusCode::OK);
+    let status_body = body_json(status).await;
+    assert_eq!(status_body["state"], "closed");
+    assert_eq!(status_body["pod_phase"], "gone");
+
+    let reconstructed = open_container(&state, &workspace_id).await;
+    assert_eq!(reconstructed["state"], "running");
+    assert_eq!(reconstructed["reconstructed"], true);
+    assert_eq!(reconstructed["in_memory_state_lost"], true);
+    assert_eq!(reconstructed["reused"], false);
+    assert_eq!(reconstructed["id"], id.as_str());
+    assert!(mock.pod_exists(&pod_name));
+    assert_eq!(mock.manifests().len(), 2);
+    assert_eq!(mock.stdins().len(), 2, "checkout materialised again");
+
+    let reopened = post_json(
+        &state,
+        "/api/dev-envs/reopen",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(reopened.status(), StatusCode::OK);
+    let reopened_body = body_json(reopened).await;
+    assert_eq!(reopened_body["state"], "running");
+    assert_eq!(reopened_body["reconstructed"], true);
+    assert_eq!(reopened_body["in_memory_state_lost"], true);
+    assert_eq!(mock.manifests().len(), 3);
+    assert!(mock.pod_exists(&pod_name));
+
+    // Move the activity and start clocks back 25 hours: past the 24 h idle bound, inside the 7 d
+    // maximum, so the reaper tears the container down and records `reaped`.
+    sqlx::query(
+        "UPDATE workspace_dev_envs \
+         SET started_at = started_at - interval '25 hours', \
+             last_used = last_used - interval '25 hours', \
+             expires_at = expires_at - interval '25 hours' \
+         WHERE tenant_id = $1 AND id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(&id)
+    .execute(&db.pool)
+    .await
+    .expect("age dev container");
+    let reaped = post_json(&state, "/api/dev-envs/reap", json!({})).await;
+    assert_eq!(reaped.status(), StatusCode::OK);
+    let reaped_body = body_json(reaped).await;
+    assert_eq!(reaped_body["reaped"], 1);
+    assert_eq!(reaped_body["verified_absent"], 1);
+    assert_eq!(reaped_body["failed"], 0);
+    assert_eq!(reaped_body["containers"][0]["id"], id.as_str());
+    assert_eq!(reaped_body["containers"][0]["previous_state"], "running");
+    assert_eq!(reaped_body["containers"][0]["state"], "reaped");
+    assert!(!mock.pod_exists(&pod_name), "reaper deleted the Pod");
+    let (state_row, reason): (String, Option<String>) = sqlx::query_as(
+        "SELECT state, close_reason FROM workspace_dev_envs \
+         WHERE tenant_id = $1 AND id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("reaped row");
+    assert_eq!(state_row, "reaped");
+    assert_eq!(reason.as_deref(), Some("idle_timeout"));
+
+    let after_reap = open_container(&state, &workspace_id).await;
+    assert_eq!(after_reap["state"], "running");
+    assert_eq!(after_reap["reconstructed"], true);
+    assert_eq!(after_reap["in_memory_state_lost"], true);
+    assert!(mock.pod_exists(&pod_name));
+
+    // Deleting the workspace tears the dev container down with it and removes its row.
+    let deleted = post_json(
+        &state,
+        "/api/workspaces/delete",
+        json!({"id": workspace_id}),
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(body_json(deleted).await["deleted"], true);
+    assert!(
+        !mock.pod_exists(&pod_name),
+        "workspace delete tore the dev container Pod down"
+    );
+    assert_eq!(dev_env_rows(&db.pool, &workspace_id).await, 0);
+    let gone = post_json(&state, "/api/dev-envs/status", json!({"id": id})).await;
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body_json(gone).await), "dev_env_not_found");
+
+    db.finish().await;
+}
+
+// @verify=CC-U10-03
+#[tokio::test]
+async fn dev_container_sync_returns_and_applies_changes() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let manifest = manifest_for(json!({}));
+    let (workspace_id, revision) = create_manifest_workspace(
+        &db.pool,
+        &[("README.md", "# demo\n"), ("old.txt", "old\n")],
+        json!({}),
+    )
+    .await;
+    assert_eq!(revision, 1);
+
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    assert_eq!(opened["revision"], 1);
+
+    mock.push_exec(dev_kube::ExecReply::success(tar_base64(&[
+        (MANIFEST_PATH, manifest.as_str()),
+        ("README.md", "# demo\nedited in container\n"),
+        ("new.txt", "created in container\n"),
+    ])));
+    let synced = post_json(
+        &state,
+        "/api/dev-envs/sync",
+        json!({"id": id, "expected_revision": 1, "apply": true}),
+    )
+    .await;
+    assert_eq!(synced.status(), StatusCode::OK);
+    let body = body_json(synced).await;
+    assert_eq!(body["applied"], true);
+    assert_eq!(body["advanced"], true);
+    assert_eq!(body["expected_revision"], 1);
+    assert_eq!(body["revision"], 2);
+    assert_eq!(body["base_revision"], 1);
+    assert_eq!(body["added"], json!(["new.txt"]));
+    assert_eq!(body["modified"], json!(["README.md"]));
+    assert_eq!(body["deleted"], json!(["old.txt"]));
+    assert_eq!(body["truncated"], false);
+    let files = body["files"].as_array().expect("files");
+    assert_eq!(files.len(), 2);
+    let readme = files
+        .iter()
+        .find(|file| file["path"] == "README.md")
+        .expect("modified file entry");
+    assert_eq!(readme["status"], "modified");
+    assert_eq!(readme["encoding"], "gzip+base64");
+    assert_eq!(
+        decode_sync_file(readme["data"].as_str().expect("readme data")),
+        "# demo\nedited in container\n"
+    );
+    let added = files
+        .iter()
+        .find(|file| file["path"] == "new.txt")
+        .expect("added file entry");
+    assert_eq!(added["status"], "added");
+    assert_eq!(
+        decode_sync_file(added["data"].as_str().expect("new data")),
+        "created in container\n"
+    );
+
+    let status = post_json(&state, "/api/dev-envs/status", json!({"id": id})).await;
+    assert_eq!(status.status(), StatusCode::OK);
+    let status_body = body_json(status).await;
+    assert_eq!(status_body["revision"], 2);
+    assert_eq!(status_body["synced_revision"], 2);
+    let (meta, tree) = workspace_store::load_snapshot(&db.pool, TENANT, &workspace_id)
+        .await
+        .expect("workspace snapshot");
+    assert_eq!(meta.revision, 2);
+    assert_eq!(
+        tree.get("README.md").map(|file| file.data.as_slice()),
+        Some(b"# demo\nedited in container\n".as_slice())
+    );
+    assert_eq!(
+        tree.get("new.txt").map(|file| file.data.as_slice()),
+        Some(b"created in container\n".as_slice())
+    );
+    assert!(!tree.contains_key("old.txt"));
+
+    // A second sync against the advanced base finds no further changes.
+    mock.push_exec(dev_kube::ExecReply::success(tar_base64(&[
+        (MANIFEST_PATH, manifest.as_str()),
+        ("README.md", "# demo\nedited in container\n"),
+        ("new.txt", "created in container\n"),
+    ])));
+    let again = post_json(
+        &state,
+        "/api/dev-envs/sync",
+        json!({"id": id, "expected_revision": 2, "apply": true}),
+    )
+    .await;
+    assert_eq!(again.status(), StatusCode::OK);
+    let again_body = body_json(again).await;
+    assert_eq!(again_body["applied"], true);
+    assert_eq!(again_body["advanced"], false);
+    assert_eq!(again_body["revision"], 2);
+    assert_eq!(again_body["added"], json!([]));
+    assert_eq!(again_body["modified"], json!([]));
+    assert_eq!(again_body["deleted"], json!([]));
+
+    db.finish().await;
+}
+
+// @verify=CC-U10-04
+#[tokio::test]
+async fn dev_container_sync_guards_revision_and_read_only_roots() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let manifest = manifest_for(json!({}));
+    let (workspace_id, revision) = create_manifest_workspace(
+        &db.pool,
+        &[
+            ("README.md", "# demo\n"),
+            ("protected/app.py", "original\n"),
+        ],
+        json!({}),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO workspace_roots (tenant_id, workspace_id, root, origin_kind, read_only) \
+         VALUES ($1, $2::uuid, 'protected', 'upload', true)",
+    )
+    .bind(TENANT)
+    .bind(&workspace_id)
+    .execute(&db.pool)
+    .await
+    .expect("insert read-only root");
+
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    assert_eq!(opened["revision"], revision);
+    let exec_after_open = mock.exec_count();
+
+    let moved = apply_write(
+        &db.pool,
+        &workspace_id,
+        revision,
+        "README.md",
+        "# demo\nmoved\n",
+    )
+    .await;
+    assert_eq!(moved, revision + 1);
+
+    let stale = post_json(
+        &state,
+        "/api/dev-envs/sync",
+        json!({"id": id, "expected_revision": revision, "apply": true}),
+    )
+    .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(error_code(&body_json(stale).await), "revision_conflict");
+    assert_eq!(workspace_revision(&state, &workspace_id).await, moved);
+    assert_eq!(
+        mock.exec_count(),
+        exec_after_open,
+        "stale sync never read the container"
+    );
+
+    let container_files = [
+        (MANIFEST_PATH, manifest.as_str()),
+        ("README.md", "# demo\ncontainer edit\n"),
+        ("protected/app.py", "protected changed content\n"),
+    ];
+    mock.push_exec(dev_kube::ExecReply::success(tar_base64(&container_files)));
+    let dry = post_json(
+        &state,
+        "/api/dev-envs/sync",
+        json!({"id": id, "expected_revision": moved, "apply": false}),
+    )
+    .await;
+    assert_eq!(dry.status(), StatusCode::OK);
+    let dry_body = body_json(dry).await;
+    assert_eq!(dry_body["applied"], false);
+    assert_eq!(dry_body["revision"], moved);
+    assert_eq!(dry_body["modified"], json!(["README.md"]));
+    assert_eq!(dry_body["added"], json!([]));
+    assert_eq!(dry_body["deleted"], json!([]));
+    let files = dry_body["files"].as_array().expect("files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["path"], "README.md");
+    let serialized = dry_body.to_string();
+    assert!(!serialized.contains("protected/app.py"), "{serialized}");
+    assert!(!serialized.contains("protected changed content"));
+    assert!(!files.iter().any(|file| file["path"] == "protected/app.py"));
+
+    mock.push_exec(dev_kube::ExecReply::success(tar_base64(&container_files)));
+    let applied = post_json(
+        &state,
+        "/api/dev-envs/sync",
+        json!({"id": id, "expected_revision": moved, "apply": true}),
+    )
+    .await;
+    assert_eq!(applied.status(), StatusCode::OK);
+    let applied_body = body_json(applied).await;
+    assert_eq!(applied_body["applied"], true);
+    assert_eq!(applied_body["advanced"], true);
+    assert_eq!(applied_body["revision"], moved + 1);
+    let (_, tree) = workspace_store::load_snapshot(&db.pool, TENANT, &workspace_id)
+        .await
+        .expect("workspace snapshot");
+    assert_eq!(
+        tree.get("README.md").map(|file| file.data.as_slice()),
+        Some(b"# demo\ncontainer edit\n".as_slice())
+    );
+    assert_eq!(
+        tree.get("protected/app.py")
+            .map(|file| file.data.as_slice()),
+        Some(b"original\n".as_slice()),
+        "read-only file is never applied"
+    );
+
+    db.finish().await;
+}
+
+// @verify=CC-U10-05
+#[tokio::test]
+async fn dev_container_git_history_and_no_credentials_in_pod() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let manifest = manifest_for(json!({}));
+    let mut tree = Tree::new();
+    for (path, text) in [
+        (MANIFEST_PATH, manifest.as_str()),
+        ("README.md", "# base\n"),
+        ("src/main.py", "print('base')\n"),
+    ] {
+        tree.insert(
+            path.to_owned(),
+            TreeFile::regular(text.as_bytes().to_vec(), false),
+        );
+    }
+    let meta = workspace_store::create(
+        &db.pool,
+        TENANT,
+        Some("dev-container-git"),
+        NewWorkspaceBase {
+            kind: "git",
+            repo: Some("fixture/repo"),
+            git_ref: Some("main"),
+            commit: Some(GIT_BASE_COMMIT),
+        },
+        &tree,
+    )
+    .await
+    .expect("create git workspace");
+    let workspace_id = meta.id;
+    let revision = apply_write(
+        &db.pool,
+        &workspace_id,
+        meta.revision,
+        "README.md",
+        "# base\nworkspace edit\n",
+    )
+    .await;
+    assert_eq!(revision, 2);
+
+    let opened = open_container(&state, &workspace_id).await;
+    assert_eq!(opened["state"], "running");
+    assert_eq!(opened["revision"], 2);
+
+    let manifests = mock.manifests();
+    assert_eq!(manifests.len(), 1);
+    let pod = &manifests[0];
+    assert_no_credentials_in_manifest(pod);
+    assert_eq!(pod["spec"]["automountServiceAccountToken"], false);
+    assert_eq!(
+        pod["spec"]["containers"][0]["volumeMounts"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+
+    let (mirror_rows,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM workspace_dev_mirrors WHERE tenant_id = $1 AND workspace_id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(&workspace_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("mirror row count");
+    assert_eq!(mirror_rows, 1, "bounded bare mirror recorded server-side");
+
+    let archives = mock.stdins();
+    assert_eq!(archives.len(), 1);
+    let dir = unique_temp_dir("checkout");
+    source_archive::unpack(&archives[0], &dir).expect("unpack checkout archive");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("README.md")).expect("README"),
+        "# base\nworkspace edit\n"
+    );
+    let config = std::fs::read_to_string(dir.join(".git/config")).expect(".git config");
+    assert!(config.contains("/workspace/.git/mirror.git"), "{config}");
+    assert!(!config.contains("github.com"), "{config}");
+    assert!(!config.to_ascii_lowercase().contains("token"), "{config}");
+
+    assert_eq!(git_ok(&dir, &["status", "--porcelain"]).trim(), "");
+    let log = git_ok(&dir, &["log", "-1", "--format=%s"]);
+    assert!(log.contains("workspace revision 2"), "{log}");
+    assert_eq!(git_ok(&dir, &["diff"]).trim(), "");
+    let merge_base = git_ok(&dir, &["merge-base", "HEAD", "origin/main"])
+        .trim()
+        .to_owned();
+    assert_eq!(merge_base.len(), 40, "{merge_base}");
+    let origin_main = git_ok(&dir, &["rev-parse", "origin/main"])
+        .trim()
+        .to_owned();
+    assert_eq!(merge_base, origin_main);
+    let head = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert_ne!(
+        head, merge_base,
+        "workspace revision commit descends from base"
+    );
+    let show = git_ok(&dir, &["show", "--stat", "--format=", "origin/main"]);
+    assert!(show.contains("README.md"), "{show}");
+    assert!(show.contains("src/main.py"), "{show}");
+
+    std::fs::write(dir.join("README.md"), "# base\nworkspace edit\ndirty\n")
+        .expect("edit checkout");
+    let diff = git_ok(&dir, &["diff", "--", "README.md"]);
+    assert!(diff.contains("dirty"), "{diff}");
+    assert!(
+        git_ok(&dir, &["status", "--porcelain"]).contains("README.md"),
+        "git status sees the edit"
+    );
+
+    std::fs::remove_dir_all(&dir).expect("remove temp checkout");
+    db.finish().await;
+}
+
+// @verify=CC-U10-06
+#[tokio::test]
+async fn dev_container_sandbox_and_resource_ceiling() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+
+    let (over_workspace, _over_revision) = create_manifest_workspace(
+        &db.pool,
+        &[("README.md", "# over ceiling\n")],
+        json!({"cpu": 2, "memory_mi": 16_384, "disk_gi": 20}),
+    )
+    .await;
+    let refused = post_json(
+        &state,
+        "/api/dev-envs/open",
+        json!({"workspace_id": over_workspace}),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let refused_body = body_json(refused).await;
+    assert_eq!(error_code(&refused_body), "dev_env_resource_ceiling");
+    assert_eq!(
+        refused_body["error"]["details"]["field"],
+        "resources.memory_mi"
+    );
+    assert_eq!(refused_body["error"]["details"]["requested"], 16_384);
+    assert_eq!(refused_body["error"]["details"]["ceiling"], 12_288);
+    assert!(
+        mock.manifests().is_empty(),
+        "over-ceiling open created no Pod"
+    );
+    let (state_row, pod_name): (String, Option<String>) = sqlx::query_as(
+        "SELECT state, pod_name FROM workspace_dev_envs \
+         WHERE tenant_id = $1 AND workspace_id = $2::uuid",
+    )
+    .bind(TENANT)
+    .bind(&over_workspace)
+    .fetch_one(&db.pool)
+    .await
+    .expect("refused row");
+    assert_eq!(state_row, "stopped");
+    assert!(pod_name.is_none());
+
+    let (workspace_id, _revision) = create_manifest_workspace(
+        &db.pool,
+        &[("README.md", "# within ceiling\n")],
+        json!({"cpu": 2, "memory_mi": 4096, "disk_gi": 20}),
+    )
+    .await;
+    let opened = open_container(&state, &workspace_id).await;
+    assert_eq!(opened["state"], "running");
+    let manifests = mock.manifests();
+    assert_eq!(manifests.len(), 1);
+    let manifest = &manifests[0];
+    let pod_spec = &manifest["spec"];
+    assert_eq!(pod_spec["runtimeClassName"], "coding-kata");
+    assert_eq!(pod_spec["restartPolicy"], "Never");
+    assert_eq!(pod_spec["terminationGracePeriodSeconds"], 10);
+    assert_eq!(pod_spec["automountServiceAccountToken"], false);
+    assert_eq!(pod_spec["enableServiceLinks"], false);
+    assert_eq!(
+        pod_spec["imagePullSecrets"],
+        json!([{"name": "registry-pull-secret"}])
+    );
+    assert!(pod_spec.get("hostNetwork").is_none());
+    assert!(pod_spec.get("hostPID").is_none());
+    assert!(pod_spec.get("hostIPC").is_none());
+    assert!(pod_spec.get("serviceAccountName").is_none());
+    let pod_security = &pod_spec["securityContext"];
+    assert_eq!(pod_security["runAsNonRoot"], true);
+    assert_eq!(pod_security["runAsUser"], 65_532);
+    assert_eq!(pod_security["runAsGroup"], 65_532);
+    assert_eq!(pod_security["fsGroup"], 65_532);
+    assert_eq!(pod_security["seccompProfile"]["type"], "RuntimeDefault");
+    let container = &pod_spec["containers"][0];
+    assert_eq!(container["name"], "dev");
+    assert_eq!(container["image"], IMAGE_A);
+    assert_eq!(container["workingDir"], "/workspace");
+    assert_eq!(container["command"][0], "/bin/sh");
+    assert_eq!(container["command"][1], "-c");
+    assert!(
+        container["command"][2]
+            .as_str()
+            .expect("keepalive script")
+            .contains("dockerd-rootless.sh"),
+        "rootless Docker init is present"
+    );
+    let security = &container["securityContext"];
+    assert_eq!(security["runAsNonRoot"], true);
+    assert_eq!(security["runAsUser"], 65_532);
+    assert_eq!(security["allowPrivilegeEscalation"], false);
+    assert_eq!(security["readOnlyRootFilesystem"], true);
+    assert_eq!(security["capabilities"]["drop"], json!(["ALL"]));
+    assert_eq!(security["seccompProfile"]["type"], "RuntimeDefault");
+    assert_ne!(container["privileged"], true);
+    let env = container["env"].as_array().expect("container env");
+    let env_map: std::collections::BTreeMap<&str, &str> = env
+        .iter()
+        .filter_map(|entry| {
+            Some((
+                entry["name"].as_str()?,
+                entry["value"].as_str().unwrap_or_default(),
+            ))
+        })
+        .collect();
+    assert_eq!(env_map.get("HOME"), Some(&"/tmp"));
+    assert_eq!(
+        env_map.get("DOCKER_HOST"),
+        Some(&"unix:///tmp/run/docker.sock")
+    );
+    assert_eq!(env_map.get("CODING_ROOTLESS_DOCKER"), Some(&"1"));
+    assert_eq!(env_map.get("CODING_WORKSPACE_ROOT"), Some(&"/workspace"));
+    assert_no_secret_env(manifest);
+    assert!(
+        !env_map.keys().any(|name| name.starts_with("KUBERNETES_")),
+        "no Kubernetes API env exists in the Pod"
+    );
+    assert_eq!(container["resources"]["requests"]["cpu"], "2");
+    assert_eq!(container["resources"]["requests"]["memory"], "4096Mi");
+    assert_eq!(container["resources"]["limits"]["cpu"], "2");
+    assert_eq!(container["resources"]["limits"]["memory"], "4096Mi");
+    let volumes = pod_spec["volumes"].as_array().expect("volumes");
+    assert_eq!(volumes.len(), 2, "only bounded emptyDir volumes");
+    for volume in volumes {
+        assert!(volume.get("hostPath").is_none(), "no host mounts");
+        assert!(volume["emptyDir"].is_object(), "volume is emptyDir");
+    }
+    assert_eq!(volumes[0]["name"], "workspace");
+    assert_eq!(volumes[0]["emptyDir"]["sizeLimit"], "20Gi");
+    assert_eq!(volumes[1]["name"], "scratch");
+    assert_eq!(volumes[1]["emptyDir"]["sizeLimit"], "4Gi");
+    let mounts = container["volumeMounts"].as_array().expect("mounts");
+    assert_eq!(mounts.len(), 2);
+    assert_eq!(mounts[0]["mountPath"], "/workspace");
+    assert_eq!(mounts[1]["mountPath"], "/tmp");
+
+    db.finish().await;
+}
+
+// @verify=CC-U10-07
+#[tokio::test]
+async fn dev_container_is_tenant_scoped() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, _revision) =
+        create_manifest_workspace(&db.pool, &[("README.md", "# demo\n")], json!({})).await;
+
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    let pod_name = opened["pod_name"].as_str().expect("pod name").to_owned();
+    let forbidden = [IMAGE_A, pod_name.as_str(), "running", "coding-dev-"];
+
+    let foreign_open = post_as(
+        &state,
+        OTHER_TENANT,
+        "/api/dev-envs/open",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(foreign_open.status(), StatusCode::NOT_FOUND);
+    let foreign_open_body = body_json(foreign_open).await;
+    assert_eq!(error_code(&foreign_open_body), "workspace_not_found");
+    let text = foreign_open_body.to_string();
+    for needle in forbidden {
+        assert!(!text.contains(needle), "{needle} leaked: {text}");
+    }
+
+    for (path, body, expected_code) in [
+        (
+            "/api/dev-envs/status",
+            json!({"id": id}),
+            "dev_env_not_found",
+        ),
+        (
+            "/api/dev-envs/status",
+            json!({"workspace_id": workspace_id}),
+            "dev_env_not_found",
+        ),
+        (
+            "/api/dev-envs/sync",
+            json!({"id": id, "apply": false}),
+            "dev_env_not_found",
+        ),
+        (
+            "/api/dev-envs/sync",
+            json!({"workspace_id": workspace_id}),
+            "dev_env_not_found",
+        ),
+        (
+            "/api/dev-envs/close",
+            json!({"id": id}),
+            "dev_env_not_found",
+        ),
+        (
+            "/api/dev-envs/reopen",
+            json!({"id": id}),
+            "dev_env_not_found",
+        ),
+        (
+            "/api/dev-envs/reopen",
+            json!({"workspace_id": workspace_id}),
+            "workspace_not_found",
+        ),
+    ] {
+        let response = post_as(&state, OTHER_TENANT, path, body).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        let body = body_json(response).await;
+        assert_eq!(error_code(&body), expected_code, "{path}: {body}");
+        let text = body.to_string();
+        for needle in forbidden {
+            assert!(!text.contains(needle), "{path} leaked {needle}: {text}");
+        }
+    }
+    assert!(
+        mock.pod_exists(&pod_name),
+        "foreign close never deleted the Pod"
+    );
+
+    let still = post_json(&state, "/api/dev-envs/status", json!({"id": id})).await;
+    assert_eq!(still.status(), StatusCode::OK);
+    let still_body = body_json(still).await;
+    assert_eq!(still_body["state"], "running");
+    assert_eq!(still_body["pod_name"], pod_name.as_str());
+    assert_eq!(still_body["image"], IMAGE_A);
 
     db.finish().await;
 }

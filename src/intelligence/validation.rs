@@ -141,6 +141,91 @@ pub struct SyntaxIssue {
     /// Ranked nearest-name suggestions for an unresolved reference (at most 3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suggestions: Vec<String>,
+    /// Symbol name of a breaking-call-site issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// Why a symbol breaks callers: `removed` or `signature_changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Graph edge confidence for a breaking call site (`resolved`/`syntactic`/`candidate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+}
+
+/// One symbol listed in a snippet file-mode diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolSummary {
+    /// Symbol name.
+    pub name: String,
+    /// Outline symbol kind.
+    pub kind: String,
+    /// Enclosing class/module, when the symbol is nested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Workspace-relative path.
+    pub path: String,
+    /// 1-based definition line.
+    pub start_line: u32,
+    /// One-line signature from the outline (truncated at 200 bytes).
+    pub signature: String,
+}
+
+/// One symbol present in both the current file and the snippet but changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedSymbol {
+    /// Symbol name.
+    pub name: String,
+    /// Outline symbol kind.
+    pub kind: String,
+    /// Enclosing class/module, when nested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Workspace-relative path.
+    pub path: String,
+    /// 1-based definition line in the current file.
+    pub before_line: u32,
+    /// 1-based definition line in the snippet.
+    pub after_line: u32,
+    /// True when the parsed parameter/return tokens differ.
+    pub signature_changed: bool,
+    /// `changed`, `unchanged` or `unverified`.
+    pub signature_status: String,
+    /// True when the body lines differ (a flag, not an issue).
+    pub body_changed: bool,
+    /// Full current signature line (bounded), not the truncated outline signature.
+    pub before_signature: String,
+    /// Full snippet signature line (bounded).
+    pub after_signature: String,
+}
+
+/// Symbol diff between the current workspace file and a `mode: "file"` snippet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolDiff {
+    /// Target workspace-relative path.
+    pub path: String,
+    /// Symbols only in the snippet.
+    pub added: Vec<SymbolSummary>,
+    /// Symbols only in the current file.
+    pub removed: Vec<SymbolSummary>,
+    /// Symbols in both whose signature or body differs (or signature is unverified).
+    pub changed: Vec<ChangedSymbol>,
+    /// Symbols present in both with unchanged signature and body.
+    pub unchanged: u64,
+}
+
+/// Pointer from the read-only file-mode check to the job path that runs tests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestExecutionHint {
+    /// Job kind to submit: `evaluate`.
+    pub job_kind: String,
+    /// Route that submits the job.
+    pub route: String,
+    /// Field carrying the proposed file edit: `evaluate.changes`.
+    pub changes: String,
+    /// Evaluation kind that runs tests: `test`.
+    pub kind: String,
+    /// Human-readable statement of the execution boundary.
+    pub note: String,
 }
 
 /// The result of validating one file, symbol span or snippet.
@@ -202,6 +287,12 @@ pub struct SyntaxReport {
     /// Execution is Pod-only; static validation reports it as `not_computed` (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<ExecutionStatus>,
+    /// Symbol diff for `mode: "file"` checks (additive; absent in snippet mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_diff: Option<SymbolDiff>,
+    /// Test-execution path for `mode: "file"` checks (additive; absent in snippet mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_execution: Option<TestExecutionHint>,
     /// Content digest of the report without this field.
     pub digest: String,
 }
@@ -252,6 +343,8 @@ pub fn validate_workspace_path(
         verdict: None,
         checks: Vec::new(),
         execution: None,
+        symbol_diff: None,
+        test_execution: None,
         digest: String::new(),
     };
     let Some(file) = tree.get(path) else {
@@ -578,8 +671,69 @@ fn apply_snippet_checks(
         }
     }
     apply_reference_check(report, language, code, tree, path, mode);
+    if mode == SnippetMode::File {
+        apply_file_checks(report, language, code, tree, path);
+    }
     let verdict = snippet_verdict(&report.issues, &report.checks);
     report.verdict = Some(verdict);
+}
+
+fn apply_file_checks(
+    report: &mut SyntaxReport,
+    language: &str,
+    code: &str,
+    tree: Option<&Tree>,
+    path: Option<&str>,
+) {
+    let (Some(tree), Some(path)) = (tree, path) else {
+        let reason = "file mode requires a workspace and path".to_owned();
+        report.checks.push(SnippetCheck {
+            id: "symbol_diff".to_owned(),
+            status: "not_computed".to_owned(),
+            reason: Some(reason.clone()),
+        });
+        report.checks.push(SnippetCheck {
+            id: "breaking_call_sites".to_owned(),
+            status: "not_computed".to_owned(),
+            reason: Some(reason),
+        });
+        return;
+    };
+    if report.status != "valid" {
+        let reason = format!(
+            "snippet status {} was not valid; file comparison was not computed",
+            report.status
+        );
+        report.checks.push(SnippetCheck {
+            id: "symbol_diff".to_owned(),
+            status: "not_computed".to_owned(),
+            reason: Some(reason.clone()),
+        });
+        report.checks.push(SnippetCheck {
+            id: "breaking_call_sites".to_owned(),
+            status: "not_computed".to_owned(),
+            reason: Some(reason),
+        });
+        return;
+    }
+    let outcome = super::snippet_file::check_file_mode(language, code, tree, path);
+    report.symbol_diff = Some(outcome.symbol_diff);
+    report.test_execution = Some(outcome.test_execution);
+    report.issues.extend(outcome.issues);
+    if outcome.truncated {
+        report.truncated = true;
+        report.issues_truncated = true;
+    }
+    report.checks.push(SnippetCheck {
+        id: "symbol_diff".to_owned(),
+        status: outcome.symbol_diff_status,
+        reason: outcome.symbol_diff_reason,
+    });
+    report.checks.push(SnippetCheck {
+        id: "breaking_call_sites".to_owned(),
+        status: outcome.breaking_status,
+        reason: outcome.breaking_reason,
+    });
 }
 
 fn apply_reference_check(
@@ -690,6 +844,8 @@ fn validate_snippet_syntax(language: &str, code: &str) -> SyntaxReport {
         verdict: None,
         checks: Vec::new(),
         execution: None,
+        symbol_diff: None,
+        test_execution: None,
         digest: String::new(),
     };
     if code.len() > MAX_SNIPPET_BYTES {
@@ -1502,6 +1658,9 @@ fn parse_issues(
                     module: None,
                     suggestion: None,
                     suggestions: Vec::new(),
+                    symbol: None,
+                    reason: None,
+                    confidence: None,
                 });
             } else {
                 truncated = true;
@@ -1535,6 +1694,9 @@ fn parse_issues(
             module: None,
             suggestion: None,
             suggestions: Vec::new(),
+            symbol: None,
+            reason: None,
+            confidence: None,
         });
         truncated = false;
     }

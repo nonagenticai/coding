@@ -395,6 +395,10 @@ pub async fn validation_syntax(
 
 /// Validate one code snippet, optionally in the context of a workspace file path.
 ///
+/// With `mode: "file"` the snippet is compared read-only against the workspace file at `path`
+/// (symbol diff and breaking call sites); nothing is applied and tests of the proposed edit are
+/// run through a `JobKind::Evaluate` job (`evaluate.changes`, `evaluate.kind: "test"`).
+///
 /// # Errors
 ///
 /// `400` for a malformed body, an invalid or missing `path`, `mode: "file"` without `path` or

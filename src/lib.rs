@@ -13,6 +13,7 @@ pub mod config;
 pub mod contracts;
 pub mod db;
 pub mod deliver;
+pub mod dev_container;
 pub mod dev_env;
 pub mod domain;
 pub mod error;
@@ -126,6 +127,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .merge(routes::annotations::router())
         .merge(routes::webhooks::router())
         .merge(routes::dev_envs::router())
+        .merge(routes::dev_containers::router())
         .merge(routes::packages::router())
         .merge(routes::github_config::router())
 }

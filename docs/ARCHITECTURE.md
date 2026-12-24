@@ -738,7 +738,15 @@ the JSON body):
   `semantic: not_computed`; `/code` reports `syntax`, `imports` and `lint` each tri-state;
   Python snippets classify imports (`repo`/`stdlib`/`installed`/`declared_not_installed`/
   `unresolved`/`unverifiable`/`not_checked`) and imported-symbol bindings statically when a
-  workspace tree is supplied, and never execute code (execution is Pod-only).
+  workspace tree is supplied, and never execute code (execution is Pod-only). A scope-aware
+  Python reference resolver reports `unresolved_reference` issues with bounded nearest-name
+  suggestions (`warning` in snippet mode, `error` in file mode; other languages report
+  `not_computed` with `no reference resolver for <language>`). `mode: "file"` compares the
+  snippet with the current file read-only: added/removed/changed symbols by parsed
+  parameter/return tokens (not the 200-byte truncated signature), and `breaking_call_site`
+  issues from graph `Calls` edges matched through imports (dynamic access is `unverified`);
+  running tests of the proposed edit is not part of validation and goes through a
+  `JobKind::Evaluate` job (`evaluate.changes`, `evaluate.kind: "test"`).
 - **security / dependencies**: `POST /api/security/patterns`, `/validate`, `/sandbox-config`,
   `/scan`, `/scan/quick`, `/scan/async`, `/scan/results`, `/scan/stored`, `/report`;
   `POST /api/dependencies/inventory`, `/outdated`, `/vulnerable`, `/report`.

@@ -1500,6 +1500,216 @@ fn truncate_line(line: &str, limit: usize) -> String {
     format!("{}…", &line[..cut])
 }
 
+/// Parsed parameter and return tokens of a Python function or class signature line.
+///
+/// Compared by the snippet file-mode symbol diff so signature changes past the 200-byte
+/// `Symbol.signature` truncation are still detected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureTokens {
+    /// Definition name.
+    pub name: String,
+    /// Normalized parameter (or class base) tokens, in source order.
+    pub parameters: Vec<String>,
+    /// Normalized return annotation, when the signature line carries one.
+    pub returns: Option<String>,
+}
+
+/// Extract parameter and return tokens from the full first line of a Python `def` or `class`
+/// definition; `None` when the line is not a comparable single-line signature.
+#[must_use]
+pub fn signature_tokens(first_line: &str) -> Option<SignatureTokens> {
+    let line = strip_python_comment(first_line).trim();
+    if let Some(rest) = line.strip_prefix("class ") {
+        return class_signature_tokens(rest);
+    }
+    let rest = line
+        .strip_prefix("async def ")
+        .or_else(|| line.strip_prefix("def "))?;
+    function_signature_tokens(rest)
+}
+
+fn class_signature_tokens(rest: &str) -> Option<SignatureTokens> {
+    let Some(open) = rest.find('(') else {
+        let name = valid_identifier(rest.trim_end_matches(':').trim())?;
+        return Some(SignatureTokens {
+            name,
+            parameters: Vec::new(),
+            returns: None,
+        });
+    };
+    let close = find_matching_paren(rest, open)?;
+    let after = rest[close + 1..].trim();
+    if !after.starts_with(':') {
+        return None;
+    }
+    let name = valid_identifier(rest[..open].trim())?;
+    Some(SignatureTokens {
+        name,
+        parameters: split_signature_tokens(&rest[open + 1..close]),
+        returns: None,
+    })
+}
+
+fn function_signature_tokens(rest: &str) -> Option<SignatureTokens> {
+    let open = rest.find('(')?;
+    let close = find_matching_paren(rest, open)?;
+    let name = valid_identifier(rest[..open].trim())?;
+    let parameters = split_signature_tokens(&rest[open + 1..close]);
+    let after = rest[close + 1..].trim();
+    let returns = match after.strip_prefix("->") {
+        Some(annotation) => {
+            let token = annotation.trim().trim_end_matches(':').trim();
+            if token.is_empty() {
+                None
+            } else {
+                Some(normalize_signature_token(token))
+            }
+        }
+        None => {
+            if !after.starts_with(':') {
+                return None;
+            }
+            None
+        }
+    };
+    Some(SignatureTokens {
+        name,
+        parameters,
+        returns,
+    })
+}
+
+fn valid_identifier(name: &str) -> Option<String> {
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        Some(name.to_owned())
+    } else {
+        None
+    }
+}
+
+fn strip_python_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch == '#' {
+            return &line[..index];
+        }
+    }
+    line
+}
+
+fn find_matching_paren(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if index < open {
+            continue;
+        }
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth = depth.saturating_add(1),
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_signature_tokens(inside: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut depth = 0u32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (index, ch) in inside.char_indices() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' | '[' | '{' => depth = depth.saturating_add(1),
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                push_signature_token(&inside[start..index], &mut tokens);
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    push_signature_token(&inside[start..], &mut tokens);
+    tokens
+}
+
+fn push_signature_token(raw: &str, tokens: &mut Vec<String>) {
+    let token = normalize_signature_token(raw);
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+}
+
+fn normalize_signature_token(raw: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in raw.trim().chars() {
+        if let Some(active) = quote {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            out.push(ch);
+        } else if !ch.is_whitespace() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

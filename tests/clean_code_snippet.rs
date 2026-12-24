@@ -753,3 +753,367 @@ async fn snippet_non_python_reference_check_not_computed() {
     );
     db.finish().await;
 }
+
+const LONG_BOOKING_SIGNATURE: &str = "def reserve_booking(client_id, slot_id, booking_reference_identifier, customer_identifier, service_code, location_identifier, start_timestamp, end_timestamp, departure_booking_reference, additional_booking_requirement_note):\n    return client_id\n";
+
+/// @verify=CC-U3-01
+#[tokio::test]
+async fn snippet_file_symbol_diff_reports_signature_change() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_workspace_with(
+        &state,
+        &[
+            ("app/__init__.py", ""),
+            ("app/domain/__init__.py", ""),
+            (
+                "app/domain/booking.py",
+                "def reserve_booking(client_id, slot_id):\n    return client_id\n\n\ndef fmt():\n    return \"ok\"\n",
+            ),
+        ],
+    )
+    .await;
+
+    let code = "def reserve_booking(client_id, slot_id, note):\n    return client_id\n";
+    let resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "app/domain/booking.py",
+            "mode": "file",
+            "language": "python",
+            "code": code,
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let changed = body["symbol_diff"]["changed"]
+        .as_array()
+        .expect("changed array");
+    let changed_entry = changed
+        .iter()
+        .find(|entry| entry["name"] == "reserve_booking")
+        .unwrap_or_else(|| panic!("reserve_booking not changed: {body}"));
+    assert_eq!(changed_entry["signature_changed"], true, "{changed_entry}");
+    assert_eq!(
+        changed_entry["signature_status"], "changed",
+        "{changed_entry}"
+    );
+    let removed = body["symbol_diff"]["removed"]
+        .as_array()
+        .expect("removed array");
+    let removed_names: Vec<&str> = removed
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("symbol name"))
+        .collect();
+    assert!(removed_names.contains(&"fmt"), "{removed_names:?}");
+    assert_eq!(body["symbol_diff"]["added"], json!([]), "{body}");
+    db.finish().await;
+}
+
+/// @verify=CC-U3-02
+#[tokio::test]
+async fn snippet_file_lists_breaking_call_sites() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_workspace_with(
+        &state,
+        &[
+            ("app/__init__.py", ""),
+            ("app/domain/__init__.py", ""),
+            (
+                "app/domain/booking.py",
+                "def reserve_booking(client_id, slot_id):\n    return client_id\n\n\ndef fmt():\n    return \"ok\"\n",
+            ),
+            (
+                "app/domain/service.py",
+                "from app.domain.booking import fmt\n\ndef render():\n    return fmt()\n",
+            ),
+        ],
+    )
+    .await;
+
+    let code = "def reserve_booking(client_id, slot_id):\n    return client_id\n";
+    let resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "app/domain/booking.py",
+            "mode": "file",
+            "language": "python",
+            "code": code,
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let issues = body["issues"].as_array().expect("issues array");
+    let site = issues
+        .iter()
+        .find(|issue| issue["rule"] == "breaking_call_site")
+        .unwrap_or_else(|| panic!("missing breaking_call_site issue: {body}"));
+    assert_eq!(site["path"], "app/domain/service.py", "{site}");
+    assert_eq!(site["line"], 4, "{site}");
+    assert_eq!(site["symbol"], "fmt", "{site}");
+    assert_eq!(site["reason"], "removed", "{site}");
+    assert_eq!(site["confidence"], "resolved", "{site}");
+    assert_eq!(body["verdict"], "issues", "{body}");
+    db.finish().await;
+}
+
+/// @verify=CC-U3-03
+#[tokio::test]
+async fn snippet_file_is_read_only_and_points_to_evaluate() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let original = "def reserve_booking(client_id, slot_id):\n    return client_id\n";
+    let id = create_workspace_with(
+        &state,
+        &[
+            ("app/__init__.py", ""),
+            ("app/domain/__init__.py", ""),
+            ("app/domain/booking.py", original),
+        ],
+    )
+    .await;
+
+    let before_status = post_json(&state, "/api/workspaces/status", json!({"id": id})).await;
+    let before_status_code = before_status.status();
+    let before_meta = body_json(before_status).await;
+    assert_eq!(before_status_code, StatusCode::OK, "{before_meta}");
+    let before_revision = before_meta["revision"].clone();
+    let before_diff = post_json(&state, "/api/workspaces/diff", json!({"id": id})).await;
+    let before_diff_code = before_diff.status();
+    let before_diff_body = body_json(before_diff).await;
+    assert_eq!(before_diff_code, StatusCode::OK, "{before_diff_body}");
+
+    let resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "app/domain/booking.py",
+            "mode": "file",
+            "language": "python",
+            "code": original,
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let hint = &body["test_execution"];
+    assert_eq!(hint["job_kind"], "evaluate", "{hint}");
+    assert_eq!(hint["kind"], "test", "{hint}");
+    assert_eq!(hint["changes"], "evaluate.changes", "{hint}");
+    let note = hint["note"].as_str().expect("note");
+    assert!(
+        note.contains("evaluate") && note.contains("changes") && note.contains("test"),
+        "{note}"
+    );
+
+    let after_status = post_json(&state, "/api/workspaces/status", json!({"id": id})).await;
+    let after_status_code = after_status.status();
+    let after_meta = body_json(after_status).await;
+    assert_eq!(after_status_code, StatusCode::OK, "{after_meta}");
+    assert_eq!(after_meta["revision"], before_revision, "{after_meta}");
+    let after_diff = post_json(&state, "/api/workspaces/diff", json!({"id": id})).await;
+    let after_diff_code = after_diff.status();
+    let after_diff_body = body_json(after_diff).await;
+    assert_eq!(after_diff_code, StatusCode::OK, "{after_diff_body}");
+    assert_eq!(after_diff_body, before_diff_body);
+    db.finish().await;
+}
+
+/// @verify=CC-U3-04
+#[tokio::test]
+async fn snippet_file_unchanged_has_no_breaking_sites() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let original = "def reserve_booking(client_id, slot_id):\n    return client_id\n\n\ndef fmt():\n    return \"ok\"\n";
+    let id = create_workspace_with(
+        &state,
+        &[
+            ("app/__init__.py", ""),
+            ("app/domain/__init__.py", ""),
+            ("app/domain/booking.py", original),
+        ],
+    )
+    .await;
+
+    let resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "app/domain/booking.py",
+            "mode": "file",
+            "language": "python",
+            "code": original,
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let diff = &body["symbol_diff"];
+    assert_eq!(diff["added"], json!([]), "{diff}");
+    assert_eq!(diff["removed"], json!([]), "{diff}");
+    assert_eq!(diff["changed"], json!([]), "{diff}");
+    assert_eq!(diff["unchanged"], 2, "{diff}");
+    let breaking: Vec<&Value> = body["issues"]
+        .as_array()
+        .expect("issues array")
+        .iter()
+        .filter(|issue| issue["rule"] == "breaking_call_site")
+        .collect();
+    assert!(breaking.is_empty(), "{breaking:?}");
+    db.finish().await;
+}
+
+/// @verify=CC-U3-05
+#[tokio::test]
+async fn snippet_file_dynamic_caller_is_unverified() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_workspace_with(
+        &state,
+        &[
+            ("app/__init__.py", ""),
+            ("app/domain/__init__.py", ""),
+            (
+                "app/domain/booking.py",
+                "def reserve_booking(client_id, slot_id):\n    return client_id\n\n\ndef fmt():\n    return \"ok\"\n",
+            ),
+            (
+                "app/domain/service.py",
+                "import app.domain.booking as booking\n\n\ndef resolve():\n    return getattr(booking, \"fmt\")()\n",
+            ),
+        ],
+    )
+    .await;
+
+    let code = "def reserve_booking(client_id, slot_id):\n    return client_id\n";
+    let resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "app/domain/booking.py",
+            "mode": "file",
+            "language": "python",
+            "code": code,
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let checks = body["checks"].as_array().expect("checks array");
+    let breaking = checks
+        .iter()
+        .find(|check| check["id"] == "breaking_call_sites")
+        .unwrap_or_else(|| panic!("missing breaking_call_sites check: {body}"));
+    assert_eq!(breaking["status"], "unverified", "{breaking}");
+    assert!(
+        breaking["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{breaking}"
+    );
+    assert_ne!(body["verdict"], "valid", "{body}");
+    db.finish().await;
+}
+
+/// @verify=CC-U3-06
+#[tokio::test]
+async fn snippet_file_compares_parameters_beyond_signature_truncation() {
+    let original_signature = LONG_BOOKING_SIGNATURE
+        .lines()
+        .next()
+        .expect("signature line");
+    assert!(original_signature.len() > coding::symbols::MAX_SIGNATURE_BYTES);
+    let changed_signature = original_signature.replace(
+        "additional_booking_requirement_note",
+        "additional_booking_requirement_notes",
+    );
+    assert!(
+        changed_signature.find("notes").expect("changed token") > 200,
+        "{changed_signature}"
+    );
+
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_workspace_with(
+        &state,
+        &[
+            ("app/__init__.py", ""),
+            ("app/domain/__init__.py", ""),
+            ("app/domain/booking.py", LONG_BOOKING_SIGNATURE),
+        ],
+    )
+    .await;
+
+    let identical = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "app/domain/booking.py",
+            "mode": "file",
+            "language": "python",
+            "code": LONG_BOOKING_SIGNATURE,
+        }),
+    )
+    .await;
+    let identical_status = identical.status();
+    let identical_body = body_json(identical).await;
+    assert_eq!(identical_status, StatusCode::OK, "{identical_body}");
+    assert_eq!(
+        identical_body["symbol_diff"]["changed"],
+        json!([]),
+        "{identical_body}"
+    );
+    assert_eq!(
+        identical_body["symbol_diff"]["unchanged"], 1,
+        "{identical_body}"
+    );
+
+    let differing_code = format!("{changed_signature}\n    return client_id\n");
+    let differing = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "app/domain/booking.py",
+            "mode": "file",
+            "language": "python",
+            "code": differing_code,
+        }),
+    )
+    .await;
+    let differing_status = differing.status();
+    let differing_body = body_json(differing).await;
+    assert_eq!(differing_status, StatusCode::OK, "{differing_body}");
+    let changed = differing_body["symbol_diff"]["changed"]
+        .as_array()
+        .expect("changed array");
+    let entry = changed
+        .iter()
+        .find(|entry| entry["name"] == "reserve_booking")
+        .unwrap_or_else(|| panic!("signature change not detected: {differing_body}"));
+    assert_eq!(entry["signature_changed"], true, "{entry}");
+    assert_eq!(entry["signature_status"], "changed", "{entry}");
+    assert!(
+        entry["after_signature"]
+            .as_str()
+            .is_some_and(|signature| signature.contains("additional_booking_requirement_notes")),
+        "{entry}"
+    );
+    db.finish().await;
+}

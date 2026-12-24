@@ -1444,6 +1444,55 @@ pub fn python_module_file(tree: &Tree, module: &str) -> Option<String> {
     }
 }
 
+/// Workspace files a single Python import check resolves to (module, submodule and
+/// `from . import` submodule candidates), bounded to concrete repo files.
+#[must_use]
+pub fn python_import_check_files(
+    tree: &Tree,
+    file_path: &str,
+    module: &str,
+    name: Option<&str>,
+) -> BTreeSet<String> {
+    let mut files = BTreeSet::new();
+    let only_dots = !module.is_empty() && module.chars().all(|ch| ch == '.');
+    let mut raws: Vec<String> = Vec::new();
+    if only_dots {
+        if let Some(name) = name {
+            raws.push(format!("{module}{name}"));
+        }
+        raws.push(module.to_owned());
+    } else {
+        raws.push(module.to_owned());
+        if let Some(name) = name {
+            raws.push(format!("{module}.{name}"));
+        }
+    }
+    for raw in raws {
+        if let Some(resolved) = resolve_python_module_name(Some(file_path), &raw)
+            && let Some(file) = python_module_file(tree, &resolved)
+        {
+            files.insert(file);
+        }
+    }
+    files
+}
+
+/// Workspace files the import statements of one Python source file resolve to.
+#[must_use]
+pub fn python_import_files(tree: &Tree, file_path: &str, code: &str) -> BTreeSet<String> {
+    let mut files = BTreeSet::new();
+    let analysis = analyze_python_imports(code, Some(tree), Some(file_path));
+    for check in &analysis.imports {
+        files.extend(python_import_check_files(
+            tree,
+            file_path,
+            &check.module,
+            check.name.as_deref(),
+        ));
+    }
+    files
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

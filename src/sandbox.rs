@@ -26,6 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 
+use crate::dev_env::EnvVar;
 use crate::domain::{JobKind, Profile};
 
 /// `CODING_RUNS_NAMESPACE`: the namespace runner Pods are created in. Required.
@@ -1650,6 +1651,226 @@ pub fn resources_for(kind: JobKind) -> Value {
     json!({
         "requests": { "cpu": request_cpu, "memory": request_memory },
         "limits": { "cpu": limit_cpu, "memory": limit_memory },
+    })
+}
+
+/// The Pod label carrying the dev-environment id; a `409` reattach only accepts a Pod with this
+/// label value.
+pub const DEV_CONTAINER_LABEL: &str = "coding.io/dev-env";
+/// The role label used by the dev-container `NetworkPolicy` (egress only; no cluster reach).
+pub const DEV_CONTAINER_ROLE: &str = "dev-container";
+/// The bounded writable work volume mount inside a dev container.
+pub const DEV_CONTAINER_WORKSPACE_ROOT: &str = "/workspace";
+/// The scratch (`/tmp`) `emptyDir` cap inside a dev container.
+pub const DEV_CONTAINER_SCRATCH_SIZE_LIMIT: &str = "4Gi";
+/// Fixed keep-alive init for a dev container: starts rootless Docker/buildkit when the image
+/// carries them, then holds the container alive until the Pod is deleted.
+pub const DEV_CONTAINER_KEEPALIVE_SCRIPT: &str = "mkdir -p /tmp/run /tmp/.docker; if command -v dockerd-rootless.sh >/dev/null 2>&1; then dockerd-rootless.sh >/tmp/rootless-docker.log 2>&1 & fi; if command -v buildkitd-rootless >/dev/null 2>&1; then buildkitd-rootless >/tmp/buildkitd.log 2>&1 & fi; trap 'exit 0' TERM INT; while true; do sleep 3600 & wait $!; done";
+/// Deployment ceiling for a dev container's CPU (inside the `coding-runs` `LimitRange`).
+pub const DEV_CONTAINER_MAX_CPU: u32 = 6;
+/// Deployment ceiling for a dev container's memory in MiB (the `coding-runs` `LimitRange`).
+pub const DEV_CONTAINER_MAX_MEMORY_MI: u32 = 12_288;
+/// Deployment ceiling for a dev container's writable disk in GiB.
+pub const DEV_CONTAINER_MAX_DISK_GI: u32 = 100;
+/// Idle bound: a dev container with no activity for 24 hours is reaped.
+pub const DEV_CONTAINER_IDLE_SECONDS: i64 = 86_400;
+/// Maximum lifetime: a dev container is reaped after 7 days from start.
+pub const DEV_CONTAINER_MAX_LIFETIME_SECONDS: i64 = 604_800;
+
+/// Runtime settings a dev-container Pod inherits from the deployment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevContainerPodSettings {
+    /// Namespace the Pod is created in (`CODING_RUNS_NAMESPACE`).
+    pub namespace: String,
+    /// Kata `RuntimeClass` for the dev container.
+    pub runtime_class: String,
+    /// Image pull secret name (`None` only for a public image).
+    pub pull_secret: Option<String>,
+    /// Deployment egress proxy for plain HTTP package egress, when configured.
+    pub http_proxy: Option<String>,
+    /// Deployment egress proxy for HTTPS package egress, when configured.
+    pub https_proxy: Option<String>,
+    /// Hosts that bypass the deployment proxy, when configured.
+    pub no_proxy: Option<String>,
+}
+
+/// Everything one dev-container Pod manifest needs from the request and the resolved spec.
+#[derive(Clone, Debug)]
+pub struct DevContainerPodInput<'a> {
+    /// Dev-environment record id (also the Pod label value).
+    pub dev_env_id: &'a str,
+    /// Tenant owning the workspace.
+    pub tenant: &'a str,
+    /// Workspace the container is bound to.
+    pub workspace_id: &'a str,
+    /// Workspace revision the checkout is pinned to.
+    pub revision: i64,
+    /// Digest-pinned image from the resolved spec.
+    pub image: &'a str,
+    /// Workspace-relative working directory (`"."` means the root).
+    pub workdir: &'a str,
+    /// CPU request/limit from the resolved spec.
+    pub cpu: u32,
+    /// Memory request/limit in MiB from the resolved spec.
+    pub memory_mi: u32,
+    /// Writable workspace volume cap in GiB from the resolved spec.
+    pub disk_gi: u32,
+    /// Non-secret environment entries from the resolved spec.
+    pub env: &'a [EnvVar],
+    /// Unix-seconds creation time.
+    pub created_at: u64,
+    /// Unix-seconds hard lifetime deadline (`created_at + 7 days`).
+    pub max_expires_at: i64,
+}
+
+/// Deterministic Pod name for one dev environment (`coding-dev-<id>`), at most 63 characters.
+#[must_use]
+pub fn dev_container_pod_name(dev_env_id: &str) -> String {
+    let mut slug = String::with_capacity(dev_env_id.len());
+    for character in dev_env_id.chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+        } else {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let name = if slug.is_empty() {
+        format!("coding-dev-{:08x}", fnv1a(dev_env_id.as_bytes()))
+    } else {
+        format!("coding-dev-{slug}")
+    };
+    if name.len() <= 63 {
+        return name;
+    }
+    let hash = fnv1a(name.as_bytes()) & 0xffff_ffff;
+    let head: String = name.chars().take(48).collect();
+    format!("{}-{hash:08x}", head.trim_end_matches('-'))
+}
+
+/// Resource requests/limits for a dev container from the resolved spec, inside the ceilings.
+#[must_use]
+pub fn dev_container_resources(cpu: u32, memory_mi: u32) -> Value {
+    let cpu = cpu.to_string();
+    let memory = format!("{memory_mi}Mi");
+    json!({
+        "requests": { "cpu": cpu, "memory": memory },
+        "limits": { "cpu": cpu, "memory": memory },
+    })
+}
+
+/// The Pod manifest for one workspace-bound dev container.
+///
+/// The Pod is Restricted-PSS and kata-isolated: non-root, read-only root filesystem, no
+/// privilege escalation, all capabilities dropped, no service-account token, no host mounts and
+/// only two bounded `emptyDir` volumes (`/workspace` and `/tmp`). No credential of any kind is
+/// placed in the Pod: the environment holds fixed non-secret values, the resolved spec's
+/// validated non-secret entries and the deployment proxy when one is configured.
+#[must_use]
+pub fn dev_container_pod_manifest(
+    settings: &DevContainerPodSettings,
+    input: &DevContainerPodInput<'_>,
+) -> Value {
+    let name = dev_container_pod_name(input.dev_env_id);
+    let mut env = vec![
+        json!({ "name": "HOME", "value": "/tmp" }),
+        json!({ "name": "XDG_RUNTIME_DIR", "value": "/tmp/run" }),
+        json!({ "name": "DOCKER_CONFIG", "value": "/tmp/.docker" }),
+        json!({ "name": "DOCKER_HOST", "value": "unix:///tmp/run/docker.sock" }),
+        json!({ "name": "CODING_ROOTLESS_DOCKER", "value": "1" }),
+        json!({ "name": "CODING_DEV_ENV_ID", "value": input.dev_env_id }),
+        json!({ "name": "CODING_WORKSPACE_ROOT", "value": DEV_CONTAINER_WORKSPACE_ROOT }),
+    ];
+    for entry in input.env {
+        env.push(json!({ "name": entry.name, "value": entry.value }));
+    }
+    if let Some(proxy) = settings.http_proxy.as_deref() {
+        env.push(json!({ "name": "HTTP_PROXY", "value": proxy }));
+        env.push(json!({ "name": "http_proxy", "value": proxy }));
+    }
+    if let Some(proxy) = settings.https_proxy.as_deref() {
+        env.push(json!({ "name": "HTTPS_PROXY", "value": proxy }));
+        env.push(json!({ "name": "https_proxy", "value": proxy }));
+    }
+    if let Some(no_proxy) = settings.no_proxy.as_deref() {
+        env.push(json!({ "name": "NO_PROXY", "value": no_proxy }));
+        env.push(json!({ "name": "no_proxy", "value": no_proxy }));
+    }
+    let trimmed = input.workdir.trim();
+    let working_dir = if trimmed.is_empty() || trimmed == "." {
+        DEV_CONTAINER_WORKSPACE_ROOT.to_owned()
+    } else {
+        format!("{DEV_CONTAINER_WORKSPACE_ROOT}/{trimmed}")
+    };
+    let reap_at = u64::try_from(input.max_expires_at).unwrap_or(input.created_at);
+    json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": name,
+            "namespace": settings.namespace,
+            "labels": {
+                (DEV_CONTAINER_LABEL): input.dev_env_id,
+                "coding.io/role": DEV_CONTAINER_ROLE,
+            },
+            "annotations": {
+                (CREATED_AT_ANNOTATION): input.created_at.to_string(),
+                (REAP_AT_ANNOTATION): reap_at.to_string(),
+                "coding.io/tenant": input.tenant,
+                "coding.io/workspace": input.workspace_id,
+                "coding.io/revision": input.revision.to_string(),
+                "coding.io/kind": DEV_CONTAINER_ROLE,
+                "coding.io/rootless-docker": "true",
+                "coding.io/idle-timeout-seconds": DEV_CONTAINER_IDLE_SECONDS.to_string(),
+                "coding.io/max-lifetime-seconds": DEV_CONTAINER_MAX_LIFETIME_SECONDS.to_string(),
+            },
+        },
+        "spec": {
+            "runtimeClassName": settings.runtime_class,
+            "restartPolicy": "Never",
+            "terminationGracePeriodSeconds": 10,
+            "automountServiceAccountToken": false,
+            "enableServiceLinks": false,
+            "imagePullSecrets": pull_secrets_json(settings.pull_secret.as_deref()),
+            "securityContext": {
+                "runAsNonRoot": true,
+                "runAsUser": RUN_AS_ID,
+                "runAsGroup": RUN_AS_ID,
+                "fsGroup": RUN_AS_ID,
+                "seccompProfile": { "type": "RuntimeDefault" },
+            },
+            "containers": [{
+                "name": "dev",
+                "image": input.image,
+                "command": ["/bin/sh", "-c", DEV_CONTAINER_KEEPALIVE_SCRIPT],
+                "workingDir": working_dir,
+                "env": env,
+                "resources": dev_container_resources(input.cpu, input.memory_mi),
+                "securityContext": {
+                    "runAsNonRoot": true,
+                    "runAsUser": RUN_AS_ID,
+                    "runAsGroup": RUN_AS_ID,
+                    "allowPrivilegeEscalation": false,
+                    "readOnlyRootFilesystem": true,
+                    "capabilities": { "drop": ["ALL"] },
+                    "seccompProfile": { "type": "RuntimeDefault" },
+                },
+                "volumeMounts": [
+                    { "name": "workspace", "mountPath": DEV_CONTAINER_WORKSPACE_ROOT },
+                    { "name": "scratch", "mountPath": "/tmp" },
+                ],
+            }],
+            "volumes": [
+                {
+                    "name": "workspace",
+                    "emptyDir": { "sizeLimit": format!("{}Gi", input.disk_gi) },
+                },
+                {
+                    "name": "scratch",
+                    "emptyDir": { "sizeLimit": DEV_CONTAINER_SCRATCH_SIZE_LIMIT },
+                },
+            ],
+        },
     })
 }
 
