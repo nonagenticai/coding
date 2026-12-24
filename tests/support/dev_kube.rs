@@ -282,7 +282,7 @@ async fn dispatch(
     request: &ParsedRequest,
 ) -> io::Result<bool> {
     let path = request.path().to_owned();
-    if request.method == "POST" && path.ends_with("/exec") {
+    if (request.method == "GET" || request.method == "POST") && path.ends_with("/exec") {
         return exec(stream, state, request, &path).await;
     }
     let response = if request.method == "POST" && path.ends_with("/pods") {
@@ -564,12 +564,17 @@ async fn exec(
             if opcode == 0x8 {
                 break;
             }
-            if matches!(opcode, 0x0 | 0x2) && payload.first() == Some(&0) {
-                let data = &payload[1..];
-                if data.is_empty() {
-                    break;
+            if matches!(opcode, 0x0 | 0x2)
+                && let Some((&channel, data)) = payload.split_first()
+            {
+                match (channel, data) {
+                    // v5 stream-close for stdin: the client half-closes the stream after the tar.
+                    (255, [0]) => break,
+                    // Empty stdin data frame: no-op, not EOF.
+                    (0, []) => {}
+                    (0, bytes) => stdin.extend_from_slice(bytes),
+                    _ => {}
                 }
-                stdin.extend_from_slice(data);
             }
         }
         if !stdin.is_empty() {
