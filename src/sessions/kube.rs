@@ -646,17 +646,21 @@ impl SessionKube {
             self.config.namespace
         );
         let key = workspace_key();
+        // WebSocket exec is a GET with an Upgrade handshake (client-go's
+        // `NewWebSocketExecutor(config, "GET", url)` does the same). Measured 2026-12-24 on k3s
+        // v1.37.4: a POST carrying the WebSocket upgrade headers is answered 405 `bad method`,
+        // while GET reaches the connect handler and is authorised by the `get` verb on
+        // `pods/exec`.
         let request = self
             .client
-            .post(self.url(&path))
+            .get(self.url(&path))
             .bearer_auth(&self.config.token)
             .header("connection", "upgrade")
             .header("upgrade", "websocket")
             .header("sec-websocket-version", "13")
             .header("sec-websocket-key", key)
             .header("sec-websocket-protocol", WS_SUBPROTOCOL)
-            .version(reqwest::Version::HTTP_11)
-            .body(Vec::new());
+            .version(reqwest::Version::HTTP_11);
         let response = match tokio::time::timeout_at(deadline, request.send()).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => return Err(SessionKubeError::Transport(error.to_string())),
