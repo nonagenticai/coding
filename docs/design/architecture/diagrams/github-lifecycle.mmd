@@ -1,0 +1,26 @@
+%% coding development tool surface (Part II) — docs/plans/clean-code/ARCHITECTURE.md §8.4
+%% The issue/PR lifecycle a session runs through the gateway without gh. Coding exposes
+%% GitHub operations only; humans, repo rules and GitHub decide merge and approval.
+flowchart TD
+  I["Issue - create/read/update/comment/close"]:::v1
+  B["Branch claim - branches_claim marker"]:::v1
+  W["Workspace edit and dev container gates"]:::v2
+  P["Push and PR create/update - DoD and summary"]:::v1
+  CK["CI checks - dispatch, read logs, bounded wait"]:::v1
+  RV["Reviews - threads, replies, resolve, reviewer request"]:::v1
+  M["Merge controls - auto-merge arm, queue enqueue/dequeue, update branch"]:::v1
+  CL["Closure - close/reopen PR and issue, release/tag"]:::v1
+  H["Human decision in GitHub - review, labels, merge"]:::ext
+  I --> B
+  B --> W
+  W --> P
+  P --> CK
+  CK -->|red| W
+  CK -->|green| RV
+  RV --> H
+  H --> M
+  M --> CL
+  style H fill:#f4f1f8,stroke:#b9acce,color:#1f2a24
+  classDef v1 fill:#eef3ef,stroke:#8aa596,color:#1f2a24
+  classDef v2 fill:#ffffff,stroke:#8aa596,stroke-dasharray:5 3,color:#1f2a24
+  classDef ext fill:#f4f1f8,stroke:#b9acce,color:#1f2a24

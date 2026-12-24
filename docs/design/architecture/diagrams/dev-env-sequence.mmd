@@ -1,0 +1,33 @@
+%% coding development tool surface (Part II) — docs/plans/clean-code/ARCHITECTURE.md §8.1-§8.5
+%% One work loop through coding alone: resolve spec, open container, work, sync, push, PR,
+%% CI verdict, review, merge control, close. CI remains the verdict; fast gates are advisory.
+sequenceDiagram
+  autonumber
+  participant S as Claude session or conveyor
+  participant C as coding
+  participant D as Workspace dev container
+  participant G as GitHub
+  participant CI as GitHub Actions CI
+
+  S->>C: resolve dev environment (repo manifest or caller spec or detection)
+  C->>C: validate spec, pin image digest, record provenance
+  S->>C: open dev environment for workspace revision
+  C->>D: create non-root Pod, materialise git checkout from mirror
+  D-->>C: ready (no credentials in Pod)
+  S->>C: exec repo command or fast gate
+  C->>D: run command with cwd, env, timeout
+  D-->>C: exit code, signal, bounded output
+  S->>C: sync changed files with expected_revision
+  C-->>S: changed files, workspace revision advanced
+  S->>C: commit with trailers, push branch, open PR
+  C->>G: commit/push/PR via tenant App token
+  S->>C: dispatch CI and bounded ci_wait
+  C->>CI: dispatch workflow
+  CI-->>C: check runs and logs
+  C-->>S: terminal verdict and failure summary
+  S->>C: read review threads, reply and resolve
+  C->>G: review thread ops
+  S->>C: arm auto-merge or enqueue merge queue
+  C->>G: merge control op
+  S->>C: close dev environment
+  C->>D: delete Pod

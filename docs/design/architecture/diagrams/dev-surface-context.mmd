@@ -1,0 +1,46 @@
+%% coding development tool surface (Part II) — docs/plans/clean-code/ARCHITECTURE.md §6, §8
+%% coding replaces bash + git + gh + the local toolchain for Claude Code sessions and conveyor.
+%% GitHub stays the workflow. No workflow objects, no credentials in the dev container.
+flowchart LR
+  subgraph CALLERS["Callers (licence token, tenant-scoped)"]
+    CCS["Claude Code session - owner-managed"]:::v1
+    CONV["conveyor - workforce management"]:::v1
+  end
+  subgraph COD["coding - deterministic tool backend"]
+    WS["Workspace - read/edit/search/sync/git"]:::v1
+    DE["Dev-env container - repo toolchain, shell, services, rootless Docker"]:::v2
+    GW["GitHub gateway - issues, PRs, reviews, checks, merge controls"]:::v1
+    CI["CI bridge - dispatch, bounded wait, failure summary"]:::v1
+    JOB["Structured jobs - test/lint/build/analyze/scan"]:::v2
+    TEN["Tenant GitHub App - allowlists, server-side tokens"]:::v1
+  end
+  subgraph GH["GitHub - the workflow"]
+    ISSUE["Issues / branches / commits"]:::ext
+    PR["Pull requests / reviews / labels / rulesets"]:::ext
+    ACT["Actions CI - the verdict"]:::ext
+  end
+  subgraph RT["Runtime"]
+    POD["Workspace dev container Pod - non-root, no credentials, egress"]:::ext
+    MIRROR["Bounded repo mirror - base history"]:::ext
+    PG["PostgreSQL - workspaces, dev-env records, tenant App config"]:::ext
+  end
+  CCS --> WS
+  CONV --> WS
+  CCS --> DE
+  CONV --> DE
+  CCS --> GW
+  CONV --> GW
+  WS --> PG
+  DE --> POD
+  POD --> MIRROR
+  WS --> MIRROR
+  JOB --> POD
+  GW --> TEN
+  CI --> TEN
+  TEN --> ISSUE
+  TEN --> PR
+  CI --> ACT
+  DE -. no gh, no token .-> POD
+  classDef v1 fill:#eef3ef,stroke:#8aa596,color:#1f2a24
+  classDef v2 fill:#ffffff,stroke:#8aa596,stroke-dasharray:5 3,color:#1f2a24
+  classDef ext fill:#f4f1f8,stroke:#b9acce,color:#1f2a24
