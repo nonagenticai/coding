@@ -4085,12 +4085,16 @@ mod tests {
         assert!(full.len() > fixed.len());
 
         let workspace = definitions(&ToolFilter::parse(Some("workspace")).unwrap());
-        assert!(!workspace.is_empty());
+        let names: Vec<&str> = workspace
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
         assert!(
-            !workspace
-                .iter()
-                .any(|tool| tool["name"] == "workspace_open")
+            names.contains(&"coding_action_workspace_create"),
+            "{names:?}"
         );
+        assert!(!names.contains(&"workspace_open"), "{names:?}");
+        assert!(!names.contains(&"coding_action_job_test"), "{names:?}");
         let catalog = crate::action_catalog::catalog();
         for tool in &workspace {
             let name = tool["name"].as_str().unwrap();
