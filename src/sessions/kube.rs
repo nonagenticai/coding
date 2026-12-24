@@ -48,7 +48,14 @@ pub const SESSION_SCRATCH_SIZE_LIMIT: &str = "4Gi";
 /// Largest single WebSocket frame accepted from the API server.
 pub const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// How long the open path waits for a session Pod to reach `Running`.
-pub const SESSION_READY_TIMEOUT: Duration = Duration::from_secs(60);
+///
+/// Covers a cold pull of the runner image: the 1.8 GB image is rebuilt and its digest rolled on
+/// every coding `main` merge, and a first pull on a kata node took 3m23s on mf1 (measured
+/// 2026-12-24, k3s v1.37.4) — with the old 60 s bound `session.open` answered 502
+/// `session_pod_failed` (phase pending) and tore the Pod down mid-pull. Public callers through
+/// Cloudflare are still capped at ~100 s to first byte; tailnet/in-cluster callers (the m4
+/// Claude Code MCP config resolves api.nonagentic.ai to the tailnet) get the full wait.
+pub const SESSION_READY_TIMEOUT: Duration = Duration::from_secs(240);
 /// Poll interval while waiting for a session Pod to become running.
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Cap on an API error body kept in an error message.
@@ -646,17 +653,21 @@ impl SessionKube {
             self.config.namespace
         );
         let key = workspace_key();
+        // WebSocket exec is a GET with an Upgrade handshake (client-go's
+        // `NewWebSocketExecutor(config, "GET", url)` does the same). Measured 2026-12-24 on k3s
+        // v1.37.4: a POST carrying the WebSocket upgrade headers is answered 405 `bad method`,
+        // while GET reaches the connect handler and is authorised by the `get` verb on
+        // `pods/exec`.
         let request = self
             .client
-            .post(self.url(&path))
+            .get(self.url(&path))
             .bearer_auth(&self.config.token)
             .header("connection", "upgrade")
             .header("upgrade", "websocket")
             .header("sec-websocket-version", "13")
             .header("sec-websocket-key", key)
             .header("sec-websocket-protocol", WS_SUBPROTOCOL)
-            .version(reqwest::Version::HTTP_11)
-            .body(Vec::new());
+            .version(reqwest::Version::HTTP_11);
         let response = match tokio::time::timeout_at(deadline, request.send()).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => return Err(SessionKubeError::Transport(error.to_string())),

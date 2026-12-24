@@ -550,7 +550,8 @@ fn dispatch(
         && segments[3] == state.namespace
         && segments[4] == "pods"
         && segments[6] == "exec";
-    if is_exec && method == "POST" {
+    // The connect subresource accepts GET and POST; the API's WebSocket handshake is a GET.
+    if is_exec && (method == "GET" || method == "POST") {
         return exec_pod(state, query, headers);
     }
     Action::Http(json_response(
@@ -1067,6 +1068,8 @@ async fn open_materializes_over_websocket_exec_and_close_verifies_deletion() {
     let execs = mock.exec_requests();
     assert_eq!(execs.len(), 1, "workspace materialisation used exec");
     let materialize = &execs[0];
+    // A POST carrying the upgrade headers is 405 `bad method` on k3s; the handshake is a GET.
+    assert_eq!(materialize.method, "GET");
     assert_eq!(
         materialize.path(),
         format!("/api/v1/namespaces/coding-runs/pods/{pod_name}/exec")
