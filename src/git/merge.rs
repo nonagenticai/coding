@@ -357,7 +357,7 @@ mod tests {
         let ours = tree(&[("a.txt", "one\n"), ("ours.txt", "o\n")]);
         let theirs = tree(&[("a.txt", "one\n"), ("theirs.txt", "t\n")]);
         let outcome = merge_trees(&base, &ours, &theirs, "main").expect("merge");
-        assert!(outcome.conflicts.is_empty());
+        assert_eq!(outcome.conflicts.len(), 0);
         assert!(outcome.tree.contains_key("ours.txt"));
         assert!(outcome.tree.contains_key("theirs.txt"));
     }
