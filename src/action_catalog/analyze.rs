@@ -471,6 +471,7 @@ fn coverage_lines_field(
     Ok(Some(counts))
 }
 
+#[allow(clippy::too_many_lines)] // reason: one closed field list mirrors TestsOptions.
 fn tests_fields() -> Vec<FieldDescriptor> {
     vec![
         FieldDescriptor::choice(

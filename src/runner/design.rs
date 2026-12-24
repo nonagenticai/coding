@@ -114,6 +114,7 @@ fn clamp_evidence(text: &str) -> String {
     text.chars().take(MAX_EVIDENCE_CHARS).collect()
 }
 
+#[allow(clippy::too_many_arguments)] // reason: one constructor for the shared finding record.
 fn finding(
     rule: &str,
     severity: &str,
@@ -142,7 +143,7 @@ fn finding(
 /// # Errors
 ///
 /// A message when the request's analyze scope globs fail to compile.
-#[allow(clippy::too_many_lines)] // reason: one linear read, rule pass, graph pass and report assembly.
+#[allow(clippy::too_many_lines, clippy::similar_names)] // reason: one linear read, rule pass, graph pass and report assembly.
 pub(crate) fn analyze(
     dir: &Path,
     scope: &AnalyzeScope,
@@ -249,7 +250,7 @@ pub(crate) fn analyze(
         let lines: Vec<&str> = text.lines().collect();
         // Per-file syntax rules.
         if options.rule_enabled(DesignRule::WildcardImport) {
-            for (index, raw_line) in lines.iter().enumerate() {
+            for (index, raw_line) in lines.iter().copied().enumerate() {
                 if is_wildcard_import(lang, raw_line) {
                     let line_no = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
                     metrics.wildcard_imports = metrics.wildcard_imports.saturating_add(1);
@@ -893,7 +894,7 @@ fn scan_typing_hygiene(
     findings: &mut Vec<FamilyFinding>,
     metrics: &mut DesignMetrics,
 ) {
-    for (index, raw) in lines.iter().enumerate() {
+    for (index, raw) in lines.iter().copied().enumerate() {
         let code = strip_line_comment(lang, raw);
         let trimmed = code.trim();
         if trimmed.is_empty() {
@@ -942,7 +943,7 @@ fn scan_suppressions(
     counts: &mut BTreeMap<(String, String), u64>,
     by_rule: &mut BTreeMap<String, u64>,
 ) {
-    for (index, raw) in lines.iter().enumerate() {
+    for (index, raw) in lines.iter().copied().enumerate() {
         let line_no = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
         let lower = raw.to_ascii_lowercase();
         let trimmed = raw.trim_start();
@@ -1119,7 +1120,7 @@ fn nesting_depth(lines: &[&str], symbol: &Symbol, lang: DesignLang) -> u32 {
     if lang.is_python() {
         let header_indent = leading_spaces(lines[start]);
         let mut levels: BTreeSet<usize> = BTreeSet::new();
-        for text_line in &lines[start + 1..end] {
+        for text_line in lines[start + 1..end].iter().copied() {
             let trimmed = text_line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
@@ -1134,7 +1135,7 @@ fn nesting_depth(lines: &[&str], symbol: &Symbol, lang: DesignLang) -> u32 {
     } else {
         let mut depth = 0i32;
         let mut max_depth = 0i32;
-        for text_line in &lines[start..end] {
+        for text_line in lines[start..end].iter().copied() {
             let code = strip_line_comment(lang, text_line);
             for ch in code.chars() {
                 match ch {

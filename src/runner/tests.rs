@@ -112,6 +112,7 @@ fn clamp_evidence(text: &str) -> String {
     text.chars().take(MAX_EVIDENCE_CHARS).collect()
 }
 
+#[allow(clippy::too_many_arguments)] // reason: one constructor for the shared finding record.
 fn finding(
     rule: &str,
     severity: &str,
@@ -317,7 +318,7 @@ fn paths_match(file_path: &str, changed_path: &str) -> bool {
         || changed.ends_with(&format!("/{file}"))
 }
 
-#[allow(clippy::too_many_lines)] // reason: one ordered evaluation over coverage, patch, delta and quality checks.
+#[allow(clippy::too_many_lines, clippy::similar_names)] // reason: one ordered evaluation over coverage, patch, delta and quality checks.
 fn evaluate_patch_coverage(
     options: &TestsOptions,
     eval: &CoverageEval,
@@ -444,8 +445,8 @@ fn evaluate_delta(
         CoverageEval::Absent => return TestsCoverageDelta::not_computed("base_coverage is empty"),
     };
     let base_observed = coverage_metrics(&base);
-    let delta = |current: Option<u32>, base: Option<u32>| match (current, base) {
-        (Some(current), Some(base)) => Some(i64::from(current) - i64::from(base)),
+    let delta = |cur_val: Option<u32>, base_val: Option<u32>| match (cur_val, base_val) {
+        (Some(cur_bp), Some(base_bp)) => Some(i64::from(cur_bp) - i64::from(base_bp)),
         _ => None,
     };
     TestsCoverageDelta {
@@ -496,7 +497,7 @@ fn scan_skipped_tests(
     findings: &mut Vec<FamilyFinding>,
     metrics: &mut TestsMetrics,
 ) {
-    for (index, raw) in lines.iter().enumerate() {
+    for (index, raw) in lines.iter().copied().enumerate() {
         let trimmed = raw.trim();
         let skipped = match lang {
             TestLang::Python => PY_SKIP_RE.is_match(trimmed) || PY_SKIP_CALL_RE.is_match(trimmed),
@@ -598,7 +599,7 @@ fn scan_assertion_free(
     }
 }
 
-#[allow(clippy::too_many_lines)] // reason: one linear scan, coverage evaluation and report assembly.
+#[allow(clippy::too_many_lines, clippy::similar_names)] // reason: one linear scan, coverage evaluation and report assembly.
 pub(crate) fn analyze(
     dir: &Path,
     scope: &AnalyzeScope,

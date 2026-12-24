@@ -268,13 +268,13 @@ async fn design_options_are_closed_and_bounded() {
         }),
         ..JobInput::default()
     };
-    let error = wrong_family
+    let family_error = wrong_family
         .validate_analyze_options()
         .expect_err("design options need the design family");
     assert!(
-        error.message.contains("input.analyze.design"),
+        family_error.message.contains("input.analyze.design"),
         "{}",
-        error.message
+        family_error.message
     );
 
     // The bounded threshold is honoured at run time.

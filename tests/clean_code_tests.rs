@@ -390,12 +390,15 @@ async fn tests_patch_coverage_indeterminate_on_truncated_or_lineless_map() {
     .await;
     let summary_report = tests_report(&summary);
     assert_eq!(summary_report.patch_coverage.status, "indeterminate");
-    let reason = summary_report
+    let lineless_reason = summary_report
         .patch_coverage
         .reason
         .as_deref()
         .expect("reason");
-    assert!(reason.contains("istanbul_json"), "{reason}");
+    assert!(
+        lineless_reason.contains("istanbul_json"),
+        "{lineless_reason}"
+    );
     assert_eq!(
         summary.analysis[0].families[0].status,
         FamilyStatus::Degraded
@@ -424,12 +427,15 @@ async fn tests_patch_coverage_indeterminate_on_truncated_or_lineless_map() {
     .await;
     let truncated_report = tests_report(&truncated);
     assert_eq!(truncated_report.patch_coverage.status, "indeterminate");
-    let reason = truncated_report
+    let truncation_reason = truncated_report
         .patch_coverage
         .reason
         .as_deref()
         .expect("reason");
-    assert!(reason.contains("truncated"), "{reason}");
+    assert!(
+        truncation_reason.contains("truncated"),
+        "{truncation_reason}"
+    );
     assert_eq!(
         truncated.analysis[0].families[0].status,
         FamilyStatus::Degraded
@@ -447,27 +453,27 @@ async fn coverage_parser_line_hit_capability_per_format() {
     assert!(lcov.computed);
     assert_eq!(lcov.line_hit_capability, LineHitCapability::Available);
     assert_eq!(lcov.line_hit_capability.as_str(), "available");
-    let hits = lcov.files[0].line_hits.as_ref().expect("lcov line hits");
-    assert_eq!(hits.covered, vec![1]);
-    assert_eq!(hits.missing, vec![2, 3]);
+    let lcov_hits = lcov.files[0].line_hits.as_ref().expect("lcov line hits");
+    assert_eq!(lcov_hits.covered, vec![1]);
+    assert_eq!(lcov_hits.missing, vec![2, 3]);
 
     let pytest = parse_pytest_json(PYTEST_JSON);
     assert!(pytest.computed);
     assert_eq!(pytest.line_hit_capability, LineHitCapability::Available);
-    let hits = pytest.files[0]
+    let pytest_hits = pytest.files[0]
         .line_hits
         .as_ref()
         .expect("pytest line hits");
-    assert_eq!(hits.covered, vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    assert_eq!(hits.missing, vec![9, 10]);
+    assert_eq!(pytest_hits.covered, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(pytest_hits.missing, vec![9, 10]);
 
     let llvm = parse_llvm_cov_json(LLVM_COV_JSON);
     assert!(llvm.computed);
     assert_eq!(llvm.line_hit_capability, LineHitCapability::Derived);
     assert_eq!(llvm.line_hit_capability.as_str(), "derived");
-    let hits = llvm.files[0].line_hits.as_ref().expect("llvm line hits");
-    assert_eq!(hits.covered, vec![1, 3]);
-    assert_eq!(hits.missing, vec![2]);
+    let llvm_hits = llvm.files[0].line_hits.as_ref().expect("llvm line hits");
+    assert_eq!(llvm_hits.covered, vec![1, 3]);
+    assert_eq!(llvm_hits.missing, vec![2]);
 
     let go = parse_go_coverprofile(GO_COVERPROFILE);
     assert!(go.computed);
@@ -477,9 +483,9 @@ async fn coverage_parser_line_hit_capability_per_format() {
         .iter()
         .find(|file| file.path.ends_with("a.go"))
         .expect("a.go");
-    let hits = a_go.line_hits.as_ref().expect("go line hits");
-    assert_eq!(hits.covered, vec![1, 2]);
-    assert_eq!(hits.missing, vec![3, 4]);
+    let go_hits = a_go.line_hits.as_ref().expect("go line hits");
+    assert_eq!(go_hits.covered, vec![1, 2]);
+    assert_eq!(go_hits.missing, vec![3, 4]);
 
     let summary = parse_istanbul_json(ISTANBUL_SUMMARY);
     assert!(summary.computed);
@@ -490,29 +496,29 @@ async fn coverage_parser_line_hit_capability_per_format() {
     let jacoco = parse_jacoco_xml(JACOCO_XML);
     assert!(jacoco.computed);
     assert_eq!(jacoco.line_hit_capability, LineHitCapability::Available);
-    let hits = jacoco.files[0]
+    let jacoco_hits = jacoco.files[0]
         .line_hits
         .as_ref()
         .expect("jacoco line hits");
-    assert_eq!(hits.covered, vec![1]);
-    assert_eq!(hits.missing, vec![2]);
+    assert_eq!(jacoco_hits.covered, vec![1]);
+    assert_eq!(jacoco_hits.missing, vec![2]);
 
     let cobertura = parse_cobertura_xml(COBERTURA_XML);
     assert!(cobertura.computed);
     assert_eq!(cobertura.line_hit_capability, LineHitCapability::Available);
-    let hits = cobertura.files[0]
+    let cobertura_hits = cobertura.files[0]
         .line_hits
         .as_ref()
         .expect("cobertura line hits");
-    assert_eq!(hits.covered, vec![1]);
-    assert_eq!(hits.missing, vec![2]);
+    assert_eq!(cobertura_hits.covered, vec![1]);
+    assert_eq!(cobertura_hits.missing, vec![2]);
 
     let gcovr = parse_gcovr_xml(COBERTURA_XML);
     assert!(gcovr.computed);
     assert_eq!(gcovr.line_hit_capability, LineHitCapability::Available);
-    let hits = gcovr.files[0].line_hits.as_ref().expect("gcovr line hits");
-    assert_eq!(hits.covered, vec![1]);
-    assert_eq!(hits.missing, vec![2]);
+    let gcovr_hits = gcovr.files[0].line_hits.as_ref().expect("gcovr line hits");
+    assert_eq!(gcovr_hits.covered, vec![1]);
+    assert_eq!(gcovr_hits.missing, vec![2]);
 }
 
 /// @verify=CC-U6-03
@@ -591,23 +597,23 @@ async fn tests_flaky_and_untested_checks_need_inputs() {
         changed_lines(&[("src/app.py", 1, 2)]),
     )
     .await;
-    let report = tests_report(&supplied);
+    let supplied_report = tests_report(&supplied);
     assert_eq!(
-        family_check(report, "flaky_tests").status,
+        family_check(supplied_report, "flaky_tests").status,
         FamilyCheckStatus::Computed
     );
     assert_eq!(
-        family_check(report, "untested_change").status,
+        family_check(supplied_report, "untested_change").status,
         FamilyCheckStatus::Computed
     );
-    let flaky = report
+    let flaky = supplied_report
         .findings
         .iter()
         .find(|finding| finding.rule == "flaky_test")
         .expect("flaky_test finding");
     assert_eq!(flaky.path, "tests/test_flaky.py");
     assert_eq!(flaky.start_line, 1, "{flaky:?}");
-    let untested = report
+    let untested = supplied_report
         .findings
         .iter()
         .find(|finding| finding.rule == "untested_change")
@@ -716,6 +722,6 @@ async fn coverage_parser_totals_unchanged_with_line_hits() {
     assert_eq!(map.covered.len(), MAX_LINE_HITS_PER_FILE);
     assert_eq!(
         capped_report.totals.lines,
-        CoverageMetric::new(capped_total, capped_total)
+        metric(capped_total, capped_total)
     );
 }

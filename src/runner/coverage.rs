@@ -790,6 +790,7 @@ fn istanbul_summary_metric(entry: &serde_json::Value) -> Option<CoverageMetric> 
 /// Parse Istanbul coverage JSON: either `coverage-final.json` (`s`/`f`/`b` maps) or
 /// `coverage-summary.json` (`lines`/`functions`/`branches` with `total`/`covered`).
 #[must_use]
+#[allow(clippy::too_many_lines)] // reason: two JSON shapes (summary and final) share one parser.
 pub fn parse_istanbul_json(text: &str) -> CoverageReport {
     if let Some(report) = oversized_coverage_json("Istanbul coverage JSON", text) {
         return report;

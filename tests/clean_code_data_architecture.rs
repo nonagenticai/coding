@@ -410,10 +410,17 @@ async fn data_architecture_drift_is_not_computed_without_replay() {
     )
     .await;
     let unsupported_report = da_report(&unsupported);
-    let drift = family_check(unsupported_report, "schema_drift");
-    assert_eq!(drift.status, FamilyCheckStatus::NotComputed, "{drift:?}");
-    let reason = drift.reason.as_deref().expect("drift reason");
-    assert!(reason.contains("no SQL migration files"), "{reason}");
+    let unsupported_drift = family_check(unsupported_report, "schema_drift");
+    assert_eq!(
+        unsupported_drift.status,
+        FamilyCheckStatus::NotComputed,
+        "{unsupported_drift:?}"
+    );
+    let unsupported_reason = unsupported_drift.reason.as_deref().expect("drift reason");
+    assert!(
+        unsupported_reason.contains("no SQL migration files"),
+        "{unsupported_reason}"
+    );
     assert_eq!(
         unsupported.analysis[0].families[0].status,
         FamilyStatus::Degraded

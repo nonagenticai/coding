@@ -174,6 +174,7 @@ fn clamp_evidence(text: &str) -> String {
     text.chars().take(MAX_EVIDENCE_CHARS).collect()
 }
 
+#[allow(clippy::too_many_arguments)] // reason: one constructor for the shared finding record.
 fn finding(
     rule: &str,
     severity: &str,
@@ -460,7 +461,7 @@ fn allow_marker_on(line: &str) -> bool {
 
 fn scan_destructive(path: &str, text: &str, findings: &mut Vec<FamilyFinding>) {
     let lines: Vec<&str> = text.lines().collect();
-    for (index, raw) in lines.iter().enumerate() {
+    for (index, raw) in lines.iter().copied().enumerate() {
         let code = raw.split("--").next().unwrap_or(raw);
         if !DESTRUCTIVE_RE.is_match(code) {
             continue;
@@ -983,10 +984,11 @@ fn compare_with_base(
         .map(str::trim)
         .filter(|path| !path.is_empty() && is_migration_path(path))
     {
+        let spec = format!("{base}:{path}");
         let show = std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
-            .args(["show", &format!("{base}:{path}")])
+            .args(["show", spec.as_str()])
             .output()
             .map_err(|error| format!("git show failed to start: {error}"))?;
         if !show.status.success() {
