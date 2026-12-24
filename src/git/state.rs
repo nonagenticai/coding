@@ -3298,7 +3298,7 @@ pub async fn rebase(
             let commit_value = get_commit(pool, tenant, &meta.id, &new_head)
                 .await?
                 .map(|row| commit_json(&row));
-            let new_parents = committed
+            let new_parents = commit_value
                 .as_ref()
                 .and_then(|value| value.get("parents").cloned())
                 .unwrap_or_else(|| json!([]));
