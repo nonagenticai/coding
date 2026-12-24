@@ -1405,6 +1405,45 @@ pub fn resolved_relative_module(file_path: &str, raw_module: &str) -> Option<Str
     absolute_relative_module(file_path, raw_module)
 }
 
+/// Resolve a raw Python module name (possibly relative) to an absolute dotted module name for
+/// `importer_path`; `None` when a relative import has no usable package context.
+#[must_use]
+pub fn resolve_python_module_name(importer_path: Option<&str>, raw_module: &str) -> Option<String> {
+    if raw_module.starts_with('.') {
+        importer_path.and_then(|path| absolute_relative_module(path, raw_module))
+    } else {
+        Some(raw_module.to_owned())
+    }
+}
+
+/// Classify one absolute Python module name (and optional imported symbol) against `tree`.
+///
+/// Returns the same `(status, symbol_status)` vocabulary as [`ImportCheck`]: status is one of
+/// [`IMPORT_STATUSES`]; symbol status is `found`, `missing`, `unverifiable` or `None`.
+#[must_use]
+pub fn classify_python_import(
+    tree: &Tree,
+    module: &str,
+    symbol: Option<&str>,
+) -> (String, Option<String>) {
+    let context = WorkspaceContext::new(tree);
+    classify_import(&context, module, symbol)
+}
+
+/// The concrete workspace file a dotted Python module resolves to, when it is a repo file.
+#[must_use]
+pub fn python_module_file(tree: &Tree, module: &str) -> Option<String> {
+    let parts: Vec<&str> = module.split('.').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let context = WorkspaceContext::new(tree);
+    match context.repo_state(&parts) {
+        RepoState::InRepo { source, .. } => source,
+        RepoState::MissingSubmodule | RepoState::NotInRepo => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

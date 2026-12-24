@@ -454,3 +454,302 @@ async fn snippet_caps_are_enforced() {
         "{message}"
     );
 }
+
+/// @verify=CC-U2-01
+#[tokio::test]
+async fn snippet_unresolved_reference_reports_suggestion() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_workspace_with(
+        &state,
+        &[
+            ("app/__init__.py", ""),
+            ("app/domain/__init__.py", ""),
+            (
+                "app/domain/booking.py",
+                "def reserve_booking(client_id, slot_id):\n    return client_id\n",
+            ),
+        ],
+    )
+    .await;
+
+    let code = "from .booking import reserve_booking\n\ndef handle(client_id, slot_id):\n    return reserve_bookingg(client_id, slot_id)\n";
+    let resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({"id": id, "path": "app/domain/service.py", "language": "python", "code": code}),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["verdict"], "issues", "{body}");
+    let issues = body["issues"].as_array().expect("issues array");
+    let issue = issues
+        .iter()
+        .find(|issue| {
+            issue["rule"] == "unresolved_reference" && issue["name"] == "reserve_bookingg"
+        })
+        .unwrap_or_else(|| panic!("missing unresolved_reference issue: {body}"));
+    assert_eq!(issue["line"], 4, "{issue}");
+    assert_eq!(issue["column"], 12, "{issue}");
+    assert_eq!(issue["severity"], "warning", "{issue}");
+    assert_eq!(issue["reference_kind"], "call", "{issue}");
+    assert_eq!(issue["path"], "app/domain/service.py", "{issue}");
+    assert_eq!(issue["suggestion"], "reserve_booking", "{issue}");
+    let suggestions = issue["suggestions"].as_array().expect("suggestions");
+    assert_eq!(
+        suggestions.first(),
+        Some(&json!("reserve_booking")),
+        "{issue}"
+    );
+    let checks = body["checks"].as_array().expect("checks");
+    let references = checks
+        .iter()
+        .find(|check| check["id"] == "references")
+        .expect("references check");
+    assert_eq!(references["status"], "computed", "{references}");
+    db.finish().await;
+}
+
+/// @verify=CC-U2-02
+#[tokio::test]
+async fn snippet_clean_is_valid() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_workspace_with(
+        &state,
+        &[
+            ("app/__init__.py", ""),
+            ("app/domain/__init__.py", ""),
+            (
+                "app/domain/booking.py",
+                "def reserve_booking(client_id, slot_id):\n    return client_id\n",
+            ),
+        ],
+    )
+    .await;
+
+    let code = "from .booking import reserve_booking\n\ndef handle(client_id, slot_id):\n    return reserve_booking(client_id, slot_id)\n";
+    let resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({"id": id, "path": "app/domain/service.py", "language": "python", "code": code}),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["verdict"], "valid", "{body}");
+    assert_eq!(body["issues"], json!([]), "{body}");
+    db.finish().await;
+}
+
+/// @verify=CC-U2-03
+#[tokio::test]
+async fn snippet_unverifiable_context_is_not_clean() {
+    let state = unreachable_state();
+    let rust = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "language": "rust",
+            "path": "src/lib.rs",
+            "code": "pub fn ok() -> i32 { 1 }\n",
+        }),
+    )
+    .await;
+    let status = rust.status();
+    let body = body_json(rust).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(body["verdict"], "valid", "{body}");
+    let checks = body["checks"].as_array().expect("checks");
+    let references = checks
+        .iter()
+        .find(|check| check["id"] == "references")
+        .expect("references check");
+    assert_eq!(references["status"], "not_computed", "{references}");
+    assert!(
+        references["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{references}"
+    );
+
+    let python = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "language": "python",
+            "path": "app/domain/service.py",
+            "code": "def ok():\n    return 1\n",
+        }),
+    )
+    .await;
+    let status = python.status();
+    let body = body_json(python).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(body["verdict"], "valid", "{body}");
+    let checks = body["checks"].as_array().expect("checks");
+    let references = checks
+        .iter()
+        .find(|check| check["id"] == "references")
+        .expect("references check");
+    assert_eq!(references["status"], "unverified", "{references}");
+    assert!(
+        references["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{references}"
+    );
+}
+
+/// @verify=CC-U2-04
+#[tokio::test]
+async fn snippet_locals_self_builtins_and_imports_do_not_fire() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_workspace_with(
+        &state,
+        &[
+            ("app/__init__.py", ""),
+            ("app/domain/__init__.py", ""),
+            (
+                "app/domain/booking.py",
+                "def reserve_booking(client_id, slot_id):\n    return client_id\n",
+            ),
+        ],
+    )
+    .await;
+
+    let code = "from .booking import reserve_booking\n\nclass Service:\n    def __init__(self, items):\n        self.items = items\n\n    def run(self, limit):\n        total = 0\n        values = [item for item in self.items if len(item) > 0]\n        for item in values:\n            total += 1\n        if limit:\n            reserve_booking(total, len(values))\n        return total\n";
+    let resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({"id": id, "path": "app/domain/service.py", "language": "python", "code": code}),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let unresolved: Vec<&Value> = body["issues"]
+        .as_array()
+        .expect("issues array")
+        .iter()
+        .filter(|issue| issue["rule"] == "unresolved_reference")
+        .collect();
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+    assert_eq!(body["verdict"], "valid", "{body}");
+    db.finish().await;
+}
+
+/// @verify=CC-U2-05
+#[tokio::test]
+async fn snippet_suggestions_are_bounded_and_deterministic() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_workspace_with(
+        &state,
+        &[
+            ("app/__init__.py", ""),
+            ("app/domain/__init__.py", ""),
+            (
+                "app/domain/booking.py",
+                "def compute_total():\n    return 1\n",
+            ),
+            (
+                "app/domain/zeta.py",
+                "def compute_totall():\n    return 1\n",
+            ),
+            (
+                "app/domain/util.py",
+                "def compute_totals():\n    return 1\n",
+            ),
+            ("lib/__init__.py", ""),
+            ("lib/calc.py", "def compute_totl():\n    return 1\n"),
+        ],
+    )
+    .await;
+
+    let request = json!({
+        "id": id,
+        "path": "app/domain/service.py",
+        "language": "python",
+        "code": "def run():\n    return compute_total()\n",
+    });
+    let first = post_json(&state, "/api/validation/snippet", request.clone()).await;
+    let first_status = first.status();
+    let first_body = body_json(first).await;
+    assert_eq!(first_status, StatusCode::OK, "{first_body}");
+    let second = post_json(&state, "/api/validation/snippet", request).await;
+    let second_status = second.status();
+    let second_body = body_json(second).await;
+    assert_eq!(second_status, StatusCode::OK, "{second_body}");
+    assert_eq!(first_body, second_body);
+
+    let issue = first_body["issues"]
+        .as_array()
+        .expect("issues")
+        .iter()
+        .find(|issue| issue["rule"] == "unresolved_reference" && issue["name"] == "compute_total")
+        .unwrap_or_else(|| panic!("missing unresolved reference: {first_body}"));
+    let suggestions: Vec<&str> = issue["suggestions"]
+        .as_array()
+        .expect("suggestions")
+        .iter()
+        .map(|value| value.as_str().expect("suggestion string"))
+        .collect();
+    assert_eq!(
+        suggestions,
+        vec!["compute_total", "compute_totall", "compute_totals"],
+        "{issue}"
+    );
+    assert!(suggestions.len() <= 3, "{suggestions:?}");
+    assert_eq!(issue["suggestion"], "compute_total", "{issue}");
+    db.finish().await;
+}
+
+/// @verify=CC-U2-06
+#[tokio::test]
+async fn snippet_non_python_reference_check_not_computed() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let id = create_workspace_with(&state, &[("src/lib.rs", "pub fn existing() {}\n")]).await;
+
+    let resp = post_json(
+        &state,
+        "/api/validation/snippet",
+        json!({
+            "id": id,
+            "path": "src/lib.rs",
+            "language": "rust",
+            "code": "pub fn ok() -> i32 { 1 }\n",
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["language"], "rust", "{body}");
+    let checks = body["checks"].as_array().expect("checks");
+    let syntax = checks
+        .iter()
+        .find(|check| check["id"] == "syntax")
+        .expect("syntax check");
+    assert_eq!(syntax["status"], "computed", "{syntax}");
+    let references = checks
+        .iter()
+        .find(|check| check["id"] == "references")
+        .expect("references check");
+    assert_eq!(references["status"], "not_computed", "{references}");
+    assert_eq!(
+        references["reason"], "no reference resolver for rust",
+        "{references}"
+    );
+    assert_ne!(body["verdict"], "valid", "{body}");
+    assert!(
+        body["verdict"] == "not_computed" || body["verdict"] == "unverified",
+        "{body}"
+    );
+    db.finish().await;
+}

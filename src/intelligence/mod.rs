@@ -23,6 +23,7 @@ pub mod imports;
 pub mod redundancy;
 pub mod rules;
 pub mod snippet_binding;
+pub mod snippet_references;
 pub mod stats;
 pub mod traceability;
 pub mod validation;

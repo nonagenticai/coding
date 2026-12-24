@@ -429,11 +429,12 @@ pub async fn validation_snippet(
         Some(id) => Some(load_tree(&state, &tenant, id).await?),
         None => None,
     };
-    Ok(Json(validation::validate_snippet_with_context(
-        Some(&language),
+    Ok(Json(validation::validate_snippet_with_mode(
+        &language,
         &req.code,
         tree.as_ref(),
         req.path.as_deref(),
+        mode,
     )))
 }
 
