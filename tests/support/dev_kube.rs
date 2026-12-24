@@ -444,13 +444,17 @@ async fn run_local(local: &LocalExec, commands: &[String], stdin: &[u8]) -> Loca
             exit_code: 127,
         };
     };
-    let path_var = local.env.iter().find(|(key, _)| key == "PATH").map_or_else(
-        || {
-            std::env::var("PATH")
-                .unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_owned())
-        },
-        |(_, value)| value.clone(),
-    );
+    let path_var = local
+        .env
+        .iter()
+        .find(|(key, _)| key.as_str() == "PATH")
+        .map_or_else(
+            || {
+                std::env::var("PATH")
+                    .unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_owned())
+            },
+            |(_, value)| value.clone(),
+        );
     let mut command = Command::new(program);
     command
         .args(&args[1..])
@@ -464,8 +468,8 @@ async fn run_local(local: &LocalExec, commands: &[String], stdin: &[u8]) -> Loca
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (key, value) in &local.env {
-        if key != "PATH" {
-            command.env(key, value);
+        if key.as_str() != "PATH" {
+            command.env(key.as_str(), value.as_str());
         }
     }
     let mut child = match command.spawn() {

@@ -2139,7 +2139,7 @@ async fn dev_exec_shell_returns_exit_code_and_bounded_output() {
     let _guard = CONTAINER_ENV_LOCK.lock().await;
     let root = u11_local_root("u11-exec");
     let path_env = u11_path_env(&root);
-    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
+    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", path_env.as_str())]).await;
     configure_kube_env(&url);
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
@@ -2225,7 +2225,7 @@ async fn dev_exec_cancel_kills_process_group_only() {
     let _guard = CONTAINER_ENV_LOCK.lock().await;
     let root = u11_local_root("u11-cancel");
     let path_env = u11_path_env(&root);
-    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
+    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", path_env.as_str())]).await;
     configure_kube_env(&url);
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
@@ -2323,7 +2323,7 @@ async fn dev_background_command_start_log_and_stop() {
     let _guard = CONTAINER_ENV_LOCK.lock().await;
     let root = u11_local_root("u11-background");
     let path_env = u11_path_env(&root);
-    let (_mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
+    let (_mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", path_env.as_str())]).await;
     configure_kube_env(&url);
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
@@ -2459,7 +2459,7 @@ async fn dev_services_postgres_and_redis_export_dsns() {
         "#!/bin/bash\ncase \"$*\" in\n  *--version*) printf 'psql (PostgreSQL) 19.0\\n' ;;\n  *) printf 'psql %s\\n' \"$*\" ;;\nesac\n",
     );
     let path_env = u11_path_env(&root);
-    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
+    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", path_env.as_str())]).await;
     configure_kube_env(&url);
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
@@ -2580,7 +2580,7 @@ async fn dev_service_custom_start_probe_stop() {
     let _guard = CONTAINER_ENV_LOCK.lock().await;
     let root = u11_local_root("u11-service");
     let path_env = u11_path_env(&root);
-    let (_mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
+    let (_mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", path_env.as_str())]).await;
     configure_kube_env(&url);
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
@@ -2701,7 +2701,7 @@ async fn dev_service_non_loopback_refused() {
     let _guard = CONTAINER_ENV_LOCK.lock().await;
     let root = u11_local_root("u11-nonloop");
     let path_env = u11_path_env(&root);
-    let (_mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
+    let (_mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", path_env.as_str())]).await;
     configure_kube_env(&url);
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
@@ -2780,9 +2780,9 @@ exit 0
     let (mock, url) = dev_kube::MockKube::spawn_local(
         &root,
         &[
-            ("PATH", &path_env),
-            ("DOCKER_LOG", &env_log_text),
-            ("DOCKER_IMAGES", &images_text),
+            ("PATH", path_env.as_str()),
+            ("DOCKER_LOG", env_log_text.as_str()),
+            ("DOCKER_IMAGES", images_text.as_str()),
         ],
     )
     .await;
@@ -2881,7 +2881,7 @@ async fn dev_exec_and_service_limits_are_typed() {
     let _guard = CONTAINER_ENV_LOCK.lock().await;
     let root = u11_local_root("u11-limits");
     let path_env = u11_path_env(&root);
-    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
+    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", path_env.as_str())]).await;
     configure_kube_env(&url);
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
