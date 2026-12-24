@@ -306,6 +306,60 @@ fn request_value<T: serde::Serialize>(req: &T) -> Result<serde_json::Value, AppE
         .map_err(|error| AppError::BadRequest(format!("invalid request body: {error}")))
 }
 
+/// Fetch an allowlisted GitHub tree for `tenant`, using the tenant's App installation and
+/// allowlists when the deployment is tenant-scoped (and the legacy environment otherwise). The
+/// access outcome is audited; tenant-scoped refusals are typed 403s before any GitHub call.
+async fn fetch_git_tree_for_tenant(
+    state: &AppState,
+    tenant: &TenantId,
+    op: &str,
+    repo: &str,
+    git_ref: &str,
+) -> Result<workspace_git::FetchedTree, AppError> {
+    let legacy = crate::tenant_github::legacy_defaults_for_state(state);
+    let resolved = crate::tenant_github::resolve(&state.pool, tenant.as_str(), &legacy).await?;
+    if let Err(error) = resolved.require_source_repo(repo) {
+        let (outcome, code) = crate::tenant_github::classify_error(&error);
+        crate::tenant_github::record_audit(&state.pool, tenant.as_str(), op, repo, outcome, code)
+            .await;
+        return Err(error);
+    }
+    match workspace_git::fetch_tree(
+        resolved.app(),
+        &resolved.allowlists.source_repos,
+        repo,
+        git_ref,
+    )
+    .await
+    {
+        Ok(fetched) => {
+            crate::tenant_github::record_audit(
+                &state.pool,
+                tenant.as_str(),
+                op,
+                repo,
+                crate::tenant_github::AuditOutcome::Allowed,
+                None,
+            )
+            .await;
+            Ok(fetched)
+        }
+        Err(error) => {
+            let (outcome, code) = crate::tenant_github::classify_error(&error);
+            crate::tenant_github::record_audit(
+                &state.pool,
+                tenant.as_str(),
+                op,
+                repo,
+                outcome,
+                code,
+            )
+            .await;
+            Err(error)
+        }
+    }
+}
+
 async fn create_workspace_inner(
     state: &AppState,
     tenant: &TenantId,
@@ -331,13 +385,9 @@ async fn create_workspace_inner(
             ("upload", None, None, None, tree)
         }
         WorkspaceFrom::Git { repo, git_ref } => {
-            let fetched = workspace_git::fetch_tree(
-                state.github_app.as_deref(),
-                &state.source_repos,
-                &repo,
-                &git_ref,
-            )
-            .await?;
+            let fetched =
+                fetch_git_tree_for_tenant(state, tenant, "workspace_create", &repo, &git_ref)
+                    .await?;
             (
                 "git",
                 Some(repo),
@@ -1253,9 +1303,10 @@ pub async fn workspace_import(
                     (tree, skipped, None)
                 }
                 ImportSource::Git { repo, git_ref } => {
-                    let fetched = workspace_git::fetch_tree(
-                        state.github_app.as_deref(),
-                        &state.source_repos,
+                    let fetched = fetch_git_tree_for_tenant(
+                        &state,
+                        &tenant,
+                        "workspace_import",
                         repo,
                         git_ref,
                     )

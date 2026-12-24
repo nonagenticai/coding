@@ -4,6 +4,11 @@
 //! shell over [`crate::github_gateway`]: the token stays in this process (the same trust boundary
 //! as workspace GitHub import), every request is validated and allowlisted before GitHub is
 //! called, and the response is the GitHub JSON state for the operation.
+//!
+//! Tenant-scoped since U14: the tenant allowlists and the tenant's own App installation govern
+//! the call, a missing or disabled installation is `github_app_not_installed` (403) before any
+//! GitHub call, and every outcome (tenant, op, repo, result, typed code — never a payload or
+//! secret) is recorded in `github_access_audit`.
 
 use axum::Json;
 use axum::extract::State;
@@ -12,19 +17,21 @@ use axum::response::{IntoResponse, Response};
 
 use crate::AppState;
 use crate::error::AppError;
-use crate::github_gateway::{self, GithubAllowlists, GithubRequest};
+use crate::github_gateway::{self, GithubAllowlists, GithubOp, GithubRequest};
 use crate::tenant::{TenantHeader, TenantId};
+use crate::tenant_github::{self, AuditOutcome};
 
 /// Run one typed GitHub operation (`issues`, `branches`, `commits`, `pulls`, `actions`,
 /// `workflows`). The body is the closed [`GithubRequest`] contract; unknown fields, unknown ops
 /// and out-of-bound values are 400 `invalid_request`. Allowlist refusals and default-branch
-/// writes are 403 `github_permission_denied` before any GitHub call.
+/// writes are 403 `github_permission_denied` before any GitHub call; a tenant without an active
+/// App installation is 403 `github_app_not_installed` before any GitHub call.
 ///
 /// # Errors
 ///
 /// Rendered in the service's single error envelope: `400 invalid_request`, `401 unauthorized`,
-/// `403 github_permission_denied`, `404 github_not_found`, `503 github_not_configured`, and
-/// `github_api_error` (retryable on 5xx/429/transport failures).
+/// `403 github_app_not_installed`/`github_permission_denied`, `404 github_not_found`,
+/// `503 github_not_configured`, and `github_api_error` (retryable on 5xx/429/transport failures).
 #[utoipa::path(
     post,
     path = "/api/github",
@@ -35,7 +42,7 @@ use crate::tenant::{TenantHeader, TenantId};
         (status = 200, description = "GitHub state returned by the operation", body = serde_json::Value),
         (status = 400, description = "Invalid request, unknown op or out-of-bound input"),
         (status = 401, description = "Missing or invalid tenant"),
-        (status = 403, description = "Allowlist, default-branch or GitHub permission refusal"),
+        (status = 403, description = "Installation, allowlist, default-branch or GitHub permission refusal"),
         (status = 404, description = "GitHub object not found"),
         (status = 413, description = "Action log over the response cap"),
         (status = 429, description = "GitHub rate limit; retry later"),
@@ -45,21 +52,79 @@ use crate::tenant::{TenantHeader, TenantId};
 )]
 pub async fn execute(
     State(state): State<AppState>,
-    _tenant: TenantId,
+    tenant: TenantId,
     payload: Result<Json<GithubRequest>, JsonRejection>,
 ) -> Response {
     let result = async {
         let req = match payload {
             Ok(Json(req)) => req,
-            Err(rejection) => return Err(AppError::BadRequest(rejection.body_text())),
+            Err(rejection) => {
+                tenant_github::record_audit(
+                    &state.pool,
+                    tenant.as_str(),
+                    "invalid_request",
+                    "",
+                    AuditOutcome::Error,
+                    Some("invalid_request"),
+                )
+                .await;
+                return Err(AppError::BadRequest(rejection.body_text()));
+            }
         };
+        let op = req.op.as_str();
+        let repo = if req.op == GithubOp::ReposList {
+            req.owner.clone().unwrap_or_default()
+        } else {
+            req.repo.clone()
+        };
+        let legacy = tenant_github::legacy_defaults_for_state(&state);
+        let resolved = match tenant_github::resolve(&state.pool, tenant.as_str(), &legacy).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let (outcome, code) = tenant_github::classify_error(&error);
+                tenant_github::record_audit(&state.pool, tenant.as_str(), op, &repo, outcome, code)
+                    .await;
+                return Err(error);
+            }
+        };
+        if resolved.tenant_scoped && resolved.app().is_none() {
+            let error = resolved.missing_installation_error();
+            tenant_github::record_audit(
+                &state.pool,
+                tenant.as_str(),
+                op,
+                &repo,
+                AuditOutcome::Denied,
+                Some(tenant_github::APP_NOT_INSTALLED_CODE),
+            )
+            .await;
+            return Err(error);
+        }
         let lists = GithubAllowlists {
-            source: &state.source_repos,
-            output: &state.output_repos,
-            admin: &state.github_admin_repos,
+            source: &resolved.allowlists.source_repos,
+            output: &resolved.allowlists.output_repos,
+            admin: &resolved.allowlists.admin_repos,
         };
-        let body = github_gateway::execute(state.github_app.as_deref(), &lists, &req).await?;
-        Ok::<_, AppError>(Json(body))
+        match github_gateway::execute(resolved.app(), &lists, &req).await {
+            Ok(body) => {
+                tenant_github::record_audit(
+                    &state.pool,
+                    tenant.as_str(),
+                    op,
+                    &repo,
+                    AuditOutcome::Allowed,
+                    None,
+                )
+                .await;
+                Ok(Json(body))
+            }
+            Err(error) => {
+                let (outcome, code) = tenant_github::classify_error(&error);
+                tenant_github::record_audit(&state.pool, tenant.as_str(), op, &repo, outcome, code)
+                    .await;
+                Err(error)
+            }
+        }
     }
     .await;
     match result {

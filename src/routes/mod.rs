@@ -5,6 +5,7 @@ pub mod capabilities;
 pub mod contracts;
 pub mod git;
 pub mod github;
+pub mod github_config;
 pub mod health;
 pub mod jobs;
 pub mod mcp;

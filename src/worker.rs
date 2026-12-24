@@ -157,26 +157,72 @@ pub fn sandbox_executor(
         let api_url = api_url.clone();
         let github_app = github_app.clone();
         Box::pin(async move {
+            // Resolve the claim's tenant GitHub context once: its own App installation and
+            // allowlists when tenant-scoped, the legacy environment for the default tenant or a
+            // deployment with no tenant rows. A tenant with no active installation fails closed
+            // before any GitHub call or token mint.
+            let legacy = crate::tenant_github::LegacyTenantDefaults {
+                github_app: github_app.as_deref(),
+                allowlists: crate::tenant_github::legacy_allowlists_from_env(),
+            };
+            let resolved = crate::tenant_github::resolve(&pool, &claim.tenant_id, &legacy)
+                .await
+                .map_err(app_to_job)?;
+            if resolved.tenant_scoped && resolved.app().is_none() && claim_needs_github(&claim) {
+                return Err(JobError {
+                    code: crate::tenant_github::APP_NOT_INSTALLED_CODE.to_owned(),
+                    message: format!(
+                        "tenant {} has no active GitHub App installation",
+                        claim.tenant_id
+                    ),
+                    details: None,
+                    retryable: false,
+                });
+            }
+            let app = resolved.app();
             // `github_op` never reaches the sandbox: the worker performs the delivery with the
             // App's write token, so no Pod ever holds it. The read kinds are the same: the worker
             // reads the repository with the installation token, no Pod and no source tree.
             if claim.kind == crate::domain::JobKind::GithubOp {
-                crate::deliver::execute(&pool, github_app.as_deref(), claim).await
+                crate::deliver::execute_with_allowlist(
+                    &pool,
+                    app,
+                    claim,
+                    &resolved.allowlists.output_repos,
+                )
+                .await
             } else if claim.kind == crate::domain::JobKind::Github {
-                crate::github::execute(github_app.as_deref(), claim).await
+                crate::github::execute_with_allowlist(
+                    app,
+                    claim,
+                    &resolved.allowlists.source_repos,
+                    &resolved.allowlists.output_repos,
+                )
+                .await
             } else if matches!(
                 claim.kind,
                 crate::domain::JobKind::RepoTree | crate::domain::JobKind::RepoFile
             ) {
-                crate::read::execute(github_app.as_deref(), claim).await
+                crate::read::execute_with_allowlist(app, claim, &resolved.allowlists.source_repos)
+                    .await
             } else if claim.kind == crate::domain::JobKind::RepoCreate {
-                crate::repo_create::execute(github_app.as_deref(), claim).await
+                crate::repo_create::execute_with_allowlist(
+                    app,
+                    claim,
+                    &resolved.allowlists.create_orgs,
+                )
+                .await
             } else if claim.kind == crate::domain::JobKind::CiWait {
-                crate::ci_wait::execute(github_app.as_deref(), claim).await
+                crate::ci_wait::execute_with_allowlist(
+                    app,
+                    claim,
+                    &resolved.allowlists.source_repos,
+                )
+                .await
             } else if claim.kind == crate::domain::JobKind::Hunt {
-                crate::hunt::execute(&pool, github_app.as_deref(), claim).await
+                crate::hunt::execute(&pool, app, claim).await
             } else if claim.kind == crate::domain::JobKind::ClosureAudit {
-                crate::closure_audit::execute(&pool, github_app.as_deref(), claim).await
+                crate::closure_audit::execute(&pool, app, claim).await
             } else if matches!(
                 claim.kind,
                 crate::domain::JobKind::Graph
@@ -186,19 +232,49 @@ pub fn sandbox_executor(
                     | crate::domain::JobKind::Impact
                     | crate::domain::JobKind::Redundancy
             ) {
-                crate::intelligence_jobs::execute(&pool, github_app.as_deref(), claim).await
+                crate::intelligence_jobs::execute(&pool, app, claim).await
             } else {
-                execute_sandbox(
+                execute_sandbox_with_context(
                     &sandbox,
                     &pool,
                     api_url.as_deref(),
-                    github_app.as_deref(),
+                    app,
+                    &resolved.allowlists.source_repos,
+                    resolved.tenant_scoped,
                     claim,
                 )
                 .await
             }
         })
     })
+}
+
+/// Whether a job claim needs GitHub access (and therefore an active tenant installation).
+fn claim_needs_github(claim: &JobClaim) -> bool {
+    if matches!(
+        claim.kind,
+        crate::domain::JobKind::GithubOp
+            | crate::domain::JobKind::Github
+            | crate::domain::JobKind::RepoTree
+            | crate::domain::JobKind::RepoFile
+            | crate::domain::JobKind::RepoCreate
+            | crate::domain::JobKind::CiWait
+    ) {
+        return true;
+    }
+    let is_git = |value: &Value| value.get("kind").and_then(Value::as_str) == Some("git");
+    if claim.input.get("source").is_some_and(is_git) {
+        return true;
+    }
+    claim
+        .input
+        .get("sources")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.get("source").is_some_and(is_git))
+        })
 }
 
 /// Resolve every source a job names into the source the Pod will see.
@@ -223,6 +299,7 @@ async fn prepare_input(
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
     source_repos: &[String],
+    tenant_scoped: bool,
     claim: &JobClaim,
 ) -> Result<Prepared, JobError> {
     let mut input = claim.input.clone();
@@ -235,8 +312,16 @@ async fn prepare_input(
     // The pre-multi-source form: one source, prepared exactly as it always was.
     if let Some(source) = input.get("source").cloned() {
         let mut source = source;
-        if let Some(usage) =
-            prepare_source(pool, api_url, github_app, source_repos, claim, &mut source).await?
+        if let Some(usage) = prepare_source(
+            pool,
+            api_url,
+            github_app,
+            source_repos,
+            tenant_scoped,
+            claim,
+            &mut source,
+        )
+        .await?
         {
             workspaces.push(usage);
         }
@@ -250,9 +335,16 @@ async fn prepare_input(
             let mut entry = entry;
             if let Some(source) = entry.get("source").cloned() {
                 let mut source = source;
-                if let Some(usage) =
-                    prepare_source(pool, api_url, github_app, source_repos, claim, &mut source)
-                        .await?
+                if let Some(usage) = prepare_source(
+                    pool,
+                    api_url,
+                    github_app,
+                    source_repos,
+                    tenant_scoped,
+                    claim,
+                    &mut source,
+                )
+                .await?
                 {
                     workspaces.push(usage);
                 }
@@ -573,6 +665,7 @@ async fn prepare_source(
     api_url: Option<&str>,
     github_app: Option<&GitHubApp>,
     source_repos: &[String],
+    tenant_scoped: bool,
     claim: &JobClaim,
     source: &mut Value,
 ) -> Result<Option<Value>, JobError> {
@@ -601,19 +694,42 @@ async fn prepare_source(
                 .get("url")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if let Some(repo) = crate::github_app::github_repo_from_url(url)
-                && !crate::allowlist::repo_allowed(source_repos, &repo)
-            {
-                return Err(JobError {
-                    code: "source_repo_not_allowed".to_owned(),
-                    message: format!(
-                        "{repo} is not on {}; a git source may only clone an allowlisted \
-                         repository",
-                        crate::allowlist::SOURCE_REPOS_ENV
-                    ),
-                    details: None,
-                    retryable: false,
-                });
+            if let Some(repo) = crate::github_app::github_repo_from_url(url) {
+                if !crate::allowlist::repo_allowed(source_repos, &repo) {
+                    return Err(JobError {
+                        code: crate::tenant_github::SOURCE_REPO_NOT_ALLOWED_CODE.to_owned(),
+                        message: format!(
+                            "{repo} is not on the source allowlist; a git source may only clone \
+                             an allowlisted repository"
+                        ),
+                        details: None,
+                        retryable: false,
+                    });
+                }
+                if tenant_scoped {
+                    // A tenant's installation token never enters a Pod: fetch the tree here and
+                    // hand the Pod the ordinary uploaded-archive transport, whose capability
+                    // token only reaches this service.
+                    let git_ref = source.get("ref").and_then(Value::as_str).unwrap_or("main");
+                    let app = github_app.ok_or_else(|| JobError {
+                        code: crate::tenant_github::APP_NOT_INSTALLED_CODE.to_owned(),
+                        message: format!(
+                            "tenant {} has no active GitHub App installation",
+                            claim.tenant_id
+                        ),
+                        details: None,
+                        retryable: false,
+                    })?;
+                    let fetched =
+                        crate::workspace_git::fetch_tree(Some(app), source_repos, &repo, git_ref)
+                            .await
+                            .map_err(app_to_job)?;
+                    let uploaded =
+                        workspace_upload_source(pool, api_url, claim, "git source", &fetched.tree)
+                            .await?;
+                    *source = uploaded;
+                    return Ok(None);
+                }
             }
             if let Some(token) = git_token(github_app, source).await?
                 && let Some(object) = source.as_object_mut()
@@ -813,7 +929,40 @@ pub async fn execute_sandbox(
     claim: JobClaim,
 ) -> Result<Value, JobError> {
     let source_repos = crate::allowlist::configured_source_repos();
-    let prepared = prepare_input(pool, api_url, github_app, &source_repos, &claim).await?;
+    execute_sandbox_with_context(
+        sandbox,
+        pool,
+        api_url,
+        github_app,
+        &source_repos,
+        false,
+        claim,
+    )
+    .await
+}
+
+/// [`execute_sandbox`] with the resolved source allowlist and tenant-scoping flag supplied by
+/// the worker loop (so tenant-scoped jobs use the tenant's allowlist and never put an
+/// installation token in the Pod).
+#[allow(clippy::too_many_arguments)] // reason: the resolved tenant context rides alongside the sandbox handles.
+async fn execute_sandbox_with_context(
+    sandbox: &Sandbox,
+    pool: &PgPool,
+    api_url: Option<&str>,
+    github_app: Option<&GitHubApp>,
+    source_repos: &[String],
+    tenant_scoped: bool,
+    claim: JobClaim,
+) -> Result<Value, JobError> {
+    let prepared = prepare_input(
+        pool,
+        api_url,
+        github_app,
+        source_repos,
+        tenant_scoped,
+        &claim,
+    )
+    .await?;
     // `evaluate` runs a runnable plan (default `check`, or `test`/`lint`/`build` when asked) for
     // every slice in the Pod; the runner never sees the `evaluate` object or a workspace source.
     let spec_kind = prepared.kind.unwrap_or(claim.kind);
@@ -1832,7 +1981,7 @@ mod tests {
         let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
             .expect("lazy pool");
         let allowed = vec!["o/*".to_owned()];
-        let input = prepare_input(&pool, None, Some(&app), &allowed, &claim)
+        let input = prepare_input(&pool, None, Some(&app), &allowed, false, &claim)
             .await
             .expect("prepares")
             .input;
@@ -1860,7 +2009,8 @@ mod tests {
         let pool = sqlx::PgPool::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/x")
             .expect("lazy pool");
         let allowed = vec!["allowed/*".to_owned()];
-        let Err(error) = prepare_input(&pool, None, Some(&app), &allowed, &claim).await else {
+        let Err(error) = prepare_input(&pool, None, Some(&app), &allowed, false, &claim).await
+        else {
             panic!("non-allowlisted clone is refused");
         };
         assert_eq!(error.code, "source_repo_not_allowed");
