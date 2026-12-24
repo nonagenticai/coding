@@ -2456,7 +2456,7 @@ async fn dev_services_postgres_and_redis_export_dsns() {
     u11_write_tool(
         &root,
         "psql",
-        "#!/bin/bash\ncase \"$1\" in\n  --version) printf 'psql (PostgreSQL) 19.0\\n' ;;\n  *) printf 'psql %s\\n' \"$*\" ;;\nesac\n",
+        "#!/bin/bash\ncase \"$*\" in\n  *--version*) printf 'psql (PostgreSQL) 19.0\\n' ;;\n  *) printf 'psql %s\\n' \"$*\" ;;\nesac\n",
     );
     let path_env = u11_path_env(&root);
     let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
@@ -2735,13 +2735,13 @@ async fn dev_service_non_loopback_refused() {
         u11_wait_port(9124, false, std::time::Duration::from_secs(3)).await,
         "the non-loopback process is stopped and never left listening"
     );
-    if let Ok(text) = std::fs::read_to_string(run_dir.join("pid")) {
-        if let Ok(pid) = text.trim().parse::<i32>() {
-            assert!(
-                !u11_group_alive(pid),
-                "non-loopback service process group ended"
-            );
-        }
+    if let Ok(text) = std::fs::read_to_string(run_dir.join("pid"))
+        && let Ok(pid) = text.trim().parse::<i32>()
+    {
+        assert!(
+            !u11_group_alive(pid),
+            "non-loopback service process group ended"
+        );
     }
     let listed = post_json(&state, "/api/dev-envs/services/list", json!({"id": id})).await;
     assert_eq!(listed.status(), StatusCode::OK);

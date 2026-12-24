@@ -77,9 +77,14 @@ impl MockKube {
         std::fs::create_dir_all(root.join("workspace")).expect("local workspace root");
         std::fs::create_dir_all(root.join("tmp").join("coding-dev")).expect("local tmp root");
         std::fs::create_dir_all(root.join("bin")).expect("local bin root");
-        let bin = root.join("bin");
-        let bin_display = bin.display();
-        let profile = format!("export PATH=\"{bin_display}:$PATH\"\n");
+        let full_path = extra_env
+            .iter()
+            .find(|(key, _)| *key == "PATH")
+            .map_or_else(
+                || std::env::var("PATH").unwrap_or_default(),
+                |(_, value)| (*value).to_owned(),
+            );
+        let profile = format!("export PATH=\"{full_path}\"\n");
         std::fs::write(root.join("tmp").join(".bash_profile"), &profile).expect("bash profile");
         std::fs::write(root.join("tmp").join(".profile"), &profile).expect("sh profile");
         let state = State {
