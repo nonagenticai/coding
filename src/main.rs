@@ -383,6 +383,7 @@ async fn serve() -> Result<(), StartupError> {
             create_orgs: coding::repo_create::configured_create_orgs(),
             github_admin_repos: coding::allowlist::configured_github_admin_repos(),
             mcp_http,
+            github_key_root: cfg.github_key_root.clone(),
         }),
     )
     .with_graceful_shutdown(shutdown_signal())
