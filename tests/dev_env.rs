@@ -1679,3 +1679,319 @@ async fn dev_container_is_tenant_scoped() {
 
     db.finish().await;
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// U13 — fast-gate recipes in the dev container and gateway facts (mock Kubernetes + stub GitHub)
+// ─────────────────────────────────────────────────────────────────────────────
+
+async fn create_gate_workspace(pool: &PgPool, gates: Value, files: &[(&str, &str)]) -> String {
+    let manifest = json!({"image": IMAGE_A, "gates": gates}).to_string();
+    let mut all: Vec<(&str, &str)> = vec![(MANIFEST_PATH, manifest.as_str())];
+    all.extend_from_slice(files);
+    let (workspace_id, _revision) = create_workspace(pool, &all).await;
+    workspace_id
+}
+
+#[derive(Clone)]
+struct CiFactStubState {
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+async fn ci_fact_stub(
+    axum::extract::State(stub): axum::extract::State<CiFactStubState>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let path = request.uri().path().to_owned();
+    stub.requests.lock().expect("stub").push(path.clone());
+    if path.starts_with("/app/installations/") {
+        return axum::Json(json!({"token": "ghs_dev_env_stub"})).into_response();
+    }
+    if path == "/repos/acme/app/actions/runs/99" {
+        return axum::Json(json!({
+            "id": 99,
+            "name": "CI",
+            "workflow_id": 1,
+            "run_number": 4,
+            "event": "push",
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": "0123456789abcdef0123456789abcdef01234567",
+            "html_url": "https://example.test/run/99"
+        }))
+        .into_response();
+    }
+    if path == "/repos/acme/app/actions/runs/99/jobs" {
+        return axum::Json(json!({
+            "total_count": 2,
+            "jobs": [
+                {
+                    "id": 501,
+                    "name": "unit",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "steps": [
+                        {"number": 1, "name": "checkout", "status": "completed", "conclusion": "success"},
+                        {"number": 2, "name": "cargo test", "status": "completed", "conclusion": "failure"}
+                    ]
+                },
+                {
+                    "id": 502,
+                    "name": "lint",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": []
+                }
+            ]
+        }))
+        .into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        axum::Json(json!({"message": "not found"})),
+    )
+        .into_response()
+}
+
+async fn spawn_ci_fact_stub() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stub = CiFactStubState {
+        requests: std::sync::Arc::clone(&requests),
+    };
+    let router = axum::Router::new().fallback(ci_fact_stub).with_state(stub);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let address = listener.local_addr().expect("stub address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{address}"), requests)
+}
+
+// @verify=CC-U13-01
+#[tokio::test]
+async fn fast_gate_recipe_returns_structured_result() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let workspace_id = create_gate_workspace(
+        &db.pool,
+        json!({"fast": [{"name": "unit", "argv": ["bash", "scripts/ci/fast.sh"]}]}),
+        &[("scripts/ci/fast.sh", "#!/usr/bin/env bash\necho ok\n")],
+    )
+    .await;
+
+    let resolved = resolve(&state, json!({"workspace_id": workspace_id})).await;
+    assert_eq!(resolved.status(), StatusCode::OK);
+    let resolved_body = body_json(resolved).await;
+    assert_eq!(resolved_body["gates"]["fast"][0]["name"], "unit");
+
+    let opened = open_container(&state, &workspace_id).await;
+    assert_eq!(opened["state"], "running");
+
+    mock.push_exec(dev_kube::ExecReply::success("unit tests passed\n"));
+    let response = post_json(
+        &state,
+        "/api/dev-envs/gates",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["contract"], "coding.gate_run/1");
+    assert_eq!(body["advisory"], true);
+    assert_eq!(body["fast"], true);
+    assert_eq!(body["status"], "pass");
+    let gates = body["gates"].as_array().expect("gates");
+    assert_eq!(gates.len(), 1);
+    let gate = &gates[0];
+    assert_eq!(gate["name"], "unit");
+    assert_eq!(gate["argv"], json!(["bash", "scripts/ci/fast.sh"]));
+    assert_eq!(gate["exit_code"], 0);
+    assert!(gate.get("signal").is_some(), "signal field is present");
+    assert!(gate["signal"].is_null());
+    assert!(gate["duration_ms"].as_u64().is_some());
+    assert_eq!(gate["output_tail"], "unit tests passed\n");
+    assert_eq!(gate["truncated"], false);
+    assert_eq!(gate["fast"], true);
+    assert_eq!(gate["status"], "pass");
+
+    let big = format!("{}TAIL-MARKER\n", "x".repeat(20_000));
+    mock.push_exec(dev_kube::ExecReply {
+        stdout: big,
+        stderr: "boom\n".to_owned(),
+        status: Some(
+            r#"{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"3"}]}}"#
+                .to_owned(),
+        ),
+    });
+    let failed = post_json(
+        &state,
+        "/api/dev-envs/gates",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(failed.status(), StatusCode::OK);
+    let failed_body = body_json(failed).await;
+    let gate = &failed_body["gates"][0];
+    assert_eq!(gate["status"], "fail");
+    assert_eq!(gate["exit_code"], 3);
+    assert_eq!(gate["truncated"], true);
+    let tail = gate["output_tail"].as_str().expect("tail");
+    assert!(tail.len() <= coding::ci_bridge::MAX_GATE_OUTPUT_TAIL_BYTES);
+    assert!(tail.contains("TAIL-MARKER"));
+    assert!(tail.ends_with("boom\n"));
+    assert_eq!(failed_body["status"], "fail");
+    assert_eq!(failed_body["contract"], "coding.gate_run/1");
+    assert_eq!(failed_body["advisory"], true);
+
+    db.finish().await;
+}
+
+// @verify=CC-U13-02
+#[tokio::test]
+async fn fast_gate_is_advisory_not_ci_verdict() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let workspace_id = create_gate_workspace(
+        &db.pool,
+        json!({"fast": [{"name": "unit", "argv": ["bash", "scripts/ci/fast.sh"]}]}),
+        &[("scripts/ci/fast.sh", "#!/usr/bin/env bash\necho ok\n")],
+    )
+    .await;
+    let opened = open_container(&state, &workspace_id).await;
+    assert_eq!(opened["state"], "running");
+
+    mock.push_exec(dev_kube::ExecReply::success("all fast gates passed\n"));
+    let response = post_json(
+        &state,
+        "/api/dev-envs/gates",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["contract"], "coding.gate_run/1");
+    assert_eq!(body["status"], "pass");
+    assert_eq!(body["advisory"], true);
+    assert_eq!(body["fast"], true);
+    let gate = &body["gates"][0];
+    assert_eq!(gate["status"], "pass");
+    assert_eq!(gate["fast"], true);
+    for key in ["check_verdict", "ci_verdict", "verdict", "checks"] {
+        assert!(
+            body.get(key).is_none(),
+            "fast-gate response must not carry {key}"
+        );
+        assert!(
+            gate.get(key).is_none(),
+            "fast-gate entry must not carry {key}"
+        );
+    }
+
+    db.finish().await;
+}
+
+// @verify=CC-U13-06
+#[tokio::test]
+async fn gh_script_not_runnable_facts_via_gateway() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let mut state = state_for(&db.pool);
+    let (stub_url, stub_requests) = spawn_ci_fact_stub().await;
+    state.github_app = Some(std::sync::Arc::new(
+        coding::github_app::GitHubApp::with_signer("1", "2", &stub_url, |_| Ok(vec![1u8; 256])),
+    ));
+    state.source_repos = vec!["acme/app".to_owned()];
+    state.output_repos = vec!["acme/app".to_owned()];
+    state.github_admin_repos = vec!["acme/app".to_owned()];
+
+    let script = "#!/usr/bin/env bash\nset -eu\ngh api repos/acme/app/check-runs\n";
+    let workspace_id = create_gate_workspace(
+        &db.pool,
+        json!({"fast": [{"name": "gh-fact", "argv": ["bash", "scripts/ci/gh.sh"]}]}),
+        &[("scripts/ci/gh.sh", script)],
+    )
+    .await;
+    let opened = open_container(&state, &workspace_id).await;
+    assert_eq!(opened["state"], "running");
+
+    let manifests = mock.manifests();
+    assert_eq!(manifests.len(), 1);
+    assert_no_credentials_in_manifest(&manifests[0]);
+    let env = manifests[0]["spec"]["containers"][0]["env"]
+        .as_array()
+        .expect("container env");
+    for entry in env {
+        let name = entry["name"].as_str().unwrap_or_default();
+        assert!(
+            !name.contains("TOKEN") && !name.contains("GH_") && !name.contains("GITHUB"),
+            "no gh/GitHub token in the container environment: {name}"
+        );
+    }
+
+    // The container image has no `gh`: the script exits non-zero with `gh` not found.
+    mock.push_exec(dev_kube::ExecReply {
+        stdout: String::new(),
+        stderr: "bash: line 1: gh: command not found\n".to_owned(),
+        status: Some(
+            r#"{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"127"}]}}"#
+                .to_owned(),
+        ),
+    });
+    let gates = post_json(
+        &state,
+        "/api/dev-envs/gates",
+        json!({"workspace_id": workspace_id, "name": "gh-fact"}),
+    )
+    .await;
+    assert_eq!(gates.status(), StatusCode::OK);
+    let gates_body = body_json(gates).await;
+    assert_eq!(gates_body["gates"][0]["status"], "fail");
+    assert_eq!(gates_body["gates"][0]["exit_code"], 127);
+    let tail = gates_body["gates"][0]["output_tail"]
+        .as_str()
+        .expect("output tail");
+    assert!(tail.contains("gh: command not found"), "{tail}");
+    assert!(
+        !tail.contains("ghs_dev_env_stub"),
+        "no token is injected into the container"
+    );
+    assert_eq!(gates_body["advisory"], true);
+    assert!(gates_body.get("check_verdict").is_none());
+
+    // The same fact is available through the gateway op `actions_runs_get`.
+    let fact = post_json(
+        &state,
+        "/api/github",
+        json!({"op": "actions_runs_get", "repo": "acme/app", "run_id": 99}),
+    )
+    .await;
+    assert_eq!(fact.status(), StatusCode::OK);
+    let fact = body_json(fact).await;
+    assert_eq!(fact["id"], 99);
+    assert_eq!(fact["jobs_total_count"], 2);
+    assert_eq!(fact["jobs"][0]["name"], "unit");
+    assert_eq!(fact["jobs"][0]["steps"][1]["name"], "cargo test");
+    let requests = stub_requests.lock().expect("stub").clone();
+    assert!(
+        requests
+            .iter()
+            .any(|path| path == "/repos/acme/app/actions/runs/99")
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|path| path == "/repos/acme/app/actions/runs/99/jobs")
+    );
+
+    db.finish().await;
+}

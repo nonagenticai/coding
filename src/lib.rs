@@ -5,6 +5,7 @@
 
 pub mod action_catalog;
 pub mod allowlist;
+pub mod ci_bridge;
 pub mod ci_wait;
 pub mod client;
 pub mod closure_audit;

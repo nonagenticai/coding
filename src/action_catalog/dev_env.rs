@@ -44,7 +44,7 @@ fn build_resolve(values: &Map<String, Value>) -> Result<ActionRequest, ActionErr
     if let Some(image) = build::string(values, "image") {
         body.insert("image".to_owned(), Value::String(image));
     }
-    for key in ["build", "setup", "services", "env", "resources"] {
+    for key in ["build", "setup", "services", "env", "resources", "gates"] {
         if let Some(parsed) = parse_json_field(values, key)? {
             body.insert(key.to_owned(), parsed);
         }
@@ -121,6 +121,12 @@ fn resolve_fields() -> Vec<FieldDescriptor> {
             "services",
             "Services",
             "Loopback services as a JSON array [{name, argv, port?, ready_path?, env_names?, max_lifetime?}]; at most 8.",
+        )
+        .limits(build::string_limits(MAX_MANIFEST_BYTES)),
+        FieldDescriptor::text(
+            "gates",
+            "Fast gates",
+            "Repository-declared fast-gate recipes as a JSON object {fast: [{name, argv, cwd?, timeout?}]}; at most 16; advisory, never the CI verdict.",
         )
         .limits(build::string_limits(MAX_MANIFEST_BYTES)),
         FieldDescriptor::text(

@@ -8,6 +8,7 @@
 pub mod analyze;
 pub mod annotations;
 pub mod build;
+pub mod ci_bridge;
 pub mod contracts;
 pub mod dev_container;
 pub mod dev_env;
@@ -729,6 +730,7 @@ pub fn catalog() -> ActionCatalog {
     actions.extend(projects::entries());
     actions.extend(dev_env::entries());
     actions.extend(dev_container::entries());
+    actions.extend(ci_bridge::entries());
     ActionCatalog {
         version: CATALOG_VERSION,
         actions,

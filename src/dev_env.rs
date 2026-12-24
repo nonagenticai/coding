@@ -44,6 +44,14 @@ pub const MANIFEST_PATH: &str = ".coding/dev-env.json";
 pub const MAX_MANIFEST_BYTES: usize = 32 * 1024;
 /// Most setup commands one spec may carry.
 pub const MAX_SETUP_COMMANDS: usize = 20;
+/// Most fast-gate recipes one spec may declare (`gates.fast[]`).
+pub const MAX_FAST_GATES: usize = 16;
+/// Longest fast-gate recipe name, in bytes.
+pub const MAX_GATE_NAME_BYTES: usize = 64;
+/// Default timeout in seconds for a fast-gate recipe that omits `timeout`.
+pub const DEFAULT_GATE_TIMEOUT_SECONDS: u32 = 300;
+/// Largest accepted fast-gate timeout, in seconds.
+pub const MAX_GATE_TIMEOUT_SECONDS: u32 = 3600;
 /// Most services one spec may carry.
 pub const MAX_SERVICES: usize = 8;
 /// Most non-secret environment entries one spec may carry.
@@ -124,7 +132,10 @@ const DEFINITION_FIELDS: &[&str] = &[
     "resources",
     "workdir",
     "ports",
+    "gates",
 ];
+const GATES_FIELDS: &[&str] = &["fast"];
+const GATE_FIELDS: &[&str] = &["name", "argv", "cwd", "timeout"];
 const BUILD_FIELDS: &[&str] = &["containerfile", "context", "args"];
 const BUILD_ARG_FIELDS: &[&str] = &["name", "value"];
 const SETUP_FIELDS: &[&str] = &["argv", "cwd", "timeout"];
@@ -213,6 +224,42 @@ pub struct SetupCommand {
     pub timeout: Option<u32>,
 }
 
+/// One repository-declared fast-gate recipe (`gates.fast[]`, U13).
+///
+/// Recipes are advisory feedback run inside the workspace dev container as `coding.gate_run/1`;
+/// they are never the GitHub CI verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateRecipe {
+    /// Gate label (`[A-Za-z0-9._-]`, at most 64 characters); unique within `gates.fast`.
+    pub name: String,
+    /// Program and arguments; never a shell string.
+    pub argv: Vec<String>,
+    /// Workspace-relative directory; omitted uses the spec `workdir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Timeout in seconds; omitted means the default (300, at most 3600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
+}
+
+/// The repository-declared gate recipes carried by a dev-environment spec.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GatesDefinition {
+    /// Fast-gate recipes run interactively in the dev container (at most 16).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fast: Vec<GateRecipe>,
+}
+
+impl GatesDefinition {
+    /// True when no fast-gate recipe is declared.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.fast.is_empty()
+    }
+}
+
 /// One loopback service declared in a dev-environment definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -288,6 +335,9 @@ pub struct DevEnvDefinition {
     /// Setup commands run once at first container start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setup: Vec<SetupCommand>,
+    /// Repository-declared fast-gate recipes (`gates.fast[]`).
+    #[serde(default, skip_serializing_if = "GatesDefinition::is_empty")]
+    pub gates: GatesDefinition,
     /// Loopback services started with the container or on request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<ServiceDefinition>,
@@ -343,6 +393,9 @@ pub struct DevEnvSpec {
     /// Setup commands.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setup: Vec<SetupCommand>,
+    /// Repository-declared fast-gate recipes (`gates.fast[]`).
+    #[serde(default, skip_serializing_if = "GatesDefinition::is_empty")]
+    pub gates: GatesDefinition,
     /// Loopback services.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<ServiceDefinition>,
@@ -397,6 +450,9 @@ pub struct DevEnvRecord {
     pub toolchains: Vec<String>,
     /// Setup commands.
     pub setup: Vec<SetupCommand>,
+    /// Repository-declared fast-gate recipes (`gates.fast[]`).
+    #[serde(default, skip_serializing_if = "GatesDefinition::is_empty")]
+    pub gates: GatesDefinition,
     /// Loopback services.
     pub services: Vec<ServiceDefinition>,
     /// Non-secret environment entries.
@@ -883,6 +939,24 @@ fn validate_definition_shape(object: &Map<String, Value>) -> Result<(), AppError
             check_object_keys(service, SERVICE_FIELDS, &field)?;
         }
     }
+    if let Some(gates) = object.get("gates") {
+        let Some(gates_object) = gates.as_object() else {
+            return Err(invalid("gates", "must be an object"));
+        };
+        check_object_keys(gates_object, GATES_FIELDS, "gates")?;
+        if let Some(fast) = gates_object.get("fast") {
+            let Some(items) = fast.as_array() else {
+                return Err(invalid("gates.fast", "must be a list"));
+            };
+            for (index, item) in items.iter().enumerate() {
+                let field = format!("gates.fast[{index}]");
+                let Some(gate) = item.as_object() else {
+                    return Err(invalid(field, "must be an object"));
+                };
+                check_object_keys(gate, GATE_FIELDS, &field)?;
+            }
+        }
+    }
     if let Some(env) = object.get("env") {
         let Some(items) = env.as_array() else {
             return Err(invalid("env", "must be a list"));
@@ -921,6 +995,7 @@ fn prepare_definition(
 ) -> Result<PreparedSpec, AppError> {
     validate_toolchains(&definition.toolchains)?;
     validate_setup(&definition.setup)?;
+    validate_gates(&definition.gates)?;
     validate_services(&definition.services)?;
     validate_env(&definition.env)?;
     let resources = validate_resources(&definition.resources)?;
@@ -950,6 +1025,7 @@ fn prepare_definition(
             profile: None,
             toolchains: definition.toolchains.clone(),
             setup: definition.setup.clone(),
+            gates: definition.gates.clone(),
             services: definition.services.clone(),
             env: definition.env.clone(),
             resources,
@@ -1132,6 +1208,36 @@ fn validate_setup(setup: &[SetupCommand]) -> Result<(), AppError> {
             return Err(invalid(
                 format!("{base}.timeout"),
                 "must be between 1 and 3600 seconds",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_gates(gates: &GatesDefinition) -> Result<(), AppError> {
+    if gates.fast.len() > MAX_FAST_GATES {
+        return Err(invalid(
+            "gates.fast",
+            format!("at most {MAX_FAST_GATES} fast gates"),
+        ));
+    }
+    let mut names = BTreeSet::new();
+    for (index, gate) in gates.fast.iter().enumerate() {
+        let base = format!("gates.fast[{index}]");
+        validate_service_name(&gate.name, &format!("{base}.name"))?;
+        if !names.insert(gate.name.as_str()) {
+            return Err(invalid(format!("{base}.name"), "duplicate gate name"));
+        }
+        validate_argv(&gate.argv, &format!("{base}.argv"))?;
+        if let Some(cwd) = &gate.cwd {
+            validate_relative_dir(cwd, &format!("{base}.cwd"))?;
+        }
+        if let Some(timeout) = gate.timeout
+            && (timeout == 0 || timeout > MAX_GATE_TIMEOUT_SECONDS)
+        {
+            return Err(invalid(
+                format!("{base}.timeout"),
+                format!("must be between 1 and {MAX_GATE_TIMEOUT_SECONDS} seconds"),
             ));
         }
     }
@@ -1529,6 +1635,7 @@ fn detected_spec(profile: Profile, policy: &DevEnvPolicy) -> Result<DevEnvSpec, 
         profile: Some(profile.as_str().to_owned()),
         toolchains: vec![profile.as_str().to_owned()],
         setup: Vec::new(),
+        gates: GatesDefinition::default(),
         services: Vec::new(),
         env: Vec::new(),
         resources: default_resources(),
@@ -1587,6 +1694,7 @@ impl DevEnvRow {
             profile: spec.profile,
             toolchains: spec.toolchains,
             setup: spec.setup,
+            gates: spec.gates,
             services: spec.services,
             env: spec.env,
             resources: spec.resources,

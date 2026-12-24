@@ -15,6 +15,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::AppState;
+use crate::ci_bridge::{self, GateRunResponse, RunGatesRequest};
 use crate::dev_container::runtime;
 use crate::dev_env::Resources;
 use crate::error::AppError;
@@ -472,6 +473,39 @@ pub async fn reap_dev_containers(
     Ok(Json(runtime::reap(&state, tenant.as_str(), &req).await?))
 }
 
+/// Run one or all repository-declared `gates.fast[]` recipes inside the dev container as an
+/// advisory `coding.gate_run/1` document (never the CI verdict).
+///
+/// # Errors
+///
+/// `dev_env_target_required`/`dev_env_target_invalid`/`dev_env_gate_not_defined` (400),
+/// `dev_env_not_found` (404), container lifecycle refusals (409/422/503) and database failures.
+#[utoipa::path(
+    post,
+    path = "/api/dev-envs/gates",
+    tag = "dev-envs",
+    params(TenantHeader),
+    request_body = RunGatesRequest,
+    responses(
+        (status = 200, description = "Advisory fast-gate results (coding.gate_run/1)", body = GateRunResponse),
+        (status = 400, description = "Invalid target or no such declared fast gate"),
+        (status = 404, description = "Dev environment not found"),
+        (status = 409, description = "Workspace revision conflict or container not running"),
+        (status = 422, description = "Resources exceed the deployment ceiling"),
+        (status = 503, description = "Dev container runtime unavailable or Pod did not start")
+    )
+)]
+pub async fn run_dev_gates(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<RunGatesRequest>, JsonRejection>,
+) -> Result<Json<GateRunResponse>, AppError> {
+    let req = parse_body(payload)?;
+    Ok(Json(
+        ci_bridge::run_gates(&state, tenant.as_str(), &req).await?,
+    ))
+}
+
 /// Dev-container routes.
 #[must_use]
 pub fn router() -> OpenApiRouter<AppState> {
@@ -482,4 +516,5 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(reopen_dev_container))
         .routes(routes!(sync_dev_container))
         .routes(routes!(reap_dev_containers))
+        .routes(routes!(run_dev_gates))
 }

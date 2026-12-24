@@ -69,6 +69,9 @@ pub struct ResolveDevEnvRequest {
     /// Exposed loopback ports (at most 8; 1024..=65535, never 8000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ports: Option<Value>,
+    /// Repository-declared fast-gate recipes `{fast: [{name, argv, cwd?, timeout?}]}` (at most 16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gates: Option<Value>,
     /// Replace a repository manifest with this caller definition (requires `reason`).
     #[serde(rename = "override", default, skip_serializing_if = "Option::is_none")]
     pub override_enabled: Option<bool>,
@@ -82,7 +85,7 @@ impl ResolveDevEnvRequest {
     #[must_use]
     pub fn definition(&self) -> Option<Value> {
         let mut fields = Map::new();
-        let candidates: [(&str, Option<&Value>); 9] = [
+        let candidates: [(&str, Option<&Value>); 10] = [
             ("image", self.image.as_ref()),
             ("build", self.build.as_ref()),
             ("toolchains", self.toolchains.as_ref()),
@@ -92,6 +95,7 @@ impl ResolveDevEnvRequest {
             ("resources", self.resources.as_ref()),
             ("workdir", self.workdir.as_ref()),
             ("ports", self.ports.as_ref()),
+            ("gates", self.gates.as_ref()),
         ];
         for (name, value) in candidates {
             if let Some(value) = value {
