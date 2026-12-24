@@ -3228,7 +3228,7 @@ fn split_repo(repo: &str) -> Result<(&str, &str), AppError> {
         .ok_or_else(|| bad(format!("repo {repo:?} must be exactly `owner/name`")))
 }
 
-const REVIEW_THREADS_QUERY: &str = r#"query ReviewThreads($owner: String!, $name: String!, $number: Int!, $after: String) {
+const REVIEW_THREADS_QUERY: &str = r"query ReviewThreads($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       reviewThreads(first: 100, after: $after) {
@@ -3242,9 +3242,9 @@ const REVIEW_THREADS_QUERY: &str = r#"query ReviewThreads($owner: String!, $name
       }
     }
   }
-}"#;
+}";
 
-const REVIEW_THREAD_NODE_QUERY: &str = r#"query ReviewThread($id: ID!) {
+const REVIEW_THREAD_NODE_QUERY: &str = r"query ReviewThread($id: ID!) {
   node(id: $id) {
     ... on PullRequestReviewThread {
       id isResolved isOutdated path line originalLine startLine
@@ -3253,52 +3253,52 @@ const REVIEW_THREAD_NODE_QUERY: &str = r#"query ReviewThread($id: ID!) {
       }
     }
   }
-}"#;
+}";
 
-const RESOLVE_THREAD_MUTATION: &str = r#"mutation ResolveReviewThread($threadId: ID!) {
+const RESOLVE_THREAD_MUTATION: &str = r"mutation ResolveReviewThread($threadId: ID!) {
   resolveReviewThread(input: {threadId: $threadId}) {
     thread { id isResolved }
   }
-}"#;
+}";
 
-const UNRESOLVE_THREAD_MUTATION: &str = r#"mutation UnresolveReviewThread($threadId: ID!) {
+const UNRESOLVE_THREAD_MUTATION: &str = r"mutation UnresolveReviewThread($threadId: ID!) {
   unresolveReviewThread(input: {threadId: $threadId}) {
     thread { id isResolved }
   }
-}"#;
+}";
 
-const PULL_NODE_ID_QUERY: &str = r#"query PullNodeId($owner: String!, $name: String!, $number: Int!) {
+const PULL_NODE_ID_QUERY: &str = r"query PullNodeId($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) { id }
   }
-}"#;
+}";
 
-const ENABLE_AUTO_MERGE_MUTATION: &str = r#"mutation EnableAutoMerge($pullRequestId: ID!, $mergeMethod: PullRequestMergeMethod) {
+const ENABLE_AUTO_MERGE_MUTATION: &str = r"mutation EnableAutoMerge($pullRequestId: ID!, $mergeMethod: PullRequestMergeMethod) {
   enablePullRequestAutoMerge(input: {pullRequestId: $pullRequestId, mergeMethod: $mergeMethod}) {
     pullRequest { number autoMergeRequest { enabledAt mergeMethod } }
   }
-}"#;
+}";
 
-const DISABLE_AUTO_MERGE_MUTATION: &str = r#"mutation DisableAutoMerge($pullRequestId: ID!) {
+const DISABLE_AUTO_MERGE_MUTATION: &str = r"mutation DisableAutoMerge($pullRequestId: ID!) {
   disablePullRequestAutoMerge(input: {pullRequestId: $pullRequestId}) {
     pullRequest { number autoMergeRequest { enabledAt mergeMethod } }
   }
-}"#;
+}";
 
-const ENQUEUE_PULL_MUTATION: &str = r#"mutation EnqueuePullRequest($pullRequestId: ID!) {
+const ENQUEUE_PULL_MUTATION: &str = r"mutation EnqueuePullRequest($pullRequestId: ID!) {
   enqueuePullRequest(input: {pullRequestId: $pullRequestId}) {
     mergeQueueEntry { id position state }
     pullRequest { number }
   }
-}"#;
+}";
 
-const DEQUEUE_PULL_MUTATION: &str = r#"mutation DequeuePullRequest($id: ID!) {
+const DEQUEUE_PULL_MUTATION: &str = r"mutation DequeuePullRequest($id: ID!) {
   dequeuePullRequest(input: {id: $id}) {
     pullRequest { number }
   }
-}"#;
+}";
 
-const MERGE_CONTROL_STATE_QUERY: &str = r#"query MergeControlState($owner: String!, $name: String!, $number: Int!) {
+const MERGE_CONTROL_STATE_QUERY: &str = r"query MergeControlState($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       id number state
@@ -3306,7 +3306,7 @@ const MERGE_CONTROL_STATE_QUERY: &str = r#"query MergeControlState($owner: Strin
       mergeQueueEntry { id position state }
     }
   }
-}"#;
+}";
 
 fn project_review_thread(node: &Value) -> (Value, bool) {
     let mut truncated = false;
@@ -3520,7 +3520,7 @@ async fn review_threads_group(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
                 query_string(&pairs)
             );
             let body = api.expect_ok(Method::GET, &path, None).await?;
-            let items = body.as_array().map_or(&[], Vec::as_slice);
+            let items: &[Value] = body.as_array().map_or(&[], Vec::as_slice);
             let mut truncated = items.len() > MAX_THREAD_COMMENTS;
             let mut reviews = Vec::with_capacity(items.len().min(MAX_THREAD_COMMENTS));
             for item in items.iter().take(MAX_THREAD_COMMENTS) {
@@ -3547,7 +3547,7 @@ async fn review_threads_group(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
                 query_string(&pairs)
             );
             let body = api.expect_ok(Method::GET, &path, None).await?;
-            let items = body.as_array().map_or(&[], Vec::as_slice);
+            let items: &[Value] = body.as_array().map_or(&[], Vec::as_slice);
             let mut truncated = items.len() > MAX_THREAD_COMMENTS;
             let mut comments = Vec::with_capacity(items.len().min(MAX_THREAD_COMMENTS));
             for item in items.iter().take(MAX_THREAD_COMMENTS) {
@@ -4029,7 +4029,7 @@ async fn actions_details_group(api: &Api<'_>, req: &GithubRequest) -> Result<Val
                         None,
                     )
                     .await?;
-                let items = raw.as_array().map_or(&[], Vec::as_slice);
+                let items: &[Value] = raw.as_array().map_or(&[], Vec::as_slice);
                 let (annotations, truncated) = project_annotations(items, check_run_id, None);
                 Ok(json!({
                     "repo": repo,
@@ -4061,7 +4061,7 @@ async fn actions_details_group(api: &Api<'_>, req: &GithubRequest) -> Result<Val
                             None,
                         )
                         .await?;
-                    let items = raw.as_array().map_or(&[], Vec::as_slice);
+                    let items: &[Value] = raw.as_array().map_or(&[], Vec::as_slice);
                     let remaining = MAX_ANNOTATIONS.saturating_sub(annotations.len());
                     if items.len() > remaining {
                         truncated = true;
@@ -4140,7 +4140,7 @@ async fn actions_details_group(api: &Api<'_>, req: &GithubRequest) -> Result<Val
                 None => format!("/repos/{repo}/actions/artifacts{}", query_string(&pairs)),
             };
             let body = api.expect_ok(Method::GET, &path, None).await?;
-            let items = body["artifacts"].as_array().map_or(&[], Vec::as_slice);
+            let items: &[Value] = body["artifacts"].as_array().map_or(&[], Vec::as_slice);
             let total = body
                 .get("total_count")
                 .and_then(Value::as_u64)
@@ -4307,7 +4307,7 @@ async fn releases_rules_group(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
             push_paging(&mut pairs, req);
             let path = format!("/repos/{repo}/tags{}", query_string(&pairs));
             let body = api.expect_ok(Method::GET, &path, None).await?;
-            let items = body.as_array().map_or(&[], Vec::as_slice);
+            let items: &[Value] = body.as_array().map_or(&[], Vec::as_slice);
             let tags: Vec<Value> = items
                 .iter()
                 .take(MAX_TAGS)
@@ -4356,7 +4356,7 @@ async fn releases_rules_group(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
             push_paging(&mut pairs, req);
             let path = format!("/repos/{repo}/releases{}", query_string(&pairs));
             let body = api.expect_ok(Method::GET, &path, None).await?;
-            let items = body.as_array().map_or(&[], Vec::as_slice);
+            let items: &[Value] = body.as_array().map_or(&[], Vec::as_slice);
             let mut truncated = items.len() > MAX_RELEASES;
             let mut releases = Vec::with_capacity(items.len().min(MAX_RELEASES));
             for item in items.iter().take(MAX_RELEASES) {
@@ -4426,7 +4426,7 @@ async fn releases_rules_group(api: &Api<'_>, req: &GithubRequest) -> Result<Valu
             let body = api
                 .expect_ok(Method::GET, &format!("/repos/{repo}/rulesets"), None)
                 .await?;
-            let items = body.as_array().map_or(&[], Vec::as_slice);
+            let items: &[Value] = body.as_array().map_or(&[], Vec::as_slice);
             let rulesets: Vec<Value> = items
                 .iter()
                 .take(MAX_RULESETS)
