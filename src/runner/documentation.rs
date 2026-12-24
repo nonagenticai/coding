@@ -1366,7 +1366,20 @@ impl<'a> StaleScanner<'a> {
                 &format!("Stale reference `{name}`: symbol not found in the workspace"),
                 &format!("Remove or update the stale symbol reference `{name}`."),
             )),
-            SymbolCheck::Unverified => self.unverified = true,
+            SymbolCheck::Unverified => {
+                // The claim validator abstained (for example the Rust macro guard sees the
+                // name mentioned in this very comment), but the workspace symbol outline has
+                // no definition for it: report the heuristic stale reference and keep the
+                // check honest as unverified.
+                self.unverified = true;
+                self.findings.push(stale_finding(
+                    path,
+                    line_no,
+                    token,
+                    &format!("Stale reference `{name}`: symbol not found in the workspace"),
+                    &format!("Remove or update the stale symbol reference `{name}`."),
+                ));
+            }
         }
     }
 }
