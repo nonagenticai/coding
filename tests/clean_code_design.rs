@@ -216,8 +216,11 @@ async fn design_options_are_closed_and_bounded() {
         "families": ["design"],
         "design": {"unknown_field": 1}
     }));
-    let error = unknown.expect_err("unknown design option field must be refused");
-    assert!(error.to_string().contains("unknown_field"), "{error}");
+    let serde_error = unknown.expect_err("unknown design option field must be refused");
+    assert!(
+        serde_error.to_string().contains("unknown_field"),
+        "{serde_error}"
+    );
 
     let input = JobInput {
         analyze: Some(AnalyzeSpec {
@@ -230,15 +233,15 @@ async fn design_options_are_closed_and_bounded() {
         }),
         ..JobInput::default()
     };
-    let error = input
+    let threshold_error = input
         .validate_analyze_options()
         .expect_err("threshold above maximum must be refused");
     assert!(
-        error
+        threshold_error
             .message
             .contains("input.analyze.design.max_parameters"),
         "{}",
-        error.message
+        threshold_error.message
     );
 
     let valid = JobInput {

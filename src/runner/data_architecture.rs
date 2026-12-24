@@ -565,7 +565,7 @@ pub(crate) async fn analyze(
 
     let migrations: Vec<(String, String)> = files
         .iter()
-        .filter(|(path, _)| is_migration_path(path))
+        .filter(|(path, _)| is_migration_path(path.as_str()))
         .map(|(path, text)| (path.clone(), text.clone()))
         .collect();
 
@@ -1122,7 +1122,10 @@ async fn replay_and_diff(
         let (path, line) = model_locations
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(table))
-            .map_or_else(|| (first_migration.to_owned(), 1), |(_, loc)| loc.clone());
+            .map_or_else(
+                || (first_migration.to_owned(), 1u32),
+                |(_, loc)| (loc.0.clone(), loc.1),
+            );
         findings.push(finding(
             "schema_drift",
             "warning",
