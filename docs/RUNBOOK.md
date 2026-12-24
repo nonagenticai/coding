@@ -43,6 +43,7 @@ built for.
 | `CODING_RUNNER_ROOTS` | worker | `1` enables a named source's `root` subdirectory (multi-project workspaces); off by default |
 | `CODING_KATA_RUNTIME_CLASS` | worker | `coding-kata` |
 | `CODING_KATA_RUNTIME_CLASS_LARGE` | worker | RuntimeClass for `build`/`test`/`check`/`lint`, whose VM boots at its tier's memory (`coding-kata-large`). Unset → falls back to `CODING_KATA_RUNTIME_CLASS` |
+| `CODING_RUNNER_CARGO_JOBS` | worker | cargo compile jobs (`CARGO_BUILD_JOBS`) per job, 1..=8; unset = the runner's default of 1. Forwarded to the Pod as an env var; raise only with the compile tier's 10 GiB in mind (two rustc jobs share the VM) |
 | `CODING_RUNS_PULL_SECRET` | worker | image pull secret name, when the registry needs one |
 | `CODING_GITHUB_APP_ID`, `CODING_GITHUB_APP_INSTALLATION_ID`, `CODING_GITHUB_APP_PRIVATE_KEY_PATH` | api, worker | primary App identity (installed on `nonagenticai`) |
 | `CODING_GITHUB_PUBLIC_APP_ID`, `CODING_GITHUB_PUBLIC_APP_INSTALLATION_ID`, `CODING_GITHUB_PUBLIC_APP_PRIVATE_KEY_PATH` | api, worker | public App identity for sandbox-org repositories (installed on `conveyor-coding` with `administration: write`); all three set together |

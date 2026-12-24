@@ -3250,6 +3250,23 @@ fn sqlalchemy_dsn(url: &str) -> String {
     }
 }
 
+/// The `CARGO_BUILD_JOBS` value for this job, read from `CODING_RUNNER_CARGO_JOBS`.
+fn cargo_jobs() -> String {
+    cargo_jobs_from(
+        std::env::var(crate::sandbox::CARGO_JOBS_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The `CARGO_BUILD_JOBS` value for a raw `CODING_RUNNER_CARGO_JOBS` value: a valid count
+/// (1..=8), else one compile job at a time.
+fn cargo_jobs_from(raw: Option<&str>) -> String {
+    raw.and_then(crate::sandbox::cargo_jobs_from_env)
+        .unwrap_or(crate::sandbox::DEFAULT_CARGO_JOBS)
+        .to_string()
+}
+
 /// Whether this image carries `sccache`. Answered once per process: a binary cannot appear
 /// midway through a job, and every child would otherwise pay for the check.
 fn sccache_available() -> bool {
@@ -3337,15 +3354,15 @@ pub(crate) async fn run_child(
         .env("CARGO_TERM_COLOR", "never")
         .env("CARGO_TARGET_DIR", ctx.target_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
-        // ONE compile job at a time. The guest reports 8 CPUs to cargo regardless of the CPU
-        // limit — so without this cargo would run eight rustc processes. Measured 2026-11-19 on
-        // `agent`: the heaviest crate needs most of the VM by itself (`sccache: Compile
-        // terminated by signal 9` even with two jobs), while every other crate comes from sccache
-        // (886 hits, 0 misses). Serialising costs wall time on a warm cache and buys the verdict.
-        // The VM's memory comes from the Pod's RuntimeClass (`sandbox::resources_for`): compile
-        // kinds get the large kata profile, which boots the VM at its size instead of relying on
-        // hot-plug.
-        .env("CARGO_BUILD_JOBS", "1")
+        // ONE compile job at a time unless the worker set `CODING_RUNNER_CARGO_JOBS` (1..=8). The
+        // guest reports 8 CPUs to cargo regardless of the CPU limit — so without a bound cargo
+        // would run eight rustc processes. Measured 2026-11-19 on `agent` under the 6 GiB guest:
+        // the heaviest crate needs most of the VM by itself (`sccache: Compile terminated by
+        // signal 9` even with two jobs), while every other crate comes from sccache (886 hits, 0
+        // misses). The VM now boots at 9 GiB with a 10 GiB limit (`sandbox::resources_for`), so
+        // the worker may raise the count for repos whose crates fit two at a time — never for
+        // every repo at once without measuring the memory.
+        .env("CARGO_BUILD_JOBS", cargo_jobs())
         // CI's rust job sets this; without it every dev-profile artifact carries DWARF, which is
         // what makes a target directory multi-gigabyte. The gate exists to reproduce CI's
         // verdict, so it builds the way CI builds.
@@ -3801,6 +3818,17 @@ mod tests {
     use crate::runner::result::{
         AnalysisReport, DuplicationReport, FamilyReport, FamilyStatus, Findings,
     };
+
+    #[test]
+    fn cargo_jobs_defaults_to_one_and_honours_a_valid_count() {
+        assert_eq!(cargo_jobs_from(None), "1");
+        assert_eq!(cargo_jobs_from(Some("1")), "1");
+        assert_eq!(cargo_jobs_from(Some("2")), "2");
+        assert_eq!(cargo_jobs_from(Some(" 4 ")), "4");
+        assert_eq!(cargo_jobs_from(Some("0")), "1");
+        assert_eq!(cargo_jobs_from(Some("9")), "1");
+        assert_eq!(cargo_jobs_from(Some("two")), "1");
+    }
 
     #[test]
     fn a_job_with_zero_checks_and_zero_executed_tests_is_never_a_pass() {
