@@ -2492,7 +2492,7 @@ async fn dev_services_postgres_and_redis_export_dsns() {
         ])
     );
     let stdout = body["stdout"].as_str().expect("stdout");
-    assert!(stdout.contains("PostgreSQL 19"), "{stdout}");
+    assert!(stdout.contains("psql (PostgreSQL) 19.0"), "{stdout}");
     assert!(
         stdout.contains("db=postgres://postgres:postgres@127.0.0.1:5432/postgres"),
         "{stdout}"

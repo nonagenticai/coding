@@ -10,7 +10,10 @@
 )] // reason: flat scenario tests over one fake API.
 
 use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
@@ -19,7 +22,8 @@ use axum::extract::{Request as AxumRequest, State};
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool};
 use tower::ServiceExt;
 use tracing::Subscriber;
 use tracing::field::{Field, Visit};
@@ -762,13 +766,68 @@ fn assert_coded(error: AppError, status: StatusCode, code: &str) {
     }
 }
 
-async fn post_route(base: &str, body: Value) -> (StatusCode, Value) {
-    let pool = PgPoolOptions::new()
-        .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
-        .expect("lazy pool");
+struct TestDb {
+    pool: PgPool,
+    admin: PgPool,
+    schema: String,
+}
+
+static SCHEMA_SEQ: AtomicU64 = AtomicU64::new(0);
+
+impl TestDb {
+    async fn new() -> Self {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .expect("TEST_DATABASE_URL must point at a real Postgres");
+        let options = PgConnectOptions::from_str(&url).expect("parse TEST_DATABASE_URL");
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .expect("connect TEST_DATABASE_URL");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let seq = SCHEMA_SEQ.fetch_add(1, Ordering::Relaxed);
+        let schema = format!("github_gateway_{}_{nanos}_{seq}", std::process::id());
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+            .execute(&admin)
+            .await
+            .expect("create test schema");
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect_with(options.options([("search_path", schema.clone())]))
+            .await
+            .expect("connect test schema");
+        coding::db::migrate(&pool)
+            .await
+            .expect("migrate test schema");
+        Self {
+            pool,
+            admin,
+            schema,
+        }
+    }
+
+    async fn finish(self) {
+        let Self {
+            pool,
+            admin,
+            schema,
+        } = self;
+        pool.close().await;
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+            .execute(&admin)
+            .await
+            .expect("drop test schema");
+        admin.close().await;
+    }
+}
+
+async fn post_route(base: &str, pool: &PgPool, body: Value) -> (StatusCode, Value) {
     let allowed = vec![REPO.to_owned(), NO_AUTO_REPO.to_owned()];
     let state = AppState {
-        pool,
+        pool: pool.clone(),
         default_tenant: None,
         source_repos: allowed.clone(),
         output_repos: allowed.clone(),
@@ -1258,6 +1317,7 @@ async fn pr_metadata_and_draft_toggle() {
 /// Scenario: auto-merge and the merge queue can be armed and disarmed
 #[tokio::test]
 async fn auto_merge_and_queue_arm_disarm() {
+    let db = TestDb::new().await;
     let fake = Fake::new();
     let base = serve(fake.clone()).await;
     let capture = AuditCapture::default();
@@ -1266,6 +1326,7 @@ async fn auto_merge_and_queue_arm_disarm() {
 
     let (status, value) = post_route(
         &base,
+        &db.pool,
         json!({
             "op": "pulls_auto_merge_enable",
             "repo": REPO,
@@ -1281,6 +1342,7 @@ async fn auto_merge_and_queue_arm_disarm() {
 
     let (status, value) = post_route(
         &base,
+        &db.pool,
         json!({
             "op": "pulls_auto_merge_disable",
             "repo": REPO,
@@ -1295,6 +1357,7 @@ async fn auto_merge_and_queue_arm_disarm() {
 
     let (status, value) = post_route(
         &base,
+        &db.pool,
         json!({
             "op": "pulls_merge_queue_enqueue",
             "repo": REPO,
@@ -1310,6 +1373,7 @@ async fn auto_merge_and_queue_arm_disarm() {
 
     let (status, value) = post_route(
         &base,
+        &db.pool,
         json!({
             "op": "pulls_merge_queue_dequeue",
             "repo": REPO,
@@ -1324,6 +1388,7 @@ async fn auto_merge_and_queue_arm_disarm() {
 
     let (status, value) = post_route(
         &base,
+        &db.pool,
         json!({
             "op": "pulls_auto_merge_enable",
             "repo": NO_AUTO_REPO,
@@ -1369,6 +1434,7 @@ async fn auto_merge_and_queue_arm_disarm() {
     assert_eq!(api.len(), 1);
     assert_request(&api[0], "GET", "/repos/acme/app/pulls/7");
     assert_eq!(fake.unexpected(), 0);
+    db.finish().await;
 }
 
 /// @verify=CC-U12-05

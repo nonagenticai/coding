@@ -109,7 +109,7 @@ pub fn check_python_references(
     let source = code.as_bytes();
     let mut module_scope = Scope::default();
     collect_bindings(parsed.root_node(), source, &mut module_scope);
-    let mut scopes = vec![module_scope];
+    let mut scopes = Scopes::new(module_scope);
     let mut references = Vec::new();
     walk_node(parsed.root_node(), source, &mut scopes, &mut references);
 
@@ -125,7 +125,14 @@ pub fn check_python_references(
                 }
             }
             RefKind::Call | RefKind::Name => {
-                match resolve_name(&reference.name, &scopes, file_scope.as_ref(), path, tree) {
+                match resolve_name(
+                    &reference.name,
+                    reference.scope,
+                    &scopes,
+                    file_scope.as_ref(),
+                    path,
+                    tree,
+                ) {
                     Resolution::ResolvedInSnippet
                     | Resolution::ResolvedInFile
                     | Resolution::ResolvedInWorkspaceImport
@@ -218,6 +225,53 @@ struct Scope {
     stars: Vec<String>,
 }
 
+/// Nested scope frames held in an arena, so a reference created inside a function can be
+/// resolved against the scope chain that applied when it was pushed (frames are never popped
+/// from the arena, only from the active stack).
+#[derive(Debug, Default)]
+struct Scopes {
+    frames: Vec<(Option<usize>, Scope)>,
+    stack: Vec<usize>,
+}
+
+impl Scopes {
+    fn new(root: Scope) -> Self {
+        Self {
+            frames: vec![(None, root)],
+            stack: vec![0],
+        }
+    }
+
+    fn push(&mut self, scope: Scope) {
+        let parent = self.stack.last().copied();
+        self.frames.push((parent, scope));
+        self.stack.push(self.frames.len() - 1);
+    }
+
+    fn pop(&mut self) {
+        if self.stack.len() > 1 {
+            self.stack.pop();
+        }
+    }
+
+    fn current(&self) -> usize {
+        self.stack.last().copied().unwrap_or(0)
+    }
+
+    /// The scope chain from outermost to innermost for `scope`.
+    fn chain(&self, scope: usize) -> Vec<&Scope> {
+        let mut chain = Vec::new();
+        let mut cursor = Some(scope);
+        while let Some(id) = cursor {
+            let (parent, frame) = &self.frames[id];
+            chain.push(frame);
+            cursor = *parent;
+        }
+        chain.reverse();
+        chain
+    }
+}
+
 enum FileScope {
     Absent,
     Unreadable,
@@ -248,6 +302,8 @@ struct RawReference {
     kind: RefKind,
     line: u32,
     column: u32,
+    /// Innermost scope frame active when the reference was pushed.
+    scope: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,12 +349,13 @@ fn build_file_scope(tree: &Tree, path: &str) -> FileScope {
 
 fn resolve_name(
     name: &str,
-    scopes: &[Scope],
+    scope_id: usize,
+    scopes: &Scopes,
     file_scope: Option<&Scope>,
     base_path: Option<&str>,
     tree: &Tree,
 ) -> Resolution {
-    for scope in scopes.iter().rev() {
+    for scope in scopes.chain(scope_id).into_iter().rev() {
         if let Some(binding) = scope.imports.get(name) {
             return resolve_binding(tree, base_path, binding);
         }
@@ -315,7 +372,7 @@ fn resolve_name(
         }
     }
     let mut star_maybe_external = false;
-    for scope in scopes.iter().chain(file_scope) {
+    for scope in scopes.chain(scope_id).into_iter().chain(file_scope) {
         for raw in &scope.stars {
             let Some(module) = snippet_binding::resolve_python_module_name(base_path, raw) else {
                 star_maybe_external = true;
@@ -383,7 +440,7 @@ fn map_import_result(status: &str, symbol_status: Option<&str>) -> Resolution {
 
 fn resolve_attribute(
     reference: &RawReference,
-    scopes: &[Scope],
+    scopes: &Scopes,
     file_scope: Option<&Scope>,
     base_path: Option<&str>,
     tree: &Tree,
@@ -391,7 +448,7 @@ fn resolve_attribute(
     let Some(base) = reference.base.as_deref() else {
         return AttributeResolution::Skip;
     };
-    let Some(binding) = find_binding(base, scopes, file_scope) else {
+    let Some(binding) = find_binding(base, scopes, reference.scope, file_scope) else {
         // An unresolved bare receiver was already reported as its own reference.
         return AttributeResolution::Skip;
     };
@@ -421,10 +478,11 @@ fn resolve_attribute(
 
 fn find_binding<'a>(
     name: &str,
-    scopes: &'a [Scope],
+    scopes: &'a Scopes,
+    scope_id: usize,
     file_scope: Option<&'a Scope>,
 ) -> Option<&'a ImportedBinding> {
-    for scope in scopes.iter().rev() {
+    for scope in scopes.chain(scope_id).into_iter().rev() {
         if let Some(binding) = scope.imports.get(name) {
             return Some(binding);
         }
@@ -848,6 +906,7 @@ fn push_reference(
     source: &[u8],
     kind: RefKind,
     base: Option<String>,
+    scopes: &Scopes,
     refs: &mut Vec<RawReference>,
 ) {
     let Ok(text) = node.utf8_text(source) else {
@@ -868,10 +927,11 @@ fn push_reference(
         column: u32::try_from(start.column)
             .unwrap_or(u32::MAX)
             .saturating_add(1),
+        scope: scopes.current(),
     });
 }
 
-fn walk_node(node: Node<'_>, source: &[u8], scopes: &mut Vec<Scope>, refs: &mut Vec<RawReference>) {
+fn walk_node(node: Node<'_>, source: &[u8], scopes: &mut Scopes, refs: &mut Vec<RawReference>) {
     match node.kind() {
         "function_definition" | "async_function_definition" => {
             walk_function(node, source, scopes, refs);
@@ -954,7 +1014,7 @@ fn walk_node(node: Node<'_>, source: &[u8], scopes: &mut Vec<Scope>, refs: &mut 
         }
         "call" => walk_call(node, source, scopes, refs),
         "attribute" => walk_attribute(node, source, scopes, refs),
-        "identifier" => push_reference(node, source, RefKind::Name, None, refs),
+        "identifier" => push_reference(node, source, RefKind::Name, None, scopes, refs),
         "as_pattern" => {
             for child in named_children(node) {
                 if child.kind() != "as_pattern_target" {
@@ -980,7 +1040,7 @@ fn walk_node(node: Node<'_>, source: &[u8], scopes: &mut Vec<Scope>, refs: &mut 
 fn walk_target_reads(
     node: Node<'_>,
     source: &[u8],
-    scopes: &mut Vec<Scope>,
+    scopes: &mut Scopes,
     refs: &mut Vec<RawReference>,
 ) {
     match node.kind() {
@@ -1006,12 +1066,7 @@ fn walk_target_reads(
     }
 }
 
-fn walk_function(
-    node: Node<'_>,
-    source: &[u8],
-    scopes: &mut Vec<Scope>,
-    refs: &mut Vec<RawReference>,
-) {
+fn walk_function(node: Node<'_>, source: &[u8], scopes: &mut Scopes, refs: &mut Vec<RawReference>) {
     let children = named_children(node);
     let parameters = node.child_by_field_name("parameters").or_else(|| {
         children
@@ -1047,12 +1102,7 @@ fn walk_function(
     scopes.pop();
 }
 
-fn walk_class(
-    node: Node<'_>,
-    source: &[u8],
-    scopes: &mut Vec<Scope>,
-    refs: &mut Vec<RawReference>,
-) {
+fn walk_class(node: Node<'_>, source: &[u8], scopes: &mut Scopes, refs: &mut Vec<RawReference>) {
     let children = named_children(node);
     let superclasses = node.child_by_field_name("superclasses").or_else(|| {
         children
@@ -1084,12 +1134,7 @@ fn walk_class(
     scopes.pop();
 }
 
-fn walk_lambda(
-    node: Node<'_>,
-    source: &[u8],
-    scopes: &mut Vec<Scope>,
-    refs: &mut Vec<RawReference>,
-) {
+fn walk_lambda(node: Node<'_>, source: &[u8], scopes: &mut Scopes, refs: &mut Vec<RawReference>) {
     let children = named_children(node);
     let parameters = node.child_by_field_name("parameters").or_else(|| {
         children
@@ -1114,7 +1159,7 @@ fn walk_lambda(
 fn walk_parameter_expressions(
     parameters: Node<'_>,
     source: &[u8],
-    scopes: &mut Vec<Scope>,
+    scopes: &mut Scopes,
     refs: &mut Vec<RawReference>,
 ) {
     for child in named_children(parameters) {
@@ -1147,7 +1192,7 @@ fn walk_parameter_expressions(
 fn walk_comprehension(
     node: Node<'_>,
     source: &[u8],
-    scopes: &mut Vec<Scope>,
+    scopes: &mut Scopes,
     refs: &mut Vec<RawReference>,
 ) {
     let children = named_children(node);
@@ -1181,10 +1226,10 @@ fn walk_comprehension(
     scopes.pop();
 }
 
-fn walk_call(node: Node<'_>, source: &[u8], scopes: &mut Vec<Scope>, refs: &mut Vec<RawReference>) {
+fn walk_call(node: Node<'_>, source: &[u8], scopes: &mut Scopes, refs: &mut Vec<RawReference>) {
     if let Some(function) = node.child_by_field_name("function") {
         match function.kind() {
-            "identifier" => push_reference(function, source, RefKind::Call, None, refs),
+            "identifier" => push_reference(function, source, RefKind::Call, None, scopes, refs),
             "attribute" => walk_attribute(function, source, scopes, refs),
             _ => walk_node(function, source, scopes, refs),
         }
@@ -1203,7 +1248,7 @@ fn walk_call(node: Node<'_>, source: &[u8], scopes: &mut Vec<Scope>, refs: &mut 
 fn walk_attribute(
     node: Node<'_>,
     source: &[u8],
-    scopes: &mut Vec<Scope>,
+    scopes: &mut Scopes,
     refs: &mut Vec<RawReference>,
 ) {
     let Some(object) = node.child_by_field_name("object") else {
@@ -1211,7 +1256,7 @@ fn walk_attribute(
     };
     let attribute = node.child_by_field_name("attribute");
     if object.kind() == "identifier" {
-        push_reference(object, source, RefKind::Name, None, refs);
+        push_reference(object, source, RefKind::Name, None, scopes, refs);
         if let Some(attribute) = attribute
             && attribute.kind() == "identifier"
             && let Ok(base_text) = object.utf8_text(source)
@@ -1221,6 +1266,7 @@ fn walk_attribute(
                 source,
                 RefKind::Attribute,
                 Some(base_text.trim().to_owned()),
+                scopes,
                 refs,
             );
         }

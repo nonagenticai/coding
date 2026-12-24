@@ -1163,15 +1163,18 @@ pub fn background_start_argv(
 /// The exact argv that collects the tail of a foreground run's stdout and stderr.
 #[must_use]
 pub fn collect_argv(run_dir: &str, stdout_cap: usize, stderr_cap: usize) -> Vec<String> {
+    // COLLECT_SCRIPT itself tails `cap + 1` bytes so the caller can tell at a glance whether the
+    // stream was cut; passing the cap unmodified avoids a second increment that would clip the
+    // final byte of the tail.
     vec![
         "/bin/bash".to_owned(),
         "-c".to_owned(),
         COLLECT_SCRIPT.to_owned(),
         "coding-dev-collect".to_owned(),
         format!("{run_dir}/stdout.log"),
-        stdout_cap.saturating_add(1).to_string(),
+        stdout_cap.to_string(),
         format!("{run_dir}/stderr.log"),
-        stderr_cap.saturating_add(1).to_string(),
+        stderr_cap.to_string(),
     ]
 }
 
