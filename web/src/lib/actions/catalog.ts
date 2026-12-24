@@ -122,6 +122,7 @@ export const ACTION_GROUPS: readonly ActionGroupDef[] = [
 	{ key: 'packages', label: 'Packages' },
 	{ key: 'annotations', label: 'Annotations' },
 	{ key: 'projects', label: 'Projects' },
+	{ key: 'dev_env', label: 'Dev environment' },
 ];
 
 const GROUP_BY_KEY = new Map(ACTION_GROUPS.map((entry) => [entry.key, entry.label]));

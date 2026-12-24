@@ -20,10 +20,10 @@ if (!parsed) throw new Error('catalog fixture did not parse');
 const actions: ActionEntry[] = parsed.actions;
 
 const GROUP_COUNTS: Record<string, number> = {
-	execution: 29,
-	analysis: 25,
+	execution: 30,
+	analysis: 36,
 	security: 14,
-	github: 66,
+	github: 99,
 	workspace: 27,
 	contracts: 6,
 	testing: 31,
@@ -32,6 +32,7 @@ const GROUP_COUNTS: Record<string, number> = {
 	packages: 13,
 	annotations: 10,
 	projects: 9,
+	dev_env: 19,
 };
 
 const ENTRY_KEYS = [
@@ -73,7 +74,7 @@ describe('action catalog fixture covers the Rust serialized contract', () => {
 	it('parses into the documented catalog shape', () => {
 		expect(parsed).not.toBeNull();
 		expect(parsed?.version).toBe('1');
-		expect(actions).toHaveLength(243);
+		expect(actions).toHaveLength(307);
 		expect(rawActions()).toHaveLength(actions.length);
 	});
 
@@ -220,7 +221,7 @@ describe('action catalog fixture covers the Rust serialized contract', () => {
 				}
 			}
 		}
-		expect(ids.size).toBe(243);
+		expect(ids.size).toBe(307);
 	});
 
 	it('covers every execution target and destructive flag in all four target classes', () => {

@@ -262,8 +262,8 @@ describe('source field defaults and allowed source modes', () => {
 });
 
 describe('ActionForm renders a typed form for every catalog entry', () => {
-	it('renders the target badge, typed field widgets and submit label for all 243 entries', () => {
-		expect(actions).toHaveLength(243);
+	it('renders the target badge, typed field widgets and submit label for all 307 entries', () => {
+		expect(actions).toHaveLength(307);
 		for (const entry of actions) {
 			const { container } = render(ActionForm, {
 				action: entry,
@@ -474,11 +474,12 @@ describe('ActionForm normalizes job-target response shapes', () => {
 });
 
 describe('ActionForm renders the projects catalog group', () => {
-	it('groups the nine project actions under Projects as the last section', () => {
+	it('groups the nine project actions under Projects, followed by Dev environment', () => {
 		const groups = groupActions(actions);
-		expect(groups[groups.length - 1]?.key).toBe('projects');
-		expect(groups[groups.length - 1]?.label).toBe('Projects');
-		const projects = groups[groups.length - 1]?.actions ?? [];
+		expect(groups[groups.length - 1]?.key).toBe('dev_env');
+		expect(groups[groups.length - 1]?.label).toBe('Dev environment');
+		const projects = groups.find((group) => group.key === 'projects')?.actions ?? [];
+		expect(groups.find((group) => group.key === 'projects')?.label).toBe('Projects');
 		expect(projects.map((entry) => entry.id)).toEqual([
 			'projects.create',
 			'projects.list',

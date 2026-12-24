@@ -5,6 +5,8 @@
 // are omitted when absent, bindings carry `surface` + `operation`, and every endpoint is POST.
 // The contract test parses this fixture with `parseActionCatalog` and drives the typed form model
 // and widgets over every entry and every field kind.
+//
+// Generated from `coding::action_catalog::catalog()` at the U8 integration (307 actions).
 
 export const FIXTURE_VERSION = '1';
 
@@ -40,4552 +42,20602 @@ export const FIXTURE_GROUPS = [
 	'packages',
 	'annotations',
 	'projects',
+	'dev_env',
 ] as const;
 
 export const FIXTURE_TARGETS = ['job', 'github', 'workspace', 'session'] as const;
 
-const I64_MAX = 9_223_372_036_854_775_807;
-const U32_MAX = 4_294_967_295;
-
-const PROFILES = ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'];
-const ANALYZE_FAMILIES = [
-	'structure',
-	'complexity',
-	'duplication',
-	'dependency',
-	'quality',
-	'hunts',
-	'documentation',
-	'design',
-	'tests',
-	'data_architecture',
-];
-const GITHUB_OPERATIONS = [
-	'pr_state',
-	'pr_checks',
-	'pr_files',
-	'pr_comments',
-	'issue',
-	'issue_comments',
-	'branch',
-	'compare',
-	'pr_comment',
-	'issue_comment',
-];
-const EVALUATE_KINDS = ['check', 'test', 'lint', 'build'];
-const CONTRACT_MODES = ['check', 'dead_surface', 'flow', 'graphql'];
-const STEP_KINDS = ['test', 'check', 'lint', 'build'];
-const REPORT_FORMATS = ['junit', 'trx', 'go_test_json'];
-const COVERAGE_FORMATS = [
-	'lcov',
-	'pytest_json',
-	'llvm_cov_json',
-	'go_coverprofile',
-	'istanbul_json',
-	'jacoco',
-	'cobertura',
-	'gcovr',
-];
-const PACKAGE_MANAGERS = ['cargo', 'uv', 'pip', 'poetry', 'npm', 'pnpm', 'yarn', 'bun'];
-const ECOSYSTEMS = ['rust', 'python', 'javascript'];
-const SYSTEM_MANAGERS = ['apt-get', 'apk', 'dnf', 'yum', 'brew', 'pacman', 'zypper'];
-const SCRIPT_FORMATS = ['shell'];
-const SEVERITIES = ['info', 'low', 'medium', 'high', 'critical'];
-const SECURITY_LEVELS = ['strict', 'standard', 'relaxed'];
-const SCAN_TYPES = ['full', 'quick', 'targeted'];
-const VALIDATION_LANGUAGES = [
-	'rust',
-	'python',
-	'javascript',
-	'typescript',
-	'tsx',
-	'go',
-	'c',
-	'cpp',
-	'java',
-	'csharp',
-];
-const SECURITY_LANGUAGES = [
-	'rust',
-	'python',
-	'javascript',
-	'typescript',
-	'go',
-	'java',
-	'csharp',
-	'c',
-	'cpp',
-	'ruby',
-	'php',
-	'shell',
-	'yaml',
-	'dockerfile',
-	'terraform',
-];
-const ANALYSES = ['cycles', 'coupling', 'routes', 'dead_code', 'boundaries'];
-const STATES = ['open', 'closed', 'all'];
-const WRITE_STATES = ['open', 'closed'];
-const REVIEW_EVENTS = ['approve', 'request_changes', 'comment'];
-const MERGE_METHODS = ['merge', 'squash', 'rebase'];
-const INSIGHT_TYPES = ['architecture', 'security', 'performance', 'maintainability', 'quality', 'testing'];
-const ANNOTATION_TARGET_KINDS = ['workspace_revision', 'job'];
-const ANNOTATION_KINDS = ['note', 'review', 'proposal', 'evidence'];
-
-type Extra = {
-	required?: boolean;
-	enum_values?: string[];
-	default?: unknown;
-	limits?: Record<string, number | string | undefined>;
-	item_kind?: string;
-};
-
-function compactLimits(limits: Extra['limits']): Record<string, number | string> | undefined {
-	if (!limits) return undefined;
-	const out: Record<string, number | string> = {};
-	for (const [key, value] of Object.entries(limits)) {
-		if (value !== undefined) out[key] = value;
-	}
-	return Object.keys(out).length > 0 ? out : undefined;
-}
-
-function field(
-	name: string,
-	title: string,
-	description: string,
-	kind: string,
-	extra: Extra = {},
-): Record<string, unknown> {
-	const out: Record<string, unknown> = {
-		name,
-		title,
-		description,
-		kind,
-		required: extra.required === true,
-	};
-	if (extra.enum_values && extra.enum_values.length > 0) out.enum_values = extra.enum_values;
-	if (extra.default !== undefined) out.default = extra.default;
-	const limits = compactLimits(extra.limits);
-	if (limits) out.limits = limits;
-	if (extra.item_kind !== undefined) out.item_kind = extra.item_kind;
-	return out;
-}
-
-const str = (name: string, title: string, description: string, extra: Extra = {}) =>
-	field(name, title, description, 'string', extra);
-const text = (name: string, title: string, description: string, extra: Extra = {}) =>
-	field(name, title, description, 'text', extra);
-const choice = (name: string, title: string, description: string, values: string[], extra: Extra = {}) =>
-	field(name, title, description, 'enum', { ...extra, enum_values: values });
-const integer = (
-	name: string,
-	title: string,
-	description: string,
-	min: number,
-	max: number,
-	extra: Extra = {},
-) => field(name, title, description, 'integer', { ...extra, limits: { min, max } });
-const bool = (name: string, title: string, description: string, extra: Extra = {}) =>
-	field(name, title, description, 'boolean', extra);
-const list = (name: string, title: string, description: string, extra: Extra = {}) =>
-	field(name, title, description, 'list', { item_kind: 'string', ...extra });
-const pathField = (name: string, title: string, description: string, extra: Extra = {}) =>
-	field(name, title, description, 'path', extra);
-const fileField = (name: string, title: string, description: string, extra: Extra = {}) =>
-	field(name, title, description, 'file', extra);
-const repoField = (name: string, title: string, description: string, extra: Extra = {}) =>
-	field(name, title, description, 'repo', extra);
-const refField = (name: string, title: string, description: string, extra: Extra = {}) =>
-	field(name, title, description, 'ref', extra);
-const sourceField = (name: string, title: string, description: string, extra: Extra = {}) =>
-	field(name, title, description, 'source', extra);
-const snippetField = (name: string, title: string, description: string, extra: Extra = {}) =>
-	field(name, title, description, 'snippet', extra);
-const editsField = (name: string, title: string, description: string, extra: Extra = {}) =>
-	field(name, title, description, 'edits', extra);
-const namedSourcesField = (name: string, title: string, description: string, extra: Extra = {}) =>
-	field(name, title, description, 'named_sources', extra);
-const testCasesField = (name: string, title: string, description: string, extra: Extra = {}) =>
-	field(name, title, description, 'test_cases', extra);
-
-type Flags = { requires_repo?: boolean; requires_source?: boolean; destructive?: boolean };
-
-function entry(
-	id: string,
-	group: string,
-	title: string,
-	description: string,
-	target: string,
-	binding: Record<string, unknown>,
-	endpointPath: string,
-	fields: Record<string, unknown>[],
-	flags: Flags = {},
-): Record<string, unknown> {
-	return {
-		id,
-		group,
-		title,
-		description,
-		target,
-		binding,
-		requires_repo: flags.requires_repo === true,
-		requires_source: flags.requires_source === true,
-		destructive: flags.destructive === true,
-		endpoint: { method: 'POST', path: endpointPath },
-		fields,
-	};
-}
-
-const routeBinding = (path: string) => ({ surface: 'route', operation: { method: 'POST', path } });
-
-// ── execution: every accepted job kind (src/action_catalog/jobs.rs) ────────────────────────
-
-const jobSource = () =>
-	sourceField(
-		'source',
-		'Source',
-		'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
-		{ required: true },
-	);
-const optionalSource = () =>
-	sourceField(
-		'source',
-		'Source',
-		'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
-	);
-const jobProfile = () =>
-	choice('profile', 'Profile', 'Toolchain family; omitted detects from the source tree.', PROFILES, {
-		default: 'rust',
-	});
-const jobTimeout = () =>
-	integer('timeout_seconds', 'Timeout (seconds)', 'Job timeout in seconds, 1..=86400.', 1, 86_400, {
-		default: 900,
-	});
-const jobIdempotency = () =>
-	str(
-		'idempotency_key',
-		'Idempotency key',
-		'Replay with the same key returns the original job for this tenant.',
-	);
-
-function jobOptionFields(includeTestOptions: boolean): Record<string, unknown>[] {
-	const fields = [
-		bool('skip_doc_tests', 'Skip doc tests', 'Rust check/test only: omit the doctest step.'),
-		str(
-			'test_filter',
-			'Test filter',
-			'Restrict test/check to matching tests (nextest -E, pytest -k, bun -t, npm -- filter).',
-			{ limits: { max_length: 512 } },
-		),
-		bool(
-			'integration',
-			'Integration tests',
-			'test/check on java, go or csharp: run the integration-test plan.',
-		),
-		list(
-			'build_args',
-			'Build args',
-			'Extra allowlisted build-tool arguments for test/check/build/lint on java, csharp, go.',
-		),
-	];
-	if (includeTestOptions) {
-		fields.push(
-			bool('coverage', 'Coverage', 'test only: compute a coverage report into result.coverage.'),
-			bool(
-				'list_tests',
-				'List tests',
-				'test only: list test names into result.list_tests instead of running them.',
-			),
-			bool('race', 'Race detector', 'Go test only: run go test with -race.'),
-		);
-	}
-	return fields;
-}
-
-function gateFields(includeTestOptions: boolean): Record<string, unknown>[] {
-	return [jobSource(), jobProfile(), jobTimeout(), jobIdempotency(), ...jobOptionFields(includeTestOptions)];
-}
-
-function parityFields(kind: 'openapi' | 'schema' | 'behaviour'): Record<string, unknown>[] {
-	const fields = [
-		namedSourcesField(
-			'sources',
-			'Named sources',
-			'At least two named sources, each with name, profile and source; the target carries the rewrite contract and the others are pinned origins.',
-			{ required: true },
-		),
-		str('target', 'Target source', 'Name of the source whose contract is compared (default target).', {
-			default: 'target',
-		}),
-	];
-	if (kind !== 'openapi') {
-		fields.push(
-			text(
-				'schema',
-				'Schema contract',
-				'JSON object matching the typed parity schema contract (parity_schema).',
-			),
-		);
-	}
-	if (kind === 'behaviour') {
-		fields.push(
-			text(
-				'behaviour',
-				'Behaviour contract',
-				'JSON object matching the typed parity behaviour contract (parity_behaviour).',
-				{ required: true },
-			),
-		);
-	}
-	return fields;
-}
-
-function intelligenceFields(includeDiagrams: boolean, includeAnchors: boolean): Record<string, unknown>[] {
-	const fields = [
-		jobSource(),
-		jobTimeout(),
-		jobIdempotency(),
-		pathField('path_prefix', 'Path prefix', 'Restrict analysis to files under this relative directory.'),
-		list('include', 'Include globs', 'Keep only paths matching these globs.', { limits: { max_items: 64 } }),
-		list('exclude', 'Exclude globs', 'Skip paths matching these globs.', { limits: { max_items: 64 } }),
-		list('languages', 'Languages', 'Restrict analysis to these language names.'),
-		list('analyses', 'Graph analyses', 'Graph only: cycles, coupling, routes, dead_code, boundaries.'),
-		list('paths', 'Changed paths', 'Impact only: changed paths relative to the tree root.'),
-		bool(
-			'include_workspace_diff',
-			'Include workspace diff',
-			'Impact only: include the workspace diff when the source is a workspace.',
-		),
-	];
-	if (includeDiagrams) {
-		fields.push(
-			str(
-				'diagrams',
-				'Diagrams',
-				'JSON list of {kind, formats?} entries (at least one); kind is class, package, component, sequence, er or use_case.',
-				{ required: true, limits: { min_items: 1 } },
-			),
-		);
-	}
-	if (includeAnchors) {
-		fields.push(str('anchors', 'Anchors', 'JSON list of artifact anchors to trace against the tree.'));
-	}
-	return fields;
-}
-
-const jobEntries: Record<string, unknown>[] = [
-	entry(
-		'job.test',
-		'execution',
-		'Run tests',
-		"Run the repository's test suite and return normalized results.",
-		'job',
-		{ surface: 'job', operation: 'test' },
-		'/api/jobs',
-		gateFields(true),
-	),
-	entry(
-		'job.lint',
-		'execution',
-		'Run linters',
-		"Run the repository's linters/formatters and return their parsed output.",
-		'job',
-		{ surface: 'job', operation: 'lint' },
-		'/api/jobs',
-		gateFields(false),
-	),
-	entry(
-		'job.build',
-		'execution',
-		'Build',
-		'Compile or build the repository.',
-		'job',
-		{ surface: 'job', operation: 'build' },
-		'/api/jobs',
-		gateFields(false),
-	),
-	entry(
-		'job.check',
-		'execution',
-		'Pre-commit check',
-		'Format, lint and test the repository in one Pod and one clone.',
-		'job',
-		{ surface: 'job', operation: 'check' },
-		'/api/jobs',
-		gateFields(true),
-	),
-	entry(
-		'job.format',
-		'execution',
-		'Format',
-		'Rewrite the tree with its formatter and return the changed files; the workspace is not touched by the job itself.',
-		'job',
-		{ surface: 'job', operation: 'format' },
-		'/api/jobs',
-		[jobSource(), jobProfile(), jobTimeout(), jobIdempotency()],
-	),
-	entry(
-		'job.lock',
-		'execution',
-		'Refresh lockfile',
-		'Re-resolve the lockfile and return the changed lockfile(s).',
-		'job',
-		{ surface: 'job', operation: 'lock' },
-		'/api/jobs',
-		[jobSource(), jobProfile(), jobTimeout(), jobIdempotency()],
-	),
-	entry(
-		'job.command',
-		'execution',
-		'Run command',
-		'Execute one bounded, allowlisted argv directly in the Pod (no shell).',
-		'job',
-		{ surface: 'job', operation: 'command' },
-		'/api/jobs',
-		[
-			jobSource(),
-			jobProfile(),
-			jobTimeout(),
-			jobIdempotency(),
-			list('argv', 'argv', 'Program and arguments; argv[0] and its subcommand are allowlisted.', {
-				required: true,
-			}),
-			pathField('cwd', 'Working directory', 'Relative directory inside the source tree.'),
-			bool('mutates', 'Mutates files', 'Return changed files (gzip+base64) instead of only command output.'),
-			integer(
-				'timeout',
-				'Command timeout (seconds)',
-				'Per-command timeout; omitted uses the job deadline.',
-				1,
-				86_400,
-			),
-			bool('services_postgres', 'Postgres service', 'Start a throwaway PostgreSQL and export its URL.'),
-			bool('services_redis', 'Redis service', 'Start a throwaway Redis and export its URL.'),
-		],
-	),
-	entry(
-		'job.evaluate',
-		'execution',
-		'Evaluate edits',
-		"Apply proposed edits to an ephemeral copy, run the profile's check plan and return the diff and checks without touching the workspace.",
-		'job',
-		{ surface: 'job', operation: 'evaluate' },
-		'/api/jobs',
-		[
-			jobSource(),
-			jobProfile(),
-			jobTimeout(),
-			jobIdempotency(),
-			editsField(
-				'changes',
-				'Changes',
-				'Workspace edit operations to trial (write, edit, patch, mkdir, delete, move, copy).',
-			),
-			integer(
-				'expected_revision',
-				'Expected revision',
-				'Refuse a stale workspace with revision_conflict.',
-				0,
-				I64_MAX,
-			),
-			choice(
-				'evaluate_kind',
-				'Plan',
-				'Which runnable plan to evaluate with; omitted means check.',
-				EVALUATE_KINDS,
-			),
-			str('target', 'Target slice', 'Named slice whose workspace receives the changes.'),
-		],
-	),
-	entry(
-		'job.analyze',
-		'execution',
-		'Analyze',
-		'Run static-analysis families over a source tree: structure, complexity, duplication, dependency inventory, quality linters and security hunts.',
-		'job',
-		{ surface: 'job', operation: 'analyze' },
-		'/api/jobs',
-		[
-			jobSource(),
-			jobTimeout(),
-			jobIdempotency(),
-			list('families', 'Families', 'Families to run; empty means every applicable family.', {
-				item_kind: 'enum',
-				enum_values: ANALYZE_FAMILIES,
-			}),
-			pathField('path_prefix', 'Path prefix', 'Restrict analysis to files under this relative directory.'),
-			list('include', 'Include globs', 'Keep only paths matching these globs (at most 64).', {
-				limits: { max_items: 64 },
-			}),
-			list('exclude', 'Exclude globs', 'Skip paths matching these globs (at most 64).', {
-				limits: { max_items: 64 },
-			}),
-			list('languages', 'Languages', 'Restrict analysis to these language names.'),
-		],
-	),
-	entry(
-		'job.scan',
-		'execution',
-		'Security scan',
-		'Scan a source tree for committed secrets, vulnerable dependencies and infrastructure-as-code misconfiguration; degraded checks are reported, never clean.',
-		'job',
-		{ surface: 'job', operation: 'scan' },
-		'/api/jobs',
-		[jobSource(), jobTimeout(), jobIdempotency()],
-	),
-	entry(
-		'job.sbom',
-		'execution',
-		'SBOM',
-		'Build a software bill of materials over a source tree.',
-		'job',
-		{ surface: 'job', operation: 'sbom' },
-		'/api/jobs',
-		[jobSource(), jobTimeout(), jobIdempotency()],
-	),
-	entry(
-		'job.sbom_vulns',
-		'execution',
-		'SBOM vulnerabilities',
-		'Catalog the source tree with syft and scan the SBOM for known vulnerabilities with grype.',
-		'job',
-		{ surface: 'job', operation: 'sbom_vulns' },
-		'/api/jobs',
-		[jobSource(), jobTimeout(), jobIdempotency()],
-	),
-	entry(
-		'job.image_scan',
-		'execution',
-		'Image scan',
-		"Vulnerability scan of a container image reference or a source tree's Dockerfile.",
-		'job',
-		{ surface: 'job', operation: 'image_scan' },
-		'/api/jobs',
-		[
-			optionalSource(),
-			str('image', 'Image', 'Container image reference, e.g. ghcr.io/org/name:tag. Omit source when set.'),
-			jobTimeout(),
-			jobIdempotency(),
-		],
-	),
-	entry(
-		'job.github',
-		'execution',
-		'GitHub PR/issue read',
-		'Read PR state/checks/files/comments or an issue, or post a comment, worker-side.',
-		'job',
-		{ surface: 'job', operation: 'github' },
-		'/api/jobs',
-		[
-			choice('operation', 'Operation', 'GitHub read or comment operation.', GITHUB_OPERATIONS, {
-				required: true,
-			}),
-			repoField('repo', 'Repository', 'owner/name on github.com.', { required: true }),
-			integer('number', 'PR/issue number', 'PR or issue number for numbered operations.', 1, I64_MAX),
-			refField('ref', 'Ref', 'Branch/ref for branch and compare.'),
-			refField('base', 'Base ref', 'Base ref for compare.'),
-			text('body', 'Comment body', 'Comment body for pr_comment or issue_comment.'),
-			integer('page', 'Page', '1-based page for paged reads.', 1, 1_000),
-			integer('per_page', 'Per page', 'Items per page (1..=100).', 1, 100),
-			jobTimeout(),
-			jobIdempotency(),
-		],
-		{ requires_repo: true },
-	),
-	entry(
-		'job.github_op',
-		'execution',
-		'Deliver branch and PR',
-		'Deliver a bounded tree as a branch and a pull request (worker-side; no Pod).',
-		'job',
-		{ surface: 'job', operation: 'github_op' },
-		'/api/jobs',
-		[
-			jobSource(),
-			repoField('repo', 'Target repository', 'owner/name on github.com.', { required: true }),
-			refField('base', 'Base branch', 'Branch the PR is based on.', { default: 'main' }),
-			str('branch_prefix', 'Branch prefix', 'Created branch is <prefix>/<job id>.', {
-				default: 'coding/deliver',
-			}),
-			str('title', 'PR title', 'Required PR title.', { required: true }),
-			text('body', 'PR body', 'Pull request body.'),
-			refField('branch', 'Branch', 'Explicit branch name; must start with <branch_prefix>/.'),
-			text('commit_message', 'Commit message', 'Defaults to title and body.'),
-			bool('draft', 'Draft', 'Open the PR as a draft.'),
-			list('include', 'Include globs', 'Deliver only paths matching these globs.'),
-			list('exclude', 'Exclude globs', 'Skip paths matching these globs.'),
-			pathField('root', 'Root', 'Workspace subtree whose contents become the repository root.'),
-			bool('prune', 'Prune', 'Delete imported paths absent from the delivered subtree.'),
-			bool('mark_ready', 'Mark ready', 'Mark a draft PR ready for review after creating it.'),
-			jobTimeout(),
-			jobIdempotency(),
-		],
-		{ requires_repo: true, requires_source: true, destructive: true },
-	),
-	entry(
-		'job.dependency_upgrade',
-		'execution',
-		'Upgrade dependencies',
-		'Outdated lookup, or rewrite the lockfile within manifest constraints when apply is set.',
-		'job',
-		{ surface: 'job', operation: 'dependency_upgrade' },
-		'/api/jobs',
-		[
-			jobSource(),
-			jobProfile(),
-			jobTimeout(),
-			jobIdempotency(),
-			bool('apply', 'Apply', 'Rewrite the lockfile and return changed files.'),
-			list('packages', 'Packages', 'Restrict to these direct dependency names; empty means all outdated.'),
-		],
-		{ destructive: true },
-	),
-	entry(
-		'job.crate_map',
-		'execution',
-		'PyPI to crate map',
-		'Return the compiled-in PyPI package to Rust crate mapping.',
-		'job',
-		{ surface: 'job', operation: 'crate_map' },
-		'/api/jobs',
-		[jobSource(), jobTimeout(), jobIdempotency()],
-	),
-	entry(
-		'job.repo_create',
-		'execution',
-		'Create repository',
-		'Create a new repository in an allowlisted GitHub organisation (worker-side).',
-		'job',
-		{ surface: 'job', operation: 'repo_create' },
-		'/api/jobs',
-		[
-			repoField('repo', 'Repository', 'org/name; the organisation must be allowlisted.', {
-				required: true,
-			}),
-			bool('private', 'Private', 'Whether the new repository is private.', { default: true }),
-			str('description', 'Description', 'Optional GitHub description (at most 350 characters).', {
-				limits: { max_length: 350 },
-			}),
-			jobTimeout(),
-			jobIdempotency(),
-		],
-		{ destructive: true },
-	),
-	entry(
-		'job.parity_openapi',
-		'execution',
-		'Parity: OpenAPI diff',
-		'Compare the OpenAPI contracts of named sources.',
-		'job',
-		{ surface: 'job', operation: 'parity_openapi' },
-		'/api/jobs',
-		parityFields('openapi'),
-	),
-	entry(
-		'job.parity_schema',
-		'execution',
-		'Parity: schema diff',
-		'Compare database schemas of named sources.',
-		'job',
-		{ surface: 'job', operation: 'parity_schema' },
-		'/api/jobs',
-		parityFields('schema'),
-	),
-	entry(
-		'job.parity_behaviour',
-		'execution',
-		'Parity: behaviour diff',
-		'Replay recorded requests against named sources and compare responses.',
-		'job',
-		{ surface: 'job', operation: 'parity_behaviour' },
-		'/api/jobs',
-		parityFields('behaviour'),
-	),
-	entry(
-		'job.repo_tree',
-		'execution',
-		'Read repository tree',
-		"Return a branch's pinned tree: sorted {path, blob_sha} entries, capped.",
-		'job',
-		{ surface: 'job', operation: 'repo_tree' },
-		'/api/jobs',
-		[
-			repoField('repo', 'Repository', 'owner/name on github.com.', { required: true }),
-			refField('ref', 'Ref', 'Branch, tag or commit.', { default: 'main' }),
-			pathField('prefix', 'Prefix', 'Restrict to entries under this relative path.'),
-			integer('limit', 'Limit', 'Most entries to return.', 1, 20_000),
-			jobTimeout(),
-			jobIdempotency(),
-		],
-		{ requires_repo: true },
-	),
-	entry(
-		'job.repo_file',
-		'execution',
-		'Read repository file',
-		"Return one file's exact UTF-8 text at a ref with its blob sha and sha256.",
-		'job',
-		{ surface: 'job', operation: 'repo_file' },
-		'/api/jobs',
-		[
-			repoField('repo', 'Repository', 'owner/name on github.com.', { required: true }),
-			refField('ref', 'Ref', 'Branch, tag or commit.', { default: 'main' }),
-			pathField('path', 'Path', 'File path relative to the repository root.', { required: true }),
-			jobTimeout(),
-			jobIdempotency(),
-		],
-		{ requires_repo: true },
-	),
-	entry(
-		'job.graph',
-		'execution',
-		'Code graph',
-		'Deterministic multi-language code graph (coding.graph/1) over a source tree.',
-		'job',
-		{ surface: 'job', operation: 'graph' },
-		'/api/jobs',
-		intelligenceFields(false, false),
-		{ requires_source: true },
-	),
-	entry(
-		'job.diagram',
-		'execution',
-		'Diagrams',
-		'Programmatic UML/architecture diagrams (coding.diagram/1) over a source tree.',
-		'job',
-		{ surface: 'job', operation: 'diagram' },
-		'/api/jobs',
-		intelligenceFields(true, false),
-		{ requires_source: true },
-	),
-	entry(
-		'job.architecture',
-		'execution',
-		'Architecture',
-		'Architecture artifact bundle (coding.architecture/1) over a source tree.',
-		'job',
-		{ surface: 'job', operation: 'architecture' },
-		'/api/jobs',
-		intelligenceFields(false, false),
-		{ requires_source: true },
-	),
-	entry(
-		'job.traceability',
-		'execution',
-		'Traceability',
-		'BDD and artifact-anchor traceability (coding.traceability/1) over a source tree.',
-		'job',
-		{ surface: 'job', operation: 'traceability' },
-		'/api/jobs',
-		intelligenceFields(false, true),
-		{ requires_source: true },
-	),
-	entry(
-		'job.impact',
-		'execution',
-		'Impact analysis',
-		'Change impact (coding.impact/1) for changed paths over a source tree.',
-		'job',
-		{ surface: 'job', operation: 'impact' },
-		'/api/jobs',
-		intelligenceFields(false, false),
-		{ requires_source: true },
-	),
-];
-
-// ── analysis: families, hunts and validation/analysis routes (analyze.rs) ────────────────
-
-function analyzeFamilyFields(): Record<string, unknown>[] {
-	return [
-		sourceField(
-			'source',
-			'Source',
-			'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
-			{ required: true },
-		),
-		integer('timeout_seconds', 'Timeout (seconds)', 'Job timeout in seconds, 1..=86400.', 1, 86_400, {
-			default: 900,
-		}),
-		jobIdempotency(),
-		pathField('path_prefix', 'Path prefix', 'Restrict analysis to files under this relative directory.'),
-		list('include', 'Include globs', 'Keep only paths matching these globs (at most 64).', {
-			limits: { max_items: 64 },
-		}),
-		list('exclude', 'Exclude globs', 'Skip paths matching these globs (at most 64).', {
-			limits: { max_items: 64 },
-		}),
-		list('languages', 'Languages', 'Restrict analysis to these language names.'),
-	];
-}
-
-function analyzeRoute(
-	id: string,
-	title: string,
-	description: string,
-	path: string,
-	fields: Record<string, unknown>[],
-) {
-	return entry(id, 'analysis', title, description, 'workspace', routeBinding(path), path, fields);
-}
-
-const WORKSPACE_ID_ANALYSIS = () => str('id', 'Workspace', 'Workspace id to analyze.', { required: true });
-
-function analyzeScopeFields(): Record<string, unknown>[] {
-	return [
-		WORKSPACE_ID_ANALYSIS(),
-		pathField('path_prefix', 'Path prefix', 'Restrict analysis to files under this relative directory.'),
-		list('include', 'Include globs', 'Keep only paths matching these globs.'),
-		list('exclude', 'Exclude globs', 'Skip paths matching these globs.'),
-		list('languages', 'Languages', 'Restrict analysis to these language names.'),
-	];
-}
-
-const huntCommonFields = () => [
-	sourceField(
-		'source',
-		'Source',
-		'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
-		{ required: true },
-	),
-	integer('timeout_seconds', 'Timeout (seconds)', 'Job timeout in seconds, 1..=86400.', 1, 86_400, {
-		default: 900,
-	}),
-	jobIdempotency(),
-];
-
-const huntProfileFields = () => [
-	choice(
-		'profile',
-		'Profile',
-		'Hunt profile to apply (rust, python, js, go, c, java, csharp); omitted scans detected languages.',
-		PROFILES,
-	),
-	list('include', 'Include globs', 'Keep only paths matching these relative globs.'),
-	list('exclude', 'Exclude globs', 'Skip paths matching these relative globs.'),
-];
-
-const analyzeEntries: Record<string, unknown>[] = [
-	...[
-		['structure', 'Structure analysis', 'Files, symbols and lines of code from the tree-sitter outline.'],
-		['complexity', 'Complexity analysis', 'Bounded per-function complexity metrics (top-N).'],
-		[
-			'duplication',
-			'Duplication analysis',
-			'Deterministic exact, normalized and near code-duplication clusters.',
-		],
-		['dependency', 'Dependency inventory', 'Lockfile/manifest dependency inventory.'],
-		['quality', 'Quality linters', 'Existing linter diagnostics (clippy, ruff, eslint, go vet).'],
-		['hunts', 'Security hunts', 'Security rules from clippy, ruff S rules and semgrep community rules.'],
-	].map(([family, title, description]) =>
-		entry(
-			`analyze.${family}`,
-			'analysis',
-			title!,
-			description!,
-			'job',
-			{ surface: 'analyze', operation: family },
-			'/api/jobs',
-			analyzeFamilyFields(),
-			{ requires_source: true },
-		),
-	),
-	entry(
-		'analyze.documentation',
-		'analysis',
-		'Documentation analysis',
-		'Public-symbol doc coverage, missing docs, TODO/commented-code inventories, heuristic stale references, broken relative links and docs-sync with changed lines.',
-		'job',
-		{ surface: 'analyze', operation: 'documentation' },
-		'/api/jobs',
-		[
-			...analyzeFamilyFields(),
-			integer(
-				'max_files',
-				'Maximum files',
-				'Maximum eligible files read before the scan is marked incomplete (1..=5000).',
-				1,
-				5000,
-			),
-			str(
-				'changed_base_revision',
-				'Changed base revision',
-				'Workspace revision or git ref the change is relative to (docs-sync needs changed_lines in the runner).',
-			),
-			text(
-				'changed_lines',
-				'Changed lines JSON',
-				'JSON array of {path, start_line, end_line} changed line ranges for docs-sync (at most 500 files).',
-			),
-		],
-		{ requires_source: true },
-	),
-	entry(
-		'analyze.design',
-		'analysis',
-		'Design analysis',
-		'Function length, parameter count, nesting depth, boolean-flag parameters, wildcard imports, typing hygiene, suppression inventory and recomputed graph facts (cycles, dead code, architecture rules, fan-out).',
-		'job',
-		{ surface: 'analyze', operation: 'design' },
-		'/api/jobs',
-		[
-			...analyzeFamilyFields(),
-			integer(
-				'max_function_length',
-				'Maximum function length',
-				'Maximum function length in lines before long_function fires (1..=10000; default 50).',
-				1,
-				10000,
-			),
-			integer(
-				'max_parameters',
-				'Maximum parameters',
-				'Maximum parameter count before parameter_count fires (1..=255; default 5).',
-				1,
-				255,
-			),
-			integer(
-				'max_nesting_depth',
-				'Maximum nesting depth',
-				'Maximum nesting depth before nesting_depth fires (1..=64; default 4).',
-				1,
-				64,
-			),
-			integer(
-				'max_fan_out',
-				'Maximum fan-out',
-				'Maximum outbound imports per module before high_fan_out fires (1..=1000; default 10).',
-				1,
-				1000,
-			),
-			list(
-				'enabled_rules',
-				'Enabled rules',
-				'Rule ids to run: long_function, parameter_count, nesting_depth, boolean_flag_parameter, wildcard_import, circular_import, typing_hygiene, suppressions, dead_code, architecture_rules, fan_out; empty means every rule.',
-				{ limits: { max_items: 32 } },
-			),
-			str(
-				'changed_base_revision',
-				'Changed base revision',
-				'Workspace revision or git ref the change is relative to.',
-			),
-			text(
-				'changed_lines',
-				'Changed lines JSON',
-				'JSON array of {path, start_line, end_line} changed line ranges for new-suppression checks (at most 500 files).',
-			),
-		],
-		{ requires_source: true },
-	),
-	entry(
-		'analyze.tests',
-		'analysis',
-		'Tests and coverage analysis',
-		'Tri-state coverage threshold gate, patch coverage on changed lines, coverage delta against a base report and test-quality rules (skipped, assertion-free, untested change, flaky).',
-		'job',
-		{ surface: 'analyze', operation: 'tests' },
-		'/api/jobs',
-		[
-			...analyzeFamilyFields(),
-			choice(
-				'coverage_format',
-				'Coverage format',
-				'Format of coverage_report: lcov, pytest_json, llvm_cov_json, go_coverprofile, istanbul_json, jacoco, cobertura or gcovr.',
-				[
-					'lcov',
-					'pytest_json',
-					'llvm_cov_json',
-					'go_coverprofile',
-					'istanbul_json',
-					'jacoco',
-					'cobertura',
-					'gcovr',
-				],
-			),
-			text(
-				'coverage_report',
-				'Coverage report',
-				'Coverage report text in the chosen format (at most 32 MiB).',
-			),
-			text(
-				'coverage_lines',
-				'Coverage lines JSON',
-				'Pre-summarised line counts as JSON {covered, total}.',
-			),
-			integer('coverage_pct', 'Coverage percent', 'Pre-summarised line coverage percentage (0..=100).', 0, 100),
-			integer(
-				'coverage_functions_bp',
-				'Function coverage bp',
-				'Pre-summarised function coverage in basis points (0..=10000).',
-				0,
-				10000,
-			),
-			integer(
-				'coverage_branches_bp',
-				'Branch coverage bp',
-				'Pre-summarised branch coverage in basis points (0..=10000).',
-				0,
-				10000,
-			),
-			integer(
-				'threshold_lines_bp',
-				'Line threshold bp',
-				'Minimum line coverage in basis points (0..=10000).',
-				0,
-				10000,
-			),
-			integer(
-				'threshold_functions_bp',
-				'Function threshold bp',
-				'Minimum function coverage in basis points (0..=10000).',
-				0,
-				10000,
-			),
-			integer(
-				'threshold_branches_bp',
-				'Branch threshold bp',
-				'Minimum branch coverage in basis points (0..=10000).',
-				0,
-				10000,
-			),
-			bool(
-				'enforced',
-				'Enforced',
-				'Whether a failing coverage gate fails the family check (default false, advisory).',
-			),
-			list('flaky_tests', 'Flaky tests', 'Caller-supplied flaky test names (at most 1000).', {
-				limits: { max_items: 1000 },
-			}),
-			choice(
-				'base_coverage_format',
-				'Base coverage format',
-				'Format of base_coverage_report (same choices as coverage_format).',
-				[
-					'lcov',
-					'pytest_json',
-					'llvm_cov_json',
-					'go_coverprofile',
-					'istanbul_json',
-					'jacoco',
-					'cobertura',
-					'gcovr',
-				],
-			),
-			text(
-				'base_coverage_report',
-				'Base coverage report',
-				'Optional base coverage report text for a read-time delta (at most 32 MiB).',
-			),
-			integer(
-				'base_coverage_pct',
-				'Base coverage percent',
-				'Optional pre-summarised base line coverage percentage (0..=100).',
-				0,
-				100,
-			),
-			str(
-				'changed_base_revision',
-				'Changed base revision',
-				'Workspace revision or git ref the change is relative to.',
-			),
-			text(
-				'changed_lines',
-				'Changed lines JSON',
-				'JSON array of {path, start_line, end_line} changed line ranges for patch coverage and untested-change checks (at most 500 files).',
-			),
-		],
-		{ requires_source: true },
-	),
-	entry(
-		'analyze.data_architecture',
-		'analysis',
-		'Data architecture analysis',
-		'Schema and migration rules (missing primary key, unindexed foreign key, naming, nullability, orphan tables, numbering gaps), destructive-migration detection, migration immutability and replayed schema drift.',
-		'job',
-		{ surface: 'analyze', operation: 'data_architecture' },
-		'/api/jobs',
-		[
-			...analyzeFamilyFields(),
-			text(
-				'applied',
-				'Applied manifest JSON',
-				'JSON array of {path, checksum} applied-migration manifest entries (at most 10000).',
-			),
-			str(
-				'changed_base_revision',
-				'Changed base revision',
-				'Workspace revision or git ref the change is relative to (immutability needs a git tree).',
-			),
-			text(
-				'changed_lines',
-				'Changed lines JSON',
-				'JSON array of {path, start_line, end_line} changed line ranges (at most 500 files).',
-			),
-		],
-		{ requires_source: true },
-	),
-	entry(
-		'job.hunt',
-		'analysis',
-		'Bug hunt',
-		'Run deterministic bug-hunter detectors over a source tree in the worker process; returns normalized findings with stable fingerprints, no LLM and no Pod.',
-		'job',
-		{ surface: 'job', operation: 'hunt' },
-		'/api/jobs',
-		[
-			...huntCommonFields(),
-			choice(
-				'mode',
-				'Mode',
-				'hunt runs the detectors; recheck compares against baseline_job_id (use the recheck entry).',
-				['hunt', 'recheck'],
-				{ default: 'hunt' },
-			),
-			...huntProfileFields(),
-		],
-		{ requires_source: true },
-	),
-	entry(
-		'job.hunt_recheck',
-		'analysis',
-		'Bug hunt recheck',
-		'Run the bug-hunter detectors and compare finding fingerprints against a completed baseline hunt job, reporting new, fixed and unchanged findings.',
-		'job',
-		{ surface: 'job', operation: 'hunt' },
-		'/api/jobs',
-		[
-			...huntCommonFields(),
-			str(
-				'baseline_job_id',
-				'Baseline job',
-				'Completed hunt job id whose findings are compared by fingerprint.',
+export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unknown>[] } = {
+	version: '1',
+	actions: [
+		{
+			id: 'job.test',
+			group: 'execution',
+			title: 'Run tests',
+			description: "Run the repository's test suite and return normalized results.",
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'test',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
 				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
 					required: true,
 				},
-			),
-			choice('mode', 'Mode', 'Recheck compares fingerprints against the baseline hunt job.', ['recheck'], {
-				default: 'recheck',
-			}),
-			...huntProfileFields(),
-		],
-		{ requires_source: true },
-	),
-	analyzeRoute(
-		'validation.syntax',
-		'Syntax validation',
-		'Validate a workspace file, function or class with tree-sitter; parse failure is not a pass.',
-		'/api/validation/syntax',
-		[
-			WORKSPACE_ID_ANALYSIS(),
-			fileField('path', 'File', 'Workspace-relative file path to validate.', { required: true }),
-			field('symbol', 'Symbol', 'Optional symbol name to slice and parse.', 'symbol'),
-			choice('symbol_kind', 'Symbol kind', 'Symbol kind family to select.', ['function', 'class', 'any']),
-		],
-	),
-	analyzeRoute(
-		'validation.snippet',
-		'Snippet validation',
-		'Validate one code snippet (including multi-line code) with tree-sitter under an explicit language.',
-		'/api/validation/snippet',
-		[
-			choice('language', 'Language', 'Snippet language.', VALIDATION_LANGUAGES, { required: true }),
-			snippetField('code', 'Code', 'Code snippet to parse (at most 256 KiB).', { required: true }),
-		],
-	),
-	analyzeRoute(
-		'validation.snippets',
-		'Batch snippet validation',
-		'Validate up to 32 snippets in one request (512 KiB combined), returning per-snippet parse status.',
-		'/api/validation/snippets',
-		[
-			text('snippets', 'Snippets JSON', 'JSON array of {name?, language, code} objects (at least one).', {
-				required: true,
-				limits: { min_items: 1 },
-			}),
-		],
-	),
-	analyzeRoute(
-		'validation.references',
-		'Reference checks',
-		'Check workspace imports and call references, reporting unresolved relative imports and calls.',
-		'/api/validation/references',
-		[
-			WORKSPACE_ID_ANALYSIS(),
-			fileField('path', 'File', 'Optional single file to check.'),
-			...analyzeScopeFields().slice(1),
-		],
-	),
-	analyzeRoute(
-		'validation.consistency',
-		'Consistency checks',
-		'Run duplicate-symbol, unresolved-import, route-handler, duplicate-table and syntax checks.',
-		'/api/validation/consistency',
-		analyzeScopeFields(),
-	),
-	analyzeRoute(
-		'validation.architecture_rules',
-		'Architecture rules',
-		'Evaluate no_import, layers, no_cycles and max_fan_out rules over the code graph with offending edges.',
-		'/api/validation/architecture-rules',
-		[
-			...analyzeScopeFields(),
-			text(
-				'rules',
-				'Rules JSON',
-				'JSON array of rule objects ({kind, name?, from?, forbid?, layers?, max?, unit?}); empty loads .coding/architecture.json.',
-			),
-		],
-	),
-	analyzeRoute(
-		'validation.stats',
-		'Graph statistics and centrality',
-		'Bounded fan-in/fan-out rankings and approximate PageRank over the code graph.',
-		'/api/validation/stats',
-		analyzeScopeFields(),
-	),
-	analyzeRoute(
-		'analysis.api_surface',
-		'API surface',
-		'HTTP routes and resolved handler symbols extracted from source.',
-		'/api/analysis/api-surface',
-		analyzeScopeFields(),
-	),
-	analyzeRoute(
-		'analysis.data_models',
-		'Data tables and models',
-		'SQL migration tables and model-like symbols with inferred name matches.',
-		'/api/analysis/data-models',
-		analyzeScopeFields(),
-	),
-	analyzeRoute(
-		'analysis.entrypoints',
-		'Entrypoints',
-		'Runtime entrypoints: HTTP routes and main symbols.',
-		'/api/analysis/entrypoints',
-		analyzeScopeFields(),
-	),
-	analyzeRoute(
-		'analysis.service_graph',
-		'Service graph',
-		'Component-level graph with aggregated import and call edges.',
-		'/api/analysis/service-graph',
-		analyzeScopeFields(),
-	),
-	analyzeRoute(
-		'analysis.call_graph',
-		'Call graph',
-		'Symbol call graph with confidence-labelled edges.',
-		'/api/analysis/call-graph',
-		analyzeScopeFields(),
-	),
-	analyzeRoute(
-		'analysis.docs',
-		'Generate documentation',
-		'Deterministic markdown or JSON documentation from the code graph and symbols.',
-		'/api/analysis/docs',
-		[
-			...analyzeScopeFields(),
-			choice('format', 'Format', 'Output format.', ['markdown', 'json']),
-			str('title', 'Title', 'Optional document title.'),
-		],
-	),
-];
-
-// ── security: scan run and security/dependency routes (security.rs) ───────────────────────
-
-function securitySourceFields(): Record<string, unknown>[] {
-	return [
-		sourceField(
-			'source',
-			'Source',
-			'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
-			{ required: true },
-		),
-		integer('timeout_seconds', 'Timeout (seconds)', 'Job timeout in seconds, 1..=86400.', 1, 86_400, {
-			default: 900,
-		}),
-		jobIdempotency(),
-	];
-}
-
-function securityRoute(
-	id: string,
-	title: string,
-	description: string,
-	path: string,
-	fields: Record<string, unknown>[],
-) {
-	return entry(id, 'security', title, description, 'workspace', routeBinding(path), path, fields);
-}
-
-const securityWorkspaceId = () =>
-	str(
-		'workspace_id',
-		'Workspace',
-		'Tenant workspace to read; a missing or foreign workspace answers 404 workspace_not_found.',
-		{ required: true, limits: { max_length: 128 } },
-	);
-
-const maxFilesField = () =>
-	integer('max_files', 'Max files', 'Maximum text files examined, 1..=10000.', 1, 10_000);
-
-function scanFields(): Record<string, unknown>[] {
-	return [
-		securityWorkspaceId(),
-		choice(
-			'scan_type',
-			'Scan type',
-			'full, quick (high/critical only, no dependencies) or targeted (requires file_paths).',
-			SCAN_TYPES,
-			{ default: 'full' },
-		),
-		bool(
-			'include_dependencies',
-			'Include dependencies',
-			'Run the dependency check; forced false for quick scans.',
-			{ default: true },
-		),
-		list('severity_filter', 'Severity filter', 'Keep only these severities when present.', {
-			item_kind: 'enum',
-			enum_values: SEVERITIES,
-		}),
-		bool(
-			'include_low_confidence',
-			'Include low confidence',
-			'Keep low-confidence rules; forced false for quick scans.',
-			{ default: true },
-		),
-		maxFilesField(),
-		list('file_paths', 'File paths', 'Workspace-relative paths for a targeted scan.', {
-			item_kind: 'path',
-			limits: { max_items: 1_000 },
-		}),
-	];
-}
-
-const securityEntries: Record<string, unknown>[] = [
-	entry(
-		'scan.run',
-		'security',
-		'Security scan',
-		'Runs every security scan check over the source tree (secrets, vulnerable dependencies and infrastructure-as-code misconfiguration); matched secrets are redacted and checks whose engine is unavailable are reported degraded per check, never clean.',
-		'job',
-		{ surface: 'job', operation: 'scan' },
-		'/api/jobs',
-		securitySourceFields(),
-		{ requires_source: true },
-	),
-	securityRoute(
-		'security.patterns',
-		'Security rule catalog',
-		'List the deterministic in-process rule catalog, categories, language engines and scanner availability map. A catalog is not a coverage guarantee.',
-		'/api/security/patterns',
-		[],
-	),
-	securityRoute(
-		'security.validate',
-		'Validate code against security rules',
-		'Validate a code snippet or a workspace file/tree against the deterministic rule catalog. is_safe is a rule outcome, never proof of safety; degraded is_safe is false.',
-		'/api/security/validate',
-		[
-			snippetField(
-				'code',
-				'Code snippet',
-				'Code snippet to validate; send exactly one of code or workspace_id.',
 				{
-					limits: { max_length: 262_144 },
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain family; omitted detects from the source tree.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+					default: 'rust',
 				},
-			),
-			choice(
-				'language',
-				'Language',
-				'Language of the snippet, or an optional language filter for a workspace tree.',
-				SECURITY_LANGUAGES,
-			),
-			choice(
-				'security_level',
-				'Security level',
-				'Advisory sandbox level echoed into the recommendation.',
-				SECURITY_LEVELS,
-				{ default: 'standard' },
-			),
-			str('workspace_id', 'Workspace', 'Tenant workspace to validate instead of a snippet.', {
-				limits: { max_length: 128 },
-			}),
-			pathField(
-				'path',
-				'Path',
-				'Workspace-relative file; omitted with workspace_id validates the whole tree.',
-			),
-			str(
-				'execution_context',
-				'Execution context',
-				'Informational context echoed in the response (default analysis).',
 				{
-					limits: { max_length: 64 },
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
 				},
-			),
-		],
-	),
-	securityRoute(
-		'security.sandbox_config',
-		'Sandbox config recommendation',
-		'Return advisory sandbox settings for a language and security level. The recommendation is never enforced by this service.',
-		'/api/security/sandbox-config',
-		[
-			str('language', 'Language', 'Language spelling to normalize and recommend for.', {
-				required: true,
-				limits: { max_length: 64 },
-			}),
-			choice(
-				'security_level',
-				'Security level',
-				'Isolation level: strict, standard or relaxed.',
-				SECURITY_LEVELS,
-				{ default: 'standard' },
-			),
-		],
-	),
-	securityRoute(
-		'security.scan',
-		'Workspace security scan',
-		'Run a bounded deterministic scan over a tenant workspace and store the result. Checks whose engine is unavailable are reported degraded, never clean.',
-		'/api/security/scan',
-		scanFields(),
-	),
-	securityRoute(
-		'security.scan_async',
-		'Async workspace security scan',
-		'Queue a durable workspace scan and return a task_id. A queued task is not a result; poll POST /api/security/scan/results.',
-		'/api/security/scan/async',
-		scanFields(),
-	),
-	securityRoute(
-		'security.scan_quick',
-		'Quick workspace security scan',
-		'Run a bounded critical/high-only scan without dependency checks. A clean quick scan does not cover medium/low issues or CVEs.',
-		'/api/security/scan/quick',
-		[securityWorkspaceId(), maxFilesField()],
-	),
-	securityRoute(
-		'security.scan_results',
-		'Poll async security scan',
-		"Poll an async scan task by task_id. Pending/queued/running/expired are not results; another tenant's task is 404.",
-		'/api/security/scan/results',
-		[
-			str('task_id', 'Task id', 'Task id returned by POST /api/security/scan/async.', {
-				required: true,
-				limits: { max_length: 128 },
-			}),
-		],
-	),
-	securityRoute(
-		'security.scan_stored',
-		'Read stored security scan result',
-		'Read a stored synchronous scan/quick/report result by result_id (tenant-scoped; expired results are reported, not returned).',
-		'/api/security/scan/stored',
-		[
-			str(
-				'result_id',
-				'Result id',
-				'Stored result id returned by a sync scan, quick scan or report response.',
-				{ required: true, limits: { max_length: 128 } },
-			),
-		],
-	),
-	securityRoute(
-		'security.report',
-		'Workspace security report',
-		'Run a full scan plus graded report (A-F, hotspots, recommendations) from real findings and store it. A degraded report is never a certificate.',
-		'/api/security/report',
-		[
-			securityWorkspaceId(),
-			bool(
-				'include_dependencies',
-				'Include dependencies',
-				'Run the dependency check as part of the report (default true).',
-				{ default: true },
-			),
-			maxFilesField(),
-		],
-	),
-	securityRoute(
-		'security.dependencies_inventory',
-		'Dependency inventory',
-		'Parse workspace lockfiles/manifests into a bounded dependency inventory. An inventory does not prove packages are patched.',
-		'/api/dependencies/inventory',
-		[securityWorkspaceId()],
-	),
-	securityRoute(
-		'security.dependencies_outdated',
-		'Outdated dependencies',
-		'List packages with newer versions available. The registry lookup is unavailable in this environment and reported degraded, never as up to date.',
-		'/api/dependencies/outdated',
-		[securityWorkspaceId()],
-	),
-	securityRoute(
-		'security.dependencies_vulnerable',
-		'Vulnerable dependencies',
-		'List vulnerable packages from advisory lookup. The lookup is unavailable in this environment and reported degraded, never as clean.',
-		'/api/dependencies/vulnerable',
-		[securityWorkspaceId()],
-	),
-	securityRoute(
-		'security.dependencies_report',
-		'Dependency report',
-		'Combined dependency report with inventory, outdated/vulnerable sections and scanner availability. Degraded sections are never a CVE certification.',
-		'/api/dependencies/report',
-		[securityWorkspaceId()],
-	),
-];
-
-// ── github legacy job operations (github.rs) ──────────────────────────────────────────────
-
-const LEGACY_GITHUB: [string, string][] = [
-	['pr_state', 'PR state'],
-	['pr_checks', 'PR checks'],
-	['pr_files', 'PR files'],
-	['pr_comments', 'PR comments'],
-	['issue', 'Issue'],
-	['issue_comments', 'Issue comments'],
-	['branch', 'Branch'],
-	['compare', 'Compare refs'],
-	['pr_comment', 'Comment on PR'],
-	['issue_comment', 'Comment on issue'],
-];
-
-function legacyGithubFields(op: string): Record<string, unknown>[] {
-	const write = op === 'pr_comment' || op === 'issue_comment';
-	const needsNumber = op !== 'branch' && !(op === 'compare');
-	const needsRef = op === 'branch' || op === 'compare';
-	const fields = [
-		choice('operation', 'Operation', 'GitHub read or comment operation.', GITHUB_OPERATIONS, {
-			default: op,
-		}),
-		repoField('repo', 'Repository', 'owner/name on github.com.', { required: true }),
-		integer('number', 'PR/issue number', 'PR or issue number for numbered operations.', 1, I64_MAX, {
-			required: needsNumber,
-		}),
-		refField('ref', 'Ref', 'Head branch/ref for branch and compare.', { required: needsRef }),
-		refField('base', 'Base ref', 'Base ref for compare.', { required: op === 'compare' }),
-		text('body', 'Comment body', 'Comment body for pr_comment or issue_comment.', {
-			required: write,
-		}),
-		integer('page', 'Page', '1-based page for paged reads.', 1, 1_000),
-		integer('per_page', 'Per page', 'Items per page (1..=100).', 1, 100),
-		integer('timeout_seconds', 'Timeout (seconds)', 'Job timeout in seconds, 1..=86400.', 1, 86_400, {
-			default: 900,
-		}),
-		jobIdempotency(),
-	];
-	return fields;
-}
-
-const githubLegacyEntries: Record<string, unknown>[] = LEGACY_GITHUB.map(([op, title]) =>
-	entry(
-		`github.${op}`,
-		'github',
-		title,
-		op === 'pr_comment' || op === 'issue_comment'
-			? 'Posts a comment through the worker-side GitHub job using the write allowlist; the exact repository and number are shown before submission.'
-			: 'Reads GitHub PR/issue state through the worker-side GitHub job using the read allowlist.',
-		'job',
-		{ surface: 'github', operation: op },
-		'/api/jobs',
-		legacyGithubFields(op),
-		{ requires_repo: true, destructive: op === 'pr_comment' || op === 'issue_comment' },
-	),
-);
-
-// ── github gateway operations (gateway.rs + the 5 ops in git.rs) ──────────────────────────
-
-const gwRepo = () =>
-	repoField(
-		'repo',
-		'Repository',
-		"Target repository owner/name on github.com; the operation's allowlist must include it.",
-		{ limits: { max_length: 140 } },
-	);
-const gwOwner = () =>
-	str(
-		'owner',
-		'Organisation',
-		'GitHub organisation whose repositories are listed; results are filtered to the source allowlist.',
-		{ limits: { max_length: 39 } },
-	);
-const gwIssueNumber = () => integer('issue_number', 'Issue number', 'Issue number (1-based).', 1, U32_MAX);
-const gwPullNumber = () =>
-	integer('pull_number', 'Pull request number', 'Pull request number (1-based).', 1, U32_MAX);
-const gwMilestoneNumber = () =>
-	integer('milestone_number', 'Milestone number', 'Milestone number (1-based).', 1, U32_MAX);
-const gwRunId = () => integer('run_id', 'Run id', 'Actions workflow run id (1-based).', 1, I64_MAX);
-const gwWorkflowId = () =>
-	str('workflow_id', 'Workflow id', 'Workflow id or filename (for example ci.yml).', {
-		limits: { max_length: 200 },
-	});
-const gwTitle = () =>
-	str('title', 'Title', 'Issue, pull request or milestone title.', { limits: { max_length: 256 } });
-const gwBody = () =>
-	text('body', 'Body', 'Issue, pull request, comment, review or closing comment body.', {
-		limits: { max_length: 65_536 },
-	});
-const gwDescription = () =>
-	str('description', 'Milestone description', 'Milestone description.', { limits: { max_length: 1_000 } });
-const gwDueOn = () =>
-	str('due_on', 'Due date', 'Milestone due date in ISO-8601 (for example 2026-12-31T00:00:00Z).', {
-		limits: { max_length: 40 },
-	});
-const gwMessage = () =>
-	text('message', 'Commit message', 'Commit message for the file-change commit.', {
-		limits: { max_length: 10_000 },
-	});
-const gwCommitTitle = () =>
-	str('commit_title', 'Merge commit title', 'Title of the merge commit.', { limits: { max_length: 256 } });
-const gwCommitMessage = () =>
-	text('commit_message', 'Merge commit message', 'Message of the merge commit.', {
-		limits: { max_length: 10_000 },
-	});
-const gwState = () => choice('state', 'State', 'State filter or new state.', STATES);
-const gwWriteState = () => choice('state', 'State', 'State filter or new state.', WRITE_STATES);
-const gwLabels = () =>
-	list('labels', 'Labels', 'Label names to attach, set or remove (at most 50).', {
-		limits: { max_items: 50 },
-	});
-const gwAssignees = () =>
-	list('assignees', 'Assignees', 'Assignee logins to attach, set or remove (at most 10).', {
-		limits: { max_items: 10 },
-	});
-const gwAssignee = () =>
-	str('assignee', 'Assignee', 'Single assignee login filter.', { limits: { max_length: 39 } });
-const gwClearMilestone = () =>
-	bool(
-		'clear_milestone',
-		'Clear milestone',
-		'Clear the issue milestone (mutually exclusive with milestone_number).',
-	);
-const gwRefField = (name: string, title: string, description: string) =>
-	refField(name, title, description, { limits: { max_length: 255 } });
-const gwBranch = () =>
-	gwRefField('branch', 'Branch', "Branch name; must not be the repository's protected default branch.");
-const gwBase = () => gwRefField('base', 'Base ref', 'Base branch or ref.');
-const gwHead = () => gwRefField('head', 'Head ref', 'Head branch or ref (owner:branch is accepted).');
-const gwSha = () => gwRefField('sha', 'Commit SHA', 'Commit SHA or ref.');
-const gwHeadSha = () =>
-	str('head_sha', 'Head SHA', '40-character hex commit SHA filter for workflow runs.', {
-		limits: { max_length: 40 },
-	});
-const gwPage = () => integer('page', 'Page', '1-based page number (at most 10000).', 1, 10_000);
-const gwPerPage = () => integer('per_page', 'Per page', 'Items per page (1..=100).', 1, 100);
-const gwStatus = () =>
-	str('status', 'Run status', 'Actions run status filter (for example completed, in_progress or queued).', {
-		limits: { max_length: 64 },
-	});
-const gwEvent = () =>
-	str('event', 'Run event', 'Actions run event filter (for example push or pull_request).', {
-		limits: { max_length: 64 },
-	});
-const gwDraft = () => bool('draft', 'Draft', 'Open the pull request as a draft.');
-const gwReviewEvent = () =>
-	choice(
-		'review_event',
-		'Review event',
-		"Review action; mapped to GitHub's APPROVE, REQUEST_CHANGES or COMMENT.",
-		REVIEW_EVENTS,
-	);
-const gwMergeMethod = () =>
-	choice('merge_method', 'Merge method', 'How the merge lands on the base branch.', MERGE_METHODS);
-const gwExpectedChecks = () =>
-	integer(
-		'expected_checks',
-		'Expected checks',
-		'Minimum number of successful checks for a passing pulls_checks verdict (1..=1000).',
-		1,
-		1_000,
-	);
-const gwRequiredChecks = () =>
-	list(
-		'required_checks',
-		'Required checks',
-		'Check names whose latest run must conclude success (at most 50).',
-		{ limits: { max_items: 50 } },
-	);
-const gwChanges = () =>
-	text(
-		'changes',
-		'File changes',
-		'Required for commits_create_file_changes: JSON array of FileChange objects {"path", "content"?, "encoding"? (utf8 or base64), "delete"?}; at most 100 changes, 512 KiB per file and 1 MiB total.',
-	);
-const gwInputs = () =>
-	text(
-		'inputs',
-		'Workflow inputs',
-		'JSON object of string values passed as workflow dispatch inputs (at most 20 entries).',
-	);
-const gwDebug = () =>
-	bool('enable_debug_logging', 'Debug logging', 'Enable debug logging on the workflow re-run.');
-const gwOpRef = () => gwRefField('ref', 'Ref', 'Branch or tag the workflow dispatch runs on.');
-const gwPath = () =>
-	pathField('path', 'Path', 'Repository-relative file or directory path; empty is the repository root.', {
-		limits: { max_length: 512 },
-	});
-const gwQuery = () =>
-	str('query', 'Query', 'Free-text GitHub code search query scoped to the repository.', {
-		limits: { max_length: 256 },
-	});
-
-type GatewaySpec = {
-	op: string;
-	title: string;
-	access: 'Read' | 'Write' | 'Admin';
-	intent: string;
-	fields: Record<string, unknown>[];
-	requiresRepo?: boolean;
-};
-
-function gatewayFields(op: string): Record<string, unknown>[] {
-	const repoRequired = () =>
-		repoField(
-			'repo',
-			'Repository',
-			"Target repository owner/name on github.com; the operation's allowlist must include it.",
-			{
-				required: true,
-				limits: { max_length: 140 },
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'skip_doc_tests',
+					title: 'Skip doc tests',
+					description: 'Rust check/test only: omit the doctest step.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'test_filter',
+					title: 'Test filter',
+					description:
+						'Restrict test/check to matching tests (nextest -E, pytest -k, bun -t, npm -- filter).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'integration',
+					title: 'Integration tests',
+					description: 'test/check on java, go or csharp: run the integration-test plan.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'build_args',
+					title: 'Build args',
+					description:
+						'Extra allowlisted build-tool arguments for test/check/build/lint on java, csharp, go.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'coverage',
+					title: 'Coverage',
+					description: 'test only: compute a coverage report into result.coverage.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'list_tests',
+					title: 'List tests',
+					description: 'test only: list test names into result.list_tests instead of running them.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'race',
+					title: 'Race detector',
+					description: 'Go test only: run go test with -race.',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.lint',
+			group: 'execution',
+			title: 'Run linters',
+			description: "Run the repository's linters/formatters and return their parsed output.",
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'lint',
 			},
-		);
-	const required = (f: Record<string, unknown>): Record<string, unknown> => ({ ...f, required: true });
-	const switchOp: Record<string, Record<string, unknown>[]> = {
-		issues_create: [
-			required(gwRepo()),
-			required(gwTitle()),
-			gwBody(),
-			gwLabels(),
-			gwAssignees(),
-			gwMilestoneNumber(),
-		],
-		issues_get: [repoRequired(), required(gwIssueNumber())],
-		issues_list: [
-			repoRequired(),
-			gwState(),
-			gwLabels(),
-			gwAssignee(),
-			gwMilestoneNumber(),
-			gwPage(),
-			gwPerPage(),
-		],
-		issues_update: [
-			repoRequired(),
-			required(gwIssueNumber()),
-			gwTitle(),
-			gwBody(),
-			gwWriteState(),
-			gwLabels(),
-			gwAssignees(),
-			gwMilestoneNumber(),
-			gwClearMilestone(),
-		],
-		issues_comment: [repoRequired(), required(gwIssueNumber()), required(gwBody())],
-		issues_close: [repoRequired(), required(gwIssueNumber()), gwBody()],
-		issues_labels_add: [repoRequired(), required(gwIssueNumber()), required(gwLabels())],
-		issues_labels_remove: [repoRequired(), required(gwIssueNumber()), required(gwLabels())],
-		issues_assignees_add: [repoRequired(), required(gwIssueNumber()), required(gwAssignees())],
-		issues_assignees_remove: [repoRequired(), required(gwIssueNumber()), required(gwAssignees())],
-		issues_milestones_list: [repoRequired(), gwState(), gwPage(), gwPerPage()],
-		issues_milestones_create: [
-			repoRequired(),
-			required(gwTitle()),
-			gwWriteState(),
-			gwDescription(),
-			gwDueOn(),
-		],
-		branches_list: [repoRequired(), gwPage(), gwPerPage()],
-		branches_get: [repoRequired(), required(gwBranch())],
-		branches_create: [repoRequired(), required(gwBranch()), gwSha(), gwBase()],
-		branches_delete: [repoRequired(), required(gwBranch())],
-		commits_get: [repoRequired(), required(gwSha())],
-		commits_files: [repoRequired(), required(gwSha())],
-		commits_compare: [repoRequired(), required(gwBase()), required(gwHead())],
-		commits_create_file_changes: [
-			repoRequired(),
-			required(gwBranch()),
-			required(gwMessage()),
-			required(gwChanges()),
-		],
-		pulls_create: [repoRequired(), required(gwTitle()), required(gwHead()), gwBase(), gwBody(), gwDraft()],
-		pulls_get: [repoRequired(), required(gwPullNumber())],
-		pulls_files: [repoRequired(), required(gwPullNumber())],
-		pulls_list: [repoRequired(), gwState(), gwHead(), gwBase(), gwPage(), gwPerPage()],
-		pulls_list_files: [repoRequired(), required(gwPullNumber()), gwPage(), gwPerPage()],
-		pulls_commits_list: [repoRequired(), required(gwPullNumber()), gwPage(), gwPerPage()],
-		pulls_update: [repoRequired(), required(gwPullNumber()), gwTitle(), gwBody(), gwWriteState(), gwBase()],
-		pulls_review: [repoRequired(), required(gwPullNumber()), required(gwReviewEvent()), gwBody(), gwSha()],
-		pulls_comment: [repoRequired(), required(gwPullNumber()), required(gwBody())],
-		pulls_checks: [repoRequired(), required(gwPullNumber()), gwExpectedChecks(), gwRequiredChecks()],
-		pulls_merge: [
-			repoRequired(),
-			required(gwPullNumber()),
-			gwMergeMethod(),
-			gwCommitTitle(),
-			gwCommitMessage(),
-			gwSha(),
-		],
-		actions_runs_list: [
-			repoRequired(),
-			gwBranch(),
-			gwStatus(),
-			gwEvent(),
-			gwHeadSha(),
-			gwPage(),
-			gwPerPage(),
-		],
-		actions_runs_get: [repoRequired(), required(gwRunId())],
-		actions_runs_logs: [repoRequired(), required(gwRunId())],
-		actions_runs_rerun: [repoRequired(), required(gwRunId()), gwDebug()],
-		actions_runs_cancel: [repoRequired(), required(gwRunId())],
-		workflows_list: [repoRequired(), gwPage(), gwPerPage()],
-		workflows_dispatch: [repoRequired(), required(gwWorkflowId()), required(gwOpRef()), gwInputs()],
-		workflows_enable: [repoRequired(), required(gwWorkflowId())],
-		workflows_disable: [repoRequired(), required(gwWorkflowId())],
-		repos_get: [repoRequired()],
-		repos_list: [required(gwOwner()), gwPage(), gwPerPage()],
-		repo_tree: [repoRequired(), gwSha(), gwOpRef()],
-		repo_contents: [repoRequired(), gwPath(), gwOpRef(), gwSha()],
-		code_search: [repoRequired(), required(gwQuery()), gwPage(), gwPerPage()],
-		commits_checks: [repoRequired(), required(gwSha()), gwExpectedChecks(), gwRequiredChecks()],
-		pulls_mark_ready: [repoRequired(), required(gwPullNumber())],
-	};
-	const fields = switchOp[op];
-	if (!fields) throw new Error(`missing gateway fields for ${op}`);
-	return fields;
-}
-
-const GATEWAY_SPECS: GatewaySpec[] = [
-	{
-		op: 'issues_create',
-		title: 'Create issue',
-		access: 'Write',
-		intent: 'Creates an issue with a title and optional body, labels, assignees and milestone.',
-		fields: [],
-	},
-	{
-		op: 'issues_get',
-		title: 'Get issue',
-		access: 'Read',
-		intent: 'Reads one issue by number; a pull request number is refused.',
-		fields: [],
-	},
-	{
-		op: 'issues_list',
-		title: 'List issues',
-		access: 'Read',
-		intent:
-			'Lists issues excluding pull requests, with optional state, label, assignee, milestone and paging filters.',
-		fields: [],
-	},
-	{
-		op: 'issues_update',
-		title: 'Update issue',
-		access: 'Write',
-		intent:
-			"Updates an issue's title, body, state, labels, assignees or milestone; clear_milestone clears the milestone.",
-		fields: [],
-	},
-	{
-		op: 'issues_comment',
-		title: 'Comment on issue',
-		access: 'Write',
-		intent: 'Posts a comment on an issue or pull request.',
-		fields: [],
-	},
-	{
-		op: 'issues_close',
-		title: 'Close issue',
-		access: 'Write',
-		intent: 'Closes an issue, optionally posting a closing comment first.',
-		fields: [],
-	},
-	{
-		op: 'issues_labels_add',
-		title: 'Add issue labels',
-		access: 'Write',
-		intent: 'Adds labels to an issue and returns the updated issue.',
-		fields: [],
-	},
-	{
-		op: 'issues_labels_remove',
-		title: 'Remove issue labels',
-		access: 'Write',
-		intent: 'Removes labels from an issue and returns the updated issue.',
-		fields: [],
-	},
-	{
-		op: 'issues_assignees_add',
-		title: 'Add issue assignees',
-		access: 'Write',
-		intent: 'Adds assignees to an issue and returns the updated issue.',
-		fields: [],
-	},
-	{
-		op: 'issues_assignees_remove',
-		title: 'Remove issue assignees',
-		access: 'Write',
-		intent: 'Removes assignees from an issue and returns the updated issue.',
-		fields: [],
-	},
-	{
-		op: 'issues_milestones_list',
-		title: 'List milestones',
-		access: 'Read',
-		intent: 'Lists repository milestones with optional state and paging filters.',
-		fields: [],
-	},
-	{
-		op: 'issues_milestones_create',
-		title: 'Create milestone',
-		access: 'Write',
-		intent: 'Creates a milestone with a title and optional state, description and due date.',
-		fields: [],
-	},
-	{
-		op: 'branches_list',
-		title: 'List branches',
-		access: 'Read',
-		intent: 'Lists repository branches with paging.',
-		fields: [],
-	},
-	{
-		op: 'branches_get',
-		title: 'Get branch',
-		access: 'Read',
-		intent: 'Reads one branch by name.',
-		fields: [],
-	},
-	{
-		op: 'branches_create',
-		title: 'Create branch',
-		access: 'Write',
-		intent: 'Creates a branch at a commit SHA or from a base branch (sha and base are mutually exclusive).',
-		fields: [],
-	},
-	{
-		op: 'branches_delete',
-		title: 'Delete branch',
-		access: 'Write',
-		intent: 'Deletes a non-default branch.',
-		fields: [],
-	},
-	{
-		op: 'commits_get',
-		title: 'Get commit',
-		access: 'Read',
-		intent: 'Reads one commit by sha or ref.',
-		fields: [],
-	},
-	{
-		op: 'commits_files',
-		title: 'Commit changed files',
-		access: 'Read',
-		intent: 'Lists the files changed by a commit with bounded patches.',
-		fields: [],
-	},
-	{
-		op: 'commits_compare',
-		title: 'Compare refs',
-		access: 'Read',
-		intent: 'Compares base...head and returns a bounded commit list and file patches.',
-		fields: [],
-	},
-	{
-		op: 'commits_create_file_changes',
-		title: 'Commit file changes',
-		access: 'Write',
-		intent:
-			'Creates one commit on a non-default branch from a batch of file writes and deletions, then moves the branch.',
-		fields: [],
-	},
-	{
-		op: 'pulls_create',
-		title: 'Create pull request',
-		access: 'Write',
-		intent: 'Opens a pull request with a title, head branch and optional base, body and draft flag.',
-		fields: [],
-	},
-	{
-		op: 'pulls_get',
-		title: 'Get pull request',
-		access: 'Read',
-		intent: 'Reads one pull request by number.',
-		fields: [],
-	},
-	{
-		op: 'pulls_files',
-		title: 'Pull request changed files',
-		access: 'Read',
-		intent: "Lists a pull request's changed files as one bounded response with patches.",
-		fields: [],
-	},
-	{
-		op: 'pulls_list',
-		title: 'List pull requests',
-		access: 'Read',
-		intent: 'Lists pull requests with optional state, head, base and paging filters.',
-		fields: [],
-	},
-	{
-		op: 'pulls_list_files',
-		title: 'List pull request files',
-		access: 'Read',
-		intent: 'Pages through the raw GitHub file list for a pull request.',
-		fields: [],
-	},
-	{
-		op: 'pulls_commits_list',
-		title: 'List pull request commits',
-		access: 'Read',
-		intent: 'Lists the commits in a pull request, paged and bounded.',
-		fields: [],
-	},
-	{
-		op: 'pulls_update',
-		title: 'Update pull request',
-		access: 'Write',
-		intent: "Updates a pull request's title, body, state or base.",
-		fields: [],
-	},
-	{
-		op: 'pulls_review',
-		title: 'Review pull request',
-		access: 'Write',
-		intent:
-			'Submits a pull request review (approve, request changes or comment); a body is required unless approving.',
-		fields: [],
-	},
-	{
-		op: 'pulls_comment',
-		title: 'Comment on pull request',
-		access: 'Write',
-		intent: 'Posts a comment on a pull request.',
-		fields: [],
-	},
-	{
-		op: 'pulls_checks',
-		title: 'Pull request checks verdict',
-		access: 'Read',
-		intent: "Reads a pull request's check runs and combined status and returns a three-valued verdict.",
-		fields: [],
-	},
-	{
-		op: 'pulls_merge',
-		title: 'Merge pull request',
-		access: 'Admin',
-		intent: 'Merges a pull request with an optional merge method, commit title/message and expected sha.',
-		fields: [],
-	},
-	{
-		op: 'actions_runs_list',
-		title: 'List workflow runs',
-		access: 'Read',
-		intent: 'Lists Actions workflow runs with optional branch, status, event, head_sha and paging filters.',
-		fields: [],
-	},
-	{
-		op: 'actions_runs_get',
-		title: 'Get workflow run',
-		access: 'Read',
-		intent: 'Reads an Actions workflow run together with its jobs.',
-		fields: [],
-	},
-	{
-		op: 'actions_runs_logs',
-		title: 'Download workflow run logs',
-		access: 'Read',
-		intent: "Downloads an Actions workflow run's log archive as base64 (at most 8 MiB).",
-		fields: [],
-	},
-	{
-		op: 'actions_runs_rerun',
-		title: 'Re-run workflow run',
-		access: 'Admin',
-		intent: 'Re-runs an Actions workflow run, optionally enabling debug logging.',
-		fields: [],
-	},
-	{
-		op: 'actions_runs_cancel',
-		title: 'Cancel workflow run',
-		access: 'Admin',
-		intent: 'Cancels an Actions workflow run.',
-		fields: [],
-	},
-	{
-		op: 'workflows_list',
-		title: 'List workflows',
-		access: 'Read',
-		intent: 'Lists Actions workflows with paging.',
-		fields: [],
-	},
-	{
-		op: 'workflows_dispatch',
-		title: 'Dispatch workflow',
-		access: 'Admin',
-		intent: 'Dispatches a workflow on a ref with optional string inputs.',
-		fields: [],
-	},
-	{
-		op: 'workflows_enable',
-		title: 'Enable workflow',
-		access: 'Admin',
-		intent: 'Enables a workflow.',
-		fields: [],
-	},
-	{
-		op: 'workflows_disable',
-		title: 'Disable workflow',
-		access: 'Admin',
-		intent: 'Disables a workflow.',
-		fields: [],
-	},
-	{
-		op: 'repos_get',
-		title: 'Get repository',
-		access: 'Read',
-		intent: "Reads one allowlisted repository's metadata.",
-		fields: [],
-	},
-	{
-		op: 'repos_list',
-		title: 'List organisation repositories',
-		access: 'Read',
-		intent: "Lists an allowlisted organisation's repositories, filtered to the source allowlist.",
-		fields: [],
-		requiresRepo: false,
-	},
-];
-
-function gatewayAccessDescription(access: 'Read' | 'Write' | 'Admin'): string {
-	if (access === 'Read') {
-		return 'Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).';
-	}
-	if (access === 'Write') {
-		return 'Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS) and must be private; public repositories and protected default branches are refused before any GitHub call.';
-	}
-	return 'Elevated write: the repository must be on the admin allowlist (CODING_GITHUB_ADMIN_REPOS, falling back to CODING_OUTPUT_REPOS) and must be private; public repositories and protected default branches are refused before any GitHub call.';
-}
-
-const gatewayEntries: Record<string, unknown>[] = GATEWAY_SPECS.map((spec) =>
-	entry(
-		`github.gateway.${spec.op}`,
-		'github',
-		spec.title,
-		`${spec.intent} ${gatewayAccessDescription(spec.access)}`,
-		'github',
-		{ surface: 'gateway', operation: spec.op },
-		'/api/github',
-		gatewayFields(spec.op),
-		{
-			requires_repo: spec.requiresRepo !== false,
-			destructive: spec.access !== 'Read',
-		},
-	),
-);
-
-// The five parity gateway ops live in git.rs but share github.gateway.<op> ids.
-const gatewayGitEntries: Record<string, unknown>[] = [
-	entry(
-		'github.gateway.repo_tree',
-		'github',
-		'Repository tree',
-		"Reads one allowlisted repository's recursive tree at a ref or sha, bounded in entries and reporting truncation.",
-		'github',
-		{ surface: 'gateway', operation: 'repo_tree' },
-		'/api/github',
-		[
-			repoField('repo', 'Repository', 'Allowlisted source repository.', {
-				required: true,
-				limits: { max_length: 140 },
-			}),
-			refField('sha', 'SHA or ref', 'Commit sha, tag or branch ref.', { limits: { max_length: 255 } }),
-			gwRefField('ref', 'Ref', 'Branch/tag/commit ref to read the tree at.'),
-		],
-		{ requires_repo: true },
-	),
-	entry(
-		'github.gateway.repo_contents',
-		'github',
-		'Repository contents',
-		'Reads a file or directory listing from an allowlisted repository at an optional ref; file content is base64 and bounded.',
-		'github',
-		{ surface: 'gateway', operation: 'repo_contents' },
-		'/api/github',
-		[
-			repoField('repo', 'Repository', 'Allowlisted source repository.', {
-				required: true,
-				limits: { max_length: 140 },
-			}),
-			gwPath(),
-			gwRefField('ref', 'Ref', 'Branch/tag/commit ref for the contents read.'),
-			refField('sha', 'SHA or ref', 'Commit sha, tag or branch ref.', { limits: { max_length: 255 } }),
-		],
-		{ requires_repo: true },
-	),
-	entry(
-		'github.gateway.code_search',
-		'github',
-		'Code search',
-		'Searches code inside one allowlisted repository with a bounded query and page size; results from other repositories are filtered out.',
-		'github',
-		{ surface: 'gateway', operation: 'code_search' },
-		'/api/github',
-		[
-			repoField('repo', 'Repository', 'Allowlisted source repository.', {
-				required: true,
-				limits: { max_length: 140 },
-			}),
-			{ ...gwQuery(), required: true },
-			gwPage(),
-			gwPerPage(),
-		],
-		{ requires_repo: true },
-	),
-	entry(
-		'github.gateway.commits_checks',
-		'github',
-		'Commit checks verdict',
-		"Reads a commit's check runs and combined status and returns the three-valued verdict (passed/pending/failed); missing checks are never passed.",
-		'github',
-		{ surface: 'gateway', operation: 'commits_checks' },
-		'/api/github',
-		[
-			repoField('repo', 'Repository', 'Allowlisted source repository.', {
-				required: true,
-				limits: { max_length: 140 },
-			}),
-			refField('sha', 'SHA or ref', 'Commit sha, tag or branch ref.', {
-				required: true,
-				limits: { max_length: 255 },
-			}),
-			integer(
-				'expected_checks',
-				'Expected checks',
-				'Minimum successful check count for a passed verdict.',
-				1,
-				1_000,
-			),
-			list('required_checks', 'Required checks', 'Check names that must each have a successful latest run.'),
-		],
-		{ requires_repo: true },
-	),
-	entry(
-		'github.gateway.pulls_mark_ready',
-		'github',
-		'Mark pull request ready',
-		'Marks a draft pull request ready for review on an allowlisted private output repository; public repositories and protected branches are refused.',
-		'github',
-		{ surface: 'gateway', operation: 'pulls_mark_ready' },
-		'/api/github',
-		[
-			repoField('repo', 'Repository', 'Allowlisted output repository.', {
-				required: true,
-				limits: { max_length: 140 },
-			}),
-			integer('pull_number', 'Pull request number', 'Pull request number (1-based).', 1, U32_MAX, {
-				required: true,
-			}),
-		],
-		{ requires_repo: true, destructive: true },
-	),
-];
-
-// ── git / CI wait / PR validation / webhooks (git.rs) ─────────────────────────────────────
-
-const gitWorkspaceId = () =>
-	str('workspace_id', 'Workspace id', 'Tenant-owned workspace id from POST /api/workspaces.', {
-		required: true,
-		limits: { max_length: 64 },
-	});
-const gitOptionalBranch = () =>
-	refField('branch', 'Branch', 'Workspace branch name; omitted uses the current branch.', {
-		limits: { max_length: 255 },
-	});
-const gitExpectedRevision = () =>
-	integer(
-		'expected_revision',
-		'Expected revision',
-		'Optimistic concurrency guard: the workspace must still be at this revision.',
-		0,
-		I64_MAX,
-	);
-const gitOptionalRef = (name: string, title: string, description: string, extra: Extra = {}) =>
-	refField(name, title, description, { limits: { max_length: 255 }, ...extra });
-const gitOptionalPath = () =>
-	pathField('path', 'Path', 'Repository-relative file or directory path; empty is the repository root.', {
-		limits: { max_length: 512 },
-	});
-const gitOptionalQuery = () =>
-	str('query', 'Query', 'Free-text GitHub code search query scoped to the repository.', {
-		limits: { max_length: 256 },
-	});
-const gitShaField = (req: boolean) =>
-	refField('sha', 'SHA or ref', 'Commit sha, tag or branch ref.', {
-		required: req,
-		limits: { max_length: 255 },
-	});
-const gitPageField = () => integer('page', 'Page', '1-based page number.', 1, 10_000);
-const gitPerPageField = () => integer('per_page', 'Per page', 'Items per page (1..=100).', 1, 100);
-
-const gitRouteEntries: Record<string, unknown>[] = [
-	entry(
-		'git.status',
-		'github',
-		'Workspace git status',
-		'Reads the workspace branch, head commit, dirty working tree, remote base and push state.',
-		'workspace',
-		routeBinding('/api/git/status'),
-		'/api/git/status',
-		[gitWorkspaceId(), gitOptionalBranch()],
-		{ requires_repo: true },
-	),
-	entry(
-		'git.diff',
-		'github',
-		'Workspace git diff',
-		'Compares the branch head, base snapshot, numbered revisions or working tree with a bounded unified diff.',
-		'workspace',
-		routeBinding('/api/git/diff'),
-		'/api/git/diff',
-		[
-			gitWorkspaceId(),
-			gitOptionalBranch(),
-			choice('mode', 'Mode', 'Comparison mode.', ['working', 'base', 'revisions']),
-			integer('from_revision', 'From revision', 'Base revision.', 0, I64_MAX),
-			integer('to_revision', 'To revision', 'Head revision.', 0, I64_MAX),
-			list('paths', 'Paths', 'Exact workspace paths to include.'),
-		],
-		{ requires_repo: true },
-	),
-	entry(
-		'git.commit',
-		'github',
-		'Commit workspace branch',
-		'Creates a local commit mapped to a workspace revision and advances the branch; never writes to GitHub.',
-		'workspace',
-		routeBinding('/api/git/commit'),
-		'/api/git/commit',
-		[
-			gitWorkspaceId(),
-			text('message', 'Message', 'Commit message, 1..=10000 bytes.', { required: true }),
-			str('author', 'Author', 'Optional author label.', { limits: { max_length: 200 } }),
-			gitOptionalBranch(),
-			gitExpectedRevision(),
-			integer(
-				'revision',
-				'Revision',
-				'Workspace revision to map the commit to; default current.',
-				0,
-				I64_MAX,
-			),
-		],
-		{ requires_repo: true, destructive: true },
-	),
-	entry(
-		'git.restore',
-		'github',
-		'Restore workspace revision',
-		'Restores the workspace tree to a recorded revision without rewriting branch history.',
-		'workspace',
-		routeBinding('/api/git/restore'),
-		'/api/git/restore',
-		[
-			gitWorkspaceId(),
-			integer('revision', 'Revision', 'Target workspace revision.', 0, I64_MAX, { required: true }),
-			gitOptionalBranch(),
-			gitExpectedRevision(),
-		],
-		{ requires_repo: true, destructive: true },
-	),
-	entry(
-		'git.branch',
-		'github',
-		'Workspace branches',
-		'Creates, lists or switches workspace branches over durable git metadata.',
-		'workspace',
-		routeBinding('/api/git/branch'),
-		'/api/git/branch',
-		[
-			gitWorkspaceId(),
-			choice('operation', 'Operation', 'Branch operation.', ['create', 'list', 'switch'], {
-				required: true,
-			}),
-			gitOptionalRef('name', 'Name', 'Branch name.'),
-			gitOptionalRef('from', 'From', 'Source branch name or local commit id for create.'),
-			gitExpectedRevision(),
-		],
-		{ requires_repo: true, destructive: true },
-	),
-	entry(
-		'git.push',
-		'github',
-		'Push workspace branch',
-		'Explicitly pushes a committed branch to a private allowlisted output repository; refuses public repositories, protected/default branches and stale remotes.',
-		'workspace',
-		routeBinding('/api/git/push'),
-		'/api/git/push',
-		[
-			gitWorkspaceId(),
-			gitOptionalBranch(),
-			repoField('repo', 'Repository', 'Allowlisted output repository owner/name.', {
-				required: true,
-				limits: { max_length: 140 },
-			}),
-			gitOptionalRef('remote_branch', 'Remote branch', 'Remote branch name; default local name.'),
-			gitOptionalRef('base', 'Base ref', 'Base ref when creating a new remote branch.'),
-			text('message', 'Message', 'Optional remote commit message.', { limits: { max_length: 10_000 } }),
-			gitExpectedRevision(),
-		],
-		{ requires_repo: true, destructive: true },
-	),
-	entry(
-		'git.fetch',
-		'github',
-		'Fetch GitHub ref',
-		'Fetches an allowlisted source repository ref into the workspace and records the remote base metadata; never writes to GitHub.',
-		'workspace',
-		routeBinding('/api/git/fetch'),
-		'/api/git/fetch',
-		[
-			gitWorkspaceId(),
-			repoField('repo', 'Repository', 'Allowlisted source repository owner/name.', {
-				required: true,
-				limits: { max_length: 140 },
-			}),
-			gitOptionalRef('ref', 'Ref', 'Source branch, tag or commit.', { required: true }),
-			gitOptionalBranch(),
-			bool('switch', 'Switch', 'Make the fetched branch current.'),
-			gitExpectedRevision(),
-		],
-		{ requires_repo: true, destructive: true },
-	),
-	entry(
-		'validation.pr',
-		'github',
-		'Validate pull request',
-		'Produces a deterministic PR validation evidence bundle: diff, changed symbols, impact, rule findings, test recommendations and score. Semantic review needs an external model.',
-		'workspace',
-		routeBinding('/api/validation/pr'),
-		'/api/validation/pr',
-		[
-			gitWorkspaceId(),
-			integer(
-				'base_revision',
-				'Base revision',
-				'Base revision side; default 0 (creation/base snapshot).',
-				0,
-				I64_MAX,
-			),
-			integer(
-				'head_revision',
-				'Head revision',
-				'Head revision side; default the current working tree.',
-				0,
-				I64_MAX,
-			),
-		],
-		{ requires_repo: true },
-	),
-	entry(
-		'webhooks.list',
-		'github',
-		'List webhook events',
-		'Lists stored GitHub webhook deliveries tenant-scoped, newest delivery id first.',
-		'workspace',
-		routeBinding('/api/webhooks/list'),
-		'/api/webhooks/list',
-		[
-			integer('limit', 'Limit', 'Maximum events (1..=100).', 1, 100),
-			str('event', 'Event', 'Filter by GitHub event name.', { limits: { max_length: 128 } }),
-			str('after_delivery_id', 'After delivery', 'Delivery id cursor.', { limits: { max_length: 128 } }),
-		],
-	),
-];
-
-// The gateway parity ops and git entries are merged in catalog order below.
-const gitEntries: Record<string, unknown>[] = [
-	entry(
-		'job.ci_wait',
-		'execution',
-		'Wait for CI',
-		'Polls GitHub check runs and Actions runs for a pull request or commit until terminal state or timeout; missing checks are never reported as success. No source tree is used.',
-		'job',
-		{ surface: 'job', operation: 'ci_wait' },
-		'/api/jobs',
-		[
-			repoField('repo', 'Repository', 'owner/name on github.com on the source allowlist.', {
-				required: true,
-				limits: { max_length: 140 },
-			}),
-			integer(
-				'pr',
-				'Pull request',
-				'Pull request number whose head checks/runs are watched; mutually exclusive with commit.',
-				1,
-				U32_MAX,
-			),
-			refField('commit', 'Commit', 'Commit SHA whose checks/runs are watched; mutually exclusive with pr.', {
-				limits: { max_length: 40 },
-			}),
-			integer(
-				'timeout_seconds',
-				'Timeout (seconds)',
-				'CI wait timeout in seconds (also the job timeout), 1..=86400.',
-				1,
-				86_400,
-				{ default: 900 },
-			),
-			jobIdempotency(),
-		],
-		{ requires_repo: true },
-	),
-	...gitRouteEntries,
-];
-
-// ── workspace: durable workspace routes and edit operations (workspace.rs) ─────────────────
-
-const wsId = () =>
-	str('id', 'Workspace', 'Workspace id returned by workspace creation or list; tenant-scoped.', {
-		required: true,
-	});
-const wsExpectedRevision = () =>
-	integer(
-		'expected_revision',
-		'Expected revision',
-		'Refuse a stale workspace with revision_conflict when the current revision differs.',
-		0,
-		I64_MAX,
-	);
-const wsFile = (name: string, title: string, description: string, extra: Extra = {}) =>
-	fileField(name, title, description, { limits: { max_length: 512 }, ...extra });
-const wsPath = (name: string, title: string, description: string, extra: Extra = {}) =>
-	pathField(name, title, description, { limits: { max_length: 512 }, ...extra });
-const wsList = (name: string, title: string, description: string) => list(name, title, description);
-const wsFileList = (name: string, title: string, description: string, extra: Extra = {}) =>
-	list(name, title, description, { item_kind: 'file', ...extra });
-const wsPathPrefix = () =>
-	wsPath('path_prefix', 'Path prefix', 'Restrict to files under this relative directory prefix.');
-const wsInclude = () => wsList('include', 'Include globs', 'Keep only paths matching these globs.');
-const wsExclude = () => wsList('exclude', 'Exclude globs', 'Skip paths matching these globs.');
-const wsLanguages = () => wsList('languages', 'Languages', 'Restrict analysis to these language names.');
-
-function wsEntry(
-	action: string,
-	id: string,
-	title: string,
-	description: string,
-	path: string,
-	fields: Record<string, unknown>[],
-	destructive = false,
-): Record<string, unknown> {
-	return entry(
-		id,
-		'workspace',
-		title,
-		description,
-		'workspace',
-		{
-			surface: 'workspace',
-			operation: action,
-		},
-		path,
-		fields,
-		{ destructive },
-	);
-}
-
-const MUTATING_WORKSPACE = new Set([
-	'op_write',
-	'op_edit',
-	'op_patch',
-	'op_mkdir',
-	'op_delete',
-	'op_move',
-	'op_copy',
-	'checkpoint',
-	'restore',
-	'delete',
-]);
-
-const workspaceEntries: Record<string, unknown>[] = [
-	wsEntry(
-		'create',
-		'workspace.create',
-		'Create workspace',
-		"Creates a durable editable workspace from an uploaded tree, an allowlisted GitHub repository (cloned with the service's GitHub App token) or an empty tree.",
-		'/api/workspaces',
-		[
-			sourceField(
-				'source',
-				'Source',
-				'Where the new workspace\'s tree comes from: an upload {kind:"upload",id} or a GitHub {kind:"git",url,ref} (url is owner/name or a github.com URL; must be on the source allowlist). Omit for an empty workspace. No token may be set.',
-			),
-			str('name', 'Name', 'Optional workspace name, 1..=200 characters after trimming.', {
-				limits: { max_length: 200 },
-			}),
-			bool(
-				'read_only',
-				'Read-only root',
-				"Mark the workspace's whole-tree root read-only; later mutations under it are refused with path_protected.",
-				{ default: false },
-			),
-		],
-	),
-	wsEntry(
-		'status',
-		'workspace.status',
-		'Workspace status',
-		"Reads a workspace's metadata, revision and protected roots.",
-		'/api/workspaces/status',
-		[wsId()],
-	),
-	wsEntry(
-		'tree',
-		'workspace.tree',
-		'List workspace files',
-		"Lists a workspace's files with prefix and glob filters and a keyset cursor.",
-		'/api/workspaces/tree',
-		[
-			wsId(),
-			wsPath('prefix', 'Prefix', 'Restrict entries to paths under this relative directory prefix.'),
-			wsInclude(),
-			wsExclude(),
-			wsPath(
-				'after',
-				'After',
-				"Return entries with a path strictly greater than this cursor (the previous page's next).",
-			),
-			integer('limit', 'Limit', 'Maximum entries to return; default 1000, at most 20000.', 1, 20_000),
-		],
-	),
-	wsEntry(
-		'read',
-		'workspace.read',
-		'Read workspace files',
-		'Reads one file (optionally a line range) or up to 16 files from a workspace.',
-		'/api/workspaces/read',
-		[
-			wsId(),
-			wsFile('path', 'Path', 'One file to read.'),
-			wsFileList(
-				'paths',
-				'Paths',
-				'Several files to read in one response (at most 16); mutually exclusive with path.',
-				{ limits: { max_items: 16 } },
-			),
-			integer(
-				'start_line',
-				'Start line',
-				'First line to return, 1-based (single-file form only).',
-				1,
-				I64_MAX,
-			),
-			integer(
-				'end_line',
-				'End line',
-				'Last line to return, 1-based inclusive (single-file form only).',
-				1,
-				I64_MAX,
-			),
-			integer(
-				'revision',
-				'Revision',
-				'Historical revision number to read instead of the current tree; omit for the current tree',
-				0,
-				I64_MAX,
-			),
-		],
-	),
-	wsEntry(
-		'blob',
-		'workspace.blob',
-		'Read workspace file bytes',
-		'Reads a base64 byte range of one workspace file for binaries and large files.',
-		'/api/workspaces/blob',
-		[
-			wsId(),
-			wsFile('path', 'Path', 'File path relative to the workspace root.', { required: true }),
-			integer('offset', 'Offset', 'Byte offset to start from; default 0.', 0, I64_MAX),
-			integer(
-				'length',
-				'Length',
-				'Bytes to return; default and inline chunk cap 512 KiB, at most the 8 MiB file cap.',
-				1,
-				8 * 1024 * 1024,
-			),
-			integer(
-				'revision',
-				'Revision',
-				'Historical revision number to read instead of the current tree; omit for the current tree',
-				0,
-				I64_MAX,
-			),
-		],
-	),
-	wsEntry(
-		'search',
-		'workspace.search',
-		'Search workspace',
-		"Searches a workspace's text files for a literal or regular expression.",
-		'/api/workspaces/search',
-		[
-			wsId(),
-			str('pattern', 'Pattern', 'Literal text to find, or a regular expression when regex is true.', {
-				required: true,
-				limits: { max_length: 4_096 },
-			}),
-			bool('regex', 'Regular expression', 'Treat pattern as a regular expression.', { default: false }),
-			bool('case_sensitive', 'Case sensitive', 'Case-sensitive match; default true.', { default: true }),
-			wsPathPrefix(),
-			wsInclude(),
-			wsExclude(),
-			integer('context_lines', 'Context lines', 'Lines of context around each hit (0..=5).', 0, 5),
-			integer('max_results', 'Max results', 'Maximum hits to return (1..=500).', 1, 500),
-		],
-	),
-	wsEntry(
-		'apply',
-		'workspace.apply',
-		'Apply edit operations',
-		'Applies a batch of edit operations atomically and advances the workspace revision.',
-		'/api/workspaces/apply',
-		[
-			wsId(),
-			wsExpectedRevision(),
-			editsField(
-				'ops',
-				'Edit operations',
-				'Edit operations tagged by op: write, edit, patch, mkdir, delete, move or copy (at most 200).',
-				{ required: true, limits: { max_items: 200 } },
-			),
-		],
-	),
-	wsEntry(
-		'import',
-		'workspace.import',
-		'Import into workspace',
-		"Imports an uploaded tree (upload_id) or an allowlisted GitHub repository (repo/ref, cloned with the service's GitHub App token) into an existing workspace, optionally under a destination prefix.",
-		'/api/workspaces/import',
-		[
-			wsId(),
-			repoField(
-				'repo',
-				'Repository',
-				'Repository owner/name on github.com; cloned through the GitHub App and must be on the source allowlist. Required unless upload_id is set.',
-				{ limits: { max_length: 140 } },
-			),
-			refField('ref', 'Ref', 'Branch, tag or commit to import (default main).', {
-				default: 'main',
-				limits: { max_length: 255 },
-			}),
-			str(
-				'upload_id',
-				'Upload id',
-				'Uploaded source id from POST /api/sources; when set, the import uses that archive instead of repo/ref.',
-			),
-			wsPath(
-				'prefix',
-				'Prefix',
-				'Destination directory for imported files (for example sources/billing); omitted means the root.',
-			),
-			wsInclude(),
-			wsExclude(),
-			bool('replace', 'Replace', 'Overwrite existing files at colliding paths instead of skipping them.', {
-				default: false,
-			}),
-			wsExpectedRevision(),
-			bool(
-				'read_only',
-				'Read-only root',
-				'Mark the imported root read-only; later mutations under it are refused with path_protected.',
-				{ default: false },
-			),
-		],
-	),
-	wsEntry(
-		'list',
-		'workspace.list',
-		'List workspaces',
-		"Lists the tenant's workspaces in id order.",
-		'/api/workspaces/list',
-		[
-			integer('limit', 'Limit', 'Maximum workspaces to return; default 50, at most 200.', 1, 200),
-			str(
-				'after',
-				'After',
-				"Return workspaces with an id greater than this cursor (the previous page's next).",
-			),
-		],
-	),
-	wsEntry(
-		'delete',
-		'workspace.delete',
-		'Delete workspace',
-		'Deletes a workspace and blobs no other workspace references.',
-		'/api/workspaces/delete',
-		[wsId()],
-	),
-	wsEntry(
-		'restore',
-		'workspace.restore',
-		'Restore workspace',
-		'Restores a workspace (all paths or explicit paths) to a recorded revision or its creation snapshot.',
-		'/api/workspaces/restore',
-		[
-			wsId(),
-			wsFileList(
-				'paths',
-				'Paths',
-				'Exact paths to restore from the target snapshot; omitted or empty restores the whole tree.',
-			),
-			wsExpectedRevision(),
-			integer(
-				'revision',
-				'Revision',
-				'Revision to restore to; omitted restores the creation/base snapshot (revision 0).',
-				0,
-				I64_MAX,
-			),
-		],
-	),
-	wsEntry(
-		'revisions',
-		'workspace.revisions',
-		'Workspace revisions',
-		"Lists a workspace's immutable revision history in ascending revision order.",
-		'/api/workspaces/revisions',
-		[
-			wsId(),
-			integer('limit', 'Limit', 'Maximum revisions to return; default 50, at most 200.', 1, 200),
-			integer('after', 'After', 'Return revisions strictly greater than this revision cursor.', 0, I64_MAX),
-		],
-	),
-	wsEntry(
-		'checkpoint',
-		'workspace.checkpoint',
-		'Checkpoint workspace',
-		'Labels a recorded workspace revision (default: the current revision) without moving it.',
-		'/api/workspaces/checkpoint',
-		[
-			wsId(),
-			str(
-				'label',
-				'Label',
-				'Label to attach to the revision, 1..=200 characters without control characters; the route also accepts name as an alias.',
-				{ required: true, limits: { max_length: 200 } },
-			),
-			integer('revision', 'Revision', 'Revision to label; omitted labels the current revision.', 0, I64_MAX),
-		],
-	),
-	wsEntry(
-		'diff',
-		'workspace.diff',
-		'Diff workspace',
-		"Diffs the workspace's current tree against its base snapshot.",
-		'/api/workspaces/diff',
-		[
-			wsId(),
-			wsFileList('paths', 'Paths', 'Restrict the diff to these exact paths; empty diffs the whole tree.'),
-		],
-	),
-	wsEntry(
-		'symbols',
-		'workspace.symbols',
-		'Workspace symbols',
-		'Outlines definitions and imports for workspace files with tree-sitter; navigation, not a security verdict.',
-		'/api/workspaces/symbols',
-		[
-			wsId(),
-			wsFile('path', 'Path', 'One file to outline.'),
-			wsFileList('paths', 'Paths', 'Several files to outline; mutually exclusive with path.'),
-			wsPathPrefix(),
-			wsInclude(),
-			wsExclude(),
-		],
-	),
-	wsEntry(
-		'graph',
-		'workspace.graph',
-		'Workspace code graph',
-		'Builds the deterministic multi-language code graph (coding.graph/1) over a pinned workspace snapshot with optional analyses.',
-		'/api/workspaces/graph',
-		[
-			wsId(),
-			wsPathPrefix(),
-			wsInclude(),
-			wsExclude(),
-			wsLanguages(),
-			list('analyses', 'Graph analyses', 'Optional graph analyses to compute.', {
-				item_kind: 'enum',
-				enum_values: ANALYSES,
-			}),
-		],
-	),
-	wsEntry(
-		'architecture',
-		'workspace.architecture',
-		'Workspace architecture',
-		'Returns the architecture artifact bundle (coding.architecture/1) for a pinned workspace snapshot.',
-		'/api/workspaces/architecture',
-		[wsId(), wsPathPrefix(), wsInclude(), wsExclude(), wsLanguages()],
-	),
-	wsEntry(
-		'diagrams',
-		'workspace.diagrams',
-		'Workspace diagrams',
-		'Generates UML/architecture diagrams (coding.diagram/1) from the workspace code graph.',
-		'/api/workspaces/diagrams',
-		[
-			wsId(),
-			wsPathPrefix(),
-			wsInclude(),
-			wsExclude(),
-			wsLanguages(),
-			text(
-				'diagrams',
-				'Diagrams',
-				'Required for this route: JSON list of {"kind", "formats"?} entries (at least one); kind is class, package, component, sequence, er or use_case; formats are conveyor_uml, mermaid, plantuml or dot (default conveyor_uml and mermaid).',
-				{ required: true, limits: { min_items: 1 } },
-			),
-		],
-	),
-	wsEntry(
-		'traceability',
-		'workspace.traceability',
-		'Workspace traceability',
-		'Resolves BDD scenarios and caller-supplied artifact anchors to code anchors and computes conformance gaps (coding.traceability/1).',
-		'/api/workspaces/traceability',
-		[
-			wsId(),
-			wsPathPrefix(),
-			wsInclude(),
-			wsExclude(),
-			wsLanguages(),
-			text(
-				'anchors',
-				'Anchors',
-				'JSON list of AnchorInput objects {id, kind?, paths?, symbols?, routes?, tests?, verify?}.',
-			),
-		],
-	),
-	wsEntry(
-		'impact',
-		'workspace.impact',
-		'Workspace impact',
-		'Reports code elements affected by changed workspace paths or the workspace diff (coding.impact/1).',
-		'/api/workspaces/impact',
-		[
-			wsId(),
-			wsFileList('paths', 'Changed paths', 'Changed paths relative to the workspace root.'),
-			bool(
-				'include_workspace_diff',
-				'Include workspace diff',
-				"Include the workspace's current diff against its base snapshot; default true.",
-				{ default: true },
-			),
-			wsPathPrefix(),
-			wsInclude(),
-			wsExclude(),
-			wsLanguages(),
-		],
-	),
-	wsEntry(
-		'op_write',
-		'workspace.op_write',
-		'Write file',
-		'Writes one edit operation that creates or replaces a file in a workspace at a pinned expected_revision.',
-		'/api/workspaces/apply',
-		[
-			wsId(),
-			wsFile('path', 'Path', 'File path relative to the workspace root.', { required: true }),
-			text('text', 'Text', 'File text; exactly one of text or base64 must be supplied.'),
-			text('base64', 'Base64', 'Base64-encoded bytes; exactly one of text or base64 must be supplied.'),
-			choice(
-				'encoding',
-				'Encoding',
-				"Encoding of base64 when set: raw base64 or gzip+base64 (the encoding a job's result.files uses).",
-				['base64', 'gzip+base64'],
-			),
-			bool('executable', 'Executable', 'Mark the file executable.'),
-			wsExpectedRevision(),
-		],
-	),
-	wsEntry(
-		'op_edit',
-		'workspace.op_edit',
-		'Edit file anchor',
-		'Writes one edit operation that replaces an exact text anchor in a workspace file at a pinned expected_revision.',
-		'/api/workspaces/apply',
-		[
-			wsId(),
-			wsFile('path', 'Path', 'File path relative to the workspace root.', { required: true }),
-			text(
-				'old_text',
-				'Old text',
-				'Exact anchor to replace; must match exactly once unless replace_all is set.',
-				{ required: true },
-			),
-			text('new_text', 'New text', 'Replacement text.', { required: true }),
-			bool('replace_all', 'Replace all', 'Replace every occurrence instead of requiring a single match.'),
-			wsExpectedRevision(),
-		],
-	),
-	wsEntry(
-		'op_patch',
-		'workspace.op_patch',
-		'Patch file',
-		'Writes one edit operation that applies a strict unified diff to a workspace file at a pinned expected_revision.',
-		'/api/workspaces/apply',
-		[
-			wsId(),
-			wsFile('path', 'Path', 'File path relative to the workspace root.', { required: true }),
-			text('diff', 'Unified diff', 'Strict unified diff to apply to the existing text file; no fuzz.', {
-				required: true,
-			}),
-			wsExpectedRevision(),
-		],
-	),
-	wsEntry(
-		'op_mkdir',
-		'workspace.op_mkdir',
-		'Make directory',
-		'Writes one edit operation that validates a directory path (directories are implicit in file paths) at a pinned expected_revision.',
-		'/api/workspaces/apply',
-		[
-			wsId(),
-			wsFile('path', 'Path', 'File path relative to the workspace root.', { required: true }),
-			wsExpectedRevision(),
-		],
-	),
-	wsEntry(
-		'op_delete',
-		'workspace.op_delete',
-		'Delete path',
-		'Writes one edit operation that deletes a file or every file beneath a directory prefix at a pinned expected_revision.',
-		'/api/workspaces/apply',
-		[
-			wsId(),
-			wsFile('path', 'Path', 'File path relative to the workspace root.', { required: true }),
-			wsExpectedRevision(),
-		],
-	),
-	wsEntry(
-		'op_move',
-		'workspace.op_move',
-		'Move path',
-		'Writes one edit operation that moves a file or directory prefix to a new path at a pinned expected_revision.',
-		'/api/workspaces/apply',
-		[
-			wsId(),
-			wsFile('from', 'From', 'Existing source path relative to the workspace root.', { required: true }),
-			wsFile('to', 'To', 'Destination path relative to the workspace root.', { required: true }),
-			wsExpectedRevision(),
-		],
-	),
-	wsEntry(
-		'op_copy',
-		'workspace.op_copy',
-		'Copy path',
-		'Writes one edit operation that copies a file or directory prefix to a new path at a pinned expected_revision.',
-		'/api/workspaces/apply',
-		[
-			wsId(),
-			wsFile('from', 'From', 'Existing source path relative to the workspace root.', { required: true }),
-			wsFile('to', 'To', 'Destination path relative to the workspace root.', { required: true }),
-			wsExpectedRevision(),
-		],
-	),
-].map((item) => ({
-	...item,
-	destructive:
-		MUTATING_WORKSPACE.has(String((item.binding as Record<string, unknown>).operation)) ||
-		item.destructive === true,
-}));
-
-// ── contracts: one contract job entry per mode (contracts.rs) ─────────────────────────────
-
-function contractFields(mode: string): Record<string, unknown>[] {
-	return [
-		sourceField(
-			'source',
-			'Source',
-			'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
-			{ required: true },
-		),
-		choice(
-			'mode',
-			'Mode',
-			'Which contract family to evaluate: check, dead_surface, flow or graphql.',
-			CONTRACT_MODES,
-			{ default: mode },
-		),
-		list(
-			'paths',
-			'Paths',
-			'Relative source paths the contract covers; empty means the whole tree (at most 100).',
-			{ item_kind: 'path', limits: { max_items: 100, max_length: 512 } },
-		),
-		integer('timeout_seconds', 'Timeout (seconds)', 'Job timeout in seconds, 1..=86400.', 1, 86_400, {
-			default: 900,
-		}),
-		jobIdempotency(),
-	];
-}
-
-const contractEntries: Record<string, unknown>[] = [
-	...[
-		[
-			'check',
-			'API contract check',
-			'Compares Python and TS/JS/Svelte client calls against FastAPI routes, Pydantic models and OpenAPI specs: route path, method, request fields, response fields, query parameters and status codes. Dynamic paths and parse errors are reported honestly, never read as a clean pass. Output schema coding.contracts/1.',
-		],
-		[
-			'dead_surface',
-			'Dead surface scan',
-			'Reconciles declared routes (manifests, OpenAPI specs or FastAPI markers) against Python, frontend and GraphQL-resolver consumers and the provenance-only supergraph. Reports consumed, allowlisted, dead and supergraph-only routes, enforces allowlist reasons and compares a non-mutating ratchet against the committed baseline.',
-		],
-		[
-			'flow',
-			'Data-flow contract check',
-			'Checks declared producer/consumer model edges (contracts/flow.json) for missing fields, dropped required fields and incompatible type annotations. Output schema coding.contracts/1.',
-		],
-		[
-			'graphql',
-			'GraphQL contract check',
-			'Parses GraphQL operation documents (gql tagged templates and .graphql files) and validates them against the SDL schema or federated supergraph: unknown fields and arguments, missing required arguments, variable type positions and parse errors. Output schema coding.contracts/1.',
-		],
-	].map(([mode, title, description]) =>
-		entry(
-			`contract.${mode}`,
-			'contracts',
-			title!,
-			description!,
-			'job',
-			{ surface: 'job', operation: 'contract' },
-			'/api/jobs',
-			contractFields(mode!),
-			{ requires_source: true },
-		),
-	),
-	entry(
-		'contract.scan',
-		'contracts',
-		'Contract scan job',
-		'Submit a contract job through POST /api/contracts/scan with the mode, source, paths, timeout and optional idempotency key; returns the queued job id and status. The job result carries the coding.contracts/1 report.',
-		'job',
-		routeBinding('/api/contracts/scan'),
-		'/api/contracts/scan',
-		[
-			sourceField(
-				'source',
-				'Source',
-				'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
-				{ required: true },
-			),
-			choice(
-				'mode',
-				'Mode',
-				'Which contract family to evaluate: check, dead_surface, flow or graphql.',
-				CONTRACT_MODES,
-				{ required: true },
-			),
-			list(
-				'paths',
-				'Paths',
-				'Relative source paths the contract covers; empty means the whole tree (at most 100).',
-				{ item_kind: 'path', limits: { max_items: 100, max_length: 512 } },
-			),
-			integer('timeout_seconds', 'Timeout (seconds)', 'Job timeout in seconds, 1..=86400.', 1, 86_400, {
-				default: 900,
-			}),
-			jobIdempotency(),
-		],
-		{ requires_source: true },
-	),
-	entry(
-		'contract.capabilities',
-		'contracts',
-		'Contract scan capabilities',
-		'Report the supported contract modes (check, dead_surface, flow, graphql), the coding.contracts/1 output schema and the input expectations of POST /api/contracts/scan.',
-		'workspace',
-		routeBinding('/api/contracts/capabilities'),
-		'/api/contracts/capabilities',
-		[],
-	),
-];
-
-// ── testing: discovery, test jobs, suites, history, selection, parsers (testing.rs) ───────
-
-function testJobFields(force: 'coverage' | 'list_tests' | null): Record<string, unknown>[] {
-	const fields = [
-		sourceField(
-			'source',
-			'Source',
-			'Where the code comes from: a workspace {kind:"workspace", id}, uploaded archive, git clone or inline files.',
-			{ required: true },
-		),
-		choice('profile', 'Profile', 'Toolchain family; omitted detects from the source tree.', PROFILES, {
-			default: 'rust',
-		}),
-		integer('timeout_seconds', 'Timeout (seconds)', 'Job timeout in seconds, 1..=86400.', 1, 86_400, {
-			default: 900,
-		}),
-		jobIdempotency(),
-		bool('skip_doc_tests', 'Skip doc tests', 'Rust test only: omit the doctest step.'),
-	];
-	if (force === 'coverage') {
-		fields.push(
-			bool(
-				'coverage',
-				'Coverage',
-				'Forced on by this route: compute a coverage report into result.coverage.',
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
 				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain family; omitted detects from the source tree.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+					default: 'rust',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'skip_doc_tests',
+					title: 'Skip doc tests',
+					description: 'Rust check/test only: omit the doctest step.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'test_filter',
+					title: 'Test filter',
+					description:
+						'Restrict test/check to matching tests (nextest -E, pytest -k, bun -t, npm -- filter).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'integration',
+					title: 'Integration tests',
+					description: 'test/check on java, go or csharp: run the integration-test plan.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'build_args',
+					title: 'Build args',
+					description:
+						'Extra allowlisted build-tool arguments for test/check/build/lint on java, csharp, go.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'job.build',
+			group: 'execution',
+			title: 'Build',
+			description: 'Compile or build the repository.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'build',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain family; omitted detects from the source tree.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+					default: 'rust',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'skip_doc_tests',
+					title: 'Skip doc tests',
+					description: 'Rust check/test only: omit the doctest step.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'test_filter',
+					title: 'Test filter',
+					description:
+						'Restrict test/check to matching tests (nextest -E, pytest -k, bun -t, npm -- filter).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'integration',
+					title: 'Integration tests',
+					description: 'test/check on java, go or csharp: run the integration-test plan.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'build_args',
+					title: 'Build args',
+					description:
+						'Extra allowlisted build-tool arguments for test/check/build/lint on java, csharp, go.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'job.check',
+			group: 'execution',
+			title: 'Pre-commit check',
+			description: 'Format, lint and test the repository in one Pod and one clone.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'check',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain family; omitted detects from the source tree.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+					default: 'rust',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'skip_doc_tests',
+					title: 'Skip doc tests',
+					description: 'Rust check/test only: omit the doctest step.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'test_filter',
+					title: 'Test filter',
+					description:
+						'Restrict test/check to matching tests (nextest -E, pytest -k, bun -t, npm -- filter).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'integration',
+					title: 'Integration tests',
+					description: 'test/check on java, go or csharp: run the integration-test plan.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'build_args',
+					title: 'Build args',
+					description:
+						'Extra allowlisted build-tool arguments for test/check/build/lint on java, csharp, go.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'coverage',
+					title: 'Coverage',
+					description: 'test only: compute a coverage report into result.coverage.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'list_tests',
+					title: 'List tests',
+					description: 'test only: list test names into result.list_tests instead of running them.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'race',
+					title: 'Race detector',
+					description: 'Go test only: run go test with -race.',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.format',
+			group: 'execution',
+			title: 'Format',
+			description:
+				'Rewrite the tree with its formatter and return the changed files; the workspace is not touched by the job itself.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'format',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain family; omitted detects from the source tree.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+					default: 'rust',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.lock',
+			group: 'execution',
+			title: 'Refresh lockfile',
+			description: 'Re-resolve the lockfile and return the changed lockfile(s).',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'lock',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain family; omitted detects from the source tree.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+					default: 'rust',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.command',
+			group: 'execution',
+			title: 'Run command',
+			description: 'Execute one bounded, allowlisted argv directly in the Pod (no shell).',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'command',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain family; omitted detects from the source tree.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+					default: 'rust',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'argv',
+					title: 'argv',
+					description: 'Program and arguments; argv[0] and its subcommand are allowlisted.',
+					kind: 'list',
+					required: true,
+					item_kind: 'string',
+				},
+				{
+					name: 'cwd',
+					title: 'Working directory',
+					description: 'Relative directory inside the source tree.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'mutates',
+					title: 'Mutates files',
+					description: 'Return changed files (gzip+base64) instead of only command output.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'timeout',
+					title: 'Command timeout (seconds)',
+					description: 'Per-command timeout; omitted uses the job deadline.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'services_postgres',
+					title: 'Postgres service',
+					description: 'Start a throwaway PostgreSQL and export its URL.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'services_redis',
+					title: 'Redis service',
+					description: 'Start a throwaway Redis and export its URL.',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.evaluate',
+			group: 'execution',
+			title: 'Evaluate edits',
+			description:
+				"Apply proposed edits to an ephemeral copy, run the profile's check plan and return the diff and checks without touching the workspace.",
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'evaluate',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain family; omitted detects from the source tree.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+					default: 'rust',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'changes',
+					title: 'Changes',
+					description: 'Workspace edit operations to trial (write, edit, patch, mkdir, delete, move, copy).',
+					kind: 'edits',
+					required: false,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse a stale workspace with revision_conflict.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'evaluate_kind',
+					title: 'Plan',
+					description: 'Which runnable plan to evaluate with; omitted means check.',
+					kind: 'enum',
+					enum_values: ['check', 'test', 'lint', 'build'],
+					required: false,
+				},
+				{
+					name: 'target',
+					title: 'Target slice',
+					description: 'Named slice whose workspace receives the changes.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.analyze',
+			group: 'execution',
+			title: 'Analyze',
+			description:
+				'Run static-analysis families over a source tree: structure, complexity, duplication, dependency inventory, quality linters and security hunts.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'analyze',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'families',
+					title: 'Families',
+					description: 'Families to run; empty means every applicable family.',
+					kind: 'list',
+					enum_values: [
+						'structure',
+						'complexity',
+						'duplication',
+						'dependency',
+						'quality',
+						'hunts',
+						'documentation',
+						'design',
+						'tests',
+						'data_architecture',
+					],
+					required: false,
+					item_kind: 'enum',
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'job.scan',
+			group: 'execution',
+			title: 'Security scan',
+			description:
+				'Scan a source tree for committed secrets, vulnerable dependencies and infrastructure-as-code misconfiguration; degraded checks are reported, never clean.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'scan',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.sbom',
+			group: 'execution',
+			title: 'SBOM',
+			description: 'Build a software bill of materials over a source tree.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'sbom',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.sbom_vulns',
+			group: 'execution',
+			title: 'SBOM vulnerabilities',
+			description:
+				'Catalog the source tree with syft and scan the SBOM for known vulnerabilities with grype.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'sbom_vulns',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.image_scan',
+			group: 'execution',
+			title: 'Image scan',
+			description: "Vulnerability scan of a container image reference or a source tree's Dockerfile.",
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'image_scan',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: false,
+				},
+				{
+					name: 'image',
+					title: 'Image',
+					description: 'Container image reference, e.g. ghcr.io/org/name:tag. Omit source when set.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.github',
+			group: 'execution',
+			title: 'GitHub PR/issue read',
+			description: 'Read PR state/checks/files/comments or an issue, or post a comment, worker-side.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'github',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'operation',
+					title: 'Operation',
+					description: 'GitHub read or comment operation.',
+					kind: 'enum',
+					enum_values: [
+						'pr_state',
+						'pr_checks',
+						'pr_files',
+						'pr_comments',
+						'issue',
+						'issue_comments',
+						'branch',
+						'compare',
+						'pr_comment',
+						'issue_comment',
+					],
+					required: true,
+				},
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'owner/name on github.com.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'number',
+					title: 'PR/issue number',
+					description: 'PR or issue number for numbered operations.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Branch/ref for branch and compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base ref for compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'body',
+					title: 'Comment body',
+					description: 'Comment body for pr_comment or issue_comment.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page for paged reads.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.github_op',
+			group: 'execution',
+			title: 'Deliver branch and PR',
+			description: 'Deliver a bounded tree as a branch and a pull request (worker-side; no Pod).',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'github_op',
+			},
+			requires_repo: true,
+			requires_source: true,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'repo',
+					title: 'Target repository',
+					description: 'owner/name on github.com.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'base',
+					title: 'Base branch',
+					description: 'Branch the PR is based on.',
+					kind: 'ref',
+					required: false,
+					default: 'main',
+				},
+				{
+					name: 'branch_prefix',
+					title: 'Branch prefix',
+					description: 'Created branch is <prefix>/<job id>.',
+					kind: 'string',
+					required: false,
+					default: 'coding/deliver',
+				},
+				{
+					name: 'title',
+					title: 'PR title',
+					description: 'Required PR title.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'body',
+					title: 'PR body',
+					description: 'Pull request body.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Explicit branch name; must start with <branch_prefix>/.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'commit_message',
+					title: 'Commit message',
+					description: 'Defaults to title and body.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'draft',
+					title: 'Draft',
+					description: 'Open the PR as a draft.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Deliver only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'root',
+					title: 'Root',
+					description: 'Workspace subtree whose contents become the repository root.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'prune',
+					title: 'Prune',
+					description: 'Delete imported paths absent from the delivered subtree.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'mark_ready',
+					title: 'Mark ready',
+					description: 'Mark a draft PR ready for review after creating it.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.dependency_upgrade',
+			group: 'execution',
+			title: 'Upgrade dependencies',
+			description: 'Outdated lookup, or rewrite the lockfile within manifest constraints when apply is set.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'dependency_upgrade',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain family; omitted detects from the source tree.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+					default: 'rust',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'apply',
+					title: 'Apply',
+					description: 'Rewrite the lockfile and return changed files.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'packages',
+					title: 'Packages',
+					description: 'Restrict to these direct dependency names; empty means all outdated.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'job.crate_map',
+			group: 'execution',
+			title: 'PyPI to crate map',
+			description: 'Return the compiled-in PyPI package to Rust crate mapping.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'crate_map',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.repo_create',
+			group: 'execution',
+			title: 'Create repository',
+			description: 'Create a new repository in an allowlisted GitHub organisation (worker-side).',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'repo_create',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'org/name; the organisation must be allowlisted.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'private',
+					title: 'Private',
+					description: 'Whether the new repository is private.',
+					kind: 'boolean',
+					required: false,
 					default: true,
 				},
-			),
-			str('test_filter', 'Test filter', 'Restrict test to matching tests (nextest -E, pytest -k, ...).'),
-			bool('race', 'Race detector', 'Go test only: run go test with -race.'),
-			list('build_args', 'Build args', 'Extra allowlisted build-tool arguments.'),
-		);
-	} else if (force === 'list_tests') {
-		fields.push(
-			bool(
-				'list_tests',
-				'List tests',
-				'Forced on by this route: list test names into result.list_tests instead of running them.',
-				{ default: true },
-			),
-		);
-	} else {
-		fields.push(
-			str(
-				'test_filter',
-				'Test filter',
-				'Restrict test to matching tests (nextest -E, pytest -k, bun -t, npm -- filter).',
-				{ limits: { max_length: 512 } },
-			),
-			bool('coverage', 'Coverage', 'Test only: compute a coverage report into result.coverage.'),
-			bool('list_tests', 'List tests', 'Test only: list test names into result.list_tests.'),
-			bool('race', 'Race detector', 'Go test only: run go test with -race.'),
-			bool('integration', 'Integration tests', 'Java/go/csharp: run the integration-test plan.'),
-			list('build_args', 'Build args', 'Extra allowlisted build-tool arguments for java/csharp/go.'),
-		);
-	}
-	return fields;
-}
-
-function testingRoute(
-	id: string,
-	title: string,
-	description: string,
-	path: string,
-	fields: Record<string, unknown>[],
-) {
-	return entry(id, 'testing', title, description, 'workspace', routeBinding(path), path, fields, {
-		requires_repo: true,
-	});
-}
-
-function testingJob(
-	id: string,
-	title: string,
-	description: string,
-	path: string,
-	force: 'coverage' | 'list_tests' | null,
-) {
-	return entry(
-		id,
-		'testing',
-		title,
-		description,
-		'job',
-		{ surface: 'job', operation: 'test' },
-		path,
-		testJobFields(force),
-		{ requires_source: true },
-	);
-}
-
-function stepFields(): Record<string, unknown>[] {
-	return [
-		str('suite_id', 'Suite id', 'Suite UUID.', { required: true }),
-		str('id', 'Step id', 'Unique step id (1..=64 chars).', { required: true }),
-		choice('kind', 'Kind', 'Step job kind.', STEP_KINDS, { required: true }),
-		str('workspace_id', 'Workspace id', 'Workspace override for this step.'),
-		choice('profile', 'Profile', 'Toolchain profile.', PROFILES),
-		list('depends_on', 'Depends on', 'Step ids that must succeed first.'),
-		str('test_filter', 'Test filter', 'Test filter expression.'),
-		bool('coverage', 'Coverage', 'Request coverage (test step).'),
-		bool('integration', 'Integration', 'Request integration tests.'),
-		bool('race', 'Race', 'Go race detector.'),
-		bool('skip_doc_tests', 'Skip doc tests', 'Skip Rust doctests.'),
-		list('build_args', 'Build args', 'Extra allowlisted build-tool args.'),
-		integer('timeout_seconds', 'Timeout', 'Step job timeout 1..=86400.', 1, 86_400),
-	];
-}
-
-function selectFields(includeLimit: boolean): Record<string, unknown>[] {
-	const fields = [
-		str('workspace_id', 'Workspace id', 'Workspace UUID.', { required: true }),
-		list('changed_files', 'Changed files', 'Relative paths changed by the edit.', { required: true }),
-	];
-	if (includeLimit) {
-		fields.push(integer('limit', 'Limit', 'Max selected tests 1..=500.', 1, 500, { default: 50 }));
-	}
-	fields.push(
-		pathField('path_prefix', 'Path prefix', 'Limit graph scope.'),
-		list('include', 'Include globs', 'Keep paths matching globs.'),
-		list('exclude', 'Exclude globs', 'Skip paths matching globs.'),
-		list('languages', 'Languages', 'Restrict graph languages.'),
-	);
-	return fields;
-}
-
-const testingEntries: Record<string, unknown>[] = [
-	testingRoute(
-		'testing.discover',
-		'Discover test setup',
-		'Statically detect toolchains, languages and test types from a workspace snapshot; no toolchain runs.',
-		'/api/testing/discover',
-		[
-			str('workspace_id', 'Workspace id', 'Workspace UUID.', { required: true }),
-			pathField('path_prefix', 'Path prefix', 'Limit inspection to a directory.'),
-		],
-	),
-	testingJob(
-		'testing.run',
-		'Run tests',
-		'Submit a test job for a workspace or other source through the shared job store.',
-		'/api/testing/tests/run',
-		null,
-	),
-	testingJob(
-		'testing.coverage',
-		'Run tests with coverage',
-		'Submit a test job with coverage forced on; the job result carries result.coverage.',
-		'/api/testing/coverage/run',
-		'coverage',
-	),
-	testingJob(
-		'testing.list_tests',
-		'List tests',
-		'Submit a test job with list_tests forced on; the job result carries result.list_tests.',
-		'/api/testing/tests/list',
-		'list_tests',
-	),
-	entry(
-		'testing.batch',
-		'testing',
-		'Batch test runs',
-		'Create one test job per filter (1..=16) against the same source.',
-		'job',
-		routeBinding('/api/testing/tests/batch'),
-		'/api/testing/tests/batch',
-		[
-			sourceField('source', 'Source', 'Where the code comes from.', { required: true }),
-			choice('profile', 'Profile', 'Toolchain profile.', PROFILES, { default: 'rust' }),
-			list('filters', 'Filters', 'One test filter per job (1..=16 entries).', {
-				required: true,
-				limits: { min_items: 1, max_items: 16 },
-			}),
-			bool('integration', 'Integration', 'Run integration plan.'),
-			bool('race', 'Race', 'Go race detector.'),
-			bool('skip_doc_tests', 'Skip doc tests', 'Skip Rust doctests.'),
-			integer('timeout_seconds', 'Timeout', 'Job timeout 1..=86400.', 1, 86_400, { default: 900 }),
-		],
-		{ requires_source: true },
-	),
-	testingRoute(
-		'testing.suites_create',
-		'Create suite',
-		'Create an empty durable test suite (add steps next).',
-		'/api/testing/suites/create',
-		[
-			str('name', 'Name', 'Suite name 1..=200 bytes.', {
-				required: true,
-				limits: { max_length: 200 },
-			}),
-			str('description', 'Description', 'Optional description.'),
-			str('workspace_id', 'Workspace id', 'Default workspace id.'),
-		],
-	),
-	testingRoute(
-		'testing.suites_update',
-		'Update suite',
-		'Update suite metadata.',
-		'/api/testing/suites/update',
-		[
-			str('id', 'Suite id', 'Suite UUID.', { required: true }),
-			str('name', 'Name', 'Suite name 1..=200 bytes.', { limits: { max_length: 200 } }),
-			str('description', 'Description', 'Optional description.'),
-			str('workspace_id', 'Workspace id', 'Default workspace id.'),
-		],
-	),
-	testingRoute(
-		'testing.suites_get',
-		'Get suite',
-		'Read one suite with its bounded step DAG.',
-		'/api/testing/suites/get',
-		[str('id', 'Suite id', 'Suite UUID.', { required: true })],
-	),
-	testingRoute(
-		'testing.suites_list',
-		'List suites',
-		"List the tenant's suites newest first.",
-		'/api/testing/suites/list',
-		[integer('limit', 'Limit', 'Max suites 1..=200.', 1, 200, { default: 50 })],
-	),
-	testingRoute(
-		'testing.suites_delete',
-		'Delete suite',
-		'Delete a suite and its run history (linked jobs are not cancelled).',
-		'/api/testing/suites/delete',
-		[str('id', 'Suite id', 'Suite UUID.', { required: true })],
-	),
-	testingRoute(
-		'testing.suites_step_add',
-		'Add suite step',
-		'Add one job step to a suite DAG (max 32 steps, depth 8, cycles refused).',
-		'/api/testing/suites/steps/add',
-		stepFields(),
-	),
-	testingRoute(
-		'testing.suites_step_update',
-		'Update suite step',
-		'Replace one suite step by id and revalidate the bounded DAG.',
-		'/api/testing/suites/steps/update',
-		stepFields(),
-	),
-	testingRoute(
-		'testing.suites_step_remove',
-		'Remove suite step',
-		'Remove a suite step when no other step depends on it.',
-		'/api/testing/suites/steps/remove',
-		[
-			str('suite_id', 'Suite id', 'Suite UUID.', { required: true }),
-			str('id', 'Step id', 'Step id.', { required: true }),
-		],
-	),
-	testingRoute(
-		'testing.suites_execute',
-		'Execute suite',
-		'Snapshot a suite into a run and enqueue its ready root step jobs.',
-		'/api/testing/suites/execute',
-		[str('id', 'Suite id', 'Suite UUID.', { required: true })],
-	),
-	testingRoute(
-		'testing.suites_run_get',
-		'Get suite run',
-		'Read one suite run and its step job links.',
-		'/api/testing/suites/runs/get',
-		[str('run_id', 'Run id', 'Suite run UUID.', { required: true })],
-	),
-	testingRoute(
-		'testing.suites_run_advance',
-		'Advance suite run',
-		'Poll live step jobs, enqueue ready steps, block dependents and finalize the run.',
-		'/api/testing/suites/runs/advance',
-		[str('run_id', 'Run id', 'Suite run UUID.', { required: true })],
-	),
-	testingRoute(
-		'testing.suites_history',
-		'Suite run history',
-		'List suite runs newest first, optionally filtered by suite.',
-		'/api/testing/suites/history',
-		[
-			str('suite_id', 'Suite id', 'Optional suite UUID.'),
-			integer('limit', 'Limit', 'Max runs 1..=200.', 1, 200, { default: 50 }),
-		],
-	),
-	testingRoute(
-		'testing.suites_metrics',
-		'Suite metrics',
-		"Aggregate status and duration metrics over a suite's latest runs.",
-		'/api/testing/suites/metrics',
-		[
-			str('suite_id', 'Suite id', 'Suite UUID.', { required: true }),
-			integer('limit', 'Limit', 'Max runs 1..=200.', 1, 200, { default: 50 }),
-		],
-	),
-	testingRoute(
-		'testing.history_record',
-		'Record test run',
-		'Record an explicit test run with named case outcomes for history, metrics and flaky detection.',
-		'/api/testing/history/record',
-		[
-			str('workspace_id', 'Workspace id', 'Workspace UUID.', { required: true }),
-			str('job_id', 'Job id', 'Optional linked job UUID.'),
-			str('label', 'Label', 'Optional label (max 200 bytes).', { limits: { max_length: 200 } }),
-			choice('status', 'Status', 'Run status; omitted derives from cases.', [
-				'passed',
-				'failed',
-				'cancelled',
-			]),
-			integer('duration_ms', 'Duration ms', 'Run duration 0..=604800000.', 0, 604_800_000),
-			integer('coverage_percent', 'Coverage percent', 'Optional coverage percentage 0..=100.', 0, 100),
-			testCasesField('cases', 'Cases', 'List of {name, status, duration_ms?, message?} objects (1..=500).', {
-				required: true,
-				limits: { min_items: 1, max_items: 500 },
-			}),
-		],
-	),
-	testingRoute(
-		'testing.history_ingest',
-		'Ingest job result',
-		"Persist a terminal test/check job's result.tests and coverage into test history.",
-		'/api/testing/history/ingest',
-		[
-			str('workspace_id', 'Workspace id', 'Workspace UUID.', { required: true }),
-			str('job_id', 'Job id', 'Terminal test/check job UUID.', { required: true }),
-			str('label', 'Label', 'Optional label.'),
-		],
-	),
-	testingRoute(
-		'testing.history_list',
-		'List test history',
-		'List recorded/ingested test runs newest first.',
-		'/api/testing/history/list',
-		[
-			str('workspace_id', 'Workspace id', 'Optional workspace UUID.'),
-			integer('limit', 'Limit', 'Max runs 1..=200.', 1, 200, { default: 50 }),
-		],
-	),
-	testingRoute(
-		'testing.history_get',
-		'Get test run',
-		'Read one test run and its case rows.',
-		'/api/testing/history/get',
-		[str('run_id', 'Run id', 'Test run UUID.', { required: true })],
-	),
-	testingRoute(
-		'testing.metrics',
-		'Test metrics',
-		'Aggregate pass rates, case counts, durations and coverage over latest runs.',
-		'/api/testing/metrics',
-		[
-			str('workspace_id', 'Workspace id', 'Optional workspace UUID.'),
-			integer('limit', 'Limit', 'Max runs 1..=200.', 1, 200, { default: 50 }),
-		],
-	),
-	testingRoute(
-		'testing.trends',
-		'Test trends',
-		'Chronological pass-rate and coverage trend points over latest runs.',
-		'/api/testing/trends',
-		[
-			str('workspace_id', 'Workspace id', 'Optional workspace UUID.'),
-			integer('limit', 'Limit', 'Max runs 1..=200.', 1, 200, { default: 50 }),
-		],
-	),
-	testingRoute(
-		'testing.select',
-		'Select tests',
-		'Deterministically select and prioritize tests from changed files, graph impact and recorded history.',
-		'/api/testing/select',
-		selectFields(true),
-	),
-	testingRoute(
-		'testing.impact',
-		'Testing impact',
-		'Compute graph impact for changed files and list impacted tests.',
-		'/api/testing/impact',
-		selectFields(false),
-	),
-	testingRoute(
-		'testing.flaky',
-		'Detect flaky tests',
-		'Detect tests with both passes and failures across recorded runs, with evidence and bounded thresholds.',
-		'/api/testing/flaky',
-		[
-			str('workspace_id', 'Workspace id', 'Workspace UUID.', { required: true }),
-			integer('min_runs', 'Min runs', 'Minimum recorded runs 2..=50.', 2, 50, { default: 3 }),
-			integer('limit', 'Limit', 'Max candidates 1..=100.', 1, 100, { default: 50 }),
-		],
-	),
-	testingRoute(
-		'testing.recommendations',
-		'Test recommendations',
-		'Rule-based recommendations from bounded test history, flaky detection and metrics.',
-		'/api/testing/recommendations',
-		[
-			str('workspace_id', 'Workspace id', 'Workspace UUID.', { required: true }),
-			integer('limit', 'Limit', 'Max recommendations 1..=50.', 1, 50, { default: 20 }),
-		],
-	),
-	testingRoute(
-		'testing.parse_failures',
-		'Parse failure log',
-		'Bound the log and match common test-runner failure lines (Rust, Go, pytest, JS, panics, errors).',
-		'/api/testing/parse/failures',
-		[
-			text('log', 'Log', 'Captured log text (at most 512 KiB).', { required: true }),
-			integer('limit', 'Limit', 'Max failures 1..=200.', 1, 200, { default: 50 }),
-		],
-	),
-	testingRoute(
-		'testing.parse_junit',
-		'Parse test report',
-		"Parse a JUnit, TRX or go test -json report with the runner's own parser.",
-		'/api/testing/parse/junit',
-		[
-			choice('format', 'Format', 'Report format.', REPORT_FORMATS, { default: 'junit' }),
-			text('report', 'Report', 'Report text (at most 1 MiB).', { required: true }),
-			str('source', 'Source', 'Optional named source.'),
-			str('check', 'Check', 'Step name (default test).'),
-		],
-	),
-	testingRoute(
-		'testing.parse_coverage',
-		'Parse coverage report',
-		"Parse a coverage report with the runner's pure profile-independent parser.",
-		'/api/testing/parse/coverage',
-		[
-			choice('format', 'Format', 'Coverage report format.', COVERAGE_FORMATS, { required: true }),
-			text('report', 'Report', 'Report text (at most 1 MiB).', { required: true }),
-		],
-	),
-];
-
-// ── quality: scoring, history and trends (quality.rs) ─────────────────────────────────────
-
-function qualityWeight(name: string, title: string, defaultValue: number): Record<string, unknown> {
-	return integer(name, title, 'Relative integer weight 0..=1000.', 0, 1_000, { default: defaultValue });
-}
-
-const qualityEntries: Record<string, unknown>[] = [
-	entry(
-		'quality.check',
-		'quality',
-		'Quality check',
-		'Evaluate weighted lint/complexity/duplication/coverage signals, persist the score and return its trend; missing signals are excluded and reported.',
-		'workspace',
-		routeBinding('/api/quality/check'),
-		'/api/quality/check',
-		[
-			str('workspace_id', 'Workspace id', 'Workspace UUID.', { required: true }),
-			qualityWeight('weight_lint', 'Lint weight', 30),
-			qualityWeight('weight_complexity', 'Complexity weight', 25),
-			qualityWeight('weight_duplication', 'Duplication weight', 25),
-			qualityWeight('weight_coverage', 'Coverage weight', 20),
-			str('analyze_job_id', 'Analyze job id', 'Pin analyze job for lint signal.'),
-			str('lint_job_id', 'Lint job id', 'Pin lint job for lint signal.'),
-			str('coverage_job_id', 'Coverage job id', 'Pin test job for coverage signal.'),
-		],
-		{ requires_repo: true },
-	),
-	entry(
-		'quality.history',
-		'quality',
-		'Quality history',
-		'List persisted quality scores newest first.',
-		'workspace',
-		routeBinding('/api/quality/history'),
-		'/api/quality/history',
-		[
-			str('workspace_id', 'Workspace id', 'Workspace UUID.', { required: true }),
-			integer('limit', 'Limit', 'Max scores 1..=200.', 1, 200, { default: 50 }),
-		],
-		{ requires_repo: true },
-	),
-	entry(
-		'quality.trends',
-		'quality',
-		'Quality trends',
-		'Return chronological quality score points and the first-to-last direction.',
-		'workspace',
-		routeBinding('/api/quality/trends'),
-		'/api/quality/trends',
-		[
-			str('workspace_id', 'Workspace id', 'Workspace UUID.', { required: true }),
-			integer('limit', 'Limit', 'Max points 1..=200.', 1, 200, { default: 50 }),
-		],
-		{ requires_repo: true },
-	),
-];
-
-// ── sessions: interactive workspace-session operations (sessions.rs) ───────────────────────
-
-const sessionIdField = () => str('id', 'Session', 'Session id returned by session open.', { required: true });
-const sessionArgvField = () =>
-	list(
-		'argv',
-		'Command',
-		'Program and arguments validated against the compiled-in allowlist; never a shell string.',
-		{
-			required: true,
-		},
-	);
-
-function sessionEntry(
-	action: string | null,
-	id: string,
-	title: string,
-	description: string,
-	path: string,
-	fields: Record<string, unknown>[],
-	destructive: boolean,
-): Record<string, unknown> {
-	const binding = action === null ? routeBinding(path) : { surface: 'session', operation: action };
-	return entry(id, 'sessions', title, description, 'session', binding, path, fields, {
-		requires_repo: true,
-		destructive,
-	});
-}
-
-const sessionEntries: Record<string, unknown>[] = [
-	sessionEntry(
-		'open',
-		'session.open',
-		'Open workspace session',
-		'Opt-in TTL-bounded sandbox Pod holding a pinned workspace revision. Returns immediately with status `opening`: the Pod starts and the workspace is materialised in the background (a cold runner-image pull can take minutes). Poll session.status until it reads `open` or `failed` before exec/services/sync.',
-		'/api/sessions/open',
-		[
-			str('workspace_id', 'Workspace', 'Workspace id returned by workspace create/list; tenant-scoped.', {
-				required: true,
-			}),
-			integer(
-				'revision',
-				'Revision pin',
-				'Refuse with revision_conflict when the workspace moved past this revision.',
-				0,
-				I64_MAX,
-			),
-			integer(
-				'ttl_seconds',
-				'TTL seconds',
-				'Requested session lifetime in seconds; default 900, clamped to 3600.',
-				30,
-				86_400,
-			),
-			bool('opt_in', 'Opt in', 'Must be true: sessions never start implicitly.', { required: true }),
-			str('created_by', 'Created by', 'Optional caller label (at most 128 bytes).', {
-				limits: { max_length: 128 },
-			}),
-		],
-		true,
-	),
-	sessionEntry(
-		'status',
-		'session.status',
-		'Session status',
-		'Remaining TTL, logical status and observed Pod phase; an expired session is reported expired and lazily torn down.',
-		'/api/sessions/status',
-		[sessionIdField()],
-		false,
-	),
-	sessionEntry(
-		'exec',
-		'session.exec',
-		'Exec in session',
-		'Run one bounded allowlisted argv inside the session Pod (no shell interpolation), with bounded timeout and output.',
-		'/api/sessions/exec',
-		[
-			sessionIdField(),
-			sessionArgvField(),
-			pathField('cwd', 'Work directory', 'Relative directory inside the workspace; omitted means the root.', {
-				limits: { max_length: 512 },
-			}),
-			integer(
-				'timeout_seconds',
-				'Timeout seconds',
-				'Command timeout in seconds; default 60, at most 300.',
-				1,
-				300,
-			),
-		],
-		true,
-	),
-	sessionEntry(
-		'services_list',
-		'session.services_list',
-		'List session services',
-		'List long-running services registered in the session (id, argv, port, pid, state).',
-		'/api/sessions/services/list',
-		[sessionIdField()],
-		false,
-	),
-	sessionEntry(
-		'service_start',
-		'session.service_start',
-		'Start session service',
-		'Start a long-running allowlisted process in the session Pod, track its pid/port and wait for a loopback readiness probe.',
-		'/api/sessions/services/start',
-		[
-			sessionIdField(),
-			sessionArgvField(),
-			integer('port', 'Port', 'Loopback port (1024..=65535, never 8000).', 1024, 65_535, {
-				required: true,
-			}),
-			pathField(
-				'workdir',
-				'Work directory',
-				'Relative work directory inside the workspace; omitted means the root.',
-				{ limits: { max_length: 512 } },
-			),
-			str('name', 'Name', 'Optional service label ([A-Za-z0-9._-], at most 64 characters).', {
-				limits: { max_length: 64 },
-			}),
-			str('readiness_path', 'Readiness path', 'HTTP path for the readiness probe (default /).', {
-				limits: { max_length: 512 },
-			}),
-			integer(
-				'ready_timeout_seconds',
-				'Ready timeout',
-				'Seconds to wait for readiness; default 30, at most 120.',
-				1,
-				120,
-			),
-			integer(
-				'max_lifetime_seconds',
-				'Max lifetime',
-				'Service lifetime ceiling; default 3600, at most 14400.',
-				1,
-				14_400,
-			),
-		],
-		true,
-	),
-	sessionEntry(
-		'service_stop',
-		'session.service_stop',
-		'Stop session service',
-		'Stop a registered service process group inside the session Pod.',
-		'/api/sessions/services/stop',
-		[
-			sessionIdField(),
-			str('service_id', 'Service', 'Service id returned by services/start.', {
-				required: true,
-				limits: { max_length: 64 },
-			}),
-		],
-		true,
-	),
-	sessionEntry(
-		'service_probe',
-		'session.service_probe',
-		'Probe session service',
-		'Probe a loopback HTTP port inside the session Pod (by registered service id or explicit port).',
-		'/api/sessions/services/probe',
-		[
-			sessionIdField(),
-			str('service_id', 'Service', 'Registered service id to probe.', { limits: { max_length: 64 } }),
-			integer('port', 'Port', 'Explicit loopback port to probe (1024..=65535, never 8000).', 1024, 65_535),
-			str('path', 'Path', 'HTTP path to request (default /).', { limits: { max_length: 512 } }),
-			integer(
-				'timeout_seconds',
-				'Timeout seconds',
-				'Probe timeout in seconds; default 10, at most 60.',
-				1,
-				60,
-			),
-		],
-		false,
-	),
-	sessionEntry(
-		'close',
-		'session.close',
-		'Close session',
-		'Delete the session Pod and verify its absence; an unverified deletion is reported, never hidden.',
-		'/api/sessions/close',
-		[sessionIdField()],
-		true,
-	),
-	sessionEntry(
-		null,
-		'session.sync',
-		'Sync session changes',
-		'Apply explicit edit operations back into the workspace as a new revision, refusing a moved workspace with revision_conflict.',
-		'/api/sessions/sync',
-		[
-			sessionIdField(),
-			integer(
-				'expected_revision',
-				'Expected revision',
-				"Workspace revision the changes are based on; omitted uses the session's last synced revision.",
-				0,
-				I64_MAX,
-			),
-			editsField(
-				'changes',
-				'Changes',
-				'Workspace edit operations applied atomically through the workspace store.',
-				{ required: true },
-			),
-		],
-		true,
-	),
-	sessionEntry(
-		null,
-		'session.reap',
-		'Reap expired sessions',
-		'Delete expired session Pods for this tenant and verify absence; failed teardowns stay queued and are reported.',
-		'/api/sessions/reap',
-		[integer('limit', 'Limit', 'Maximum sessions processed by this call; default 50, at most 100.', 1, 100)],
-		true,
-	),
-];
-
-// ── packages: dependency and system-dependency operations (packages.rs) ───────────────────
-
-const pkgWorkspaceId = () =>
-	str('workspace_id', 'Workspace', 'Workspace id returned by workspace create/list; tenant-scoped.', {
-		required: true,
-	});
-const pkgExpectedRevision = () =>
-	integer(
-		'expected_revision',
-		'Expected revision',
-		'Workspace revision these edits are based on; refused with revision_conflict when moved.',
-		0,
-		I64_MAX,
-		{ required: true },
-	);
-const pkgRevision = () =>
-	integer(
-		'revision',
-		'Revision pin',
-		'Optional workspace revision pin; refused with revision_conflict when moved.',
-		0,
-		I64_MAX,
-	);
-const pkgEcosystem = () =>
-	choice('ecosystem', 'Ecosystem', 'Restrict to one ecosystem when the workspace has several.', ECOSYSTEMS);
-const pkgManifest = () =>
-	pathField('manifest', 'Manifest', 'Restrict to one manifest path inside the workspace.', {
-		limits: { max_length: 512 },
-	});
-const pkgTimeout = () =>
-	integer(
-		'timeout_seconds',
-		'Timeout seconds',
-		'Job timeout in seconds; default 900, between 10 and 1800.',
-		10,
-		1_800,
-	);
-const pkgName = (name: string, title: string, description: string, extra: Extra = {}) =>
-	str(name, title, description, { limits: { max_length: 128 }, ...extra });
-
-function pkgEntry(
-	id: string,
-	title: string,
-	description: string,
-	target: 'workspace' | 'job',
-	path: string,
-	fields: Record<string, unknown>[],
-	destructive = false,
-): Record<string, unknown> {
-	return entry(id, 'packages', title, description, target, routeBinding(path), path, fields, {
-		requires_repo: true,
-		destructive,
-	});
-}
-
-const packageEntries: Record<string, unknown>[] = [
-	pkgEntry(
-		'packages.status',
-		'Package inventory',
-		'Deterministic manifest/lockfile inventory; registry freshness and CVE data are not queried.',
-		'workspace',
-		'/api/packages/status',
-		[pkgWorkspaceId(), pkgRevision()],
-	),
-	pkgEntry(
-		'packages.install',
-		'Install dependencies',
-		'Submit a bounded allowlisted install command job; submission does not prove packages installed.',
-		'job',
-		'/api/packages/install',
-		[
-			pkgWorkspaceId(),
-			choice(
-				'manager',
-				'Manager',
-				'Manager to use; omitted requires exactly one detected manager.',
-				PACKAGE_MANAGERS,
-			),
-			pkgRevision(),
-			pkgTimeout(),
-		],
-		true,
-	),
-	pkgEntry(
-		'packages.upgrade_in_range',
-		'Upgrade dependencies in range',
-		'Submit the existing dependency_upgrade job to rewrite Cargo.lock or uv.lock within manifest constraints.',
-		'job',
-		'/api/packages/upgrade/in-range',
-		[
-			pkgWorkspaceId(),
-			pkgExpectedRevision(),
-			list(
-				'packages',
-				'Packages',
-				'Restrict to these direct package names; empty means every outdated package.',
-			),
-			bool('apply', 'Apply', 'Rewrite the lockfile (default true).', { default: true }),
-			pkgEcosystem(),
-			pkgTimeout(),
-		],
-		true,
-	),
-	pkgEntry(
-		'packages.upgrade_major',
-		'Upgrade major versions',
-		'Rewrite manifest constraints from explicit new_constraint/target_version; registry lookup is unavailable deterministically.',
-		'workspace',
-		'/api/packages/upgrade/major',
-		[
-			pkgWorkspaceId(),
-			pkgExpectedRevision(),
-			list('packages', 'Packages', 'Packages whose manifest constraints should be rewritten.'),
-			str('new_constraint', 'New constraint', 'New constraint/specifier to write (e.g. >=3,<4 or ^3.0.0).', {
-				limits: { max_length: 128 },
-			}),
-			str(
-				'target_version',
-				'Target version',
-				'Target version; a deterministic constraint is derived when new_constraint is absent.',
-				{ limits: { max_length: 64 } },
-			),
-			pkgEcosystem(),
-			pkgManifest(),
-		],
-		true,
-	),
-	pkgEntry(
-		'packages.upgrade_cve',
-		'Upgrade dependencies for CVEs',
-		'Apply caller-supplied fix constraints to manifest entries; no advisory database is consulted and no clean CVE verdict is claimed.',
-		'workspace',
-		'/api/packages/upgrade/cve',
-		[
-			pkgWorkspaceId(),
-			pkgExpectedRevision(),
-			list(
-				'packages',
-				'Packages',
-				'Packages whose manifest constraints should be rewritten from caller-supplied fixes.',
-			),
-			str('new_constraint', 'Fix constraint', 'Caller-supplied fixed constraint to write.', {
-				limits: { max_length: 128 },
-			}),
-			str('target_version', 'Fixed version', 'Caller-supplied fixed version.', {
-				limits: { max_length: 64 },
-			}),
-			pkgEcosystem(),
-			pkgManifest(),
-		],
-		true,
-	),
-	pkgEntry(
-		'packages.add',
-		'Add dependency',
-		'Add one dependency entry to a workspace manifest; lockfile is not updated.',
-		'workspace',
-		'/api/packages/add',
-		[
-			pkgWorkspaceId(),
-			pkgExpectedRevision(),
-			pkgName('name', 'Package', 'Dependency package name.', { required: true }),
-			str('version', 'Version', 'Optional exact version.', { limits: { max_length: 64 } }),
-			str('constraint', 'Constraint', 'Optional constraint/specifier.', { limits: { max_length: 128 } }),
-			pkgEcosystem(),
-			pkgManifest(),
-			bool('dev', 'Dev dependency', 'Add to dev dependencies.'),
-		],
-		true,
-	),
-	pkgEntry(
-		'packages.remove',
-		'Remove dependency',
-		'Remove one dependency entry from a workspace manifest; lockfile is not updated.',
-		'workspace',
-		'/api/packages/remove',
-		[
-			pkgWorkspaceId(),
-			pkgExpectedRevision(),
-			pkgName('name', 'Package', 'Dependency package name to remove.', { required: true }),
-			pkgEcosystem(),
-			pkgManifest(),
-		],
-		true,
-	),
-	pkgEntry(
-		'packages.replace',
-		'Replace dependency',
-		'Atomically remove one dependency entry and add its replacement in a workspace manifest; lockfile is not updated.',
-		'workspace',
-		'/api/packages/replace',
-		[
-			pkgWorkspaceId(),
-			pkgExpectedRevision(),
-			pkgName('old_name', 'Old package', 'Existing dependency to remove.', { required: true }),
-			pkgName('name', 'New package', 'Replacement dependency to add.', { required: true }),
-			str('version', 'Version', 'Optional exact version.', { limits: { max_length: 64 } }),
-			str('constraint', 'Constraint', 'Optional constraint/specifier.', { limits: { max_length: 128 } }),
-			pkgEcosystem(),
-			pkgManifest(),
-			bool('dev', 'Dev dependency', 'Add replacement to dev dependencies.'),
-		],
-		true,
-	),
-	pkgEntry(
-		'packages.system_known',
-		'Known system dependencies',
-		'List the deterministic mapping table of dependency names to apt/yum/brew/apk packages.',
-		'workspace',
-		'/api/packages/system/known',
-		[],
-	),
-	pkgEntry(
-		'packages.system_detect',
-		'Detect system dependencies',
-		'Detect mapped system dependencies from workspace manifests, imports, includes and markers with evidence.',
-		'workspace',
-		'/api/packages/system/detect',
-		[pkgWorkspaceId(), pkgRevision()],
-	),
-	pkgEntry(
-		'packages.system_dockerfile',
-		'System deps Dockerfile snippet',
-		'Generate deterministic Dockerfile apt-get lines from explicit packages or workspace detection; nothing is executed.',
-		'workspace',
-		'/api/packages/system/dockerfile',
-		[
-			str('workspace_id', 'Workspace', 'Workspace id for detection; required when dependencies is omitted.', {
-				limits: { max_length: 64 },
-			}),
-			pkgRevision(),
-			list(
-				'dependencies',
-				'Apt packages',
-				'Explicit apt package names; when present, workspace detection is skipped.',
-			),
-		],
-	),
-	pkgEntry(
-		'packages.system_ci',
-		'System deps CI setup',
-		'Generate deterministic CI setup script and GitHub Actions step from explicit packages or workspace detection; nothing is executed.',
-		'workspace',
-		'/api/packages/system/ci',
-		[
-			str('workspace_id', 'Workspace', 'Workspace id for detection; required when dependencies is omitted.', {
-				limits: { max_length: 64 },
-			}),
-			pkgRevision(),
-			list(
-				'dependencies',
-				'Apt packages',
-				'Explicit apt package names; when present, workspace detection is skipped.',
-			),
-		],
-	),
-	pkgEntry(
-		'packages.system_script',
-		'System deps install script',
-		'Generate a deterministic shell install script for explicit packages or workspace detection with a chosen package manager; nothing is executed.',
-		'workspace',
-		'/api/packages/system/script',
-		[
-			str('workspace_id', 'Workspace', 'Workspace id for detection; required when packages is omitted.', {
-				limits: { max_length: 64 },
-			}),
-			pkgRevision(),
-			list(
-				'packages',
-				'Packages',
-				'Explicit package names for the target manager; when present, workspace detection is skipped.',
-			),
-			choice('manager', 'Manager', 'Target package manager; defaults to apt-get.', SYSTEM_MANAGERS),
-			choice('format', 'Format', 'Script format; only shell is supported.', SCRIPT_FORMATS, {
-				default: 'shell',
-			}),
-		],
-	),
-];
-
-// ── annotations: evidence bundles and annotation routes (annotations.rs) ──────────────────
-
-function annotationScopeFields(): Record<string, unknown>[] {
-	return [
-		pathField(
-			'path_prefix',
-			'Path prefix',
-			'Optional relative directory prefix limiting the evidence scope.',
-			{
-				limits: { max_length: 512 },
-			},
-		),
-		list('include', 'Include globs', 'Relative glob patterns to include.', {
-			item_kind: 'path',
-			limits: { max_items: 100, max_length: 512 },
-		}),
-		list('exclude', 'Exclude globs', 'Relative glob patterns to exclude.', {
-			item_kind: 'path',
-			limits: { max_items: 100, max_length: 512 },
-		}),
-		list('languages', 'Languages', 'Optional lowercase language filter.', {
-			limits: { max_items: 32, max_length: 64 },
-		}),
-	];
-}
-
-const annotationRevisionField = () =>
-	integer(
-		'revision',
-		'Revision',
-		'Optional workspace revision pin; omitted reads the current revision.',
-		0,
-		2_147_483_647,
-	);
-const annotationMaxItems = () =>
-	integer('max_items', 'Max items', 'Maximum findings/items returned (default 50).', 1, 200, { default: 50 });
-const annotationJobId = () =>
-	str('job_id', 'Job id', 'Optional job UUID (hunt job for bug_hunt; test/check job for test_failure).', {
-		limits: { max_length: 64 },
-	});
-
-function evidenceFields(includeJobId: boolean, withInsightType: boolean): Record<string, unknown>[] {
-	const fields: Record<string, unknown>[] = [
-		str('workspace_id', 'Workspace id', 'Tenant-owned workspace UUID.', {
-			required: true,
-			limits: { max_length: 64 },
-		}),
-	];
-	if (withInsightType) {
-		fields.push(
-			choice(
-				'insight_type',
-				'Insight type',
-				'Insight type mapped to deterministic service data.',
-				INSIGHT_TYPES,
-				{ required: true },
-			),
-		);
-	}
-	if (includeJobId) fields.push(annotationJobId());
-	fields.push(annotationRevisionField(), ...annotationScopeFields(), annotationMaxItems());
-	return fields;
-}
-
-function annotationContentFields(): Record<string, unknown>[] {
-	return [
-		str('title', 'Title', 'Annotation title (1..=200 bytes).', {
-			required: true,
-			limits: { max_length: 200 },
-		}),
-		text('body', 'Body', 'Optional annotation body (at most 20,000 bytes).', {
-			limits: { max_length: 20_000 },
-		}),
-		text(
-			'content',
-			'Content',
-			'Optional JSON object content (at most 64 KiB). Proposals must conform to the allowed ArchiMate element and relationship types.',
-			{ limits: { max_length: 65_536 } },
-		),
-		str('author', 'Author', 'Author label (1..=200 bytes).', {
-			required: true,
-			limits: { max_length: 200 },
-		}),
-		str('source', 'Source', 'Source label (default api, at most 100 bytes).', {
-			limits: { max_length: 100 },
-		}),
-	];
-}
-
-const annotationKindField = () =>
-	choice('kind', 'Kind', 'Annotation kind: note, review, proposal or evidence.', ANNOTATION_KINDS, {
-		required: true,
-	});
-const annotationIdField = () =>
-	str('id', 'Annotation id', 'Annotation UUID.', { required: true, limits: { max_length: 64 } });
-
-function annotationEntry(
-	id: string,
-	title: string,
-	description: string,
-	target: 'workspace' | 'job',
-	path: string,
-	fields: Record<string, unknown>[],
-	destructive = false,
-): Record<string, unknown> {
-	return entry(id, 'annotations', title, description, target, routeBinding(path), path, fields, {
-		requires_repo: true,
-		destructive,
-	});
-}
-
-const annotationEntries: Record<string, unknown>[] = [
-	annotationEntry(
-		'evidence.insights',
-		'Evidence insights bundle',
-		'Assemble a bounded, versioned (coding.evidence/1) deterministic evidence bundle for architecture, security, performance, maintainability, quality or testing. Contains no generated prose, model verdict or generated fix; missing signals are reported honestly.',
-		'workspace',
-		'/api/evidence/insights',
-		evidenceFields(false, true),
-	),
-	annotationEntry(
-		'evidence.bug_hunt',
-		'Bug-hunt evidence bundle',
-		"Read a hunt job's findings (or run deterministic hunt detectors over the pinned workspace revision), with bounded source slices and workspace commit-log evidence. No generated fix or patch is produced.",
-		'workspace',
-		'/api/evidence/bug_hunt',
-		evidenceFields(true, false),
-	),
-	annotationEntry(
-		'evidence.test_failure',
-		'Test-failure evidence bundle',
-		'Assemble parsed failures, run history, workspace base diff, flaky statistics and graph impact candidates for a test failure; input only, no generated fix.',
-		'workspace',
-		'/api/evidence/test_failure',
-		evidenceFields(true, false),
-	),
-	annotationEntry(
-		'evidence.architecture_classification',
-		'Architecture classification evidence',
-		'Return structural architecture facts plus the closed ArchiMate 3.2 layer/type schema and recorded proposals. Classification proposals are recorded via the annotation routes, never generated.',
-		'workspace',
-		'/api/evidence/architecture_classification',
-		evidenceFields(false, false),
-	),
-	annotationEntry(
-		'evidence.similarity',
-		'Structural similarity evidence',
-		'Return structural duplication facts (exact, normalized and near clone clusters) from the deterministic duplication engine; semantic clustering is left to the caller.',
-		'workspace',
-		'/api/evidence/similarity',
-		evidenceFields(false, false),
-	),
-	annotationEntry(
-		'annotations.create',
-		'Create annotation',
-		'Record an append-only annotation attached to a workspace revision or a job. Proposal content must conform to the allowed ArchiMate element and relationship types; no model call is made.',
-		'workspace',
-		'/api/annotations/create',
-		[
-			choice(
-				'target_kind',
-				'Target kind',
-				'Target kind: workspace_revision or job.',
-				ANNOTATION_TARGET_KINDS,
 				{
+					name: 'description',
+					title: 'Description',
+					description: 'Optional GitHub description (at most 350 characters).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 350,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.parity_openapi',
+			group: 'execution',
+			title: 'Parity: OpenAPI diff',
+			description: 'Compare the OpenAPI contracts of named sources.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'parity_openapi',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'sources',
+					title: 'Named sources',
+					description:
+						'At least two named sources, each with name, profile and source; the target carries the rewrite contract and the others are pinned origins.',
+					kind: 'named_sources',
 					required: true,
 				},
-			),
-			annotationKindField(),
-			str(
-				'workspace_id',
-				'Workspace id',
-				'Workspace UUID (required for workspace_revision; optional for job).',
 				{
-					limits: { max_length: 64 },
+					name: 'target',
+					title: 'Target source',
+					description: 'Name of the source whose contract is compared (default target).',
+					kind: 'string',
+					required: false,
+					default: 'target',
 				},
-			),
-			annotationRevisionField(),
-			str('job_id', 'Job id', 'Job UUID (required for job; forbidden for workspace_revision).', {
-				limits: { max_length: 64 },
-			}),
-			...annotationContentFields(),
-		],
-		true,
-	),
-	annotationEntry(
-		'annotations.list',
-		'List annotations',
-		'List annotations filtered by workspace, revision, job and kind, newest first.',
-		'workspace',
-		'/api/annotations/list',
-		[
-			str('workspace_id', 'Workspace id', 'Filter by workspace UUID.', { limits: { max_length: 64 } }),
-			annotationRevisionField(),
-			str('job_id', 'Job id', 'Filter by job UUID.', { limits: { max_length: 64 } }),
-			choice('kind', 'Kind', 'Optional annotation kind filter.', ANNOTATION_KINDS),
-			bool('include_superseded', 'Include superseded', 'Include superseded annotations (default false).'),
-			bool('include_deleted', 'Include deleted', 'Include soft-deleted annotations (default false).'),
-			integer('limit', 'Limit', 'Maximum rows returned (default 50).', 1, 200, { default: 50 }),
-		],
-	),
-	annotationEntry(
-		'annotations.get',
-		'Get annotation',
-		'Read one non-deleted annotation by id.',
-		'workspace',
-		'/api/annotations/get',
-		[annotationIdField()],
-	),
-	annotationEntry(
-		'annotations.delete',
-		'Delete annotation',
-		'Soft-delete an active annotation; a superseded annotation is refused with 409 rather than overwritten.',
-		'workspace',
-		'/api/annotations/delete',
-		[annotationIdField()],
-		true,
-	),
-	annotationEntry(
-		'annotations.supersede',
-		'Supersede annotation',
-		'Explicitly supersede an active annotation with a new annotation row; the old row is marked superseded and points to the replacement. Proposals must conform to the ArchiMate schema.',
-		'workspace',
-		'/api/annotations/supersede',
-		[annotationIdField(), annotationKindField(), ...annotationContentFields()],
-		true,
-	),
-];
-
-// ── projects: tenant-scoped project grouping routes (projects.rs) ─────────────────────────
-
-const PROJECT_ID_BYTES = 64;
-const PROJECT_NAME_BYTES = 200;
-
-const projectIdField = () =>
-	str('id', 'Project id', 'Tenant-owned project UUID.', {
-		required: true,
-		limits: { max_length: PROJECT_ID_BYTES },
-	});
-const projectWorkspaceIdField = () =>
-	str(
-		'workspace_id',
-		'Workspace id',
-		'Tenant-owned workspace UUID to attach to or detach from the project.',
-		{ required: true, limits: { max_length: PROJECT_ID_BYTES } },
-	);
-const projectNameField = (required: boolean) =>
-	str(
-		'name',
-		'Name',
-		'Project or repository name, 1..=200 bytes after trimming.',
-		required
-			? { required: true, limits: { max_length: PROJECT_NAME_BYTES } }
-			: { limits: { max_length: PROJECT_NAME_BYTES } },
-	);
-const projectScopeFields = () => [
-	list('include', 'Include globs', 'Keep only paths matching these globs.'),
-	list('exclude', 'Exclude globs', 'Skip paths matching these globs.'),
-	list('languages', 'Languages', 'Restrict analysis to these language names.'),
-];
-
-function projectEntry(
-	id: string,
-	title: string,
-	description: string,
-	path: string,
-	fields: Record<string, unknown>[],
-	destructive = false,
-) {
-	return entry(id, 'projects', title, description, 'workspace', routeBinding(path), path, fields, {
-		destructive,
-	});
-}
-
-const projectEntries: Record<string, unknown>[] = [
-	projectEntry(
-		'projects.create',
-		'Create project',
-		'Create an empty tenant-scoped project grouping. Repositories are attached separately with projects.add_repo.',
-		'/api/projects',
-		[projectNameField(true)],
-		true,
-	),
-	projectEntry(
-		'projects.list',
-		'List projects',
-		"List the tenant's projects newest first, each with its attached repositories.",
-		'/api/projects/list',
-		[
-			integer('limit', 'Limit', 'Maximum projects returned, 1..=200 (default 50).', 1, 200, {
-				default: 50,
-			}),
-		],
-	),
-	projectEntry(
-		'projects.get',
-		'Get project',
-		'Read one project and its attached repositories.',
-		'/api/projects/get',
-		[projectIdField()],
-	),
-	projectEntry(
-		'projects.delete',
-		'Delete project',
-		'Delete a project grouping. Its workspaces and their files stay intact.',
-		'/api/projects/delete',
-		[projectIdField()],
-		true,
-	),
-	projectEntry(
-		'projects.add_repo',
-		'Add repository to project',
-		'Attach an existing tenant workspace to a project as a named repository. Duplicate workspaces or names answer 409.',
-		'/api/projects/add_repo',
-		[projectIdField(), projectWorkspaceIdField(), projectNameField(false)],
-		true,
-	),
-	projectEntry(
-		'projects.remove_repo',
-		'Remove repository from project',
-		'Detach a workspace from a project. The workspace itself is untouched.',
-		'/api/projects/remove_repo',
-		[projectIdField(), projectWorkspaceIdField()],
-		true,
-	),
-	projectEntry(
-		'projects.graph',
-		'Project code graph',
-		'Build the combined, repo-namespaced code graph for a project within an optional scope, with per-repository status and errors.',
-		'/api/projects/graph',
-		[
-			projectIdField(),
-			...projectScopeFields(),
-			list(
-				'analyses',
-				'Graph analyses',
-				'Optional graph analyses: cycles, coupling, routes, dead_code or boundaries.',
+			],
+		},
+		{
+			id: 'job.parity_schema',
+			group: 'execution',
+			title: 'Parity: schema diff',
+			description: 'Compare database schemas of named sources.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'parity_schema',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
 				{
+					name: 'sources',
+					title: 'Named sources',
+					description:
+						'At least two named sources, each with name, profile and source; the target carries the rewrite contract and the others are pinned origins.',
+					kind: 'named_sources',
+					required: true,
+				},
+				{
+					name: 'target',
+					title: 'Target source',
+					description: 'Name of the source whose contract is compared (default target).',
+					kind: 'string',
+					required: false,
+					default: 'target',
+				},
+				{
+					name: 'schema',
+					title: 'Schema contract',
+					description: 'JSON object matching the typed parity schema contract (parity_schema).',
+					kind: 'text',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.parity_behaviour',
+			group: 'execution',
+			title: 'Parity: behaviour diff',
+			description: 'Replay recorded requests against named sources and compare responses.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'parity_behaviour',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'sources',
+					title: 'Named sources',
+					description:
+						'At least two named sources, each with name, profile and source; the target carries the rewrite contract and the others are pinned origins.',
+					kind: 'named_sources',
+					required: true,
+				},
+				{
+					name: 'target',
+					title: 'Target source',
+					description: 'Name of the source whose contract is compared (default target).',
+					kind: 'string',
+					required: false,
+					default: 'target',
+				},
+				{
+					name: 'behaviour',
+					title: 'Behaviour contract',
+					description: 'JSON object matching the typed parity behaviour contract (parity_behaviour).',
+					kind: 'text',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'job.repo_tree',
+			group: 'execution',
+			title: 'Read repository tree',
+			description: "Return a branch's pinned tree: sorted {path, blob_sha} entries, capped.",
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'repo_tree',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'owner/name on github.com.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Branch, tag or commit.',
+					kind: 'ref',
+					required: false,
+					default: 'main',
+				},
+				{
+					name: 'prefix',
+					title: 'Prefix',
+					description: 'Restrict to entries under this relative path.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Most entries to return.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 20000,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.repo_file',
+			group: 'execution',
+			title: 'Read repository file',
+			description: "Return one file's exact UTF-8 text at a ref with its blob sha and sha256.",
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'repo_file',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'owner/name on github.com.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Branch, tag or commit.',
+					kind: 'ref',
+					required: false,
+					default: 'main',
+				},
+				{
+					name: 'path',
+					title: 'Path',
+					description: 'File path relative to the repository root.',
+					kind: 'path',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.graph',
+			group: 'execution',
+			title: 'Code graph',
+			description: 'Deterministic multi-language code graph (coding.graph/1) over a source tree.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'graph',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'analyses',
+					title: 'Graph analyses',
+					description: 'Graph only: cycles, coupling, routes, dead_code, boundaries.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'paths',
+					title: 'Changed paths',
+					description: 'Impact only: changed paths relative to the tree root.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'include_workspace_diff',
+					title: 'Include workspace diff',
+					description: 'Impact only: include the workspace diff when the source is a workspace.',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.diagram',
+			group: 'execution',
+			title: 'Diagrams',
+			description: 'Programmatic UML/architecture diagrams (coding.diagram/1) over a source tree.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'diagram',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'analyses',
+					title: 'Graph analyses',
+					description: 'Graph only: cycles, coupling, routes, dead_code, boundaries.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'paths',
+					title: 'Changed paths',
+					description: 'Impact only: changed paths relative to the tree root.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'include_workspace_diff',
+					title: 'Include workspace diff',
+					description: 'Impact only: include the workspace diff when the source is a workspace.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'diagrams',
+					title: 'Diagrams',
+					description:
+						'JSON list of {kind, formats?} entries (at least one); kind is class, package, component, sequence, er or use_case.',
+					kind: 'text',
+					required: true,
+					limits: {
+						min_items: 1,
+					},
+				},
+			],
+		},
+		{
+			id: 'job.architecture',
+			group: 'execution',
+			title: 'Architecture',
+			description: 'Architecture artifact bundle (coding.architecture/1) over a source tree.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'architecture',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'analyses',
+					title: 'Graph analyses',
+					description: 'Graph only: cycles, coupling, routes, dead_code, boundaries.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'paths',
+					title: 'Changed paths',
+					description: 'Impact only: changed paths relative to the tree root.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'include_workspace_diff',
+					title: 'Include workspace diff',
+					description: 'Impact only: include the workspace diff when the source is a workspace.',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.traceability',
+			group: 'execution',
+			title: 'Traceability',
+			description: 'BDD and artifact-anchor traceability (coding.traceability/1) over a source tree.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'traceability',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'analyses',
+					title: 'Graph analyses',
+					description: 'Graph only: cycles, coupling, routes, dead_code, boundaries.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'paths',
+					title: 'Changed paths',
+					description: 'Impact only: changed paths relative to the tree root.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'include_workspace_diff',
+					title: 'Include workspace diff',
+					description: 'Impact only: include the workspace diff when the source is a workspace.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'anchors',
+					title: 'Anchors',
+					description: 'JSON list of artifact anchors to trace against the tree.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.impact',
+			group: 'execution',
+			title: 'Impact analysis',
+			description: 'Change impact (coding.impact/1) for changed paths over a source tree.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'impact',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'analyses',
+					title: 'Graph analyses',
+					description: 'Graph only: cycles, coupling, routes, dead_code, boundaries.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'paths',
+					title: 'Changed paths',
+					description: 'Impact only: changed paths relative to the tree root.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'include_workspace_diff',
+					title: 'Include workspace diff',
+					description: 'Impact only: include the workspace diff when the source is a workspace.',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.redundancy',
+			group: 'execution',
+			title: 'Redundancy candidates',
+			description:
+				'Structural redundancy candidates (coding.redundancy/1) over a source tree; candidates for adjudication, not semantic equivalence.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'redundancy',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'analyses',
+					title: 'Graph analyses',
+					description: 'Graph only: cycles, coupling, routes, dead_code, boundaries.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'paths',
+					title: 'Changed paths',
+					description: 'Impact only: changed paths relative to the tree root.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'include_workspace_diff',
+					title: 'Include workspace diff',
+					description: 'Impact only: include the workspace diff when the source is a workspace.',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'analyze.structure',
+			group: 'analysis',
+			title: 'Structure analysis',
+			description: 'Files, symbols and lines of code from the tree-sitter outline.',
+			target: 'job',
+			binding: {
+				surface: 'analyze',
+				operation: 'structure',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'analyze.complexity',
+			group: 'analysis',
+			title: 'Complexity analysis',
+			description: 'Bounded per-function complexity metrics (top-N).',
+			target: 'job',
+			binding: {
+				surface: 'analyze',
+				operation: 'complexity',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'analyze.duplication',
+			group: 'analysis',
+			title: 'Duplication analysis',
+			description: 'Deterministic exact, normalized and near code-duplication clusters.',
+			target: 'job',
+			binding: {
+				surface: 'analyze',
+				operation: 'duplication',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'mode',
+					title: 'Discovery mode',
+					description:
+						'bounded (default; the /5 caps and quotas) or exhaustive (complete discovery, coding.duplication/6).',
+					kind: 'enum',
+					enum_values: ['bounded', 'exhaustive'],
+					required: false,
+				},
+				{
+					name: 'budget_max_pairs_verified',
+					title: 'Verification pair budget',
+					description:
+						'Exhaustive only: maximum verification pairs before a resumable partial result (discovery.cursor).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100000000,
+					},
+				},
+				{
+					name: 'cursor',
+					title: 'Resume cursor',
+					description: 'Exhaustive only: opaque discovery.cursor from a budget-exhausted partial result.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'granularity',
+					title: 'Granularity',
+					description:
+						'symbol (default), block (AST statement windows) or both. Block requires runner_capabilities.analyze_blocks.',
+					kind: 'enum',
+					enum_values: ['symbol', 'block', 'both'],
+					required: false,
+				},
+				{
+					name: 'block_min_tokens',
+					title: 'Block minimum tokens',
+					description: 'Minimum normalised tokens for a block unit (default 30).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'block_min_lines',
+					title: 'Block minimum lines',
+					description: 'Minimum line span for a block unit (default 3).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'report',
+					title: 'Report mode',
+					description:
+						'inline (top-30 clusters, default) or artifact (complete report fetched with POST /api/jobs/artifacts).',
+					kind: 'enum',
+					enum_values: ['inline', 'artifact'],
+					required: false,
+				},
+				{
+					name: 'config',
+					title: 'Config source',
+					description: 'off (default; ignore .jscpd.json) or repo (read its bounded declarative subset).',
+					kind: 'enum',
+					enum_values: ['off', 'repo'],
+					required: false,
+				},
+				{
+					name: 'min_tokens',
+					title: 'Minimum tokens',
+					description: 'Minimum normalised tokens for a unit (1..=100000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100000,
+					},
+				},
+				{
+					name: 'min_lines',
+					title: 'Minimum lines',
+					description: 'Minimum line count for a unit (1..=10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'min_similarity_bp',
+					title: 'Near similarity (bp)',
+					description: 'Minimum near-similarity in basis points (default 6500; lowering is recorded).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 10000,
+					},
+				},
+				{
+					name: 'kinds',
+					title: 'Clone kinds',
+					description: 'Subset of exact, normalized and near; empty means all three.',
+					kind: 'list',
+					enum_values: ['exact', 'normalized', 'near'],
+					required: false,
 					item_kind: 'enum',
-					enum_values: ANALYSES,
-					limits: { max_items: ANALYSES.length },
 				},
-			),
-		],
-	),
-	projectEntry(
-		'projects.stats',
-		'Project statistics',
-		'Combined file, language and graph statistics for a project and each repository within an optional scope.',
-		'/api/projects/stats',
-		[projectIdField(), ...projectScopeFields()],
-	),
-	projectEntry(
-		'projects.architecture',
-		'Project architecture',
-		'Per-repository architecture bundles for a project within an optional scope.',
-		'/api/projects/architecture',
-		[projectIdField(), ...projectScopeFields()],
-	),
-];
-
-export const RAW_CATALOG_FIXTURE: { version: string; actions: Record<string, unknown>[] } = {
-	version: FIXTURE_VERSION,
-	actions: [
-		...jobEntries,
-		...analyzeEntries,
-		...securityEntries,
-		...githubLegacyEntries,
-		...gatewayEntries,
-		...gatewayGitEntries,
-		...gitEntries,
-		...workspaceEntries,
-		...contractEntries,
-		...testingEntries,
-		...qualityEntries,
-		...sessionEntries,
-		...packageEntries,
-		...annotationEntries,
-		...projectEntries,
+				{
+					name: 'threshold_bp',
+					title: 'Gate threshold (bp)',
+					description:
+						'Optional duplication-ratio threshold in basis points; reports a gate verdict, never fails the job.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 10000,
+					},
+				},
+				{
+					name: 'use_default_excludes',
+					title: 'Use default excludes',
+					description: 'Apply the built-in generated/snapshot/locale/minified exclusions.',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'analyze.dependency',
+			group: 'analysis',
+			title: 'Dependency inventory',
+			description: 'Lockfile/manifest dependency inventory.',
+			target: 'job',
+			binding: {
+				surface: 'analyze',
+				operation: 'dependency',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'analyze.quality',
+			group: 'analysis',
+			title: 'Quality linters',
+			description: 'Existing linter diagnostics (clippy, ruff, eslint, go vet).',
+			target: 'job',
+			binding: {
+				surface: 'analyze',
+				operation: 'quality',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'analyze.hunts',
+			group: 'analysis',
+			title: 'Security hunts',
+			description: 'Security rules from clippy, ruff S rules and semgrep community rules.',
+			target: 'job',
+			binding: {
+				surface: 'analyze',
+				operation: 'hunts',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'analyze.documentation',
+			group: 'analysis',
+			title: 'Documentation analysis',
+			description:
+				'Public-symbol doc coverage, missing docs, TODO/commented-code inventories, heuristic stale references, broken relative links and docs-sync with changed lines.',
+			target: 'job',
+			binding: {
+				surface: 'analyze',
+				operation: 'documentation',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'max_files',
+					title: 'Maximum files',
+					description: 'Maximum eligible files read before the scan is marked incomplete (1..=5000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 5000,
+					},
+				},
+				{
+					name: 'changed_base_revision',
+					title: 'Changed base revision',
+					description:
+						'Workspace revision or git ref the change is relative to (docs-sync needs changed_lines in the runner).',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'changed_lines',
+					title: 'Changed lines JSON',
+					description:
+						'JSON array of {path, start_line, end_line} changed line ranges for docs-sync (at most 500 files).',
+					kind: 'text',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'analyze.design',
+			group: 'analysis',
+			title: 'Design analysis',
+			description:
+				'Function length, parameter count, nesting depth, boolean-flag parameters, wildcard imports, typing hygiene, suppression inventory and recomputed graph facts (cycles, dead code, architecture rules, fan-out).',
+			target: 'job',
+			binding: {
+				surface: 'analyze',
+				operation: 'design',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'max_function_length',
+					title: 'Maximum function length',
+					description: 'Maximum function length in lines before long_function fires (1..=10000; default 50).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'max_parameters',
+					title: 'Maximum parameters',
+					description: 'Maximum parameter count before parameter_count fires (1..=255; default 5).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 255,
+					},
+				},
+				{
+					name: 'max_nesting_depth',
+					title: 'Maximum nesting depth',
+					description: 'Maximum nesting depth before nesting_depth fires (1..=64; default 4).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 64,
+					},
+				},
+				{
+					name: 'max_fan_out',
+					title: 'Maximum fan-out',
+					description:
+						'Maximum outbound imports per module before high_fan_out fires (1..=1000; default 10).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'enabled_rules',
+					title: 'Enabled rules',
+					description:
+						'Rule ids to run: long_function, parameter_count, nesting_depth, boolean_flag_parameter, wildcard_import, circular_import, typing_hygiene, suppressions, dead_code, architecture_rules, fan_out; empty means every rule.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 32,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'changed_base_revision',
+					title: 'Changed base revision',
+					description: 'Workspace revision or git ref the change is relative to.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'changed_lines',
+					title: 'Changed lines JSON',
+					description:
+						'JSON array of {path, start_line, end_line} changed line ranges for new-suppression checks (at most 500 files).',
+					kind: 'text',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'analyze.tests',
+			group: 'analysis',
+			title: 'Tests and coverage analysis',
+			description:
+				'Tri-state coverage threshold gate, patch coverage on changed lines, coverage delta against a base report and test-quality rules (skipped, assertion-free, untested change, flaky).',
+			target: 'job',
+			binding: {
+				surface: 'analyze',
+				operation: 'tests',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'coverage_format',
+					title: 'Coverage format',
+					description:
+						'Format of coverage_report: lcov, pytest_json, llvm_cov_json, go_coverprofile,              istanbul_json, jacoco, cobertura or gcovr.',
+					kind: 'enum',
+					enum_values: [
+						'lcov',
+						'pytest_json',
+						'llvm_cov_json',
+						'go_coverprofile',
+						'istanbul_json',
+						'jacoco',
+						'cobertura',
+						'gcovr',
+					],
+					required: false,
+				},
+				{
+					name: 'coverage_report',
+					title: 'Coverage report',
+					description: 'Coverage report text in the chosen format (at most 32 MiB).',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'coverage_lines',
+					title: 'Coverage lines JSON',
+					description: 'Pre-summarised line counts as JSON {covered, total}.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'coverage_pct',
+					title: 'Coverage percent',
+					description: 'Pre-summarised line coverage percentage (0..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 100,
+					},
+				},
+				{
+					name: 'coverage_functions_bp',
+					title: 'Function coverage bp',
+					description: 'Pre-summarised function coverage in basis points (0..=10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 10000,
+					},
+				},
+				{
+					name: 'coverage_branches_bp',
+					title: 'Branch coverage bp',
+					description: 'Pre-summarised branch coverage in basis points (0..=10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 10000,
+					},
+				},
+				{
+					name: 'threshold_lines_bp',
+					title: 'Line threshold bp',
+					description: 'Minimum line coverage in basis points (0..=10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 10000,
+					},
+				},
+				{
+					name: 'threshold_functions_bp',
+					title: 'Function threshold bp',
+					description: 'Minimum function coverage in basis points (0..=10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 10000,
+					},
+				},
+				{
+					name: 'threshold_branches_bp',
+					title: 'Branch threshold bp',
+					description: 'Minimum branch coverage in basis points (0..=10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 10000,
+					},
+				},
+				{
+					name: 'enforced',
+					title: 'Enforced',
+					description: 'Whether a failing coverage gate fails the family check (default false, advisory).',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'flaky_tests',
+					title: 'Flaky tests',
+					description: 'Caller-supplied flaky test names (at most 1000).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 1000,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'base_coverage_format',
+					title: 'Base coverage format',
+					description: 'Format of base_coverage_report (same choices as coverage_format).',
+					kind: 'enum',
+					enum_values: [
+						'lcov',
+						'pytest_json',
+						'llvm_cov_json',
+						'go_coverprofile',
+						'istanbul_json',
+						'jacoco',
+						'cobertura',
+						'gcovr',
+					],
+					required: false,
+				},
+				{
+					name: 'base_coverage_report',
+					title: 'Base coverage report',
+					description: 'Optional base coverage report text for a read-time delta (at most 32 MiB).',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'base_coverage_pct',
+					title: 'Base coverage percent',
+					description: 'Optional pre-summarised base line coverage percentage (0..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 100,
+					},
+				},
+				{
+					name: 'changed_base_revision',
+					title: 'Changed base revision',
+					description: 'Workspace revision or git ref the change is relative to.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'changed_lines',
+					title: 'Changed lines JSON',
+					description:
+						'JSON array of {path, start_line, end_line} changed line ranges for patch coverage and              untested-change checks (at most 500 files).',
+					kind: 'text',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'analyze.data_architecture',
+			group: 'analysis',
+			title: 'Data architecture analysis',
+			description:
+				'Schema and migration rules (missing primary key, unindexed foreign key, naming, nullability, orphan tables, numbering gaps), destructive-migration detection, migration immutability and replayed schema drift.',
+			target: 'job',
+			binding: {
+				surface: 'analyze',
+				operation: 'data_architecture',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'applied',
+					title: 'Applied manifest JSON',
+					description: 'JSON array of {path, checksum} applied-migration manifest entries (at most 10000).',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'changed_base_revision',
+					title: 'Changed base revision',
+					description:
+						'Workspace revision or git ref the change is relative to (immutability needs a git tree).',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'changed_lines',
+					title: 'Changed lines JSON',
+					description: 'JSON array of {path, start_line, end_line} changed line ranges (at most 500 files).',
+					kind: 'text',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'analyze.clean_code',
+			group: 'analysis',
+			title: 'Clean-code analysis',
+			description:
+				'Run all five clean-code aspects (duplication, design, documentation, data_architecture, tests) in one analyze job; derive the consolidated coding.clean_code/1 summary from its analysis[].',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'analyze',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs (at most 64).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 64,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'mode',
+					title: 'Discovery mode',
+					description:
+						'bounded (default; the /5 caps and quotas) or exhaustive (complete discovery, coding.duplication/6).',
+					kind: 'enum',
+					enum_values: ['bounded', 'exhaustive'],
+					required: false,
+				},
+				{
+					name: 'budget_max_pairs_verified',
+					title: 'Verification pair budget',
+					description:
+						'Exhaustive only: maximum verification pairs before a resumable partial result (discovery.cursor).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100000000,
+					},
+				},
+				{
+					name: 'cursor',
+					title: 'Resume cursor',
+					description: 'Exhaustive only: opaque discovery.cursor from a budget-exhausted partial result.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'granularity',
+					title: 'Granularity',
+					description:
+						'symbol (default), block (AST statement windows) or both. Block requires runner_capabilities.analyze_blocks.',
+					kind: 'enum',
+					enum_values: ['symbol', 'block', 'both'],
+					required: false,
+				},
+				{
+					name: 'block_min_tokens',
+					title: 'Block minimum tokens',
+					description: 'Minimum normalised tokens for a block unit (default 30).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'block_min_lines',
+					title: 'Block minimum lines',
+					description: 'Minimum line span for a block unit (default 3).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'report',
+					title: 'Report mode',
+					description:
+						'inline (top-30 clusters, default) or artifact (complete report fetched with POST /api/jobs/artifacts).',
+					kind: 'enum',
+					enum_values: ['inline', 'artifact'],
+					required: false,
+				},
+				{
+					name: 'config',
+					title: 'Config source',
+					description: 'off (default; ignore .jscpd.json) or repo (read its bounded declarative subset).',
+					kind: 'enum',
+					enum_values: ['off', 'repo'],
+					required: false,
+				},
+				{
+					name: 'min_tokens',
+					title: 'Minimum tokens',
+					description: 'Minimum normalised tokens for a unit (1..=100000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100000,
+					},
+				},
+				{
+					name: 'min_lines',
+					title: 'Minimum lines',
+					description: 'Minimum line count for a unit (1..=10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'min_similarity_bp',
+					title: 'Near similarity (bp)',
+					description: 'Minimum near-similarity in basis points (default 6500; lowering is recorded).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 10000,
+					},
+				},
+				{
+					name: 'kinds',
+					title: 'Clone kinds',
+					description: 'Subset of exact, normalized and near; empty means all three.',
+					kind: 'list',
+					enum_values: ['exact', 'normalized', 'near'],
+					required: false,
+					item_kind: 'enum',
+				},
+				{
+					name: 'threshold_bp',
+					title: 'Gate threshold (bp)',
+					description:
+						'Optional duplication-ratio threshold in basis points; reports a gate verdict, never fails the job.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 10000,
+					},
+				},
+				{
+					name: 'use_default_excludes',
+					title: 'Use default excludes',
+					description: 'Apply the built-in generated/snapshot/locale/minified exclusions.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'max_files',
+					title: 'Maximum files',
+					description: 'Maximum eligible files read before the scan is marked incomplete (1..=5000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 5000,
+					},
+				},
+				{
+					name: 'changed_base_revision',
+					title: 'Changed base revision',
+					description:
+						'Workspace revision or git ref the change is relative to (docs-sync needs changed_lines in the runner).',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'changed_lines',
+					title: 'Changed lines JSON',
+					description:
+						'JSON array of {path, start_line, end_line} changed line ranges for docs-sync (at most 500 files).',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'max_function_length',
+					title: 'Maximum function length',
+					description: 'Maximum function length in lines before long_function fires (1..=10000; default 50).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'max_parameters',
+					title: 'Maximum parameters',
+					description: 'Maximum parameter count before parameter_count fires (1..=255; default 5).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 255,
+					},
+				},
+				{
+					name: 'max_nesting_depth',
+					title: 'Maximum nesting depth',
+					description: 'Maximum nesting depth before nesting_depth fires (1..=64; default 4).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 64,
+					},
+				},
+				{
+					name: 'max_fan_out',
+					title: 'Maximum fan-out',
+					description:
+						'Maximum outbound imports per module before high_fan_out fires (1..=1000; default 10).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'enabled_rules',
+					title: 'Enabled rules',
+					description:
+						'Rule ids to run: long_function, parameter_count, nesting_depth, boolean_flag_parameter, wildcard_import, circular_import, typing_hygiene, suppressions, dead_code, architecture_rules, fan_out; empty means every rule.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 32,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'coverage_format',
+					title: 'Coverage format',
+					description:
+						'Format of coverage_report: lcov, pytest_json, llvm_cov_json, go_coverprofile,              istanbul_json, jacoco, cobertura or gcovr.',
+					kind: 'enum',
+					enum_values: [
+						'lcov',
+						'pytest_json',
+						'llvm_cov_json',
+						'go_coverprofile',
+						'istanbul_json',
+						'jacoco',
+						'cobertura',
+						'gcovr',
+					],
+					required: false,
+				},
+				{
+					name: 'coverage_report',
+					title: 'Coverage report',
+					description: 'Coverage report text in the chosen format (at most 32 MiB).',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'coverage_lines',
+					title: 'Coverage lines JSON',
+					description: 'Pre-summarised line counts as JSON {covered, total}.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'coverage_pct',
+					title: 'Coverage percent',
+					description: 'Pre-summarised line coverage percentage (0..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 100,
+					},
+				},
+				{
+					name: 'coverage_functions_bp',
+					title: 'Function coverage bp',
+					description: 'Pre-summarised function coverage in basis points (0..=10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 10000,
+					},
+				},
+				{
+					name: 'coverage_branches_bp',
+					title: 'Branch coverage bp',
+					description: 'Pre-summarised branch coverage in basis points (0..=10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 10000,
+					},
+				},
+				{
+					name: 'threshold_lines_bp',
+					title: 'Line threshold bp',
+					description: 'Minimum line coverage in basis points (0..=10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 10000,
+					},
+				},
+				{
+					name: 'threshold_functions_bp',
+					title: 'Function threshold bp',
+					description: 'Minimum function coverage in basis points (0..=10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 10000,
+					},
+				},
+				{
+					name: 'threshold_branches_bp',
+					title: 'Branch threshold bp',
+					description: 'Minimum branch coverage in basis points (0..=10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 10000,
+					},
+				},
+				{
+					name: 'enforced',
+					title: 'Enforced',
+					description: 'Whether a failing coverage gate fails the family check (default false, advisory).',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'flaky_tests',
+					title: 'Flaky tests',
+					description: 'Caller-supplied flaky test names (at most 1000).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 1000,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'base_coverage_format',
+					title: 'Base coverage format',
+					description: 'Format of base_coverage_report (same choices as coverage_format).',
+					kind: 'enum',
+					enum_values: [
+						'lcov',
+						'pytest_json',
+						'llvm_cov_json',
+						'go_coverprofile',
+						'istanbul_json',
+						'jacoco',
+						'cobertura',
+						'gcovr',
+					],
+					required: false,
+				},
+				{
+					name: 'base_coverage_report',
+					title: 'Base coverage report',
+					description: 'Optional base coverage report text for a read-time delta (at most 32 MiB).',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'base_coverage_pct',
+					title: 'Base coverage percent',
+					description: 'Optional pre-summarised base line coverage percentage (0..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 100,
+					},
+				},
+				{
+					name: 'applied',
+					title: 'Applied manifest JSON',
+					description: 'JSON array of {path, checksum} applied-migration manifest entries (at most 10000).',
+					kind: 'text',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.hunt',
+			group: 'analysis',
+			title: 'Bug hunt',
+			description:
+				'Run deterministic bug-hunter detectors over a source tree in the worker process; returns normalized findings with stable fingerprints, no LLM and no Pod.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'hunt',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'mode',
+					title: 'Mode',
+					description:
+						'hunt runs the detectors; recheck compares against baseline_job_id (use the recheck entry).',
+					kind: 'enum',
+					enum_values: ['hunt', 'recheck'],
+					required: false,
+					default: 'hunt',
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description:
+						'Hunt profile to apply (rust, python, js, go, c, java, csharp); omitted scans detected languages.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these relative globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these relative globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'job.hunt_recheck',
+			group: 'analysis',
+			title: 'Bug hunt recheck',
+			description:
+				'Run the bug-hunter detectors and compare finding fingerprints against a completed baseline hunt job, reporting new, fixed and unchanged findings.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'hunt',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'baseline_job_id',
+					title: 'Baseline job',
+					description: 'Completed hunt job id whose findings are compared by fingerprint.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'mode',
+					title: 'Mode',
+					description: 'Recheck compares fingerprints against the baseline hunt job.',
+					kind: 'enum',
+					enum_values: ['recheck'],
+					required: false,
+					default: 'recheck',
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description:
+						'Hunt profile to apply (rust, python, js, go, c, java, csharp); omitted scans detected languages.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these relative globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these relative globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'job.closure_audit',
+			group: 'analysis',
+			title: 'Closure audit',
+			description:
+				'Audit closed GitHub work against a source tree with fixed deterministic rules; returns evidence-backed findings with stable fingerprints, no LLM and no Pod.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'closure_audit',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'mode',
+					title: 'Mode',
+					description: 'audit runs the closure rules; recheck compares fingerprints against baseline_job_id.',
+					kind: 'enum',
+					enum_values: ['audit', 'recheck'],
+					required: false,
+					default: 'audit',
+				},
+				{
+					name: 'snapshot_json',
+					title: 'Closure snapshot JSON',
+					description: 'Optional coding.closures/1 JSON object. Mutually exclusive with snapshot_job_id.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'snapshot_job_id',
+					title: 'Snapshot job',
+					description:
+						'Completed closure_audit snapshot job id to read the snapshot from; mutually exclusive with snapshot_json.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'baseline_job_id',
+					title: 'Baseline job',
+					description: 'Completed closure_audit job id; required for mode recheck.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'job.closure_snapshot',
+			group: 'analysis',
+			title: 'Closure snapshot',
+			description:
+				'Capture closed issues, closed pull requests and marker-bearing patch lines from an allowlisted GitHub repository as a deterministic coding.closures/1 snapshot.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'closure_audit',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'Allowlisted owner/name repository to snapshot.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'mode',
+					title: 'Mode',
+					description: 'snapshot reads closed issues and pull requests from GitHub.',
+					kind: 'enum',
+					enum_values: ['snapshot'],
+					required: false,
+					default: 'snapshot',
+				},
+				{
+					name: 'max_issues',
+					title: 'Max issues',
+					description: 'Most closed issues to capture, 1..=5000.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 5000,
+					},
+				},
+				{
+					name: 'max_pulls',
+					title: 'Max pull requests',
+					description: 'Most closed pull requests to capture, 1..=2000.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 2000,
+					},
+				},
+				{
+					name: 'as_of',
+					title: 'Snapshot time',
+					description: 'Optional caller-supplied snapshot time label.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'validation.syntax',
+			group: 'analysis',
+			title: 'Syntax validation',
+			description:
+				'Validate a workspace file, function or class with tree-sitter; parse failure is not a pass.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/syntax',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/syntax',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path',
+					title: 'File',
+					description: 'Workspace-relative file path to validate.',
+					kind: 'file',
+					required: true,
+				},
+				{
+					name: 'symbol',
+					title: 'Symbol',
+					description: 'Optional symbol name to slice and parse.',
+					kind: 'symbol',
+					required: false,
+				},
+				{
+					name: 'symbol_kind',
+					title: 'Symbol kind',
+					description: 'Symbol kind family to select.',
+					kind: 'enum',
+					enum_values: ['function', 'class', 'any'],
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'validation.snippet',
+			group: 'analysis',
+			title: 'Snippet validation',
+			description:
+				'Validate one code snippet in the context of an optional workspace file path; language is inferred from path when omitted.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/snippet',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/snippet',
+			},
+			fields: [
+				{
+					name: 'language',
+					title: 'Language',
+					description: 'Snippet language; optional when path is set and inferred from its extension.',
+					kind: 'enum',
+					enum_values: [
+						'rust',
+						'python',
+						'javascript',
+						'typescript',
+						'tsx',
+						'go',
+						'c',
+						'cpp',
+						'java',
+						'csharp',
+					],
+					required: false,
+				},
+				{
+					name: 'code',
+					title: 'Code',
+					description: 'Code snippet to parse (at most 256 KiB).',
+					kind: 'snippet',
+					required: true,
+				},
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Optional workspace id used to classify and bind Python imports against its tree.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'path',
+					title: 'File',
+					description: 'Optional workspace-relative path of the file the snippet is for.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'mode',
+					title: 'Mode',
+					description: 'snippet (default) or file (proposed replacement for path; requires path and id).',
+					kind: 'enum',
+					enum_values: ['snippet', 'file'],
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'validation.snippets',
+			group: 'analysis',
+			title: 'Batch snippet validation',
+			description:
+				'Validate up to 32 snippets in one request (512 KiB combined), each item carrying its own path and mode.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/snippets',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/snippets',
+			},
+			fields: [
+				{
+					name: 'snippets',
+					title: 'Snippets JSON',
+					description: 'JSON array of {name?, language?, code, path?, mode?} objects (at least one).',
+					kind: 'text',
+					required: true,
+					limits: {
+						min_items: 1,
+					},
+				},
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Optional workspace id used to classify and bind Python imports against its tree.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'validation.file_reference',
+			group: 'analysis',
+			title: 'File reference claim',
+			description:
+				'Validate a file path and optional line against the workspace tree; tri-state verdict with suggestions, directory handling and line count.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/file-reference',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/file-reference',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'file_path',
+					title: 'File path',
+					description: 'Claimed workspace-relative path.',
+					kind: 'file',
+					required: true,
+				},
+				{
+					name: 'line',
+					title: 'Line',
+					description: 'Optional 1-based line that is part of the claim.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000000,
+					},
+				},
+				{
+					name: 'allow_dir',
+					title: 'Allow directory',
+					description: 'Whether a directory at the path satisfies the reference (default false).',
+					kind: 'boolean',
+					required: false,
+					default: false,
+				},
+			],
+		},
+		{
+			id: 'validation.function_reference',
+			group: 'analysis',
+			title: 'Function reference claim',
+			description:
+				'Validate a function or method name (bare, dotted Owner.member or module-qualified) over workspace symbols; unresolved inheritance and macro mentions abstain.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/function-reference',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/function-reference',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'function_name',
+					title: 'Function',
+					description: 'Claimed function or method name.',
+					kind: 'symbol',
+					required: true,
+				},
+				{
+					name: 'file_path',
+					title: 'File',
+					description: 'Optional workspace-relative file the definition is claimed to live in.',
+					kind: 'file',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'validation.class_reference',
+			group: 'analysis',
+			title: 'Class reference claim',
+			description:
+				'Validate a class or type claim over workspace symbols; dotted module.Class names resolve the module first and never search the last segment repo-wide.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/class-reference',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/class-reference',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'class_name',
+					title: 'Class',
+					description: 'Claimed class or type name (bare or dotted module.Class).',
+					kind: 'symbol',
+					required: true,
+				},
+				{
+					name: 'file_path',
+					title: 'File',
+					description: 'Optional workspace-relative file the definition is claimed to live in.',
+					kind: 'file',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'validation.function_consistency',
+			group: 'analysis',
+			title: 'Function description consistency',
+			description:
+				'Check that described parameters exist in the function signature and report documentation completeness; semantic equivalence is always not_computed.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/function-consistency',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/function-consistency',
+			},
+			fields: [
+				{
+					name: 'function_code',
+					title: 'Function code',
+					description: 'Function source text.',
+					kind: 'snippet',
+					required: true,
+				},
+				{
+					name: 'description',
+					title: 'Description',
+					description: 'Description to check against the function.',
+					kind: 'text',
+					required: true,
+				},
+				{
+					name: 'context',
+					title: 'Context',
+					description: 'Optional caller context (accepted for compatibility; not used by static checks).',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'validation.class_consistency',
+			group: 'analysis',
+			title: 'Class description consistency',
+			description:
+				'Check that described parameters/attributes exist on the class and report documentation completeness; semantic equivalence is always not_computed.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/class-consistency',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/class-consistency',
+			},
+			fields: [
+				{
+					name: 'class_code',
+					title: 'Class code',
+					description: 'Class source text.',
+					kind: 'snippet',
+					required: true,
+				},
+				{
+					name: 'description',
+					title: 'Description',
+					description: 'Description to check against the class.',
+					kind: 'text',
+					required: true,
+				},
+				{
+					name: 'context',
+					title: 'Context',
+					description: 'Optional caller context.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'validation.module_consistency',
+			group: 'analysis',
+			title: 'Module consistency',
+			description:
+				'Check parsing, naming conventions and import patterns across multiple Python modules; structural/semantic verdicts abstain.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/module-consistency',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/module-consistency',
+			},
+			fields: [
+				{
+					name: 'modules',
+					title: 'Modules',
+					description: 'Module source texts (same length as module_paths).',
+					kind: 'list',
+					required: true,
+					item_kind: 'string',
+				},
+				{
+					name: 'module_paths',
+					title: 'Module paths',
+					description: 'Module paths (same length as modules).',
+					kind: 'list',
+					required: true,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'validation.code',
+			group: 'analysis',
+			title: 'Composite code validation',
+			description:
+				"Validate a workspace file's syntax, imports and lint, each tri-state; read-incomplete files are not_computed.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/code',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/code',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'file_path',
+					title: 'File',
+					description: 'Workspace-relative file path to validate.',
+					kind: 'file',
+					required: true,
+				},
+				{
+					name: 'validation_type',
+					title: 'Validation types',
+					description: 'comma-separated: syntax, imports, lint (or any subset).',
+					kind: 'string',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'validation.references',
+			group: 'analysis',
+			title: 'Reference checks',
+			description:
+				'Check workspace imports and call references, reporting unresolved relative imports and calls.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/references',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/references',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path',
+					title: 'File',
+					description: 'Optional single file to check.',
+					kind: 'file',
+					required: false,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'validation.consistency',
+			group: 'analysis',
+			title: 'Consistency checks',
+			description:
+				'Run duplicate-symbol, unresolved-import, route-handler, duplicate-table and syntax checks.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/consistency',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/consistency',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'validation.architecture_rules',
+			group: 'analysis',
+			title: 'Architecture rules',
+			description:
+				'Evaluate no_import, layers, no_cycles and max_fan_out rules over the code graph with offending edges.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/architecture-rules',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/architecture-rules',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'rules',
+					title: 'Rules JSON',
+					description:
+						'JSON array of rule objects ({kind, name?, from?, forbid?, layers?, max?, unit?}); empty loads .coding/architecture.json.',
+					kind: 'text',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'validation.stats',
+			group: 'analysis',
+			title: 'Graph statistics and centrality',
+			description: 'Bounded fan-in/fan-out rankings and approximate PageRank over the code graph.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/stats',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/stats',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'analysis.api_surface',
+			group: 'analysis',
+			title: 'API surface',
+			description: 'HTTP routes and resolved handler symbols extracted from source.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/analysis/api-surface',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/analysis/api-surface',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'analysis.data_models',
+			group: 'analysis',
+			title: 'Data tables and models',
+			description: 'SQL migration tables and model-like symbols with inferred name matches.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/analysis/data-models',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/analysis/data-models',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'analysis.entrypoints',
+			group: 'analysis',
+			title: 'Entrypoints',
+			description: 'Runtime entrypoints: HTTP routes and main symbols.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/analysis/entrypoints',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/analysis/entrypoints',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'analysis.service_graph',
+			group: 'analysis',
+			title: 'Service graph',
+			description: 'Component-level graph with aggregated import and call edges.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/analysis/service-graph',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/analysis/service-graph',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'analysis.call_graph',
+			group: 'analysis',
+			title: 'Call graph',
+			description: 'Symbol call graph with confidence-labelled edges.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/analysis/call-graph',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/analysis/call-graph',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'analysis.redundancy',
+			group: 'analysis',
+			title: 'Semantic redundancy candidates',
+			description:
+				'Deterministic structural redundancy candidates (symbol signatures, component dependency/route sets, Gherkin step shingles); candidates for human or agent adjudication, not proof of semantic equivalence.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/workspaces/redundancy',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/redundancy',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'analysis.docs',
+			group: 'analysis',
+			title: 'Generate documentation',
+			description: 'Deterministic markdown or JSON documentation from the code graph and symbols.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/analysis/docs',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/analysis/docs',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id to analyze.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict analysis to files under this relative directory.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'format',
+					title: 'Format',
+					description: 'Output format.',
+					kind: 'enum',
+					enum_values: ['markdown', 'json'],
+					required: false,
+				},
+				{
+					name: 'title',
+					title: 'Title',
+					description: 'Optional document title.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'scan.run',
+			group: 'security',
+			title: 'Security scan',
+			description:
+				'Runs every security scan check over the source tree (secrets, vulnerable dependencies and infrastructure-as-code misconfiguration); matched secrets are redacted and checks whose engine is unavailable are reported degraded per check, never clean.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'scan',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace, an uploaded archive, a git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'security.patterns',
+			group: 'security',
+			title: 'Security rule catalog',
+			description:
+				'List the deterministic in-process rule catalog, categories, language engines and scanner availability map. A catalog is not a coverage guarantee.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/security/patterns',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/security/patterns',
+			},
+			fields: [],
+		},
+		{
+			id: 'security.validate',
+			group: 'security',
+			title: 'Validate code against security rules',
+			description:
+				'Validate a code snippet or a workspace file/tree against the deterministic rule catalog. is_safe is a rule outcome, never proof of safety; degraded is_safe is false.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/security/validate',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/security/validate',
+			},
+			fields: [
+				{
+					name: 'code',
+					title: 'Code snippet',
+					description: 'Code snippet to validate; send exactly one of code or workspace_id.',
+					kind: 'snippet',
+					required: false,
+					limits: {
+						max_length: 262144,
+					},
+				},
+				{
+					name: 'language',
+					title: 'Language',
+					description: 'Language of the snippet, or an optional language filter for a workspace tree.',
+					kind: 'enum',
+					enum_values: [
+						'rust',
+						'python',
+						'javascript',
+						'typescript',
+						'go',
+						'java',
+						'csharp',
+						'c',
+						'cpp',
+						'ruby',
+						'php',
+						'shell',
+						'yaml',
+						'dockerfile',
+						'terraform',
+					],
+					required: false,
+				},
+				{
+					name: 'security_level',
+					title: 'Security level',
+					description: 'Advisory sandbox level echoed into the recommendation.',
+					kind: 'enum',
+					enum_values: ['strict', 'standard', 'relaxed'],
+					required: false,
+					default: 'standard',
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Tenant workspace to validate instead of a snippet.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'path',
+					title: 'Path',
+					description: 'Workspace-relative file; omitted with workspace_id validates the whole tree.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'execution_context',
+					title: 'Execution context',
+					description: 'Informational context echoed in the response (default analysis).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'security.sandbox_config',
+			group: 'security',
+			title: 'Sandbox config recommendation',
+			description:
+				'Return advisory sandbox settings for a language and security level. The recommendation is never enforced by this service.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/security/sandbox-config',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/security/sandbox-config',
+			},
+			fields: [
+				{
+					name: 'language',
+					title: 'Language',
+					description: 'Language spelling to normalize and recommend for.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'security_level',
+					title: 'Security level',
+					description: 'Isolation level: strict, standard or relaxed.',
+					kind: 'enum',
+					enum_values: ['strict', 'standard', 'relaxed'],
+					required: false,
+					default: 'standard',
+				},
+			],
+		},
+		{
+			id: 'security.scan',
+			group: 'security',
+			title: 'Workspace security scan',
+			description:
+				'Run a bounded deterministic scan over a tenant workspace and store the result. Checks whose engine is unavailable are reported degraded, never clean.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/security/scan',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/security/scan',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description:
+						'Tenant workspace to read; a missing or foreign workspace answers 404 workspace_not_found.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'scan_type',
+					title: 'Scan type',
+					description: 'full, quick (high/critical only, no dependencies) or targeted (requires file_paths).',
+					kind: 'enum',
+					enum_values: ['full', 'quick', 'targeted'],
+					required: false,
+					default: 'full',
+				},
+				{
+					name: 'include_dependencies',
+					title: 'Include dependencies',
+					description: 'Run the dependency check; forced false for quick scans.',
+					kind: 'boolean',
+					required: false,
+					default: true,
+				},
+				{
+					name: 'severity_filter',
+					title: 'Severity filter',
+					description: 'Keep only these severities when present.',
+					kind: 'list',
+					enum_values: ['info', 'low', 'medium', 'high', 'critical'],
+					required: false,
+					item_kind: 'enum',
+				},
+				{
+					name: 'include_low_confidence',
+					title: 'Include low confidence',
+					description: 'Keep low-confidence rules; forced false for quick scans.',
+					kind: 'boolean',
+					required: false,
+					default: true,
+				},
+				{
+					name: 'max_files',
+					title: 'Max files',
+					description: 'Maximum text files examined, 1..=10000.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'file_paths',
+					title: 'File paths',
+					description: 'Workspace-relative paths for a targeted scan.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 1000,
+					},
+					item_kind: 'path',
+				},
+			],
+		},
+		{
+			id: 'security.scan_async',
+			group: 'security',
+			title: 'Async workspace security scan',
+			description:
+				'Queue a durable workspace scan and return a task_id. A queued task is not a result; poll POST /api/security/scan/results.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/security/scan/async',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/security/scan/async',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description:
+						'Tenant workspace to read; a missing or foreign workspace answers 404 workspace_not_found.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'scan_type',
+					title: 'Scan type',
+					description: 'full, quick (high/critical only, no dependencies) or targeted (requires file_paths).',
+					kind: 'enum',
+					enum_values: ['full', 'quick', 'targeted'],
+					required: false,
+					default: 'full',
+				},
+				{
+					name: 'include_dependencies',
+					title: 'Include dependencies',
+					description: 'Run the dependency check; forced false for quick scans.',
+					kind: 'boolean',
+					required: false,
+					default: true,
+				},
+				{
+					name: 'severity_filter',
+					title: 'Severity filter',
+					description: 'Keep only these severities when present.',
+					kind: 'list',
+					enum_values: ['info', 'low', 'medium', 'high', 'critical'],
+					required: false,
+					item_kind: 'enum',
+				},
+				{
+					name: 'include_low_confidence',
+					title: 'Include low confidence',
+					description: 'Keep low-confidence rules; forced false for quick scans.',
+					kind: 'boolean',
+					required: false,
+					default: true,
+				},
+				{
+					name: 'max_files',
+					title: 'Max files',
+					description: 'Maximum text files examined, 1..=10000.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'file_paths',
+					title: 'File paths',
+					description: 'Workspace-relative paths for a targeted scan.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 1000,
+					},
+					item_kind: 'path',
+				},
+			],
+		},
+		{
+			id: 'security.scan_quick',
+			group: 'security',
+			title: 'Quick workspace security scan',
+			description:
+				'Run a bounded critical/high-only scan without dependency checks. A clean quick scan does not cover medium/low issues or CVEs.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/security/scan/quick',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/security/scan/quick',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description:
+						'Tenant workspace to read; a missing or foreign workspace answers 404 workspace_not_found.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'max_files',
+					title: 'Max files',
+					description: 'Maximum text files examined, 1..=10000.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+			],
+		},
+		{
+			id: 'security.scan_results',
+			group: 'security',
+			title: 'Poll async security scan',
+			description:
+				"Poll an async scan task by task_id. Pending/queued/running/expired are not results; another tenant's task is 404.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/security/scan/results',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/security/scan/results',
+			},
+			fields: [
+				{
+					name: 'task_id',
+					title: 'Task id',
+					description: 'Task id returned by POST /api/security/scan/async.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+			],
+		},
+		{
+			id: 'security.scan_stored',
+			group: 'security',
+			title: 'Read stored security scan result',
+			description:
+				'Read a stored synchronous scan/quick/report result by result_id (tenant-scoped; expired results are reported, not returned).',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/security/scan/stored',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/security/scan/stored',
+			},
+			fields: [
+				{
+					name: 'result_id',
+					title: 'Result id',
+					description: 'Stored result id returned by a sync scan, quick scan or report response.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+			],
+		},
+		{
+			id: 'security.report',
+			group: 'security',
+			title: 'Workspace security report',
+			description:
+				'Run a full scan plus graded report (A-F, hotspots, recommendations) from real findings and store it. A degraded report is never a certificate.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/security/report',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/security/report',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description:
+						'Tenant workspace to read; a missing or foreign workspace answers 404 workspace_not_found.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'include_dependencies',
+					title: 'Include dependencies',
+					description: 'Run the dependency check as part of the report (default true).',
+					kind: 'boolean',
+					required: false,
+					default: true,
+				},
+				{
+					name: 'max_files',
+					title: 'Max files',
+					description: 'Maximum text files examined, 1..=10000.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+			],
+		},
+		{
+			id: 'security.dependencies_inventory',
+			group: 'security',
+			title: 'Dependency inventory',
+			description:
+				'Parse workspace lockfiles/manifests into a bounded dependency inventory. An inventory does not prove packages are patched.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dependencies/inventory',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dependencies/inventory',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description:
+						'Tenant workspace to read; a missing or foreign workspace answers 404 workspace_not_found.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+			],
+		},
+		{
+			id: 'security.dependencies_outdated',
+			group: 'security',
+			title: 'Outdated dependencies',
+			description:
+				'List packages with newer versions available. The registry lookup is unavailable in this environment and reported degraded, never as up to date.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dependencies/outdated',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dependencies/outdated',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description:
+						'Tenant workspace to read; a missing or foreign workspace answers 404 workspace_not_found.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+			],
+		},
+		{
+			id: 'security.dependencies_vulnerable',
+			group: 'security',
+			title: 'Vulnerable dependencies',
+			description:
+				'List vulnerable packages from advisory lookup. The lookup is unavailable in this environment and reported degraded, never as clean.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dependencies/vulnerable',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dependencies/vulnerable',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description:
+						'Tenant workspace to read; a missing or foreign workspace answers 404 workspace_not_found.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+			],
+		},
+		{
+			id: 'security.dependencies_report',
+			group: 'security',
+			title: 'Dependency report',
+			description:
+				'Combined dependency report with inventory, outdated/vulnerable sections and scanner availability. Degraded sections are never a CVE certification.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dependencies/report',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dependencies/report',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description:
+						'Tenant workspace to read; a missing or foreign workspace answers 404 workspace_not_found.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.pr_state',
+			group: 'github',
+			title: 'PR state',
+			description: 'Reads GitHub PR/issue state through the worker-side GitHub job using the read allowlist.',
+			target: 'job',
+			binding: {
+				surface: 'github',
+				operation: 'pr_state',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'operation',
+					title: 'Operation',
+					description: 'GitHub read or comment operation.',
+					kind: 'enum',
+					enum_values: [
+						'pr_state',
+						'pr_checks',
+						'pr_files',
+						'pr_comments',
+						'issue',
+						'issue_comments',
+						'branch',
+						'compare',
+						'pr_comment',
+						'issue_comment',
+					],
+					required: false,
+					default: 'pr_state',
+				},
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'owner/name on github.com.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'number',
+					title: 'PR/issue number',
+					description: 'PR or issue number for numbered operations.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Head branch/ref for branch and compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base ref for compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'body',
+					title: 'Comment body',
+					description: 'Comment body for pr_comment or issue_comment.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page for paged reads.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.pr_checks',
+			group: 'github',
+			title: 'PR checks',
+			description: 'Reads GitHub PR/issue state through the worker-side GitHub job using the read allowlist.',
+			target: 'job',
+			binding: {
+				surface: 'github',
+				operation: 'pr_checks',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'operation',
+					title: 'Operation',
+					description: 'GitHub read or comment operation.',
+					kind: 'enum',
+					enum_values: [
+						'pr_state',
+						'pr_checks',
+						'pr_files',
+						'pr_comments',
+						'issue',
+						'issue_comments',
+						'branch',
+						'compare',
+						'pr_comment',
+						'issue_comment',
+					],
+					required: false,
+					default: 'pr_checks',
+				},
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'owner/name on github.com.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'number',
+					title: 'PR/issue number',
+					description: 'PR or issue number for numbered operations.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Head branch/ref for branch and compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base ref for compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'body',
+					title: 'Comment body',
+					description: 'Comment body for pr_comment or issue_comment.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page for paged reads.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.pr_files',
+			group: 'github',
+			title: 'PR files',
+			description: 'Reads GitHub PR/issue state through the worker-side GitHub job using the read allowlist.',
+			target: 'job',
+			binding: {
+				surface: 'github',
+				operation: 'pr_files',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'operation',
+					title: 'Operation',
+					description: 'GitHub read or comment operation.',
+					kind: 'enum',
+					enum_values: [
+						'pr_state',
+						'pr_checks',
+						'pr_files',
+						'pr_comments',
+						'issue',
+						'issue_comments',
+						'branch',
+						'compare',
+						'pr_comment',
+						'issue_comment',
+					],
+					required: false,
+					default: 'pr_files',
+				},
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'owner/name on github.com.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'number',
+					title: 'PR/issue number',
+					description: 'PR or issue number for numbered operations.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Head branch/ref for branch and compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base ref for compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'body',
+					title: 'Comment body',
+					description: 'Comment body for pr_comment or issue_comment.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page for paged reads.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.pr_comments',
+			group: 'github',
+			title: 'PR comments',
+			description: 'Reads GitHub PR/issue state through the worker-side GitHub job using the read allowlist.',
+			target: 'job',
+			binding: {
+				surface: 'github',
+				operation: 'pr_comments',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'operation',
+					title: 'Operation',
+					description: 'GitHub read or comment operation.',
+					kind: 'enum',
+					enum_values: [
+						'pr_state',
+						'pr_checks',
+						'pr_files',
+						'pr_comments',
+						'issue',
+						'issue_comments',
+						'branch',
+						'compare',
+						'pr_comment',
+						'issue_comment',
+					],
+					required: false,
+					default: 'pr_comments',
+				},
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'owner/name on github.com.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'number',
+					title: 'PR/issue number',
+					description: 'PR or issue number for numbered operations.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Head branch/ref for branch and compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base ref for compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'body',
+					title: 'Comment body',
+					description: 'Comment body for pr_comment or issue_comment.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page for paged reads.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.issue',
+			group: 'github',
+			title: 'Issue',
+			description: 'Reads GitHub PR/issue state through the worker-side GitHub job using the read allowlist.',
+			target: 'job',
+			binding: {
+				surface: 'github',
+				operation: 'issue',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'operation',
+					title: 'Operation',
+					description: 'GitHub read or comment operation.',
+					kind: 'enum',
+					enum_values: [
+						'pr_state',
+						'pr_checks',
+						'pr_files',
+						'pr_comments',
+						'issue',
+						'issue_comments',
+						'branch',
+						'compare',
+						'pr_comment',
+						'issue_comment',
+					],
+					required: false,
+					default: 'issue',
+				},
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'owner/name on github.com.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'number',
+					title: 'PR/issue number',
+					description: 'PR or issue number for numbered operations.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Head branch/ref for branch and compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base ref for compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'body',
+					title: 'Comment body',
+					description: 'Comment body for pr_comment or issue_comment.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page for paged reads.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.issue_comments',
+			group: 'github',
+			title: 'Issue comments',
+			description: 'Reads GitHub PR/issue state through the worker-side GitHub job using the read allowlist.',
+			target: 'job',
+			binding: {
+				surface: 'github',
+				operation: 'issue_comments',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'operation',
+					title: 'Operation',
+					description: 'GitHub read or comment operation.',
+					kind: 'enum',
+					enum_values: [
+						'pr_state',
+						'pr_checks',
+						'pr_files',
+						'pr_comments',
+						'issue',
+						'issue_comments',
+						'branch',
+						'compare',
+						'pr_comment',
+						'issue_comment',
+					],
+					required: false,
+					default: 'issue_comments',
+				},
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'owner/name on github.com.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'number',
+					title: 'PR/issue number',
+					description: 'PR or issue number for numbered operations.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Head branch/ref for branch and compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base ref for compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'body',
+					title: 'Comment body',
+					description: 'Comment body for pr_comment or issue_comment.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page for paged reads.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.branch',
+			group: 'github',
+			title: 'Branch',
+			description: 'Reads GitHub PR/issue state through the worker-side GitHub job using the read allowlist.',
+			target: 'job',
+			binding: {
+				surface: 'github',
+				operation: 'branch',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'operation',
+					title: 'Operation',
+					description: 'GitHub read or comment operation.',
+					kind: 'enum',
+					enum_values: [
+						'pr_state',
+						'pr_checks',
+						'pr_files',
+						'pr_comments',
+						'issue',
+						'issue_comments',
+						'branch',
+						'compare',
+						'pr_comment',
+						'issue_comment',
+					],
+					required: false,
+					default: 'branch',
+				},
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'owner/name on github.com.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'number',
+					title: 'PR/issue number',
+					description: 'PR or issue number for numbered operations.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Head branch/ref for branch and compare.',
+					kind: 'ref',
+					required: true,
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base ref for compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'body',
+					title: 'Comment body',
+					description: 'Comment body for pr_comment or issue_comment.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page for paged reads.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.compare',
+			group: 'github',
+			title: 'Compare refs',
+			description: 'Reads GitHub PR/issue state through the worker-side GitHub job using the read allowlist.',
+			target: 'job',
+			binding: {
+				surface: 'github',
+				operation: 'compare',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'operation',
+					title: 'Operation',
+					description: 'GitHub read or comment operation.',
+					kind: 'enum',
+					enum_values: [
+						'pr_state',
+						'pr_checks',
+						'pr_files',
+						'pr_comments',
+						'issue',
+						'issue_comments',
+						'branch',
+						'compare',
+						'pr_comment',
+						'issue_comment',
+					],
+					required: false,
+					default: 'compare',
+				},
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'owner/name on github.com.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'number',
+					title: 'PR/issue number',
+					description: 'PR or issue number for numbered operations.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Head branch/ref for branch and compare.',
+					kind: 'ref',
+					required: true,
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base ref for compare.',
+					kind: 'ref',
+					required: true,
+				},
+				{
+					name: 'body',
+					title: 'Comment body',
+					description: 'Comment body for pr_comment or issue_comment.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page for paged reads.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.pr_comment',
+			group: 'github',
+			title: 'Comment on PR',
+			description:
+				'Posts a comment through the worker-side GitHub job using the write allowlist; the exact repository and number are shown before submission.',
+			target: 'job',
+			binding: {
+				surface: 'github',
+				operation: 'pr_comment',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'operation',
+					title: 'Operation',
+					description: 'GitHub read or comment operation.',
+					kind: 'enum',
+					enum_values: [
+						'pr_state',
+						'pr_checks',
+						'pr_files',
+						'pr_comments',
+						'issue',
+						'issue_comments',
+						'branch',
+						'compare',
+						'pr_comment',
+						'issue_comment',
+					],
+					required: false,
+					default: 'pr_comment',
+				},
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'owner/name on github.com.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'number',
+					title: 'PR/issue number',
+					description: 'PR or issue number for numbered operations.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Head branch/ref for branch and compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base ref for compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'body',
+					title: 'Comment body',
+					description: 'Comment body for pr_comment or issue_comment.',
+					kind: 'text',
+					required: true,
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page for paged reads.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.issue_comment',
+			group: 'github',
+			title: 'Comment on issue',
+			description:
+				'Posts a comment through the worker-side GitHub job using the write allowlist; the exact repository and number are shown before submission.',
+			target: 'job',
+			binding: {
+				surface: 'github',
+				operation: 'issue_comment',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'operation',
+					title: 'Operation',
+					description: 'GitHub read or comment operation.',
+					kind: 'enum',
+					enum_values: [
+						'pr_state',
+						'pr_checks',
+						'pr_files',
+						'pr_comments',
+						'issue',
+						'issue_comments',
+						'branch',
+						'compare',
+						'pr_comment',
+						'issue_comment',
+					],
+					required: false,
+					default: 'issue_comment',
+				},
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'owner/name on github.com.',
+					kind: 'repo',
+					required: true,
+				},
+				{
+					name: 'number',
+					title: 'PR/issue number',
+					description: 'PR or issue number for numbered operations.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Head branch/ref for branch and compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base ref for compare.',
+					kind: 'ref',
+					required: false,
+				},
+				{
+					name: 'body',
+					title: 'Comment body',
+					description: 'Comment body for pr_comment or issue_comment.',
+					kind: 'text',
+					required: true,
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page for paged reads.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_create',
+			group: 'github',
+			title: 'Create issue',
+			description:
+				'Creates an issue with a title and optional body, labels, assignees and milestone. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_create',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'title',
+					title: 'Title',
+					description: 'Issue, pull request or milestone title.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 256,
+					},
+				},
+				{
+					name: 'body',
+					title: 'Body',
+					description: 'Issue, pull request, comment, review or closing comment body.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 65536,
+					},
+				},
+				{
+					name: 'labels',
+					title: 'Labels',
+					description: 'Label names to attach, set or remove (at most 50).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 50,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'assignees',
+					title: 'Assignees',
+					description: 'Assignee logins to attach, set or remove (at most 10).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 10,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'milestone_number',
+					title: 'Milestone number',
+					description: 'Milestone number (1-based).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_get',
+			group: 'github',
+			title: 'Get issue',
+			description:
+				'Reads one issue by number; a pull request number is refused. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_get',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_list',
+			group: 'github',
+			title: 'List issues',
+			description:
+				'Lists issues excluding pull requests, with optional state, label, assignee, milestone and paging filters. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'state',
+					title: 'State',
+					description: 'State filter or new state.',
+					kind: 'enum',
+					enum_values: ['open', 'closed', 'all'],
+					required: false,
+				},
+				{
+					name: 'labels',
+					title: 'Labels',
+					description: 'Label names to attach, set or remove (at most 50).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 50,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'assignee',
+					title: 'Assignee',
+					description: 'Single assignee login filter.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 39,
+					},
+				},
+				{
+					name: 'milestone_number',
+					title: 'Milestone number',
+					description: 'Milestone number (1-based).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_update',
+			group: 'github',
+			title: 'Update issue',
+			description:
+				"Updates an issue's title, body, state, labels, assignees or milestone; clear_milestone clears the milestone. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_update',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'title',
+					title: 'Title',
+					description: 'Issue, pull request or milestone title.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 256,
+					},
+				},
+				{
+					name: 'body',
+					title: 'Body',
+					description: 'Issue, pull request, comment, review or closing comment body.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 65536,
+					},
+				},
+				{
+					name: 'state',
+					title: 'State',
+					description: 'State filter or new state.',
+					kind: 'enum',
+					enum_values: ['open', 'closed'],
+					required: false,
+				},
+				{
+					name: 'labels',
+					title: 'Labels',
+					description: 'Label names to attach, set or remove (at most 50).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 50,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'assignees',
+					title: 'Assignees',
+					description: 'Assignee logins to attach, set or remove (at most 10).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 10,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'milestone_number',
+					title: 'Milestone number',
+					description: 'Milestone number (1-based).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'clear_milestone',
+					title: 'Clear milestone',
+					description: 'Clear the issue milestone (mutually exclusive with milestone_number).',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_comment',
+			group: 'github',
+			title: 'Comment on issue',
+			description:
+				'Posts a comment on an issue or pull request. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_comment',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'body',
+					title: 'Body',
+					description: 'Issue, pull request, comment, review or closing comment body.',
+					kind: 'text',
+					required: true,
+					limits: {
+						max_length: 65536,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_close',
+			group: 'github',
+			title: 'Close issue',
+			description:
+				'Closes an issue, optionally posting a closing comment first. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_close',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'body',
+					title: 'Body',
+					description: 'Issue, pull request, comment, review or closing comment body.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 65536,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_labels_add',
+			group: 'github',
+			title: 'Add issue labels',
+			description:
+				'Adds labels to an issue and returns the updated issue. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_labels_add',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'labels',
+					title: 'Labels',
+					description: 'Label names to attach, set or remove (at most 50).',
+					kind: 'list',
+					required: true,
+					limits: {
+						max_items: 50,
+					},
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_labels_remove',
+			group: 'github',
+			title: 'Remove issue labels',
+			description:
+				'Removes labels from an issue and returns the updated issue. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_labels_remove',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'labels',
+					title: 'Labels',
+					description: 'Label names to attach, set or remove (at most 50).',
+					kind: 'list',
+					required: true,
+					limits: {
+						max_items: 50,
+					},
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_assignees_add',
+			group: 'github',
+			title: 'Add issue assignees',
+			description:
+				'Adds assignees to an issue and returns the updated issue. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_assignees_add',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'assignees',
+					title: 'Assignees',
+					description: 'Assignee logins to attach, set or remove (at most 10).',
+					kind: 'list',
+					required: true,
+					limits: {
+						max_items: 10,
+					},
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_assignees_remove',
+			group: 'github',
+			title: 'Remove issue assignees',
+			description:
+				'Removes assignees from an issue and returns the updated issue. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_assignees_remove',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'assignees',
+					title: 'Assignees',
+					description: 'Assignee logins to attach, set or remove (at most 10).',
+					kind: 'list',
+					required: true,
+					limits: {
+						max_items: 10,
+					},
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_milestones_list',
+			group: 'github',
+			title: 'List milestones',
+			description:
+				'Lists repository milestones with optional state and paging filters. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_milestones_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'state',
+					title: 'State',
+					description: 'State filter or new state.',
+					kind: 'enum',
+					enum_values: ['open', 'closed', 'all'],
+					required: false,
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_milestones_create',
+			group: 'github',
+			title: 'Create milestone',
+			description:
+				'Creates a milestone with a title and optional state, description and due date. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_milestones_create',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'title',
+					title: 'Title',
+					description: 'Issue, pull request or milestone title.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 256,
+					},
+				},
+				{
+					name: 'state',
+					title: 'State',
+					description: 'State filter or new state.',
+					kind: 'enum',
+					enum_values: ['open', 'closed'],
+					required: false,
+				},
+				{
+					name: 'description',
+					title: 'Milestone description',
+					description: 'Milestone description.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 1000,
+					},
+				},
+				{
+					name: 'due_on',
+					title: 'Due date',
+					description: 'Milestone due date in ISO-8601 (for example 2026-12-31T00:00:00Z).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 40,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.branches_list',
+			group: 'github',
+			title: 'List branches',
+			description:
+				'Lists repository branches with paging. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'branches_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.branches_get',
+			group: 'github',
+			title: 'Get branch',
+			description:
+				'Reads one branch by name. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'branches_get',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: "Branch name; must not be the repository's protected default branch.",
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.branches_create',
+			group: 'github',
+			title: 'Create branch',
+			description:
+				'Creates a branch at a commit SHA or from a base branch (sha and base are mutually exclusive). Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'branches_create',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: "Branch name; must not be the repository's protected default branch.",
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'sha',
+					title: 'Commit SHA',
+					description: 'Commit SHA or ref.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base branch or ref.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.branches_claim',
+			group: 'github',
+			title: 'Claim a lane branch',
+			description:
+				'Claims a lane branch by creating an empty marker commit (message "lane: start", identical tree, one parent at base) and pointing the new branch at it; refuses an existing branch with 409 branch_exists naming the existing head sha. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'branches_claim',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: "Branch name; must not be the repository's protected default branch.",
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base branch or ref.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.branches_delete',
+			group: 'github',
+			title: 'Delete branch',
+			description:
+				'Deletes a non-default branch. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'branches_delete',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: "Branch name; must not be the repository's protected default branch.",
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.commits_get',
+			group: 'github',
+			title: 'Get commit',
+			description:
+				'Reads one commit by sha or ref. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'commits_get',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'sha',
+					title: 'Commit SHA',
+					description: 'Commit SHA or ref.',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.commits_files',
+			group: 'github',
+			title: 'Commit changed files',
+			description:
+				'Lists the files changed by a commit with bounded patches. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'commits_files',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'sha',
+					title: 'Commit SHA',
+					description: 'Commit SHA or ref.',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.commits_compare',
+			group: 'github',
+			title: 'Compare refs',
+			description:
+				'Compares base...head and returns a bounded commit list and file patches. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'commits_compare',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base branch or ref.',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'head',
+					title: 'Head ref',
+					description: 'Head branch or ref (owner:branch is accepted).',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.commits_create_file_changes',
+			group: 'github',
+			title: 'Commit file changes',
+			description:
+				'Creates one commit on a non-default branch from a batch of file writes and deletions, then moves the branch. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'commits_create_file_changes',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: "Branch name; must not be the repository's protected default branch.",
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'message',
+					title: 'Commit message',
+					description: 'Commit message for the file-change commit.',
+					kind: 'text',
+					required: true,
+					limits: {
+						max_length: 10000,
+					},
+				},
+				{
+					name: 'changes',
+					title: 'File changes',
+					description:
+						'Required for commits_create_file_changes: JSON array of FileChange objects {"path", "content"?, "encoding"? (utf8 or base64), "delete"?}; at most 100 changes, 512 KiB per file and 1 MiB total.',
+					kind: 'text',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_create',
+			group: 'github',
+			title: 'Create pull request',
+			description:
+				'Opens a pull request with a title, head branch and optional base, body and draft flag. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_create',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'title',
+					title: 'Title',
+					description: 'Issue, pull request or milestone title.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 256,
+					},
+				},
+				{
+					name: 'head',
+					title: 'Head ref',
+					description: 'Head branch or ref (owner:branch is accepted).',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base branch or ref.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'body',
+					title: 'Body',
+					description: 'Issue, pull request, comment, review or closing comment body.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 65536,
+					},
+				},
+				{
+					name: 'draft',
+					title: 'Draft',
+					description: 'Open the pull request as a draft.',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_get',
+			group: 'github',
+			title: 'Get pull request',
+			description:
+				'Reads one pull request by number. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_get',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_files',
+			group: 'github',
+			title: 'Pull request changed files',
+			description:
+				"Lists a pull request's changed files as one bounded response with patches. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_files',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_list',
+			group: 'github',
+			title: 'List pull requests',
+			description:
+				'Lists pull requests with optional state, head, base and paging filters. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'state',
+					title: 'State',
+					description: 'State filter or new state.',
+					kind: 'enum',
+					enum_values: ['open', 'closed', 'all'],
+					required: false,
+				},
+				{
+					name: 'head',
+					title: 'Head ref',
+					description: 'Head branch or ref (owner:branch is accepted).',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base branch or ref.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_list_files',
+			group: 'github',
+			title: 'List pull request files',
+			description:
+				'Pages through the raw GitHub file list for a pull request. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_list_files',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_commits_list',
+			group: 'github',
+			title: 'List pull request commits',
+			description:
+				'Lists the commits in a pull request, paged and bounded. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_commits_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_update',
+			group: 'github',
+			title: 'Update pull request',
+			description:
+				"Updates a pull request's title, body, state or base. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_update',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'title',
+					title: 'Title',
+					description: 'Issue, pull request or milestone title.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 256,
+					},
+				},
+				{
+					name: 'body',
+					title: 'Body',
+					description: 'Issue, pull request, comment, review or closing comment body.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 65536,
+					},
+				},
+				{
+					name: 'state',
+					title: 'State',
+					description: 'State filter or new state.',
+					kind: 'enum',
+					enum_values: ['open', 'closed'],
+					required: false,
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base branch or ref.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_review',
+			group: 'github',
+			title: 'Review pull request',
+			description:
+				'Submits a pull request review (approve, request changes or comment); a body is required unless approving. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_review',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'review_event',
+					title: 'Review event',
+					description: "Review action; mapped to GitHub's APPROVE, REQUEST_CHANGES or COMMENT.",
+					kind: 'enum',
+					enum_values: ['approve', 'request_changes', 'comment'],
+					required: true,
+				},
+				{
+					name: 'body',
+					title: 'Body',
+					description: 'Issue, pull request, comment, review or closing comment body.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 65536,
+					},
+				},
+				{
+					name: 'sha',
+					title: 'Commit SHA',
+					description: 'Commit SHA or ref.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_comment',
+			group: 'github',
+			title: 'Comment on pull request',
+			description:
+				'Posts a comment on a pull request. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_comment',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'body',
+					title: 'Body',
+					description: 'Issue, pull request, comment, review or closing comment body.',
+					kind: 'text',
+					required: true,
+					limits: {
+						max_length: 65536,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_checks',
+			group: 'github',
+			title: 'Pull request checks verdict',
+			description:
+				"Reads a pull request's check runs and combined status and returns a three-valued verdict. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_checks',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'expected_checks',
+					title: 'Expected checks',
+					description: 'Minimum number of successful checks for a passing pulls_checks verdict (1..=1000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'required_checks',
+					title: 'Required checks',
+					description: 'Check names whose latest run must conclude success (at most 50).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 50,
+					},
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_merge',
+			group: 'github',
+			title: 'Merge pull request',
+			description:
+				'Merges a pull request with an optional merge method, commit title/message and expected sha. Elevated write: the repository must be on the admin allowlist (CODING_GITHUB_ADMIN_REPOS, falling back to CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_merge',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'merge_method',
+					title: 'Merge method',
+					description: 'How the merge lands on the base branch.',
+					kind: 'enum',
+					enum_values: ['merge', 'squash', 'rebase'],
+					required: false,
+				},
+				{
+					name: 'commit_title',
+					title: 'Merge commit title',
+					description: 'Title of the merge commit.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 256,
+					},
+				},
+				{
+					name: 'commit_message',
+					title: 'Merge commit message',
+					description: 'Message of the merge commit.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 10000,
+					},
+				},
+				{
+					name: 'sha',
+					title: 'Commit SHA',
+					description: 'Commit SHA or ref.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.actions_runs_list',
+			group: 'github',
+			title: 'List workflow runs',
+			description:
+				'Lists Actions workflow runs with optional branch, status, event, head_sha and paging filters. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'actions_runs_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: "Branch name; must not be the repository's protected default branch.",
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'status',
+					title: 'Run status',
+					description: 'Actions run status filter (for example completed, in_progress or queued).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'event',
+					title: 'Run event',
+					description: 'Actions run event filter (for example push or pull_request).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'head_sha',
+					title: 'Head SHA',
+					description: '40-character hex commit SHA filter for workflow runs.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 40,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.actions_runs_get',
+			group: 'github',
+			title: 'Get workflow run',
+			description:
+				'Reads an Actions workflow run together with its jobs. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'actions_runs_get',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'run_id',
+					title: 'Run id',
+					description: 'Actions workflow run id (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.actions_runs_logs',
+			group: 'github',
+			title: 'Download workflow run logs',
+			description:
+				"Downloads an Actions workflow run's log archive as base64 (at most 8 MiB). Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'actions_runs_logs',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'run_id',
+					title: 'Run id',
+					description: 'Actions workflow run id (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.actions_runs_rerun',
+			group: 'github',
+			title: 'Re-run workflow run',
+			description:
+				'Re-runs an Actions workflow run, optionally enabling debug logging. Elevated write: the repository must be on the admin allowlist (CODING_GITHUB_ADMIN_REPOS, falling back to CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'actions_runs_rerun',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'run_id',
+					title: 'Run id',
+					description: 'Actions workflow run id (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'enable_debug_logging',
+					title: 'Debug logging',
+					description: 'Enable debug logging on the workflow re-run.',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.gateway.actions_runs_cancel',
+			group: 'github',
+			title: 'Cancel workflow run',
+			description:
+				'Cancels an Actions workflow run. Elevated write: the repository must be on the admin allowlist (CODING_GITHUB_ADMIN_REPOS, falling back to CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'actions_runs_cancel',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'run_id',
+					title: 'Run id',
+					description: 'Actions workflow run id (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.workflows_list',
+			group: 'github',
+			title: 'List workflows',
+			description:
+				'Lists Actions workflows with paging. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'workflows_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.workflows_dispatch',
+			group: 'github',
+			title: 'Dispatch workflow',
+			description:
+				'Dispatches a workflow on a ref with optional string inputs. Elevated write: the repository must be on the admin allowlist (CODING_GITHUB_ADMIN_REPOS, falling back to CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'workflows_dispatch',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'workflow_id',
+					title: 'Workflow id',
+					description: 'Workflow id or filename (for example ci.yml).',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Branch or tag the workflow dispatch runs on.',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'inputs',
+					title: 'Workflow inputs',
+					description:
+						'JSON object of string values passed as workflow dispatch inputs (at most 20 entries).',
+					kind: 'text',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.gateway.workflows_enable',
+			group: 'github',
+			title: 'Enable workflow',
+			description:
+				'Enables a workflow. Elevated write: the repository must be on the admin allowlist (CODING_GITHUB_ADMIN_REPOS, falling back to CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'workflows_enable',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'workflow_id',
+					title: 'Workflow id',
+					description: 'Workflow id or filename (for example ci.yml).',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.workflows_disable',
+			group: 'github',
+			title: 'Disable workflow',
+			description:
+				'Disables a workflow. Elevated write: the repository must be on the admin allowlist (CODING_GITHUB_ADMIN_REPOS, falling back to CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'workflows_disable',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'workflow_id',
+					title: 'Workflow id',
+					description: 'Workflow id or filename (for example ci.yml).',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.repos_get',
+			group: 'github',
+			title: 'Get repository',
+			description:
+				"Reads one allowlisted repository's metadata. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'repos_get',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.repos_list',
+			group: 'github',
+			title: 'List organisation repositories',
+			description:
+				"Lists an allowlisted organisation's repositories, filtered to the source allowlist. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'repos_list',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'owner',
+					title: 'Organisation',
+					description:
+						'GitHub organisation whose repositories are listed; results are filtered to the source allowlist.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 39,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_reviews_list',
+			group: 'github',
+			title: 'List pull request reviews',
+			description:
+				"Lists a pull request's reviews, bounded and paged. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_reviews_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_review_comments_list',
+			group: 'github',
+			title: 'List pull request review comments',
+			description:
+				"Lists a pull request's review comments with file and line anchors, bounded and paged. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_review_comments_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_review_threads_list',
+			group: 'github',
+			title: 'List pull request review threads',
+			description:
+				"Lists a pull request's review threads with file/line anchors, comments and resolved state. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_review_threads_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_review_thread_reply',
+			group: 'github',
+			title: 'Reply to review thread',
+			description:
+				'Replies to a review thread or review comment and returns the updated thread read back from GitHub. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_review_thread_reply',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'body',
+					title: 'Body',
+					description: 'Issue, pull request, comment, review or closing comment body.',
+					kind: 'text',
+					required: true,
+					limits: {
+						max_length: 65536,
+					},
+				},
+				{
+					name: 'thread_id',
+					title: 'Review thread id',
+					description: 'GitHub review thread node id.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'comment_id',
+					title: 'Review comment id',
+					description: 'Review comment id (1-based).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_review_thread_resolve',
+			group: 'github',
+			title: 'Resolve review thread',
+			description:
+				'Resolves a review thread and returns the updated thread read back from GitHub. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_review_thread_resolve',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'thread_id',
+					title: 'Review thread id',
+					description: 'GitHub review thread node id.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_review_thread_unresolve',
+			group: 'github',
+			title: 'Unresolve review thread',
+			description:
+				'Unresolves a review thread and returns the updated thread read back from GitHub. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_review_thread_unresolve',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'thread_id',
+					title: 'Review thread id',
+					description: 'GitHub review thread node id.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_reviewers_request',
+			group: 'github',
+			title: 'Request pull request reviewers',
+			description:
+				'Requests or re-requests reviewers on a pull request and returns the read-back state. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_reviewers_request',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'reviewers',
+					title: 'Reviewers',
+					description: 'Reviewer logins to request or re-request (at most 15).',
+					kind: 'list',
+					required: true,
+					limits: {
+						max_items: 15,
+					},
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_assignees_add',
+			group: 'github',
+			title: 'Add pull request assignees',
+			description:
+				'Adds assignees to a pull request and returns the read-back state. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_assignees_add',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'assignees',
+					title: 'Assignees',
+					description: 'Assignee logins to attach, set or remove (at most 10).',
+					kind: 'list',
+					required: true,
+					limits: {
+						max_items: 10,
+					},
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_assignees_remove',
+			group: 'github',
+			title: 'Remove pull request assignees',
+			description:
+				'Removes assignees from a pull request and returns the read-back state. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_assignees_remove',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'assignees',
+					title: 'Assignees',
+					description: 'Assignee logins to attach, set or remove (at most 10).',
+					kind: 'list',
+					required: true,
+					limits: {
+						max_items: 10,
+					},
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_labels_add',
+			group: 'github',
+			title: 'Add pull request labels',
+			description:
+				'Adds labels to a pull request and returns the read-back state. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_labels_add',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'labels',
+					title: 'Labels',
+					description: 'Label names to attach, set or remove (at most 50).',
+					kind: 'list',
+					required: true,
+					limits: {
+						max_items: 50,
+					},
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_labels_remove',
+			group: 'github',
+			title: 'Remove pull request labels',
+			description:
+				'Removes labels from a pull request and returns the read-back state. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_labels_remove',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'labels',
+					title: 'Labels',
+					description: 'Label names to attach, set or remove (at most 50).',
+					kind: 'list',
+					required: true,
+					limits: {
+						max_items: 50,
+					},
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_convert_draft',
+			group: 'github',
+			title: 'Convert pull request to draft',
+			description:
+				'Converts a pull request to draft. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_convert_draft',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_auto_merge_enable',
+			group: 'github',
+			title: 'Enable pull request auto-merge',
+			description:
+				'Enables auto-merge on a pull request with an optional merge method and returns the resulting state; a repository without auto-merge is a typed error. Elevated write: the repository must be on the admin allowlist (CODING_GITHUB_ADMIN_REPOS, falling back to CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_auto_merge_enable',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'merge_method',
+					title: 'Merge method',
+					description: 'How the merge lands on the base branch.',
+					kind: 'enum',
+					enum_values: ['merge', 'squash', 'rebase'],
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_auto_merge_disable',
+			group: 'github',
+			title: 'Disable pull request auto-merge',
+			description:
+				'Disables auto-merge on a pull request and returns the resulting state. Elevated write: the repository must be on the admin allowlist (CODING_GITHUB_ADMIN_REPOS, falling back to CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_auto_merge_disable',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_merge_queue_enqueue',
+			group: 'github',
+			title: 'Enqueue pull request',
+			description:
+				'Enqueues a pull request on the merge queue and returns the resulting state. Elevated write: the repository must be on the admin allowlist (CODING_GITHUB_ADMIN_REPOS, falling back to CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_merge_queue_enqueue',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_merge_queue_dequeue',
+			group: 'github',
+			title: 'Dequeue pull request',
+			description:
+				'Dequeues a pull request from the merge queue and returns the resulting state. Elevated write: the repository must be on the admin allowlist (CODING_GITHUB_ADMIN_REPOS, falling back to CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_merge_queue_dequeue',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_merge_state',
+			group: 'github',
+			title: 'Read pull request merge state',
+			description:
+				"Reads a pull request's merge state, mergeability and merge fields. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_merge_state',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_update_branch',
+			group: 'github',
+			title: 'Update pull request branch',
+			description:
+				"Updates a pull request's branch from its base branch and returns the new head sha. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_update_branch',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'expected_head_sha',
+					title: 'Expected head SHA',
+					description: '40-character hex commit SHA the pull request head must still name.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 40,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_close',
+			group: 'github',
+			title: 'Close pull request',
+			description:
+				'Closes a pull request. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_close',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_reopen',
+			group: 'github',
+			title: 'Reopen pull request',
+			description:
+				'Reopens a closed pull request. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_reopen',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.issues_reopen',
+			group: 'github',
+			title: 'Reopen issue',
+			description:
+				'Reopens a closed issue. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'issues_reopen',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'issue_number',
+					title: 'Issue number',
+					description: 'Issue number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.checks_annotations_list',
+			group: 'github',
+			title: 'List check-run annotations',
+			description:
+				'Lists check-run annotations for a check run or every bounded check run of a commit. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'checks_annotations_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'check_run_id',
+					title: 'Check run id',
+					description: 'Check run id (1-based).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'sha',
+					title: 'Commit SHA',
+					description: 'Commit SHA or ref.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.actions_runs_jobs_get',
+			group: 'github',
+			title: 'Read workflow run jobs',
+			description:
+				"Reads an Actions workflow run's jobs and step details, bounded and paged. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'actions_runs_jobs_get',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'run_id',
+					title: 'Run id',
+					description: 'Actions workflow run id (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.actions_artifacts_list',
+			group: 'github',
+			title: 'List workflow artifacts',
+			description:
+				'Lists workflow artifacts for an Actions run or the repository, bounded. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'actions_artifacts_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'run_id',
+					title: 'Run id',
+					description: 'Actions workflow run id (1-based).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.actions_artifact_download',
+			group: 'github',
+			title: 'Download workflow artifact',
+			description:
+				'Downloads one workflow artifact as base64, byte-capped and reporting truncated when clipped. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'actions_artifact_download',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'artifact_id',
+					title: 'Artifact id',
+					description: 'Workflow artifact id (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'max_bytes',
+					title: 'Max bytes',
+					description: 'Byte cap for the bounded artifact download (1..=1048576).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1048576,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.tags_list',
+			group: 'github',
+			title: 'List tags',
+			description:
+				'Lists repository tags, bounded and paged. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'tags_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.tags_create',
+			group: 'github',
+			title: 'Create tag',
+			description:
+				'Creates a tag ref at a commit sha and returns the read-back ref. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'tags_create',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'tag',
+					title: 'Tag',
+					description: 'Tag name (for example v1.2.0).',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'sha',
+					title: 'Commit SHA',
+					description: 'Commit SHA or ref.',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.releases_list',
+			group: 'github',
+			title: 'List releases',
+			description:
+				'Lists repository releases with bounded bodies, bounded and paged. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'releases_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number (at most 10000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.releases_create',
+			group: 'github',
+			title: 'Create release',
+			description:
+				'Creates a release with a bounded body and returns the read-back release. Write: the repository must be on the output allowlist (CODING_OUTPUT_REPOS); protected default branches are refused before any GitHub call.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'releases_create',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'tag',
+					title: 'Tag',
+					description: 'Tag name (for example v1.2.0).',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'title',
+					title: 'Title',
+					description: 'Issue, pull request or milestone title.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 256,
+					},
+				},
+				{
+					name: 'body',
+					title: 'Body',
+					description: 'Issue, pull request, comment, review or closing comment body.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 65536,
+					},
+				},
+				{
+					name: 'draft',
+					title: 'Draft',
+					description: 'Open the pull request as a draft.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'prerelease',
+					title: 'Prerelease',
+					description: 'Mark the release as a prerelease.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'target_commitish',
+					title: 'Target commitish',
+					description: 'Branch or commit SHA the release tag targets.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.rulesets_list',
+			group: 'github',
+			title: 'List rulesets',
+			description:
+				'Lists repository rulesets, bounded. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'rulesets_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.rulesets_get',
+			group: 'github',
+			title: 'Get ruleset',
+			description:
+				'Reads one ruleset with its required checks, required approvals, allowed merge methods and auto-merge setting. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'rulesets_get',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'ruleset_id',
+					title: 'Ruleset id',
+					description: 'Repository ruleset id (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.branch_protection_get',
+			group: 'github',
+			title: 'Get branch protection',
+			description:
+				'Reads branch protection with required checks, required approvals, allowed merge methods and auto-merge setting. Read-only: the repository must be on the source allowlist (CODING_SOURCE_REPOS).',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'branch_protection_get',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						"Target repository owner/name on github.com; the operation's allowlist must include it.",
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: "Branch name; must not be the repository's protected default branch.",
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.repo_tree',
+			group: 'github',
+			title: 'Repository tree',
+			description:
+				"Reads one allowlisted repository's recursive tree at a ref or sha, bounded in entries and reporting truncation.",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'repo_tree',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'Allowlisted source repository.',
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'sha',
+					title: 'SHA or ref',
+					description: 'Commit sha, tag or branch ref.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Branch/tag/commit ref to read the tree at.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.repo_contents',
+			group: 'github',
+			title: 'Repository contents',
+			description:
+				'Reads a file or directory listing from an allowlisted repository at an optional ref; file content is base64 and bounded.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'repo_contents',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'Allowlisted source repository.',
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'path',
+					title: 'Path',
+					description: 'Repository-relative file or directory path; empty is the repository root.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Branch/tag/commit ref for the contents read.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'sha',
+					title: 'SHA or ref',
+					description: 'Commit sha, tag or branch ref.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.code_search',
+			group: 'github',
+			title: 'Code search',
+			description:
+				'Searches code inside one allowlisted repository with a bounded query and page size; results from other repositories are filtered out.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'code_search',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'Allowlisted source repository.',
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'query',
+					title: 'Query',
+					description: 'Free-text GitHub code search query scoped to the repository.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 256,
+					},
+				},
+				{
+					name: 'page',
+					title: 'Page',
+					description: '1-based page number.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 10000,
+					},
+				},
+				{
+					name: 'per_page',
+					title: 'Per page',
+					description: 'Items per page (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'github.gateway.commits_checks',
+			group: 'github',
+			title: 'Commit checks verdict',
+			description:
+				"Reads a commit's check runs and combined status and returns the three-valued verdict (passed/pending/failed); missing checks are never passed.",
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'commits_checks',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'Allowlisted source repository.',
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'sha',
+					title: 'SHA or ref',
+					description: 'Commit sha, tag or branch ref.',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'expected_checks',
+					title: 'Expected checks',
+					description: 'Minimum successful check count for a passed verdict.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 1000,
+					},
+				},
+				{
+					name: 'required_checks',
+					title: 'Required checks',
+					description: 'Check names that must each have a successful latest run.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'github.gateway.pulls_mark_ready',
+			group: 'github',
+			title: 'Mark pull request ready',
+			description:
+				'Marks a draft pull request ready for review on an allowlisted output repository; protected branches are refused.',
+			target: 'github',
+			binding: {
+				surface: 'gateway',
+				operation: 'pulls_mark_ready',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/github',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'Allowlisted output repository.',
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pull_number',
+					title: 'Pull request number',
+					description: 'Pull request number (1-based).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+			],
+		},
+		{
+			id: 'job.ci_wait',
+			group: 'execution',
+			title: 'Wait for CI',
+			description:
+				'Polls GitHub check runs and Actions runs for a pull request or commit until terminal state or timeout; missing checks are never reported as success. No source tree is used.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'ci_wait',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'owner/name on github.com on the source allowlist.',
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'pr',
+					title: 'Pull request',
+					description:
+						'Pull request number whose head checks/runs are watched; mutually exclusive with commit.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 4294967295,
+					},
+				},
+				{
+					name: 'commit',
+					title: 'Commit',
+					description: 'Commit SHA whose checks/runs are watched; mutually exclusive with pr.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 40,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description:
+						'Branch name carried into the inline evidence record (PR waits use the PR head ref when omitted).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'CI wait timeout in seconds (also the job timeout), 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'git.status',
+			group: 'github',
+			title: 'Workspace git status',
+			description: 'Reads the workspace branch, head commit, dirty working tree, remote base and push state.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/status',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/status',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Workspace branch name; omitted uses the current branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+			],
+		},
+		{
+			id: 'git.diff',
+			group: 'github',
+			title: 'Workspace git diff',
+			description:
+				'Compares the branch head, base snapshot, numbered revisions or working tree with a bounded unified diff.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/diff',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/diff',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Workspace branch name; omitted uses the current branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'mode',
+					title: 'Mode',
+					description: 'Comparison mode.',
+					kind: 'enum',
+					enum_values: ['working', 'base', 'revisions'],
+					required: false,
+				},
+				{
+					name: 'from_revision',
+					title: 'From revision',
+					description: 'Base revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'to_revision',
+					title: 'To revision',
+					description: 'Head revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'paths',
+					title: 'Paths',
+					description: 'Exact workspace paths to include.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'git.commit',
+			group: 'github',
+			title: 'Commit workspace branch',
+			description:
+				'Creates a local commit mapped to a workspace revision and advances the branch; never writes to GitHub.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/commit',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/commit',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'message',
+					title: 'Message',
+					description: 'Commit message, 1..=10000 bytes.',
+					kind: 'text',
+					required: true,
+				},
+				{
+					name: 'author',
+					title: 'Author',
+					description: 'Optional author label.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Workspace branch name; omitted uses the current branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Optimistic concurrency guard: the workspace must still be at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision',
+					description: 'Workspace revision to map the commit to; default current.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'git.restore',
+			group: 'github',
+			title: 'Restore workspace revision',
+			description: 'Restores the workspace tree to a recorded revision without rewriting branch history.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/restore',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/restore',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision',
+					description: 'Target workspace revision.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Workspace branch name; omitted uses the current branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Optimistic concurrency guard: the workspace must still be at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'git.branch',
+			group: 'github',
+			title: 'Workspace branches',
+			description: 'Creates, lists or switches workspace branches over durable git metadata.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/branch',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/branch',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'operation',
+					title: 'Operation',
+					description: 'Branch operation.',
+					kind: 'enum',
+					enum_values: ['create', 'list', 'switch'],
+					required: true,
+				},
+				{
+					name: 'name',
+					title: 'Name',
+					description: 'Branch name.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'from',
+					title: 'From',
+					description: 'Source branch name or local commit id for create.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Optimistic concurrency guard: the workspace must still be at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'git.push',
+			group: 'github',
+			title: 'Push workspace branch',
+			description:
+				'Explicitly pushes a committed branch to an allowlisted output repository; refuses protected/default branches and stale remotes.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/push',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/push',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Workspace branch name; omitted uses the current branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'Allowlisted output repository owner/name.',
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'remote_branch',
+					title: 'Remote branch',
+					description: 'Remote branch name; default local name.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'base',
+					title: 'Base ref',
+					description: 'Base ref when creating a new remote branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'message',
+					title: 'Message',
+					description: 'Optional remote commit message.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 10000,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Optimistic concurrency guard: the workspace must still be at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'git.fetch',
+			group: 'github',
+			title: 'Fetch GitHub ref',
+			description:
+				'Fetches an allowlisted source repository ref into the workspace and records the remote base metadata; never writes to GitHub.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/git/fetch',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/git/fetch',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'repo',
+					title: 'Repository',
+					description: 'Allowlisted source repository owner/name.',
+					kind: 'repo',
+					required: true,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Source branch, tag or commit.',
+					kind: 'ref',
+					required: true,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'branch',
+					title: 'Branch',
+					description: 'Workspace branch name; omitted uses the current branch.',
+					kind: 'ref',
+					required: false,
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'switch',
+					title: 'Switch',
+					description: 'Make the fetched branch current.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Optimistic concurrency guard: the workspace must still be at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'validation.pr',
+			group: 'github',
+			title: 'Validate pull request',
+			description:
+				'Produces a deterministic PR validation evidence bundle: diff, changed symbols, symbol-outline AST diff and public API breaking changes, graph impact, deterministic security/logic/performance/maintainability findings, test-coverage correlation, documentation sync checks, rule findings, test recommendations and score. Semantic review needs an external model.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/validation/pr',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/validation/pr',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace id from POST /api/workspaces.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'base_revision',
+					title: 'Base revision',
+					description: 'Base revision side; default 0 (creation/base snapshot).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'head_revision',
+					title: 'Head revision',
+					description: 'Head revision side; default the current working tree.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'webhooks.list',
+			group: 'github',
+			title: 'List webhook events',
+			description: 'Lists stored GitHub webhook deliveries tenant-scoped, newest delivery id first.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/webhooks/list',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/webhooks/list',
+			},
+			fields: [
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Maximum events (1..=100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+				{
+					name: 'event',
+					title: 'Event',
+					description: 'Filter by GitHub event name.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'after_delivery_id',
+					title: 'After delivery',
+					description: 'Delivery id cursor.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 128,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.create',
+			group: 'workspace',
+			title: 'Create workspace',
+			description:
+				"Creates a durable editable workspace from an uploaded tree, an allowlisted GitHub repository (cloned with the service's GitHub App token) or an empty tree.",
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'create',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the new workspace\'s tree comes from: an upload {kind:"upload",id} or a GitHub {kind:"git",url,ref} (url is owner/name or a github.com URL; must be on the source allowlist). Omit for an empty workspace. No token may be set.',
+					kind: 'source',
+					required: false,
+				},
+				{
+					name: 'name',
+					title: 'Name',
+					description: 'Optional workspace name, 1..=200 characters after trimming.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'read_only',
+					title: 'Read-only root',
+					description:
+						"Mark the workspace's whole-tree root read-only; later mutations under it are refused with path_protected.",
+					kind: 'boolean',
+					required: false,
+					default: false,
+				},
+			],
+		},
+		{
+			id: 'workspace.status',
+			group: 'workspace',
+			title: 'Workspace status',
+			description: "Reads a workspace's metadata, revision and protected roots.",
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'status',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/status',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'workspace.tree',
+			group: 'workspace',
+			title: 'List workspace files',
+			description: "Lists a workspace's files with prefix and glob filters and a keyset cursor.",
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'tree',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/tree',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'prefix',
+					title: 'Prefix',
+					description: 'Restrict entries to paths under this relative directory prefix.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'after',
+					title: 'After',
+					description:
+						"Return entries with a path strictly greater than this cursor (the previous page's next).",
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Maximum entries to return; default 1000, at most 20000.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 20000,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.read',
+			group: 'workspace',
+			title: 'Read workspace files',
+			description: 'Reads one file (optionally a line range) or up to 16 files from a workspace.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'read',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/read',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path',
+					title: 'Path',
+					description: 'One file to read.',
+					kind: 'file',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'paths',
+					title: 'Paths',
+					description: 'Several files to read in one response (at most 16); mutually exclusive with path.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_items: 16,
+					},
+					item_kind: 'file',
+				},
+				{
+					name: 'start_line',
+					title: 'Start line',
+					description: 'First line to return, 1-based (single-file form only).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'end_line',
+					title: 'End line',
+					description: 'Last line to return, 1-based inclusive (single-file form only).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision',
+					description:
+						'Historical revision number to read instead of the current tree; omit for the current tree',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.blob',
+			group: 'workspace',
+			title: 'Read workspace file bytes',
+			description: 'Reads a base64 byte range of one workspace file for binaries and large files.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'blob',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/blob',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path',
+					title: 'Path',
+					description: 'File path relative to the workspace root.',
+					kind: 'file',
+					required: true,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'offset',
+					title: 'Offset',
+					description: 'Byte offset to start from; default 0.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'length',
+					title: 'Length',
+					description: 'Bytes to return; default and inline chunk cap 512 KiB, at most the 8 MiB file cap.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 8388608,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision',
+					description:
+						'Historical revision number to read instead of the current tree; omit for the current tree',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.search',
+			group: 'workspace',
+			title: 'Search workspace',
+			description: "Searches a workspace's text files for a literal or regular expression.",
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'search',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/search',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'pattern',
+					title: 'Pattern',
+					description: 'Literal text to find, or a regular expression when regex is true.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 4096,
+					},
+				},
+				{
+					name: 'regex',
+					title: 'Regular expression',
+					description: 'Treat pattern as a regular expression.',
+					kind: 'boolean',
+					required: false,
+					default: false,
+				},
+				{
+					name: 'case_sensitive',
+					title: 'Case sensitive',
+					description: 'Case-sensitive match; default true.',
+					kind: 'boolean',
+					required: false,
+					default: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict to files under this relative directory prefix.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'context_lines',
+					title: 'Context lines',
+					description: 'Lines of context around each hit (0..=5).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 5,
+					},
+				},
+				{
+					name: 'max_results',
+					title: 'Max results',
+					description: 'Maximum hits to return (1..=500).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 500,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.apply',
+			group: 'workspace',
+			title: 'Apply edit operations',
+			description: 'Applies a batch of edit operations atomically and advances the workspace revision.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'apply',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/apply',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse a stale workspace with revision_conflict when the current revision differs.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'ops',
+					title: 'Edit operations',
+					description:
+						'Edit operations tagged by op: write, edit, patch, mkdir, delete, move or copy (at most 200).',
+					kind: 'edits',
+					required: true,
+					limits: {
+						max_items: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.import',
+			group: 'workspace',
+			title: 'Import into workspace',
+			description:
+				"Imports an uploaded tree (upload_id) or an allowlisted GitHub repository (repo/ref, cloned with the service's GitHub App token) into an existing workspace, optionally under a destination prefix.",
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'import',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/import',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'repo',
+					title: 'Repository',
+					description:
+						'Repository owner/name on github.com; cloned through the GitHub App and must be on the source allowlist. Required unless upload_id is set.',
+					kind: 'repo',
+					required: false,
+					limits: {
+						max_length: 140,
+					},
+				},
+				{
+					name: 'ref',
+					title: 'Ref',
+					description: 'Branch, tag or commit to import (default main).',
+					kind: 'ref',
+					required: false,
+					default: 'main',
+					limits: {
+						max_length: 255,
+					},
+				},
+				{
+					name: 'upload_id',
+					title: 'Upload id',
+					description:
+						'Uploaded source id from POST /api/sources; when set, the import uses that archive instead of repo/ref.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'prefix',
+					title: 'Prefix',
+					description:
+						'Destination directory for imported files (for example sources/billing); omitted means the root.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'replace',
+					title: 'Replace',
+					description: 'Overwrite existing files at colliding paths instead of skipping them.',
+					kind: 'boolean',
+					required: false,
+					default: false,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse a stale workspace with revision_conflict when the current revision differs.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'read_only',
+					title: 'Read-only root',
+					description:
+						'Mark the imported root read-only; later mutations under it are refused with path_protected.',
+					kind: 'boolean',
+					required: false,
+					default: false,
+				},
+			],
+		},
+		{
+			id: 'workspace.list',
+			group: 'workspace',
+			title: 'List workspaces',
+			description: "Lists the tenant's workspaces in id order.",
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'list',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/list',
+			},
+			fields: [
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Maximum workspaces to return; default 50, at most 200.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+				{
+					name: 'after',
+					title: 'After',
+					description: "Return workspaces with an id greater than this cursor (the previous page's next).",
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'workspace.delete',
+			group: 'workspace',
+			title: 'Delete workspace',
+			description: 'Deletes a workspace and blobs no other workspace references.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'delete',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/delete',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'workspace.restore',
+			group: 'workspace',
+			title: 'Restore workspace',
+			description:
+				'Restores a workspace (all paths or explicit paths) to a recorded revision or its creation snapshot.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'restore',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/restore',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'paths',
+					title: 'Paths',
+					description:
+						'Exact paths to restore from the target snapshot; omitted or empty restores the whole tree.',
+					kind: 'list',
+					required: false,
+					item_kind: 'file',
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse a stale workspace with revision_conflict when the current revision differs.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision',
+					description: 'Revision to restore to; omitted restores the creation/base snapshot (revision 0).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.revisions',
+			group: 'workspace',
+			title: 'Workspace revisions',
+			description: "Lists a workspace's immutable revision history in ascending revision order.",
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'revisions',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/revisions',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Maximum revisions to return; default 50, at most 200.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+				{
+					name: 'after',
+					title: 'After',
+					description: 'Return revisions strictly greater than this revision cursor.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.checkpoint',
+			group: 'workspace',
+			title: 'Checkpoint workspace',
+			description: 'Labels a recorded workspace revision (default: the current revision) without moving it.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'checkpoint',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/checkpoint',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'label',
+					title: 'Label',
+					description:
+						'Label to attach to the revision, 1..=200 characters without control characters; the route also accepts name as an alias.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision',
+					description: 'Revision to label; omitted labels the current revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.diff',
+			group: 'workspace',
+			title: 'Diff workspace',
+			description: "Diffs the workspace's current tree against its base snapshot.",
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'diff',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/diff',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'paths',
+					title: 'Paths',
+					description: 'Restrict the diff to these exact paths; empty diffs the whole tree.',
+					kind: 'list',
+					required: false,
+					item_kind: 'file',
+				},
+			],
+		},
+		{
+			id: 'workspace.symbols',
+			group: 'workspace',
+			title: 'Workspace symbols',
+			description:
+				'Outlines definitions and imports for workspace files with tree-sitter; navigation, not a security verdict.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'symbols',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/symbols',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path',
+					title: 'Path',
+					description: 'One file to outline.',
+					kind: 'file',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'paths',
+					title: 'Paths',
+					description: 'Several files to outline; mutually exclusive with path.',
+					kind: 'list',
+					required: false,
+					item_kind: 'file',
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict to files under this relative directory prefix.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'workspace.graph',
+			group: 'workspace',
+			title: 'Workspace code graph',
+			description:
+				'Builds the deterministic multi-language code graph (coding.graph/1) over a pinned workspace snapshot with optional analyses.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'graph',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/graph',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict to files under this relative directory prefix.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'analyses',
+					title: 'Graph analyses',
+					description: 'Optional graph analyses to compute.',
+					kind: 'list',
+					enum_values: ['cycles', 'coupling', 'routes', 'dead_code', 'boundaries'],
+					required: false,
+					item_kind: 'enum',
+				},
+			],
+		},
+		{
+			id: 'workspace.architecture',
+			group: 'workspace',
+			title: 'Workspace architecture',
+			description:
+				'Returns the architecture artifact bundle (coding.architecture/1) for a pinned workspace snapshot.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'architecture',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/architecture',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict to files under this relative directory prefix.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'workspace.diagrams',
+			group: 'workspace',
+			title: 'Workspace diagrams',
+			description: 'Generates UML/architecture diagrams (coding.diagram/1) from the workspace code graph.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'diagrams',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/diagrams',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict to files under this relative directory prefix.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'diagrams',
+					title: 'Diagrams',
+					description:
+						'Required for this route: JSON list of {"kind", "formats"?} entries (at least one); kind is class, package, component, sequence, er or use_case; formats are conveyor_uml, mermaid, plantuml or dot (default conveyor_uml and mermaid).',
+					kind: 'text',
+					required: true,
+					limits: {
+						min_items: 1,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.traceability',
+			group: 'workspace',
+			title: 'Workspace traceability',
+			description:
+				'Resolves BDD scenarios and caller-supplied artifact anchors to code anchors and computes conformance gaps (coding.traceability/1).',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'traceability',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/traceability',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict to files under this relative directory prefix.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'anchors',
+					title: 'Anchors',
+					description:
+						'JSON list of AnchorInput objects {id, kind?, paths?, symbols?, routes?, tests?, verify?}.',
+					kind: 'text',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'workspace.impact',
+			group: 'workspace',
+			title: 'Workspace impact',
+			description:
+				'Reports code elements affected by changed workspace paths or the workspace diff (coding.impact/1).',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'impact',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/impact',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'paths',
+					title: 'Changed paths',
+					description: 'Changed paths relative to the workspace root.',
+					kind: 'list',
+					required: false,
+					item_kind: 'file',
+				},
+				{
+					name: 'include_workspace_diff',
+					title: 'Include workspace diff',
+					description: "Include the workspace's current diff against its base snapshot; default true.",
+					kind: 'boolean',
+					required: false,
+					default: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Restrict to files under this relative directory prefix.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'workspace.op_write',
+			group: 'workspace',
+			title: 'Write file',
+			description:
+				'Writes one edit operation that creates or replaces a file in a workspace at a pinned expected_revision.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'op_write',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/apply',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path',
+					title: 'Path',
+					description: 'File path relative to the workspace root.',
+					kind: 'file',
+					required: true,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'text',
+					title: 'Text',
+					description: 'File text; exactly one of text or base64 must be supplied.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'base64',
+					title: 'Base64',
+					description: 'Base64-encoded bytes; exactly one of text or base64 must be supplied.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'encoding',
+					title: 'Encoding',
+					description:
+						"Encoding of base64 when set: raw base64 or gzip+base64 (the encoding a job's result.files uses).",
+					kind: 'enum',
+					enum_values: ['base64', 'gzip+base64'],
+					required: false,
+				},
+				{
+					name: 'executable',
+					title: 'Executable',
+					description: 'Mark the file executable.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse a stale workspace with revision_conflict when the current revision differs.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.op_edit',
+			group: 'workspace',
+			title: 'Edit file anchor',
+			description:
+				'Writes one edit operation that replaces an exact text anchor in a workspace file at a pinned expected_revision.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'op_edit',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/apply',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path',
+					title: 'Path',
+					description: 'File path relative to the workspace root.',
+					kind: 'file',
+					required: true,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'old_text',
+					title: 'Old text',
+					description: 'Exact anchor to replace; must match exactly once unless replace_all is set.',
+					kind: 'text',
+					required: true,
+				},
+				{
+					name: 'new_text',
+					title: 'New text',
+					description: 'Replacement text.',
+					kind: 'text',
+					required: true,
+				},
+				{
+					name: 'replace_all',
+					title: 'Replace all',
+					description: 'Replace every occurrence instead of requiring a single match.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse a stale workspace with revision_conflict when the current revision differs.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.op_patch',
+			group: 'workspace',
+			title: 'Patch file',
+			description:
+				'Writes one edit operation that applies a strict unified diff to a workspace file at a pinned expected_revision.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'op_patch',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/apply',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path',
+					title: 'Path',
+					description: 'File path relative to the workspace root.',
+					kind: 'file',
+					required: true,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'diff',
+					title: 'Unified diff',
+					description: 'Strict unified diff to apply to the existing text file; no fuzz.',
+					kind: 'text',
+					required: true,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse a stale workspace with revision_conflict when the current revision differs.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.op_mkdir',
+			group: 'workspace',
+			title: 'Make directory',
+			description:
+				'Writes one edit operation that validates a directory path (directories are implicit in file paths) at a pinned expected_revision.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'op_mkdir',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/apply',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path',
+					title: 'Path',
+					description: 'File path relative to the workspace root.',
+					kind: 'file',
+					required: true,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse a stale workspace with revision_conflict when the current revision differs.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.op_delete',
+			group: 'workspace',
+			title: 'Delete path',
+			description:
+				'Writes one edit operation that deletes a file or every file beneath a directory prefix at a pinned expected_revision.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'op_delete',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/apply',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path',
+					title: 'Path',
+					description: 'File path relative to the workspace root.',
+					kind: 'file',
+					required: true,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse a stale workspace with revision_conflict when the current revision differs.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.op_move',
+			group: 'workspace',
+			title: 'Move path',
+			description:
+				'Writes one edit operation that moves a file or directory prefix to a new path at a pinned expected_revision.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'op_move',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/apply',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'from',
+					title: 'From',
+					description: 'Existing source path relative to the workspace root.',
+					kind: 'file',
+					required: true,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'to',
+					title: 'To',
+					description: 'Destination path relative to the workspace root.',
+					kind: 'file',
+					required: true,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse a stale workspace with revision_conflict when the current revision differs.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'workspace.op_copy',
+			group: 'workspace',
+			title: 'Copy path',
+			description:
+				'Writes one edit operation that copies a file or directory prefix to a new path at a pinned expected_revision.',
+			target: 'workspace',
+			binding: {
+				surface: 'workspace',
+				operation: 'op_copy',
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/workspaces/apply',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace creation or list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'from',
+					title: 'From',
+					description: 'Existing source path relative to the workspace root.',
+					kind: 'file',
+					required: true,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'to',
+					title: 'To',
+					description: 'Destination path relative to the workspace root.',
+					kind: 'file',
+					required: true,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse a stale workspace with revision_conflict when the current revision differs.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'contract.check',
+			group: 'contracts',
+			title: 'API contract check',
+			description:
+				'Compares Python and TS/JS/Svelte client calls against FastAPI routes, Pydantic models and OpenAPI specs: route path, method, request fields, response fields, query parameters and status codes. Dynamic paths and parse errors are reported honestly, never read as a clean pass. Output schema coding.contracts/1.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'contract',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'mode',
+					title: 'Mode',
+					description: 'Which contract family to evaluate: check, dead_surface, flow or graphql.',
+					kind: 'enum',
+					enum_values: ['check', 'dead_surface', 'flow', 'graphql'],
+					required: false,
+					default: 'check',
+				},
+				{
+					name: 'paths',
+					title: 'Paths',
+					description: 'Relative source paths the contract covers; empty means the whole tree (at most 100).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'contract.dead_surface',
+			group: 'contracts',
+			title: 'Dead surface scan',
+			description:
+				'Reconciles declared routes (manifests, OpenAPI specs or FastAPI markers) against Python, frontend and GraphQL-resolver consumers and the provenance-only supergraph. Reports consumed, allowlisted, dead and supergraph-only routes, enforces allowlist reasons and compares a non-mutating ratchet against the committed baseline.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'contract',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'mode',
+					title: 'Mode',
+					description: 'Which contract family to evaluate: check, dead_surface, flow or graphql.',
+					kind: 'enum',
+					enum_values: ['check', 'dead_surface', 'flow', 'graphql'],
+					required: false,
+					default: 'dead_surface',
+				},
+				{
+					name: 'paths',
+					title: 'Paths',
+					description: 'Relative source paths the contract covers; empty means the whole tree (at most 100).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'contract.flow',
+			group: 'contracts',
+			title: 'Data-flow contract check',
+			description:
+				'Checks declared producer/consumer model edges (contracts/flow.json) for missing fields, dropped required fields and incompatible type annotations. Output schema coding.contracts/1.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'contract',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'mode',
+					title: 'Mode',
+					description: 'Which contract family to evaluate: check, dead_surface, flow or graphql.',
+					kind: 'enum',
+					enum_values: ['check', 'dead_surface', 'flow', 'graphql'],
+					required: false,
+					default: 'flow',
+				},
+				{
+					name: 'paths',
+					title: 'Paths',
+					description: 'Relative source paths the contract covers; empty means the whole tree (at most 100).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'contract.graphql',
+			group: 'contracts',
+			title: 'GraphQL contract check',
+			description:
+				'Parses GraphQL operation documents (gql tagged templates and .graphql files) and validates them against the SDL schema or federated supergraph: unknown fields and arguments, missing required arguments, variable type positions and parse errors. Output schema coding.contracts/1.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'contract',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/jobs',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'mode',
+					title: 'Mode',
+					description: 'Which contract family to evaluate: check, dead_surface, flow or graphql.',
+					kind: 'enum',
+					enum_values: ['check', 'dead_surface', 'flow', 'graphql'],
+					required: false,
+					default: 'graphql',
+				},
+				{
+					name: 'paths',
+					title: 'Paths',
+					description: 'Relative source paths the contract covers; empty means the whole tree (at most 100).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'contract.scan',
+			group: 'contracts',
+			title: 'Contract scan job',
+			description:
+				'Submit a contract job through POST /api/contracts/scan with the mode, source, paths, timeout and optional idempotency key; returns the queued job id and status. The job result carries the coding.contracts/1 report.',
+			target: 'job',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/contracts/scan',
+				},
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/contracts/scan',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, an uploaded archive {kind:"upload", id}, a git clone {kind:"git", url, ref} or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'mode',
+					title: 'Mode',
+					description: 'Which contract family to evaluate: check, dead_surface, flow or graphql.',
+					kind: 'enum',
+					enum_values: ['check', 'dead_surface', 'flow', 'graphql'],
+					required: true,
+				},
+				{
+					name: 'paths',
+					title: 'Paths',
+					description: 'Relative source paths the contract covers; empty means the whole tree (at most 100).',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'contract.capabilities',
+			group: 'contracts',
+			title: 'Contract scan capabilities',
+			description:
+				'Report the supported contract modes (check, dead_surface, flow, graphql), the coding.contracts/1 output schema and the input expectations of POST /api/contracts/scan.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/contracts/capabilities',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/contracts/capabilities',
+			},
+			fields: [],
+		},
+		{
+			id: 'testing.discover',
+			group: 'testing',
+			title: 'Discover test setup',
+			description:
+				'Statically detect toolchains, languages and test types from a workspace snapshot; no toolchain runs.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/discover',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/discover',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Workspace UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Limit inspection to a directory.',
+					kind: 'path',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'testing.run',
+			group: 'testing',
+			title: 'Run tests',
+			description: 'Submit a test job for a workspace or other source through the shared job store.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'test',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/tests/run',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, uploaded archive, git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain family; omitted detects from the source tree.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+					default: 'rust',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'skip_doc_tests',
+					title: 'Skip doc tests',
+					description: 'Rust test only: omit the doctest step.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'test_filter',
+					title: 'Test filter',
+					description: 'Restrict test to matching tests (nextest -E, pytest -k, bun -t, npm -- filter).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'coverage',
+					title: 'Coverage',
+					description: 'Test only: compute a coverage report into result.coverage.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'list_tests',
+					title: 'List tests',
+					description: 'Test only: list test names into result.list_tests.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'race',
+					title: 'Race detector',
+					description: 'Go test only: run go test with -race.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'integration',
+					title: 'Integration tests',
+					description: 'Java/go/csharp: run the integration-test plan.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'build_args',
+					title: 'Build args',
+					description: 'Extra allowlisted build-tool arguments for java/csharp/go.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'testing.coverage',
+			group: 'testing',
+			title: 'Run tests with coverage',
+			description: 'Submit a test job with coverage forced on; the job result carries result.coverage.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'test',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/coverage/run',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, uploaded archive, git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain family; omitted detects from the source tree.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+					default: 'rust',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'skip_doc_tests',
+					title: 'Skip doc tests',
+					description: 'Rust test only: omit the doctest step.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'coverage',
+					title: 'Coverage',
+					description: 'Forced on by this route: compute a coverage report into result.coverage.',
+					kind: 'boolean',
+					required: false,
+					default: true,
+				},
+				{
+					name: 'test_filter',
+					title: 'Test filter',
+					description: 'Restrict test to matching tests (nextest -E, pytest -k, ...).',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'race',
+					title: 'Race detector',
+					description: 'Go test only: run go test with -race.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'build_args',
+					title: 'Build args',
+					description: 'Extra allowlisted build-tool arguments.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'testing.list_tests',
+			group: 'testing',
+			title: 'List tests',
+			description: 'Submit a test job with list_tests forced on; the job result carries result.list_tests.',
+			target: 'job',
+			binding: {
+				surface: 'job',
+				operation: 'test',
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/tests/list',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description:
+						'Where the code comes from: a workspace {kind:"workspace", id}, uploaded archive, git clone or inline files.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain family; omitted detects from the source tree.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+					default: 'rust',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout (seconds)',
+					description: 'Job timeout in seconds, 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'idempotency_key',
+					title: 'Idempotency key',
+					description: 'Replay with the same key returns the original job for this tenant.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'skip_doc_tests',
+					title: 'Skip doc tests',
+					description: 'Rust test only: omit the doctest step.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'list_tests',
+					title: 'List tests',
+					description:
+						'Forced on by this route: list test names into result.list_tests instead of running them.',
+					kind: 'boolean',
+					required: false,
+					default: true,
+				},
+			],
+		},
+		{
+			id: 'testing.batch',
+			group: 'testing',
+			title: 'Batch test runs',
+			description: 'Create one test job per filter (1..=16) against the same source.',
+			target: 'job',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/tests/batch',
+				},
+			},
+			requires_repo: false,
+			requires_source: true,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/tests/batch',
+			},
+			fields: [
+				{
+					name: 'source',
+					title: 'Source',
+					description: 'Where the code comes from.',
+					kind: 'source',
+					required: true,
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain profile.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+					default: 'rust',
+				},
+				{
+					name: 'filters',
+					title: 'Filters',
+					description: 'One test filter per job (1..=16 entries).',
+					kind: 'list',
+					required: true,
+					limits: {
+						min_items: 1,
+						max_items: 16,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'integration',
+					title: 'Integration',
+					description: 'Run integration plan.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'race',
+					title: 'Race',
+					description: 'Go race detector.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'skip_doc_tests',
+					title: 'Skip doc tests',
+					description: 'Skip Rust doctests.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout',
+					description: 'Job timeout 1..=86400.',
+					kind: 'integer',
+					required: false,
+					default: 900,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+			],
+		},
+		{
+			id: 'testing.suites_create',
+			group: 'testing',
+			title: 'Create suite',
+			description: 'Create an empty durable test suite (add steps next).',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/suites/create',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/suites/create',
+			},
+			fields: [
+				{
+					name: 'name',
+					title: 'Name',
+					description: 'Suite name 1..=200 bytes.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'description',
+					title: 'Description',
+					description: 'Optional description.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Default workspace id.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'testing.suites_update',
+			group: 'testing',
+			title: 'Update suite',
+			description: 'Update suite metadata.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/suites/update',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/suites/update',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Suite id',
+					description: 'Suite UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'name',
+					title: 'Name',
+					description: 'Suite name 1..=200 bytes.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'description',
+					title: 'Description',
+					description: 'Optional description.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Default workspace id.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'testing.suites_get',
+			group: 'testing',
+			title: 'Get suite',
+			description: 'Read one suite with its bounded step DAG.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/suites/get',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/suites/get',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Suite id',
+					description: 'Suite UUID.',
+					kind: 'string',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'testing.suites_list',
+			group: 'testing',
+			title: 'List suites',
+			description: "List the tenant's suites newest first.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/suites/list',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/suites/list',
+			},
+			fields: [
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Max suites 1..=200.',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'testing.suites_delete',
+			group: 'testing',
+			title: 'Delete suite',
+			description: 'Delete a suite and its run history (linked jobs are not cancelled).',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/suites/delete',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/suites/delete',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Suite id',
+					description: 'Suite UUID.',
+					kind: 'string',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'testing.suites_step_add',
+			group: 'testing',
+			title: 'Add suite step',
+			description: 'Add one job step to a suite DAG (max 32 steps, depth 8, cycles refused).',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/suites/steps/add',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/suites/steps/add',
+			},
+			fields: [
+				{
+					name: 'suite_id',
+					title: 'Suite id',
+					description: 'Suite UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'id',
+					title: 'Step id',
+					description: 'Unique step id (1..=64 chars).',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'kind',
+					title: 'Kind',
+					description: 'Step job kind.',
+					kind: 'enum',
+					enum_values: ['test', 'check', 'lint', 'build'],
+					required: true,
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Workspace override for this step.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain profile.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+				},
+				{
+					name: 'depends_on',
+					title: 'Depends on',
+					description: 'Step ids that must succeed first.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'test_filter',
+					title: 'Test filter',
+					description: 'Test filter expression.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'coverage',
+					title: 'Coverage',
+					description: 'Request coverage (test step).',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'integration',
+					title: 'Integration',
+					description: 'Request integration tests.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'race',
+					title: 'Race',
+					description: 'Go race detector.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'skip_doc_tests',
+					title: 'Skip doc tests',
+					description: 'Skip Rust doctests.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'build_args',
+					title: 'Build args',
+					description: 'Extra allowlisted build-tool args.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout',
+					description: 'Step job timeout 1..=86400.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+			],
+		},
+		{
+			id: 'testing.suites_step_update',
+			group: 'testing',
+			title: 'Update suite step',
+			description: 'Replace one suite step by id and revalidate the bounded DAG.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/suites/steps/update',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/suites/steps/update',
+			},
+			fields: [
+				{
+					name: 'suite_id',
+					title: 'Suite id',
+					description: 'Suite UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'id',
+					title: 'Step id',
+					description: 'Unique step id (1..=64 chars).',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'kind',
+					title: 'Kind',
+					description: 'Step job kind.',
+					kind: 'enum',
+					enum_values: ['test', 'check', 'lint', 'build'],
+					required: true,
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Workspace override for this step.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'profile',
+					title: 'Profile',
+					description: 'Toolchain profile.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'],
+					required: false,
+				},
+				{
+					name: 'depends_on',
+					title: 'Depends on',
+					description: 'Step ids that must succeed first.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'test_filter',
+					title: 'Test filter',
+					description: 'Test filter expression.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'coverage',
+					title: 'Coverage',
+					description: 'Request coverage (test step).',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'integration',
+					title: 'Integration',
+					description: 'Request integration tests.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'race',
+					title: 'Race',
+					description: 'Go race detector.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'skip_doc_tests',
+					title: 'Skip doc tests',
+					description: 'Skip Rust doctests.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'build_args',
+					title: 'Build args',
+					description: 'Extra allowlisted build-tool args.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout',
+					description: 'Step job timeout 1..=86400.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+			],
+		},
+		{
+			id: 'testing.suites_step_remove',
+			group: 'testing',
+			title: 'Remove suite step',
+			description: 'Remove a suite step when no other step depends on it.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/suites/steps/remove',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/suites/steps/remove',
+			},
+			fields: [
+				{
+					name: 'suite_id',
+					title: 'Suite id',
+					description: 'Suite UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'id',
+					title: 'Step id',
+					description: 'Step id.',
+					kind: 'string',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'testing.suites_execute',
+			group: 'testing',
+			title: 'Execute suite',
+			description: 'Snapshot a suite into a run and enqueue its ready root step jobs.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/suites/execute',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/suites/execute',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Suite id',
+					description: 'Suite UUID.',
+					kind: 'string',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'testing.suites_run_get',
+			group: 'testing',
+			title: 'Get suite run',
+			description: 'Read one suite run and its step job links.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/suites/runs/get',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/suites/runs/get',
+			},
+			fields: [
+				{
+					name: 'run_id',
+					title: 'Run id',
+					description: 'Suite run UUID.',
+					kind: 'string',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'testing.suites_run_advance',
+			group: 'testing',
+			title: 'Advance suite run',
+			description: 'Poll live step jobs, enqueue ready steps, block dependents and finalize the run.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/suites/runs/advance',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/suites/runs/advance',
+			},
+			fields: [
+				{
+					name: 'run_id',
+					title: 'Run id',
+					description: 'Suite run UUID.',
+					kind: 'string',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'testing.suites_history',
+			group: 'testing',
+			title: 'Suite run history',
+			description: 'List suite runs newest first, optionally filtered by suite.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/suites/history',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/suites/history',
+			},
+			fields: [
+				{
+					name: 'suite_id',
+					title: 'Suite id',
+					description: 'Optional suite UUID.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Max runs 1..=200.',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'testing.suites_metrics',
+			group: 'testing',
+			title: 'Suite metrics',
+			description: "Aggregate status and duration metrics over a suite's latest runs.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/suites/metrics',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/suites/metrics',
+			},
+			fields: [
+				{
+					name: 'suite_id',
+					title: 'Suite id',
+					description: 'Suite UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Max runs 1..=200.',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'testing.history_record',
+			group: 'testing',
+			title: 'Record test run',
+			description:
+				'Record an explicit test run with named case outcomes for history, metrics and flaky detection.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/history/record',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/history/record',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Workspace UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'job_id',
+					title: 'Job id',
+					description: 'Optional linked job UUID.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'label',
+					title: 'Label',
+					description: 'Optional label (max 200 bytes).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'status',
+					title: 'Status',
+					description: 'Run status; omitted derives from cases.',
+					kind: 'enum',
+					enum_values: ['passed', 'failed', 'cancelled'],
+					required: false,
+				},
+				{
+					name: 'duration_ms',
+					title: 'Duration ms',
+					description: 'Run duration 0..=604800000.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 604800000,
+					},
+				},
+				{
+					name: 'coverage_percent',
+					title: 'Coverage percent',
+					description: 'Optional coverage percentage 0..=100.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 100,
+					},
+				},
+				{
+					name: 'cases',
+					title: 'Cases',
+					description: 'List of {name, status, duration_ms?, message?} objects (1..=500).',
+					kind: 'test_cases',
+					required: true,
+					limits: {
+						min_items: 1,
+						max_items: 500,
+					},
+				},
+			],
+		},
+		{
+			id: 'testing.history_ingest',
+			group: 'testing',
+			title: 'Ingest job result',
+			description: "Persist a terminal test/check job's result.tests and coverage into test history.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/history/ingest',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/history/ingest',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Workspace UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'job_id',
+					title: 'Job id',
+					description: 'Terminal test/check job UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'label',
+					title: 'Label',
+					description: 'Optional label.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'testing.history_list',
+			group: 'testing',
+			title: 'List test history',
+			description: 'List recorded/ingested test runs newest first.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/history/list',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/history/list',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Optional workspace UUID.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Max runs 1..=200.',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'testing.history_get',
+			group: 'testing',
+			title: 'Get test run',
+			description: 'Read one test run and its case rows.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/history/get',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/history/get',
+			},
+			fields: [
+				{
+					name: 'run_id',
+					title: 'Run id',
+					description: 'Test run UUID.',
+					kind: 'string',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'testing.metrics',
+			group: 'testing',
+			title: 'Test metrics',
+			description: 'Aggregate pass rates, case counts, durations and coverage over latest runs.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/metrics',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/metrics',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Optional workspace UUID.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Max runs 1..=200.',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'testing.trends',
+			group: 'testing',
+			title: 'Test trends',
+			description: 'Chronological pass-rate and coverage trend points over latest runs.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/trends',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/trends',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Optional workspace UUID.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Max runs 1..=200.',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'testing.select',
+			group: 'testing',
+			title: 'Select tests',
+			description:
+				'Deterministically select and prioritize tests from changed files, graph impact and recorded history.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/select',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/select',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Workspace UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'changed_files',
+					title: 'Changed files',
+					description: 'Relative paths changed by the edit.',
+					kind: 'list',
+					required: true,
+					item_kind: 'string',
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Max selected tests 1..=500.',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 500,
+					},
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Limit graph scope.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep paths matching globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict graph languages.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'testing.impact',
+			group: 'testing',
+			title: 'Testing impact',
+			description: 'Compute graph impact for changed files and list impacted tests.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/impact',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/impact',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Workspace UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'changed_files',
+					title: 'Changed files',
+					description: 'Relative paths changed by the edit.',
+					kind: 'list',
+					required: true,
+					item_kind: 'string',
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Limit graph scope.',
+					kind: 'path',
+					required: false,
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep paths matching globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict graph languages.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'testing.flaky',
+			group: 'testing',
+			title: 'Detect flaky tests',
+			description:
+				'Detect tests with both passes and failures across recorded runs, with evidence and bounded thresholds.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/flaky',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/flaky',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Workspace UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'min_runs',
+					title: 'Min runs',
+					description: 'Minimum recorded runs 2..=50.',
+					kind: 'integer',
+					required: false,
+					default: 3,
+					limits: {
+						min: 2,
+						max: 50,
+					},
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Max candidates 1..=100.',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'testing.recommendations',
+			group: 'testing',
+			title: 'Test recommendations',
+			description: 'Rule-based recommendations from bounded test history, flaky detection and metrics.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/recommendations',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/recommendations',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Workspace UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Max recommendations 1..=50.',
+					kind: 'integer',
+					required: false,
+					default: 20,
+					limits: {
+						min: 1,
+						max: 50,
+					},
+				},
+			],
+		},
+		{
+			id: 'testing.parse_failures',
+			group: 'testing',
+			title: 'Parse failure log',
+			description:
+				'Bound the log and match common test-runner failure lines (Rust, Go, pytest, JS, panics, errors).',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/parse/failures',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/parse/failures',
+			},
+			fields: [
+				{
+					name: 'log',
+					title: 'Log',
+					description: 'Captured log text (at most 512 KiB).',
+					kind: 'text',
+					required: true,
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Max failures 1..=200.',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'testing.parse_junit',
+			group: 'testing',
+			title: 'Parse test report',
+			description: "Parse a JUnit, TRX or go test -json report with the runner's own parser.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/parse/junit',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/parse/junit',
+			},
+			fields: [
+				{
+					name: 'format',
+					title: 'Format',
+					description: 'Report format.',
+					kind: 'enum',
+					enum_values: ['junit', 'trx', 'go_test_json'],
+					required: false,
+					default: 'junit',
+				},
+				{
+					name: 'report',
+					title: 'Report',
+					description: 'Report text (at most 1 MiB).',
+					kind: 'text',
+					required: true,
+				},
+				{
+					name: 'source',
+					title: 'Source',
+					description: 'Optional named source.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'check',
+					title: 'Check',
+					description: 'Step name (default test).',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'testing.parse_coverage',
+			group: 'testing',
+			title: 'Parse coverage report',
+			description: "Parse a coverage report with the runner's pure profile-independent parser.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/testing/parse/coverage',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/testing/parse/coverage',
+			},
+			fields: [
+				{
+					name: 'format',
+					title: 'Format',
+					description: 'Coverage report format.',
+					kind: 'enum',
+					enum_values: [
+						'lcov',
+						'pytest_json',
+						'llvm_cov_json',
+						'go_coverprofile',
+						'istanbul_json',
+						'jacoco',
+						'cobertura',
+						'gcovr',
+					],
+					required: true,
+				},
+				{
+					name: 'report',
+					title: 'Report',
+					description: 'Report text (at most 1 MiB).',
+					kind: 'text',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'quality.check',
+			group: 'quality',
+			title: 'Quality check',
+			description:
+				'Evaluate weighted lint/complexity/duplication/coverage signals, persist the score and return its trend; missing signals are excluded and reported.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/quality/check',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/quality/check',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Workspace UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'weight_lint',
+					title: 'Lint weight',
+					description: 'Relative integer weight 0..=1000.',
+					kind: 'integer',
+					required: false,
+					default: 30,
+					limits: {
+						min: 0,
+						max: 1000,
+					},
+				},
+				{
+					name: 'weight_complexity',
+					title: 'Complexity weight',
+					description: 'Relative integer weight 0..=1000.',
+					kind: 'integer',
+					required: false,
+					default: 25,
+					limits: {
+						min: 0,
+						max: 1000,
+					},
+				},
+				{
+					name: 'weight_duplication',
+					title: 'Duplication weight',
+					description: 'Relative integer weight 0..=1000.',
+					kind: 'integer',
+					required: false,
+					default: 25,
+					limits: {
+						min: 0,
+						max: 1000,
+					},
+				},
+				{
+					name: 'weight_coverage',
+					title: 'Coverage weight',
+					description: 'Relative integer weight 0..=1000.',
+					kind: 'integer',
+					required: false,
+					default: 20,
+					limits: {
+						min: 0,
+						max: 1000,
+					},
+				},
+				{
+					name: 'analyze_job_id',
+					title: 'Analyze job id',
+					description: 'Pin analyze job for lint signal.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'lint_job_id',
+					title: 'Lint job id',
+					description: 'Pin lint job for lint signal.',
+					kind: 'string',
+					required: false,
+				},
+				{
+					name: 'coverage_job_id',
+					title: 'Coverage job id',
+					description: 'Pin test job for coverage signal.',
+					kind: 'string',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'quality.history',
+			group: 'quality',
+			title: 'Quality history',
+			description: 'List persisted quality scores newest first.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/quality/history',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/quality/history',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Workspace UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Max scores 1..=200.',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'quality.trends',
+			group: 'quality',
+			title: 'Quality trends',
+			description: 'Return chronological quality score points and the first-to-last direction.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/quality/trends',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/quality/trends',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Workspace UUID.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Max points 1..=200.',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'session.open',
+			group: 'sessions',
+			title: 'Open workspace session',
+			description:
+				'Opt-in TTL-bounded sandbox Pod holding a pinned workspace revision; the workspace is materialised into the Pod.',
+			target: 'session',
+			binding: {
+				surface: 'session',
+				operation: 'open',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/sessions/open',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace create/list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'revision',
+					title: 'Revision pin',
+					description: 'Refuse with revision_conflict when the workspace moved past this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'ttl_seconds',
+					title: 'TTL seconds',
+					description: 'Requested session lifetime in seconds; default 900, clamped to 3600.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 30,
+						max: 86400,
+					},
+				},
+				{
+					name: 'opt_in',
+					title: 'Opt in',
+					description: 'Must be true: sessions never start implicitly.',
+					kind: 'boolean',
+					required: true,
+				},
+				{
+					name: 'created_by',
+					title: 'Created by',
+					description: 'Optional caller label (at most 128 bytes).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 128,
+					},
+				},
+			],
+		},
+		{
+			id: 'session.status',
+			group: 'sessions',
+			title: 'Session status',
+			description:
+				'Remaining TTL, logical status and observed Pod phase; an expired session is reported expired and lazily torn down.',
+			target: 'session',
+			binding: {
+				surface: 'session',
+				operation: 'status',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/sessions/status',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Session',
+					description: 'Session id returned by session open.',
+					kind: 'string',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'session.exec',
+			group: 'sessions',
+			title: 'Exec in session',
+			description:
+				'Run one bounded allowlisted argv inside the session Pod (no shell interpolation), with bounded timeout and output.',
+			target: 'session',
+			binding: {
+				surface: 'session',
+				operation: 'exec',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/sessions/exec',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Session',
+					description: 'Session id returned by session open.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'argv',
+					title: 'Command',
+					description:
+						'Program and arguments validated against the compiled-in allowlist; never a shell string.',
+					kind: 'list',
+					required: true,
+					item_kind: 'string',
+				},
+				{
+					name: 'cwd',
+					title: 'Work directory',
+					description: 'Relative directory inside the workspace; omitted means the root.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout seconds',
+					description: 'Command timeout in seconds; default 60, at most 300.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 300,
+					},
+				},
+			],
+		},
+		{
+			id: 'session.services_list',
+			group: 'sessions',
+			title: 'List session services',
+			description: 'List long-running services registered in the session (id, argv, port, pid, state).',
+			target: 'session',
+			binding: {
+				surface: 'session',
+				operation: 'services_list',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/sessions/services/list',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Session',
+					description: 'Session id returned by session open.',
+					kind: 'string',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'session.service_start',
+			group: 'sessions',
+			title: 'Start session service',
+			description:
+				'Start a long-running allowlisted process in the session Pod, track its pid/port and wait for a loopback readiness probe.',
+			target: 'session',
+			binding: {
+				surface: 'session',
+				operation: 'service_start',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/sessions/services/start',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Session',
+					description: 'Session id returned by session open.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'argv',
+					title: 'Command',
+					description:
+						'Program and arguments validated against the compiled-in allowlist; never a shell string.',
+					kind: 'list',
+					required: true,
+					item_kind: 'string',
+				},
+				{
+					name: 'port',
+					title: 'Port',
+					description: 'Loopback port (1024..=65535, never 8000).',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 1024,
+						max: 65535,
+					},
+				},
+				{
+					name: 'workdir',
+					title: 'Work directory',
+					description: 'Relative work directory inside the workspace; omitted means the root.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'name',
+					title: 'Name',
+					description: 'Optional service label ([A-Za-z0-9._-], at most 64 characters).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'readiness_path',
+					title: 'Readiness path',
+					description: 'HTTP path for the readiness probe (default /).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'ready_timeout_seconds',
+					title: 'Ready timeout',
+					description: 'Seconds to wait for readiness; default 30, at most 120.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 120,
+					},
+				},
+				{
+					name: 'max_lifetime_seconds',
+					title: 'Max lifetime',
+					description: 'Service lifetime ceiling; default 3600, at most 14400.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 14400,
+					},
+				},
+			],
+		},
+		{
+			id: 'session.service_stop',
+			group: 'sessions',
+			title: 'Stop session service',
+			description: 'Stop a registered service process group inside the session Pod.',
+			target: 'session',
+			binding: {
+				surface: 'session',
+				operation: 'service_stop',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/sessions/services/stop',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Session',
+					description: 'Session id returned by session open.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'service_id',
+					title: 'Service',
+					description: 'Service id returned by services/start.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'session.service_probe',
+			group: 'sessions',
+			title: 'Probe session service',
+			description:
+				'Probe a loopback HTTP port inside the session Pod (by registered service id or explicit port).',
+			target: 'session',
+			binding: {
+				surface: 'session',
+				operation: 'service_probe',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/sessions/services/probe',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Session',
+					description: 'Session id returned by session open.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'service_id',
+					title: 'Service',
+					description: 'Registered service id to probe.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'port',
+					title: 'Port',
+					description: 'Explicit loopback port to probe (1024..=65535, never 8000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1024,
+						max: 65535,
+					},
+				},
+				{
+					name: 'path',
+					title: 'Path',
+					description: 'HTTP path to request (default /).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout seconds',
+					description: 'Probe timeout in seconds; default 10, at most 60.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 60,
+					},
+				},
+			],
+		},
+		{
+			id: 'session.close',
+			group: 'sessions',
+			title: 'Close session',
+			description:
+				'Delete the session Pod and verify its absence; an unverified deletion is reported, never hidden.',
+			target: 'session',
+			binding: {
+				surface: 'session',
+				operation: 'close',
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/sessions/close',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Session',
+					description: 'Session id returned by session open.',
+					kind: 'string',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'session.sync',
+			group: 'sessions',
+			title: 'Sync session changes',
+			description:
+				'Apply explicit edit operations back into the workspace as a new revision, refusing a moved workspace with revision_conflict.',
+			target: 'session',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/sessions/sync',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/sessions/sync',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Session',
+					description: 'Session id returned by session open.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description:
+						"Workspace revision the changes are based on; omitted uses the session's last synced revision.",
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'changes',
+					title: 'Changes',
+					description: 'Workspace edit operations applied atomically through the workspace store.',
+					kind: 'edits',
+					required: true,
+				},
+			],
+		},
+		{
+			id: 'session.reap',
+			group: 'sessions',
+			title: 'Reap expired sessions',
+			description:
+				'Delete expired session Pods for this tenant and verify absence; failed teardowns stay queued and are reported.',
+			target: 'session',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/sessions/reap',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/sessions/reap',
+			},
+			fields: [
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Maximum sessions processed by this call; default 50, at most 100.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'packages.status',
+			group: 'packages',
+			title: 'Package inventory',
+			description:
+				'Deterministic manifest/lockfile inventory; registry freshness and CVE data are not queried.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/packages/status',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/packages/status',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace create/list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'revision',
+					title: 'Revision pin',
+					description: 'Optional workspace revision pin; refused with revision_conflict when moved.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'packages.install',
+			group: 'packages',
+			title: 'Install dependencies',
+			description:
+				'Submit a bounded allowlisted install command job; submission does not prove packages installed.',
+			target: 'job',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/packages/install',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/packages/install',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace create/list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'manager',
+					title: 'Manager',
+					description: 'Manager to use; omitted requires exactly one detected manager.',
+					kind: 'enum',
+					enum_values: ['cargo', 'uv', 'pip', 'poetry', 'npm', 'pnpm', 'yarn', 'bun'],
+					required: false,
+				},
+				{
+					name: 'revision',
+					title: 'Revision pin',
+					description: 'Optional workspace revision pin; refused with revision_conflict when moved.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout seconds',
+					description: 'Job timeout in seconds; default 900, between 10 and 1800.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 10,
+						max: 1800,
+					},
+				},
+			],
+		},
+		{
+			id: 'packages.upgrade_in_range',
+			group: 'packages',
+			title: 'Upgrade dependencies in range',
+			description:
+				'Submit the existing dependency_upgrade job to rewrite Cargo.lock or uv.lock within manifest constraints.',
+			target: 'job',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/packages/upgrade/in-range',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/packages/upgrade/in-range',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace create/list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description:
+						'Workspace revision these edits are based on; refused with revision_conflict when moved.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'packages',
+					title: 'Packages',
+					description: 'Restrict to these direct package names; empty means every outdated package.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'apply',
+					title: 'Apply',
+					description: 'Rewrite the lockfile (default true).',
+					kind: 'boolean',
+					required: false,
+					default: true,
+				},
+				{
+					name: 'ecosystem',
+					title: 'Ecosystem',
+					description: 'Restrict to one ecosystem when the workspace has several.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'javascript'],
+					required: false,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout seconds',
+					description: 'Job timeout in seconds; default 900, between 10 and 1800.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 10,
+						max: 1800,
+					},
+				},
+			],
+		},
+		{
+			id: 'packages.upgrade_major',
+			group: 'packages',
+			title: 'Upgrade major versions',
+			description:
+				'Rewrite manifest constraints from explicit new_constraint/target_version; registry lookup is unavailable deterministically.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/packages/upgrade/major',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/packages/upgrade/major',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace create/list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description:
+						'Workspace revision these edits are based on; refused with revision_conflict when moved.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'packages',
+					title: 'Packages',
+					description: 'Packages whose manifest constraints should be rewritten.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'new_constraint',
+					title: 'New constraint',
+					description: 'New constraint/specifier to write (e.g. >=3,<4 or ^3.0.0).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'target_version',
+					title: 'Target version',
+					description: 'Target version; a deterministic constraint is derived when new_constraint is absent.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'ecosystem',
+					title: 'Ecosystem',
+					description: 'Restrict to one ecosystem when the workspace has several.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'javascript'],
+					required: false,
+				},
+				{
+					name: 'manifest',
+					title: 'Manifest',
+					description: 'Restrict to one manifest path inside the workspace.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+			],
+		},
+		{
+			id: 'packages.upgrade_cve',
+			group: 'packages',
+			title: 'Upgrade dependencies for CVEs',
+			description:
+				'Apply caller-supplied fix constraints to manifest entries; no advisory database is consulted and no clean CVE verdict is claimed.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/packages/upgrade/cve',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/packages/upgrade/cve',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace create/list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description:
+						'Workspace revision these edits are based on; refused with revision_conflict when moved.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'packages',
+					title: 'Packages',
+					description: 'Packages whose manifest constraints should be rewritten from caller-supplied fixes.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'new_constraint',
+					title: 'Fix constraint',
+					description: 'Caller-supplied fixed constraint to write.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'target_version',
+					title: 'Fixed version',
+					description: 'Caller-supplied fixed version.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'ecosystem',
+					title: 'Ecosystem',
+					description: 'Restrict to one ecosystem when the workspace has several.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'javascript'],
+					required: false,
+				},
+				{
+					name: 'manifest',
+					title: 'Manifest',
+					description: 'Restrict to one manifest path inside the workspace.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+			],
+		},
+		{
+			id: 'packages.add',
+			group: 'packages',
+			title: 'Add dependency',
+			description: 'Add one dependency entry to a workspace manifest; lockfile is not updated.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/packages/add',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/packages/add',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace create/list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description:
+						'Workspace revision these edits are based on; refused with revision_conflict when moved.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'name',
+					title: 'Package',
+					description: 'Dependency package name.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'version',
+					title: 'Version',
+					description: 'Optional exact version.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'constraint',
+					title: 'Constraint',
+					description: 'Optional constraint/specifier.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'ecosystem',
+					title: 'Ecosystem',
+					description: 'Restrict to one ecosystem when the workspace has several.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'javascript'],
+					required: false,
+				},
+				{
+					name: 'manifest',
+					title: 'Manifest',
+					description: 'Restrict to one manifest path inside the workspace.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'dev',
+					title: 'Dev dependency',
+					description: 'Add to dev dependencies.',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'packages.remove',
+			group: 'packages',
+			title: 'Remove dependency',
+			description: 'Remove one dependency entry from a workspace manifest; lockfile is not updated.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/packages/remove',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/packages/remove',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace create/list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description:
+						'Workspace revision these edits are based on; refused with revision_conflict when moved.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'name',
+					title: 'Package',
+					description: 'Dependency package name to remove.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'ecosystem',
+					title: 'Ecosystem',
+					description: 'Restrict to one ecosystem when the workspace has several.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'javascript'],
+					required: false,
+				},
+				{
+					name: 'manifest',
+					title: 'Manifest',
+					description: 'Restrict to one manifest path inside the workspace.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+			],
+		},
+		{
+			id: 'packages.replace',
+			group: 'packages',
+			title: 'Replace dependency',
+			description:
+				'Atomically remove one dependency entry and add its replacement in a workspace manifest; lockfile is not updated.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/packages/replace',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/packages/replace',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace create/list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description:
+						'Workspace revision these edits are based on; refused with revision_conflict when moved.',
+					kind: 'integer',
+					required: true,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'old_name',
+					title: 'Old package',
+					description: 'Existing dependency to remove.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'name',
+					title: 'New package',
+					description: 'Replacement dependency to add.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'version',
+					title: 'Version',
+					description: 'Optional exact version.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'constraint',
+					title: 'Constraint',
+					description: 'Optional constraint/specifier.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 128,
+					},
+				},
+				{
+					name: 'ecosystem',
+					title: 'Ecosystem',
+					description: 'Restrict to one ecosystem when the workspace has several.',
+					kind: 'enum',
+					enum_values: ['rust', 'python', 'javascript'],
+					required: false,
+				},
+				{
+					name: 'manifest',
+					title: 'Manifest',
+					description: 'Restrict to one manifest path inside the workspace.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'dev',
+					title: 'Dev dependency',
+					description: 'Add replacement to dev dependencies.',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'packages.system_known',
+			group: 'packages',
+			title: 'Known system dependencies',
+			description: 'List the deterministic mapping table of dependency names to apt/yum/brew/apk packages.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/packages/system/known',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/packages/system/known',
+			},
+			fields: [],
+		},
+		{
+			id: 'packages.system_detect',
+			group: 'packages',
+			title: 'Detect system dependencies',
+			description:
+				'Detect mapped system dependencies from workspace manifests, imports, includes and markers with evidence.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/packages/system/detect',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/packages/system/detect',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id returned by workspace create/list; tenant-scoped.',
+					kind: 'string',
+					required: true,
+				},
+				{
+					name: 'revision',
+					title: 'Revision pin',
+					description: 'Optional workspace revision pin; refused with revision_conflict when moved.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'packages.system_dockerfile',
+			group: 'packages',
+			title: 'System deps Dockerfile snippet',
+			description:
+				'Generate deterministic Dockerfile apt-get lines from explicit packages or workspace detection; nothing is executed.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/packages/system/dockerfile',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/packages/system/dockerfile',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id for detection; required when dependencies is omitted.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision pin',
+					description: 'Optional workspace revision pin; refused with revision_conflict when moved.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'dependencies',
+					title: 'Apt packages',
+					description: 'Explicit apt package names; when present, workspace detection is skipped.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'packages.system_ci',
+			group: 'packages',
+			title: 'System deps CI setup',
+			description:
+				'Generate deterministic CI setup script and GitHub Actions step from explicit packages or workspace detection; nothing is executed.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/packages/system/ci',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/packages/system/ci',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id for detection; required when dependencies is omitted.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision pin',
+					description: 'Optional workspace revision pin; refused with revision_conflict when moved.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'dependencies',
+					title: 'Apt packages',
+					description: 'Explicit apt package names; when present, workspace detection is skipped.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'packages.system_script',
+			group: 'packages',
+			title: 'System deps install script',
+			description:
+				'Generate a deterministic shell install script for explicit packages or workspace detection with a chosen package manager; nothing is executed.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/packages/system/script',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/packages/system/script',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id for detection; required when packages is omitted.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision pin',
+					description: 'Optional workspace revision pin; refused with revision_conflict when moved.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'packages',
+					title: 'Packages',
+					description:
+						'Explicit package names for the target manager; when present, workspace detection is skipped.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'manager',
+					title: 'Manager',
+					description: 'Target package manager; defaults to apt-get.',
+					kind: 'enum',
+					enum_values: ['apt-get', 'apk', 'dnf', 'yum', 'brew', 'pacman', 'zypper'],
+					required: false,
+				},
+				{
+					name: 'format',
+					title: 'Format',
+					description: 'Script format; only shell is supported.',
+					kind: 'enum',
+					enum_values: ['shell'],
+					required: false,
+					default: 'shell',
+				},
+			],
+		},
+		{
+			id: 'evidence.insights',
+			group: 'annotations',
+			title: 'Evidence insights bundle',
+			description:
+				'Assemble a bounded, versioned (coding.evidence/1) deterministic evidence bundle for architecture, security, performance, maintainability, quality or testing. Contains no generated prose, model verdict or generated fix; missing signals are reported honestly.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/evidence/insights',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/evidence/insights',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'insight_type',
+					title: 'Insight type',
+					description: 'Insight type mapped to deterministic service data.',
+					kind: 'enum',
+					enum_values: ['architecture', 'security', 'performance', 'maintainability', 'quality', 'testing'],
+					required: true,
+				},
+				{
+					name: 'revision',
+					title: 'Revision',
+					description: 'Optional workspace revision pin; omitted reads the current revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 2147483647,
+					},
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Optional relative directory prefix limiting the evidence scope.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Relative glob patterns to include.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Relative glob patterns to exclude.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Optional lowercase language filter.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 64,
+						max_items: 32,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'max_items',
+					title: 'Max items',
+					description: 'Maximum findings/items returned (default 50).',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'evidence.bug_hunt',
+			group: 'annotations',
+			title: 'Bug-hunt evidence bundle',
+			description:
+				"Read a hunt job's findings (or run deterministic hunt detectors over the pinned workspace revision), with bounded source slices and workspace commit-log evidence. No generated fix or patch is produced.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/evidence/bug_hunt',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/evidence/bug_hunt',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'job_id',
+					title: 'Job id',
+					description: 'Optional job UUID (hunt job for bug_hunt; test/check job for test_failure).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision',
+					description: 'Optional workspace revision pin; omitted reads the current revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 2147483647,
+					},
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Optional relative directory prefix limiting the evidence scope.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Relative glob patterns to include.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Relative glob patterns to exclude.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Optional lowercase language filter.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 64,
+						max_items: 32,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'max_items',
+					title: 'Max items',
+					description: 'Maximum findings/items returned (default 50).',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'evidence.test_failure',
+			group: 'annotations',
+			title: 'Test-failure evidence bundle',
+			description:
+				'Assemble parsed failures, run history, workspace base diff, flaky statistics and graph impact candidates for a test failure; input only, no generated fix.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/evidence/test_failure',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/evidence/test_failure',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'job_id',
+					title: 'Job id',
+					description: 'Optional job UUID (hunt job for bug_hunt; test/check job for test_failure).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision',
+					description: 'Optional workspace revision pin; omitted reads the current revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 2147483647,
+					},
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Optional relative directory prefix limiting the evidence scope.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Relative glob patterns to include.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Relative glob patterns to exclude.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Optional lowercase language filter.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 64,
+						max_items: 32,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'max_items',
+					title: 'Max items',
+					description: 'Maximum findings/items returned (default 50).',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'evidence.architecture_classification',
+			group: 'annotations',
+			title: 'Architecture classification evidence',
+			description:
+				'Return structural architecture facts plus the closed ArchiMate 3.2 layer/type schema and recorded proposals. Classification proposals are recorded via the annotation routes, never generated.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/evidence/architecture_classification',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/evidence/architecture_classification',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision',
+					description: 'Optional workspace revision pin; omitted reads the current revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 2147483647,
+					},
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Optional relative directory prefix limiting the evidence scope.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Relative glob patterns to include.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Relative glob patterns to exclude.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Optional lowercase language filter.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 64,
+						max_items: 32,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'max_items',
+					title: 'Max items',
+					description: 'Maximum findings/items returned (default 50).',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'evidence.similarity',
+			group: 'annotations',
+			title: 'Structural similarity evidence',
+			description:
+				'Return structural duplication facts (exact, normalized and near clone clusters) from the deterministic duplication engine; semantic clustering is left to the caller.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/evidence/similarity',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/evidence/similarity',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision',
+					description: 'Optional workspace revision pin; omitted reads the current revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 2147483647,
+					},
+				},
+				{
+					name: 'path_prefix',
+					title: 'Path prefix',
+					description: 'Optional relative directory prefix limiting the evidence scope.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Relative glob patterns to include.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Relative glob patterns to exclude.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 512,
+						max_items: 100,
+					},
+					item_kind: 'path',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Optional lowercase language filter.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 64,
+						max_items: 32,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'max_items',
+					title: 'Max items',
+					description: 'Maximum findings/items returned (default 50).',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'annotations.create',
+			group: 'annotations',
+			title: 'Create annotation',
+			description:
+				'Record an append-only annotation attached to a workspace revision or a job. Proposal content must conform to the allowed ArchiMate element and relationship types; no model call is made.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/annotations/create',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/annotations/create',
+			},
+			fields: [
+				{
+					name: 'target_kind',
+					title: 'Target kind',
+					description: 'Target kind: workspace_revision or job.',
+					kind: 'enum',
+					enum_values: ['workspace_revision', 'job'],
+					required: true,
+				},
+				{
+					name: 'kind',
+					title: 'Kind',
+					description: 'Annotation kind: note, review, proposal or evidence.',
+					kind: 'enum',
+					enum_values: ['note', 'review', 'proposal', 'evidence'],
+					required: true,
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Workspace UUID (required for workspace_revision; optional for job).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision',
+					description: 'Optional workspace revision pin; omitted reads the current revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 2147483647,
+					},
+				},
+				{
+					name: 'job_id',
+					title: 'Job id',
+					description: 'Job UUID (required for job; forbidden for workspace_revision).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'title',
+					title: 'Title',
+					description: 'Annotation title (1..=200 bytes).',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'body',
+					title: 'Body',
+					description: 'Optional annotation body (at most 20,000 bytes).',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 20000,
+					},
+				},
+				{
+					name: 'content',
+					title: 'Content',
+					description:
+						'Optional JSON object content (at most 64 KiB). Proposals must conform to the allowed ArchiMate element and relationship types.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 65536,
+					},
+				},
+				{
+					name: 'author',
+					title: 'Author',
+					description: 'Author label (1..=200 bytes).',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'source',
+					title: 'Source',
+					description: 'Source label (default api, at most 100 bytes).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'annotations.list',
+			group: 'annotations',
+			title: 'List annotations',
+			description: 'List annotations filtered by workspace, revision, job and kind, newest first.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/annotations/list',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/annotations/list',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Filter by workspace UUID.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision',
+					description: 'Optional workspace revision pin; omitted reads the current revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 2147483647,
+					},
+				},
+				{
+					name: 'job_id',
+					title: 'Job id',
+					description: 'Filter by job UUID.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'kind',
+					title: 'Kind',
+					description: 'Optional annotation kind filter.',
+					kind: 'enum',
+					enum_values: ['note', 'review', 'proposal', 'evidence'],
+					required: false,
+				},
+				{
+					name: 'include_superseded',
+					title: 'Include superseded',
+					description: 'Include superseded annotations (default false).',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'include_deleted',
+					title: 'Include deleted',
+					description: 'Include soft-deleted annotations (default false).',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Maximum rows returned (default 50).',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'annotations.get',
+			group: 'annotations',
+			title: 'Get annotation',
+			description: 'Read one non-deleted annotation by id.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/annotations/get',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/annotations/get',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Annotation id',
+					description: 'Annotation UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'annotations.delete',
+			group: 'annotations',
+			title: 'Delete annotation',
+			description:
+				'Soft-delete an active annotation; a superseded annotation is refused with 409 rather than overwritten.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/annotations/delete',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/annotations/delete',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Annotation id',
+					description: 'Annotation UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'annotations.supersede',
+			group: 'annotations',
+			title: 'Supersede annotation',
+			description:
+				'Explicitly supersede an active annotation with a new annotation row; the old row is marked superseded and points to the replacement. Proposals must conform to the ArchiMate schema.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/annotations/supersede',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/annotations/supersede',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Annotation id',
+					description: 'Annotation UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'kind',
+					title: 'Kind',
+					description: 'Annotation kind: note, review, proposal or evidence.',
+					kind: 'enum',
+					enum_values: ['note', 'review', 'proposal', 'evidence'],
+					required: true,
+				},
+				{
+					name: 'title',
+					title: 'Title',
+					description: 'Annotation title (1..=200 bytes).',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'body',
+					title: 'Body',
+					description: 'Optional annotation body (at most 20,000 bytes).',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 20000,
+					},
+				},
+				{
+					name: 'content',
+					title: 'Content',
+					description:
+						'Optional JSON object content (at most 64 KiB). Proposals must conform to the allowed ArchiMate element and relationship types.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 65536,
+					},
+				},
+				{
+					name: 'author',
+					title: 'Author',
+					description: 'Author label (1..=200 bytes).',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 200,
+					},
+				},
+				{
+					name: 'source',
+					title: 'Source',
+					description: 'Source label (default api, at most 100 bytes).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'projects.create',
+			group: 'projects',
+			title: 'Create project',
+			description:
+				'Create an empty tenant-scoped project grouping. Repositories are attached separately with projects.add_repo.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/projects',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/projects',
+			},
+			fields: [
+				{
+					name: 'name',
+					title: 'Name',
+					description: 'Project or repository name, 1..=200 bytes after trimming.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'projects.list',
+			group: 'projects',
+			title: 'List projects',
+			description: "List the tenant's projects newest first, each with its attached repositories.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/projects/list',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/projects/list',
+			},
+			fields: [
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Maximum projects returned, 1..=200 (default 50).',
+					kind: 'integer',
+					required: false,
+					default: 50,
+					limits: {
+						min: 1,
+						max: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'projects.get',
+			group: 'projects',
+			title: 'Get project',
+			description: 'Read one project and its attached repositories.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/projects/get',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/projects/get',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Project id',
+					description: 'Tenant-owned project UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'projects.delete',
+			group: 'projects',
+			title: 'Delete project',
+			description: 'Delete a project grouping. Its workspaces and their files stay intact.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/projects/delete',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/projects/delete',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Project id',
+					description: 'Tenant-owned project UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'projects.add_repo',
+			group: 'projects',
+			title: 'Add repository to project',
+			description:
+				'Attach an existing tenant workspace to a project as a named repository. Duplicate workspaces or names answer 409.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/projects/add_repo',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/projects/add_repo',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Project id',
+					description: 'Tenant-owned project UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace UUID to attach to or detach from the project.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'name',
+					title: 'Name',
+					description: 'Project or repository name, 1..=200 bytes after trimming.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 200,
+					},
+				},
+			],
+		},
+		{
+			id: 'projects.remove_repo',
+			group: 'projects',
+			title: 'Remove repository from project',
+			description: 'Detach a workspace from a project. The workspace itself is untouched.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/projects/remove_repo',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/projects/remove_repo',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Project id',
+					description: 'Tenant-owned project UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace id',
+					description: 'Tenant-owned workspace UUID to attach to or detach from the project.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'projects.graph',
+			group: 'projects',
+			title: 'Project code graph',
+			description:
+				'Build the combined, repo-namespaced code graph for a project within an optional scope, with per-repository status and errors.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/projects/graph',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/projects/graph',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Project id',
+					description: 'Tenant-owned project UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'analyses',
+					title: 'Graph analyses',
+					description: 'Optional graph analyses: cycles, coupling, routes, dead_code or boundaries.',
+					kind: 'list',
+					enum_values: ['cycles', 'coupling', 'routes', 'dead_code', 'boundaries'],
+					required: false,
+					limits: {
+						max_items: 5,
+					},
+					item_kind: 'enum',
+				},
+			],
+		},
+		{
+			id: 'projects.stats',
+			group: 'projects',
+			title: 'Project statistics',
+			description:
+				'Combined file, language and graph statistics for a project and each repository within an optional scope.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/projects/stats',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/projects/stats',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Project id',
+					description: 'Tenant-owned project UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'projects.architecture',
+			group: 'projects',
+			title: 'Project architecture',
+			description: 'Per-repository architecture bundles for a project within an optional scope.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/projects/architecture',
+				},
+			},
+			requires_repo: false,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/projects/architecture',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Project id',
+					description: 'Tenant-owned project UUID.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'include',
+					title: 'Include globs',
+					description: 'Keep only paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'exclude',
+					title: 'Exclude globs',
+					description: 'Skip paths matching these globs.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'languages',
+					title: 'Languages',
+					description: 'Restrict analysis to these language names.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+			],
+		},
+		{
+			id: 'dev_env.resolve',
+			group: 'dev_env',
+			title: 'Resolve dev environment',
+			description:
+				'Resolve coding.dev_env_spec/1 for a workspace from the repository .coding/dev-env.json manifest, a caller-supplied definition, or ecosystem detection. Invalid, over-cap, unallowlisted or undefined input is refused before any builder Pod or dev container exists.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/resolve',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/resolve',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Tenant-owned workspace id to resolve the dev environment for.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'revision',
+					title: 'Revision pin',
+					description: 'Optional workspace revision to resolve at; omitted reads the current revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'image',
+					title: 'Image',
+					description:
+						'Allowlisted image reference pinned by digest (name@sha256:<64 hex>); with build, the allowlisted base image.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'build',
+					title: 'Build',
+					description: 'Optional Containerfile build as a JSON object {containerfile, context?, args?[]}.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 32768,
+					},
+				},
+				{
+					name: 'toolchains',
+					title: 'Toolchains',
+					description: 'Toolchain names declared for doctor/display.',
+					kind: 'list',
+					required: false,
+					limits: {
+						max_length: 64,
+						max_items: 16,
+					},
+					item_kind: 'string',
+				},
+				{
+					name: 'setup',
+					title: 'Setup commands',
+					description: 'Setup commands as a JSON array [{argv, cwd?, timeout?}]; at most 20 commands.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 32768,
+					},
+				},
+				{
+					name: 'services',
+					title: 'Services',
+					description:
+						'Loopback services as a JSON array [{name, argv, port?, ready_path?, env_names?, max_lifetime?}]; at most 8.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 32768,
+					},
+				},
+				{
+					name: 'gates',
+					title: 'Fast gates',
+					description:
+						'Repository-declared fast-gate recipes as a JSON object {fast: [{name, argv, cwd?, timeout?}]}; at most 16; advisory, never the CI verdict.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 32768,
+					},
+				},
+				{
+					name: 'env',
+					title: 'Environment',
+					description:
+						'Non-secret environment entries as a JSON array [{name, value}]; at most 32; secret-shaped names are refused.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 32768,
+					},
+				},
+				{
+					name: 'resources',
+					title: 'Resources',
+					description: 'Resource bounds as a JSON object {cpu, memory_mi, disk_gi} within deployment bounds.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 32768,
+					},
+				},
+				{
+					name: 'workdir',
+					title: 'Work directory',
+					description: 'Workspace-relative working directory; omitted or "." means the root.',
+					kind: 'path',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'ports',
+					title: 'Ports',
+					description: 'Exposed loopback ports (1024..=65535, never 8000); at most 8.',
+					kind: 'list',
+					required: false,
+					limits: {
+						min: 1024,
+						max: 65535,
+						max_items: 8,
+					},
+					item_kind: 'integer',
+				},
+				{
+					name: 'override',
+					title: 'Override manifest',
+					description:
+						'Replace a repository .coding/dev-env.json manifest with this caller definition; requires reason.',
+					kind: 'boolean',
+					required: false,
+				},
+				{
+					name: 'reason',
+					title: 'Override reason',
+					description: 'Why the caller definition replaces the repository manifest (at most 1000 bytes).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 1000,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.open',
+			group: 'dev_env',
+			title: 'Open dev container',
+			description:
+				"Create or reuse the workspace's persistent dev container from the resolved coding.dev_env_spec/1 at the current revision. One active container per workspace (24 h idle / 7 days maximum); resources above the deployment ceiling are refused 422 before any Pod exists.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/open',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/open',
+			},
+			fields: [
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Tenant-owned workspace id to open the dev container for.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse with revision_conflict when the workspace is not at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.status',
+			group: 'dev_env',
+			title: 'Dev container status',
+			description: 'Lifecycle state, image digest, Pod reference/phase and remaining idle/max lifetime.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/status',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/status',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.close',
+			group: 'dev_env',
+			title: 'Close dev container',
+			description:
+				'Delete the dev container Pod and verify its absence; a later open reconstructs from the workspace tree and reports lost in-memory state.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/close',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/close',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.reopen',
+			group: 'dev_env',
+			title: 'Reopen dev container',
+			description:
+				'Reconstruct the dev container from the current workspace tree and resolved spec, deleting any previous Pod and reporting lost in-memory state.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/reopen',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/reopen',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse with revision_conflict when the workspace is not at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.sync',
+			group: 'dev_env',
+			title: 'Sync dev container',
+			description:
+				"Return the checkout's changed/added/deleted files in the gzip+base64 transport and optionally apply them as one workspace revision with expected_revision. A moved workspace refuses 409; read-only roots are never returned or applied.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/sync',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/sync',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'expected_revision',
+					title: 'Expected revision',
+					description: 'Refuse with revision_conflict when the workspace is not at this revision.',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 0,
+						max: 9223372036854775807,
+					},
+				},
+				{
+					name: 'apply',
+					title: 'Apply',
+					description: 'Apply the changed files as one workspace revision (atomic; false returns them only).',
+					kind: 'boolean',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'dev_env.reap',
+			group: 'dev_env',
+			title: 'Reap dev containers',
+			description:
+				'Tear down dev containers past the 24 h idle or 7 days maximum bound and verify Pod absence; failed teardowns stay queued for retry.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/reap',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/reap',
+			},
+			fields: [
+				{
+					name: 'limit',
+					title: 'Limit',
+					description: 'Maximum containers this call processes (default 50, at most 100).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 100,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.exec',
+			group: 'dev_env',
+			title: 'Execute in dev container',
+			description:
+				'Run a shell command (/bin/bash -lc) or direct argv inside the workspace dev container with cwd, bounded non-secret env, timeout and optional built-in postgres/redis DSNs; returns coding.dev_exec/1 with exit code, signal, duration and bounded output tails.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/exec',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/exec',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'command',
+					title: 'Shell command',
+					description:
+						'Shell command run as /bin/bash -lc <command> inside the dev container; mutually exclusive with argv.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 65536,
+					},
+				},
+				{
+					name: 'argv',
+					title: 'Direct argv',
+					description:
+						'Direct argv run without a shell inside the dev container; mutually exclusive with command.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'cwd',
+					title: 'Working directory',
+					description: 'Relative directory inside the workspace; omitted means the spec workdir.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'env',
+					title: 'Env additions',
+					description:
+						'JSON object of bounded non-secret env additions ({KEY: value}); secret-shaped names are refused.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'services',
+					title: 'Built-in services',
+					description: 'JSON object {"postgres": bool, "redis": bool}; DSNs are exported to the child only.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout',
+					description: 'Timeout in seconds (default 120, at most 86400).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 86400,
+					},
+				},
+				{
+					name: 'exec_id',
+					title: 'Execution id',
+					description: 'Caller-chosen cancellation token ([A-Za-z0-9._-]{1,64}); generated when omitted.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.exec_cancel',
+			group: 'dev_env',
+			title: 'Cancel dev-container exec',
+			description:
+				'Cancel a running foreground exec by execution id: kills its process group without destroying the dev container.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/exec/cancel',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/exec/cancel',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'exec_id',
+					title: 'Execution id',
+					description: 'Execution id of the running command.',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.command_start',
+			group: 'dev_env',
+			title: 'Start background command',
+			description:
+				'Start a shell command or direct argv in the background inside the dev container; logs stay readable after exit and the process group is stopped by stop or container close.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/commands',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/commands',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'command',
+					title: 'Shell command',
+					description:
+						'Shell command run as /bin/bash -lc <command> inside the dev container; mutually exclusive with argv.',
+					kind: 'text',
+					required: false,
+					limits: {
+						max_length: 65536,
+					},
+				},
+				{
+					name: 'argv',
+					title: 'Direct argv',
+					description:
+						'Direct argv run without a shell inside the dev container; mutually exclusive with command.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'cwd',
+					title: 'Working directory',
+					description: 'Relative directory inside the workspace; omitted means the spec workdir.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'env',
+					title: 'Env additions',
+					description:
+						'JSON object of bounded non-secret env additions ({KEY: value}); secret-shaped names are refused.',
+					kind: 'text',
+					required: false,
+				},
+				{
+					name: 'services',
+					title: 'Built-in services',
+					description: 'JSON object {"postgres": bool, "redis": bool}; DSNs are exported to the child only.',
+					kind: 'text',
+					required: false,
+				},
+			],
+		},
+		{
+			id: 'dev_env.command_list',
+			group: 'dev_env',
+			title: 'List background commands',
+			description: 'List background commands started in the dev container with refreshed state.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/commands/list',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/commands/list',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.command_log',
+			group: 'dev_env',
+			title: 'Background command log tail',
+			description: "Read a bounded tail of one background command's combined log; readable after exit.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/commands/log',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/commands/log',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'command_id',
+					title: 'Command',
+					description: 'Background command id (cmd-1, ...).',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'tail_bytes',
+					title: 'Tail bytes',
+					description: 'Bounded log tail size in bytes (default 32768, at most 65536).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 65536,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.command_stop',
+			group: 'dev_env',
+			title: 'Stop background command',
+			description: "Stop one background command's process group and report whether the group ended.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/commands/stop',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/commands/stop',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'command_id',
+					title: 'Command',
+					description: 'Background command id (cmd-1, ...).',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.service_start',
+			group: 'dev_env',
+			title: 'Start dev-container services',
+			description:
+				"Start the resolved spec's loopback services (at most 8; ports 1024-65535, never 8000); a service bound beyond loopback is reported not_loopback and stopped.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/services',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/services',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'names',
+					title: 'Service names',
+					description: 'Service names to start; omitted starts every custom service declared in the spec.',
+					kind: 'list',
+					required: false,
+					item_kind: 'string',
+				},
+				{
+					name: 'ready_timeout_seconds',
+					title: 'Ready timeout',
+					description: 'Readiness timeout in seconds (default 30, at most 120).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 120,
+					},
+				},
+				{
+					name: 'max_lifetime_seconds',
+					title: 'Max lifetime',
+					description: 'Lifetime ceiling override in seconds (default from the spec, at most 14400).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 14400,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.service_list',
+			group: 'dev_env',
+			title: 'List dev-container services',
+			description:
+				'List services managed in the dev container, refreshing active runs and enforcing lifetimes.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/services/list',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/services/list',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.service_log',
+			group: 'dev_env',
+			title: 'Service log tail',
+			description: "Read a bounded tail of one service's combined log.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/services/log',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/services/log',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'name',
+					title: 'Service',
+					description: 'Service name (built-in or spec label).',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'tail_bytes',
+					title: 'Tail bytes',
+					description: 'Bounded log tail size in bytes (default 32768, at most 65536).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 65536,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.service_stop',
+			group: 'dev_env',
+			title: 'Stop dev-container service',
+			description: "Stop one service's process group and report whether the group ended.",
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/services/stop',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: true,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/services/stop',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'name',
+					title: 'Service',
+					description: 'Service name (built-in or spec label).',
+					kind: 'string',
+					required: true,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.service_probe',
+			group: 'dev_env',
+			title: 'Probe dev-container service',
+			description: 'HTTP GET a loopback port inside the dev container and return the bounded body.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/services/probe',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/services/probe',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'name',
+					title: 'Service',
+					description: 'Service name (built-in or spec label).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'port',
+					title: 'Port',
+					description: 'Explicit loopback port (1024..=65535, never 8000).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1024,
+						max: 65535,
+					},
+				},
+				{
+					name: 'path',
+					title: 'Path',
+					description: 'HTTP path to request (default /).',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 512,
+					},
+				},
+				{
+					name: 'timeout_seconds',
+					title: 'Timeout',
+					description: 'Probe timeout in seconds (default 10, at most 60).',
+					kind: 'integer',
+					required: false,
+					limits: {
+						min: 1,
+						max: 60,
+					},
+				},
+			],
+		},
+		{
+			id: 'dev_env.gates',
+			group: 'dev_env',
+			title: 'Run fast gates',
+			description:
+				'Run one or all repository-declared gates.fast[] recipes inside the workspace dev container and return an advisory coding.gate_run/1 document (fast: true). These are feedback, never the GitHub CI verdict; read CI facts through github.gateway.* and job.ci_wait.',
+			target: 'workspace',
+			binding: {
+				surface: 'route',
+				operation: {
+					method: 'POST',
+					path: '/api/dev-envs/gates',
+				},
+			},
+			requires_repo: true,
+			requires_source: false,
+			destructive: false,
+			endpoint: {
+				method: 'POST',
+				path: '/api/dev-envs/gates',
+			},
+			fields: [
+				{
+					name: 'id',
+					title: 'Dev environment',
+					description: 'Dev-environment record id from dev-env resolve or open; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'workspace_id',
+					title: 'Workspace',
+					description: 'Workspace id, as an alternative to the dev-environment id; tenant-scoped.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+				{
+					name: 'name',
+					title: 'Gate name',
+					description: 'Run only the recipe with this name; omitted runs every declared fast gate.',
+					kind: 'string',
+					required: false,
+					limits: {
+						max_length: 64,
+					},
+				},
+			],
+		},
 	],
 };
