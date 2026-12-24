@@ -933,6 +933,8 @@ async fn tenant_key_reference_is_confined_to_the_tenant_key_directory() {
         "file:../tenant-a/private-key.pem".to_owned(),
         "env:CODING_GITHUB_APP_PRIVATE_KEY_PATH".to_owned(),
         "env:CODING_TENANT_GITHUB_KEY_TENANT_DA".to_owned(),
+        // Tenant A's real derived variable name: a foreign env name, not an unset one.
+        "env:CODING_TENANT_GITHUB_KEY_74656E616E742D61".to_owned(),
         "missing.pem".to_owned(),
     ];
     #[cfg(unix)]
@@ -955,6 +957,13 @@ async fn tenant_key_reference_is_confined_to_the_tenant_key_directory() {
             body["error"]["code"], "github_app_config_invalid",
             "{reference:?}: {body}"
         );
+        if reference.starts_with("env:") {
+            let message = body["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains("is not permitted"),
+                "{reference:?} must be refused as foreign, not as unset: {body}"
+            );
+        }
     }
     let missing = post_json(&state, Some(TENANT_B), "/api/github/config/get", json!({})).await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
