@@ -19,6 +19,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `CODING_RUNNER_CARGO_JOBS` (worker env, 1..=8, unset = 1): forwards a cargo compile-job count
+  to the runner Pod, which sets `CARGO_BUILD_JOBS` from it (default stays 1; no behaviour
+  change unless the worker sets it). Enables the `coding-kata-large` experiment to raise
+  compile parallelism above one without changing the runner image contract.
 - Remote Streamable HTTP MCP endpoint: `coding serve` mounts `POST /mcp`, exposed as
   `https://api.nonagentic.ai/coding/mcp`, behind `CODING_MCP_HTTP` (default off; off answers 404
   on every method). It speaks JSON-RPC 2.0 over `application/json` with protocol `2026-07-28` and

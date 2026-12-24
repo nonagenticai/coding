@@ -125,6 +125,26 @@ pub const RUNTIME_CLASS_LARGE_ENV: &str = "CODING_KATA_RUNTIME_CLASS_LARGE";
 pub const PULL_SECRET_ENV: &str = "CODING_RUNS_PULL_SECRET";
 /// The estate's standard pull-secret name, present in every service namespace.
 pub const DEFAULT_PULL_SECRET: &str = "registry-pull-secret";
+/// `CODING_RUNNER_CARGO_JOBS`: how many cargo compile jobs (`CARGO_BUILD_JOBS`) one job's runner
+/// may run at once, 1..=8. Unset leaves the runner's own default (1). The worker forwards it to
+/// the Pod as an env var and the runner reads it in `runner::exec::run_child`; raise it only with
+/// the compile tier's memory in mind — two rustc jobs share one 10 GiB VM, and `agent-api`
+/// codegen alone already peaks at ~6.1 GiB.
+pub const CARGO_JOBS_ENV: &str = "CODING_RUNNER_CARGO_JOBS";
+/// The compile-job count when `CODING_RUNNER_CARGO_JOBS` is unset (one job at a time).
+pub const DEFAULT_CARGO_JOBS: u8 = 1;
+/// The largest `CODING_RUNNER_CARGO_JOBS` accepted — the guest reports 8 CPUs whatever the
+/// CPU limit, so a larger value only buys more memory pressure.
+pub const MAX_CARGO_JOBS: u8 = 8;
+
+/// Parse `CODING_RUNNER_CARGO_JOBS`: an integer in 1..=`MAX_CARGO_JOBS`, else `None`.
+#[must_use]
+pub fn cargo_jobs_from_env(raw: &str) -> Option<u8> {
+    raw.trim()
+        .parse::<u8>()
+        .ok()
+        .filter(|jobs| (1..=MAX_CARGO_JOBS).contains(jobs))
+}
 
 /// `CODING_SCCACHE_BUCKET` (optional): the `MinIO` bucket for the compilation cache. Unset or empty
 /// disables the cache entirely, and a job then runs exactly as it did before caching existed.
@@ -485,6 +505,9 @@ pub struct SandboxConfig {
     pub pull_secret: Option<String>,
     /// The compilation cache, when `CODING_SCCACHE_BUCKET` names one.
     pub cache: Option<CacheConfig>,
+    /// Cargo compile jobs per job (`CODING_RUNNER_CARGO_JOBS`, 1..=8); `None` leaves the
+    /// runner's default of one.
+    pub cargo_jobs: Option<u8>,
 }
 
 impl SandboxConfig {
@@ -667,6 +690,15 @@ impl SandboxConfig {
             }
             None => None,
         };
+        let cargo_jobs = match get(CARGO_JOBS_ENV) {
+            None => None,
+            Some(raw) => Some(
+                cargo_jobs_from_env(&raw).ok_or_else(|| SandboxError::Invalid {
+                    name: CARGO_JOBS_ENV,
+                    reason: format!("{raw:?} is not an integer between 1 and {MAX_CARGO_JOBS}"),
+                })?,
+            ),
+        };
 
         Ok(Self {
             namespace,
@@ -700,6 +732,7 @@ impl SandboxConfig {
             ca_pem,
             pull_secret,
             cache,
+            cargo_jobs,
         })
     }
 }
@@ -1046,6 +1079,9 @@ impl Sandbox {
         // and the cache variables are appended after it rather than around it.
         let mut env = vec![json!({ "name": "CODING_JOB_SPEC", "value": spec_text })];
         env.extend(self.cache_env(spec_json));
+        if let Some(jobs) = self.config.cargo_jobs {
+            env.push(json!({ "name": CARGO_JOBS_ENV, "value": jobs.to_string() }));
+        }
 
         Ok(json!({
             "apiVersion": "v1",
@@ -1895,6 +1931,55 @@ mod tests {
             (API_URL_ENV, "http://127.0.0.1:1"),
             (TOKEN_ENV, "test-token"),
         ]
+    }
+
+    #[test]
+    fn cargo_jobs_is_forwarded_to_the_pod_only_when_configured() {
+        let spec = serde_json::json!({"input": {"profile": "rust"}});
+        let sandbox = Sandbox::new(config_with(&base_pairs())).expect("client");
+        let manifest = sandbox
+            .pod_manifest("job-1", "tenant", JobKind::Check, &spec)
+            .expect("manifest");
+        let env = manifest["spec"]["containers"][0]["env"]
+            .as_array()
+            .expect("env array");
+        assert!(env.iter().all(|entry| entry["name"] != CARGO_JOBS_ENV));
+
+        let mut pairs = base_pairs();
+        pairs.push((CARGO_JOBS_ENV, "2"));
+        let configured = Sandbox::new(config_with(&pairs)).expect("client");
+        let manifest = configured
+            .pod_manifest("job-2", "tenant", JobKind::Check, &spec)
+            .expect("manifest");
+        let env = manifest["spec"]["containers"][0]["env"]
+            .as_array()
+            .expect("env array");
+        let entry = env
+            .iter()
+            .find(|entry| entry["name"] == CARGO_JOBS_ENV)
+            .expect("cargo jobs env");
+        assert_eq!(entry["value"], "2");
+
+        assert_eq!(cargo_jobs_from_env("1"), Some(1));
+        assert_eq!(cargo_jobs_from_env(" 4 "), Some(4));
+        assert_eq!(cargo_jobs_from_env("0"), None);
+        assert_eq!(cargo_jobs_from_env("9"), None);
+        assert_eq!(cargo_jobs_from_env("two"), None);
+
+        let invalid = SandboxConfig::from_lookup(
+            |key| {
+                base_pairs()
+                    .into_iter()
+                    .chain([(CARGO_JOBS_ENV, "9")])
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| value.to_owned())
+            },
+            |_| None,
+        );
+        match invalid {
+            Err(SandboxError::Invalid { name, .. }) => assert_eq!(name, CARGO_JOBS_ENV),
+            other => panic!("an out-of-range count must be refused, got {other:?}"),
+        }
     }
 
     #[test]
