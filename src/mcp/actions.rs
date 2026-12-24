@@ -9,6 +9,7 @@
 use serde_json::{Map, Value, json};
 
 use super::error::AdapterError;
+use super::filter::ToolFilter;
 use super::tools::Context;
 use crate::action_catalog::{self, ActionEntry, FieldDescriptor, FieldKind};
 
@@ -28,12 +29,13 @@ pub(crate) fn tool_name(id: &str) -> String {
     format!("{TOOL_PREFIX}{}", id.replace('.', "_"))
 }
 
-/// Tool definitions for every catalog entry.
+/// Tool definitions for the catalog entries `filter` exposes.
 #[must_use]
-pub(crate) fn definitions() -> Vec<Value> {
+pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
     action_catalog::catalog()
         .actions
         .iter()
+        .filter(|entry| filter.includes_group(entry.group))
         .map(tool_definition)
         .collect()
 }
@@ -407,7 +409,7 @@ mod tests {
     #[test]
     fn every_catalog_action_has_one_generated_tool_with_typed_schema() {
         let catalog = action_catalog::catalog();
-        let tools = definitions();
+        let tools = definitions(&ToolFilter::all());
         assert_eq!(tools.len(), catalog.actions.len());
         for entry in &catalog.actions {
             let name = tool_name(&entry.id);

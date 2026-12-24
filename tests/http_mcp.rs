@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 
+use coding::mcp::filter::ToolFilter;
 use coding::mcp::http::McpHttpConfig;
 use coding::{AppState, app, db, openapi};
 
@@ -135,6 +136,7 @@ async fn spawn_replica_with(
         Duration::from_millis(10),
         tasks_enabled,
         600_000,
+        ToolFilter::all(),
     );
     let state = state_with(pool, Some(Arc::new(config)));
     tokio::spawn(async move {
