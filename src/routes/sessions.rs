@@ -375,9 +375,7 @@ pub struct ReapSessionsResponse {
     pub sessions: Vec<ReapItem>,
 }
 
-/// Open a session. Returns `201` immediately with the row in `opening` state; a background task
-/// starts the Pod, materialises the pinned workspace revision and marks it `open` (or `failed`).
-/// Poll `POST /api/sessions/status` until it reads `open` or `failed`.
+/// Open a session: `201` with the row `opening`; poll status until `open` or `failed`.
 ///
 /// # Errors
 ///
