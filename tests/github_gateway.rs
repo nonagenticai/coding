@@ -23,8 +23,7 @@ use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 use tracing::Subscriber;
 use tracing::field::{Field, Visit};
-use tracing_subscriber::layer::{Context, Layer};
-use tracing_subscriber::prelude::SubscriberExt as _;
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
 use coding::error::AppError;
 use coding::github_app::GitHubApp;
@@ -554,12 +553,8 @@ fn handle(method: &str, path: &str, body: &Value, state: &mut FakeState) -> Resp
         return json_reply(200, json!({"number": 12, "state": next_state}));
     }
     if method == "GET" && path == format!("/repos/{REPO}/check-runs/42/annotations") {
-        let annotations = state
-            .annotations
-            .get(&42)
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        return json_reply(200, annotations);
+        let annotations = state.annotations.get(&42).cloned().unwrap_or_default();
+        return json_reply(200, Value::Array(annotations));
     }
     if method == "GET" && path == format!("/repos/{REPO}/commits/abc123/check-runs") {
         return json_reply(
