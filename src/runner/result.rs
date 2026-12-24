@@ -1680,6 +1680,160 @@ pub struct DesignReport {
     pub checks: Vec<FamilyCheck>,
 }
 
+// ── tests family ────────────────────────────────────────────────────────────────────────────
+
+/// The tests family's stable engine identity.
+pub const TESTS_ENGINE_NAME: &str = "coding-tests";
+/// The tests family's engine implementation version.
+pub const TESTS_ENGINE_VERSION: &str = "1.0.0";
+/// The tests family's report contract version.
+pub const TESTS_CONTRACT: &str = "coding.tests/1";
+
+/// Identity of the tests engine that produced a report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestsEngine {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub contract: &'static str,
+}
+
+impl Default for TestsEngine {
+    fn default() -> Self {
+        Self {
+            name: TESTS_ENGINE_NAME,
+            version: TESTS_ENGINE_VERSION,
+            contract: TESTS_CONTRACT,
+        }
+    }
+}
+
+/// One threshold metric evaluated by the coverage gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestsGateMetric {
+    /// `lines`, `functions` or `branches`.
+    pub metric: String,
+    /// Observed coverage in basis points, when the metric is present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_bp: Option<u32>,
+    /// Configured threshold in basis points.
+    pub threshold_bp: u32,
+    /// Whether the observed value met the threshold (`None` when indeterminate).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passed: Option<bool>,
+    /// `pass`, `fail` or `indeterminate`.
+    pub verdict: String,
+}
+
+/// The tri-state coverage gate. Advisory by default; a failing verdict fails the family check
+/// only when `enforced` is true.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestsGate {
+    pub enforced: bool,
+    /// `pass`, `fail` or `indeterminate`.
+    pub verdict: String,
+    /// Why the gate is indeterminate; never empty for `indeterminate`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<TestsGateMetric>,
+}
+
+/// Patch-coverage result over the shared `changed.changed_lines` ranges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestsPatchCoverage {
+    /// `computed`, `indeterminate` or `not_computed`.
+    pub status: String,
+    /// Why patch coverage is indeterminate or not computed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub covered_lines: u64,
+    pub total_lines: u64,
+    /// Uncovered changed-line findings emitted.
+    pub findings: u64,
+}
+
+impl TestsPatchCoverage {
+    pub(crate) fn not_computed(reason: impl Into<String>) -> Self {
+        Self {
+            status: "not_computed".to_owned(),
+            reason: Some(reason.into()),
+            covered_lines: 0,
+            total_lines: 0,
+            findings: 0,
+        }
+    }
+
+    pub(crate) fn indeterminate(reason: impl Into<String>) -> Self {
+        Self {
+            status: "indeterminate".to_owned(),
+            reason: Some(reason.into()),
+            covered_lines: 0,
+            total_lines: 0,
+            findings: 0,
+        }
+    }
+}
+
+/// Coverage delta against the caller-supplied base report (`None` when not computed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestsCoverageDelta {
+    /// `computed` or `not_computed`.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines_delta_bp: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub functions_delta_bp: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branches_delta_bp: Option<i64>,
+}
+
+impl TestsCoverageDelta {
+    pub(crate) fn not_computed(reason: impl Into<String>) -> Self {
+        Self {
+            status: "not_computed".to_owned(),
+            reason: Some(reason.into()),
+            lines_delta_bp: None,
+            functions_delta_bp: None,
+            branches_delta_bp: None,
+        }
+    }
+}
+
+/// The tests family's metrics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TestsMetrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage_lines_bp: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage_functions_bp: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage_branches_bp: Option<u32>,
+    pub files_analyzed: u64,
+    pub skipped_tests: u64,
+    pub assertion_free_tests: u64,
+    pub flaky_tests: u64,
+    pub patch_covered_lines: u64,
+    pub patch_total_lines: u64,
+}
+
+/// The `tests` family's report (`coding.tests/1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestsReport {
+    pub engine: TestsEngine,
+    pub metrics: TestsMetrics,
+    pub findings: Vec<FamilyFinding>,
+    pub findings_total: usize,
+    pub findings_truncated: bool,
+    pub coverage: FamilyCoverage,
+    pub checks: Vec<FamilyCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<TestsGate>,
+    pub patch_coverage: TestsPatchCoverage,
+    pub coverage_delta: TestsCoverageDelta,
+}
+
 /// One static-analysis family's report inside an `analyze` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FamilyReport {
@@ -1707,6 +1861,9 @@ pub struct FamilyReport {
     /// The `design` family's typed report (`coding.design/1`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub design: Option<DesignReport>,
+    /// The `tests` family's typed report (`coding.tests/1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests: Option<TestsReport>,
     /// Whether the request's analyze scope was applied: `Some(true)` for file-walking families
     /// with a scope, `Some(false)` for tool-driven families when a scope was requested, absent
     /// for legacy requests with no scope.
@@ -2857,6 +3014,7 @@ mod tests {
                 dependencies: None,
                 documentation: None,
                 design: None,
+                tests: None,
                 scope_applied: None,
                 scope_note: None,
                 duration_ms: 1,

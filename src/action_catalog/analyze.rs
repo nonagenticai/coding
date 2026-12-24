@@ -11,12 +11,13 @@ use crate::action_catalog::{
 use crate::closure_audit::{ClosureAuditSpec, ClosureSnapshot};
 use crate::domain::MAX_ANALYZE_SCOPE_GLOBS;
 use crate::domain::{
-    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, ChangedLineRange, ChangedSpec, DesignOptions,
-    DesignRule, DocumentationOptions, DuplicationBudget, DuplicationConfigMode,
-    DuplicationGranularity, DuplicationKind, DuplicationMode, DuplicationOptions,
-    DuplicationReportMode, JobKind, MAX_DESIGN_ENABLED_RULES, MAX_DESIGN_MAX_FAN_OUT,
-    MAX_DESIGN_MAX_FUNCTION_LENGTH, MAX_DESIGN_MAX_NESTING_DEPTH, MAX_DESIGN_MAX_PARAMETERS,
-    MAX_DOCUMENTATION_MAX_FILES,
+    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, ChangedLineRange, ChangedSpec, CoverageFormat,
+    CoverageInput, CoverageLineCounts, DesignOptions, DesignRule, DocumentationOptions,
+    DuplicationBudget, DuplicationConfigMode, DuplicationGranularity, DuplicationKind,
+    DuplicationMode, DuplicationOptions, DuplicationReportMode, JobKind, MAX_DESIGN_ENABLED_RULES,
+    MAX_DESIGN_MAX_FAN_OUT, MAX_DESIGN_MAX_FUNCTION_LENGTH, MAX_DESIGN_MAX_NESTING_DEPTH,
+    MAX_DESIGN_MAX_PARAMETERS, MAX_DOCUMENTATION_MAX_FILES, MAX_TESTS_FLAKY_TESTS, TestsOptions,
+    TestsThresholds,
 };
 use crate::hunt::HuntSpec;
 use crate::hunt::detectors;
@@ -432,6 +433,243 @@ fn build_design(values: &Map<String, Value>) -> Result<ActionRequest, ActionErro
     })
 }
 
+fn coverage_format_field(
+    value: Option<String>,
+    key: &str,
+) -> Result<Option<CoverageFormat>, ActionError> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let format = match raw.trim() {
+        "lcov" => CoverageFormat::Lcov,
+        "pytest_json" => CoverageFormat::PytestJson,
+        "llvm_cov_json" => CoverageFormat::LlvmCovJson,
+        "go_coverprofile" => CoverageFormat::GoCoverprofile,
+        "istanbul_json" => CoverageFormat::IstanbulJson,
+        "jacoco" => CoverageFormat::Jacoco,
+        "cobertura" => CoverageFormat::Cobertura,
+        "gcovr" => CoverageFormat::Gcovr,
+        other => {
+            return Err(ActionError::field(
+                key,
+                format!("unknown coverage format {other:?}"),
+            ));
+        }
+    };
+    Ok(Some(format))
+}
+
+fn coverage_lines_field(
+    raw: Option<String>,
+    key: &str,
+) -> Result<Option<CoverageLineCounts>, ActionError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let counts: CoverageLineCounts = serde_json::from_str(&raw)
+        .map_err(|error| ActionError::field(key, format!("invalid JSON: {error}")))?;
+    Ok(Some(counts))
+}
+
+fn tests_fields() -> Vec<FieldDescriptor> {
+    vec![
+        FieldDescriptor::choice(
+            "coverage_format",
+            "Coverage format",
+            "Format of coverage_report: lcov, pytest_json, llvm_cov_json, go_coverprofile,              istanbul_json, jacoco, cobertura or gcovr.",
+            &[
+                "lcov",
+                "pytest_json",
+                "llvm_cov_json",
+                "go_coverprofile",
+                "istanbul_json",
+                "jacoco",
+                "cobertura",
+                "gcovr",
+            ],
+        ),
+        FieldDescriptor::text(
+            "coverage_report",
+            "Coverage report",
+            "Coverage report text in the chosen format (at most 32 MiB).",
+        ),
+        FieldDescriptor::text(
+            "coverage_lines",
+            "Coverage lines JSON",
+            "Pre-summarised line counts as JSON {covered, total}.",
+        ),
+        FieldDescriptor::integer(
+            "coverage_pct",
+            "Coverage percent",
+            "Pre-summarised line coverage percentage (0..=100).",
+            0,
+            100,
+        ),
+        FieldDescriptor::integer(
+            "coverage_functions_bp",
+            "Function coverage bp",
+            "Pre-summarised function coverage in basis points (0..=10000).",
+            0,
+            10_000,
+        ),
+        FieldDescriptor::integer(
+            "coverage_branches_bp",
+            "Branch coverage bp",
+            "Pre-summarised branch coverage in basis points (0..=10000).",
+            0,
+            10_000,
+        ),
+        FieldDescriptor::integer(
+            "threshold_lines_bp",
+            "Line threshold bp",
+            "Minimum line coverage in basis points (0..=10000).",
+            0,
+            10_000,
+        ),
+        FieldDescriptor::integer(
+            "threshold_functions_bp",
+            "Function threshold bp",
+            "Minimum function coverage in basis points (0..=10000).",
+            0,
+            10_000,
+        ),
+        FieldDescriptor::integer(
+            "threshold_branches_bp",
+            "Branch threshold bp",
+            "Minimum branch coverage in basis points (0..=10000).",
+            0,
+            10_000,
+        ),
+        FieldDescriptor::boolean(
+            "enforced",
+            "Enforced",
+            "Whether a failing coverage gate fails the family check (default false, advisory).",
+        ),
+        FieldDescriptor::list(
+            "flaky_tests",
+            "Flaky tests",
+            "Caller-supplied flaky test names (at most 1000).",
+        )
+        .limits(FieldLimits {
+            max_items: Some(MAX_TESTS_FLAKY_TESTS),
+            ..FieldLimits::default()
+        }),
+        FieldDescriptor::choice(
+            "base_coverage_format",
+            "Base coverage format",
+            "Format of base_coverage_report (same choices as coverage_format).",
+            &[
+                "lcov",
+                "pytest_json",
+                "llvm_cov_json",
+                "go_coverprofile",
+                "istanbul_json",
+                "jacoco",
+                "cobertura",
+                "gcovr",
+            ],
+        ),
+        FieldDescriptor::text(
+            "base_coverage_report",
+            "Base coverage report",
+            "Optional base coverage report text for a read-time delta (at most 32 MiB).",
+        ),
+        FieldDescriptor::integer(
+            "base_coverage_pct",
+            "Base coverage percent",
+            "Optional pre-summarised base line coverage percentage (0..=100).",
+            0,
+            100,
+        ),
+        FieldDescriptor::string(
+            "changed_base_revision",
+            "Changed base revision",
+            "Workspace revision or git ref the change is relative to.",
+        ),
+        FieldDescriptor::text(
+            "changed_lines",
+            "Changed lines JSON",
+            "JSON array of {path, start_line, end_line} changed line ranges for patch coverage and              untested-change checks (at most 500 files).",
+        ),
+    ]
+}
+
+fn build_tests(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let has_coverage = [
+        "coverage_format",
+        "coverage_report",
+        "coverage_lines",
+        "coverage_pct",
+        "coverage_functions_bp",
+        "coverage_branches_bp",
+    ]
+    .iter()
+    .any(|key| values.contains_key(*key));
+    let coverage = if has_coverage {
+        Some(CoverageInput {
+            format: coverage_format_field(
+                build::string(values, "coverage_format"),
+                "coverage_format",
+            )?,
+            report: build::string(values, "coverage_report"),
+            coverage_lines: coverage_lines_field(
+                build::string(values, "coverage_lines"),
+                "coverage_lines",
+            )?,
+            coverage_pct: build::u32_field(values, "coverage_pct")?,
+            functions_bp: build::u32_field(values, "coverage_functions_bp")?,
+            branches_bp: build::u32_field(values, "coverage_branches_bp")?,
+        })
+    } else {
+        None
+    };
+    let has_base = [
+        "base_coverage_format",
+        "base_coverage_report",
+        "base_coverage_pct",
+    ]
+    .iter()
+    .any(|key| values.contains_key(*key));
+    let base_coverage = if has_base {
+        Some(CoverageInput {
+            format: coverage_format_field(
+                build::string(values, "base_coverage_format"),
+                "base_coverage_format",
+            )?,
+            report: build::string(values, "base_coverage_report"),
+            coverage_lines: None,
+            coverage_pct: build::u32_field(values, "base_coverage_pct")?,
+            functions_bp: None,
+            branches_bp: None,
+        })
+    } else {
+        None
+    };
+    let tests = TestsOptions {
+        coverage,
+        thresholds: TestsThresholds {
+            lines_bp: build::u32_field(values, "threshold_lines_bp")?,
+            functions_bp: build::u32_field(values, "threshold_functions_bp")?,
+            branches_bp: build::u32_field(values, "threshold_branches_bp")?,
+        },
+        enforced: build::boolean(values, "enforced").unwrap_or(false),
+        flaky_tests: build::string_list(values, "flaky_tests"),
+        base_coverage,
+    };
+    let changed = changed_from_values(values)?;
+    let scope = analyze_scope(values);
+    build::job_request(JobKind::Analyze, values, |input| {
+        input.analyze = Some(AnalyzeSpec {
+            families: vec![AnalyzeFamily::Tests],
+            scope: scope.clone(),
+            changed,
+            tests,
+            ..AnalyzeSpec::default()
+        });
+        Ok(())
+    })
+}
+
 fn build_structure(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
     build_family(AnalyzeFamily::Structure, values)
 }
@@ -475,6 +713,9 @@ fn entry(
     }
     if family == AnalyzeFamily::Design {
         fields.extend(design_fields());
+    }
+    if family == AnalyzeFamily::Tests {
+        fields.extend(tests_fields());
     }
     ActionEntry::new(
         format!("analyze.{}", family.as_str()),
@@ -1254,6 +1495,14 @@ pub fn entries() -> Vec<ActionEntry> {
              wildcard imports, typing hygiene, suppression inventory and recomputed graph facts \
              (cycles, dead code, architecture rules, fan-out).",
             build_design,
+        ),
+        entry(
+            AnalyzeFamily::Tests,
+            "Tests and coverage analysis",
+            "Tri-state coverage threshold gate, patch coverage on changed lines, coverage delta \
+             against a base report and test-quality rules (skipped, assertion-free, untested \
+             change, flaky).",
+            build_tests,
         ),
         ActionEntry::new(
             "job.hunt",

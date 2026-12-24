@@ -49,7 +49,8 @@ use crate::runner::result::{
     DuplicationTruncationReason, DuplicationUnitStats, DuplicationUnsupportedExtension,
     FamilyReport, FamilyStatus, Finding, Findings, FunctionComplexity, MAX_COMPLEXITY_TOP,
     MAX_DEPENDENCY_ITEMS, MAX_DUPLICATION_CLUSTERS, MAX_DUPLICATION_LOCATIONS, MAX_FINDING_ITEMS,
-    MAX_STRUCTURE_LANGUAGES, ReportArtifact, StructureSummary, duplication_artifact_complete,
+    MAX_STRUCTURE_LANGUAGES, ReportArtifact, StructureSummary, TestsReport,
+    duplication_artifact_complete,
 };
 use crate::runner::security::{self, ToolRun, Tools};
 use crate::symbols;
@@ -134,6 +135,7 @@ impl AnalyzeEcosystem {
             AnalyzeFamily::Hunts,
             AnalyzeFamily::Documentation,
             AnalyzeFamily::Design,
+            AnalyzeFamily::Tests,
         ];
         const C_FAMILIES: &[AnalyzeFamily] = &[
             AnalyzeFamily::Structure,
@@ -142,6 +144,7 @@ impl AnalyzeEcosystem {
             AnalyzeFamily::Hunts,
             AnalyzeFamily::Documentation,
             AnalyzeFamily::Design,
+            AnalyzeFamily::Tests,
         ];
         const JAVA_CSHARP_FAMILIES: &[AnalyzeFamily] = &[
             AnalyzeFamily::Structure,
@@ -152,6 +155,7 @@ impl AnalyzeEcosystem {
             AnalyzeFamily::Hunts,
             AnalyzeFamily::Documentation,
             AnalyzeFamily::Design,
+            AnalyzeFamily::Tests,
         ];
         const HUNTS_ONLY: &[AnalyzeFamily] = &[AnalyzeFamily::Hunts];
         const DUPLICATION_ONLY: &[AnalyzeFamily] = &[AnalyzeFamily::Duplication];
@@ -368,6 +372,7 @@ struct FamilyRun {
     dependencies: Option<DependencyInventory>,
     documentation: Option<DocumentationReport>,
     design: Option<DesignReport>,
+    tests: Option<TestsReport>,
     artifact: Option<ReportArtifact>,
     scope_applied: Option<bool>,
     scope_note: Option<String>,
@@ -385,6 +390,7 @@ impl FamilyRun {
             dependencies: None,
             documentation: None,
             design: None,
+            tests: None,
             artifact: None,
             scope_applied: None,
             scope_note: None,
@@ -402,6 +408,7 @@ impl FamilyRun {
             dependencies: None,
             documentation: None,
             design: None,
+            tests: None,
             artifact: None,
             scope_applied: None,
             scope_note: None,
@@ -468,30 +475,66 @@ pub async fn run(
             ))
         };
         let duration_ms = elapsed_ms(started);
-        let gate = if family == AnalyzeFamily::Duplication {
-            run.duplication
-                .as_ref()
-                .and_then(|report| report.gate.as_ref())
-        } else {
-            None
-        };
         // A gate verdict never fails the check when it is reported only (`enforced: false`):
         // the check passes with the advisory verdict recorded in its reason.
-        let enforced_gate_failure = gate
-            .filter(|gate| gate.enforced && gate.verdict == "fail")
-            .map(|gate| {
+        let (enforced_gate_failure, advisory_gate_note) =
+            if family == AnalyzeFamily::Duplication {
+                let gate = run
+                    .duplication
+                    .as_ref()
+                    .and_then(|report| report.gate.as_ref());
+                let failure = gate
+                    .filter(|gate| gate.enforced && gate.verdict == "fail")
+                    .map(|gate| {
+                        format!(
+                            "duplication gate failed: {} bp over {} bp threshold ({}; {} verdict)",
+                            gate.value_bp, gate.threshold_bp, gate.metric, gate.verdict
+                        )
+                    });
+                let note = gate.filter(|gate| !gate.enforced).map(|gate| {
                 format!(
-                    "duplication gate failed: {} bp over {} bp threshold ({}; {} verdict)",
-                    gate.value_bp, gate.threshold_bp, gate.metric, gate.verdict
+                    "duplication gate advisory verdict: {} (metric {}; {} bp vs {} bp threshold; \
+                     origin {}; not enforced)",
+                    gate.verdict, gate.metric, gate.value_bp, gate.threshold_bp,
+                    gate.threshold_origin
                 )
             });
-        let advisory_gate_note = gate.filter(|gate| !gate.enforced).map(|gate| {
-            format!(
-                "duplication gate advisory verdict: {} (metric {}; {} bp vs {} bp threshold; \
-                 origin {}; not enforced)",
-                gate.verdict, gate.metric, gate.value_bp, gate.threshold_bp, gate.threshold_origin
-            )
-        });
+                (failure, note)
+            } else if family == AnalyzeFamily::Tests {
+                let gate = run.tests.as_ref().and_then(|report| report.gate.as_ref());
+                let failure = gate
+                    .filter(|gate| gate.enforced && gate.verdict == "fail")
+                    .map(|gate| {
+                        let detail = gate
+                            .metrics
+                            .iter()
+                            .filter(|metric| metric.verdict == "fail")
+                            .map(|metric| {
+                                format!(
+                                    "{} {} bp below {} bp threshold",
+                                    metric.metric,
+                                    metric.value_bp.unwrap_or(0),
+                                    metric.threshold_bp
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if detail.is_empty() {
+                            "tests coverage gate failed".to_owned()
+                        } else {
+                            format!("tests coverage gate failed: {detail}")
+                        }
+                    });
+                let note = gate.filter(|gate| !gate.enforced).map(|gate| {
+                    format!(
+                        "tests coverage gate advisory verdict: {}; not enforced",
+                        gate.verdict
+                    )
+                });
+                (failure, note)
+            } else {
+                (None, None)
+            };
         let check_status = if enforced_gate_failure.is_some() {
             CheckStatus::Failed
         } else {
@@ -532,6 +575,7 @@ pub async fn run(
                 | AnalyzeFamily::Duplication
                 | AnalyzeFamily::Documentation
                 | AnalyzeFamily::Design
+                | AnalyzeFamily::Tests
         );
         let (scope_applied, scope_note) = if let Some(applied) = run.scope_applied {
             (Some(applied), run.scope_note)
@@ -571,6 +615,7 @@ pub async fn run(
             dependencies: run.dependencies,
             documentation: run.documentation,
             design: run.design,
+            tests: run.tests,
             scope_applied,
             scope_note,
             duration_ms,
@@ -595,6 +640,7 @@ fn check_name(family: AnalyzeFamily) -> &'static str {
         AnalyzeFamily::Quality => "analysis:quality",
         AnalyzeFamily::Documentation => "analysis:documentation",
         AnalyzeFamily::Design => "analysis:design",
+        AnalyzeFamily::Tests => "analysis:tests",
     }
 }
 
@@ -627,6 +673,7 @@ async fn run_family(
         }
         AnalyzeFamily::Documentation => run_documentation(dir, spec),
         AnalyzeFamily::Design => run_design(dir, spec),
+        AnalyzeFamily::Tests => run_tests(dir, spec),
     })
 }
 
@@ -685,6 +732,7 @@ fn run_documentation(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         dependencies: None,
         documentation: Some(report),
         design: None,
+        tests: None,
         artifact: None,
         scope_applied: if spec.scope.is_empty() {
             None
@@ -746,6 +794,88 @@ fn run_design(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         dependencies: None,
         documentation: None,
         design: Some(report),
+        tests: None,
+        artifact: None,
+        scope_applied: if spec.scope.is_empty() {
+            None
+        } else {
+            Some(true)
+        },
+        scope_note: None,
+    }
+}
+
+/// Run the `tests` family over `dir`. An absent/unparseable coverage input or an indeterminate
+/// patch-coverage check is reported as `FamilyStatus::Degraded`, never clean.
+fn run_tests(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
+    let report =
+        match crate::runner::tests::analyze(dir, &spec.scope, &spec.tests, spec.changed.as_ref()) {
+            Ok(report) => report,
+            Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
+        };
+    let degraded_reason = if !report.coverage.complete {
+        Some(format!(
+            "tests coverage incomplete: {} of {} eligible files were not analyzed",
+            report.coverage.partition.files_skipped.total(),
+            report.coverage.partition.files_eligible
+        ))
+    } else if let Some(gate) = report
+        .gate
+        .as_ref()
+        .filter(|gate| gate.verdict == "indeterminate")
+    {
+        Some(
+            gate.reason
+                .clone()
+                .unwrap_or_else(|| "tests coverage gate is indeterminate".to_owned()),
+        )
+    } else if report.patch_coverage.status == "indeterminate" {
+        Some(
+            report
+                .patch_coverage
+                .reason
+                .clone()
+                .unwrap_or_else(|| "patch coverage is indeterminate".to_owned()),
+        )
+    } else {
+        None
+    };
+    let degraded = degraded_reason.is_some();
+    let items: Vec<Finding> = report
+        .findings
+        .iter()
+        .map(|finding| Finding {
+            id: finding.rule.clone(),
+            title: finding.message.clone(),
+            severity: Some(finding.severity.clone()),
+            path: Some(finding.path.clone()),
+            line: Some(finding.start_line),
+            package: None,
+            version: None,
+            latest_version: None,
+            fixed_version: None,
+        })
+        .collect();
+    let findings = Findings {
+        count: report.findings_total,
+        truncated: report.findings_truncated || report.findings_total > items.len(),
+        items,
+    };
+    FamilyRun {
+        status: if degraded {
+            FamilyStatus::Degraded
+        } else {
+            FamilyStatus::Ran
+        },
+        reason: degraded_reason,
+        findings: Some(findings),
+        structure: None,
+        complexity: None,
+        duplication: None,
+        dependencies: None,
+        documentation: None,
+        design: None,
+        tests: Some(report),
         artifact: None,
         scope_applied: if spec.scope.is_empty() {
             None
@@ -1244,6 +1374,7 @@ fn run_structure(dir: &Path, scope: &AnalyzeScope) -> FamilyRun {
         dependencies: None,
         documentation: None,
         design: None,
+        tests: None,
         artifact: None,
         scope_applied: if scope.is_empty() { None } else { Some(true) },
         scope_note: None,
@@ -1318,6 +1449,7 @@ fn run_complexity(dir: &Path, scope: &AnalyzeScope) -> FamilyRun {
         dependencies: None,
         documentation: None,
         design: None,
+        tests: None,
         artifact: None,
         scope_applied: if scope.is_empty() { None } else { Some(true) },
         scope_note: None,
@@ -2222,6 +2354,7 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         dependencies: None,
         documentation: None,
         design: None,
+        tests: None,
         artifact,
         scope_applied: if scope_is_empty { None } else { Some(true) },
         scope_note: None,
@@ -2404,6 +2537,7 @@ fn run_dependency(dir: &Path, ecosystem: AnalyzeEcosystem) -> FamilyRun {
                 dependencies: Some(inventory),
                 documentation: None,
                 design: None,
+                tests: None,
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
@@ -3743,6 +3877,7 @@ async fn run_semgrep(
                 dependencies: None,
                 documentation: None,
                 design: None,
+                tests: None,
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
@@ -3801,6 +3936,7 @@ fn finish_findings_run(
                 dependencies: None,
                 documentation: None,
                 design: None,
+                tests: None,
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
@@ -3858,6 +3994,7 @@ fn finish_go_vet(outcome: ToolRun, dir: &Path) -> Result<FamilyRun, security::Ve
                 dependencies: None,
                 documentation: None,
                 design: None,
+                tests: None,
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
@@ -3953,6 +4090,7 @@ async fn run_google_java_format(
                 dependencies: None,
                 documentation: None,
                 design: None,
+                tests: None,
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
@@ -4043,6 +4181,7 @@ async fn run_dotnet_format(
                 dependencies: None,
                 documentation: None,
                 design: None,
+                tests: None,
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
@@ -4520,6 +4659,7 @@ mod tests {
                 AnalyzeFamily::Hunts,
                 AnalyzeFamily::Documentation,
                 AnalyzeFamily::Design,
+                AnalyzeFamily::Tests,
             ]
         );
         for ecosystem in [
@@ -4565,6 +4705,7 @@ mod tests {
             AnalyzeFamily::Hunts,
             AnalyzeFamily::Documentation,
             AnalyzeFamily::Design,
+            AnalyzeFamily::Tests,
         ];
         assert_eq!(AnalyzeEcosystem::Java.applicable(), java_families);
         assert_eq!(AnalyzeEcosystem::CSharp.applicable(), java_families);

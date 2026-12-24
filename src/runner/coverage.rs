@@ -18,7 +18,7 @@
 //! asked for coverage but could not get a report is ALWAYS an explicit `computed: false` with a
 //! reason — never a silently absent `result.coverage` and never an empty-looking pass.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
@@ -33,6 +33,152 @@ pub const MAX_COVERAGE_REPORT_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_COVERAGE_JSON_BYTES: usize = 32 * 1024 * 1024;
 /// The most files one normalized report lists; the rest are counted in `files_clipped`.
 pub const MAX_COVERAGE_FILES: usize = 500;
+/// The most covered plus missing line numbers one file's bounded line-hit map retains.
+pub const MAX_LINE_HITS_PER_FILE: usize = 10_000;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// How a coverage format yields per-line hit data for patch coverage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineHitCapability {
+    /// The format carries per-line hit data directly.
+    Available,
+    /// Line hits are derived from ranges or segments.
+    Derived,
+    /// The format carries no per-line data (totals/summary only).
+    #[default]
+    Unavailable,
+}
+
+impl LineHitCapability {
+    /// Stable wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Derived => "derived",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// A bounded per-file line-hit map: covered and missing executable lines, sorted and capped at
+/// [`MAX_LINE_HITS_PER_FILE`]. `truncated` is true when the cap clipped the map.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LineHitMap {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covered: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+impl LineHitMap {
+    /// Whether the map has no line entries at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.covered.is_empty() && self.missing.is_empty()
+    }
+
+    /// Whether `line` was executed at least once.
+    #[must_use]
+    pub fn is_covered(&self, line: u32) -> bool {
+        self.covered.binary_search(&line).is_ok()
+    }
+
+    /// Merge two maps, keeping the per-file cap and the truncation flag.
+    fn merge(&mut self, other: &Self) {
+        let covered_set: BTreeSet<u32> = self
+            .covered
+            .iter()
+            .copied()
+            .chain(other.covered.iter().copied())
+            .collect();
+        let missing_set: BTreeSet<u32> = self
+            .missing
+            .iter()
+            .copied()
+            .chain(other.missing.iter().copied())
+            .filter(|line| !covered_set.contains(line))
+            .collect();
+        let mut truncated = self.truncated || other.truncated;
+        let mut covered_lines = Vec::new();
+        let mut missing_lines = Vec::new();
+        for line in covered_set {
+            if covered_lines.len() + missing_lines.len() >= MAX_LINE_HITS_PER_FILE {
+                truncated = true;
+                break;
+            }
+            covered_lines.push(line);
+        }
+        for line in missing_set {
+            if covered_lines.len() + missing_lines.len() >= MAX_LINE_HITS_PER_FILE {
+                truncated = true;
+                break;
+            }
+            missing_lines.push(line);
+        }
+        self.covered = covered_lines;
+        self.missing = missing_lines;
+        self.truncated = truncated;
+    }
+}
+
+#[derive(Default)]
+struct LineHitBuilder {
+    covered: BTreeSet<u32>,
+    missing: BTreeSet<u32>,
+    truncated: bool,
+}
+
+impl LineHitBuilder {
+    fn record(&mut self, line: u32, hit: bool) {
+        if hit {
+            self.missing.remove(&line);
+            if self.covered.contains(&line) {
+                return;
+            }
+        } else if self.covered.contains(&line) || self.missing.contains(&line) {
+            return;
+        }
+        if self.covered.len() + self.missing.len() >= MAX_LINE_HITS_PER_FILE {
+            self.truncated = true;
+            return;
+        }
+        if hit {
+            self.covered.insert(line);
+        } else {
+            self.missing.insert(line);
+        }
+    }
+
+    fn is_used(&self) -> bool {
+        !self.covered.is_empty() || !self.missing.is_empty() || self.truncated
+    }
+
+    fn to_map(&self) -> LineHitMap {
+        LineHitMap {
+            covered: self.covered.iter().copied().collect(),
+            missing: self.missing.iter().copied().collect(),
+            truncated: self.truncated,
+        }
+    }
+}
+
+fn merge_line_hits(left: Option<LineHitMap>, right: Option<LineHitMap>) -> Option<LineHitMap> {
+    match (left, right) {
+        (Some(mut map), Some(other)) => {
+            map.merge(&other);
+            Some(map)
+        }
+        (Some(map), None) | (None, Some(map)) => Some(map),
+        (None, None) => None,
+    }
+}
 
 /// Reject coverage JSON text over [`MAX_COVERAGE_JSON_BYTES`] before any parser reads it.
 fn oversized_coverage_json(label: &str, text: &str) -> Option<CoverageReport> {
@@ -100,6 +246,9 @@ pub struct FileCoverage {
     pub functions: Option<CoverageMetric>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branches: Option<CoverageMetric>,
+    /// Bounded per-line hit map when the format carries line data.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_hits: Option<LineHitMap>,
 }
 
 /// Summed metrics over every file in the report (before any file-list clipping).
@@ -127,6 +276,12 @@ pub struct CoverageReport {
     pub totals: CoverageTotals,
     /// Whether `files` was clipped by the file cap (or the result-line budget).
     pub files_clipped: bool,
+    /// Whether this report carries per-line hit data for patch coverage.
+    #[serde(default)]
+    pub line_hit_capability: LineHitCapability,
+    /// Whether any file's line-hit map was clipped at [`MAX_LINE_HITS_PER_FILE`].
+    #[serde(default)]
+    pub line_hits_truncated: bool,
 }
 
 impl CoverageReport {
@@ -139,7 +294,18 @@ impl CoverageReport {
             files: Vec::new(),
             totals: CoverageTotals::default(),
             files_clipped: false,
+            line_hit_capability: LineHitCapability::Unavailable,
+            line_hits_truncated: false,
         }
+    }
+
+    fn with_line_hit_capability(mut self, capability: LineHitCapability) -> Self {
+        self.line_hit_capability = capability;
+        self.line_hits_truncated = self
+            .files
+            .iter()
+            .any(|file| file.line_hits.as_ref().is_some_and(|map| map.truncated));
+        self
     }
 }
 
@@ -176,6 +342,7 @@ fn build_report(
                 add_metric(&mut existing.lines, file.lines);
                 add_metric(&mut existing.functions, file.functions);
                 add_metric(&mut existing.branches, file.branches);
+                existing.line_hits = merge_line_hits(existing.line_hits.take(), file.line_hits);
             }
             None => {
                 merged.insert(key, file);
@@ -196,6 +363,8 @@ fn build_report(
         files,
         totals,
         files_clipped,
+        line_hit_capability: LineHitCapability::Unavailable,
+        line_hits_truncated: false,
     }
 }
 
@@ -243,6 +412,27 @@ fn json_metrics_pair(
     Some(CoverageMetric::new(covered.min(total), total))
 }
 
+fn json_line(value: &serde_json::Value) -> Option<u32> {
+    json_u64(value).and_then(|line| u32::try_from(line).ok())
+}
+
+fn record_json_lines(
+    entry: &serde_json::Value,
+    key: &str,
+    hit: bool,
+    hits: &mut LineHitBuilder,
+) -> bool {
+    let Some(entries) = entry.get(key).and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    for value in entries {
+        if let Some(line) = json_line(value) {
+            hits.record(line, hit);
+        }
+    }
+    true
+}
+
 // ── Python pytest-cov JSON ───────────────────────────────────────────────────────────────
 
 /// Parse coverage.py's JSON report (`pytest --cov-report=json:…`).
@@ -261,13 +451,20 @@ pub fn parse_pytest_json(text: &str) -> CoverageReport {
         return CoverageReport::uncomputed("pytest coverage JSON has no files object");
     };
     let mut files = Vec::with_capacity(file_map.len());
+    let mut any_line_data = false;
     for (path, entry) in file_map {
         let summary = entry.get("summary").unwrap_or(entry);
+        let mut hits = LineHitBuilder::default();
+        let has_executed = record_json_lines(entry, "executed_lines", true, &mut hits);
+        let has_missing = record_json_lines(entry, "missing_lines", false, &mut hits);
+        let line_data = has_executed || has_missing;
+        any_line_data |= line_data;
         files.push(FileCoverage {
             path: normalize_path(path),
             lines: json_metric(summary, "covered_lines", "num_statements"),
             functions: json_metrics_pair(summary, "covered_functions", "num_functions"),
             branches: json_metrics_pair(summary, "covered_branches", "num_branches"),
+            line_hits: line_data.then(|| hits.to_map()),
         });
     }
     let totals = doc.get("totals").map(|totals| CoverageTotals {
@@ -275,7 +472,12 @@ pub fn parse_pytest_json(text: &str) -> CoverageReport {
         functions: json_metrics_pair(totals, "covered_functions", "num_functions"),
         branches: json_metrics_pair(totals, "covered_branches", "num_branches"),
     });
-    build_report(true, None, files, totals)
+    let capability = if any_line_data {
+        LineHitCapability::Available
+    } else {
+        LineHitCapability::Unavailable
+    };
+    build_report(true, None, files, totals).with_line_hit_capability(capability)
 }
 
 // ── LCOV (Rust cargo-llvm-cov, JS/bun, generic) ───────────────────────────────────────────
@@ -295,6 +497,7 @@ struct LcovRecord {
     fnda_covered: u64,
     brda_total: u64,
     brda_covered: u64,
+    line_hits: LineHitBuilder,
 }
 
 fn lcov_record_to_file(record: &LcovRecord) -> FileCoverage {
@@ -312,6 +515,10 @@ fn lcov_record_to_file(record: &LcovRecord) -> FileCoverage {
             .then(|| CoverageMetric::new(fn_covered.min(fn_total), fn_total)),
         branches: (br_total > 0 || record.brf.is_some())
             .then(|| CoverageMetric::new(br_covered.min(br_total), br_total)),
+        line_hits: record
+            .line_hits
+            .is_used()
+            .then(|| record.line_hits.to_map()),
     }
 }
 
@@ -354,10 +561,14 @@ pub fn parse_lcov(text: &str) -> CoverageReport {
         } else if let Some(value) = line.strip_prefix("BRH:") {
             record.brh = value.trim().parse().ok();
         } else if let Some(value) = line.strip_prefix("DA:") {
-            if let Some((_, hits)) = value.split_once(',') {
+            if let Some((line_no, hits)) = value.split_once(',') {
                 record.da_total = record.da_total.saturating_add(1);
-                if hits.trim().parse::<i64>().is_ok_and(|hits| hits > 0) {
+                let hit = hits.trim().parse::<i64>().is_ok_and(|hits| hits > 0);
+                if hit {
                     record.da_covered = record.da_covered.saturating_add(1);
+                }
+                if let Ok(line_no) = line_no.trim().parse::<u32>() {
+                    record.line_hits.record(line_no, hit);
                 }
             }
         } else if let Some(value) = line.strip_prefix("FNDA:") {
@@ -384,7 +595,13 @@ pub fn parse_lcov(text: &str) -> CoverageReport {
     if files.is_empty() {
         return CoverageReport::uncomputed("lcov report contained no SF records");
     }
-    build_report(true, None, files, None)
+    let any_line_data = files.iter().any(|file| file.line_hits.is_some());
+    let capability = if any_line_data {
+        LineHitCapability::Available
+    } else {
+        LineHitCapability::Unavailable
+    };
+    build_report(true, None, files, None).with_line_hit_capability(capability)
 }
 
 // ── Rust cargo-llvm-cov JSON export ───────────────────────────────────────────────────────
@@ -425,6 +642,7 @@ pub fn parse_llvm_cov_json(text: &str) -> CoverageReport {
         return CoverageReport::uncomputed("llvm-cov JSON has no data[0]");
     };
     let mut files = Vec::new();
+    let mut any_line_data = false;
     if let Some(entries) = data.get("files").and_then(serde_json::Value::as_array) {
         for entry in entries {
             let Some(filename) = entry.get("filename").and_then(serde_json::Value::as_str) else {
@@ -432,11 +650,37 @@ pub fn parse_llvm_cov_json(text: &str) -> CoverageReport {
             };
             let summary = entry.get("summary").unwrap_or(&serde_json::Value::Null);
             let (lines, functions, branches) = llvm_metrics(summary);
+            let mut hits = LineHitBuilder::default();
+            let mut has_segments = false;
+            if let Some(segments) = entry.get("segments").and_then(serde_json::Value::as_array) {
+                for segment in segments {
+                    let Some(values) = segment.as_array() else {
+                        continue;
+                    };
+                    if values.len() < 6 {
+                        continue;
+                    }
+                    let has_count = values[3]
+                        .as_bool()
+                        .unwrap_or_else(|| json_u64(&values[3]).unwrap_or(0) > 0);
+                    if !has_count {
+                        continue;
+                    }
+                    let Some(line) = json_line(&values[0]).filter(|line| *line > 0) else {
+                        continue;
+                    };
+                    let count = json_u64(&values[2]).unwrap_or(0);
+                    hits.record(line, count > 0);
+                    has_segments = true;
+                }
+            }
+            any_line_data |= has_segments;
             files.push(FileCoverage {
                 path: normalize_path(filename),
                 lines,
                 functions,
                 branches,
+                line_hits: has_segments.then(|| hits.to_map()),
             });
         }
     }
@@ -451,35 +695,66 @@ pub fn parse_llvm_cov_json(text: &str) -> CoverageReport {
     if files.is_empty() && totals.is_none() {
         return CoverageReport::uncomputed("llvm-cov JSON has neither files nor totals");
     }
-    build_report(true, None, files, totals)
+    let capability = if any_line_data {
+        LineHitCapability::Derived
+    } else {
+        LineHitCapability::Unavailable
+    };
+    build_report(true, None, files, totals).with_line_hit_capability(capability)
 }
 
 // ── Go coverprofile ───────────────────────────────────────────────────────────────────────
 
+fn go_span_lines(span: &str) -> Option<(u32, u32)> {
+    let (start, end) = span.split_once(',')?;
+    let start_line = start.split('.').next()?.parse::<u32>().ok()?;
+    let end_line = end.split('.').next()?.parse::<u32>().ok()?;
+    (start_line > 0 && end_line >= start_line).then_some((start_line, end_line))
+}
+
 /// Parse a Go `-coverprofile` (`file:startLine.startCol,endLine.endCol numStmt count`).
 #[must_use]
 pub fn parse_go_coverprofile(text: &str) -> CoverageReport {
-    let mut per_file: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut per_file: BTreeMap<String, (u64, u64, LineHitBuilder)> = BTreeMap::new();
     for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with("mode:") {
+        let block = raw.trim();
+        if block.is_empty() || block.starts_with("mode:") {
             continue;
         }
-        let Some((path, rest)) = line.rsplit_once(':') else {
+        let Some((path, rest)) = block.rsplit_once(':') else {
             continue;
         };
         let mut fields = rest.split_whitespace();
-        let _span = fields.next();
+        let Some(span) = fields.next() else {
+            continue;
+        };
         let Some(statements) = fields.next().and_then(|value| value.parse::<u64>().ok()) else {
             continue;
         };
         let Some(count) = fields.next().and_then(|value| value.parse::<f64>().ok()) else {
             continue;
         };
-        let entry = per_file.entry(normalize_path(path)).or_insert((0u64, 0u64));
+        let entry = per_file.entry(normalize_path(path)).or_default();
         entry.1 = entry.1.saturating_add(statements);
-        if count > 0.0 {
+        let hit = count > 0.0;
+        if hit {
             entry.0 = entry.0.saturating_add(statements);
+        }
+        if let Some((start_line, end_line)) = go_span_lines(span) {
+            let cap = u32::try_from(MAX_LINE_HITS_PER_FILE).unwrap_or(u32::MAX);
+            let span_len = end_line.saturating_sub(start_line).saturating_add(1);
+            let capped = span_len > cap;
+            let last = if capped {
+                start_line.saturating_add(cap)
+            } else {
+                end_line
+            };
+            for line_no in start_line..=last {
+                entry.2.record(line_no, hit);
+            }
+            if capped {
+                entry.2.truncated = true;
+            }
         }
     }
     if per_file.is_empty() {
@@ -487,14 +762,21 @@ pub fn parse_go_coverprofile(text: &str) -> CoverageReport {
     }
     let files: Vec<FileCoverage> = per_file
         .into_iter()
-        .map(|(path, (covered, total))| FileCoverage {
+        .map(|(path, (covered, total, hits))| FileCoverage {
             path,
             lines: Some(CoverageMetric::new(covered, total)),
             functions: None,
             branches: None,
+            line_hits: hits.is_used().then(|| hits.to_map()),
         })
         .collect();
-    build_report(true, None, files, None)
+    let any_line_data = files.iter().any(|file| file.line_hits.is_some());
+    let capability = if any_line_data {
+        LineHitCapability::Derived
+    } else {
+        LineHitCapability::Unavailable
+    };
+    build_report(true, None, files, None).with_line_hit_capability(capability)
 }
 
 // ── Istanbul JSON (JS/bun coverage-final or json-summary) ─────────────────────────────────
@@ -541,6 +823,7 @@ pub fn parse_istanbul_json(text: &str) -> CoverageReport {
                 lines: entry.get("lines").and_then(istanbul_summary_metric),
                 functions: entry.get("functions").and_then(istanbul_summary_metric),
                 branches: entry.get("branches").and_then(istanbul_summary_metric),
+                line_hits: None,
             });
         }
         let totals = CoverageTotals {
@@ -548,10 +831,12 @@ pub fn parse_istanbul_json(text: &str) -> CoverageReport {
             functions: total.get("functions").and_then(istanbul_summary_metric),
             branches: total.get("branches").and_then(istanbul_summary_metric),
         };
-        return build_report(true, None, files, Some(totals));
+        return build_report(true, None, files, Some(totals))
+            .with_line_hit_capability(LineHitCapability::Unavailable);
     }
     // coverage-final form: path -> {s: {id: hits}, f: {id: hits}, b: {id: [hits, ...]}}.
     let mut files = Vec::new();
+    let mut any_line_data = false;
     for (path, entry) in object {
         let Some(entry_object) = entry.as_object() else {
             continue;
@@ -599,17 +884,43 @@ pub fn parse_istanbul_json(text: &str) -> CoverageReport {
                 }
                 CoverageMetric::new(covered, total)
             });
+        let mut line_hits = LineHitBuilder::default();
+        let mut has_line_data = false;
+        if let Some(statement_map) = entry_object
+            .get("statementMap")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (id, hits_value) in statements {
+                let line = statement_map
+                    .get(id)
+                    .and_then(|statement| statement.get("start"))
+                    .and_then(|start| start.get("line"))
+                    .and_then(json_line);
+                if let Some(line) = line {
+                    let hit = json_u64(hits_value).is_some_and(|count| count > 0);
+                    line_hits.record(line, hit);
+                    has_line_data = true;
+                }
+            }
+        }
+        any_line_data |= has_line_data;
         files.push(FileCoverage {
             path: normalize_path(path),
             lines: Some(CoverageMetric::new(s_covered, s_total)),
             functions,
             branches,
+            line_hits: has_line_data.then(|| line_hits.to_map()),
         });
     }
     if files.is_empty() {
         return CoverageReport::uncomputed("Istanbul coverage JSON contained no file entries");
     }
-    build_report(true, None, files, None)
+    let capability = if any_line_data {
+        LineHitCapability::Available
+    } else {
+        LineHitCapability::Unavailable
+    };
+    build_report(true, None, files, None).with_line_hit_capability(capability)
 }
 
 // ── Small XML helpers (no XML crate; the reports are flat attribute-bearing tags) ─────────
@@ -710,6 +1021,7 @@ fn remove_blocks(text: &str, name: &str) -> String {
 pub fn parse_jacoco_xml(text: &str) -> CoverageReport {
     let packages = blocks(text, "package");
     let mut files = Vec::new();
+    let mut any_line_data = false;
     let package_list: Vec<(&str, &str)> = if packages.is_empty() {
         vec![("", text)]
     } else {
@@ -746,6 +1058,8 @@ pub fn parse_jacoco_xml(text: &str) -> CoverageReport {
             let mut line_covered = 0u64;
             let mut branch_total = 0u64;
             let mut branch_covered = 0u64;
+            let mut line_hits = LineHitBuilder::default();
+            let mut has_line_data = false;
             for (line_open, _) in blocks(source_inner, "line") {
                 line_total = line_total.saturating_add(1);
                 let ci = xml_attr(line_open, "ci")
@@ -753,6 +1067,10 @@ pub fn parse_jacoco_xml(text: &str) -> CoverageReport {
                     .unwrap_or(0);
                 if ci > 0 {
                     line_covered = line_covered.saturating_add(1);
+                }
+                if let Some(nr) = xml_attr(line_open, "nr").and_then(|v| v.parse::<u32>().ok()) {
+                    line_hits.record(nr, ci > 0);
+                    has_line_data = true;
                 }
                 let mb = xml_attr(line_open, "mb")
                     .and_then(|v| v.parse::<u64>().ok())
@@ -765,6 +1083,7 @@ pub fn parse_jacoco_xml(text: &str) -> CoverageReport {
                     branch_covered = branch_covered.saturating_add(cb);
                 }
             }
+            any_line_data |= has_line_data;
             let path = if package_name.is_empty() {
                 name.clone()
             } else {
@@ -779,12 +1098,18 @@ pub fn parse_jacoco_xml(text: &str) -> CoverageReport {
                 functions,
                 branches: (branch_total > 0)
                     .then(|| CoverageMetric::new(branch_covered, branch_total)),
+                line_hits: has_line_data.then(|| line_hits.to_map()),
             });
         }
     }
     if files.is_empty() {
         return CoverageReport::uncomputed("JaCoCo XML contained no sourcefile elements");
     }
+    let capability = if any_line_data {
+        LineHitCapability::Available
+    } else {
+        LineHitCapability::Unavailable
+    };
     // Prefer the report-level counters when present, else sum the files.
     let top_level = remove_blocks(text, "package");
     let mut totals = CoverageTotals::default();
@@ -809,7 +1134,7 @@ pub fn parse_jacoco_xml(text: &str) -> CoverageReport {
         } else {
             sum_files(&files)
         };
-    build_report(true, None, files, Some(totals))
+    build_report(true, None, files, Some(totals)).with_line_hit_capability(capability)
 }
 
 // ── Cobertura XML (C gcovr, C# coverlet) ──────────────────────────────────────────────────
@@ -826,6 +1151,7 @@ fn parse_condition_coverage(value: &str) -> Option<(u64, u64)> {
 #[must_use]
 pub fn parse_cobertura_xml(text: &str) -> CoverageReport {
     let mut files = Vec::new();
+    let mut any_line_data = false;
     for (class_open, class_inner) in blocks(text, "class") {
         let Some(filename) = xml_attr(class_open, "filename") else {
             continue;
@@ -839,13 +1165,20 @@ pub fn parse_cobertura_xml(text: &str) -> CoverageReport {
         let mut branch_total = 0u64;
         let mut branch_covered = 0u64;
         let mut saw_branch = false;
+        let mut line_hits = LineHitBuilder::default();
+        let mut has_line_data = false;
         for (line_open, _) in blocks(lines_scope, "line") {
-            let hits = xml_attr(line_open, "hits")
+            let hit_count = xml_attr(line_open, "hits")
                 .and_then(|v| v.parse::<f64>().ok())
                 .unwrap_or(0.0);
             line_total = line_total.saturating_add(1);
-            if hits > 0.0 {
+            if hit_count > 0.0 {
                 line_covered = line_covered.saturating_add(1);
+            }
+            if let Some(number) = xml_attr(line_open, "number").and_then(|v| v.parse::<u32>().ok())
+            {
+                line_hits.record(number, hit_count > 0.0);
+                has_line_data = true;
             }
             if xml_attr(line_open, "branch").as_deref() == Some("true") {
                 saw_branch = true;
@@ -856,23 +1189,30 @@ pub fn parse_cobertura_xml(text: &str) -> CoverageReport {
                     branch_total = branch_total.saturating_add(condition.1);
                 } else {
                     branch_total = branch_total.saturating_add(1);
-                    if hits > 0.0 {
+                    if hit_count > 0.0 {
                         branch_covered = branch_covered.saturating_add(1);
                     }
                 }
             }
         }
+        any_line_data |= has_line_data;
         files.push(FileCoverage {
             path: normalize_path(&filename),
             lines: (line_total > 0).then(|| CoverageMetric::new(line_covered, line_total)),
             functions: None,
             branches: saw_branch.then(|| CoverageMetric::new(branch_covered, branch_total)),
+            line_hits: has_line_data.then(|| line_hits.to_map()),
         });
     }
     if files.is_empty() {
         return CoverageReport::uncomputed("Cobertura XML contained no class elements");
     }
-    build_report(true, None, files, None)
+    let capability = if any_line_data {
+        LineHitCapability::Available
+    } else {
+        LineHitCapability::Unavailable
+    };
+    build_report(true, None, files, None).with_line_hit_capability(capability)
 }
 
 /// gcovr's XML output is Cobertura XML; kept as its own name for the C profile.
@@ -1105,8 +1445,16 @@ pub fn merge_coverage(mut reports: Vec<(Option<String>, CoverageReport)>) -> Cov
     let mut all_computed = true;
     let mut clipped = false;
     let mut totals = CoverageTotals::default();
+    let mut line_hit_capability = LineHitCapability::Unavailable;
     for (source, report) in reports {
         clipped = clipped || report.files_clipped;
+        match report.line_hit_capability {
+            LineHitCapability::Available => line_hit_capability = LineHitCapability::Available,
+            LineHitCapability::Derived if line_hit_capability == LineHitCapability::Unavailable => {
+                line_hit_capability = LineHitCapability::Derived;
+            }
+            _ => {}
+        }
         add_metric(&mut totals.lines, report.totals.lines);
         add_metric(&mut totals.functions, report.totals.functions);
         add_metric(&mut totals.branches, report.totals.branches);
@@ -1131,7 +1479,8 @@ pub fn merge_coverage(mut reports: Vec<(Option<String>, CoverageReport)>) -> Cov
     } else {
         Some(errors.join("; "))
     };
-    let mut report = build_report(all_computed, error, files, Some(totals));
+    let mut report = build_report(all_computed, error, files, Some(totals))
+        .with_line_hit_capability(line_hit_capability);
     report.files_clipped = report.files_clipped || clipped;
     report
 }
@@ -1382,6 +1731,7 @@ mod tests {
                 lines: Some(CoverageMetric::new(1, 2)),
                 functions: None,
                 branches: None,
+                line_hits: None,
             });
         }
         let report = build_report(true, None, files, None);

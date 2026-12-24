@@ -773,6 +773,33 @@ const DESIGN_CAPS: &[LimitCapability] = &[
     },
 ];
 
+const TESTS_CAPS: &[LimitCapability] = &[
+    LimitCapability {
+        name: "max_files",
+        value: 5_000,
+        unit: "files",
+        description: "Maximum eligible files read from one tree.",
+    },
+    LimitCapability {
+        name: "max_file_bytes",
+        value: 524_288,
+        unit: "bytes",
+        description: "Maximum size of one source file read (512 KiB).",
+    },
+    LimitCapability {
+        name: "max_finding_items",
+        value: 100,
+        unit: "items",
+        description: "Maximum finding items returned in the result line.",
+    },
+    LimitCapability {
+        name: "max_coverage_report_bytes",
+        value: 33_554_432,
+        unit: "bytes",
+        description: "Maximum caller-supplied coverage report text (32 MiB).",
+    },
+];
+
 const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
     AnalyzeFamilyCapability {
         name: "structure",
@@ -847,6 +874,16 @@ const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
         supported_ecosystems: PARSED_ECOSYSTEMS,
         thresholds: &[],
         caps: DESIGN_CAPS,
+    },
+    AnalyzeFamilyCapability {
+        name: "tests",
+        description: "Tri-state coverage threshold gate, patch coverage on changed lines, \
+                      coverage delta against a base report and test-quality rules (skipped, \
+                      assertion-free, untested change, flaky).",
+        result_key: "tests",
+        supported_ecosystems: PARSED_ECOSYSTEMS,
+        thresholds: &[],
+        caps: TESTS_CAPS,
     },
 ];
 
@@ -1175,7 +1212,8 @@ mod tests {
                 "quality",
                 "hunts",
                 "documentation",
-                "design"
+                "design",
+                "tests"
             ]
         );
         assert!(
@@ -1211,6 +1249,18 @@ mod tests {
         assert_eq!(
             limit(design.caps, "max_suppression_rows").value,
             u64::try_from(crate::runner::design::MAX_DESIGN_SUPPRESSION_ROWS).expect("fits")
+        );
+        let tests = family(&doc, "tests");
+        assert_eq!(tests.result_key, "tests");
+        assert!(tests.supported_ecosystems.contains(&"rust"));
+        assert!(tests.supported_ecosystems.contains(&"python"));
+        assert_eq!(
+            limit(tests.caps, "max_files").value,
+            u64::try_from(crate::runner::tests::MAX_TESTS_FILES).expect("fits")
+        );
+        assert_eq!(
+            limit(tests.caps, "max_coverage_report_bytes").value,
+            u64::try_from(crate::domain::MAX_TESTS_COVERAGE_BYTES).expect("fits")
         );
 
         let duplication = family(&doc, "duplication");

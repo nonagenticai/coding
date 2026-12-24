@@ -204,7 +204,7 @@ pub(crate) fn analyze(
         files.insert(".coding/architecture.json".to_owned(), config);
     }
 
-    let files_ref: BTreeMap<&str, &str> = files
+    let graph_files: BTreeMap<&str, &str> = files
         .iter()
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
@@ -435,7 +435,7 @@ pub(crate) fn analyze(
 
     // Graph facts recomputed in the Pod.
     let tree = Tree::new();
-    let graph = graph::build(&tree, &files_ref);
+    let graph = graph::build(&tree, &graph_files);
     metrics.graph_nodes = u64::try_from(graph.nodes.len()).unwrap_or(u64::MAX);
     metrics.graph_edges = u64::try_from(graph.edges.len()).unwrap_or(u64::MAX);
     metrics.graph_truncated = graph.truncated;
@@ -446,7 +446,7 @@ pub(crate) fn analyze(
             AnalysisKind::DeadCode,
             AnalysisKind::Coupling,
         ],
-        &files_ref,
+        &graph_files,
     );
     let module_files = module_file_map(&graph);
 
@@ -529,7 +529,7 @@ pub(crate) fn analyze(
         }
     }
     let rules_report = if options.rule_enabled(DesignRule::ArchitectureRules) {
-        let report = rules::evaluate_config(&graph, &files_ref);
+        let report = rules::evaluate_config(&graph, &graph_files);
         metrics.architecture_violations = report.offending_total;
         for evaluation in &report.rules {
             if evaluation.status != "fail" {

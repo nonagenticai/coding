@@ -722,6 +722,8 @@ pub enum AnalyzeFamily {
     Documentation,
     /// Design and typing rules plus recomputed graph facts (`coding.design/1`).
     Design,
+    /// Coverage gate, patch coverage and test-quality rules (`coding.tests/1`).
+    Tests,
 }
 
 impl AnalyzeFamily {
@@ -737,6 +739,7 @@ impl AnalyzeFamily {
             Self::Hunts => "hunts",
             Self::Documentation => "documentation",
             Self::Design => "design",
+            Self::Tests => "tests",
         }
     }
 }
@@ -763,6 +766,12 @@ pub const MAX_DESIGN_MAX_NESTING_DEPTH: u32 = 64;
 pub const MAX_DESIGN_MAX_FAN_OUT: u32 = 1_000;
 /// The most rule ids `design.enabled_rules` may list.
 pub const MAX_DESIGN_ENABLED_RULES: usize = 32;
+/// The largest coverage report text the `tests` family accepts, in bytes.
+pub const MAX_TESTS_COVERAGE_BYTES: usize = 32 * 1024 * 1024;
+/// The most flaky test names `tests.flaky_tests` may list.
+pub const MAX_TESTS_FLAKY_TESTS: usize = 1_000;
+/// The longest accepted flaky test name, in bytes.
+pub const MAX_TESTS_FLAKY_NAME_BYTES: usize = 256;
 /// The most changed line ranges `changed.changed_lines` may carry.
 pub const MAX_CHANGED_LINE_RANGES: usize = 5_000;
 /// The most distinct files `changed.changed_lines` may name.
@@ -1215,10 +1224,136 @@ impl DataArchitectureOptions {
     }
 }
 
-/// Request options for the `tests` family. Closed struct; fields are added with that family.
+/// A coverage report format the `tests` family parses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageFormat {
+    /// LCOV trace file.
+    Lcov,
+    /// coverage.py JSON (`pytest-cov`).
+    PytestJson,
+    /// llvm-cov JSON export.
+    LlvmCovJson,
+    /// Go cover profile (`go test -coverprofile`).
+    GoCoverprofile,
+    /// Istanbul JSON (`coverage-final.json` or `coverage-summary.json`).
+    IstanbulJson,
+    /// JaCoCo XML.
+    Jacoco,
+    /// Cobertura XML.
+    Cobertura,
+    /// gcovr XML (Cobertura shape).
+    Gcovr,
+}
+
+impl CoverageFormat {
+    /// The wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lcov => "lcov",
+            Self::PytestJson => "pytest_json",
+            Self::LlvmCovJson => "llvm_cov_json",
+            Self::GoCoverprofile => "go_coverprofile",
+            Self::IstanbulJson => "istanbul_json",
+            Self::Jacoco => "jacoco",
+            Self::Cobertura => "cobertura",
+            Self::Gcovr => "gcovr",
+        }
+    }
+}
+
+/// Pre-summarised covered and total line counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct TestsOptions {}
+pub struct CoverageLineCounts {
+    /// Lines covered at least once.
+    pub covered: u64,
+    /// Total executable lines.
+    pub total: u64,
+}
+
+/// Caller-supplied coverage input: report text in one supported format, or a pre-summarised
+/// line count/percentage. The runner Pod has no service database, so coverage travels here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageInput {
+    /// Report format, required when `report` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<CoverageFormat>,
+    /// Coverage report text (at most 32 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+    /// Pre-summarised covered and total line counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_lines: Option<CoverageLineCounts>,
+    /// Pre-summarised line coverage percentage (0..=100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_pct: Option<u32>,
+    /// Pre-summarised function coverage in basis points (0..=10000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub functions_bp: Option<u32>,
+    /// Pre-summarised branch coverage in basis points (0..=10000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches_bp: Option<u32>,
+}
+
+impl CoverageInput {
+    /// Whether the input carries no coverage information at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.report.is_none()
+            && self.coverage_lines.is_none()
+            && self.coverage_pct.is_none()
+            && self.functions_bp.is_none()
+            && self.branches_bp.is_none()
+    }
+}
+
+/// Coverage thresholds in basis points (0..=10000); unset means the metric is not gated.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TestsThresholds {
+    /// Minimum line coverage in basis points (0..=10000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_bp: Option<u32>,
+    /// Minimum function coverage in basis points (0..=10000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub functions_bp: Option<u32>,
+    /// Minimum branch coverage in basis points (0..=10000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches_bp: Option<u32>,
+}
+
+impl TestsThresholds {
+    /// Whether every threshold is unset.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Request options for the `tests` family. Closed and bounded; valid only when the family is
+/// selected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TestsOptions {
+    /// Caller-supplied coverage report text or pre-summarised metrics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageInput>,
+    /// Coverage thresholds; unset metrics are not gated.
+    #[serde(default, skip_serializing_if = "TestsThresholds::is_default")]
+    pub thresholds: TestsThresholds,
+    /// Whether a failing coverage gate fails the family check (default false, advisory).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enforced: bool,
+    /// Optional caller-supplied flaky test names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flaky_tests: Vec<String>,
+    /// Optional base coverage report for a read-time delta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_coverage: Option<CoverageInput>,
+}
 
 impl TestsOptions {
     /// Whether every field is at its default (used to omit the object on the wire).
@@ -4038,6 +4173,59 @@ impl JobInput {
                 )));
             }
         }
+        let tests = &analyze.tests;
+        let uses_tests =
+            analyze.families.is_empty() || analyze.families.contains(&AnalyzeFamily::Tests);
+        if !uses_tests && !tests.is_default() {
+            return Err(InputError::new(
+                "input.analyze.tests is only valid when input.analyze.families is empty or \
+                 includes tests",
+            ));
+        }
+        if let Some(coverage) = &tests.coverage {
+            validate_coverage_input("coverage", coverage)?;
+        }
+        if let Some(base) = &tests.base_coverage {
+            validate_coverage_input("base_coverage", base)?;
+        }
+        for (name, value) in [
+            ("lines_bp", tests.thresholds.lines_bp),
+            ("functions_bp", tests.thresholds.functions_bp),
+            ("branches_bp", tests.thresholds.branches_bp),
+        ] {
+            if let Some(value) = value
+                && value > 10_000
+            {
+                return Err(InputError::new(format!(
+                    "input.analyze.tests.thresholds.{name} must be between 0 and 10000"
+                )));
+            }
+        }
+        if tests.flaky_tests.len() > MAX_TESTS_FLAKY_TESTS {
+            return Err(InputError::new(format!(
+                "input.analyze.tests.flaky_tests carries {} entries, over the \
+                 {MAX_TESTS_FLAKY_TESTS}-entry cap",
+                tests.flaky_tests.len()
+            )));
+        }
+        for name in &tests.flaky_tests {
+            if name.trim().is_empty() {
+                return Err(InputError::new(
+                    "input.analyze.tests.flaky_tests must not contain empty names",
+                ));
+            }
+            if name.len() > MAX_TESTS_FLAKY_NAME_BYTES {
+                return Err(InputError::new(format!(
+                    "input.analyze.tests.flaky_tests contains a name over \
+                     {MAX_TESTS_FLAKY_NAME_BYTES} bytes"
+                )));
+            }
+            if name.chars().any(char::is_control) {
+                return Err(InputError::new(
+                    "input.analyze.tests.flaky_tests must not contain control characters",
+                ));
+            }
+        }
         if let Some(changed) = &analyze.changed {
             if changed.is_empty() {
                 return Err(InputError::new(
@@ -4234,6 +4422,60 @@ const MAX_IMAGE_REF_BYTES: usize = 512;
 /// a flag; the rest is the image grammar (`registry:port/org/name:tag@sha256:…`). This is a bound
 /// on the shape only: whether the image exists is the scan's answer, not the API's.
 /// Bounded relative glob list for one analyze scope field.
+/// Validate one caller-supplied coverage input block (`tests.coverage` or
+/// `tests.base_coverage`).
+fn validate_coverage_input(field: &str, input: &CoverageInput) -> Result<(), InputError> {
+    if let Some(report) = &input.report {
+        if input.format.is_none() {
+            return Err(InputError::new(format!(
+                "input.analyze.tests.{field}.format is required when report is set"
+            )));
+        }
+        if report.len() > MAX_TESTS_COVERAGE_BYTES {
+            return Err(InputError::new(format!(
+                "input.analyze.tests.{field}.report is {} bytes, over the \
+                 {MAX_TESTS_COVERAGE_BYTES}-byte cap",
+                report.len()
+            )));
+        }
+    } else if input.coverage_lines.is_none()
+        && input.coverage_pct.is_none()
+        && input.functions_bp.is_none()
+        && input.branches_bp.is_none()
+    {
+        return Err(InputError::new(format!(
+            "input.analyze.tests.{field} must set report or coverage_lines/coverage_pct"
+        )));
+    }
+    if let Some(lines) = &input.coverage_lines
+        && lines.covered > lines.total
+    {
+        return Err(InputError::new(format!(
+            "input.analyze.tests.{field}.coverage_lines.covered must not exceed total"
+        )));
+    }
+    if let Some(pct) = input.coverage_pct
+        && pct > 100
+    {
+        return Err(InputError::new(format!(
+            "input.analyze.tests.{field}.coverage_pct must be between 0 and 100"
+        )));
+    }
+    for (name, value) in [
+        ("functions_bp", input.functions_bp),
+        ("branches_bp", input.branches_bp),
+    ] {
+        if let Some(value) = value
+            && value > 10_000
+        {
+            return Err(InputError::new(format!(
+                "input.analyze.tests.{field}.{name} must be between 0 and 10000"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_analyze_globs(field: &str, globs: &[String]) -> Result<(), InputError> {
     if globs.len() > MAX_ANALYZE_SCOPE_GLOBS {
         return Err(InputError::new(format!(

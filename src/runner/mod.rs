@@ -33,6 +33,7 @@ pub mod reports;
 pub mod result;
 pub mod security;
 pub mod spec;
+pub mod tests;
 pub mod upgrade;
 
 use std::path::Path;

@@ -4296,12 +4296,18 @@ async fn analyze_families_select_and_default() {
             "quality",
             "hunts",
             "documentation",
-            "design"
+            "design",
+            "tests"
         ],
         "default is every applicable family for the detected ecosystem"
     );
     for family in &report.families {
-        assert_eq!(family.status, FamilyStatus::Ran, "{family:?}");
+        if family.family == "tests" {
+            // No caller-supplied coverage input: the gate is indeterminate and never clean.
+            assert_eq!(family.status, FamilyStatus::Degraded, "{family:?}");
+        } else {
+            assert_eq!(family.status, FamilyStatus::Ran, "{family:?}");
+        }
     }
 
     // A requested subset runs only those families.
@@ -4950,7 +4956,8 @@ async fn analyze_family_statuses_ran_failed_unsupported() {
             "duplication",
             "hunts",
             "documentation",
-            "design"
+            "design",
+            "tests"
         ],
         "{names:?}"
     );

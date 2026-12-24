@@ -214,7 +214,7 @@ async fn capabilities_route_is_static_and_in_openapi() {
     let families = doc["analyze_families"]
         .as_array()
         .expect("analyze families");
-    assert_eq!(families.len(), 8);
+    assert_eq!(families.len(), 9);
     let duplication = families
         .iter()
         .find(|family| family["name"] == "duplication")
