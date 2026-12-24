@@ -11,9 +11,10 @@ use crate::action_catalog::{
 use crate::closure_audit::{ClosureAuditSpec, ClosureSnapshot};
 use crate::domain::MAX_ANALYZE_SCOPE_GLOBS;
 use crate::domain::{
-    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, DuplicationBudget, DuplicationConfigMode,
-    DuplicationGranularity, DuplicationKind, DuplicationMode, DuplicationOptions,
-    DuplicationReportMode, JobKind,
+    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, ChangedLineRange, ChangedSpec, DocumentationOptions,
+    DuplicationBudget, DuplicationConfigMode, DuplicationGranularity, DuplicationKind,
+    DuplicationMode, DuplicationOptions, DuplicationReportMode, JobKind,
+    MAX_DOCUMENTATION_MAX_FILES,
 };
 use crate::hunt::HuntSpec;
 use crate::hunt::detectors;
@@ -273,6 +274,65 @@ fn build_family_with(
                 languages: build::string_list(values, "languages"),
             },
             duplication: duplication.clone(),
+            ..AnalyzeSpec::default()
+        });
+        Ok(())
+    })
+}
+
+fn documentation_fields() -> Vec<FieldDescriptor> {
+    vec![
+        FieldDescriptor::integer(
+            "max_files",
+            "Maximum files",
+            "Maximum eligible files read before the scan is marked incomplete (1..=5000).",
+            1,
+            i64::from(MAX_DOCUMENTATION_MAX_FILES),
+        ),
+        FieldDescriptor::string(
+            "changed_base_revision",
+            "Changed base revision",
+            "Workspace revision or git ref the change is relative to (docs-sync needs changed_lines in the runner).",
+        ),
+        FieldDescriptor::text(
+            "changed_lines",
+            "Changed lines JSON",
+            "JSON array of {path, start_line, end_line} changed line ranges for docs-sync (at most 500 files).",
+        ),
+    ]
+}
+
+fn build_documentation(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let documentation = DocumentationOptions {
+        max_files: build::u32_field(values, "max_files")?,
+    };
+    let changed_lines: Vec<ChangedLineRange> = match build::string(values, "changed_lines") {
+        Some(raw) => serde_json::from_str(&raw).map_err(|error| {
+            ActionError::field("changed_lines", format!("invalid JSON: {error}"))
+        })?,
+        None => Vec::new(),
+    };
+    let base_revision = build::string(values, "changed_base_revision");
+    let changed = if base_revision.is_some() || !changed_lines.is_empty() {
+        Some(ChangedSpec {
+            base_revision,
+            changed_lines,
+        })
+    } else {
+        None
+    };
+    build::job_request(JobKind::Analyze, values, |input| {
+        input.analyze = Some(AnalyzeSpec {
+            families: vec![AnalyzeFamily::Documentation],
+            scope: AnalyzeScope {
+                path_prefix: build::string(values, "path_prefix"),
+                include: build::string_list(values, "include"),
+                exclude: build::string_list(values, "exclude"),
+                languages: build::string_list(values, "languages"),
+            },
+            changed,
+            documentation,
+            ..AnalyzeSpec::default()
         });
         Ok(())
     })
@@ -315,6 +375,9 @@ fn entry(
     let mut fields = fields();
     if family == AnalyzeFamily::Duplication {
         fields.extend(duplication_fields());
+    }
+    if family == AnalyzeFamily::Documentation {
+        fields.extend(documentation_fields());
     }
     ActionEntry::new(
         format!("analyze.{}", family.as_str()),
@@ -1079,6 +1142,13 @@ pub fn entries() -> Vec<ActionEntry> {
             "Security hunts",
             "Security rules from clippy, ruff S rules and semgrep community rules.",
             build_hunts,
+        ),
+        entry(
+            AnalyzeFamily::Documentation,
+            "Documentation analysis",
+            "Public-symbol doc coverage, missing docs, TODO/commented-code inventories, \
+             heuristic stale references, broken relative links and docs-sync with changed lines.",
+            build_documentation,
         ),
         ActionEntry::new(
             "job.hunt",

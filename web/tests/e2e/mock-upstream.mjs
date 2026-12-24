@@ -1412,7 +1412,15 @@ function catalogEntry(id, group, title, description, target, binding, path, fiel
 const routeBinding = (path) => ({ surface: 'route', operation: { method: 'POST', path } });
 
 const CATALOG_PROFILES = ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'];
-const CATALOG_ANALYZE_FAMILIES = ['structure', 'complexity', 'duplication', 'dependency', 'quality', 'hunts'];
+const CATALOG_ANALYZE_FAMILIES = [
+	'structure',
+	'complexity',
+	'duplication',
+	'dependency',
+	'quality',
+	'hunts',
+	'documentation',
+];
 const CATALOG_CONTRACT_MODES = ['check', 'dead_surface', 'flow', 'graphql'];
 const catalogJobSource = () =>
 	cSource(

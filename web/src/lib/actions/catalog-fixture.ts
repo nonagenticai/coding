@@ -48,7 +48,15 @@ const I64_MAX = 9_223_372_036_854_775_807;
 const U32_MAX = 4_294_967_295;
 
 const PROFILES = ['rust', 'python', 'js', 'go', 'c', 'java', 'csharp'];
-const ANALYZE_FAMILIES = ['structure', 'complexity', 'duplication', 'dependency', 'quality', 'hunts'];
+const ANALYZE_FAMILIES = [
+	'structure',
+	'complexity',
+	'duplication',
+	'dependency',
+	'quality',
+	'hunts',
+	'documentation',
+];
 const GITHUB_OPERATIONS = [
 	'pr_state',
 	'pr_checks',
@@ -876,6 +884,36 @@ const analyzeEntries: Record<string, unknown>[] = [
 			analyzeFamilyFields(),
 			{ requires_source: true },
 		),
+	),
+	entry(
+		'analyze.documentation',
+		'analysis',
+		'Documentation analysis',
+		'Public-symbol doc coverage, missing docs, TODO/commented-code inventories, heuristic stale references, broken relative links and docs-sync with changed lines.',
+		'job',
+		{ surface: 'analyze', operation: 'documentation' },
+		'/api/jobs',
+		[
+			...analyzeFamilyFields(),
+			integer(
+				'max_files',
+				'Maximum files',
+				'Maximum eligible files read before the scan is marked incomplete (1..=5000).',
+				1,
+				5000,
+			),
+			str(
+				'changed_base_revision',
+				'Changed base revision',
+				'Workspace revision or git ref the change is relative to (docs-sync needs changed_lines in the runner).',
+			),
+			text(
+				'changed_lines',
+				'Changed lines JSON',
+				'JSON array of {path, start_line, end_line} changed line ranges for docs-sync (at most 500 files).',
+			),
+		],
+		{ requires_source: true },
 	),
 	entry(
 		'job.hunt',
