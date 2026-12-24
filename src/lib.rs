@@ -38,6 +38,7 @@ pub mod store;
 pub mod symbols;
 pub mod telemetry;
 pub mod tenant;
+pub mod tenant_github;
 pub mod worker;
 pub mod workspace;
 pub mod workspace_git;
@@ -123,6 +124,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .merge(routes::annotations::router())
         .merge(routes::webhooks::router())
         .merge(routes::packages::router())
+        .merge(routes::github_config::router())
 }
 
 /// The action catalog and its typed request builder.

@@ -230,16 +230,56 @@ pub async fn git_push(
     payload: Result<Json<GitPushRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     let req = parse_body(payload)?;
-    Ok(Json(
-        remote::push(
+    let legacy = crate::tenant_github::legacy_defaults_for_state(&state);
+    let resolved = crate::tenant_github::resolve(&state.pool, tenant.as_str(), &legacy).await?;
+    if let Err(error) = resolved.require_output_repo(&req.repo) {
+        let (outcome, code) = crate::tenant_github::classify_error(&error);
+        crate::tenant_github::record_audit(
             &state.pool,
-            state.github_app.as_deref(),
-            &state.output_repos,
             tenant.as_str(),
-            &req,
+            "git_push",
+            &req.repo,
+            outcome,
+            code,
         )
-        .await?,
-    ))
+        .await;
+        return Err(error);
+    }
+    match remote::push(
+        &state.pool,
+        resolved.app(),
+        &resolved.allowlists.output_repos,
+        tenant.as_str(),
+        &req,
+    )
+    .await
+    {
+        Ok(value) => {
+            crate::tenant_github::record_audit(
+                &state.pool,
+                tenant.as_str(),
+                "git_push",
+                &req.repo,
+                crate::tenant_github::AuditOutcome::Allowed,
+                None,
+            )
+            .await;
+            Ok(Json(value))
+        }
+        Err(error) => {
+            let (outcome, code) = crate::tenant_github::classify_error(&error);
+            crate::tenant_github::record_audit(
+                &state.pool,
+                tenant.as_str(),
+                "git_push",
+                &req.repo,
+                outcome,
+                code,
+            )
+            .await;
+            Err(error)
+        }
+    }
 }
 
 /// Fetch a GitHub ref tree into a workspace branch from an allowlisted source repository and
@@ -273,16 +313,56 @@ pub async fn git_fetch(
     payload: Result<Json<GitFetchRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     let req = parse_body(payload)?;
-    Ok(Json(
-        remote::fetch(
+    let legacy = crate::tenant_github::legacy_defaults_for_state(&state);
+    let resolved = crate::tenant_github::resolve(&state.pool, tenant.as_str(), &legacy).await?;
+    if let Err(error) = resolved.require_source_repo(&req.repo) {
+        let (outcome, code) = crate::tenant_github::classify_error(&error);
+        crate::tenant_github::record_audit(
             &state.pool,
-            state.github_app.as_deref(),
-            &state.source_repos,
             tenant.as_str(),
-            &req,
+            "git_fetch",
+            &req.repo,
+            outcome,
+            code,
         )
-        .await?,
-    ))
+        .await;
+        return Err(error);
+    }
+    match remote::fetch(
+        &state.pool,
+        resolved.app(),
+        &resolved.allowlists.source_repos,
+        tenant.as_str(),
+        &req,
+    )
+    .await
+    {
+        Ok(value) => {
+            crate::tenant_github::record_audit(
+                &state.pool,
+                tenant.as_str(),
+                "git_fetch",
+                &req.repo,
+                crate::tenant_github::AuditOutcome::Allowed,
+                None,
+            )
+            .await;
+            Ok(Json(value))
+        }
+        Err(error) => {
+            let (outcome, code) = crate::tenant_github::classify_error(&error);
+            crate::tenant_github::record_audit(
+                &state.pool,
+                tenant.as_str(),
+                "git_fetch",
+                &req.repo,
+                outcome,
+                code,
+            )
+            .await;
+            Err(error)
+        }
+    }
 }
 
 /// Deterministic PR validation evidence bundle over two workspace revisions/working tree.

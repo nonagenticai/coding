@@ -67,10 +67,61 @@ pub const OUTPUT_REPOS_ENV: &str = "CODING_OUTPUT_REPOS";
 /// The name of the elevated-write allowlist variable (merge and workflow control).
 pub const GITHUB_ADMIN_REPOS_ENV: &str = "CODING_GITHUB_ADMIN_REPOS";
 
+/// The name of the repository-creation organisation allowlist variable, for error messages.
+pub const CREATE_ORGS_ENV: &str = "CODING_CREATE_ORGS";
+
 /// The configured elevated-write allowlist (`CODING_GITHUB_ADMIN_REPOS`), empty when unset.
 #[must_use]
 pub fn configured_github_admin_repos() -> Vec<String> {
     parse_list(&std::env::var(GITHUB_ADMIN_REPOS_ENV).unwrap_or_default())
+}
+
+/// Whether `value` is a valid GitHub owner (login): 1..=39 of `[A-Za-z0-9-]`, no leading or
+/// trailing hyphen.
+#[must_use]
+pub fn valid_owner(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 39
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+}
+
+/// Whether `value` is a valid repository name component: 1..=100 of `[A-Za-z0-9._-]`, not `.`
+/// or `..`.
+#[must_use]
+pub fn valid_repo_component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        && value != "."
+        && value != ".."
+}
+
+/// Whether `entry` is a valid repository allowlist entry: `*`, `*/*`, `owner/*` or `owner/name`.
+/// Matching is case-insensitive at check time, like GitHub.
+#[must_use]
+pub fn valid_repo_pattern(entry: &str) -> bool {
+    if entry == "*" || entry == "*/*" {
+        return true;
+    }
+    if let Some(owner) = entry.strip_suffix("/*") {
+        return valid_owner(owner);
+    }
+    let Some((owner, name)) = entry.split_once('/') else {
+        return false;
+    };
+    valid_owner(owner) && valid_repo_component(name) && entry.len() <= 140
+}
+
+/// Whether `entry` is a valid organisation allowlist entry: `*` or a valid owner login.
+#[must_use]
+pub fn valid_org_pattern(entry: &str) -> bool {
+    entry == "*" || valid_owner(entry)
 }
 
 #[cfg(test)]
