@@ -1138,7 +1138,10 @@ impl GithubRequest {
                 required_text("title", self.title.as_deref(), MAX_TITLE_BYTES)?;
                 reject_all_state(self.state)?;
             }
-            GithubOp::BranchesGet | GithubOp::BranchesDelete | GithubOp::BranchesClaim => {
+            GithubOp::BranchesGet
+            | GithubOp::BranchesDelete
+            | GithubOp::BranchesClaim
+            | GithubOp::BranchProtectionGet => {
                 required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
             }
             GithubOp::BranchesCreate => {
@@ -1276,9 +1279,6 @@ impl GithubRequest {
                 }
                 Some(_) => {}
             },
-            GithubOp::BranchProtectionGet => {
-                required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
-            }
             GithubOp::WorkflowsDispatch => {
                 required_text(
                     "workflow_id",

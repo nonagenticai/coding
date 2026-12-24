@@ -477,7 +477,9 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             assignees(),
             milestone_number(),
         ],
-        GithubOp::IssuesGet => vec![repo().required(), issue_number().required()],
+        GithubOp::IssuesGet | GithubOp::IssuesReopen => {
+            vec![repo().required(), issue_number().required()]
+        }
         GithubOp::IssuesList => vec![
             repo().required(),
             state(),
@@ -522,7 +524,10 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             description(),
             due_on(),
         ],
-        GithubOp::BranchesList | GithubOp::WorkflowsList => {
+        GithubOp::BranchesList
+        | GithubOp::WorkflowsList
+        | GithubOp::TagsList
+        | GithubOp::ReleasesList => {
             vec![repo().required(), page(), per_page()]
         }
         GithubOp::BranchesGet | GithubOp::BranchesDelete => {
@@ -548,7 +553,7 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             body(),
             draft(),
         ],
-        GithubOp::PullsGet | GithubOp::PullsFiles => {
+        GithubOp::PullsGet | GithubOp::PullsFiles | GithubOp::PullsReviewThreadsList => {
             vec![repo().required(), pull_number().required()]
         }
         GithubOp::PullsList => vec![
@@ -559,7 +564,10 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             page(),
             per_page(),
         ],
-        GithubOp::PullsListFiles | GithubOp::PullsCommitsList => vec![
+        GithubOp::PullsListFiles
+        | GithubOp::PullsCommitsList
+        | GithubOp::PullsReviewsList
+        | GithubOp::PullsReviewCommentsList => vec![
             repo().required(),
             pull_number().required(),
             page(),
@@ -625,7 +633,7 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
         GithubOp::WorkflowsEnable | GithubOp::WorkflowsDisable => {
             vec![repo().required(), workflow_id().required()]
         }
-        GithubOp::ReposGet => vec![repo().required()],
+        GithubOp::ReposGet | GithubOp::RulesetsList => vec![repo().required()],
         GithubOp::ReposList => vec![owner().required(), page(), per_page()],
         GithubOp::RepoTree => vec![repo().required(), sha(), op_ref()],
         GithubOp::RepoContents => vec![repo().required(), path_field(), op_ref(), sha()],
@@ -641,16 +649,6 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             expected_checks(),
             required_checks(),
         ],
-        GithubOp::PullsMarkReady => vec![repo().required(), pull_number().required()],
-        GithubOp::PullsReviewsList | GithubOp::PullsReviewCommentsList => vec![
-            repo().required(),
-            pull_number().required(),
-            page(),
-            per_page(),
-        ],
-        GithubOp::PullsReviewThreadsList => {
-            vec![repo().required(), pull_number().required()]
-        }
         GithubOp::PullsReviewThreadReply => vec![
             repo().required(),
             pull_number().required(),
@@ -678,7 +676,8 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             pull_number().required(),
             labels().required(),
         ],
-        GithubOp::PullsConvertDraft
+        GithubOp::PullsMarkReady
+        | GithubOp::PullsConvertDraft
         | GithubOp::PullsAutoMergeDisable
         | GithubOp::PullsMergeQueueEnqueue
         | GithubOp::PullsMergeQueueDequeue
@@ -693,15 +692,11 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             pull_number().required(),
             expected_head_sha(),
         ],
-        GithubOp::IssuesReopen => vec![repo().required(), issue_number().required()],
         GithubOp::ChecksAnnotationsList => vec![repo().required(), check_run_id(), sha()],
         GithubOp::ActionsRunsJobsGet => vec![repo().required(), run_id().required()],
         GithubOp::ActionsArtifactsList => vec![repo().required(), run_id(), page(), per_page()],
         GithubOp::ActionsArtifactDownload => {
             vec![repo().required(), artifact_id().required(), max_bytes()]
-        }
-        GithubOp::TagsList | GithubOp::ReleasesList => {
-            vec![repo().required(), page(), per_page()]
         }
         GithubOp::TagsCreate => vec![repo().required(), tag().required(), sha().required()],
         GithubOp::ReleasesCreate => vec![
@@ -713,7 +708,6 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             prerelease(),
             target_commitish(),
         ],
-        GithubOp::RulesetsList => vec![repo().required()],
         GithubOp::RulesetsGet => vec![repo().required(), ruleset_id().required()],
         GithubOp::BranchProtectionGet => vec![repo().required(), branch().required()],
     }
