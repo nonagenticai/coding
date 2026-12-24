@@ -13,6 +13,9 @@ pub mod state;
 #[path = "git/remote.rs"]
 pub mod remote;
 
+#[path = "git/merge.rs"]
+pub mod merge;
+
 #[path = "git/pr_validation.rs"]
 pub mod pr_validation;
 
