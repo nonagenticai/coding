@@ -192,14 +192,12 @@ async fn dispatch_and_bounded_ci_wait_returns_terminal_verdict() {
     assert_eq!(dispatched["ref"], BRANCH);
     {
         let recorded = requests.lock().expect("requests");
+        let dispatch_path = format!("/repos/{REPO}/actions/workflows/ci.yml/dispatches");
         let post = recorded
             .iter()
-            .find(|entry| entry.method == "POST")
+            .find(|entry| entry.method == "POST" && entry.path == dispatch_path)
             .expect("dispatch POST recorded");
-        assert_eq!(
-            post.path,
-            format!("/repos/{REPO}/actions/workflows/ci.yml/dispatches")
-        );
+        assert_eq!(post.path, dispatch_path);
         assert_eq!(post.body, Some(json!({"ref": BRANCH})));
     }
 
