@@ -91,6 +91,32 @@ pub const MAX_FILE_CONTENT_BYTES: usize = 512 * 1024;
 pub const MAX_SEARCH_ITEMS: usize = 100;
 /// Largest number of CI check runs / Actions runs returned by `ci_snapshot`.
 pub const MAX_CI_RUNS: usize = 200;
+/// Largest reviewer list accepted on one request.
+pub const MAX_REVIEWERS: usize = 15;
+/// Largest number of review threads returned by `pulls_review_threads_list`.
+pub const MAX_REVIEW_THREADS: usize = 200;
+/// Largest number of annotations returned by `checks_annotations_list`.
+pub const MAX_ANNOTATIONS: usize = 500;
+/// Largest number of Actions jobs returned by `actions_runs_jobs_get`.
+pub const MAX_ACTION_JOBS: usize = 200;
+/// Largest number of steps kept for one Actions job.
+pub const MAX_JOB_STEPS: usize = 100;
+/// Largest number of workflow artifacts returned by `actions_artifacts_list`.
+pub const MAX_ARTIFACTS: usize = 100;
+/// Largest workflow artifact download accepted and returned (base64 in the JSON response).
+pub const MAX_ARTIFACT_DOWNLOAD_BYTES: usize = 1024 * 1024;
+/// Largest number of tags returned by `tags_list`.
+pub const MAX_TAGS: usize = 100;
+/// Largest number of releases returned by `releases_list`.
+pub const MAX_RELEASES: usize = 50;
+/// Largest release body kept in a bounded projection.
+pub const MAX_RELEASE_BODY_BYTES: usize = 4_096;
+/// Largest number of rulesets returned by `rulesets_list`.
+pub const MAX_RULESETS: usize = 100;
+/// Largest number of review comments kept for one review thread.
+pub const MAX_THREAD_COMMENTS: usize = 100;
+/// Largest number of check runs whose annotations are aggregated for one commit.
+const MAX_ANNOTATION_CHECK_RUNS: usize = 20;
 /// Commit message of the empty marker commit created by `branches_claim`.
 const LANE_MARKER_MESSAGE: &str = "lane: start";
 
@@ -98,6 +124,7 @@ const MAX_REPO_BYTES: usize = 140;
 const MAX_REF_BYTES: usize = 255;
 const MAX_LOGIN_BYTES: usize = 39;
 const MAX_FILTER_BYTES: usize = 64;
+const MAX_THREAD_ID_BYTES: usize = 128;
 const MAX_WORKFLOW_KEY_BYTES: usize = 64;
 const MAX_WORKFLOW_VALUE_BYTES: usize = 256;
 
@@ -257,10 +284,106 @@ pub enum GithubOp {
     /// Mark a draft pull request ready for review.
     #[serde(rename = "pulls_mark_ready")]
     PullsMarkReady,
+    /// List a pull request's reviews.
+    #[serde(rename = "pulls_reviews_list")]
+    PullsReviewsList,
+    /// List a pull request's review comments.
+    #[serde(rename = "pulls_review_comments_list")]
+    PullsReviewCommentsList,
+    /// List a pull request's review threads with file/line anchors and resolved state.
+    #[serde(rename = "pulls_review_threads_list")]
+    PullsReviewThreadsList,
+    /// Reply to a review comment or review thread.
+    #[serde(rename = "pulls_review_thread_reply")]
+    PullsReviewThreadReply,
+    /// Resolve a review thread.
+    #[serde(rename = "pulls_review_thread_resolve")]
+    PullsReviewThreadResolve,
+    /// Unresolve a review thread.
+    #[serde(rename = "pulls_review_thread_unresolve")]
+    PullsReviewThreadUnresolve,
+    /// Request (or re-request) reviewers on a pull request.
+    #[serde(rename = "pulls_reviewers_request")]
+    PullsReviewersRequest,
+    /// Add assignees to a pull request.
+    #[serde(rename = "pulls_assignees_add")]
+    PullsAssigneesAdd,
+    /// Remove assignees from a pull request.
+    #[serde(rename = "pulls_assignees_remove")]
+    PullsAssigneesRemove,
+    /// Add labels to a pull request.
+    #[serde(rename = "pulls_labels_add")]
+    PullsLabelsAdd,
+    /// Remove labels from a pull request.
+    #[serde(rename = "pulls_labels_remove")]
+    PullsLabelsRemove,
+    /// Convert a pull request to draft.
+    #[serde(rename = "pulls_convert_draft")]
+    PullsConvertDraft,
+    /// Enable auto-merge on a pull request.
+    #[serde(rename = "pulls_auto_merge_enable")]
+    PullsAutoMergeEnable,
+    /// Disable auto-merge on a pull request.
+    #[serde(rename = "pulls_auto_merge_disable")]
+    PullsAutoMergeDisable,
+    /// Enqueue a pull request on the merge queue.
+    #[serde(rename = "pulls_merge_queue_enqueue")]
+    PullsMergeQueueEnqueue,
+    /// Remove a pull request from the merge queue.
+    #[serde(rename = "pulls_merge_queue_dequeue")]
+    PullsMergeQueueDequeue,
+    /// Read a pull request's merge state and mergeability.
+    #[serde(rename = "pulls_merge_state")]
+    PullsMergeState,
+    /// Update a pull request's branch from its base branch.
+    #[serde(rename = "pulls_update_branch")]
+    PullsUpdateBranch,
+    /// Close a pull request.
+    #[serde(rename = "pulls_close")]
+    PullsClose,
+    /// Reopen a closed pull request.
+    #[serde(rename = "pulls_reopen")]
+    PullsReopen,
+    /// Reopen a closed issue.
+    #[serde(rename = "issues_reopen")]
+    IssuesReopen,
+    /// List check-run annotations for a check run or a commit.
+    #[serde(rename = "checks_annotations_list")]
+    ChecksAnnotationsList,
+    /// Read an Actions run's jobs and step details.
+    #[serde(rename = "actions_runs_jobs_get")]
+    ActionsRunsJobsGet,
+    /// List workflow artifacts for an Actions run or the repository.
+    #[serde(rename = "actions_artifacts_list")]
+    ActionsArtifactsList,
+    /// Download one workflow artifact, byte-capped and reporting truncation.
+    #[serde(rename = "actions_artifact_download")]
+    ActionsArtifactDownload,
+    /// List repository tags.
+    #[serde(rename = "tags_list")]
+    TagsList,
+    /// Create a tag ref at a commit sha.
+    #[serde(rename = "tags_create")]
+    TagsCreate,
+    /// List repository releases.
+    #[serde(rename = "releases_list")]
+    ReleasesList,
+    /// Create a release and return the read-back release.
+    #[serde(rename = "releases_create")]
+    ReleasesCreate,
+    /// List repository rulesets.
+    #[serde(rename = "rulesets_list")]
+    RulesetsList,
+    /// Read one ruleset with its required checks and approvals summary.
+    #[serde(rename = "rulesets_get")]
+    RulesetsGet,
+    /// Read branch protection with required checks, approvals and merge settings.
+    #[serde(rename = "branch_protection_get")]
+    BranchProtectionGet,
 }
 
 /// Every [`GithubOp`], in declaration order.
-pub const ALL_OPS: [GithubOp; 48] = [
+pub const ALL_OPS: [GithubOp; 80] = [
     GithubOp::IssuesCreate,
     GithubOp::IssuesGet,
     GithubOp::IssuesList,
@@ -309,6 +432,38 @@ pub const ALL_OPS: [GithubOp; 48] = [
     GithubOp::CodeSearch,
     GithubOp::CommitsChecks,
     GithubOp::PullsMarkReady,
+    GithubOp::PullsReviewsList,
+    GithubOp::PullsReviewCommentsList,
+    GithubOp::PullsReviewThreadsList,
+    GithubOp::PullsReviewThreadReply,
+    GithubOp::PullsReviewThreadResolve,
+    GithubOp::PullsReviewThreadUnresolve,
+    GithubOp::PullsReviewersRequest,
+    GithubOp::PullsAssigneesAdd,
+    GithubOp::PullsAssigneesRemove,
+    GithubOp::PullsLabelsAdd,
+    GithubOp::PullsLabelsRemove,
+    GithubOp::PullsConvertDraft,
+    GithubOp::PullsAutoMergeEnable,
+    GithubOp::PullsAutoMergeDisable,
+    GithubOp::PullsMergeQueueEnqueue,
+    GithubOp::PullsMergeQueueDequeue,
+    GithubOp::PullsMergeState,
+    GithubOp::PullsUpdateBranch,
+    GithubOp::PullsClose,
+    GithubOp::PullsReopen,
+    GithubOp::IssuesReopen,
+    GithubOp::ChecksAnnotationsList,
+    GithubOp::ActionsRunsJobsGet,
+    GithubOp::ActionsArtifactsList,
+    GithubOp::ActionsArtifactDownload,
+    GithubOp::TagsList,
+    GithubOp::TagsCreate,
+    GithubOp::ReleasesList,
+    GithubOp::ReleasesCreate,
+    GithubOp::RulesetsList,
+    GithubOp::RulesetsGet,
+    GithubOp::BranchProtectionGet,
 ];
 
 /// Which authority an operation needs.
@@ -375,6 +530,38 @@ impl GithubOp {
             Self::CodeSearch => "code_search",
             Self::CommitsChecks => "commits_checks",
             Self::PullsMarkReady => "pulls_mark_ready",
+            Self::PullsReviewsList => "pulls_reviews_list",
+            Self::PullsReviewCommentsList => "pulls_review_comments_list",
+            Self::PullsReviewThreadsList => "pulls_review_threads_list",
+            Self::PullsReviewThreadReply => "pulls_review_thread_reply",
+            Self::PullsReviewThreadResolve => "pulls_review_thread_resolve",
+            Self::PullsReviewThreadUnresolve => "pulls_review_thread_unresolve",
+            Self::PullsReviewersRequest => "pulls_reviewers_request",
+            Self::PullsAssigneesAdd => "pulls_assignees_add",
+            Self::PullsAssigneesRemove => "pulls_assignees_remove",
+            Self::PullsLabelsAdd => "pulls_labels_add",
+            Self::PullsLabelsRemove => "pulls_labels_remove",
+            Self::PullsConvertDraft => "pulls_convert_draft",
+            Self::PullsAutoMergeEnable => "pulls_auto_merge_enable",
+            Self::PullsAutoMergeDisable => "pulls_auto_merge_disable",
+            Self::PullsMergeQueueEnqueue => "pulls_merge_queue_enqueue",
+            Self::PullsMergeQueueDequeue => "pulls_merge_queue_dequeue",
+            Self::PullsMergeState => "pulls_merge_state",
+            Self::PullsUpdateBranch => "pulls_update_branch",
+            Self::PullsClose => "pulls_close",
+            Self::PullsReopen => "pulls_reopen",
+            Self::IssuesReopen => "issues_reopen",
+            Self::ChecksAnnotationsList => "checks_annotations_list",
+            Self::ActionsRunsJobsGet => "actions_runs_jobs_get",
+            Self::ActionsArtifactsList => "actions_artifacts_list",
+            Self::ActionsArtifactDownload => "actions_artifact_download",
+            Self::TagsList => "tags_list",
+            Self::TagsCreate => "tags_create",
+            Self::ReleasesList => "releases_list",
+            Self::ReleasesCreate => "releases_create",
+            Self::RulesetsList => "rulesets_list",
+            Self::RulesetsGet => "rulesets_get",
+            Self::BranchProtectionGet => "branch_protection_get",
         }
     }
 
@@ -411,13 +598,30 @@ impl GithubOp {
             | Self::RepoTree
             | Self::RepoContents
             | Self::CodeSearch
-            | Self::CommitsChecks => GithubAccess::Read,
+            | Self::CommitsChecks
+            | Self::PullsReviewsList
+            | Self::PullsReviewCommentsList
+            | Self::PullsReviewThreadsList
+            | Self::PullsMergeState
+            | Self::ChecksAnnotationsList
+            | Self::ActionsRunsJobsGet
+            | Self::ActionsArtifactsList
+            | Self::ActionsArtifactDownload
+            | Self::TagsList
+            | Self::ReleasesList
+            | Self::RulesetsList
+            | Self::RulesetsGet
+            | Self::BranchProtectionGet => GithubAccess::Read,
             Self::PullsMerge
             | Self::ActionsRunsRerun
             | Self::ActionsRunsCancel
             | Self::WorkflowsDispatch
             | Self::WorkflowsEnable
-            | Self::WorkflowsDisable => GithubAccess::Admin,
+            | Self::WorkflowsDisable
+            | Self::PullsAutoMergeEnable
+            | Self::PullsAutoMergeDisable
+            | Self::PullsMergeQueueEnqueue
+            | Self::PullsMergeQueueDequeue => GithubAccess::Admin,
             _ => GithubAccess::Write,
         }
     }
@@ -497,6 +701,16 @@ impl MergeMethod {
             Self::Merge => "merge",
             Self::Squash => "squash",
             Self::Rebase => "rebase",
+        }
+    }
+
+    /// The GitHub GraphQL `PullRequestMergeMethod` enum spelling.
+    #[must_use]
+    pub fn as_graphql(self) -> &'static str {
+        match self {
+            Self::Merge => "MERGE",
+            Self::Squash => "SQUASH",
+            Self::Rebase => "REBASE",
         }
     }
 }
@@ -665,6 +879,39 @@ pub struct GithubRequest {
     /// Enable debug logging on a workflow rerun.
     #[serde(default)]
     pub enable_debug_logging: Option<bool>,
+    /// Reviewer logins to request (or re-request) on a pull request.
+    #[serde(default)]
+    pub reviewers: Option<Vec<String>>,
+    /// Review comment id for `pulls_review_thread_reply`.
+    #[serde(default)]
+    pub comment_id: Option<u64>,
+    /// Review thread node id for review thread operations.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// Check run id for `checks_annotations_list`.
+    #[serde(default)]
+    pub check_run_id: Option<u64>,
+    /// Workflow artifact id for `actions_artifact_download`.
+    #[serde(default)]
+    pub artifact_id: Option<u64>,
+    /// Ruleset id for `rulesets_get`.
+    #[serde(default)]
+    pub ruleset_id: Option<u64>,
+    /// Tag name for tag and release creation.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Mark a release as prerelease.
+    #[serde(default)]
+    pub prerelease: Option<bool>,
+    /// Branch or commit SHA a release tag targets.
+    #[serde(default)]
+    pub target_commitish: Option<String>,
+    /// Expected head sha for `pulls_update_branch`.
+    #[serde(default)]
+    pub expected_head_sha: Option<String>,
+    /// Byte cap for `actions_artifact_download` (1..=1048576).
+    #[serde(default)]
+    pub max_bytes: Option<u32>,
 }
 
 impl GithubRequest {
@@ -698,6 +945,24 @@ impl GithubRequest {
         }
         if self.run_id == Some(0) {
             return Err(bad("run_id must be >= 1".to_owned()));
+        }
+        for (field, value) in [
+            ("comment_id", self.comment_id),
+            ("check_run_id", self.check_run_id),
+            ("artifact_id", self.artifact_id),
+            ("ruleset_id", self.ruleset_id),
+        ] {
+            if value == Some(0) {
+                return Err(bad(format!("{field} must be >= 1")));
+            }
+        }
+        if let Some(max_bytes) = self.max_bytes {
+            let cap = u32::try_from(MAX_ARTIFACT_DOWNLOAD_BYTES).unwrap_or(u32::MAX);
+            if max_bytes == 0 || max_bytes > cap {
+                return Err(bad(format!(
+                    "max_bytes must be 1..={MAX_ARTIFACT_DOWNLOAD_BYTES}"
+                )));
+            }
         }
         if let Some(expected) = self.expected_checks
             && (expected == 0 || expected > MAX_EXPECTED_CHECKS)
@@ -763,6 +1028,21 @@ impl GithubRequest {
         if let Some(head_sha) = &self.head_sha {
             validate_hex("head_sha", head_sha)?;
         }
+        if let Some(thread_id) = &self.thread_id {
+            validate_thread_id(thread_id)?;
+        }
+        if let Some(tag) = &self.tag {
+            validate_ref("tag", tag, false)?;
+        }
+        if let Some(target_commitish) = &self.target_commitish {
+            validate_ref("target_commitish", target_commitish, false)?;
+        }
+        if let Some(expected_head_sha) = &self.expected_head_sha {
+            validate_hex("expected_head_sha", expected_head_sha)?;
+        }
+        if let Some(reviewers) = &self.reviewers {
+            validate_reviewers(reviewers)?;
+        }
         if let Some(labels) = &self.labels {
             validate_labels(labels)?;
         }
@@ -799,7 +1079,7 @@ impl GithubRequest {
             GithubOp::IssuesCreate => {
                 required_text("title", self.title.as_deref(), MAX_TITLE_BYTES)?;
             }
-            GithubOp::IssuesGet => {
+            GithubOp::IssuesGet | GithubOp::IssuesReopen => {
                 require_number("issue_number", self.issue_number)?;
             }
             GithubOp::IssuesList
@@ -807,10 +1087,14 @@ impl GithubRequest {
             | GithubOp::BranchesList
             | GithubOp::PullsList
             | GithubOp::ActionsRunsList
+            | GithubOp::ActionsArtifactsList
             | GithubOp::WorkflowsList
             | GithubOp::ReposGet
             | GithubOp::ReposList
-            | GithubOp::RepoContents => {}
+            | GithubOp::RepoContents
+            | GithubOp::TagsList
+            | GithubOp::ReleasesList
+            | GithubOp::RulesetsList => {}
             GithubOp::IssuesUpdate => {
                 require_number("issue_number", self.issue_number)?;
                 reject_all_state(self.state)?;
@@ -889,8 +1173,45 @@ impl GithubRequest {
             | GithubOp::PullsCommitsList
             | GithubOp::PullsChecks
             | GithubOp::PullsMerge
-            | GithubOp::PullsMarkReady => {
+            | GithubOp::PullsMarkReady
+            | GithubOp::PullsReviewsList
+            | GithubOp::PullsReviewCommentsList
+            | GithubOp::PullsReviewThreadsList
+            | GithubOp::PullsConvertDraft
+            | GithubOp::PullsAutoMergeEnable
+            | GithubOp::PullsAutoMergeDisable
+            | GithubOp::PullsMergeQueueEnqueue
+            | GithubOp::PullsMergeQueueDequeue
+            | GithubOp::PullsMergeState
+            | GithubOp::PullsUpdateBranch
+            | GithubOp::PullsClose
+            | GithubOp::PullsReopen => {
                 require_number("pull_number", self.pull_number)?;
+            }
+            GithubOp::PullsReviewersRequest => {
+                require_number("pull_number", self.pull_number)?;
+                require_non_empty_list("reviewers", self.reviewers.as_deref())?;
+            }
+            GithubOp::PullsAssigneesAdd | GithubOp::PullsAssigneesRemove => {
+                require_number("pull_number", self.pull_number)?;
+                require_non_empty_list("assignees", self.assignees.as_deref())?;
+            }
+            GithubOp::PullsLabelsAdd | GithubOp::PullsLabelsRemove => {
+                require_number("pull_number", self.pull_number)?;
+                require_non_empty_list("labels", self.labels.as_deref())?;
+            }
+            GithubOp::PullsReviewThreadReply => {
+                require_number("pull_number", self.pull_number)?;
+                required_text("body", self.body.as_deref(), MAX_BODY_BYTES)?;
+                if self.comment_id.is_some() == self.thread_id.is_some() {
+                    return Err(bad(
+                        "pulls_review_thread_reply takes exactly one of comment_id or thread_id"
+                            .to_owned(),
+                    ));
+                }
+            }
+            GithubOp::PullsReviewThreadResolve | GithubOp::PullsReviewThreadUnresolve => {
+                required_text("thread_id", self.thread_id.as_deref(), MAX_THREAD_ID_BYTES)?;
             }
             GithubOp::PullsUpdate => {
                 require_number("pull_number", self.pull_number)?;
@@ -922,10 +1243,41 @@ impl GithubRequest {
             GithubOp::ActionsRunsGet
             | GithubOp::ActionsRunsLogs
             | GithubOp::ActionsRunsRerun
-            | GithubOp::ActionsRunsCancel => {
+            | GithubOp::ActionsRunsCancel
+            | GithubOp::ActionsRunsJobsGet => {
                 if self.run_id.is_none_or(|run_id| run_id == 0) {
                     return Err(bad("run_id is required and must be >= 1".to_owned()));
                 }
+            }
+            GithubOp::ChecksAnnotationsList => {
+                if self.check_run_id.is_some() == self.sha.is_some() {
+                    return Err(bad(
+                        "checks_annotations_list takes exactly one of check_run_id or sha"
+                            .to_owned(),
+                    ));
+                }
+            }
+            GithubOp::ActionsArtifactDownload => match self.artifact_id {
+                Some(0) | None => {
+                    return Err(bad("artifact_id is required and must be >= 1".to_owned()));
+                }
+                Some(_) => {}
+            },
+            GithubOp::TagsCreate => {
+                required_text("tag", self.tag.as_deref(), MAX_REF_BYTES)?;
+                required_text("sha", self.sha.as_deref(), MAX_REF_BYTES)?;
+            }
+            GithubOp::ReleasesCreate => {
+                required_text("tag", self.tag.as_deref(), MAX_REF_BYTES)?;
+            }
+            GithubOp::RulesetsGet => match self.ruleset_id {
+                Some(0) | None => {
+                    return Err(bad("ruleset_id is required and must be >= 1".to_owned()));
+                }
+                Some(_) => {}
+            },
+            GithubOp::BranchProtectionGet => {
+                required_text("branch", self.branch.as_deref(), MAX_REF_BYTES)?;
             }
             GithubOp::WorkflowsDispatch => {
                 required_text(
@@ -1143,7 +1495,8 @@ pub async fn execute(
         | GithubOp::IssuesAssigneesAdd
         | GithubOp::IssuesAssigneesRemove
         | GithubOp::IssuesMilestonesList
-        | GithubOp::IssuesMilestonesCreate => issues_group(&api, req).await,
+        | GithubOp::IssuesMilestonesCreate
+        | GithubOp::IssuesReopen => issues_group(&api, req).await,
         GithubOp::BranchesList
         | GithubOp::BranchesGet
         | GithubOp::BranchesCreate
@@ -1166,11 +1519,35 @@ pub async fn execute(
         | GithubOp::PullsChecks
         | GithubOp::PullsMerge
         | GithubOp::PullsMarkReady => pulls_group(&api, req, repo_meta.as_ref()).await,
+        GithubOp::PullsReviewsList
+        | GithubOp::PullsReviewCommentsList
+        | GithubOp::PullsReviewThreadsList
+        | GithubOp::PullsReviewThreadReply
+        | GithubOp::PullsReviewThreadResolve
+        | GithubOp::PullsReviewThreadUnresolve => review_threads_group(&api, req).await,
+        GithubOp::PullsReviewersRequest
+        | GithubOp::PullsAssigneesAdd
+        | GithubOp::PullsAssigneesRemove
+        | GithubOp::PullsLabelsAdd
+        | GithubOp::PullsLabelsRemove
+        | GithubOp::PullsConvertDraft
+        | GithubOp::PullsAutoMergeEnable
+        | GithubOp::PullsAutoMergeDisable
+        | GithubOp::PullsMergeQueueEnqueue
+        | GithubOp::PullsMergeQueueDequeue
+        | GithubOp::PullsMergeState
+        | GithubOp::PullsUpdateBranch
+        | GithubOp::PullsClose
+        | GithubOp::PullsReopen => pull_controls_group(&api, req).await,
         GithubOp::ActionsRunsList
         | GithubOp::ActionsRunsGet
         | GithubOp::ActionsRunsLogs
         | GithubOp::ActionsRunsRerun
         | GithubOp::ActionsRunsCancel => actions_group(&api, req).await,
+        GithubOp::ActionsRunsJobsGet
+        | GithubOp::ActionsArtifactsList
+        | GithubOp::ActionsArtifactDownload
+        | GithubOp::ChecksAnnotationsList => actions_details_group(&api, req).await,
         GithubOp::WorkflowsList
         | GithubOp::WorkflowsDispatch
         | GithubOp::WorkflowsEnable
@@ -1180,6 +1557,13 @@ pub async fn execute(
         GithubOp::RepoTree | GithubOp::RepoContents | GithubOp::CodeSearch => {
             repo_content_group(&api, req).await
         }
+        GithubOp::TagsList
+        | GithubOp::TagsCreate
+        | GithubOp::ReleasesList
+        | GithubOp::ReleasesCreate
+        | GithubOp::RulesetsList
+        | GithubOp::RulesetsGet
+        | GithubOp::BranchProtectionGet => releases_rules_group(&api, req).await,
     }
 }
 
@@ -1475,6 +1859,103 @@ impl Api<'_> {
         Err(map_failure(&response, path))
     }
 
+    async fn graphql(&self, query: &str, variables: Value) -> Result<Value, AppError> {
+        let response = self
+            .call(
+                Method::POST,
+                "/graphql",
+                Some(&json!({ "query": query, "variables": variables })),
+            )
+            .await?;
+        if !response.status.is_success() {
+            return Err(map_failure(&response, "/graphql"));
+        }
+        if let Some(errors) = response.body.get("errors").and_then(Value::as_array)
+            && !errors.is_empty()
+        {
+            return Err(graphql_error(errors));
+        }
+        Ok(response.body)
+    }
+
+    async fn download_bounded(
+        &self,
+        path: &str,
+        cap: usize,
+    ) -> Result<(Vec<u8>, String, bool), AppError> {
+        let url = format!("{}{path}", self.base);
+        let mut response = self
+            .client
+            .get(url)
+            .header("accept", "application/vnd.github+json")
+            .header("x-github-api-version", "2022-11-28")
+            .header("user-agent", "coding-github-gateway")
+            .bearer_auth(self.token)
+            .send()
+            .await
+            .map_err(|err| {
+                AppError::coded_retryable(
+                    StatusCode::BAD_GATEWAY,
+                    "github_api_error",
+                    format!("the artifact download request failed: {err}"),
+                )
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let rate_limited = status == StatusCode::FORBIDDEN
+                && response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .and_then(|value| value.to_str().ok())
+                    == Some("0");
+            let text = response.text().await.unwrap_or_default();
+            let body = if text.trim().is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_str(&text).unwrap_or(Value::String(text))
+            };
+            return Err(map_failure(
+                &ApiResponse {
+                    status,
+                    body,
+                    rate_limited,
+                },
+                path,
+            ));
+        }
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
+        let mut truncated = response
+            .content_length()
+            .is_some_and(|length| length > cap_u64);
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            AppError::coded_retryable(
+                StatusCode::BAD_GATEWAY,
+                "github_api_error",
+                format!("the artifact download could not be read: {err}"),
+            )
+        })? {
+            if bytes.len() >= cap {
+                truncated = true;
+                break;
+            }
+            let remaining = cap - bytes.len();
+            if chunk.len() > remaining {
+                bytes.extend_from_slice(&chunk[..remaining]);
+                truncated = true;
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((bytes, content_type, truncated))
+    }
+
     async fn download(&self, path: &str) -> Result<(Vec<u8>, String), AppError> {
         let url = format!("{}{path}", self.base);
         let response = self
@@ -1588,6 +2069,49 @@ fn map_failure(response: &ApiResponse, path: &str) -> AppError {
             status,
             "github_api_error",
             format!("GitHub answered {status} for {path}: {snippet}"),
+        ),
+    }
+}
+
+fn graphql_error(errors: &[Value]) -> AppError {
+    let first = errors.first();
+    let kind = first
+        .and_then(|error| error.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let message = first
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown GraphQL error");
+    let lowered = message.to_ascii_lowercase();
+    let snippet: String = errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+        .chars()
+        .take(300)
+        .collect();
+    if lowered.contains("auto-merge") || lowered.contains("auto merge") {
+        return AppError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "github_auto_merge_unavailable",
+            format!("GitHub refused the auto-merge operation: {snippet}"),
+        );
+    }
+    match kind {
+        "NOT_FOUND" => AppError::coded(
+            StatusCode::NOT_FOUND,
+            "github_not_found",
+            format!("GitHub GraphQL answered NOT_FOUND: {snippet}"),
+        ),
+        "FORBIDDEN" => {
+            permission_denied(format!("GitHub GraphQL refused the operation: {snippet}"))
+        }
+        _ => AppError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "github_api_error",
+            format!("GitHub GraphQL answered an error: {snippet}"),
         ),
     }
 }
@@ -1825,6 +2349,15 @@ async fn issues_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppEr
                 Method::POST,
                 &format!("/repos/{repo}/milestones"),
                 Some(&Value::Object(body)),
+            )
+            .await
+        }
+        GithubOp::IssuesReopen => {
+            let number = need(req.issue_number, "issue_number")?;
+            api.expect_ok(
+                Method::PATCH,
+                &format!("/repos/{repo}/issues/{number}"),
+                Some(&json!({ "state": "open" })),
             )
             .await
         }
@@ -2682,6 +3215,1314 @@ async fn workflows_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, Ap
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// U12: review threads, PR metadata, merge controls, closure, CI details, releases/rules
+// ─────────────────────────────────────────────────────────────────────────────
+
+async fn read_back_pull(api: &Api<'_>, repo: &str, number: u32) -> Result<Value, AppError> {
+    api.expect_ok(Method::GET, &format!("/repos/{repo}/pulls/{number}"), None)
+        .await
+}
+
+fn split_repo(repo: &str) -> Result<(&str, &str), AppError> {
+    repo.split_once('/')
+        .ok_or_else(|| bad(format!("repo {repo:?} must be exactly `owner/name`")))
+}
+
+const REVIEW_THREADS_QUERY: &str = r#"query ReviewThreads($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id isResolved isOutdated path line originalLine startLine
+          comments(first: 100) {
+            nodes { databaseId author { login } body createdAt path line state url }
+          }
+        }
+      }
+    }
+  }
+}"#;
+
+const REVIEW_THREAD_NODE_QUERY: &str = r#"query ReviewThread($id: ID!) {
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      id isResolved isOutdated path line originalLine startLine
+      comments(first: 100) {
+        nodes { databaseId author { login } body createdAt path line state url }
+      }
+    }
+  }
+}"#;
+
+const RESOLVE_THREAD_MUTATION: &str = r#"mutation ResolveReviewThread($threadId: ID!) {
+  resolveReviewThread(input: {threadId: $threadId}) {
+    thread { id isResolved }
+  }
+}"#;
+
+const UNRESOLVE_THREAD_MUTATION: &str = r#"mutation UnresolveReviewThread($threadId: ID!) {
+  unresolveReviewThread(input: {threadId: $threadId}) {
+    thread { id isResolved }
+  }
+}"#;
+
+const PULL_NODE_ID_QUERY: &str = r#"query PullNodeId($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) { id }
+  }
+}"#;
+
+const ENABLE_AUTO_MERGE_MUTATION: &str = r#"mutation EnableAutoMerge($pullRequestId: ID!, $mergeMethod: PullRequestMergeMethod) {
+  enablePullRequestAutoMerge(input: {pullRequestId: $pullRequestId, mergeMethod: $mergeMethod}) {
+    pullRequest { number autoMergeRequest { enabledAt mergeMethod } }
+  }
+}"#;
+
+const DISABLE_AUTO_MERGE_MUTATION: &str = r#"mutation DisableAutoMerge($pullRequestId: ID!) {
+  disablePullRequestAutoMerge(input: {pullRequestId: $pullRequestId}) {
+    pullRequest { number autoMergeRequest { enabledAt mergeMethod } }
+  }
+}"#;
+
+const ENQUEUE_PULL_MUTATION: &str = r#"mutation EnqueuePullRequest($pullRequestId: ID!) {
+  enqueuePullRequest(input: {pullRequestId: $pullRequestId}) {
+    mergeQueueEntry { id position state }
+    pullRequest { number }
+  }
+}"#;
+
+const DEQUEUE_PULL_MUTATION: &str = r#"mutation DequeuePullRequest($id: ID!) {
+  dequeuePullRequest(input: {id: $id}) {
+    pullRequest { number }
+  }
+}"#;
+
+const MERGE_CONTROL_STATE_QUERY: &str = r#"query MergeControlState($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id number state
+      autoMergeRequest { enabledAt mergeMethod }
+      mergeQueueEntry { id position state }
+    }
+  }
+}"#;
+
+fn project_review_thread(node: &Value) -> (Value, bool) {
+    let mut truncated = false;
+    let mut comments = Vec::new();
+    if let Some(items) = node
+        .get("comments")
+        .and_then(|comments| comments.get("nodes"))
+        .and_then(Value::as_array)
+    {
+        if items.len() > MAX_THREAD_COMMENTS {
+            truncated = true;
+        }
+        for comment in items.iter().take(MAX_THREAD_COMMENTS) {
+            let raw = comment
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let (body, clipped) = clip_text(raw, MAX_BODY_BYTES);
+            if clipped {
+                truncated = true;
+            }
+            comments.push(json!({
+                "id": comment.get("databaseId").cloned().unwrap_or(Value::Null),
+                "author": comment
+                    .get("author")
+                    .and_then(|author| author.get("login"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                "body": body,
+                "created_at": comment.get("createdAt").cloned().unwrap_or(Value::Null),
+                "path": comment.get("path").cloned().unwrap_or(Value::Null),
+                "line": comment.get("line").cloned().unwrap_or(Value::Null),
+                "state": comment.get("state").cloned().unwrap_or(Value::Null),
+                "url": comment.get("url").cloned().unwrap_or(Value::Null),
+            }));
+        }
+    }
+    (
+        json!({
+            "id": node.get("id").cloned().unwrap_or(Value::Null),
+            "resolved": node.get("isResolved").cloned().unwrap_or(Value::Bool(false)),
+            "outdated": node.get("isOutdated").cloned().unwrap_or(Value::Bool(false)),
+            "path": node.get("path").cloned().unwrap_or(Value::Null),
+            "line": node.get("line").cloned().unwrap_or(Value::Null),
+            "start_line": node.get("startLine").cloned().unwrap_or(Value::Null),
+            "original_line": node.get("originalLine").cloned().unwrap_or(Value::Null),
+            "comments": comments,
+        }),
+        truncated,
+    )
+}
+
+fn thread_response(
+    repo: &str,
+    pull_number: Option<u32>,
+    mut thread: Value,
+    truncated: bool,
+) -> Value {
+    if let Some(object) = thread.as_object_mut() {
+        object.insert("repo".to_owned(), json!(repo));
+        object.insert("pull_number".to_owned(), json!(pull_number));
+        object.insert("truncated".to_owned(), json!(truncated));
+    }
+    thread
+}
+
+async fn fetch_review_threads(
+    api: &Api<'_>,
+    repo: &str,
+    number: u32,
+) -> Result<(Vec<Value>, bool), AppError> {
+    let (owner, name) = split_repo(repo)?;
+    let mut threads: Vec<Value> = Vec::new();
+    let mut after = Value::Null;
+    let mut page = 0u32;
+    let mut truncated = false;
+    loop {
+        page += 1;
+        let body = api
+            .graphql(
+                REVIEW_THREADS_QUERY,
+                json!({
+                    "owner": owner,
+                    "name": name,
+                    "number": number,
+                    "after": after.clone(),
+                }),
+            )
+            .await?;
+        let connection = &body["data"]["repository"]["pullRequest"]["reviewThreads"];
+        let nodes = connection["nodes"].as_array().cloned().unwrap_or_default();
+        let remaining = MAX_REVIEW_THREADS.saturating_sub(threads.len());
+        if nodes.len() > remaining {
+            threads.extend(nodes.into_iter().take(remaining));
+            truncated = true;
+            break;
+        }
+        threads.extend(nodes);
+        let has_next = connection["pageInfo"]["hasNextPage"]
+            .as_bool()
+            .unwrap_or(false);
+        if !has_next {
+            break;
+        }
+        let cursor = connection["pageInfo"]["endCursor"].clone();
+        if cursor.is_null() || page >= 10 {
+            truncated = true;
+            break;
+        }
+        after = cursor;
+    }
+    Ok((threads, truncated))
+}
+
+async fn fetch_review_thread_node(api: &Api<'_>, thread_id: &str) -> Result<Value, AppError> {
+    let body = api
+        .graphql(REVIEW_THREAD_NODE_QUERY, json!({ "id": thread_id }))
+        .await?;
+    let node = body["data"]["node"].clone();
+    if node.is_null() {
+        return Err(AppError::coded(
+            StatusCode::NOT_FOUND,
+            "github_not_found",
+            format!("review thread {thread_id} was not found"),
+        ));
+    }
+    Ok(node)
+}
+
+fn thread_contains_comment(thread: &Value, comment_id: u64) -> bool {
+    thread
+        .get("comments")
+        .and_then(|comments| comments.get("nodes"))
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|comment| {
+                comment.get("databaseId").and_then(Value::as_u64) == Some(comment_id)
+            })
+        })
+}
+
+fn project_rest_review_comment(comment: &Value) -> (Value, bool) {
+    let raw = comment
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (body, truncated) = clip_text(raw, MAX_BODY_BYTES);
+    (
+        json!({
+            "id": comment.get("id").cloned().unwrap_or(Value::Null),
+            "author": comment
+                .get("user")
+                .and_then(|user| user.get("login"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "body": body,
+            "path": comment.get("path").cloned().unwrap_or(Value::Null),
+            "line": comment.get("line").cloned().unwrap_or(Value::Null),
+            "original_line": comment.get("original_line").cloned().unwrap_or(Value::Null),
+            "start_line": comment.get("start_line").cloned().unwrap_or(Value::Null),
+            "state": comment.get("state").cloned().unwrap_or(Value::Null),
+            "pull_request_review_id": comment
+                .get("pull_request_review_id")
+                .cloned()
+                .unwrap_or(Value::Null),
+            "in_reply_to_id": comment
+                .get("in_reply_to_id")
+                .cloned()
+                .unwrap_or(Value::Null),
+            "created_at": comment.get("created_at").cloned().unwrap_or(Value::Null),
+            "html_url": comment.get("html_url").cloned().unwrap_or(Value::Null),
+        }),
+        truncated,
+    )
+}
+
+fn project_review(review: &Value) -> (Value, bool) {
+    let raw = review
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (body, truncated) = clip_text(raw, MAX_BODY_BYTES);
+    (
+        json!({
+            "id": review.get("id").cloned().unwrap_or(Value::Null),
+            "author": review
+                .get("user")
+                .and_then(|user| user.get("login"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "state": review.get("state").cloned().unwrap_or(Value::Null),
+            "body": body,
+            "commit_id": review.get("commit_id").cloned().unwrap_or(Value::Null),
+            "submitted_at": review.get("submitted_at").cloned().unwrap_or(Value::Null),
+            "html_url": review.get("html_url").cloned().unwrap_or(Value::Null),
+        }),
+        truncated,
+    )
+}
+
+#[allow(clippy::too_many_lines)] // reason: one flat table of review operations over the same API.
+async fn review_threads_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppError> {
+    let repo = req.repo.as_str();
+    match req.op {
+        GithubOp::PullsReviewsList => {
+            let number = need(req.pull_number, "pull_number")?;
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            push_paging(&mut pairs, req);
+            let path = format!(
+                "/repos/{repo}/pulls/{number}/reviews{}",
+                query_string(&pairs)
+            );
+            let body = api.expect_ok(Method::GET, &path, None).await?;
+            let items = body.as_array().map_or(&[], Vec::as_slice);
+            let mut truncated = items.len() > MAX_THREAD_COMMENTS;
+            let mut reviews = Vec::with_capacity(items.len().min(MAX_THREAD_COMMENTS));
+            for item in items.iter().take(MAX_THREAD_COMMENTS) {
+                let (projected, clipped) = project_review(item);
+                if clipped {
+                    truncated = true;
+                }
+                reviews.push(projected);
+            }
+            Ok(json!({
+                "repo": repo,
+                "pull_number": number,
+                "reviews": reviews,
+                "total": items.len(),
+                "truncated": truncated,
+            }))
+        }
+        GithubOp::PullsReviewCommentsList => {
+            let number = need(req.pull_number, "pull_number")?;
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            push_paging(&mut pairs, req);
+            let path = format!(
+                "/repos/{repo}/pulls/{number}/comments{}",
+                query_string(&pairs)
+            );
+            let body = api.expect_ok(Method::GET, &path, None).await?;
+            let items = body.as_array().map_or(&[], Vec::as_slice);
+            let mut truncated = items.len() > MAX_THREAD_COMMENTS;
+            let mut comments = Vec::with_capacity(items.len().min(MAX_THREAD_COMMENTS));
+            for item in items.iter().take(MAX_THREAD_COMMENTS) {
+                let (projected, clipped) = project_rest_review_comment(item);
+                if clipped {
+                    truncated = true;
+                }
+                comments.push(projected);
+            }
+            Ok(json!({
+                "repo": repo,
+                "pull_number": number,
+                "comments": comments,
+                "total": items.len(),
+                "truncated": truncated,
+            }))
+        }
+        GithubOp::PullsReviewThreadsList => {
+            let number = need(req.pull_number, "pull_number")?;
+            let (raw_threads, mut truncated) = fetch_review_threads(api, repo, number).await?;
+            let mut threads = Vec::with_capacity(raw_threads.len());
+            for node in &raw_threads {
+                let (projected, clipped) = project_review_thread(node);
+                if clipped {
+                    truncated = true;
+                }
+                threads.push(projected);
+            }
+            Ok(json!({
+                "repo": repo,
+                "pull_number": number,
+                "threads": threads,
+                "total": threads.len(),
+                "truncated": truncated,
+            }))
+        }
+        GithubOp::PullsReviewThreadReply => {
+            let number = need(req.pull_number, "pull_number")?;
+            let text = need(req.body.as_deref(), "body")?;
+            let (thread_id, comment_id) = if let Some(thread_id) = req.thread_id.as_deref() {
+                let node = fetch_review_thread_node(api, thread_id).await?;
+                let comment_id = node
+                    .get("comments")
+                    .and_then(|comments| comments.get("nodes"))
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first())
+                    .and_then(|comment| comment.get("databaseId"))
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            StatusCode::NOT_FOUND,
+                            "github_not_found",
+                            format!("review thread {thread_id} has no comment to reply to"),
+                        )
+                    })?;
+                (thread_id.to_owned(), comment_id)
+            } else if let Some(comment_id) = req.comment_id {
+                let (threads, _) = fetch_review_threads(api, repo, number).await?;
+                let thread_id = threads
+                    .iter()
+                    .find(|thread| thread_contains_comment(thread, comment_id))
+                    .and_then(|thread| thread.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            StatusCode::NOT_FOUND,
+                            "github_not_found",
+                            format!(
+                                "review comment {comment_id} was not found on pull request #{number}"
+                            ),
+                        )
+                    })?;
+                (thread_id, comment_id)
+            } else {
+                return Err(bad(
+                    "pulls_review_thread_reply takes exactly one of comment_id or thread_id"
+                        .to_owned(),
+                ));
+            };
+            let reply = api
+                .expect_ok(
+                    Method::POST,
+                    &format!("/repos/{repo}/pulls/{number}/comments/{comment_id}/replies"),
+                    Some(&json!({ "body": text })),
+                )
+                .await?;
+            let node = fetch_review_thread_node(api, &thread_id).await?;
+            let (projected, truncated) = project_review_thread(&node);
+            let mut response = thread_response(repo, Some(number), projected, truncated);
+            if let Some(object) = response.as_object_mut() {
+                let (reply_projection, _) = project_rest_review_comment(&reply);
+                object.insert("reply".to_owned(), reply_projection);
+            }
+            Ok(response)
+        }
+        GithubOp::PullsReviewThreadResolve | GithubOp::PullsReviewThreadUnresolve => {
+            let thread_id = need(req.thread_id.as_deref(), "thread_id")?;
+            let mutation = if req.op == GithubOp::PullsReviewThreadResolve {
+                RESOLVE_THREAD_MUTATION
+            } else {
+                UNRESOLVE_THREAD_MUTATION
+            };
+            api.graphql(mutation, json!({ "threadId": thread_id }))
+                .await?;
+            let node = fetch_review_thread_node(api, thread_id).await?;
+            let (projected, truncated) = project_review_thread(&node);
+            Ok(thread_response(repo, req.pull_number, projected, truncated))
+        }
+        _ => Err(unexpected_op(req.op)),
+    }
+}
+
+async fn fetch_pull_node_id(api: &Api<'_>, repo: &str, number: u32) -> Result<String, AppError> {
+    let (owner, name) = split_repo(repo)?;
+    let body = api
+        .graphql(
+            PULL_NODE_ID_QUERY,
+            json!({ "owner": owner, "name": name, "number": number }),
+        )
+        .await?;
+    body["data"]["repository"]["pullRequest"]["id"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            AppError::coded(
+                StatusCode::BAD_GATEWAY,
+                "github_api_error",
+                format!("GitHub returned no node id for pull request #{number}"),
+            )
+        })
+}
+
+async fn read_merge_control_state(
+    api: &Api<'_>,
+    repo: &str,
+    number: u32,
+) -> Result<Value, AppError> {
+    let (owner, name) = split_repo(repo)?;
+    let body = api
+        .graphql(
+            MERGE_CONTROL_STATE_QUERY,
+            json!({ "owner": owner, "name": name, "number": number }),
+        )
+        .await?;
+    Ok(body["data"]["repository"]["pullRequest"].clone())
+}
+
+fn project_merge_controls(pull: &Value) -> Value {
+    let auto_merge = match pull.get("autoMergeRequest") {
+        Some(Value::Object(object)) => json!({
+            "enabled_at": object.get("enabledAt").cloned().unwrap_or(Value::Null),
+            "merge_method": object.get("mergeMethod").cloned().unwrap_or(Value::Null),
+        }),
+        _ => Value::Null,
+    };
+    let queue_entry = match pull.get("mergeQueueEntry") {
+        Some(Value::Object(object)) => json!({
+            "id": object.get("id").cloned().unwrap_or(Value::Null),
+            "position": object.get("position").cloned().unwrap_or(Value::Null),
+            "state": object.get("state").cloned().unwrap_or(Value::Null),
+        }),
+        _ => Value::Null,
+    };
+    let auto_merge_enabled = !auto_merge.is_null();
+    let merge_queue_enqueued = !queue_entry.is_null();
+    json!({
+        "state": pull.get("state").cloned().unwrap_or(Value::Null),
+        "auto_merge": auto_merge,
+        "auto_merge_enabled": auto_merge_enabled,
+        "merge_queue_entry": queue_entry,
+        "merge_queue_enqueued": merge_queue_enqueued,
+    })
+}
+
+fn merge_control_response(repo: &str, number: u32, action: &str, state: &Value) -> Value {
+    let mut projected = project_merge_controls(state);
+    if let Some(object) = projected.as_object_mut() {
+        object.insert("repo".to_owned(), json!(repo));
+        object.insert("pull_number".to_owned(), json!(number));
+        object.insert("action".to_owned(), json!(action));
+    }
+    projected
+}
+
+#[allow(clippy::too_many_lines)] // reason: one flat table of PR metadata and merge-control operations.
+async fn pull_controls_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppError> {
+    let repo = req.repo.as_str();
+    match req.op {
+        GithubOp::PullsReviewersRequest => {
+            let number = need(req.pull_number, "pull_number")?;
+            let reviewers = need(req.reviewers.as_ref(), "reviewers")?;
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/pulls/{number}/requested_reviewers"),
+                Some(&json!({ "reviewers": reviewers })),
+            )
+            .await?;
+            read_back_pull(api, repo, number).await
+        }
+        GithubOp::PullsAssigneesAdd => {
+            let number = need(req.pull_number, "pull_number")?;
+            let assignees = need(req.assignees.as_ref(), "assignees")?;
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/issues/{number}/assignees"),
+                Some(&json!({ "assignees": assignees })),
+            )
+            .await?;
+            read_back_pull(api, repo, number).await
+        }
+        GithubOp::PullsAssigneesRemove => {
+            let number = need(req.pull_number, "pull_number")?;
+            let assignees = need(req.assignees.as_ref(), "assignees")?;
+            api.expect_ok(
+                Method::DELETE,
+                &format!("/repos/{repo}/issues/{number}/assignees"),
+                Some(&json!({ "assignees": assignees })),
+            )
+            .await?;
+            read_back_pull(api, repo, number).await
+        }
+        GithubOp::PullsLabelsAdd => {
+            let number = need(req.pull_number, "pull_number")?;
+            let labels = need(req.labels.as_ref(), "labels")?;
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/issues/{number}/labels"),
+                Some(&json!({ "labels": labels })),
+            )
+            .await?;
+            read_back_pull(api, repo, number).await
+        }
+        GithubOp::PullsLabelsRemove => {
+            let number = need(req.pull_number, "pull_number")?;
+            let labels = need(req.labels.as_ref(), "labels")?;
+            for label in labels {
+                let path = format!(
+                    "/repos/{repo}/issues/{number}/labels/{}",
+                    encode_segment(label)
+                );
+                api.expect_ok(Method::DELETE, &path, None).await?;
+            }
+            read_back_pull(api, repo, number).await
+        }
+        GithubOp::PullsConvertDraft => {
+            let number = need(req.pull_number, "pull_number")?;
+            api.expect_ok(
+                Method::PATCH,
+                &format!("/repos/{repo}/pulls/{number}"),
+                Some(&json!({ "draft": true })),
+            )
+            .await
+        }
+        GithubOp::PullsAutoMergeEnable => {
+            let number = need(req.pull_number, "pull_number")?;
+            let pull_id = fetch_pull_node_id(api, repo, number).await?;
+            let merge_method = req.merge_method.map(MergeMethod::as_graphql);
+            api.graphql(
+                ENABLE_AUTO_MERGE_MUTATION,
+                json!({ "pullRequestId": pull_id, "mergeMethod": merge_method }),
+            )
+            .await?;
+            let state = read_merge_control_state(api, repo, number).await?;
+            Ok(merge_control_response(
+                repo,
+                number,
+                "auto_merge_enabled",
+                &state,
+            ))
+        }
+        GithubOp::PullsAutoMergeDisable => {
+            let number = need(req.pull_number, "pull_number")?;
+            let pull_id = fetch_pull_node_id(api, repo, number).await?;
+            api.graphql(
+                DISABLE_AUTO_MERGE_MUTATION,
+                json!({ "pullRequestId": pull_id }),
+            )
+            .await?;
+            let state = read_merge_control_state(api, repo, number).await?;
+            Ok(merge_control_response(
+                repo,
+                number,
+                "auto_merge_disabled",
+                &state,
+            ))
+        }
+        GithubOp::PullsMergeQueueEnqueue => {
+            let number = need(req.pull_number, "pull_number")?;
+            let pull_id = fetch_pull_node_id(api, repo, number).await?;
+            api.graphql(ENQUEUE_PULL_MUTATION, json!({ "pullRequestId": pull_id }))
+                .await?;
+            let state = read_merge_control_state(api, repo, number).await?;
+            Ok(merge_control_response(
+                repo,
+                number,
+                "merge_queue_enqueued",
+                &state,
+            ))
+        }
+        GithubOp::PullsMergeQueueDequeue => {
+            let number = need(req.pull_number, "pull_number")?;
+            let pull_id = fetch_pull_node_id(api, repo, number).await?;
+            api.graphql(DEQUEUE_PULL_MUTATION, json!({ "id": pull_id }))
+                .await?;
+            let state = read_merge_control_state(api, repo, number).await?;
+            Ok(merge_control_response(
+                repo,
+                number,
+                "merge_queue_dequeued",
+                &state,
+            ))
+        }
+        GithubOp::PullsMergeState => {
+            let number = need(req.pull_number, "pull_number")?;
+            let pull = read_back_pull(api, repo, number).await?;
+            Ok(json!({
+                "repo": repo,
+                "pull_number": number,
+                "state": pull.get("state").cloned().unwrap_or(Value::Null),
+                "draft": pull.get("draft").cloned().unwrap_or(Value::Null),
+                "merged": pull.get("merged").cloned().unwrap_or(Value::Null),
+                "merged_at": pull.get("merged_at").cloned().unwrap_or(Value::Null),
+                "mergeable": pull.get("mergeable").cloned().unwrap_or(Value::Null),
+                "mergeable_state": pull.get("mergeable_state").cloned().unwrap_or(Value::Null),
+                "merge_commit_sha": pull.get("merge_commit_sha").cloned().unwrap_or(Value::Null),
+                "auto_merge": pull.get("auto_merge").cloned().unwrap_or(Value::Null),
+                "head_ref": pull.pointer("/head/ref").cloned().unwrap_or(Value::Null),
+                "head_sha": pull.pointer("/head/sha").cloned().unwrap_or(Value::Null),
+                "base_ref": pull.pointer("/base/ref").cloned().unwrap_or(Value::Null),
+                "base_sha": pull.pointer("/base/sha").cloned().unwrap_or(Value::Null),
+            }))
+        }
+        GithubOp::PullsUpdateBranch => {
+            let number = need(req.pull_number, "pull_number")?;
+            let body = req
+                .expected_head_sha
+                .as_ref()
+                .map(|sha| json!({ "expected_head_sha": sha }));
+            let result = api
+                .expect_ok(
+                    Method::PUT,
+                    &format!("/repos/{repo}/pulls/{number}/update-branch"),
+                    body.as_ref(),
+                )
+                .await?;
+            let pull = read_back_pull(api, repo, number).await?;
+            Ok(json!({
+                "repo": repo,
+                "pull_number": number,
+                "updated": true,
+                "head_sha": pull.pointer("/head/sha").cloned().unwrap_or(Value::Null),
+                "head_ref": pull.pointer("/head/ref").cloned().unwrap_or(Value::Null),
+                "state": pull.get("state").cloned().unwrap_or(Value::Null),
+                "merged": pull.get("merged").cloned().unwrap_or(Value::Null),
+                "github": result,
+            }))
+        }
+        GithubOp::PullsClose | GithubOp::PullsReopen => {
+            let number = need(req.pull_number, "pull_number")?;
+            let state = if req.op == GithubOp::PullsClose {
+                "closed"
+            } else {
+                "open"
+            };
+            api.expect_ok(
+                Method::PATCH,
+                &format!("/repos/{repo}/pulls/{number}"),
+                Some(&json!({ "state": state })),
+            )
+            .await
+        }
+        _ => Err(unexpected_op(req.op)),
+    }
+}
+
+fn project_annotations(items: &[Value], run_id: u64, run_name: Option<&str>) -> (Vec<Value>, bool) {
+    let mut truncated = items.len() > MAX_ANNOTATIONS;
+    let mut annotations = Vec::with_capacity(items.len().min(MAX_ANNOTATIONS));
+    for item in items.iter().take(MAX_ANNOTATIONS) {
+        let (message, message_clipped) = clip_text(
+            item.get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            MAX_BODY_BYTES,
+        );
+        let (title, title_clipped) = clip_text(
+            item.get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            MAX_TITLE_BYTES,
+        );
+        let (raw_details, details_clipped) = clip_text(
+            item.get("raw_details")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            MAX_BODY_BYTES,
+        );
+        if message_clipped || title_clipped || details_clipped {
+            truncated = true;
+        }
+        annotations.push(json!({
+            "check_run_id": run_id,
+            "check_run_name": run_name,
+            "path": item.get("path").cloned().unwrap_or(Value::Null),
+            "start_line": item.get("start_line").cloned().unwrap_or(Value::Null),
+            "end_line": item.get("end_line").cloned().unwrap_or(Value::Null),
+            "start_column": item.get("start_column").cloned().unwrap_or(Value::Null),
+            "end_column": item.get("end_column").cloned().unwrap_or(Value::Null),
+            "annotation_level": item.get("annotation_level").cloned().unwrap_or(Value::Null),
+            "message": message,
+            "title": title,
+            "raw_details": raw_details,
+            "blob_href": item.get("blob_href").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    (annotations, truncated)
+}
+
+fn project_job(job: &Value) -> (Value, bool) {
+    let mut truncated = false;
+    let mut steps = Vec::new();
+    if let Some(items) = job.get("steps").and_then(Value::as_array) {
+        if items.len() > MAX_JOB_STEPS {
+            truncated = true;
+        }
+        for step in items.iter().take(MAX_JOB_STEPS) {
+            steps.push(json!({
+                "number": step.get("number").cloned().unwrap_or(Value::Null),
+                "name": step.get("name").cloned().unwrap_or(Value::Null),
+                "status": step.get("status").cloned().unwrap_or(Value::Null),
+                "conclusion": step.get("conclusion").cloned().unwrap_or(Value::Null),
+                "started_at": step.get("started_at").cloned().unwrap_or(Value::Null),
+                "completed_at": step.get("completed_at").cloned().unwrap_or(Value::Null),
+            }));
+        }
+    }
+    (
+        json!({
+            "id": job.get("id").cloned().unwrap_or(Value::Null),
+            "name": job.get("name").cloned().unwrap_or(Value::Null),
+            "status": job.get("status").cloned().unwrap_or(Value::Null),
+            "conclusion": job.get("conclusion").cloned().unwrap_or(Value::Null),
+            "started_at": job.get("started_at").cloned().unwrap_or(Value::Null),
+            "completed_at": job.get("completed_at").cloned().unwrap_or(Value::Null),
+            "html_url": job.get("html_url").cloned().unwrap_or(Value::Null),
+            "steps": steps,
+        }),
+        truncated,
+    )
+}
+
+fn project_artifact(artifact: &Value) -> Value {
+    json!({
+        "id": artifact.get("id").cloned().unwrap_or(Value::Null),
+        "name": artifact.get("name").cloned().unwrap_or(Value::Null),
+        "size_in_bytes": artifact.get("size_in_bytes").cloned().unwrap_or(Value::Null),
+        "expired": artifact.get("expired").cloned().unwrap_or(Value::Null),
+        "created_at": artifact.get("created_at").cloned().unwrap_or(Value::Null),
+        "expires_at": artifact.get("expires_at").cloned().unwrap_or(Value::Null),
+        "updated_at": artifact.get("updated_at").cloned().unwrap_or(Value::Null),
+        "archive_download_url": artifact
+            .get("archive_download_url")
+            .cloned()
+            .unwrap_or(Value::Null),
+    })
+}
+
+#[allow(clippy::too_many_lines)] // reason: four flat CI-detail read operations over the same API.
+async fn actions_details_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppError> {
+    let repo = req.repo.as_str();
+    match req.op {
+        GithubOp::ChecksAnnotationsList => {
+            if let Some(check_run_id) = req.check_run_id {
+                let raw = api
+                    .expect_ok(
+                        Method::GET,
+                        &format!("/repos/{repo}/check-runs/{check_run_id}/annotations"),
+                        None,
+                    )
+                    .await?;
+                let items = raw.as_array().map_or(&[], Vec::as_slice);
+                let (annotations, truncated) = project_annotations(items, check_run_id, None);
+                Ok(json!({
+                    "repo": repo,
+                    "check_run_id": check_run_id,
+                    "sha": Value::Null,
+                    "annotations": annotations,
+                    "total": items.len(),
+                    "truncated": truncated,
+                }))
+            } else {
+                let sha = need(req.sha.as_deref(), "sha")?;
+                let path = format!(
+                    "/repos/{repo}/commits/{}/check-runs?per_page=100&page=1",
+                    encode_path(sha)
+                );
+                let body = api.expect_ok(Method::GET, &path, None).await?;
+                let runs = body["check_runs"].as_array().cloned().unwrap_or_default();
+                let mut annotations: Vec<Value> = Vec::new();
+                let mut truncated = runs.len() > MAX_ANNOTATION_CHECK_RUNS;
+                for run in runs.iter().take(MAX_ANNOTATION_CHECK_RUNS) {
+                    let Some(run_id) = run.get("id").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let run_name = run.get("name").and_then(Value::as_str);
+                    let raw = api
+                        .expect_ok(
+                            Method::GET,
+                            &format!("/repos/{repo}/check-runs/{run_id}/annotations"),
+                            None,
+                        )
+                        .await?;
+                    let items = raw.as_array().map_or(&[], Vec::as_slice);
+                    let remaining = MAX_ANNOTATIONS.saturating_sub(annotations.len());
+                    if items.len() > remaining {
+                        truncated = true;
+                    }
+                    let keep = items.len().min(remaining);
+                    let (mut projected, clipped) =
+                        project_annotations(&items[..keep], run_id, run_name);
+                    if clipped {
+                        truncated = true;
+                    }
+                    annotations.append(&mut projected);
+                }
+                Ok(json!({
+                    "repo": repo,
+                    "check_run_id": Value::Null,
+                    "sha": sha,
+                    "annotations": annotations,
+                    "truncated": truncated,
+                }))
+            }
+        }
+        GithubOp::ActionsRunsJobsGet => {
+            let run_id = need(req.run_id, "run_id")?;
+            let mut jobs: Vec<Value> = Vec::new();
+            let mut total = 0u64;
+            let mut page = 1u32;
+            let mut truncated = false;
+            let page_size = usize::try_from(MAX_PER_PAGE).unwrap_or(usize::MAX);
+            loop {
+                let path =
+                    format!("/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&page={page}");
+                let body = api.expect_ok(Method::GET, &path, None).await?;
+                if let Some(count) = body.get("total_count").and_then(Value::as_u64) {
+                    total = count;
+                }
+                let items = body["jobs"].as_array().cloned().unwrap_or_default();
+                let remaining = MAX_ACTION_JOBS.saturating_sub(jobs.len());
+                for item in items.iter().take(remaining) {
+                    let (projected, steps_truncated) = project_job(item);
+                    if steps_truncated {
+                        truncated = true;
+                    }
+                    jobs.push(projected);
+                }
+                if items.len() > remaining {
+                    truncated = true;
+                    break;
+                }
+                if items.len() < page_size
+                    || u64::try_from(jobs.len()).unwrap_or(u64::MAX) >= total
+                    || page >= 10
+                {
+                    break;
+                }
+                page += 1;
+            }
+            if total > u64::try_from(jobs.len()).unwrap_or(u64::MAX) {
+                truncated = true;
+            }
+            Ok(json!({
+                "repo": repo,
+                "run_id": run_id,
+                "jobs": jobs,
+                "total_count": total,
+                "truncated": truncated,
+            }))
+        }
+        GithubOp::ActionsArtifactsList => {
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            push_paging(&mut pairs, req);
+            let path = match req.run_id {
+                Some(run_id) => format!(
+                    "/repos/{repo}/actions/runs/{run_id}/artifacts{}",
+                    query_string(&pairs)
+                ),
+                None => format!("/repos/{repo}/actions/artifacts{}", query_string(&pairs)),
+            };
+            let body = api.expect_ok(Method::GET, &path, None).await?;
+            let items = body["artifacts"].as_array().map_or(&[], Vec::as_slice);
+            let total = body
+                .get("total_count")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| u64::try_from(items.len()).unwrap_or(u64::MAX));
+            let artifacts: Vec<Value> = items
+                .iter()
+                .take(MAX_ARTIFACTS)
+                .map(project_artifact)
+                .collect();
+            Ok(json!({
+                "repo": repo,
+                "run_id": req.run_id,
+                "artifacts": artifacts,
+                "total_count": total,
+                "truncated": items.len() > MAX_ARTIFACTS,
+            }))
+        }
+        GithubOp::ActionsArtifactDownload => {
+            let artifact_id = need(req.artifact_id, "artifact_id")?;
+            let cap = req.max_bytes.map_or(MAX_ARTIFACT_DOWNLOAD_BYTES, |value| {
+                usize::try_from(value).unwrap_or(MAX_ARTIFACT_DOWNLOAD_BYTES)
+            });
+            let path = format!("/repos/{repo}/actions/artifacts/{artifact_id}/zip");
+            let (bytes, content_type, truncated) = api.download_bounded(&path, cap).await?;
+            Ok(json!({
+                "repo": repo,
+                "artifact_id": artifact_id,
+                "encoding": "base64",
+                "content_type": content_type,
+                "bytes": bytes.len(),
+                "content": base64_encode(&bytes),
+                "truncated": truncated,
+            }))
+        }
+        _ => Err(unexpected_op(req.op)),
+    }
+}
+
+fn project_ruleset_summary(ruleset: &Value) -> Value {
+    json!({
+        "id": ruleset.get("id").cloned().unwrap_or(Value::Null),
+        "name": ruleset.get("name").cloned().unwrap_or(Value::Null),
+        "target": ruleset.get("target").cloned().unwrap_or(Value::Null),
+        "source_type": ruleset.get("source_type").cloned().unwrap_or(Value::Null),
+        "source": ruleset.get("source").cloned().unwrap_or(Value::Null),
+        "enforcement": ruleset.get("enforcement").cloned().unwrap_or(Value::Null),
+        "created_at": ruleset.get("created_at").cloned().unwrap_or(Value::Null),
+        "updated_at": ruleset.get("updated_at").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn push_unique(values: &mut Vec<String>, value: &str) {
+    if !values.iter().any(|existing| existing.as_str() == value) {
+        values.push(value.to_owned());
+    }
+}
+
+fn repo_allowed_merge_methods(meta: &Value) -> Vec<String> {
+    let mut methods = Vec::new();
+    for (key, method) in [
+        ("allow_merge_commit", "merge"),
+        ("allow_squash_merge", "squash"),
+        ("allow_rebase_merge", "rebase"),
+    ] {
+        if meta.get(key).and_then(Value::as_bool).unwrap_or(true) {
+            methods.push(method.to_owned());
+        }
+    }
+    methods
+}
+
+fn summarize_ruleset(ruleset: &Value, meta: &Value) -> Value {
+    let mut required_checks: Vec<String> = Vec::new();
+    let mut required_approvals: Option<u64> = None;
+    let mut allowed_merge_methods: Option<Vec<String>> = None;
+    if let Some(rules) = ruleset.get("rules").and_then(Value::as_array) {
+        for rule in rules {
+            let kind = rule.get("type").and_then(Value::as_str).unwrap_or_default();
+            let parameters = rule.get("parameters");
+            match kind {
+                "required_status_checks" => {
+                    if let Some(checks) = parameters
+                        .and_then(|params| params.get("required_status_checks"))
+                        .and_then(Value::as_array)
+                    {
+                        for check in checks {
+                            if let Some(context) = check.get("context").and_then(Value::as_str) {
+                                push_unique(&mut required_checks, context);
+                            }
+                        }
+                    }
+                }
+                "pull_request" => {
+                    if let Some(count) = parameters
+                        .and_then(|params| params.get("required_approving_review_count"))
+                        .and_then(Value::as_u64)
+                    {
+                        required_approvals =
+                            Some(required_approvals.map_or(count, |prev| prev.max(count)));
+                    }
+                    if let Some(methods) = parameters
+                        .and_then(|params| params.get("allowed_merge_methods"))
+                        .and_then(Value::as_array)
+                    {
+                        let list: Vec<String> = methods
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect();
+                        if !list.is_empty() {
+                            allowed_merge_methods = Some(list);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    json!({
+        "ruleset": project_ruleset_summary(ruleset),
+        "required_checks": required_checks,
+        "required_approvals": required_approvals,
+        "allowed_merge_methods": allowed_merge_methods
+            .unwrap_or_else(|| repo_allowed_merge_methods(meta)),
+        "auto_merge_enabled": meta
+            .get("allow_auto_merge")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn project_release(release: &Value) -> (Value, bool) {
+    let raw = release
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (body, truncated) = clip_text(raw, MAX_RELEASE_BODY_BYTES);
+    (
+        json!({
+            "id": release.get("id").cloned().unwrap_or(Value::Null),
+            "tag_name": release.get("tag_name").cloned().unwrap_or(Value::Null),
+            "name": release.get("name").cloned().unwrap_or(Value::Null),
+            "draft": release.get("draft").cloned().unwrap_or(Value::Null),
+            "prerelease": release.get("prerelease").cloned().unwrap_or(Value::Null),
+            "created_at": release.get("created_at").cloned().unwrap_or(Value::Null),
+            "published_at": release.get("published_at").cloned().unwrap_or(Value::Null),
+            "html_url": release.get("html_url").cloned().unwrap_or(Value::Null),
+            "author": release
+                .pointer("/author/login")
+                .cloned()
+                .unwrap_or(Value::Null),
+            "body": body,
+        }),
+        truncated,
+    )
+}
+
+#[allow(clippy::too_many_lines)] // reason: seven flat release/tag/rules read and write operations.
+async fn releases_rules_group(api: &Api<'_>, req: &GithubRequest) -> Result<Value, AppError> {
+    let repo = req.repo.as_str();
+    match req.op {
+        GithubOp::TagsList => {
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            push_paging(&mut pairs, req);
+            let path = format!("/repos/{repo}/tags{}", query_string(&pairs));
+            let body = api.expect_ok(Method::GET, &path, None).await?;
+            let items = body.as_array().map_or(&[], Vec::as_slice);
+            let tags: Vec<Value> = items
+                .iter()
+                .take(MAX_TAGS)
+                .map(|tag| {
+                    json!({
+                        "name": tag.get("name").cloned().unwrap_or(Value::Null),
+                        "sha": tag.pointer("/commit/sha").cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "repo": repo,
+                "tags": tags,
+                "total": items.len(),
+                "truncated": items.len() > MAX_TAGS,
+            }))
+        }
+        GithubOp::TagsCreate => {
+            let tag = need(req.tag.as_deref(), "tag")?;
+            let sha = need(req.sha.as_deref(), "sha")?;
+            api.expect_ok(
+                Method::POST,
+                &format!("/repos/{repo}/git/refs"),
+                Some(&json!({
+                    "ref": format!("refs/tags/{tag}"),
+                    "sha": sha,
+                })),
+            )
+            .await?;
+            let read_path = format!("/repos/{repo}/git/ref/tags/{}", encode_path(tag));
+            let reference = api.expect_ok(Method::GET, &read_path, None).await?;
+            Ok(json!({
+                "repo": repo,
+                "tag": tag,
+                "created": true,
+                "ref": reference
+                    .get("ref")
+                    .cloned()
+                    .unwrap_or_else(|| json!(format!("refs/tags/{tag}"))),
+                "sha": reference.pointer("/object/sha").cloned().unwrap_or(Value::Null),
+                "object": reference.get("object").cloned().unwrap_or(Value::Null),
+            }))
+        }
+        GithubOp::ReleasesList => {
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            push_paging(&mut pairs, req);
+            let path = format!("/repos/{repo}/releases{}", query_string(&pairs));
+            let body = api.expect_ok(Method::GET, &path, None).await?;
+            let items = body.as_array().map_or(&[], Vec::as_slice);
+            let mut truncated = items.len() > MAX_RELEASES;
+            let mut releases = Vec::with_capacity(items.len().min(MAX_RELEASES));
+            for item in items.iter().take(MAX_RELEASES) {
+                let (projected, clipped) = project_release(item);
+                if clipped {
+                    truncated = true;
+                }
+                releases.push(projected);
+            }
+            Ok(json!({
+                "repo": repo,
+                "releases": releases,
+                "total": items.len(),
+                "truncated": truncated,
+            }))
+        }
+        GithubOp::ReleasesCreate => {
+            let tag = need(req.tag.as_deref(), "tag")?;
+            let mut body = Map::new();
+            body.insert("tag_name".to_owned(), json!(tag));
+            if let Some(name) = &req.title {
+                body.insert("name".to_owned(), json!(name));
+            }
+            if let Some(text) = &req.body {
+                body.insert("body".to_owned(), json!(text));
+            }
+            if let Some(draft) = req.draft {
+                body.insert("draft".to_owned(), json!(draft));
+            }
+            if let Some(prerelease) = req.prerelease {
+                body.insert("prerelease".to_owned(), json!(prerelease));
+            }
+            if let Some(target) = &req.target_commitish {
+                body.insert("target_commitish".to_owned(), json!(target));
+            }
+            let created = api
+                .expect_ok(
+                    Method::POST,
+                    &format!("/repos/{repo}/releases"),
+                    Some(&Value::Object(body)),
+                )
+                .await?;
+            let release_id = created.get("id").and_then(Value::as_u64).ok_or_else(|| {
+                AppError::coded(
+                    StatusCode::BAD_GATEWAY,
+                    "github_api_error",
+                    "GitHub returned no release id".to_owned(),
+                )
+            })?;
+            let read_back = api
+                .expect_ok(
+                    Method::GET,
+                    &format!("/repos/{repo}/releases/{release_id}"),
+                    None,
+                )
+                .await?;
+            let (projected, body_truncated) = project_release(&read_back);
+            let mut response = projected;
+            if let Some(object) = response.as_object_mut() {
+                object.insert("repo".to_owned(), json!(repo));
+                object.insert("created".to_owned(), json!(true));
+                object.insert("body_truncated".to_owned(), json!(body_truncated));
+            }
+            Ok(response)
+        }
+        GithubOp::RulesetsList => {
+            let body = api
+                .expect_ok(Method::GET, &format!("/repos/{repo}/rulesets"), None)
+                .await?;
+            let items = body.as_array().map_or(&[], Vec::as_slice);
+            let rulesets: Vec<Value> = items
+                .iter()
+                .take(MAX_RULESETS)
+                .map(project_ruleset_summary)
+                .collect();
+            Ok(json!({
+                "repo": repo,
+                "rulesets": rulesets,
+                "total": items.len(),
+                "truncated": items.len() > MAX_RULESETS,
+            }))
+        }
+        GithubOp::RulesetsGet => {
+            let ruleset_id = need(req.ruleset_id, "ruleset_id")?;
+            let ruleset = api
+                .expect_ok(
+                    Method::GET,
+                    &format!("/repos/{repo}/rulesets/{ruleset_id}"),
+                    None,
+                )
+                .await?;
+            let meta = api
+                .expect_ok(Method::GET, &format!("/repos/{repo}"), None)
+                .await?;
+            let mut summary = summarize_ruleset(&ruleset, &meta);
+            if let Some(object) = summary.as_object_mut() {
+                object.insert("repo".to_owned(), json!(repo));
+            }
+            Ok(summary)
+        }
+        GithubOp::BranchProtectionGet => {
+            let branch = normalize_branch(need(req.branch.as_deref(), "branch")?);
+            if branch.is_empty() {
+                return Err(bad("branch is empty after normalization".to_owned()));
+            }
+            let protection = api
+                .expect_ok(
+                    Method::GET,
+                    &format!("/repos/{repo}/branches/{}/protection", encode_path(&branch)),
+                    None,
+                )
+                .await?;
+            let meta = api
+                .expect_ok(Method::GET, &format!("/repos/{repo}"), None)
+                .await?;
+            let mut required_checks: Vec<String> = Vec::new();
+            if let Some(status_checks) = protection
+                .get("required_status_checks")
+                .and_then(Value::as_object)
+            {
+                if let Some(contexts) = status_checks.get("contexts").and_then(Value::as_array) {
+                    for context in contexts {
+                        if let Some(text) = context.as_str() {
+                            push_unique(&mut required_checks, text);
+                        }
+                    }
+                }
+                if let Some(checks) = status_checks.get("checks").and_then(Value::as_array) {
+                    for check in checks {
+                        if let Some(text) = check.get("context").and_then(Value::as_str) {
+                            push_unique(&mut required_checks, text);
+                        }
+                    }
+                }
+            }
+            let required_approvals = protection
+                .pointer("/required_pull_request_reviews/required_approving_review_count")
+                .and_then(Value::as_u64);
+            let enforce_admins = protection
+                .pointer("/enforce_admins/enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let required_linear_history = protection
+                .pointer("/required_linear_history/enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(json!({
+                "repo": repo,
+                "branch": branch,
+                "protected": true,
+                "required_checks": required_checks,
+                "required_approvals": required_approvals,
+                "allowed_merge_methods": repo_allowed_merge_methods(&meta),
+                "auto_merge_enabled": meta
+                    .get("allow_auto_merge")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                "enforce_admins": enforce_admins,
+                "required_linear_history": required_linear_history,
+            }))
+        }
+        _ => Err(unexpected_op(req.op)),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // CI snapshot used by the worker-side `ci_wait` job
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -3348,6 +5189,33 @@ fn validate_assignees(assignees: &[String]) -> Result<(), AppError> {
     }
     for assignee in assignees {
         validate_login("assignee", assignee)?;
+    }
+    Ok(())
+}
+
+fn validate_reviewers(reviewers: &[String]) -> Result<(), AppError> {
+    if reviewers.len() > MAX_REVIEWERS {
+        return Err(bad(format!(
+            "reviewers carries {} entries, over the {MAX_REVIEWERS}-reviewer cap",
+            reviewers.len()
+        )));
+    }
+    for reviewer in reviewers {
+        validate_login("reviewer", reviewer)?;
+    }
+    Ok(())
+}
+
+fn validate_thread_id(thread_id: &str) -> Result<(), AppError> {
+    let valid = !thread_id.is_empty()
+        && thread_id.len() <= MAX_THREAD_ID_BYTES
+        && thread_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'='));
+    if !valid {
+        return Err(bad(format!(
+            "thread_id must be 1..={MAX_THREAD_ID_BYTES} characters of [A-Za-z0-9_=-]"
+        )));
     }
     Ok(())
 }

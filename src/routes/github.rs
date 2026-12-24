@@ -45,25 +45,79 @@ use crate::tenant::{TenantHeader, TenantId};
 )]
 pub async fn execute(
     State(state): State<AppState>,
-    _tenant: TenantId,
+    tenant: TenantId,
     payload: Result<Json<GithubRequest>, JsonRejection>,
 ) -> Response {
-    let result = async {
-        let req = match payload {
-            Ok(Json(req)) => req,
-            Err(rejection) => return Err(AppError::BadRequest(rejection.body_text())),
-        };
-        let lists = GithubAllowlists {
-            source: &state.source_repos,
-            output: &state.output_repos,
-            admin: &state.github_admin_repos,
-        };
-        let body = github_gateway::execute(state.github_app.as_deref(), &lists, &req).await?;
-        Ok::<_, AppError>(Json(body))
+    let req = match payload {
+        Ok(Json(req)) => req,
+        Err(rejection) => {
+            return AppError::BadRequest(rejection.body_text()).into_response();
+        }
+    };
+    let lists = GithubAllowlists {
+        source: &state.source_repos,
+        output: &state.output_repos,
+        admin: &state.github_admin_repos,
+    };
+    let result = github_gateway::execute(state.github_app.as_deref(), &lists, &req).await;
+    let number = req.pull_number.or(req.issue_number);
+    match &result {
+        Ok(_) => audit_call(
+            req.op.as_str(),
+            &req.repo,
+            number,
+            tenant.as_str(),
+            "ok",
+            None,
+        ),
+        Err(error) => audit_call(
+            req.op.as_str(),
+            &req.repo,
+            number,
+            tenant.as_str(),
+            "error",
+            Some(error_code(error)),
+        ),
     }
-    .await;
     match result {
-        Ok(body) => body.into_response(),
+        Ok(body) => Json(body).into_response(),
         Err(error) => error.into_response(),
     }
+}
+
+fn error_code(error: &AppError) -> &'static str {
+    match error {
+        AppError::Coded { code, .. } => code,
+        AppError::BadRequest(_) => "invalid_request",
+        AppError::Unauthorized(_) => "unauthorized",
+        AppError::NotFound(_) => "not_found",
+        AppError::Conflict(_) => "conflict",
+        AppError::Unavailable(_) => "unavailable",
+        AppError::PayloadTooLarge(_) => "payload_too_large",
+        AppError::RequestTimeout(_) => "request_timeout",
+        AppError::Database(_) => "internal",
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // reason: one structured audit record with its own fields.
+fn audit_call(
+    op: &str,
+    repo: &str,
+    number: Option<u32>,
+    tenant: &str,
+    outcome: &str,
+    error_code: Option<&str>,
+) {
+    let number_value = number.map_or(0u64, u64::from);
+    let error_code = error_code.unwrap_or("");
+    tracing::info!(
+        target: "github_audit",
+        op = op,
+        repo = repo,
+        number = number_value,
+        tenant = tenant,
+        outcome = outcome,
+        error_code = error_code,
+        "github gateway call"
+    );
 }
