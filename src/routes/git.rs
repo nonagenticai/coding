@@ -18,7 +18,8 @@ use crate::error::AppError;
 use crate::tenant::{TenantHeader, TenantId};
 use crate::workspace_git::state::{
     self as git_state, GitBranchRequest, GitCommitRequest, GitDiffRequest, GitFetchRequest,
-    GitPushRequest, GitRestoreRequest, GitStatusRequest,
+    GitMergeRequest, GitOperationRequest, GitPushRequest, GitRebaseRequest, GitRestoreRequest,
+    GitStatusRequest,
 };
 use crate::workspace_git::{pr_validation, remote};
 use crate::workspace_store;
@@ -200,13 +201,143 @@ pub async fn git_branch(
     ))
 }
 
+/// Merge a fetched base branch or commit into a workspace branch (fast-forward or merge
+/// commit); conflicts stop with a bounded report and materialised markers.
+///
+/// # Errors
+///
+/// `workspace_not_found`/`branch_not_found`/`commit_not_found` (404),
+/// `revision_conflict`/`workspace_git_dirty`/`merge_conflict`/`operation_in_progress` (409),
+/// `git_invalid` (400), `401` without tenant.
+#[utoipa::path(
+    post,
+    path = "/api/git/merge",
+    tag = "git",
+    params(TenantHeader),
+    request_body = GitMergeRequest,
+    responses(
+        (status = 200, description = "Merge completed or up to date", body = serde_json::Value),
+        (status = 400, description = "Invalid request, branch or source"),
+        (status = 401, description = "Missing or invalid tenant"),
+        (status = 404, description = "Workspace, branch or commit not found"),
+        (status = 409, description = "Conflict report, dirty tree, revision conflict or operation in progress"),
+    )
+)]
+pub async fn git_merge(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<GitMergeRequest>, JsonRejection>,
+) -> Result<Json<Value>, AppError> {
+    let req = parse_body(payload)?;
+    Ok(Json(
+        git_state::merge(&state.pool, tenant.as_str(), &req).await?,
+    ))
+}
+
+/// Rebase a workspace branch onto a fetched base branch or commit; conflicts stop with a
+/// bounded report and materialised markers.
+///
+/// # Errors
+///
+/// `workspace_not_found`/`branch_not_found`/`commit_not_found` (404),
+/// `revision_conflict`/`workspace_git_dirty`/`rebase_conflict`/`operation_in_progress` (409),
+/// `git_invalid` (400), `401` without tenant.
+#[utoipa::path(
+    post,
+    path = "/api/git/rebase",
+    tag = "git",
+    params(TenantHeader),
+    request_body = GitRebaseRequest,
+    responses(
+        (status = 200, description = "Rebase completed or up to date", body = serde_json::Value),
+        (status = 400, description = "Invalid request, branch or base"),
+        (status = 401, description = "Missing or invalid tenant"),
+        (status = 404, description = "Workspace, branch or commit not found"),
+        (status = 409, description = "Conflict report, dirty tree, revision conflict or operation in progress"),
+    )
+)]
+pub async fn git_rebase(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<GitRebaseRequest>, JsonRejection>,
+) -> Result<Json<Value>, AppError> {
+    let req = parse_body(payload)?;
+    Ok(Json(
+        git_state::rebase(&state.pool, tenant.as_str(), &req).await?,
+    ))
+}
+
+/// Complete an in-progress merge or rebase with the resolved working tree.
+///
+/// # Errors
+///
+/// `workspace_not_found`/`branch_not_found` (404),
+/// `revision_conflict`/`merge_conflict`/`rebase_conflict`/`no_operation` (409),
+/// `git_invalid` (400), `401` without tenant.
+#[utoipa::path(
+    post,
+    path = "/api/git/continue",
+    tag = "git",
+    params(TenantHeader),
+    request_body = GitOperationRequest,
+    responses(
+        (status = 200, description = "Operation completed", body = serde_json::Value),
+        (status = 400, description = "Invalid request or branch"),
+        (status = 401, description = "Missing or invalid tenant"),
+        (status = 404, description = "Workspace or branch not found"),
+        (status = 409, description = "Unresolved conflicts, revision conflict or no operation"),
+    )
+)]
+pub async fn git_continue(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<GitOperationRequest>, JsonRejection>,
+) -> Result<Json<Value>, AppError> {
+    let req = parse_body(payload)?;
+    Ok(Json(
+        git_state::continue_operation(&state.pool, tenant.as_str(), &req).await?,
+    ))
+}
+
+/// Abort an in-progress merge or rebase and restore the pre-operation tree.
+///
+/// # Errors
+///
+/// `workspace_not_found` (404), `revision_conflict`/`no_operation` (409), `git_invalid` (400),
+/// `401` without tenant.
+#[utoipa::path(
+    post,
+    path = "/api/git/abort",
+    tag = "git",
+    params(TenantHeader),
+    request_body = GitOperationRequest,
+    responses(
+        (status = 200, description = "Operation aborted and tree restored", body = serde_json::Value),
+        (status = 400, description = "Invalid request or branch"),
+        (status = 401, description = "Missing or invalid tenant"),
+        (status = 404, description = "Workspace not found"),
+        (status = 409, description = "Revision conflict or no operation"),
+    )
+)]
+pub async fn git_abort(
+    State(state): State<AppState>,
+    tenant: TenantId,
+    payload: Result<Json<GitOperationRequest>, JsonRejection>,
+) -> Result<Json<Value>, AppError> {
+    let req = parse_body(payload)?;
+    Ok(Json(
+        git_state::abort_operation(&state.pool, tenant.as_str(), &req).await?,
+    ))
+}
+
 /// Explicitly push a committed workspace branch to an allowlisted private GitHub repository.
 ///
 /// # Errors
 ///
-/// `github_permission_denied` (403), `workspace_git_dirty`/`workspace_base_stale` (409),
-/// `workspace_not_found`/`branch_not_found` (404), `github_not_configured` (503),
-/// `github_api_error` (retryable), `git_invalid` (400), `401` without tenant.
+/// `github_permission_denied` (403 off allowlist), `protected_branch` (403),
+/// `workspace_git_dirty`/`non_fast_forward` (409), `workspace_not_found`/`branch_not_found`
+/// (404), `github_not_configured` (503), `github_api_error` (retryable), `git_invalid` (400),
+/// `401` without tenant.
 #[utoipa::path(
     post,
     path = "/api/git/push",
@@ -364,5 +495,9 @@ pub fn router() -> utoipa_axum::router::OpenApiRouter<AppState> {
         .routes(routes!(git_branch))
         .routes(routes!(git_push))
         .routes(routes!(git_fetch))
+        .routes(routes!(git_merge))
+        .routes(routes!(git_rebase))
+        .routes(routes!(git_continue))
+        .routes(routes!(git_abort))
         .routes(routes!(pr_validation))
 }
