@@ -487,8 +487,9 @@ fn handle(method: &str, path: &str, body: &Value, state: &mut FakeState) -> Resp
         return json_reply(200, Value::Array(state.labels.clone()));
     }
     let label_prefix = format!("/repos/{REPO}/issues/7/labels/");
-    if method == "DELETE" && path.starts_with(&label_prefix) {
-        let label = path.trim_start_matches(label_prefix.as_str());
+    if method == "DELETE"
+        && let Some(label) = path.strip_prefix(label_prefix.as_str())
+    {
         state
             .labels
             .retain(|item| item.get("name").and_then(Value::as_str) != Some(label));
