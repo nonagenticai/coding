@@ -63,7 +63,7 @@ pub enum ActionGroup {
 
 impl ActionGroup {
     /// Every action group, in declaration order (the closed set `CODING_MCP_TOOLS` accepts).
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Execution,
         Self::Analysis,
         Self::Security,
@@ -76,6 +76,7 @@ impl ActionGroup {
         Self::Packages,
         Self::Annotations,
         Self::Projects,
+        Self::DevEnv,
     ];
 
     /// Stable wire spelling.
