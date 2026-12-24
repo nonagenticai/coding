@@ -13,6 +13,7 @@ pub mod config;
 pub mod contracts;
 pub mod db;
 pub mod deliver;
+pub mod dev_env;
 pub mod domain;
 pub mod error;
 pub mod github;
@@ -91,7 +92,8 @@ pub struct AppState {
         (name = "sources", description = "Upload a working tree a job can run against"),
         (name = "workspaces", description = "Editable working trees: read, search, apply, diff"),
         (name = "projects", description = "Groups of repositories with combined graph, statistics and architecture"),
-        (name = "github", description = "Typed server-side GitHub gateway for issues, branches, commits, PRs, Actions and workflows")
+        (name = "github", description = "Typed server-side GitHub gateway for issues, branches, commits, PRs, Actions and workflows"),
+        (name = "dev-envs", description = "Dev-environment spec resolution and provenance")
     ),
     components(schemas(crate::contracts::report::Report))
 )]
@@ -122,6 +124,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .merge(routes::sessions::router())
         .merge(routes::annotations::router())
         .merge(routes::webhooks::router())
+        .merge(routes::dev_envs::router())
         .merge(routes::packages::router())
 }
 

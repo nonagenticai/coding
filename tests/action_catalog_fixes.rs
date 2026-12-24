@@ -480,3 +480,115 @@ fn scan_is_one_honest_entry_and_every_binding_serializes() {
         );
     }
 }
+
+// @verify=CC-U9-08
+#[test]
+fn dev_env_catalog_declares_bounded_fields() {
+    let entry = action_catalog::find("dev_env.resolve").expect("dev_env.resolve");
+    assert_eq!(entry.group, ActionGroup::DevEnv);
+    assert_eq!(entry.target, ExecutionTarget::Workspace);
+    assert_eq!(entry.endpoint.method, "POST");
+    assert_eq!(entry.endpoint.path, "/api/dev-envs/resolve");
+    assert_eq!(
+        entry.binding,
+        ActionBinding::Route {
+            method: "POST",
+            path: "/api/dev-envs/resolve"
+        }
+    );
+
+    for name in [
+        "image",
+        "setup",
+        "services",
+        "env",
+        "resources",
+        "workdir",
+        "override",
+        "reason",
+    ] {
+        let descriptor = field(&entry, name);
+        match name {
+            "override" => assert_eq!(descriptor.kind, FieldKind::Boolean),
+            "image" => {
+                assert_eq!(descriptor.kind, FieldKind::String);
+                assert!(
+                    descriptor
+                        .limits
+                        .as_ref()
+                        .and_then(|limits| limits.max_length)
+                        .is_some(),
+                    "image must be bounded"
+                );
+            }
+            "workdir" => {
+                assert_eq!(descriptor.kind, FieldKind::Path);
+                assert!(
+                    descriptor
+                        .limits
+                        .as_ref()
+                        .and_then(|limits| limits.max_length)
+                        .is_some(),
+                    "workdir must be bounded"
+                );
+            }
+            "reason" => {
+                assert_eq!(descriptor.kind, FieldKind::String);
+                assert_eq!(
+                    descriptor
+                        .limits
+                        .as_ref()
+                        .and_then(|limits| limits.max_length),
+                    Some(1000)
+                );
+            }
+            _ => assert!(
+                descriptor
+                    .limits
+                    .as_ref()
+                    .and_then(|limits| limits.max_length)
+                    .is_some(),
+                "{name} must declare a byte bound"
+            ),
+        }
+    }
+
+    let required: Vec<&str> = entry
+        .fields
+        .iter()
+        .filter(|descriptor| descriptor.required)
+        .map(|descriptor| descriptor.name)
+        .collect();
+    assert_eq!(required, vec!["workspace_id"]);
+
+    let image = "ghcr.io/example/dev@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let built = entry
+        .build_request(&object(json!({
+            "workspace_id": "00000000-0000-4000-8000-000000000001",
+            "image": image,
+            "setup": r#"[{"argv":["true"]}]"#,
+            "services": r#"[{"name":"web","argv":["serve"]}]"#,
+            "env": r#"[{"name":"RUST_LOG","value":"info"}]"#,
+            "resources": r#"{"cpu":2,"memory_mi":4096,"disk_gi":20}"#,
+            "workdir": ".",
+            "override": true,
+            "reason": "manifest image outdated"
+        })))
+        .expect("dev_env.resolve builds");
+    assert_eq!(built.method, "POST");
+    assert_eq!(built.path, "/api/dev-envs/resolve");
+    assert_eq!(built.body["image"], image);
+    assert_eq!(built.body["setup"], json!([{"argv": ["true"]}]));
+    assert_eq!(
+        built.body["services"],
+        json!([{"name": "web", "argv": ["serve"]}])
+    );
+    assert_eq!(
+        built.body["env"],
+        json!([{"name": "RUST_LOG", "value": "info"}])
+    );
+    assert_eq!(built.body["resources"]["cpu"], 2);
+    assert_eq!(built.body["workdir"], ".");
+    assert_eq!(built.body["override"], true);
+    assert_eq!(built.body["reason"], "manifest image outdated");
+}

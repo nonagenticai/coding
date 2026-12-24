@@ -9,6 +9,7 @@ pub mod analyze;
 pub mod annotations;
 pub mod build;
 pub mod contracts;
+pub mod dev_env;
 pub mod gateway;
 pub mod git;
 pub mod github;
@@ -56,6 +57,8 @@ pub enum ActionGroup {
     Annotations,
     /// Tenant-scoped project groups of workspace repositories.
     Projects,
+    /// Dev-environment definition and resolution.
+    DevEnv,
 }
 
 impl ActionGroup {
@@ -75,6 +78,7 @@ impl ActionGroup {
             Self::Packages => "packages",
             Self::Annotations => "annotations",
             Self::Projects => "projects",
+            Self::DevEnv => "dev_env",
         }
     }
 }
@@ -705,6 +709,7 @@ pub fn catalog() -> ActionCatalog {
     actions.extend(packages::entries());
     actions.extend(annotations::entries());
     actions.extend(projects::entries());
+    actions.extend(dev_env::entries());
     ActionCatalog {
         version: CATALOG_VERSION,
         actions,

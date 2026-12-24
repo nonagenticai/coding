@@ -3,6 +3,7 @@ pub mod annotations;
 pub mod artifacts;
 pub mod capabilities;
 pub mod contracts;
+pub mod dev_envs;
 pub mod git;
 pub mod github;
 pub mod health;
