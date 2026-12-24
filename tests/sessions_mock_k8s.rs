@@ -186,8 +186,40 @@ async fn open_session(state: &AppState, workspace_id: &str) -> (String, Value) {
     let status = opened.status();
     let body = body_json(opened).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["status"], "opening");
     let id = body["id"].as_str().expect("session id").to_owned();
-    (id, body)
+    let open_body = wait_open(state, &id).await;
+    (id, open_body)
+}
+
+/// Poll `session.status` until the detached open finishes and the row reads `open`.
+async fn wait_open(state: &AppState, session_id: &str) -> Value {
+    for _ in 0..500 {
+        let resp = post_json(state, "/api/sessions/status", json!({"id": session_id})).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        match body["status"].as_str() {
+            Some("open") => return body,
+            Some("opening") => tokio::time::sleep(Duration::from_millis(10)).await,
+            other => panic!("session did not open: status {other:?}"),
+        }
+    }
+    panic!("session did not open in time");
+}
+
+/// Poll `session.status` until the detached open records a terminal failure.
+async fn wait_failed(state: &AppState, session_id: &str) -> Value {
+    for _ in 0..500 {
+        let resp = post_json(state, "/api/sessions/status", json!({"id": session_id})).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        match body["status"].as_str() {
+            Some("failed") => return body,
+            Some("opening") => tokio::time::sleep(Duration::from_millis(10)).await,
+            other => panic!("session did not fail: status {other:?}"),
+        }
+    }
+    panic!("session did not fail in time");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -293,6 +325,9 @@ struct MockState {
     pods: HashMap<String, Value>,
     phase: String,
     phase_script: VecDeque<String>,
+    /// Sticky waiting reason (e.g. `ImagePullBackOff`) once a scripted fatal phase fired, so
+    /// every reader — status polls and the open completion alike — sees the same Failed Pod.
+    waiting_reason: Option<String>,
     create_override: Option<(u16, String)>,
     get_error: Option<(u16, String)>,
     get_override_pod: Option<Value>,
@@ -312,6 +347,7 @@ impl Default for MockState {
             pods: HashMap::new(),
             phase: "Running".to_owned(),
             phase_script: VecDeque::new(),
+            waiting_reason: None,
             create_override: None,
             get_error: None,
             get_override_pod: None,
@@ -356,11 +392,13 @@ impl MockServer {
         let mut state = self.state.lock().expect("mock state lock");
         state.phase = phase.to_owned();
         state.phase_script.clear();
+        state.waiting_reason = None;
     }
 
     fn script_phases(&self, phases: &[&str]) {
         let mut state = self.state.lock().expect("mock state lock");
         state.phase_script = phases.iter().map(|phase| (*phase).to_owned()).collect();
+        state.waiting_reason = None;
     }
 
     fn set_create_override(&self, status: u16, body: &str) {
@@ -611,6 +649,7 @@ fn get_pod(state: &mut MockState, name: &str) -> Action {
             }
             "ImagePullBackOff" => {
                 state.phase = "Pending".to_owned();
+                state.waiting_reason = Some("ImagePullBackOff".to_owned());
                 pod["status"] = json!({
                     "phase": "Pending",
                     "containerStatuses": [{
@@ -624,6 +663,14 @@ fn get_pod(state: &mut MockState, name: &str) -> Action {
                 pod["status"] = json!({"phase": phase});
             }
         }
+    } else if let Some(reason) = &state.waiting_reason {
+        pod["status"] = json!({
+            "phase": state.phase,
+            "containerStatuses": [{
+                "name": "session",
+                "state": {"waiting": {"reason": reason}}
+            }]
+        });
     } else {
         pod["status"] = json!({"phase": state.phase});
     }
@@ -1063,13 +1110,27 @@ async fn open_materializes_over_websocket_exec_and_close_verifies_deletion() {
     )
     .await;
     assert_eq!(opened.status(), StatusCode::CREATED);
-    let open_body = body_json(opened).await;
-    let session_id = open_body["id"].as_str().expect("session id").to_owned();
-    let pod_name = open_body["pod_name"].as_str().expect("pod name").to_owned();
+    let opening_body = body_json(opened).await;
+    let session_id = opening_body["id"].as_str().expect("session id").to_owned();
+    let pod_name = opening_body["pod_name"]
+        .as_str()
+        .expect("pod name")
+        .to_owned();
+    assert_eq!(opening_body["status"], "opening");
+    assert_eq!(opening_body["ttl_seconds"], 900);
+    assert_eq!(opening_body["ttl_clamped"], false);
+    assert_eq!(opening_body["created_by"], "agent-1");
+    assert_eq!(opening_body["workspace_id"], workspace_id);
+    assert_eq!(opening_body["revision"], revision);
+    assert_eq!(opening_body["synced_revision"], revision);
+    assert_eq!(pod_name, format!("coding-session-{session_id}"));
+
+    // The open is asynchronous: a background task waits for the Pod, materialises the tree
+    // and marks the row open; status polling observes it.
+    let open_body = wait_open(&state, &session_id).await;
     assert_eq!(open_body["status"], "open");
     assert_eq!(open_body["pod_phase"], "running");
     assert_eq!(open_body["ttl_seconds"], 900);
-    assert_eq!(open_body["ttl_clamped"], false);
     assert_eq!(open_body["created_by"], "agent-1");
     assert_eq!(open_body["workspace_id"], workspace_id);
     assert_eq!(open_body["revision"], revision);
@@ -1609,8 +1670,9 @@ async fn open_status_teardown_and_reap_error_paths_against_mock_kube() {
     let state = state_for(&db.pool);
     let (workspace_id, _) = create_workspace(&db.pool, &[]).await;
 
-    // Pending -> Running: the open path polls the Pod phase until it is ready.
-    mock.script_phases(&["Pending", "Running"]);
+    // Pending -> Running: the open stays `opening` while the Pod is pending and completes only
+    // once the detached completion observes Running.
+    mock.script_phases(&["Pending", "Pending", "Running"]);
     mock.clear_requests();
     let opened = post_json(
         &state,
@@ -1619,9 +1681,15 @@ async fn open_status_teardown_and_reap_error_paths_against_mock_kube() {
     )
     .await;
     assert_eq!(opened.status(), StatusCode::CREATED);
-    let open_body = body_json(opened).await;
-    let session1 = open_body["id"].as_str().expect("id").to_owned();
-    let pod1 = open_body["pod_name"].as_str().expect("pod").to_owned();
+    let opening_body = body_json(opened).await;
+    assert_eq!(opening_body["status"], "opening");
+    let session1 = opening_body["id"].as_str().expect("id").to_owned();
+    let pod1 = opening_body["pod_name"].as_str().expect("pod").to_owned();
+    let first_status = post_json(&state, "/api/sessions/status", json!({"id": session1})).await;
+    let first_status_body = body_json(first_status).await;
+    assert_eq!(first_status_body["status"], "opening");
+    assert_eq!(first_status_body["pod_phase"], "pending");
+    let open_body = wait_open(&state, &session1).await;
     assert_eq!(open_body["pod_phase"], "running");
     let pod_path1 = format!("/api/v1/namespaces/coding-runs/pods/{pod1}");
     let gets = mock
@@ -1629,7 +1697,10 @@ async fn open_status_teardown_and_reap_error_paths_against_mock_kube() {
         .iter()
         .filter(|request| request.method == "GET" && request.path() == pod_path1)
         .count();
-    assert_eq!(gets, 2, "wait_running polled pending then running");
+    assert!(
+        gets >= 2,
+        "wait_running polled pending then running ({gets})"
+    );
 
     // Pod API errors surface as pod_phase unknown with pod_error, never fabricated running.
     mock.set_get_error(500, "api down");
@@ -1779,7 +1850,8 @@ async fn open_status_teardown_and_reap_error_paths_against_mock_kube() {
     assert_eq!(rows[0].1, "pod_create_failed");
     assert!(!rows[0].2);
 
-    // Fatal waiting reason turns a Pending Pod into Failed; open tears it down and reports it.
+    // Fatal waiting reason turns a Pending Pod into Failed; the detached open completion tears
+    // it down, records the row failed and status reports that failure.
     mock.script_phases(&["ImagePullBackOff"]);
     let fatal = post_json(
         &state,
@@ -1787,14 +1859,14 @@ async fn open_status_teardown_and_reap_error_paths_against_mock_kube() {
         json!({"workspace_id": workspace_id, "opt_in": true}),
     )
     .await;
-    assert_eq!(fatal.status(), StatusCode::BAD_GATEWAY);
-    let fatal_body = body_json(fatal).await;
-    assert_eq!(fatal_body["error"]["code"], "session_pod_failed");
-    assert_eq!(fatal_body["error"]["details"]["pod_phase"], "failed");
-    assert_eq!(
-        fatal_body["error"]["details"]["teardown"]["verified_absent"],
-        true
-    );
+    assert_eq!(fatal.status(), StatusCode::CREATED);
+    let fatal_opening = body_json(fatal).await;
+    assert_eq!(fatal_opening["status"], "opening");
+    let fatal_id = fatal_opening["id"].as_str().expect("id").to_owned();
+    let fatal_body = wait_failed(&state, &fatal_id).await;
+    assert_eq!(fatal_body["status"], "failed");
+    assert_eq!(fatal_body["close_reason"], "pod_not_running");
+    assert_eq!(fatal_body["teardown"]["verified_absent"], true);
     let fatal_row: (String, String, bool) = sqlx::query_as(
         "SELECT status, close_reason, teardown_verified FROM workspace_sessions \
          WHERE tenant_id = $1 AND close_reason = 'pod_not_running'",
@@ -1877,7 +1949,10 @@ async fn open_waits_while_pod_status_is_not_yet_populated() {
     let status = opened.status();
     let body = body_json(opened).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    assert_eq!(body["pod_phase"], "running");
+    assert_eq!(body["status"], "opening");
+    let session_id = body["id"].as_str().expect("id").to_owned();
+    let open_body = wait_open(&state, &session_id).await;
+    assert_eq!(open_body["pod_phase"], "running");
     let gets = mock
         .requests()
         .iter()
@@ -1885,6 +1960,9 @@ async fn open_waits_while_pod_status_is_not_yet_populated() {
             request.method == "GET" && request.path().contains("/pods/coding-session-")
         })
         .count();
-    assert_eq!(gets, 2, "wait_running polled until the phase was populated");
+    assert!(
+        gets >= 2,
+        "wait_running polled until the phase was populated ({gets})"
+    );
     db.finish().await;
 }

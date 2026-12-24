@@ -35,6 +35,9 @@ use super::store;
 
 /// Materialisation of a workspace into a new Pod is bounded by this timeout.
 const MATERIALIZE_TIMEOUT_SECONDS: u64 = 120;
+/// How often an in-flight open refreshes the row's `updated_at` heartbeat, so the reaper can
+/// tell a live start (a cold runner-image pull can take minutes) from an abandoned one.
+const OPEN_HEARTBEAT_SECONDS: u64 = 5;
 /// How long a service launch script may take before it is reported failed.
 const SERVICE_START_TIMEOUT_SECONDS: u64 = 15;
 /// How long a service stop script may take (it waits up to 5 s before SIGKILL).
@@ -360,13 +363,19 @@ async fn require_running_pod(
 }
 
 /// Open a session: validate, ensure the workspace revision is pinned, create the session Pod,
-/// wait for it to run, materialise the workspace tree, and record the row as open.
+/// and return immediately with the row in `opening` state. A background task waits for the Pod
+/// to run, materialises the pinned workspace tree and marks the row `open` (or fails it and
+/// tears the Pod down); callers poll [`status`] until it reads `open` or `failed`.
+///
+/// The wait is detached from the request because a cold pull of the runner image takes minutes
+/// on a kata node (measured 3m37s on mf1, 2026-12-24) while HTTP callers have far shorter
+/// budgets (Envoy route timeouts, Claude Code's MCP tool-call limit).
 ///
 /// # Errors
 ///
 /// Missing opt-in (`400`), invalid TTL/label (`400`), missing/foreign workspace (`404`),
-/// revision pin mismatch (`409`), Kubernetes runtime unavailable (`503`), and Pod create/wait/
-/// materialisation failures (`502`, with the failed row recorded for reaping).
+/// revision pin mismatch (`409`), Kubernetes runtime unavailable (`503`), and Pod create
+/// failures (`502`, with the failed row recorded for reaping).
 #[allow(clippy::too_many_lines)] // reason: one sequential open protocol; order is the contract.
 pub async fn open(
     state: &AppState,
@@ -446,77 +455,117 @@ pub async fn open(
         return Err(kube_error(error));
     }
 
-    let phase = match kube.wait_running(&pod_name, SESSION_READY_TIMEOUT).await {
-        Ok(phase) => phase,
-        Err(error) => {
-            let report = teardown_pod(&kube, &pod_name).await;
-            let _ = store::mark_failed(
-                &state.pool,
-                tenant,
-                &id,
-                "pod_wait_failed",
-                Some(&report),
-                None,
-            )
-            .await;
-            return Err(kube_error(error));
+    spawn_open_completion(
+        state.pool.clone(),
+        kube,
+        tenant.to_owned(),
+        id.clone(),
+        pod_name.clone(),
+        tree,
+    );
+    // The Pod was just created and its phase has not been observed; callers poll status.
+    build_view(&row, PodPhase::Unknown, None, ttl_clamped)
+}
+
+/// Start the detached completion of an asynchronous open.
+fn spawn_open_completion(
+    pool: PgPool,
+    kube: SessionKube,
+    tenant: String,
+    id: String,
+    pod_name: String,
+    tree: crate::workspace::Tree,
+) {
+    tokio::spawn(async move {
+        if let Err(error) = complete_open(&pool, &kube, &tenant, &id, &pod_name, &tree).await {
+            tracing::warn!(session = %id, error = %error, "session open completion failed");
         }
+    });
+}
+
+/// Finish an asynchronous open: wait for the Pod to reach `Running`, materialise the pinned
+/// workspace tree and mark the row `open`. While this runs a heartbeat refreshes the row's
+/// `updated_at` so the reaper only treats a silent row as abandoned. Any failure tears the Pod
+/// down and records the row failed — except when the session was already closed or expired
+/// meanwhile, which [`store::mark_failed`] leaves untouched.
+async fn complete_open(
+    pool: &PgPool,
+    kube: &SessionKube,
+    tenant: &str,
+    id: &str,
+    pod_name: &str,
+    tree: &crate::workspace::Tree,
+) -> Result<(), AppError> {
+    let heartbeat = {
+        let pool = pool.clone();
+        let tenant = tenant.to_owned();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(OPEN_HEARTBEAT_SECONDS));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match store::touch_opening(&pool, &tenant, &id).await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        tracing::warn!(session = %id, error = %error, "session open heartbeat failed");
+                    }
+                }
+            }
+        })
     };
+    let outcome = finish_open(pool, kube, tenant, id, pod_name, tree).await;
+    heartbeat.abort();
+    match outcome {
+        Ok(()) => Ok(()),
+        Err((reason, error)) => {
+            let report = teardown_pod(kube, pod_name).await;
+            let _ = store::mark_failed(pool, tenant, id, reason, Some(&report), None).await;
+            Err(*error)
+        }
+    }
+}
+
+/// The wait + materialise + mark-open sequence, tagged with the `close_reason` a failure is
+/// recorded under.
+async fn finish_open(
+    pool: &PgPool,
+    kube: &SessionKube,
+    tenant: &str,
+    id: &str,
+    pod_name: &str,
+    tree: &crate::workspace::Tree,
+) -> Result<(), (&'static str, Box<AppError>)> {
+    let phase = kube
+        .wait_running(pod_name, SESSION_READY_TIMEOUT)
+        .await
+        .map_err(|error| ("pod_wait_failed", Box::new(kube_error(error))))?;
     if phase != PodPhase::Running {
-        let report = teardown_pod(&kube, &pod_name).await;
-        let _ = store::mark_failed(
-            &state.pool,
-            tenant,
-            &id,
+        return Err((
             "pod_not_running",
-            Some(&report),
-            None,
-        )
-        .await;
-        return Err(AppError::coded(
-            StatusCode::BAD_GATEWAY,
-            "session_pod_failed",
-            format!(
-                "session pod {pod_name} did not reach Running (phase {})",
-                phase.as_str()
-            ),
-        )
-        .with_details(json!({"pod_phase": phase.as_str(), "teardown": report})));
+            Box::new(AppError::coded(
+                StatusCode::BAD_GATEWAY,
+                "session_pod_failed",
+                format!(
+                    "session pod {pod_name} did not reach Running (phase {})",
+                    phase.as_str()
+                ),
+            )),
+        ));
     }
-
-    if let Some(archive) = exec_plan::materialize_archive(&tree)?
-        && let Err(error) = materialize(&kube, &pod_name, &archive).await
+    if let Some(archive) = exec_plan::materialize_archive(tree)
+        .map_err(|error| ("materialize_failed", Box::new(error)))?
     {
-        let report = teardown_pod(&kube, &pod_name).await;
-        let _ = store::mark_failed(
-            &state.pool,
-            tenant,
-            &id,
-            "materialize_failed",
-            Some(&report),
-            None,
-        )
-        .await;
-        return Err(error);
+        materialize(kube, pod_name, &archive)
+            .await
+            .map_err(|error| ("materialize_failed", Box::new(error)))?;
     }
-
-    let row = match store::mark_open(&state.pool, tenant, &id).await {
-        Ok(row) => row,
-        Err(error) => {
-            let report = teardown_pod(&kube, &pod_name).await;
-            let _ = store::mark_failed(
-                &state.pool,
-                tenant,
-                &id,
-                "open_record_failed",
-                Some(&report),
-                None,
-            )
-            .await;
-            return Err(error);
-        }
-    };
-    build_view(&row, PodPhase::Running, None, ttl_clamped)
+    store::mark_open(pool, tenant, id)
+        .await
+        .map(|_| ())
+        .map_err(|error| ("open_record_failed", Box::new(error)))
 }
 
 async fn materialize(kube: &SessionKube, pod_name: &str, archive: &[u8]) -> Result<(), AppError> {

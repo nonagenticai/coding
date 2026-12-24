@@ -241,7 +241,7 @@ pub fn entries() -> Vec<ActionEntry> {
         entry(
             "session.open",
             "Open workspace session",
-            "Opt-in TTL-bounded sandbox Pod holding a pinned workspace revision; the workspace is materialised into the Pod.",
+            "Opt-in TTL-bounded sandbox Pod holding a pinned workspace revision. Returns immediately with status `opening`: the Pod starts and the workspace is materialised in the background (a cold runner-image pull can take minutes). Poll session.status until it reads `open` or `failed` before exec/services/sync.",
             ActionBinding::Session(SessionAction::Open),
             ENDPOINT_OPEN,
             vec![

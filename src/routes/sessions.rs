@@ -375,12 +375,12 @@ pub struct ReapSessionsResponse {
     pub sessions: Vec<ReapItem>,
 }
 
-/// Open a session.
+/// Open a session: `201` with the row `opening`; poll status until `open` or `failed`.
 ///
 /// # Errors
 ///
 /// `session_opt_in_required`, `session_ttl_invalid`, `session_invalid`, `workspace_not_found`,
-/// `revision_conflict`, `session_runtime_unavailable`, or a Pod/materialisation failure.
+/// `revision_conflict`, `session_runtime_unavailable`, or a Pod create failure.
 #[utoipa::path(
     post,
     path = "/api/sessions/open",

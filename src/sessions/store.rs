@@ -154,7 +154,8 @@ pub async fn get(pool: &PgPool, tenant: &str, id: &str) -> Result<SessionRow, Ap
     row.ok_or_else(|| session_not_found(id))
 }
 
-/// Transition an `opening` row to `open`.
+/// Transition an `opening` row to `open`. The TTL clock starts now: the full requested TTL is
+/// available from the moment the session becomes usable, however long a cold Pod start took.
 ///
 /// # Errors
 ///
@@ -164,7 +165,9 @@ pub async fn mark_open(pool: &PgPool, tenant: &str, id: &str) -> Result<SessionR
     let row: Option<SessionRow> = sqlx::query_as(
         r#"
         UPDATE workspace_sessions
-        SET status = 'open', updated_at = now()
+        SET status = 'open',
+            expires_at = now() + (ttl_seconds::bigint * interval '1 second'),
+            updated_at = now()
         WHERE tenant_id = $1 AND id = $2::uuid AND status = 'opening'
         RETURNING id::text AS id,
                   tenant_id,
@@ -202,7 +205,10 @@ pub async fn mark_open(pool: &PgPool, tenant: &str, id: &str) -> Result<SessionR
     })
 }
 
-/// Mark a session failed, optionally recording a teardown report and services list.
+/// Mark a session failed, optionally recording a teardown report and services list. Only an
+/// `opening` or `open` row is changed: a session already `closed` or `expired` keeps its
+/// terminal state (a late failure from a detached open task never overwrites a close), and the
+/// current row is returned unchanged.
 ///
 /// # Errors
 ///
@@ -228,7 +234,7 @@ pub async fn mark_failed(
             services = COALESCE($6::jsonb, services),
             closed_at = COALESCE(closed_at, now()),
             updated_at = now()
-        WHERE tenant_id = $1 AND id = $2::uuid
+        WHERE tenant_id = $1 AND id = $2::uuid AND status IN ('opening', 'open')
         RETURNING id::text AS id,
                   tenant_id,
                   workspace_id::text AS workspace_id,
@@ -260,7 +266,29 @@ pub async fn mark_failed(
     .fetch_optional(pool)
     .await
     .map_err(|error| map_uuid(error, id))?;
-    row.ok_or_else(|| session_not_found(id))
+    if let Some(row) = row {
+        return Ok(row);
+    }
+    get(pool, tenant, id).await
+}
+
+/// Refresh the `updated_at` heartbeat of an `opening` row. Returns `true` while the row is
+/// still opening, `false` once it moved on (opened, closed, expired or failed).
+///
+/// # Errors
+///
+/// `AppError::BadRequest` for a malformed id and `AppError::Database` on failure.
+pub async fn touch_opening(pool: &PgPool, tenant: &str, id: &str) -> Result<bool, AppError> {
+    let result = sqlx::query(
+        "UPDATE workspace_sessions SET updated_at = now() \
+         WHERE tenant_id = $1 AND id = $2::uuid AND status = 'opening'",
+    )
+    .bind(tenant)
+    .bind(id)
+    .execute(pool)
+    .await
+    .map_err(|error| map_uuid(error, id))?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Record a teardown attempt and its resulting status (`closed`, `expired`, `failed` or an
@@ -568,9 +596,10 @@ pub async fn replace_service(
     Ok(updated)
 }
 
-/// Rows the reaper should tear down: expired `open` sessions, stale `opening` rows, and
-/// `expired`/`failed` rows whose Pod teardown was never verified. `tenant = None` sweeps every
-/// tenant (the worker-side reaper hook); a route passes its own tenant.
+/// Rows the reaper should tear down: expired `open` sessions, `opening` rows whose heartbeat is
+/// stale (an abandoned start — a live open refreshes `updated_at`), and `expired`/`failed` rows
+/// whose Pod teardown was never verified. `tenant = None` sweeps every tenant (the worker-side
+/// reaper); a route passes its own tenant.
 ///
 /// # Errors
 ///
@@ -606,10 +635,9 @@ pub async fn due_for_reap(
         FROM workspace_sessions
         WHERE ($1::text IS NULL OR tenant_id = $1)
           AND (
-              (status IN ('open', 'opening')
-               AND (expires_at <= now()
-                    OR (status = 'opening'
-                        AND created_at <= now() - ($3::bigint * interval '1 second'))))
+              (status = 'open' AND expires_at <= now())
+              OR (status = 'opening'
+                  AND updated_at <= now() - ($3::bigint * interval '1 second'))
               OR (status = 'expired' AND teardown_verified = false)
               OR (status = 'failed' AND teardown_verified = false)
           )

@@ -3495,7 +3495,7 @@ const sessionEntries: Record<string, unknown>[] = [
 		'open',
 		'session.open',
 		'Open workspace session',
-		'Opt-in TTL-bounded sandbox Pod holding a pinned workspace revision; the workspace is materialised into the Pod.',
+		'Opt-in TTL-bounded sandbox Pod holding a pinned workspace revision. Returns immediately with status `opening`: the Pod starts and the workspace is materialised in the background (a cold runner-image pull can take minutes). Poll session.status until it reads `open` or `failed` before exec/services/sync.',
 		'/api/sessions/open',
 		[
 			str('workspace_id', 'Workspace', 'Workspace id returned by workspace create/list; tenant-scoped.', {

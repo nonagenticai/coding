@@ -63,11 +63,41 @@ jobs:
             /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h /
 
+      - name: set up buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: log in to ghcr.io (main only)
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
       # ⛔ Built on every matching run, pushed only from main. Gating the build on the push
       #   condition is how a Dockerfile stops being compiled at all until release day; the
       #   private-era workflow made exactly that mistake and had it recorded in its header.
+      #
+      # The GHCR registry cache is load-bearing, not an optimisation. A classic `docker build`
+      # on a fresh runner starts from scratch and produces new layer digests for all 46 layers
+      # of the image, so every coding `main` merge forced a full 1.8 GB re-pull on every kata
+      # node (measured 3m37s on mf1, 2026-12-24; a session open waited on it). With the cache
+      # the unchanged toolchain layers keep their digests and a node pulls only the layers
+      # that actually changed (the new `coding-runner` binary). `cache-to` writes only from
+      # main (a fork PR's token is read-only); `cache-from` reads the public package
+      # anonymously on PRs.
       - name: build
-        run: docker build --file images/runner/Dockerfile --tag "$IMG" .
+        env:
+          PUSH_MAIN: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        run: |
+          set -euo pipefail
+          args=(
+            --file images/runner/Dockerfile
+            --tag "$IMG"
+            --cache-from "type=registry,ref=$REF:buildcache"
+            --load
+            .
+          )
+          if [ "$PUSH_MAIN" = "true" ]; then
+            args=(--cache-to "type=registry,ref=$REF:buildcache,mode=max" "${args[@]}")
+          fi
+          docker buildx build "${args[@]}"
 
       # The only property this image must have at build time: it execs. The real proof is a
       # kata Pod running a job, which no docker step can substitute for.
@@ -78,7 +108,6 @@ jobs:
         if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
         run: |
           set -euo pipefail
-          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           sha="sha-${GITHUB_SHA::7}"
           run="$(printf 'main-%06d' "${{ github.run_number }}")"
           for tag in "$sha" "$run" latest; do

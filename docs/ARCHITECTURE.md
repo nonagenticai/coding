@@ -749,7 +749,12 @@ the JSON body):
   `/recommendations`, `/parse/failures`, `/parse/junit`, `/parse/coverage`;
   `POST /api/quality/check`, `/history`, `/trends`.
 - **sessions**: `POST /api/sessions/open`, `/status`, `/close`, `/exec`, `/services/start`,
-  `/services/list`, `/services/stop`, `/services/probe`, `/sync`, `/reap`.
+  `/services/list`, `/services/stop`, `/services/probe`, `/sync`, `/reap`. `open` answers
+  `201` immediately with the row in `opening` state; a detached task waits for the Pod
+  (up to 480 s, covering a cold runner-image pull), materialises the pinned workspace tree and
+  marks the row `open` (or `failed` + teardown), refreshing a 5 s `updated_at` heartbeat while
+  it runs. Clients poll `/status` until `open` or `failed`; the worker sweeps expired sessions
+  and `opening` rows whose heartbeat is stale (>120 s) on its reaper tick.
 - **packages**: `POST /api/packages/status`, `/install`, `/upgrade/in-range`, `/upgrade/major`,
   `/upgrade/cve`, `/add`, `/remove`, `/replace`, `/system/known`, `/system/detect`,
   `/system/dockerfile`, `/system/ci`, `/system/script` (deterministic shell install script for
