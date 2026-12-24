@@ -501,9 +501,7 @@ impl GitHubApp {
         private_key_ref: &str,
         key_root: Option<&Path>,
     ) -> Result<Self, String> {
-        let root_key = key_root
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let root_key = key_root.map_or_default(|path| path.to_string_lossy().into_owned());
         let key = format!(
             "{tenant}\u{1f}{app_id}\u{1f}{installation_id}\u{1f}{private_key_ref}\u{1f}{root_key}"
         );
