@@ -235,11 +235,11 @@ async fn dev_env_manifest_resolves_and_records_provenance() {
     assert_eq!(body["ports"], json!([8080]));
 
     let row: (String, String, String, String, String, Value) = sqlx::query_as(
-        r#"
+        r"
         SELECT provenance, manifest_path, manifest_hash, image_digest, state, spec
         FROM workspace_dev_envs
         WHERE tenant_id = $1 AND workspace_id = $2::uuid
-        "#,
+        ",
     )
     .bind(TENANT)
     .bind(&workspace_id)
