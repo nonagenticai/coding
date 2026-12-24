@@ -1646,7 +1646,7 @@ async fn store_record(
     let spec_json = serde_json::to_value(&record.spec).map_err(|error| {
         AppError::Unavailable(format!("dev-env spec could not be serialised: {error}"))
     })?;
-    let resource_profile = serde_json::to_value(&record.spec.resources).map_err(|error| {
+    let resource_profile = serde_json::to_value(record.spec.resources).map_err(|error| {
         AppError::Unavailable(format!(
             "dev-env resources could not be serialised: {error}"
         ))
