@@ -717,6 +717,9 @@ pub enum AnalyzeFamily {
     Quality,
     /// Security rules (clippy, ruff `S`, semgrep community rules).
     Hunts,
+    /// Public-symbol doc coverage, missing docs, TODO/commented-code inventories, stale
+    /// references, broken relative links and docs-sync (`coding.documentation/1`).
+    Documentation,
 }
 
 impl AnalyzeFamily {
@@ -730,6 +733,7 @@ impl AnalyzeFamily {
             Self::Dependency => "dependency",
             Self::Quality => "quality",
             Self::Hunts => "hunts",
+            Self::Documentation => "documentation",
         }
     }
 }
@@ -744,6 +748,14 @@ pub const MAX_ANALYZE_SCOPE_LANGUAGES: usize = 32;
 pub const MAX_DUPLICATION_MIN_TOKENS: u32 = 100_000;
 /// The largest accepted `duplication.min_lines`.
 pub const MAX_DUPLICATION_MIN_LINES: u32 = 10_000;
+/// The largest accepted `documentation.max_files`.
+pub const MAX_DOCUMENTATION_MAX_FILES: u32 = 5_000;
+/// The most changed line ranges `changed.changed_lines` may carry.
+pub const MAX_CHANGED_LINE_RANGES: usize = 5_000;
+/// The most distinct files `changed.changed_lines` may name.
+pub const MAX_CHANGED_FILES: usize = 500;
+/// The longest accepted `changed.base_revision`, in bytes.
+pub const MAX_CHANGED_BASE_REVISION_BYTES: usize = 256;
 
 /// The path and language scope an analyze request applies to file-walking families
 /// (`structure`, `complexity`, `duplication`). Omitted/empty means no scope restriction.
@@ -1021,20 +1033,130 @@ impl DuplicationOptions {
     }
 }
 
-/// The `analyze` family selection, scope and duplication options.
+/// One inclusive changed-line range in a workspace file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangedLineRange {
+    /// Workspace-relative path of the changed file.
+    pub path: String,
+    /// First changed line (1-based, inclusive).
+    pub start_line: u32,
+    /// Last changed line (1-based, inclusive).
+    pub end_line: u32,
+}
+
+/// A diff basis for checks that need one (docs-sync, new suppressions, patch coverage).
+/// `changed` is valid for any analyze request; checks that need it report `not_computed`
+/// with a reason when it is absent and never report clean.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangedSpec {
+    /// Workspace revision or git ref the change is relative to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
+    /// Explicit changed line ranges (at most [`MAX_CHANGED_FILES`] distinct files).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_lines: Vec<ChangedLineRange>,
+}
+
+impl ChangedSpec {
+    /// Whether neither a base revision nor any changed line range is supplied.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.base_revision.is_none() && self.changed_lines.is_empty()
+    }
+}
+
+/// Request options for the `documentation` family. Closed and bounded; valid only when the
+/// family is selected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentationOptions {
+    /// Maximum eligible files read before the scan is marked incomplete (1..=5000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_files: Option<u32>,
+}
+
+impl DocumentationOptions {
+    /// Whether every field is at its default (used to omit the object on the wire).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Request options for the `design` family. Closed struct; fields are added with that family.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DesignOptions {}
+
+impl DesignOptions {
+    /// Whether every field is at its default (used to omit the object on the wire).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Request options for the `data_architecture` family. Closed struct; fields are added with
+/// that family.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DataArchitectureOptions {}
+
+impl DataArchitectureOptions {
+    /// Whether every field is at its default (used to omit the object on the wire).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Request options for the `tests` family. Closed struct; fields are added with that family.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TestsOptions {}
+
+impl TestsOptions {
+    /// Whether every field is at its default (used to omit the object on the wire).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The `analyze` family selection, scope, shared diff basis and family option blocks.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnalyzeSpec {
     /// The families to run; empty/omitted means all applicable ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub families: Vec<AnalyzeFamily>,
-    /// Path/language scope for `structure`, `complexity` and `duplication`.
+    /// Path/language scope for `structure`, `complexity`, `duplication` and `documentation`.
     #[serde(default, skip_serializing_if = "AnalyzeScope::is_empty")]
     pub scope: AnalyzeScope,
     /// Duplication-family options (valid only when `families` is empty or includes
     /// `duplication`).
     #[serde(default, skip_serializing_if = "DuplicationOptions::is_default")]
     pub duplication: DuplicationOptions,
+    /// Shared diff basis for checks that need one (docs-sync, new suppressions, patch
+    /// coverage). Absent means those checks are `not_computed`, never clean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<ChangedSpec>,
+    /// Documentation-family options (valid only when `families` is empty or includes
+    /// `documentation`).
+    #[serde(default, skip_serializing_if = "DocumentationOptions::is_default")]
+    pub documentation: DocumentationOptions,
+    /// Design-family options (valid only when `families` is empty or includes `design`).
+    #[serde(default, skip_serializing_if = "DesignOptions::is_default")]
+    pub design: DesignOptions,
+    /// Data-architecture-family options (valid only when `families` is empty or includes
+    /// `data_architecture`).
+    #[serde(default, skip_serializing_if = "DataArchitectureOptions::is_default")]
+    pub data_architecture: DataArchitectureOptions,
+    /// Tests-family options (valid only when `families` is empty or includes `tests`).
+    #[serde(default, skip_serializing_if = "TestsOptions::is_default")]
+    pub tests: TestsOptions,
 }
 
 /// Canonical analyze language name for a caller-supplied alias, or `None` when unknown.
@@ -3737,6 +3859,80 @@ impl JobInput {
                          pairs:<next_pair_ordinal> (non-negative decimal, no leading zeros)",
                     ));
                 }
+            }
+        }
+        let documentation = &analyze.documentation;
+        let uses_documentation =
+            analyze.families.is_empty() || analyze.families.contains(&AnalyzeFamily::Documentation);
+        if !uses_documentation && !documentation.is_default() {
+            return Err(InputError::new(
+                "input.analyze.documentation is only valid when input.analyze.families is empty \
+                 or includes documentation",
+            ));
+        }
+        if let Some(max_files) = documentation.max_files
+            && !(1..=MAX_DOCUMENTATION_MAX_FILES).contains(&max_files)
+        {
+            return Err(InputError::new(format!(
+                "input.analyze.documentation.max_files must be between 1 and \
+                 {MAX_DOCUMENTATION_MAX_FILES}"
+            )));
+        }
+        if let Some(changed) = &analyze.changed {
+            if changed.is_empty() {
+                return Err(InputError::new(
+                    "input.analyze.changed must set base_revision or changed_lines",
+                ));
+            }
+            if let Some(base) = &changed.base_revision {
+                if base.trim().is_empty() {
+                    return Err(InputError::new(
+                        "input.analyze.changed.base_revision must not be empty",
+                    ));
+                }
+                if base.len() > MAX_CHANGED_BASE_REVISION_BYTES {
+                    return Err(InputError::new(format!(
+                        "input.analyze.changed.base_revision is over \
+                         {MAX_CHANGED_BASE_REVISION_BYTES} bytes"
+                    )));
+                }
+                if base.chars().any(char::is_control) {
+                    return Err(InputError::new(
+                        "input.analyze.changed.base_revision must not contain control characters",
+                    ));
+                }
+            }
+            if changed.changed_lines.len() > MAX_CHANGED_LINE_RANGES {
+                return Err(InputError::new(format!(
+                    "input.analyze.changed.changed_lines carries {} entries, over the \
+                     {MAX_CHANGED_LINE_RANGES}-range cap",
+                    changed.changed_lines.len()
+                )));
+            }
+            let mut changed_files = std::collections::HashSet::new();
+            for range in &changed.changed_lines {
+                crate::workspace::validate_path(&range.path).map_err(|error| {
+                    InputError::new(format!("input.analyze.changed.changed_lines: {error}"))
+                })?;
+                if range.start_line == 0 {
+                    return Err(InputError::new(
+                        "input.analyze.changed.changed_lines.start_line must be at least 1",
+                    ));
+                }
+                if range.end_line < range.start_line {
+                    return Err(InputError::new(
+                        "input.analyze.changed.changed_lines.end_line must be at least \
+                         start_line",
+                    ));
+                }
+                changed_files.insert(range.path.as_str());
+            }
+            if changed_files.len() > MAX_CHANGED_FILES {
+                return Err(InputError::new(format!(
+                    "input.analyze.changed.changed_lines names {} files, over the \
+                     {MAX_CHANGED_FILES}-file cap",
+                    changed_files.len()
+                )));
             }
         }
         Ok(())
@@ -6503,6 +6699,7 @@ mod tests {
                     use_default_excludes: Some(false),
                     ..DuplicationOptions::default()
                 },
+                ..AnalyzeSpec::default()
             }),
             ..JobInput::default()
         };
@@ -6700,6 +6897,7 @@ mod tests {
                     min_tokens: Some(50),
                     ..DuplicationOptions::default()
                 },
+                ..AnalyzeSpec::default()
             }),
             ..JobInput::default()
         };

@@ -472,6 +472,7 @@ const SCHEMAS: &[&str] = &[
     "coding.diagram/1",
     "coding.traceability/1",
     "coding.impact/1",
+    "coding.documentation/1",
     "coding.duplication/2",
     "coding.duplication/3",
     "coding.duplication/4",
@@ -718,6 +719,33 @@ const FINDINGS_CAPS: &[LimitCapability] = &[
     },
 ];
 
+const DOCUMENTATION_CAPS: &[LimitCapability] = &[
+    LimitCapability {
+        name: "max_files",
+        value: 5_000,
+        unit: "files",
+        description: "Maximum eligible files read from one tree.",
+    },
+    LimitCapability {
+        name: "max_file_bytes",
+        value: 524_288,
+        unit: "bytes",
+        description: "Maximum size of one source file read (512 KiB).",
+    },
+    LimitCapability {
+        name: "max_finding_items",
+        value: 100,
+        unit: "items",
+        description: "Maximum finding items returned in the result line.",
+    },
+    LimitCapability {
+        name: "max_file_metrics",
+        value: 100,
+        unit: "files",
+        description: "Maximum per-file coverage rows returned.",
+    },
+];
+
 const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
     AnalyzeFamilyCapability {
         name: "structure",
@@ -772,6 +800,16 @@ const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
         supported_ecosystems: HUNTS_ECOSYSTEMS,
         thresholds: &[],
         caps: FINDINGS_CAPS,
+    },
+    AnalyzeFamilyCapability {
+        name: "documentation",
+        description: "Public-symbol doc coverage, missing docs, TODO/commented-code inventories, \
+                      heuristic stale references, broken relative links and docs-sync when a \
+                      changed basis is supplied.",
+        result_key: "documentation",
+        supported_ecosystems: PARSED_ECOSYSTEMS,
+        thresholds: &[],
+        caps: DOCUMENTATION_CAPS,
     },
 ];
 
@@ -1098,7 +1136,8 @@ mod tests {
                 "duplication",
                 "dependency",
                 "quality",
-                "hunts"
+                "hunts",
+                "documentation"
             ]
         );
         assert!(
@@ -1111,6 +1150,18 @@ mod tests {
         assert_eq!(family(&doc, "dependency").result_key, "dependencies");
         assert_eq!(family(&doc, "quality").result_key, "findings");
         assert_eq!(family(&doc, "hunts").result_key, "findings");
+        let documentation = family(&doc, "documentation");
+        assert_eq!(documentation.result_key, "documentation");
+        assert!(documentation.supported_ecosystems.contains(&"rust"));
+        assert!(documentation.supported_ecosystems.contains(&"python"));
+        assert_eq!(
+            limit(documentation.caps, "max_files").value,
+            u64::try_from(crate::runner::documentation::MAX_DOCUMENTATION_FILES).expect("fits")
+        );
+        assert_eq!(
+            limit(documentation.caps, "max_finding_items").value,
+            u64::try_from(crate::runner::documentation::MAX_DOCUMENTATION_FINDINGS).expect("fits")
+        );
 
         let duplication = family(&doc, "duplication");
         assert_eq!(duplication.result_key, "duplication");

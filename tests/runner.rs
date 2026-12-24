@@ -4294,7 +4294,8 @@ async fn analyze_families_select_and_default() {
             "duplication",
             "dependency",
             "quality",
-            "hunts"
+            "hunts",
+            "documentation"
         ],
         "default is every applicable family for the detected ecosystem"
     );
@@ -4942,7 +4943,13 @@ async fn analyze_family_statuses_ran_failed_unsupported() {
         .collect();
     assert_eq!(
         names,
-        vec!["structure", "complexity", "duplication", "hunts"],
+        vec![
+            "structure",
+            "complexity",
+            "duplication",
+            "hunts",
+            "documentation"
+        ],
         "{names:?}"
     );
     let mut cancel = Cancellation::new().expect("signal handler");
