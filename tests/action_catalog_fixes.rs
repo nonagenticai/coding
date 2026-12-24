@@ -521,6 +521,7 @@ fn scan_is_one_honest_entry_and_every_binding_serializes() {
 
 // @verify=CC-U9-08
 #[test]
+#[allow(clippy::too_many_lines)] // reason: one declarative field-table check for the dev-env resolve action.
 fn dev_env_catalog_declares_bounded_fields() {
     let entry = action_catalog::find("dev_env.resolve").expect("dev_env.resolve");
     assert_eq!(entry.group, ActionGroup::DevEnv);
