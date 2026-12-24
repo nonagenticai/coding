@@ -1,0 +1,23 @@
+%% Snippet-as-file sequence — docs/plans/clean-code/ARCHITECTURE.md §3.1 (U1–U3)
+sequenceDiagram
+  autonumber
+  participant C as Caller (Claude session / API / MCP)
+  participant V as validation route
+  participant W as workspace store
+  participant S as symbols / graph
+  participant E as evaluate job
+
+  C->>V: POST /api/validation/snippet {id, path, mode: "file", code}
+  V->>W: load workspace tree at revision N
+  W-->>V: tree, revision N
+  V->>V: syntax + import binding with path
+  V->>S: outline snippet + current file, scope-aware reference resolution
+  S-->>V: unresolved references (+ bounded nearest-name suggestions)
+  V->>S: reverse Calls/Imports lookup matched through imports for removed/changed symbols
+  S-->>V: breaking call sites (path, line, reason, confidence) — dynamic access = unverified
+  V-->>C: coding.snippet_check/1 verdict, symbol diff and issues, revision unchanged
+  Note over V: read-only, no apply and no revision bump
+  opt run tests of the proposed edit
+    C->>E: POST /api/jobs {kind: evaluate, evaluate: {changes: [file, test edits], kind: "test"}}
+    E-->>C: verdict on ephemeral copy, workspace untouched
+  end

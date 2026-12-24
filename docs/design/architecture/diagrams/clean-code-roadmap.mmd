@@ -1,0 +1,36 @@
+%% Clean-code roadmap — docs/plans/clean-code/ROADMAP.md §3 (horizons H1–H5, units U1–U8)
+%% Each node is a unit with a story in docs/plans/clean-code/stories/ and a feature file in
+%% docs/plans/clean-code/features/. Arrows are dependencies only.
+flowchart TB
+  subgraph H1["H1 - Snippet truth"]
+    direction LR
+    U1["U1 - path + mode<br/>language inference, contract v2"]:::v1
+    U2["U2 - scope-aware reference check<br/>suggestions, false-positive guards"]:::v1
+    U3["U3 - snippet-as-file diff<br/>breaking call sites + confidence"]:::v1
+    U1 --> U2 --> U3
+  end
+  subgraph H2["H2 - Design and documentation"]
+    direction LR
+    U4["U4 - documentation family<br/>+ shared changed option"]:::v1
+    U5["U5 - design family<br/>Pod-recomputed graph facts"]:::v1
+  end
+  subgraph H3["H3 - Tests and coverage"]
+    U6["U6 - tests family<br/>TestsOptions inputs; coverage gate,<br/>patch coverage, test quality"]:::v1
+  end
+  subgraph H4["H4 - Data architecture"]
+    U7["U7 - data_architecture family<br/>manifest/base immutability,<br/>schema rules, Pod PG 19 drift"]:::v1
+  end
+  subgraph H5["H5 - Report and console"]
+    U8["U8 - clean_code report + console views<br/>server-action snippet form"]:::v2
+  end
+  U4 -. "changed option" .-> U6
+  U4 -. "changed option" .-> U7
+  U1 --> U8
+  U2 --> U8
+  U3 --> U8
+  U4 --> U8
+  U5 --> U8
+  U6 --> U8
+  U7 --> U8
+  classDef v1 fill:#eef3ef,stroke:#8aa596,color:#1f2a24
+  classDef v2 fill:#f7f4ea,stroke:#b9a77a,color:#1f2a24

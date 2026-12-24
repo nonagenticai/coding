@@ -1,0 +1,22 @@
+%% Snippet hallucination detection — docs/plans/clean-code/ARCHITECTURE.md §3.1
+%% Validation is static and read-only. Running tests of a proposed edit is a separate
+%% Evaluate job (evaluate.changes, evaluate.kind: test), never part of this route.
+%% Response contract: coding.snippet_check/1 (additive verdict, checks[], issues[]).
+flowchart TB
+  REQ["POST /api/validation/snippet(s)<br/>SnippetRequest { language?, code, id?, path?, mode? }"]:::v1
+  REQ --> INFER["language inferred from path when omitted<br/>validate_path(path), invalid path = 400"]:::v1
+  REQ --> SYNTAX["tree-sitter syntax<br/>validate_snippet (src/intelligence/validation.rs)"]:::v1
+  INFER --> BIND["snippet_binding::analyze_python_imports(code, tree, path)<br/>relative imports resolved"]:::v1
+  INFER --> TREE["workspace_store::load_snapshot(id)<br/>workspace tree at current revision"]:::v2
+  TREE --> REFS["scope-aware reference resolver (new, Python)<br/>snippet bindings → file scope/imports →<br/>workspace symbols via imports → builtins<br/>unresolved → issue + bounded suggestions"]:::v2
+  REFS --> AGENT["snippet-as-file (mode: file)<br/>symbol diff vs current file<br/>parameter tokens past 200-byte truncation"]:::v2
+  AGENT --> CALLERS["breaking call sites<br/>reverse Calls/Imports graph edges via imports<br/>test callers included, Confidence, dynamic = unverified"]:::v2
+  SYNTAX --> VERDICT["verdict: valid | issues | unverified | not_computed<br/>checks[] with reason, issues[] with rule, path, line, suggestion"]:::v1
+  BIND --> VERDICT
+  REFS --> VERDICT
+  CALLERS --> VERDICT
+  VERDICT -. "optional: run tests of proposed edit" .-> EVAL["POST /api/jobs kind: evaluate<br/>evaluate.changes = file + test edits<br/>evaluate.kind = test"]:::ext
+  EVAL -. "ephemeral copy in Pod; workspace untouched" .-> RUNNER["coding-runner"]:::ext
+  classDef v1 fill:#eef3ef,stroke:#8aa596,color:#1f2a24
+  classDef v2 fill:#ffffff,stroke:#8aa596,stroke-dasharray:5 3,color:#1f2a24
+  classDef ext fill:#f4f1f8,stroke:#b9acce,color:#1f2a24
