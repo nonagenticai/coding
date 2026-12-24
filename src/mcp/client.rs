@@ -119,8 +119,12 @@ impl CodingHttp {
     }
 
     pub(crate) fn from_config(config: &Config) -> Result<Self, AdapterError> {
+        // One request may legitimately run long: `session.exec` up to its 300 s cap,
+        // `session.open` up to the 240 s ready wait (a cold runner-image pull), a service start
+        // up to its 120 s readiness wait. A 30 s client timeout failed those with
+        // `infra_transient: error sending request` (measured live 2026-12-24).
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(300))
             .build()
             .map_err(|error| {
                 AdapterError::infra_transient(format!("cannot build the http client: {error}"))

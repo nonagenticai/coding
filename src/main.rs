@@ -347,8 +347,12 @@ async fn serve() -> Result<(), StartupError> {
             .mcp_http_url
             .clone()
             .unwrap_or_else(|| coding::mcp::http::default_base_url(cfg.bind_addr));
+        // The loopback client backs every HTTP MCP tool call. One request may run long:
+        // `session.open` up to its 240 s ready wait (cold runner-image pull) and `session.exec`
+        // up to its 300 s cap; 300 s matches the /coding/mcp route timeout. A 30 s timeout
+        // failed those with `infra_transient: error sending request` (measured live 2026-12-24).
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(300))
             .build()
             .map_err(|error| {
                 StartupError::Worker(coding::error::AppError::Unavailable(format!(
