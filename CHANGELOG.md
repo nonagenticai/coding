@@ -19,6 +19,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- MCP tool-surface filter: `CODING_MCP_TOOLS` (default `all`; `fixed` = the 52 fixed tools;
+  or comma-separated `fixed`/action-group tokens) narrows `tools/list` and refuses
+  `tools/call` for a tool outside the filter; the HTTP header `X-Coding-Mcp-Tools` overrides
+  it per request. The full surface is 303 definitions (~324 KB, ~80k tokens); `fixed` is
+  ~39 KB (~10k tokens). An unknown token is a startup error (`coding serve`), a refused
+  connection (stdio adapter) or `400 -32602` (header).
 - `CODING_RUNNER_CARGO_JOBS` (worker env, 1..=8, unset = 1): forwards a cargo compile-job count
   to the runner Pod, which sets `CARGO_BUILD_JOBS` from it (default stays 1; no behaviour
   change unless the worker sets it). Enables the `coding-kata-large` experiment to raise

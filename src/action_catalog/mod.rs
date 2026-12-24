@@ -62,6 +62,22 @@ pub enum ActionGroup {
 }
 
 impl ActionGroup {
+    /// Every action group, in declaration order (the closed set `CODING_MCP_TOOLS` accepts).
+    pub const ALL: [Self; 12] = [
+        Self::Execution,
+        Self::Analysis,
+        Self::Security,
+        Self::Github,
+        Self::Workspace,
+        Self::Contracts,
+        Self::Testing,
+        Self::Quality,
+        Self::Sessions,
+        Self::Packages,
+        Self::Annotations,
+        Self::Projects,
+    ];
+
     /// Stable wire spelling.
     #[must_use]
     pub fn as_str(self) -> &'static str {

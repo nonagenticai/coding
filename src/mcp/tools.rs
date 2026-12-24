@@ -12,6 +12,7 @@ use crate::workspace;
 
 use super::client::{CodingHttp, Config, clamp_task_ttl_ms};
 use super::error::{AdapterError, ErrorClass};
+use super::filter::{TOOLS_ENV, ToolFilter};
 use super::http::McpHttpConfig;
 use super::journal::{JournalStore, PgJournal, Snapshot};
 use super::tasks::{TaskRecord, TaskSnapshot, now_timestamp};
@@ -114,12 +115,18 @@ pub(crate) struct Context {
     pub(crate) poll_interval: Duration,
     pub(crate) tasks_enabled: bool,
     pub(crate) task_ttl_ms: u64,
+    /// Which tools this context exposes (`CODING_MCP_TOOLS`; an HTTP header may override it
+    /// per request). Narrowing it drops tool definitions from `tools/list` and refuses
+    /// `tools/call` for a tool outside the filter.
+    pub(crate) tool_filter: ToolFilter,
 }
 
 impl Context {
     pub(crate) fn new() -> Result<Self, AdapterError> {
         let config = Config::from_env();
         let http = CodingHttp::from_config(&config)?;
+        let tool_filter = ToolFilter::parse(std::env::var(TOOLS_ENV).ok().as_deref())
+            .map_err(|message| AdapterError::invalid_argument(format!("{TOOLS_ENV}: {message}")))?;
         Ok(Self {
             http,
             journal: JournalStore::File(config.journal),
@@ -128,13 +135,19 @@ impl Context {
             poll_interval: config.poll_interval,
             tasks_enabled: config.tasks_enabled,
             task_ttl_ms: config.task_ttl_ms,
+            tool_filter,
         })
     }
 
     /// Context for one HTTP MCP request: loops back to the service's own listener with the
     /// inbound tenant and keeps MCP state in the per-tenant Postgres tables. Never reads the
     /// stdio adapter's environment (`CODING_URL`, `CODING_TENANT`, `CODING_TOKEN`, journal path).
-    pub(crate) fn for_http(config: &McpHttpConfig, tenant: &str, pool: PgPool) -> Self {
+    pub(crate) fn for_http(
+        config: &McpHttpConfig,
+        tenant: &str,
+        pool: PgPool,
+        tool_filter: ToolFilter,
+    ) -> Self {
         Self {
             http: CodingHttp::for_http(config.client.clone(), &config.base_url, tenant),
             journal: JournalStore::Pg(PgJournal::new(pool, tenant)),
@@ -143,6 +156,7 @@ impl Context {
             poll_interval: config.poll_interval,
             tasks_enabled: config.tasks_enabled,
             task_ttl_ms: config.task_ttl_ms,
+            tool_filter,
         }
     }
 }
@@ -172,9 +186,10 @@ pub(crate) fn is_task_not_found(error: &AdapterError) -> bool {
     error.class == ErrorClass::NotFound && error.message == TASK_NOT_FOUND_MESSAGE
 }
 
-/// The MCP `tools/list` tool definitions.
+/// The MCP `tools/list` tool definitions the `filter` exposes: the fixed tools when it includes
+/// them, plus the generated `coding_action_*` tools of the action groups it includes.
 #[allow(clippy::too_many_lines)] // reason: one explicit schema per tool is the client-facing contract.
-pub(crate) fn definitions() -> Vec<Value> {
+pub(crate) fn definitions(filter: &ToolFilter) -> Vec<Value> {
     let github_ops: Vec<&'static str> = crate::github_gateway::ALL_OPS
         .iter()
         .copied()
@@ -903,6 +918,9 @@ pub(crate) fn definitions() -> Vec<Value> {
             }
         }),
     ];
+    if !filter.includes_fixed() {
+        tools.clear();
+    }
     for tool in &mut tools {
         let augmentable = tool
             .get("name")
@@ -912,7 +930,7 @@ pub(crate) fn definitions() -> Vec<Value> {
             object.insert("execution".to_owned(), json!({"taskSupport": "optional"}));
         }
     }
-    tools.extend(super::actions::definitions());
+    tools.extend(super::actions::definitions(filter));
     tools
 }
 
@@ -949,8 +967,18 @@ fn run_tool_definition(name: &str, description: &str) -> Value {
     })
 }
 
+/// The error for a tool the active [`ToolFilter`] does not expose.
+fn tool_not_exposed(name: &str) -> AdapterError {
+    AdapterError::unsupported(format!(
+        "tool {name:?} is not exposed by this server (CODING_MCP_TOOLS / X-Coding-Mcp-Tools)"
+    ))
+}
+
 /// Dispatch one `tools/call`.
 pub(crate) async fn call(ctx: &Context, name: &str, args: &Value) -> Result<Value, AdapterError> {
+    if !ctx.tool_filter.allows(name) {
+        return Err(tool_not_exposed(name));
+    }
     let map = args
         .as_object()
         .ok_or_else(|| AdapterError::invalid_argument("arguments must be a JSON object"))?;
@@ -1051,6 +1079,9 @@ pub(crate) async fn call_with_task(
     args: &Value,
     task_ttl_ms: Option<u64>,
 ) -> CallOutcome {
+    if !ctx.tool_filter.allows(name) {
+        return CallOutcome::Error(tool_not_exposed(name));
+    }
     let Some(ttl_ms) = task_ttl_ms.filter(|_| ctx.tasks_enabled && is_task_augmentable(name))
     else {
         return match call(ctx, name, args).await {
@@ -3944,7 +3975,7 @@ mod tests {
 
     #[test]
     fn definitions_mark_only_augmentable_tools_with_optional_task_support() {
-        let tools = definitions();
+        let tools = definitions(&ToolFilter::all());
         assert_eq!(
             tools.len(),
             52 + crate::action_catalog::catalog().actions.len()
@@ -3973,7 +4004,7 @@ mod tests {
 
     #[test]
     fn read_and_blob_tools_advertise_optional_historical_revision() {
-        let tools = definitions();
+        let tools = definitions(&ToolFilter::all());
         for name in ["read_file", "workspace_blob"] {
             let tool = tools
                 .iter()
@@ -4036,7 +4067,66 @@ mod tests {
             poll_interval: Duration::from_millis(10),
             tasks_enabled: true,
             task_ttl_ms: DEFAULT_TASK_TTL_MS,
+            tool_filter: ToolFilter::all(),
         }
+    }
+
+    #[test]
+    fn definitions_honour_the_tool_filter() {
+        let full = definitions(&ToolFilter::all());
+        let fixed = definitions(&ToolFilter::parse(Some("fixed")).unwrap());
+        assert_eq!(fixed.len(), 52);
+        assert!(
+            fixed
+                .iter()
+                .all(|tool| !tool["name"].as_str().unwrap().starts_with("coding_action_")),
+            "fixed filter must not expose generated tools"
+        );
+        assert!(full.len() > fixed.len());
+
+        let workspace = definitions(&ToolFilter::parse(Some("workspace")).unwrap());
+        let names: Vec<&str> = workspace
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&"coding_action_workspace_create"),
+            "{names:?}"
+        );
+        assert!(!names.contains(&"workspace_open"), "{names:?}");
+        assert!(!names.contains(&"coding_action_job_test"), "{names:?}");
+        let catalog = crate::action_catalog::catalog();
+        for tool in &workspace {
+            let name = tool["name"].as_str().unwrap();
+            let entry = catalog
+                .actions
+                .iter()
+                .find(|entry| crate::mcp::actions::tool_name(&entry.id) == name)
+                .unwrap_or_else(|| panic!("{name} has no catalog entry"));
+            assert_eq!(entry.group, crate::action_catalog::ActionGroup::Workspace);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_filtered_out_tool_is_refused_without_a_request() {
+        let path = std::env::temp_dir().join(format!(
+            "coding-mcp-tools-filter-unit-{}.ndjson",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let journal = Journal::new(path.clone());
+        let mut ctx = test_context("tenant-a", journal);
+        ctx.tool_filter = ToolFilter::parse(Some("workspace")).unwrap();
+        let error = call(&ctx, "coding_action_job_test", &json!({"profile": "rust"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.class, ErrorClass::Unsupported);
+        assert!(error.message.contains("not exposed"), "{}", error.message);
+        assert!(matches!(
+            call_with_task(&ctx, "run_check", &json!({}), Some(600_000)).await,
+            CallOutcome::Error(error) if error.class == ErrorClass::Unsupported
+        ));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

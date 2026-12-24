@@ -7,6 +7,7 @@
 mod actions;
 pub(crate) mod client;
 mod error;
+pub mod filter;
 pub mod hook;
 pub mod http;
 mod journal;
