@@ -401,7 +401,6 @@ pub fn validate_snippet_with_context(
 /// # Errors
 ///
 /// A message naming the missing or uninferable language; the route renders it as a typed `400`.
-#[must_use]
 pub fn resolve_snippet_language(
     language: Option<&str>,
     path: Option<&str>,
