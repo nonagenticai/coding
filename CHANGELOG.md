@@ -23,10 +23,15 @@ All notable changes to this project are documented here. The format follows
   Pods are labelled `coding.io/session`, not `coding.io/job`, so the job-Pod reaper never
   saw them and an expired session Pod lived until someone called `session.reap`.
 - The runner image build (`runner-image.yml`) uses Buildx with a GHCR registry cache
-  (`coding-runner:buildcache`, `mode=max`) instead of a cold classic `docker build`. Every
-  build used to produce new layer digests for all 46 layers, so every coding `main` merge
-  forced a full 1.8 GB re-pull on each kata node (measured 3m37s on mf1); with the cache only
-  the layers that changed are pulled.
+  (`coding-runner:buildcache`, `mode=max`) instead of a cold classic `docker build`. The cache
+  halves the build (measured 12m35s → 6m14s on consecutive `main` builds, 2026-12-24: the
+  unchanged toolchain stages are cache hits instead of re-downloaded and re-installed). It
+  does **not** shrink the node pull: the cache-hit stages are re-exported with new layer
+  digests (32 of 46 layers, 1.45 GB, still differ between consecutive images), so a kata node
+  still pulls the full image after every `main` merge. The session open path no longer waits
+  on that pull — it is asynchronous and the completion wait is 480 s (cold pull measured
+  190 s live on mf1). A two-image split (a rarely rebuilt toolchain base, the per-merge image
+  adding only the `coding-runner` binary) is the follow-up that would make the node pull small.
 - The check path: snapshot collection moves each git blob out of the collector's map instead of
   cloning it (peak RSS on `index`/`HEAD` snapshots 137 → 79 MiB on the 942-file corpus); the client
   polls at 250 ms for the first 10 s and the worker polls a running Pod at 500 ms, so a finished
