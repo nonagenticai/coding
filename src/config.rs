@@ -4,6 +4,8 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use crate::mcp::filter::{TOOLS_ENV, ToolFilter};
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
     #[error("{0} is not set")]
@@ -35,6 +37,9 @@ pub struct Config {
     pub mcp_tasks_enabled: bool,
     /// `CODING_MCP_TASK_TTL_MS`: default task TTL (default 7 days, clamped 60 s..=365 days).
     pub mcp_task_ttl_ms: u64,
+    /// `CODING_MCP_TOOLS`: default MCP tool surface — `all` (default), `fixed`, or
+    /// `fixed`/action-group tokens. A request's `X-Coding-Mcp-Tools` header overrides it.
+    pub mcp_tools: ToolFilter,
 }
 
 impl Config {
@@ -75,6 +80,12 @@ impl Config {
             crate::mcp::client::parse_tasks_enabled(get("CODING_MCP_TASKS").as_deref());
         let mcp_task_ttl_ms =
             crate::mcp::client::parse_task_ttl(get("CODING_MCP_TASK_TTL_MS").as_deref());
+        let mcp_tools = ToolFilter::parse(get(TOOLS_ENV).as_deref()).map_err(|reason| {
+            ConfigError::Invalid {
+                name: TOOLS_ENV,
+                reason,
+            }
+        })?;
         Ok(Self {
             database_url,
             database_migrate_url: get("DATABASE_MIGRATE_URL"),
@@ -85,6 +96,7 @@ impl Config {
             mcp_poll_interval,
             mcp_tasks_enabled,
             mcp_task_ttl_ms,
+            mcp_tools,
         })
     }
 }
@@ -220,5 +232,38 @@ mod tests {
         ])
         .unwrap();
         assert!(!off.mcp_http);
+    }
+
+    #[test]
+    fn parses_the_mcp_tool_filter_and_refuses_an_unknown_token() {
+        let c = cfg(&[("DATABASE_URL", "postgres://x"), ("BIND_ADDR", "0.0.0.0:9")]).unwrap();
+        assert_eq!(c.mcp_tools, ToolFilter::all());
+
+        let narrowed = cfg(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("BIND_ADDR", "0.0.0.0:9"),
+            ("CODING_MCP_TOOLS", "fixed,workspace"),
+        ])
+        .unwrap();
+        assert!(narrowed.mcp_tools.includes_fixed());
+        assert!(narrowed.mcp_tools.allows("coding_action_workspace_create"));
+        assert!(!narrowed.mcp_tools.allows("coding_action_job_test"));
+
+        let error = cfg(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("BIND_ADDR", "0.0.0.0:9"),
+            ("CODING_MCP_TOOLS", "bogus"),
+        ])
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ConfigError::Invalid {
+                    name: "CODING_MCP_TOOLS",
+                    ..
+                }
+            ),
+            "{error}"
+        );
     }
 }

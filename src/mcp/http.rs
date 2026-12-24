@@ -14,6 +14,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 
 use super::error::ErrorClass;
+use super::filter::{TOOLS_HEADER, ToolFilter};
 use super::protocol::{
     Incoming, PROTOCOL_VERSIONS, Session, classify_http_message, handle_request,
     initialize_response, rpc_error, unsupported_protocol_version,
@@ -41,6 +42,9 @@ pub struct McpHttpConfig {
     pub(crate) poll_interval: Duration,
     pub(crate) tasks_enabled: bool,
     pub(crate) task_ttl_ms: u64,
+    /// Default tool surface (`CODING_MCP_TOOLS`); an `X-Coding-Mcp-Tools` request header
+    /// overrides it for that one request.
+    pub(crate) tool_filter: ToolFilter,
 }
 
 impl McpHttpConfig {
@@ -51,6 +55,7 @@ impl McpHttpConfig {
         poll_interval: Duration,
         tasks_enabled: bool,
         task_ttl_ms: u64,
+        tool_filter: ToolFilter,
     ) -> Self {
         Self {
             client,
@@ -58,6 +63,7 @@ impl McpHttpConfig {
             poll_interval,
             tasks_enabled,
             task_ttl_ms,
+            tool_filter,
         }
     }
 }
@@ -105,6 +111,16 @@ pub(crate) async fn respond(
             &unsupported_protocol_version(&Value::Null, version),
         );
     }
+    let tool_filter = match tool_filter_header(headers) {
+        Ok(Some(filter)) => filter,
+        Ok(None) => config.tool_filter.clone(),
+        Err(message) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &rpc_error(&Value::Null, -32_602, message, ErrorClass::InvalidArgument),
+            );
+        }
+    };
     let Ok(text) = std::str::from_utf8(body) else {
         return json_response(
             StatusCode::BAD_REQUEST,
@@ -144,7 +160,7 @@ pub(crate) async fn respond(
                         );
                     }
                 }
-                let ctx = Context::for_http(config, tenant, pool.clone());
+                let ctx = Context::for_http(config, tenant, pool.clone(), tool_filter);
                 let (_session, response) = initialize_response(&ctx, &id, &params);
                 return json_response(StatusCode::OK, &response);
             }
@@ -158,7 +174,7 @@ pub(crate) async fn respond(
                     && client_tasks,
                 protocol_version: version,
             };
-            let ctx = Context::for_http(config, tenant, pool.clone());
+            let ctx = Context::for_http(config, tenant, pool.clone(), tool_filter);
             let response = handle_request(&ctx, &method, &id, &params, &session).await;
             json_response(StatusCode::OK, &response)
         }
@@ -245,6 +261,19 @@ fn protocol_header(headers: &HeaderMap) -> Result<Option<&str>, &'static str> {
         .map_err(|_| "invalid MCP-Protocol-Version header")
 }
 
+/// The per-request tool filter from `X-Coding-Mcp-Tools`, when the header is present.
+fn tool_filter_header(headers: &HeaderMap) -> Result<Option<ToolFilter>, String> {
+    let Some(value) = headers.get(TOOLS_HEADER) else {
+        return Ok(None);
+    };
+    let Ok(text) = value.to_str() else {
+        return Err(format!("{TOOLS_HEADER}: header is not valid UTF-8"));
+    };
+    ToolFilter::parse(Some(text))
+        .map(Some)
+        .map_err(|message| format!("{TOOLS_HEADER}: {message}"))
+}
+
 fn protocol_error(id: &Value, message: impl Into<String>) -> Response {
     json_response(
         StatusCode::BAD_REQUEST,
@@ -327,6 +356,25 @@ mod tests {
         assert!(!accepts_json(&headers));
         headers.insert(header::ACCEPT, HeaderValue::from_static("text/plain"));
         assert!(!accepts_json(&headers));
+    }
+
+    #[test]
+    fn tool_filter_header_is_optional_and_validated() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(tool_filter_header(&headers).unwrap(), None);
+        headers.insert(TOOLS_HEADER, HeaderValue::from_static("fixed"));
+        assert_eq!(
+            tool_filter_header(&headers).unwrap(),
+            Some(ToolFilter::parse(Some("fixed")).unwrap())
+        );
+        headers.insert(TOOLS_HEADER, HeaderValue::from_static("fixed,workspace"));
+        let filter = tool_filter_header(&headers).unwrap().unwrap();
+        assert!(filter.includes_fixed());
+        assert!(filter.allows("coding_action_workspace_create"));
+        assert!(!filter.allows("coding_action_job_test"));
+        headers.insert(TOOLS_HEADER, HeaderValue::from_static("bogus"));
+        let error = tool_filter_header(&headers).unwrap_err();
+        assert!(error.contains("unknown token \"bogus\""), "{error}");
     }
 
     #[test]
