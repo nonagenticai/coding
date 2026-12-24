@@ -305,13 +305,15 @@ async fn design_options_are_closed_and_bounded() {
 /// @verify=CC-U5-04
 #[tokio::test]
 async fn design_truncated_graph_is_degraded() {
+    use std::fmt::Write as _;
     let mut files: Vec<(String, String)> = Vec::new();
     for file_index in 0..21 {
         let mut text = String::new();
         for function_index in 0..1_000 {
-            text.push_str(&format!(
-                "def f_{file_index}_{function_index}(x: int) -> int:\n    return x\n"
-            ));
+            let _ = writeln!(
+                text,
+                "def f_{file_index}_{function_index}(x: int) -> int:\n    return x"
+            );
         }
         files.push((format!("src/mod_{file_index}.py"), text));
     }

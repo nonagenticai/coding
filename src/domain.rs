@@ -1259,7 +1259,7 @@ pub enum CoverageFormat {
     GoCoverprofile,
     /// Istanbul JSON (`coverage-final.json` or `coverage-summary.json`).
     IstanbulJson,
-    /// JaCoCo XML.
+    /// `JaCoCo` XML.
     Jacoco,
     /// Cobertura XML.
     Cobertura,

@@ -315,7 +315,7 @@ fn resolve_name(
         }
     }
     let mut star_maybe_external = false;
-    for scope in scopes.iter().chain(file_scope.into_iter()) {
+    for scope in scopes.iter().chain(file_scope) {
         for raw in &scope.stars {
             let Some(module) = snippet_binding::resolve_python_module_name(base_path, raw) else {
                 star_maybe_external = true;
@@ -325,7 +325,7 @@ fn resolve_name(
                 snippet_binding::classify_python_import(tree, &module, Some(name));
             match (status.as_str(), symbol_status.as_deref()) {
                 ("repo", Some("found")) => return Resolution::ResolvedInWorkspaceImport,
-                ("repo", Some("unverifiable")) | ("repo", None) => star_maybe_external = true,
+                ("repo", Some("unverifiable") | None) => star_maybe_external = true,
                 ("repo", _) => {}
                 _ => star_maybe_external = true,
             }
@@ -373,7 +373,6 @@ fn map_import_result(status: &str, symbol_status: Option<&str>) -> Resolution {
     if status == "repo" {
         match symbol_status {
             Some("missing") => Resolution::Unresolved,
-            Some("unverifiable") => Resolution::ImportExternalUnverified,
             Some("found") | None => Resolution::ResolvedInWorkspaceImport,
             Some(_) => Resolution::ImportExternalUnverified,
         }
@@ -407,7 +406,6 @@ fn resolve_attribute(
         snippet_binding::classify_python_import(tree, &module_abs, Some(reference.name.as_str()));
     match symbol_status.as_deref() {
         Some("found") | None => AttributeResolution::Resolved,
-        Some("unverifiable") => AttributeResolution::External,
         Some("missing") => {
             let attribute = reference.name.as_str();
             let submodule = format!("{module_abs}.{attribute}");
@@ -434,10 +432,10 @@ fn find_binding<'a>(
             return None;
         }
     }
-    if let Some(file_scope) = file_scope {
-        if let Some(binding) = file_scope.imports.get(name) {
-            return Some(binding);
-        }
+    if let Some(file_scope) = file_scope
+        && let Some(binding) = file_scope.imports.get(name)
+    {
+        return Some(binding);
     }
     None
 }
@@ -891,7 +889,13 @@ fn walk_node(node: Node<'_>, source: &[u8], scopes: &mut Vec<Scope>, refs: &mut 
             }
         }
         "lambda" => walk_lambda(node, source, scopes, refs),
-        "import_statement" | "import_from_statement" => {}
+        "import_statement"
+        | "import_from_statement"
+        | "for_in_clause"
+        | "parameters"
+        | "global_statement"
+        | "nonlocal_statement"
+        | "comment" => {}
         "assignment" => {
             if let Some(type_node) = node.child_by_field_name("type") {
                 walk_node(type_node, source, scopes, refs);
@@ -911,7 +915,7 @@ fn walk_node(node: Node<'_>, source: &[u8], scopes: &mut Vec<Scope>, refs: &mut 
                 walk_node(right, source, scopes, refs);
             }
         }
-        "named_expression" => {
+        "named_expression" | "keyword_argument" => {
             if let Some(value) = node.child_by_field_name("value") {
                 walk_node(value, source, scopes, refs);
             }
@@ -928,7 +932,6 @@ fn walk_node(node: Node<'_>, source: &[u8], scopes: &mut Vec<Scope>, refs: &mut 
                 }
             }
         }
-        "for_in_clause" => {}
         "list_comprehension"
         | "set_comprehension"
         | "dictionary_comprehension"
@@ -951,11 +954,6 @@ fn walk_node(node: Node<'_>, source: &[u8], scopes: &mut Vec<Scope>, refs: &mut 
         }
         "call" => walk_call(node, source, scopes, refs),
         "attribute" => walk_attribute(node, source, scopes, refs),
-        "keyword_argument" => {
-            if let Some(value) = node.child_by_field_name("value") {
-                walk_node(value, source, scopes, refs);
-            }
-        }
         "identifier" => push_reference(node, source, RefKind::Name, None, refs),
         "as_pattern" => {
             for child in named_children(node) {
@@ -971,7 +969,6 @@ fn walk_node(node: Node<'_>, source: &[u8], scopes: &mut Vec<Scope>, refs: &mut 
                 }
             }
         }
-        "parameters" | "global_statement" | "nonlocal_statement" | "comment" => {}
         _ => {
             for child in named_children(node) {
                 walk_node(child, source, scopes, refs);
@@ -1294,7 +1291,7 @@ fn suggestions_for(
             (Some(left), Some(right)) => left == right,
             _ => false,
         };
-        let rank = if same_dir { 0 } else { 1 };
+        let rank = u8::from(!same_dir);
         let entry = (distance, rank, candidate.path.clone());
         match best.entry(candidate.name.clone()) {
             Entry::Occupied(mut occupied) => {
@@ -1335,7 +1332,7 @@ fn edit_distance(left: &str, right: &str, threshold: usize) -> Option<usize> {
         current[0] = left_index + 1;
         let mut row_min = current[0];
         for (right_index, right_char) in right.iter().enumerate() {
-            let cost = if left_char == right_char { 0 } else { 1 };
+            let cost = usize::from(left_char != right_char);
             let deletion = previous[right_index + 1] + 1;
             let insertion = current[right_index] + 1;
             let substitution = previous[right_index] + cost;

@@ -15,9 +15,9 @@ use coding::runner::result::{
     DocumentationMetrics, DocumentationReport, DuplicationArtifactManifest, DuplicationCluster,
     DuplicationDelivery, DuplicationEngine, DuplicationGate, DuplicationGateMetric,
     DuplicationLocation, DuplicationReport, DuplicationTruncationReason, FamilyCheck,
-    FamilyCheckStatus, FamilyCoverage, FamilyFinding, FamilyReport, FamilyStatus,
-    TestsCoverageDelta, TestsEngine, TestsGate, TestsGateMetric, TestsMetrics, TestsPatchCoverage,
-    TestsReport,
+    FamilyCheckStatus, FamilyCoverage, FamilyCoveragePartition, FamilyFinding, FamilyReport,
+    FamilyStatus, TestsCoverageDelta, TestsEngine, TestsGate, TestsGateMetric, TestsMetrics,
+    TestsPatchCoverage, TestsReport,
 };
 
 fn family_finding(
@@ -154,6 +154,7 @@ fn check_status(aspect: &Aspect, name: &str) -> FamilyCheckStatus {
 }
 
 #[allow(clippy::too_many_lines)] // reason: one five-aspect fixture built from the real result structs.
+#[allow(clippy::field_reassign_with_default)] // reason: the fixture starts from the real Default and fills metric fields one by one.
 fn full_report() -> AnalysisReport {
     let mut duplication = DuplicationReport::default();
     duplication.files = 8;
@@ -242,7 +243,7 @@ fn full_report() -> AnalysisReport {
         findings_truncated: false,
         coverage: FamilyCoverage {
             complete: false,
-            partition: Default::default(),
+            partition: FamilyCoveragePartition::default(),
         },
         checks: vec![
             check("structure_rules", FamilyCheckStatus::Computed, None),
@@ -325,7 +326,7 @@ fn full_report() -> AnalysisReport {
         findings_truncated: false,
         coverage: FamilyCoverage {
             complete: true,
-            partition: Default::default(),
+            partition: FamilyCoveragePartition::default(),
         },
         checks: vec![
             check("missing_primary_key", FamilyCheckStatus::Computed, None),
@@ -377,7 +378,7 @@ fn full_report() -> AnalysisReport {
         findings_truncated: false,
         coverage: FamilyCoverage {
             complete: true,
-            partition: Default::default(),
+            partition: FamilyCoveragePartition::default(),
         },
         checks: vec![
             check("coverage_gate", FamilyCheckStatus::Computed, None),
@@ -485,6 +486,7 @@ fn full_report() -> AnalysisReport {
 /// @verify=CC-U8-01
 #[test]
 #[allow(clippy::too_many_lines)] // reason: one scenario asserts every aspect's fields in order.
+#[allow(clippy::assert_is_empty)] // reason: emptiness assertions keep the scenario readable.
 fn clean_code_summary_aggregates_five_aspects() {
     let summary = clean_code::summarise(&[full_report()]);
 
@@ -709,6 +711,8 @@ fn clean_code_summary_aggregates_five_aspects() {
 /// @verify=CC-U8-04
 #[test]
 #[allow(clippy::too_many_lines)] // reason: one scenario asserts inline bounds, artifact pointer and not_run honesty.
+#[allow(clippy::field_reassign_with_default)] // reason: the artifact fixture starts from the real Default and fills metric fields.
+#[allow(clippy::assert_is_empty)] // reason: emptiness assertions keep the scenario readable.
 fn clean_code_summary_marks_not_run_and_artifact_aspects() {
     let manifest = DuplicationArtifactManifest {
         format: "coding.duplication/6".to_owned(),

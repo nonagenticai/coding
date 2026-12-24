@@ -247,26 +247,23 @@ fn evaluate_gate(
                 let Some(threshold_bp) = threshold_opt else {
                     continue;
                 };
-                let (verdict, passed) = match value {
-                    Some(value_bp) => {
-                        let passed = value_bp >= threshold_bp;
-                        if !passed {
-                            failed = true;
-                        }
-                        (
-                            if passed { "pass" } else { "fail" }.to_owned(),
-                            Some(passed),
-                        )
+                let (verdict, passed) = if let Some(value_bp) = value {
+                    let passed = value_bp >= threshold_bp;
+                    if !passed {
+                        failed = true;
                     }
-                    None => {
-                        if indeterminate.is_none() {
-                            indeterminate = Some(format!(
-                                "coverage metric {label} is absent; threshold {threshold_bp} bp \
-                                 cannot be evaluated"
-                            ));
-                        }
-                        ("indeterminate".to_owned(), None)
+                    (
+                        if passed { "pass" } else { "fail" }.to_owned(),
+                        Some(passed),
+                    )
+                } else {
+                    if indeterminate.is_none() {
+                        indeterminate = Some(format!(
+                            "coverage metric {label} is absent; threshold {threshold_bp} bp \
+                             cannot be evaluated"
+                        ));
                     }
+                    ("indeterminate".to_owned(), None)
                 };
                 gate_metrics.push(TestsGateMetric {
                     metric: label.to_owned(),

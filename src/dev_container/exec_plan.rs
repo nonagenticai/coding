@@ -827,7 +827,7 @@ pub fn validate_service_name_value(
 ///
 /// `dev_service_port_invalid`/`dev_service_port_forbidden` (400) naming `port`.
 pub fn validate_port(port: u16) -> Result<u16, AppError> {
-    if port < MIN_PORT || port > MAX_PORT {
+    if !(MIN_PORT..=MAX_PORT).contains(&port) {
         return Err(invalid_field(
             "dev_service_port_invalid",
             "port",

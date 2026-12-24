@@ -866,12 +866,13 @@ mod tests {
 
     #[test]
     fn failure_summary_bounds_huge_logs() {
+        use std::fmt::Write as _;
         let run = json!({"id": 1, "name": "CI", "conclusion": "failure"});
         let jobs = json!([]);
         let mut log = String::from("start\n");
-        log.push_str(&"error: first problem\n");
+        log.push_str("error: first problem\n");
         for index in 0..5000 {
-            log.push_str(&format!("filler line {index}\n"));
+            let _ = writeln!(log, "filler line {index}");
         }
         let summary = failure_summary(&run, &jobs, &log);
         let excerpt = summary["log_excerpt"].as_str().unwrap_or("");

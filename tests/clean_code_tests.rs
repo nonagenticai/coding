@@ -6,6 +6,7 @@
 //! indeterminate), CC-U6-07 (per-format line-hit capability), CC-U6-08 (flaky/untested need
 //! inputs).
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use coding::domain::{
@@ -211,6 +212,7 @@ fn tests_report(result: &RunnerResult) -> &TestsReport {
         .expect("tests report")
 }
 
+#[allow(clippy::unnecessary_wraps)] // reason: helper mirrors the optional model field type at call sites.
 fn coverage_input(format: CoverageFormat, report: &str) -> Option<CoverageInput> {
     Some(CoverageInput {
         format: Some(format),
@@ -219,6 +221,7 @@ fn coverage_input(format: CoverageFormat, report: &str) -> Option<CoverageInput>
     })
 }
 
+#[allow(clippy::unnecessary_wraps)] // reason: helper mirrors the optional model field type at call sites.
 fn changed_lines(ranges: &[(&str, u32, u32)]) -> Option<ChangedSpec> {
     Some(ChangedSpec {
         base_revision: None,
@@ -233,6 +236,7 @@ fn changed_lines(ranges: &[(&str, u32, u32)]) -> Option<ChangedSpec> {
     })
 }
 
+#[allow(clippy::unnecessary_wraps)] // reason: helper mirrors the optional model field type at call sites.
 fn metric(covered: u64, total: u64) -> Option<CoverageMetric> {
     Some(CoverageMetric::new(covered, total))
 }
@@ -410,7 +414,7 @@ async fn tests_patch_coverage_indeterminate_on_truncated_or_lineless_map() {
 
     let mut capped = String::from("SF:src/app.py\n");
     for line in 1..=u32::try_from(MAX_LINE_HITS_PER_FILE).expect("fits") + 1 {
-        capped.push_str(&format!("DA:{line},1\n"));
+        let _ = writeln!(capped, "DA:{line},1");
     }
     capped.push_str("end_of_record\n");
     let capped_files = [("src/app.py", "def answer() -> int:\n    return 42\n")];
@@ -708,7 +712,7 @@ async fn coverage_parser_totals_unchanged_with_line_hits() {
     let capped_total = u64::try_from(MAX_LINE_HITS_PER_FILE).expect("fits") + 1;
     let mut capped = String::from("SF:src/many.py\n");
     for line in 1..=capped_total {
-        capped.push_str(&format!("DA:{line},1\n"));
+        let _ = writeln!(capped, "DA:{line},1");
     }
     capped.push_str("end_of_record\n");
     let capped_report = parse_lcov(&capped);

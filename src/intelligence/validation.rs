@@ -527,7 +527,7 @@ pub fn resolve_snippet_language(
     Err("language is required when path is not set".to_owned())
 }
 
-#[allow(clippy::too_many_lines)] // reason: one snippet check pipeline with explicit statuses.
+#[allow(clippy::too_many_lines, clippy::if_not_else)] // reason: one snippet check pipeline with explicit statuses.
 fn apply_snippet_checks(
     report: &mut SyntaxReport,
     language: &str,
@@ -625,6 +625,9 @@ fn apply_snippet_checks(
                         module: Some(check.module.clone()),
                         suggestion: None,
                         suggestions: Vec::new(),
+                        symbol: None,
+                        reason: None,
+                        confidence: None,
                     });
                 }
             }

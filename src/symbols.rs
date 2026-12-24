@@ -1556,21 +1556,18 @@ fn function_signature_tokens(rest: &str) -> Option<SignatureTokens> {
     let name = valid_identifier(rest[..open].trim())?;
     let parameters = split_signature_tokens(&rest[open + 1..close]);
     let after = rest[close + 1..].trim();
-    let returns = match after.strip_prefix("->") {
-        Some(annotation) => {
-            let token = annotation.trim().trim_end_matches(':').trim();
-            if token.is_empty() {
-                None
-            } else {
-                Some(normalize_signature_token(token))
-            }
-        }
-        None => {
-            if !after.starts_with(':') {
-                return None;
-            }
+    let returns = if let Some(annotation) = after.strip_prefix("->") {
+        let token = annotation.trim().trim_end_matches(':').trim();
+        if token.is_empty() {
             None
+        } else {
+            Some(normalize_signature_token(token))
         }
+    } else {
+        if !after.starts_with(':') {
+            return None;
+        }
+        None
     };
     Some(SignatureTokens {
         name,

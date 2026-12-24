@@ -310,7 +310,6 @@ fn next_command_id(commands: &[DevBackgroundCommand]) -> String {
 
 fn apply_command_meta(command: &mut DevBackgroundCommand, meta: &RunnerMeta) -> bool {
     match meta.status.as_str() {
-        "running" => false,
         "done" => {
             command.exit_code = meta.exit_code;
             command.signal.clone_from(&meta.signal);

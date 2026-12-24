@@ -924,7 +924,7 @@ fn weighted_coverage_bp(
     let (left, right) = (left?, right?);
     let total_weight = left_weight.saturating_add(right_weight);
     if total_weight == 0 {
-        let mean = (u64::from(left) + u64::from(right) + 1) / 2;
+        let mean = (u64::from(left) + u64::from(right)).div_ceil(2);
         return Some(u32::try_from(mean).unwrap_or(10_000));
     }
     let weighted =

@@ -870,45 +870,42 @@ pub async fn probe_service(
     )
     .await?;
     let services = running.row.services_list()?;
-    let (port, pid) = match name.as_deref() {
-        Some(name) => {
-            let Some(service) = services.iter().find(|service| service.name == name) else {
-                return Err(service_not_found(name));
-            };
-            let Some(service_port) = service.port else {
-                return Err(AppError::coded(
-                    StatusCode::BAD_REQUEST,
-                    "dev_service_probe_target_invalid",
-                    format!("service {name:?} declares no loopback port"),
-                )
-                .with_details(json!({ "field": "name" })));
-            };
-            exec_plan::validate_port(service_port)?;
-            if let Some(requested) = explicit_port
-                && requested != service_port
-            {
-                return Err(AppError::coded(
-                    StatusCode::BAD_REQUEST,
-                    "dev_service_probe_target_invalid",
-                    format!(
-                        "service port {service_port} does not match the requested port {requested}"
-                    ),
-                )
-                .with_details(json!({ "field": "port" })));
-            }
-            (service_port, service.pid)
+    let (port, pid) = if let Some(name) = name.as_deref() {
+        let Some(service) = services.iter().find(|service| service.name == name) else {
+            return Err(service_not_found(name));
+        };
+        let Some(service_port) = service.port else {
+            return Err(AppError::coded(
+                StatusCode::BAD_REQUEST,
+                "dev_service_probe_target_invalid",
+                format!("service {name:?} declares no loopback port"),
+            )
+            .with_details(json!({ "field": "name" })));
+        };
+        exec_plan::validate_port(service_port)?;
+        if let Some(requested) = explicit_port
+            && requested != service_port
+        {
+            return Err(AppError::coded(
+                StatusCode::BAD_REQUEST,
+                "dev_service_probe_target_invalid",
+                format!(
+                    "service port {service_port} does not match the requested port {requested}"
+                ),
+            )
+            .with_details(json!({ "field": "port" })));
         }
-        None => {
-            let Some(port) = explicit_port else {
-                return Err(AppError::coded(
-                    StatusCode::BAD_REQUEST,
-                    "dev_service_probe_target_invalid",
-                    "supply name or port to probe".to_owned(),
-                )
-                .with_details(json!({ "field": "port" })));
-            };
-            (port, None)
-        }
+        (service_port, service.pid)
+    } else {
+        let Some(port) = explicit_port else {
+            return Err(AppError::coded(
+                StatusCode::BAD_REQUEST,
+                "dev_service_probe_target_invalid",
+                "supply name or port to probe".to_owned(),
+            )
+            .with_details(json!({ "field": "port" })));
+        };
+        (port, None)
     };
     let probe_argv = exec_plan::probe_argv(port, &path, timeout, pid);
     let outcome = running

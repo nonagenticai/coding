@@ -346,27 +346,26 @@ pub(crate) fn analyze(
                     ),
                 ));
             }
-            if options.rule_enabled(DesignRule::BooleanFlagParameter) {
-                if let Some(flag) = params.iter().find(|param| param.boolean_like) {
-                    metrics.boolean_flag_parameters =
-                        metrics.boolean_flag_parameters.saturating_add(1);
-                    findings.push(finding(
-                        "boolean_flag_parameter",
-                        "warning",
-                        format!(
-                            "Function `{}` takes boolean flag parameter `{}`",
-                            symbol.name, flag.name
-                        ),
-                        path,
-                        symbol.start_line,
-                        symbol.start_line,
-                        Some(format!("{}: {}", symbol.name, flag.raw)),
-                        format!(
-                            "Split `{}` so each boolean flag becomes a separate named operation.",
-                            symbol.name
-                        ),
-                    ));
-                }
+            if options.rule_enabled(DesignRule::BooleanFlagParameter)
+                && let Some(flag) = params.iter().find(|param| param.boolean_like)
+            {
+                metrics.boolean_flag_parameters = metrics.boolean_flag_parameters.saturating_add(1);
+                findings.push(finding(
+                    "boolean_flag_parameter",
+                    "warning",
+                    format!(
+                        "Function `{}` takes boolean flag parameter `{}`",
+                        symbol.name, flag.name
+                    ),
+                    path,
+                    symbol.start_line,
+                    symbol.start_line,
+                    Some(format!("{}: {}", symbol.name, flag.raw)),
+                    format!(
+                        "Split `{}` so each boolean flag becomes a separate named operation.",
+                        symbol.name
+                    ),
+                ));
             }
             if options.rule_enabled(DesignRule::NestingDepth) {
                 let depth = nesting_depth(&lines, symbol, lang);
@@ -461,7 +460,7 @@ pub(crate) fn analyze(
                 .map(|module| module.strip_prefix("module:").unwrap_or(module))
                 .collect();
             let joined = labels.join(" -> ");
-            let first = cycle.first().map(String::as_str).unwrap_or("");
+            let first = cycle.first().map_or("", String::as_str);
             let path = module_file_for(&module_files, first).unwrap_or_else(|| first.to_owned());
             findings.push(finding(
                 "circular_import",
@@ -566,7 +565,7 @@ pub(crate) fn analyze(
                         .map(|module| module.strip_prefix("module:").unwrap_or(module))
                         .collect();
                     let joined = labels.join(" -> ");
-                    let first = cycle.first().map(String::as_str).unwrap_or("");
+                    let first = cycle.first().map_or("", String::as_str);
                     let path =
                         module_file_for(&module_files, first).unwrap_or_else(|| first.to_owned());
                     findings.push(finding(
@@ -677,30 +676,30 @@ pub(crate) fn analyze(
         FamilyCheckStatus::Unverified
     };
 
-    let structure_check = if !structure_enabled {
+    let structure_check = if structure_enabled {
+        FamilyCheck {
+            name: "structure_rules".to_owned(),
+            status: scan_status,
+            reason: incomplete_reason.clone(),
+        }
+    } else {
         FamilyCheck {
             name: "structure_rules".to_owned(),
             status: FamilyCheckStatus::NotComputed,
             reason: Some("all structure rules are disabled in design.enabled_rules".to_owned()),
         }
-    } else {
+    };
+    let suppressions_check = if suppressions_enabled {
         FamilyCheck {
-            name: "structure_rules".to_owned(),
+            name: "suppressions".to_owned(),
             status: scan_status,
             reason: incomplete_reason.clone(),
         }
-    };
-    let suppressions_check = if !suppressions_enabled {
+    } else {
         FamilyCheck {
             name: "suppressions".to_owned(),
             status: FamilyCheckStatus::NotComputed,
             reason: Some("suppressions rule disabled in design.enabled_rules".to_owned()),
-        }
-    } else {
-        FamilyCheck {
-            name: "suppressions".to_owned(),
-            status: scan_status,
-            reason: incomplete_reason.clone(),
         }
     };
     let new_suppressions_check = if !suppressions_enabled {
@@ -849,7 +848,7 @@ fn is_wildcard_import(lang: DesignLang, line: &str) -> bool {
     }
 }
 
-fn strip_line_comment<'a>(lang: DesignLang, line: &'a str) -> &'a str {
+fn strip_line_comment(lang: DesignLang, line: &str) -> &str {
     let trimmed = line.trim_start();
     if lang.is_python() {
         if trimmed.starts_with('#') {

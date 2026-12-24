@@ -714,7 +714,7 @@ async fn post_as(state: &AppState, tenant: &str, path: &str, body: Value) -> Res
     app(state.clone()).oneshot(request).await.expect("response")
 }
 
-fn manifest_for(resources: Value) -> String {
+fn manifest_for(resources: &Value) -> String {
     json!({"image": IMAGE_A, "resources": resources}).to_string()
 }
 
@@ -723,7 +723,7 @@ async fn create_manifest_workspace(
     files: &[(&str, &str)],
     resources: Value,
 ) -> (String, i64) {
-    let manifest = manifest_for(resources);
+    let manifest = manifest_for(&resources);
     let mut all: Vec<(&str, &str)> = vec![(MANIFEST_PATH, manifest.as_str())];
     all.extend_from_slice(files);
     create_workspace(pool, &all).await
@@ -1114,7 +1114,7 @@ async fn dev_container_sync_returns_and_applies_changes() {
     configure_kube_env(&url);
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
-    let manifest = manifest_for(json!({}));
+    let manifest = manifest_for(&json!({}));
     let (workspace_id, revision) = create_manifest_workspace(
         &db.pool,
         &[("README.md", "# demo\n"), ("old.txt", "old\n")],
@@ -1222,7 +1222,7 @@ async fn dev_container_sync_guards_revision_and_read_only_roots() {
     configure_kube_env(&url);
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
-    let manifest = manifest_for(json!({}));
+    let manifest = manifest_for(&json!({}));
     let (workspace_id, revision) = create_manifest_workspace(
         &db.pool,
         &[
@@ -1336,7 +1336,7 @@ async fn dev_container_git_history_and_no_credentials_in_pod() {
     configure_kube_env(&url);
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
-    let manifest = manifest_for(json!({}));
+    let manifest = manifest_for(&json!({}));
     let mut tree = Tree::new();
     for (path, text) in [
         (MANIFEST_PATH, manifest.as_str()),
@@ -1412,10 +1412,10 @@ async fn dev_container_git_history_and_no_credentials_in_pod() {
     assert!(!config.contains("github.com"), "{config}");
     assert!(!config.to_ascii_lowercase().contains("token"), "{config}");
 
-    assert!(git_ok(&dir, &["status", "--porcelain"]).trim().is_empty());
+    assert_eq!(git_ok(&dir, &["status", "--porcelain"]).trim(), "");
     let log = git_ok(&dir, &["log", "-1", "--format=%s"]);
     assert!(log.contains("workspace revision 2"), "{log}");
-    assert!(git_ok(&dir, &["diff"]).trim().is_empty());
+    assert_eq!(git_ok(&dir, &["diff"]).trim(), "");
     let merge_base = git_ok(&dir, &["merge-base", "HEAD", "origin/main"])
         .trim()
         .to_owned();
@@ -2075,10 +2075,9 @@ fn u11_group_alive(pgid: i32) -> bool {
 }
 
 async fn u11_tcp_open(port: u16) -> bool {
-    matches!(
-        tokio::net::TcpStream::connect(("127.0.0.1", port)).await,
-        Ok(_)
-    )
+    tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_ok()
 }
 
 async fn u11_wait_port(port: u16, open: bool, timeout: std::time::Duration) -> bool {

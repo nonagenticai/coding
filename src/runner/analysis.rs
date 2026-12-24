@@ -916,13 +916,7 @@ async fn run_data_architecture(dir: &Path, spec: &AnalyzeSpec, target_dir: &Path
         Ok(report) => report,
         Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
     };
-    let degraded_reason = if !report.coverage.complete {
-        Some(format!(
-            "data_architecture coverage incomplete: {} of {} eligible files were not analyzed",
-            report.coverage.partition.files_skipped.total(),
-            report.coverage.partition.files_eligible
-        ))
-    } else {
+    let degraded_reason = if report.coverage.complete {
         report
             .checks
             .iter()
@@ -936,6 +930,12 @@ async fn run_data_architecture(dir: &Path, spec: &AnalyzeSpec, target_dir: &Path
                     )
                 })
             })
+    } else {
+        Some(format!(
+            "data_architecture coverage incomplete: {} of {} eligible files were not analyzed",
+            report.coverage.partition.files_skipped.total(),
+            report.coverage.partition.files_eligible
+        ))
     };
     let degraded = degraded_reason.is_some();
     let items: Vec<Finding> = report

@@ -342,7 +342,7 @@ fn create_pod(state: &Arc<Mutex<State>>, body: &[u8]) -> Vec<u8> {
 }
 
 fn get_pod(state: &Arc<Mutex<State>>, name: &str) -> Vec<u8> {
-    let mut inner = state.lock().expect("mock state lock");
+    let inner = state.lock().expect("mock state lock");
     let Some(mut pod) = inner.pods.get(name).cloned() else {
         return json_response(404, &json!({ "message": "not found" }));
     };

@@ -508,8 +508,9 @@ fn base_branch_of(meta: &WorkspaceMeta) -> String {
     let candidate = meta
         .base_ref
         .as_deref()
-        .map(|value| value.strip_prefix("refs/heads/").unwrap_or(value))
-        .unwrap_or("main")
+        .map_or("main", |value| {
+            value.strip_prefix("refs/heads/").unwrap_or(value)
+        })
         .trim();
     if workspace_git::state::validate_branch_name(candidate).is_ok() {
         candidate.to_owned()
@@ -1121,9 +1122,10 @@ async fn resolve_reopen_target(
         workspace_id.unwrap_or_default().to_owned()
     };
     let (meta, tree) = workspace_store::load_snapshot(&state.pool, tenant, &workspace_id).await?;
-    let row = match store::find_by_workspace(&state.pool, tenant, &workspace_id).await? {
-        Some(row) => row,
-        None => {
+    let row =
+        if let Some(row) = store::find_by_workspace(&state.pool, tenant, &workspace_id).await? {
+            row
+        } else {
             let policy = DevEnvPolicy::from_env();
             let input = ResolveInput {
                 workspace_id: &workspace_id,
@@ -1138,8 +1140,7 @@ async fn resolve_reopen_target(
                 .ok_or_else(|| {
                     AppError::Unavailable("resolved dev-environment row is missing".to_owned())
                 })?
-        }
-    };
+        };
     Ok((row, meta, tree))
 }
 
@@ -1546,7 +1547,7 @@ pub async fn sync(
     let WorktreeArchive {
         tree: container_tree,
         skipped,
-        truncated: mut truncated,
+        mut truncated,
     } = read;
     let mut skipped: Vec<SkippedEntry> = skipped
         .into_iter()

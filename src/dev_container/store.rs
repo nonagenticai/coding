@@ -672,24 +672,23 @@ pub async fn upsert_command(
 ) -> Result<DevEnvRow, AppError> {
     let mut tx = pool.begin().await?;
     let (mut commands, services) = lock_runtime_state(&mut tx, tenant, id).await?;
-    match commands
+    if let Some(index) = commands
         .iter()
         .position(|existing| existing.id == command.id)
     {
-        Some(index) => commands[index] = command.clone(),
-        None => {
-            if commands.len() >= crate::dev_container::exec_plan::MAX_DEV_COMMANDS {
-                return Err(AppError::coded(
-                    StatusCode::CONFLICT,
-                    "dev_command_limit",
-                    format!(
-                        "a dev container may record at most {} background commands",
-                        crate::dev_container::exec_plan::MAX_DEV_COMMANDS
-                    ),
-                ));
-            }
-            commands.push(command.clone());
+        commands[index] = command.clone();
+    } else {
+        if commands.len() >= crate::dev_container::exec_plan::MAX_DEV_COMMANDS {
+            return Err(AppError::coded(
+                StatusCode::CONFLICT,
+                "dev_command_limit",
+                format!(
+                    "a dev container may record at most {} background commands",
+                    crate::dev_container::exec_plan::MAX_DEV_COMMANDS
+                ),
+            ));
         }
+        commands.push(command.clone());
     }
     write_runtime_state(&mut tx, tenant, id, &commands, &services).await?;
     tx.commit().await?;
@@ -710,21 +709,20 @@ pub async fn upsert_service(
 ) -> Result<DevEnvRow, AppError> {
     let mut tx = pool.begin().await?;
     let (commands, mut services) = lock_runtime_state(&mut tx, tenant, id).await?;
-    match services
+    if let Some(index) = services
         .iter()
         .position(|existing| existing.name == service.name)
     {
-        Some(index) => services[index] = service.clone(),
-        None => {
-            if services.len() >= MAX_RUNTIME_SERVICES {
-                return Err(AppError::coded(
-                    StatusCode::CONFLICT,
-                    "dev_service_limit",
-                    format!("a dev container may record at most {MAX_RUNTIME_SERVICES} services"),
-                ));
-            }
-            services.push(service.clone());
+        services[index] = service.clone();
+    } else {
+        if services.len() >= MAX_RUNTIME_SERVICES {
+            return Err(AppError::coded(
+                StatusCode::CONFLICT,
+                "dev_service_limit",
+                format!("a dev container may record at most {MAX_RUNTIME_SERVICES} services"),
+            ));
         }
+        services.push(service.clone());
     }
     write_runtime_state(&mut tx, tenant, id, &commands, &services).await?;
     tx.commit().await?;

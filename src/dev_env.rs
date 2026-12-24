@@ -881,6 +881,7 @@ fn check_object_keys(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)] // reason: one flat shape check over the closed definition keys.
 fn validate_definition_shape(object: &Map<String, Value>) -> Result<(), AppError> {
     if let Some(build) = object.get("build") {
         let Some(build_object) = build.as_object() else {

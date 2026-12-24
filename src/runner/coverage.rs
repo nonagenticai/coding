@@ -36,6 +36,7 @@ pub const MAX_COVERAGE_FILES: usize = 500;
 /// The most covered plus missing line numbers one file's bounded line-hit map retains.
 pub const MAX_LINE_HITS_PER_FILE: usize = 10_000;
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // reason: serde `skip_serializing_if` predicate signature.
 fn is_false(value: &bool) -> bool {
     !*value
 }
