@@ -1753,6 +1753,7 @@ pub struct TestsPatchCoverage {
 }
 
 impl TestsPatchCoverage {
+    #[must_use]
     pub(crate) fn not_computed(reason: impl Into<String>) -> Self {
         Self {
             status: "not_computed".to_owned(),
@@ -1763,6 +1764,7 @@ impl TestsPatchCoverage {
         }
     }
 
+    #[must_use]
     pub(crate) fn indeterminate(reason: impl Into<String>) -> Self {
         Self {
             status: "indeterminate".to_owned(),
@@ -1790,6 +1792,7 @@ pub struct TestsCoverageDelta {
 }
 
 impl TestsCoverageDelta {
+    #[must_use]
     pub(crate) fn not_computed(reason: impl Into<String>) -> Self {
         Self {
             status: "not_computed".to_owned(),

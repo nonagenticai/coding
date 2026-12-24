@@ -493,6 +493,11 @@ fn scan_destructive(path: &str, text: &str, findings: &mut Vec<FamilyFinding>) {
     }
 }
 
+/// Run the `data_architecture` family over one materialised tree.
+///
+/// # Errors
+///
+/// A message when the request's analyze scope globs fail to compile.
 #[allow(clippy::too_many_lines, clippy::similar_names)] // reason: one linear walk, SQL parse, rule pass and report assembly.
 pub(crate) async fn analyze(
     dir: &Path,

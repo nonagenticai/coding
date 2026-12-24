@@ -599,6 +599,11 @@ fn scan_assertion_free(
     }
 }
 
+/// Run the `tests` family over one materialised tree.
+///
+/// # Errors
+///
+/// A message when the request's analyze scope globs fail to compile.
 #[allow(clippy::too_many_lines, clippy::similar_names)] // reason: one linear scan, coverage evaluation and report assembly.
 pub(crate) fn analyze(
     dir: &Path,
