@@ -267,7 +267,7 @@ fn summarize(symbol: &Symbol) -> SymbolSummary {
     }
 }
 
-fn line_at(lines: &[&str], line: u32) -> &str {
+fn line_at<'a>(lines: &[&'a str], line: u32) -> &'a str {
     let index = usize::try_from(line).unwrap_or(1).saturating_sub(1);
     lines.get(index).copied().unwrap_or("")
 }
@@ -364,7 +364,7 @@ fn breaking_call_sites(
     let mut sites: BTreeSet<BreakingSite> = BTreeSet::new();
     let mut call_site_pairs: BTreeSet<(String, String)> = BTreeSet::new();
     let mut python_cache: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (symbol, reason) in &breaking_symbols {
+    for &(symbol, reason) in &breaking_symbols {
         for node in &graph.nodes {
             if node.path.as_deref() != Some(target_path)
                 || node.name.as_str() != symbol.name.as_str()
@@ -406,7 +406,7 @@ fn breaking_call_sites(
                     path: caller_path.to_owned(),
                     line,
                     symbol: symbol.name.clone(),
-                    reason: *reason,
+                    reason,
                     confidence: edge.confidence,
                 });
             }
