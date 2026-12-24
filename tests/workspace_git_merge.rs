@@ -1006,9 +1006,7 @@ async fn rebase_and_non_fast_forward_recovery() {
             .find(|body| body.get("parents").is_some())
             .expect("remote commit body");
         assert_eq!(
-            commit_body["parents"]
-                .as_array()
-                .map(|parents| parents.len()),
+            commit_body["parents"].as_array().map(Vec::len),
             Some(1),
             "linear remote history: {commit_body}"
         );
