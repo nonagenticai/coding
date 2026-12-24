@@ -76,6 +76,33 @@ pub async fn create_job(
     {
         return invalid_input(error);
     }
+    // Tenant-scoped GitHub resolution: a tenant with its own configuration uses its allowlists
+    // and App installation; a tenant without one fails closed once the deployment is
+    // multi-tenant. Legacy env-driven deployments keep their previous behaviour.
+    let legacy = crate::tenant_github::legacy_defaults_for_state(&state);
+    let resolved = match crate::tenant_github::resolve(&state.pool, tenant.as_str(), &legacy).await
+    {
+        Ok(resolved) => resolved,
+        Err(error) => return error.into_response(),
+    };
+    let github_source = req
+        .input
+        .git_source_urls()
+        .into_iter()
+        .any(|url| crate::github_app::github_repo_from_url(url).is_some());
+    let needs_github_app = github_source
+        || matches!(
+            req.kind,
+            JobKind::RepoTree
+                | JobKind::RepoFile
+                | JobKind::RepoCreate
+                | JobKind::Github
+                | JobKind::GithubOp
+                | JobKind::CiWait
+        );
+    if resolved.tenant_scoped && needs_github_app && resolved.app().is_none() {
+        return resolved.missing_installation_error().into_response();
+    }
     // Repository creation is allowlisted by organisation, separately from the delivery/read
     // repository list: creating a repo is a different authority from writing into one.
     if req.kind == JobKind::RepoCreate {
@@ -85,7 +112,12 @@ pub async fn create_job(
             .as_ref()
             .and_then(|spec| spec.repo.split_once('/'))
             .map_or("", |(org, _)| org);
-        if !crate::allowlist::org_allowed(&state.create_orgs, org) {
+        if let Err(error) = resolved.require_create_org(org) {
+            return error.into_response();
+        }
+        if !resolved.tenant_scoped
+            && !crate::allowlist::org_allowed(&resolved.allowlists.create_orgs, org)
+        {
             return AppError::coded(
                 StatusCode::BAD_REQUEST,
                 "create_org_not_allowed",
@@ -105,7 +137,12 @@ pub async fn create_job(
             .read
             .as_ref()
             .map_or("", |read| read.repo.as_str());
-        if !crate::allowlist::repo_allowed(&state.source_repos, repo) {
+        if let Err(error) = resolved.require_source_repo(repo) {
+            return error.into_response();
+        }
+        if !resolved.tenant_scoped
+            && !crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, repo)
+        {
             return source_repo_not_allowed(repo);
         }
     }
@@ -113,10 +150,15 @@ pub async fn create_job(
     // token, so the repository must be on `CODING_SOURCE_REPOS`. The worker checks it again at
     // claim time before minting a token.
     for url in req.input.git_source_urls() {
-        if let Some(repo) = crate::github_app::github_repo_from_url(url)
-            && !crate::allowlist::repo_allowed(&state.source_repos, &repo)
-        {
-            return source_repo_not_allowed(&repo);
+        if let Some(repo) = crate::github_app::github_repo_from_url(url) {
+            if let Err(error) = resolved.require_source_repo(&repo) {
+                return error.into_response();
+            }
+            if !resolved.tenant_scoped
+                && !crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, &repo)
+            {
+                return source_repo_not_allowed(&repo);
+            }
         }
     }
     // A `github` read uses the read allowlist and a comment uses the write allowlist, refused
@@ -125,7 +167,12 @@ pub async fn create_job(
         && let Some(spec) = &req.input.github
     {
         if spec.operation.is_write() {
-            if !crate::allowlist::repo_allowed(&state.output_repos, &spec.repo) {
+            if let Err(error) = resolved.require_output_repo(&spec.repo) {
+                return error.into_response();
+            }
+            if !resolved.tenant_scoped
+                && !crate::allowlist::repo_allowed(&resolved.allowlists.output_repos, &spec.repo)
+            {
                 return AppError::coded(
                     StatusCode::BAD_REQUEST,
                     "output_repo_not_allowed",
@@ -137,8 +184,15 @@ pub async fn create_job(
                 )
                 .into_response();
             }
-        } else if !crate::allowlist::repo_allowed(&state.source_repos, &spec.repo) {
-            return source_repo_not_allowed(&spec.repo);
+        } else {
+            if let Err(error) = resolved.require_source_repo(&spec.repo) {
+                return error.into_response();
+            }
+            if !resolved.tenant_scoped
+                && !crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, &spec.repo)
+            {
+                return source_repo_not_allowed(&spec.repo);
+            }
         }
     }
     // Every uploaded source must already belong to this tenant: naming another tenant's id would

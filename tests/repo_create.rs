@@ -1,7 +1,7 @@
 //! `repo_create`: organisation allowlist, GitHub create call, and the HTTP refusal.
 //!
-//! The executor tests use a stub GitHub API (no database); the route test uses a lazy pool
-//! because the allowlist refusal happens before any store query.
+//! The executor tests use a stub GitHub API (no database); the route test uses a real Postgres
+//! because tenant GitHub resolution reads the tenant allowlist store before refusing.
 
 use std::sync::{Arc, Mutex};
 
@@ -12,7 +12,6 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 
 use coding::domain::JobKind;
@@ -214,12 +213,18 @@ async fn a_sandbox_org_repo_is_created_with_the_public_app_token() {
 }
 
 #[tokio::test]
-async fn the_route_refuses_a_non_allowlisted_org_without_touching_the_database() {
-    let pool = PgPoolOptions::new()
-        .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
-        .expect("lazy pool");
+async fn the_route_refuses_a_non_allowlisted_org() {
+    let url = std::env::var("TEST_DATABASE_URL").expect(
+        "TEST_DATABASE_URL must point at a real Postgres: the repo_create route test never skips",
+    );
+    let pool = coding::db::connect(&url)
+        .await
+        .expect("connect TEST_DATABASE_URL");
+    coding::db::migrate(&pool)
+        .await
+        .expect("migrate TEST_DATABASE_URL");
     let state = AppState {
-        pool,
+        pool: pool.clone(),
         default_tenant: None,
         source_repos: Vec::new(),
         output_repos: Vec::new(),
@@ -243,6 +248,7 @@ async fn the_route_refuses_a_non_allowlisted_org_without_touching_the_database()
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let value: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value["error"]["code"], "create_org_not_allowed");
+    pool.close().await;
 }
 
 #[test]

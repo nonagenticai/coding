@@ -21,6 +21,8 @@
 //!   the request's choosing would be a credential leak with a one-line exploit.
 //! * The token lives in the Pod spec for one job and expires within the hour; nothing stores it.
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::SystemRandom;
@@ -104,6 +106,31 @@ impl Identity {
                 "{app_id_env}, {installation_id_env} and {key_path_env} must be set together"
             )),
         }
+    }
+
+    /// Build one App identity from a private-key reference (a mounted PEM file path, or
+    /// `env:NAME` naming an environment variable that holds the PEM).
+    ///
+    /// # Errors
+    ///
+    /// A `String` naming the failure when the reference cannot be read or is not an RSA key.
+    /// The message never carries key material.
+    fn from_key_ref(
+        app_id: &str,
+        installation_id: &str,
+        key_ref: &str,
+        api_base: &str,
+    ) -> Result<Self, String> {
+        let pem = read_key_reference(key_ref)?;
+        let key = parse_private_key(&pem)
+            .map_err(|err| format!("private_key_ref {key_ref} is not an RSA key: {err}"))?;
+        Ok(Self {
+            app_id: app_id.to_owned(),
+            installation_id: installation_id.to_owned(),
+            sign: rsa_signer(key),
+            api_base: api_base.trim_end_matches('/').to_owned(),
+            cached: Mutex::new(None),
+        })
     }
 
     fn api_base(&self) -> &str {
@@ -199,18 +226,37 @@ impl Identity {
 /// The public App identity together with the repository owners it serves.
 struct PublicIdentity {
     owners: Vec<String>,
-    identity: Identity,
+    identity: Arc<Identity>,
+}
+
+/// Shared cache of tenant-bound App identities, each carrying its own installation-token cache.
+type TenantIdentityCache = Arc<StdMutex<HashMap<String, Arc<Identity>>>>;
+
+/// The process-wide identity cache used by [`GitHubApp::stateless`], so a multi-tenant
+/// deployment without a legacy deployment-level App still mints each tenant's installation
+/// token once per installation.
+static STATELESS_TENANT_IDENTITIES: LazyLock<TenantIdentityCache> =
+    LazyLock::new(new_tenant_identity_cache);
+
+fn new_tenant_identity_cache() -> TenantIdentityCache {
+    Arc::new(StdMutex::new(HashMap::new()))
 }
 
 /// The GitHub credentials: an optional user-scoped token, an optional primary App and an
 /// optional public App. A user token, when configured, is preferred for every repository; the
 /// App identities remain for a deployment that only holds App keys.
+///
+/// Per-tenant App installations (U14) are cached as shared [`Identity`] values in
+/// `tenant_identities`, keyed by tenant + App id + installation id + key reference, so a tenant's
+/// installation token is minted once and reused until shortly before GitHub's one-hour expiry.
 pub struct GitHubApp {
-    primary: Option<Identity>,
+    primary: Option<Arc<Identity>>,
     public: Option<PublicIdentity>,
     user_token: Option<String>,
     /// The API base used with a user token (github.com, or a test stub).
     api_base: String,
+    /// Tenant-bound App identities, each carrying its own installation-token cache.
+    tenant_identities: TenantIdentityCache,
 }
 
 impl GitHubApp {
@@ -314,7 +360,8 @@ impl GitHubApp {
             primary.1,
             primary.2,
             (APP_ID_ENV, INSTALLATION_ID_ENV, PRIVATE_KEY_PATH_ENV),
-        )?;
+        )?
+        .map(Arc::new);
         let owners = parse_owners(public_owners);
         let public_configured = public.0.is_some() || public.1.is_some() || public.2.is_some();
         let public = Identity::from_parts(
@@ -326,7 +373,8 @@ impl GitHubApp {
                 PUBLIC_INSTALLATION_ID_ENV,
                 PUBLIC_PRIVATE_KEY_PATH_ENV,
             ),
-        )?;
+        )?
+        .map(Arc::new);
         let api_base = std::env::var("CODING_GITHUB_API_BASE")
             .unwrap_or_else(|_| "https://api.github.com".to_owned())
             .trim_end_matches('/')
@@ -343,6 +391,7 @@ impl GitHubApp {
                 public: None,
                 user_token,
                 api_base,
+                tenant_identities: new_tenant_identity_cache(),
             }));
         }
         let Some(primary) = primary else {
@@ -375,6 +424,7 @@ impl GitHubApp {
             public,
             user_token,
             api_base,
+            tenant_identities: new_tenant_identity_cache(),
         }))
     }
 
@@ -387,17 +437,83 @@ impl GitHubApp {
     ) -> Self {
         let api_base = api_base.trim_end_matches('/').to_owned();
         Self {
-            primary: Some(Identity {
+            primary: Some(Arc::new(Identity {
                 app_id: app_id.to_owned(),
                 installation_id: installation_id.to_owned(),
                 sign: Box::new(sign),
                 api_base: api_base.clone(),
                 cached: Mutex::new(None),
-            }),
+            })),
             public: None,
             user_token: None,
             api_base,
+            tenant_identities: new_tenant_identity_cache(),
         }
+    }
+
+    /// A credential-free holder for the API base and the per-tenant identity cache.
+    ///
+    /// Used when a multi-tenant deployment has no legacy deployment-level App: tenant Apps are
+    /// still resolved and minted against `CODING_GITHUB_API_BASE` (default `https://api.github.com`).
+    #[must_use]
+    pub fn stateless() -> Self {
+        let api_base = std::env::var("CODING_GITHUB_API_BASE")
+            .unwrap_or_else(|_| "https://api.github.com".to_owned())
+            .trim_end_matches('/')
+            .to_owned();
+        Self {
+            primary: None,
+            public: None,
+            user_token: None,
+            api_base,
+            tenant_identities: Arc::clone(&STATELESS_TENANT_IDENTITIES),
+        }
+    }
+
+    /// A view of this deployment's GitHub credentials bound to one tenant's App installation.
+    ///
+    /// The installation identity is cached on the shared `GitHubApp` and its installation token is
+    /// cached inside the identity until shortly before it expires, so repeated calls for the same
+    /// tenant mint once. The returned view has that identity as its primary and no public App or
+    /// user-token fallback: every repository it is asked about resolves to this tenant's App.
+    ///
+    /// # Errors
+    ///
+    /// A `String` naming the failure when the tenant's private-key reference cannot be read or is
+    /// not an RSA key.
+    pub fn tenant_view(
+        &self,
+        tenant: &str,
+        app_id: &str,
+        installation_id: &str,
+        private_key_ref: &str,
+    ) -> Result<Self, String> {
+        let key = format!("{tenant}\u{1f}{app_id}\u{1f}{installation_id}\u{1f}{private_key_ref}");
+        let identity = {
+            let mut cache = match self.tenant_identities.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(existing) = cache.get(&key) {
+                Arc::clone(existing)
+            } else {
+                let created = Arc::new(Identity::from_key_ref(
+                    app_id,
+                    installation_id,
+                    private_key_ref,
+                    &self.api_base,
+                )?);
+                cache.insert(key, Arc::clone(&created));
+                created
+            }
+        };
+        Ok(Self {
+            primary: Some(identity),
+            public: None,
+            user_token: None,
+            api_base: self.api_base.clone(),
+            tenant_identities: new_tenant_identity_cache(),
+        })
     }
 
     /// Use a user-scoped GitHub token for every call (tests and composition).
@@ -415,6 +531,7 @@ impl GitHubApp {
             public: None,
             user_token: Some(token.to_owned()),
             api_base: api_base.trim_end_matches('/').to_owned(),
+            tenant_identities: new_tenant_identity_cache(),
         }
     }
 
@@ -430,13 +547,13 @@ impl GitHubApp {
     ) -> Self {
         self.public = Some(PublicIdentity {
             owners: owners.iter().map(|owner| (*owner).to_owned()).collect(),
-            identity: Identity {
+            identity: Arc::new(Identity {
                 app_id: app_id.to_owned(),
                 installation_id: installation_id.to_owned(),
                 sign: Box::new(sign),
                 api_base: api_base.trim_end_matches('/').to_owned(),
                 cached: Mutex::new(None),
-            },
+            }),
         });
         self
     }
@@ -449,7 +566,7 @@ impl GitHubApp {
                 .owners
                 .iter()
                 .any(|allowed| allowed.eq_ignore_ascii_case(owner))
-                .then_some(&public.identity)
+                .then_some(public.identity.as_ref())
         })
     }
 
@@ -458,7 +575,7 @@ impl GitHubApp {
     pub fn api_base(&self) -> &str {
         self.primary
             .as_ref()
-            .map_or(self.api_base.as_str(), Identity::api_base)
+            .map_or(self.api_base.as_str(), |identity| identity.api_base())
     }
 
     /// The API base serving `repo` (github.com, or a test stub).
@@ -472,7 +589,7 @@ impl GitHubApp {
         }
         self.primary
             .as_ref()
-            .map_or(self.api_base.as_str(), Identity::api_base)
+            .map_or(self.api_base.as_str(), |identity| identity.api_base())
     }
 
     /// The primary token: the user token when configured, else the primary App's installation
@@ -638,7 +755,40 @@ fn rsa_signer(key: RsaKeyPair) -> Signer {
     })
 }
 
-/// Parse an RSA private key in the PEM form GitHub hands out (PKCS#1).
+/// Read the PEM bytes a `private_key_ref` names.
+///
+/// Supported references: a filesystem path (optionally prefixed `file:`), typically a Secret
+/// mounted as a file, or `env:NAME` naming an environment variable that carries the PEM.
+///
+/// # Errors
+///
+/// A `String` naming the failure when the reference cannot be read or the variable is unset or
+/// empty. The message never carries key material.
+fn read_key_reference(key_ref: &str) -> Result<Vec<u8>, String> {
+    if let Some(name) = key_ref.strip_prefix("env:") {
+        let value =
+            std::env::var(name).map_err(|_| format!("private_key_ref env {name} is not set"))?;
+        if value.trim().is_empty() {
+            return Err(format!("private_key_ref env {name} is empty"));
+        }
+        return Ok(value.into_bytes());
+    }
+    let path = key_ref.strip_prefix("file:").unwrap_or(key_ref);
+    std::fs::read(path).map_err(|err| format!("private_key_ref {key_ref} cannot be read: {err}"))
+}
+
+/// Validate that a `private_key_ref` resolves to a parseable RSA private key without keeping the
+/// material.
+///
+/// # Errors
+///
+/// A `String` naming the failure when the reference cannot be read or is not an RSA key.
+pub fn validate_key_reference(key_ref: &str) -> Result<(), String> {
+    let pem = read_key_reference(key_ref)?;
+    parse_private_key(&pem).map(|_| ())
+}
+
+/// Parse an RSA private key in the PEM form GitHub hands out (PKCS#1), accepting PKCS#8 too.
 fn parse_private_key(pem: &[u8]) -> Result<RsaKeyPair, String> {
     let text = std::str::from_utf8(pem).map_err(|_| "the PEM is not UTF-8".to_owned())?;
     let begin = text
@@ -659,12 +809,11 @@ fn parse_private_key(pem: &[u8]) -> Result<RsaKeyPair, String> {
         .filter(|c| !c.is_whitespace())
         .collect();
     let der = base64_decode(&body).map_err(|err| format!("the PEM body is not base64: {err}"))?;
-    // PKCS#1 (`BEGIN RSA PRIVATE KEY`) and PKCS#8 (`BEGIN PRIVATE KEY`) are both common; the
-    // PKCS#1 parser is the one that matters, and PKCS#8 is refused with a clear message rather
-    // than a generic failure.
-    RsaKeyPair::from_der(&der).map_err(|err| {
-        format!("not a PKCS#1 RSA private key ({err:?}); convert a PKCS#8 key with `openssl rsa`")
-    })
+    // PKCS#1 (`BEGIN RSA PRIVATE KEY`) is what GitHub hands out; PKCS#8 (`BEGIN PRIVATE KEY`) is
+    // accepted as well so a generated or exported key works without conversion.
+    RsaKeyPair::from_der(&der)
+        .or_else(|err| RsaKeyPair::from_pkcs8(&der).map_err(|_| err))
+        .map_err(|err| format!("not a PKCS#1 or PKCS#8 RSA private key ({err:?})"))
 }
 
 /// base64url without padding, as JWT requires.

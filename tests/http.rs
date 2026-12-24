@@ -811,8 +811,10 @@ async fn state_with_db() -> (AppState, sqlx::PgPool) {
 /// A read for a repository off the allowlist is refused at create time, before any GitHub call.
 #[tokio::test]
 async fn a_read_job_for_a_non_allowlisted_repo_is_refused() {
+    let (mut state, pool) = state_with_db().await;
+    state.source_repos = vec!["allowed/repo".to_owned()];
     let resp = post_job(
-        state_allowlisting(&["allowed/repo"]),
+        state,
         "contract-tenant",
         serde_json::json!({
             "kind": "repo_tree",
@@ -824,6 +826,7 @@ async fn a_read_job_for_a_non_allowlisted_repo_is_refused() {
     let body = body_json(resp).await;
     assert_eq!(body["error"]["code"], "source_repo_not_allowed", "{body}");
     assert_eq!(body["error"]["retryable"], false, "{body}");
+    pool.close().await;
 }
 
 /// A read job for an allowlisted repository is created; an unknown field inside `read` is a 400.
@@ -1559,27 +1562,40 @@ async fn github_route_requires_a_tenant() {
 
 #[tokio::test]
 async fn github_route_rejects_unknown_fields_ops_and_bounded_inputs() {
-    let state = || github_state(&["fixture/repo"], &["fixture/repo"], &[]);
+    let (mut base, pool) = state_with_db().await;
+    base.source_repos = vec!["fixture/repo".to_owned()];
+    base.output_repos = vec!["fixture/repo".to_owned()];
+    base.github_admin_repos = Vec::new();
     for body in [
         serde_json::json!({"op": "issues_list", "repo": "fixture/repo", "bogus": 1}),
         serde_json::json!({"op": "issues_destroy", "repo": "fixture/repo"}),
         serde_json::json!({"op": "issues_get", "repo": "fixture/repo"}),
         serde_json::json!({"op": "issues_create", "repo": "fixture/repo", "title": "x".repeat(257)}),
     ] {
-        let resp = post_github(state(), Some("tenant"), body).await;
+        let resp = post_github(base.clone(), Some("tenant"), body).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let value = body_json(resp).await;
         assert_eq!(value["error"]["code"], "invalid_request", "{value}");
         assert_eq!(value["error"]["retryable"], false, "{value}");
     }
+    sqlx::query("DELETE FROM github_access_audit WHERE tenant_id = 'tenant'")
+        .execute(&pool)
+        .await
+        .expect("cleanup audit");
+    pool.close().await;
 }
 
 #[tokio::test]
 async fn github_route_enforces_allowlists_before_any_github_call() {
+    let (mut state, pool) = state_with_db().await;
+    state.source_repos = vec!["fixture/allowed".to_owned()];
+    state.output_repos = vec!["fixture/allowed".to_owned()];
+    state.github_admin_repos = Vec::new();
+
     // A read off CODING_SOURCE_REPOS is refused as github_permission_denied, not 503 for the
     // absent App: the allowlist check precedes the App and every GitHub call.
     let resp = post_github(
-        github_state(&["fixture/allowed"], &["fixture/allowed"], &[]),
+        state.clone(),
         Some("tenant"),
         serde_json::json!({"op": "issues_get", "repo": "fixture/denied", "issue_number": 1}),
     )
@@ -1591,7 +1607,7 @@ async fn github_route_enforces_allowlists_before_any_github_call() {
 
     // An ordinary write off CODING_OUTPUT_REPOS is refused the same way.
     let resp = post_github(
-        github_state(&["fixture/allowed"], &["fixture/allowed"], &[]),
+        state.clone(),
         Some("tenant"),
         serde_json::json!({"op": "issues_create", "repo": "fixture/denied", "title": "hi"}),
     )
@@ -1603,8 +1619,9 @@ async fn github_route_enforces_allowlists_before_any_github_call() {
     );
 
     // An allowlisted read with no App configured reaches the typed not-configured answer.
+    state.output_repos.clear();
     let resp = post_github(
-        github_state(&["fixture/allowed"], &[], &[]),
+        state.clone(),
         Some("tenant"),
         serde_json::json!({"op": "issues_list", "repo": "fixture/allowed"}),
     )
@@ -1616,8 +1633,10 @@ async fn github_route_enforces_allowlists_before_any_github_call() {
     );
 
     // Merge is an elevated write: with CODING_GITHUB_ADMIN_REPOS set it needs that list.
+    state.output_repos = vec!["fixture/out".to_owned()];
+    state.github_admin_repos = vec!["fixture/admin".to_owned()];
     let resp = post_github(
-        github_state(&["fixture/allowed"], &["fixture/out"], &["fixture/admin"]),
+        state.clone(),
         Some("tenant"),
         serde_json::json!({"op": "pulls_merge", "repo": "fixture/out", "pull_number": 1}),
     )
@@ -1630,7 +1649,7 @@ async fn github_route_enforces_allowlists_before_any_github_call() {
 
     // And on the admin list it passes authorization (still 503 without the App).
     let resp = post_github(
-        github_state(&["fixture/allowed"], &["fixture/out"], &["fixture/admin"]),
+        state,
         Some("tenant"),
         serde_json::json!({"op": "pulls_merge", "repo": "fixture/admin", "pull_number": 1}),
     )
@@ -1640,6 +1659,12 @@ async fn github_route_enforces_allowlists_before_any_github_call() {
         body_json(resp).await["error"]["code"],
         "github_not_configured"
     );
+
+    sqlx::query("DELETE FROM github_access_audit WHERE tenant_id = 'tenant'")
+        .execute(&pool)
+        .await
+        .expect("cleanup audit");
+    pool.close().await;
 }
 
 async fn empty_workspace(state: &AppState, tenant: &str) -> String {
@@ -1662,8 +1687,10 @@ async fn empty_workspace(state: &AppState, tenant: &str) -> String {
 
 #[tokio::test]
 async fn git_source_allowlist_refused_at_create() {
+    let (mut state, pool) = state_with_db().await;
+    state.source_repos = vec!["allowed/repo".to_owned()];
     let resp = post_job(
-        state_allowlisting(&["allowed/repo"]),
+        state,
         "contract-tenant",
         serde_json::json!({
             "kind": "test",
@@ -1674,6 +1701,7 @@ async fn git_source_allowlist_refused_at_create() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp).await;
     assert_eq!(body["error"]["code"], "source_repo_not_allowed", "{body}");
+    pool.close().await;
 }
 
 #[tokio::test]
