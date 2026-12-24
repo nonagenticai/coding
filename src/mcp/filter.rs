@@ -159,7 +159,7 @@ mod tests {
         assert!(filter.includes_fixed());
         assert!(filter.allows("workspace_open"));
         assert!(!filter.allows("coding_action_workspace_create"));
-        assert!(!filter.allows("run_check"));
+        assert!(filter.allows("run_check"));
         assert!(!filter.includes_group(ActionGroup::Workspace));
     }
 
@@ -171,7 +171,7 @@ mod tests {
         assert!(filter.allows("workspace_open"));
         assert!(filter.allows("coding_action_workspace_create"));
         assert!(!filter.allows("coding_action_job_test"));
-        assert!(!filter.allows("run_check"));
+        assert!(filter.allows("run_check"));
 
         let only = ToolFilter::parse(Some("testing")).unwrap();
         assert!(!only.includes_fixed());
