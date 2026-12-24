@@ -41,6 +41,12 @@ pub const CREATED_AT_ANNOTATION: &str = "coding.io/created-at";
 pub const KIND_ANNOTATION: &str = "coding.io/kind";
 /// WebSocket subprotocol channel set used by the Kubernetes exec API.
 pub const WS_SUBPROTOCOL: &str = "v5.channel.k8s.io";
+/// The stdin stream's channel byte (v5 channel protocol: 0 stdin, 1 stdout, 2 stderr, 3 status).
+const STDIN_CHANNEL: u8 = 0;
+/// The v5 stream-close signal: a binary frame `[255, channel]` half-closes that stream. An empty
+/// stdin data frame (`[0]`) is a no-op, not EOF — `tar -xzf -` never finishes without this and
+/// `session.open` hangs in materialisation until the timeout (measured live 2026-12-24).
+const STREAM_CLOSE: u8 = 255;
 /// The workspace emptyDir cap inside a session Pod.
 pub const SESSION_WORKSPACE_SIZE_LIMIT: &str = "8Gi";
 /// The scratch (`/tmp`) emptyDir cap inside a session Pod.
@@ -735,7 +741,7 @@ impl SessionKube {
         if let Some(data) = stdin {
             for chunk in data.chunks(16 * 1024) {
                 let mut payload = Vec::with_capacity(chunk.len() + 1);
-                payload.push(0);
+                payload.push(STDIN_CHANNEL);
                 payload.extend_from_slice(chunk);
                 if !write_frame_with_deadline(&mut upgraded, 0x2, &payload, deadline).await? {
                     return Ok(timeout_outcome(
@@ -747,7 +753,15 @@ impl SessionKube {
                     ));
                 }
             }
-            if !write_frame_with_deadline(&mut upgraded, 0x2, &[0], deadline).await? {
+            // Half-close stdin with the v5 stream-close signal so the command sees EOF.
+            if !write_frame_with_deadline(
+                &mut upgraded,
+                0x2,
+                &[STREAM_CLOSE, STDIN_CHANNEL],
+                deadline,
+            )
+            .await?
+            {
                 return Ok(timeout_outcome(
                     started,
                     String::new(),

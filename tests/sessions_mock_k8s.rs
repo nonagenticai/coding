@@ -768,12 +768,13 @@ async fn ws_session(
             if opcode == 0x8 {
                 break;
             }
-            if matches!(opcode, 0x0 | 0x2) && payload.first() == Some(&0) {
-                let data = &payload[1..];
-                if data.is_empty() {
-                    break;
+            if matches!(opcode, 0x0 | 0x2) {
+                match payload.as_slice() {
+                    // v5 stream-close signal for the stdin channel: EOF.
+                    [255, 0] => break,
+                    [0, ..] => stdin.extend_from_slice(&payload[1..]),
+                    _ => {}
                 }
-                stdin.extend_from_slice(data);
             }
         }
         state.lock().expect("mock state lock").stdin.push(stdin);
