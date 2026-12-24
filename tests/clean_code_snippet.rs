@@ -140,6 +140,7 @@ async fn create_workspace_with(state: &AppState, files: &[(&str, &str)]) -> Stri
     id
 }
 
+/// @verify=CC-U1-01
 #[tokio::test]
 async fn snippet_path_resolves_relative_import() {
     let db = TestDb::new().await;
@@ -184,6 +185,7 @@ async fn snippet_path_resolves_relative_import() {
     db.finish().await;
 }
 
+/// @verify=CC-U1-02
 #[tokio::test]
 async fn snippet_language_inferred_from_path() {
     let state = unreachable_state();
@@ -227,6 +229,7 @@ async fn snippet_language_inferred_from_path() {
     assert_eq!(body["status"], "parse_error");
 }
 
+/// @verify=CC-U1-03
 #[tokio::test]
 async fn snippet_without_path_keeps_contract() {
     let state = unreachable_state();
@@ -268,6 +271,7 @@ async fn snippet_without_path_keeps_contract() {
     assert!(body["verdict"].is_string(), "{body}");
 }
 
+/// @verify=CC-U1-05
 #[tokio::test]
 async fn snippet_invalid_path_is_rejected() {
     let state = unreachable_state();
@@ -292,6 +296,7 @@ async fn snippet_invalid_path_is_rejected() {
     }
 }
 
+/// @verify=CC-U1-06
 #[tokio::test]
 async fn snippet_file_mode_requires_path_and_id() {
     let state = unreachable_state();
@@ -338,6 +343,7 @@ async fn snippet_file_mode_requires_path_and_id() {
     );
 }
 
+/// @verify=CC-U1-07
 #[tokio::test]
 async fn snippet_batch_items_use_their_own_path() {
     let db = TestDb::new().await;
@@ -396,6 +402,7 @@ async fn snippet_batch_items_use_their_own_path() {
     db.finish().await;
 }
 
+/// @verify=CC-U1-08
 #[tokio::test]
 async fn snippet_caps_are_enforced() {
     let state = unreachable_state();

@@ -177,6 +177,7 @@ fn workspace_diagrams_requires_a_non_empty_diagrams_list() {
     assert_eq!(built.body["diagrams"][0]["kind"], "class");
 }
 
+/// @verify=CC-U1-04
 #[test]
 fn validation_snippet_catalog_carries_path_and_mode() {
     let entry = action_catalog::find("validation.snippet").expect("validation.snippet");

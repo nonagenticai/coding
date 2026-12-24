@@ -331,7 +331,7 @@ async fn serve_gh_stub(stub: GhStub) -> String {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CC-U14-01 — tenant App configuration and allowlists without secrets
+// @verify=CC-U14-01 — tenant App configuration and allowlists without secrets
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -448,7 +448,7 @@ async fn tenant_app_config_round_trip_without_secret() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CC-U14-02 — a tenant's private repository works through import, push and PR
+// @verify=CC-U14-02 — a tenant's private repository works through import, push and PR
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -580,7 +580,7 @@ async fn tenant_app_imports_private_repo() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CC-U14-03 — missing installation or unallowlisted repository fails closed
+// @verify=CC-U14-03 — missing installation or unallowlisted repository fails closed
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -681,7 +681,7 @@ async fn missing_installation_and_unallowlisted_fail_closed() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CC-U14-04 — tenant isolation and audit
+// @verify=CC-U14-04 — tenant isolation and audit
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
