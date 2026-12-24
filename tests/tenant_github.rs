@@ -548,23 +548,24 @@ async fn tenant_app_imports_private_repo() {
     // The installation token was minted service-side exactly once (cached across the three
     // flows), every GitHub API call carried it in the Authorization header, and it never
     // appears in a response or the audit rows. None of these flows creates a Pod.
-    let inner = stub.inner.lock().expect("stub lock");
-    assert_eq!(inner.mints, vec![INSTALLATION_ID.to_owned()]);
     let expected_auth = format!("Bearer {token}");
-    let api_requests: Vec<&(String, String, Option<String>)> = inner
-        .requests
-        .iter()
-        .filter(|(_, path, _)| !path.starts_with("/app/installations/"))
-        .collect();
-    assert!(!api_requests.is_empty(), "API calls were made");
-    for (method, path, auth) in api_requests {
-        assert_eq!(
-            auth.as_deref(),
-            Some(expected_auth.as_str()),
-            "{method} {path} must carry the tenant installation token"
-        );
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert_eq!(inner.mints, vec![INSTALLATION_ID.to_owned()]);
+        let api_requests: Vec<&(String, String, Option<String>)> = inner
+            .requests
+            .iter()
+            .filter(|(_, path, _)| !path.starts_with("/app/installations/"))
+            .collect();
+        assert!(!api_requests.is_empty(), "API calls were made");
+        for (method, path, auth) in api_requests {
+            assert_eq!(
+                auth.as_deref(),
+                Some(expected_auth.as_str()),
+                "{method} {path} must carry the tenant installation token"
+            );
+        }
     }
-    drop(inner);
     let audit_leaks: (i64,) = sqlx::query_as(
         "SELECT count(*)::bigint FROM github_access_audit \
          WHERE op LIKE '%ghs_%' OR repo LIKE '%ghs_%' OR code LIKE '%ghs_%'",
@@ -651,10 +652,11 @@ async fn missing_installation_and_unallowlisted_fail_closed() {
     assert_eq!(body["error"]["code"], "github_app_not_installed", "{body}");
 
     // No token was minted and no GitHub request was made for any refusal.
-    let inner = stub.inner.lock().expect("stub lock");
-    assert!(inner.mints.is_empty(), "minted: {:?}", inner.mints);
-    assert!(inner.requests.is_empty(), "requests: {:?}", inner.requests);
-    drop(inner);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert!(inner.mints.is_empty(), "minted: {:?}", inner.mints);
+        assert!(inner.requests.is_empty(), "requests: {:?}", inner.requests);
+    }
 
     // The refusals are audited with the tenant, operation and repository.
     let audited: (i64,) = sqlx::query_as(
