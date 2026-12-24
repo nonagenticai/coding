@@ -216,7 +216,7 @@ pub async fn fetch(
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
-    let branch_name = req.branch.clone().unwrap_or(current_branch);
+    let branch_name = req.branch.clone().unwrap_or_else(|| current_branch.clone());
     validate_branch_name(&branch_name)?;
 
     let fetched =
@@ -473,7 +473,7 @@ pub async fn push(
     let meta = workspace_store::get(pool, tenant, &req.workspace_id).await?;
     check_expected(&meta, req.expected_revision)?;
     let current_branch = ensure_state(pool, tenant, &meta).await?;
-    let branch_name = req.branch.clone().unwrap_or(current_branch);
+    let branch_name = req.branch.clone().unwrap_or_else(|| current_branch.clone());
     let branch = get_branch(pool, tenant, &meta.id, &branch_name)
         .await?
         .ok_or_else(|| branch_not_found(&branch_name))?;

@@ -2930,7 +2930,7 @@ pub async fn merge(
     .await?;
     tx.commit().await?;
     let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
-    let committed = get_commit(pool, tenant, &meta.id, &commit_id)
+    let commit_value = get_commit(pool, tenant, &meta.id, &commit_id)
         .await?
         .map(|row| commit_json(&row));
     Ok(json!({
@@ -2939,7 +2939,7 @@ pub async fn merge(
         "operation": "merge",
         "strategy": "merge_commit",
         "source": source_label,
-        "commit": committed,
+        "commit": commit_value,
         "parents": parents,
         "revision": revision,
         "conflicts": [],
@@ -3295,7 +3295,7 @@ pub async fn rebase(
             .await?;
             tx.commit().await?;
             let status_out = status_value(pool, tenant, &meta.id, &branch_name).await?;
-            let committed = get_commit(pool, tenant, &meta.id, &new_head)
+            let commit_value = get_commit(pool, tenant, &meta.id, &new_head)
                 .await?
                 .map(|row| commit_json(&row));
             let new_parents = committed
@@ -3309,7 +3309,7 @@ pub async fn rebase(
                 "strategy": "rebase",
                 "onto": onto_ref,
                 "onto_commit": onto_commit_id,
-                "commit": committed,
+                "commit": commit_value,
                 "rewritten": total_commits,
                 "revision": revision,
                 "linear_history": true,
@@ -3461,7 +3461,7 @@ pub async fn continue_operation(
             clear_operation_tx(&mut tx, tenant, &meta.id).await?;
             tx.commit().await?;
             let status_out = status_value(pool, tenant, &meta.id, &merge_state.branch).await?;
-            let committed = get_commit(pool, tenant, &meta.id, &commit_id)
+            let commit_value = get_commit(pool, tenant, &meta.id, &commit_id)
                 .await?
                 .map(|row| commit_json(&row));
             let previous = branch.head_commit;
@@ -3470,7 +3470,7 @@ pub async fn continue_operation(
                 "branch": merge_state.branch,
                 "operation": "merge",
                 "strategy": "merge_commit",
-                "commit": committed,
+                "commit": commit_value,
                 "parents": parents,
                 "previous_head_commit": previous,
                 "revision": revision,
@@ -3516,7 +3516,7 @@ pub async fn continue_operation(
                 clear_operation_tx(&mut tx, tenant, &meta.id).await?;
                 tx.commit().await?;
                 let status_out = status_value(pool, tenant, &meta.id, &rebase_state.branch).await?;
-                let committed = get_commit(pool, tenant, &meta.id, &rebase_state.current_head)
+                let commit_value = get_commit(pool, tenant, &meta.id, &rebase_state.current_head)
                     .await?
                     .map(|row| commit_json(&row));
                 return Ok(json!({
@@ -3526,11 +3526,11 @@ pub async fn continue_operation(
                     "strategy": "rebase",
                     "onto": rebase_state.onto_ref,
                     "onto_commit": rebase_state.onto_commit,
-                    "commit": committed,
+                    "commit": commit_value,
                     "rewritten": rebase_state.total_commits,
                     "revision": meta.revision,
                     "linear_history": true,
-                    "parents": committed.as_ref().and_then(|value| value.get("parents").cloned()).unwrap_or_else(|| json!([])),
+                    "parents": commit_value.as_ref().and_then(|value| value.get("parents").cloned()).unwrap_or_else(|| json!([])),
                     "status": status_out,
                 }));
             }
@@ -3600,7 +3600,7 @@ pub async fn continue_operation(
                 clear_operation_tx(&mut tx, tenant, &meta.id).await?;
                 tx.commit().await?;
                 let status_out = status_value(pool, tenant, &meta.id, &rebase_state.branch).await?;
-                let committed = get_commit(pool, tenant, &meta.id, &commit_id)
+                let commit_value = get_commit(pool, tenant, &meta.id, &commit_id)
                     .await?
                     .map(|row| commit_json(&row));
                 return Ok(json!({
@@ -3610,11 +3610,11 @@ pub async fn continue_operation(
                     "strategy": "rebase",
                     "onto": rebase_state.onto_ref,
                     "onto_commit": rebase_state.onto_commit,
-                    "commit": committed,
+                    "commit": commit_value,
                     "rewritten": rebase_state.total_commits,
                     "revision": revision,
                     "linear_history": true,
-                    "parents": committed.as_ref().and_then(|value| value.get("parents").cloned()).unwrap_or_else(|| json!([])),
+                    "parents": commit_value.as_ref().and_then(|value| value.get("parents").cloned()).unwrap_or_else(|| json!([])),
                     "status": status_out,
                 }));
             }
@@ -3661,7 +3661,7 @@ pub async fn continue_operation(
                     tx.commit().await?;
                     let status_out =
                         status_value(pool, tenant, &meta.id, &rebase_state.branch).await?;
-                    let committed = get_commit(pool, tenant, &meta.id, &new_head)
+                    let commit_value = get_commit(pool, tenant, &meta.id, &new_head)
                         .await?
                         .map(|row| commit_json(&row));
                     Ok(json!({
@@ -3671,11 +3671,11 @@ pub async fn continue_operation(
                         "strategy": "rebase",
                         "onto": rebase_state.onto_ref,
                         "onto_commit": rebase_state.onto_commit,
-                        "commit": committed,
+                        "commit": commit_value,
                         "rewritten": rebase_state.total_commits,
                         "revision": final_revision,
                         "linear_history": true,
-                        "parents": committed.as_ref().and_then(|value| value.get("parents").cloned()).unwrap_or_else(|| json!([])),
+                        "parents": commit_value.as_ref().and_then(|value| value.get("parents").cloned()).unwrap_or_else(|| json!([])),
                         "status": status_out,
                     }))
                 }
