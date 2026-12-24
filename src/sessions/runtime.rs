@@ -23,7 +23,7 @@ use crate::routes::sessions::{
 use crate::workspace_store;
 
 use super::exec_plan;
-use super::kube::{PodPhase, SESSION_READY_TIMEOUT, SessionKube, SessionKubeError};
+use super::kube::{PodAbsence, PodPhase, SESSION_READY_TIMEOUT, SessionKube, SessionKubeError};
 use super::model::{
     SessionRow, SessionService, TeardownReport, clamp_ttl, format_utc_timestamp,
     resolve_probe_target, validate_argv, validate_created_by, validate_exec_timeout, validate_port,
@@ -43,10 +43,19 @@ const SERVICE_STOP_TIMEOUT_SECONDS: u64 = 15;
 const READINESS_PROBE_INNER_SECONDS: u32 = 2;
 /// How long one readiness probe exec may take.
 const READINESS_PROBE_TIMEOUT_SECONDS: u64 = 5;
-/// Attempts to observe Pod absence after a delete request.
+/// Attempts to observe Pod absence after a delete request when the API has not marked the Pod
+/// for deletion (a delete that did not take effect).
 const VERIFY_ABSENT_ATTEMPTS: u8 = 5;
-/// Delay between absence checks.
+/// Delay between those checks.
 const VERIFY_ABSENT_DELAY_MS: u64 = 200;
+/// How long a Pod that carries a `deletionTimestamp` may take to disappear. The session manifest
+/// sets `terminationGracePeriodSeconds: 10` and kata VM teardown adds a few seconds: measured
+/// 2026-12-24, a live kata session Pod was gone ~15 s after the delete, while the old ~1 s check
+/// reported every healthy close as `502 session_teardown_failed`. Bounded so `reap` cannot hang
+/// on a stuck Pod.
+const VERIFY_TERMINATING_WINDOW: Duration = Duration::from_secs(25);
+/// Delay between absence checks while the Pod is terminating.
+const VERIFY_TERMINATING_DELAY_MS: u64 = 500;
 
 fn unix_now() -> i64 {
     SystemTime::now()
@@ -189,22 +198,41 @@ pub async fn teardown_pod(kube: &SessionKube, pod_name: &str) -> TeardownReport 
             return report;
         }
     }
-    for attempt in 0..VERIFY_ABSENT_ATTEMPTS {
+    let terminating_deadline = Instant::now() + VERIFY_TERMINATING_WINDOW;
+    let mut short_attempts = 0u8;
+    loop {
         match kube.verify_absent(pod_name).await {
-            Ok(true) => {
+            Ok(PodAbsence::Gone) => {
                 report.verified_absent = true;
                 "gone".clone_into(&mut report.pod_phase);
                 report.error = None;
                 return report;
             }
-            Ok(false) => {
+            Ok(PodAbsence::Terminating) => {
                 "terminating".clone_into(&mut report.pod_phase);
                 report.error = None;
+                if Instant::now() >= terminating_deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(VERIFY_TERMINATING_DELAY_MS)).await;
             }
-            Err(error) => report.error = Some(error.to_string()),
-        }
-        if attempt + 1 < VERIFY_ABSENT_ATTEMPTS {
-            tokio::time::sleep(Duration::from_millis(VERIFY_ABSENT_DELAY_MS)).await;
+            Ok(PodAbsence::Present) => {
+                "terminating".clone_into(&mut report.pod_phase);
+                report.error = None;
+                short_attempts = short_attempts.saturating_add(1);
+                if short_attempts >= VERIFY_ABSENT_ATTEMPTS {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(VERIFY_ABSENT_DELAY_MS)).await;
+            }
+            Err(error) => {
+                report.error = Some(error.to_string());
+                short_attempts = short_attempts.saturating_add(1);
+                if short_attempts >= VERIFY_ABSENT_ATTEMPTS {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(VERIFY_ABSENT_DELAY_MS)).await;
+            }
         }
     }
     if report.error.is_none() {

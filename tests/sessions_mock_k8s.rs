@@ -255,6 +255,9 @@ enum DeleteMode {
     #[default]
     Remove,
     LeavePresent,
+    /// The delete sets a `deletionTimestamp` and the Pod answers this many reads as
+    /// terminating before it disappears (a real kata Pod's kubelet teardown).
+    TerminateAfter(u32),
     Status(u16),
 }
 
@@ -294,6 +297,7 @@ struct MockState {
     get_error: Option<(u16, String)>,
     get_override_pod: Option<Value>,
     delete_mode: DeleteMode,
+    terminate_countdown: Option<u32>,
     exec_queue: VecDeque<ExecBehaviour>,
     probe: ProbeReply,
     requests: Vec<RecordedRequest>,
@@ -312,6 +316,7 @@ impl Default for MockState {
             get_error: None,
             get_override_pod: None,
             delete_mode: DeleteMode::Remove,
+            terminate_countdown: None,
             exec_queue: VecDeque::new(),
             probe: ProbeReply::default(),
             requests: Vec::new(),
@@ -582,6 +587,14 @@ fn get_pod(state: &mut MockState, name: &str) -> Action {
     if let Some(pod) = state.get_override_pod.take() {
         return Action::Http(json_response(200, &pod));
     }
+    if let Some(remaining) = state.terminate_countdown {
+        if remaining == 0 {
+            state.terminate_countdown = None;
+            state.pods.remove(name);
+        } else {
+            state.terminate_countdown = Some(remaining - 1);
+        }
+    }
     let Some(mut pod) = state.pods.get(name).cloned() else {
         return Action::Http(json_response(
             404,
@@ -628,6 +641,15 @@ fn delete_pod(state: &mut MockState, name: &str) -> Action {
         }
         DeleteMode::LeavePresent => {
             if state.pods.contains_key(name) {
+                Action::Http(json_response(200, &json!({"status": "Success"})))
+            } else {
+                Action::Http(json_response(404, &json!({"message": "not found"})))
+            }
+        }
+        DeleteMode::TerminateAfter(polls) => {
+            if let Some(pod) = state.pods.get_mut(name) {
+                pod["metadata"]["deletionTimestamp"] = json!("2026-12-24T00:00:00Z");
+                state.terminate_countdown = Some(polls);
                 Action::Http(json_response(200, &json!({"status": "Success"})))
             } else {
                 Action::Http(json_response(404, &json!({"message": "not found"})))
@@ -1685,6 +1707,20 @@ async fn open_status_teardown_and_reap_error_paths_against_mock_kube() {
         close_ok_body["teardown"]["pod_phase"], "gone",
         "pod2 {pod2}"
     );
+
+    // A Pod that takes a few reads to disappear after the delete (a terminating kata Pod: the
+    // delete sets a deletionTimestamp and the kubelet tears the VM down seconds later) is waited
+    // for, not reported as a teardown failure — the old ~1 s check failed every healthy close.
+    let (session2b, _) = open_session(&state, &workspace_id).await;
+    mock.set_delete_mode(DeleteMode::TerminateAfter(6));
+    let close_terminating =
+        post_json(&state, "/api/sessions/close", json!({"id": session2b})).await;
+    assert_eq!(close_terminating.status(), StatusCode::OK);
+    let close_terminating_body = body_json(close_terminating).await;
+    assert_eq!(close_terminating_body["deleted"], true);
+    assert_eq!(close_terminating_body["verified_absent"], true);
+    assert_eq!(close_terminating_body["status"], "closed");
+    assert_eq!(close_terminating_body["teardown"]["pod_phase"], "gone");
 
     // A Kubernetes delete error is reported as an unverified teardown, never as closed.
     let (session3, _) = open_session(&state, &workspace_id).await;

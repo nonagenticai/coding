@@ -105,6 +105,19 @@ pub enum SessionKubeError {
     Protocol(String),
 }
 
+/// Outcome of one absence check after a delete request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PodAbsence {
+    /// The Pod is gone (404).
+    Gone,
+    /// Still present with a `deletionTimestamp`: the API accepted the delete and the kubelet is
+    /// terminating the Pod (the session manifest's `terminationGracePeriodSeconds` is 10, and a
+    /// kata VM takes a few more seconds to tear down).
+    Terminating,
+    /// Still present with no `deletionTimestamp`: the delete has not taken effect.
+    Present,
+}
+
 /// Observed phase of a session Pod.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -595,10 +608,16 @@ impl SessionKube {
     /// # Errors
     ///
     /// [`SessionKubeError::Transport`] or [`SessionKubeError::Api`] when the read fails.
-    pub async fn verify_absent(&self, pod_name: &str) -> Result<bool, SessionKubeError> {
+    pub async fn verify_absent(&self, pod_name: &str) -> Result<PodAbsence, SessionKubeError> {
         match self.get_pod(pod_name).await {
-            Ok(_) => Ok(false),
-            Err(SessionKubeError::NotFound(_)) => Ok(true),
+            Ok(pod) => {
+                if pod["metadata"]["deletionTimestamp"].is_string() {
+                    Ok(PodAbsence::Terminating)
+                } else {
+                    Ok(PodAbsence::Present)
+                }
+            }
+            Err(SessionKubeError::NotFound(_)) => Ok(PodAbsence::Gone),
             Err(error) => Err(error),
         }
     }
