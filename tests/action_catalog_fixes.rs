@@ -178,6 +178,44 @@ fn workspace_diagrams_requires_a_non_empty_diagrams_list() {
 }
 
 #[test]
+fn validation_snippet_catalog_carries_path_and_mode() {
+    let entry = action_catalog::find("validation.snippet").expect("validation.snippet");
+    assert!(!field(&entry, "language").required);
+    let path = field(&entry, "path");
+    assert!(!path.required);
+    let mode = field(&entry, "mode");
+    assert!(!mode.required);
+    assert_eq!(mode.enum_values, vec!["snippet", "file"]);
+
+    let built = entry
+        .build_request(&object(json!({
+            "path": "app/domain/service.py",
+            "code": "def ok():\n    return 1\n"
+        })))
+        .expect("path-only snippet builds");
+    assert_eq!(built.path, "/api/validation/snippet");
+    assert_eq!(built.body["path"], "app/domain/service.py");
+    assert!(built.body.get("language").is_none());
+    assert!(built.body.get("mode").is_none());
+
+    let file_mode = entry
+        .build_request(&object(json!({
+            "id": "ws-1",
+            "path": "app/domain/service.py",
+            "mode": "file",
+            "code": "def ok():\n    return 1\n"
+        })))
+        .expect("file-mode snippet builds");
+    assert_eq!(file_mode.body["mode"], "file");
+    assert_eq!(file_mode.body["id"], "ws-1");
+
+    let error = entry
+        .build_request(&object(json!({"code": "x = 1\n"})))
+        .expect_err("language is required when path is absent");
+    assert!(error.to_string().contains("language"), "{error}");
+}
+
+#[test]
 fn validation_snippets_requires_a_non_empty_snippets_list() {
     let entry = action_catalog::find("validation.snippets").expect("validation.snippets");
     let snippets = field(&entry, "snippets");

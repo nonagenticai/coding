@@ -17,6 +17,7 @@ use crate::domain::{
 };
 use crate::hunt::HuntSpec;
 use crate::hunt::detectors;
+use crate::intelligence::validation::SnippetMode;
 
 const JOB_ENDPOINT: Endpoint = Endpoint {
     method: "POST",
@@ -719,16 +720,37 @@ fn build_validation_syntax(values: &Map<String, Value>) -> Result<ActionRequest,
 
 fn build_validation_snippet(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
     let mut map = Map::new();
-    map.insert(
-        "language".to_owned(),
-        json!(build::required_string(values, "language")?),
-    );
+    if let Some(language) = build::string(values, "language") {
+        map.insert("language".to_owned(), json!(language));
+    }
     map.insert(
         "code".to_owned(),
         json!(build::required_string(values, "code")?),
     );
     if let Some(id) = build::string(values, "id") {
         map.insert("id".to_owned(), json!(id));
+    }
+    if let Some(path) = build::string(values, "path") {
+        map.insert("path".to_owned(), json!(path));
+    }
+    let has_language = map.contains_key("language");
+    let has_path = map.contains_key("path");
+    if !has_language && !has_path {
+        return Err(ActionError::field(
+            "language",
+            "is required when path is not set",
+        ));
+    }
+    if let Some(mode) = build::string(values, "mode") {
+        if mode == "file" {
+            if !has_path {
+                return Err(ActionError::field("path", "is required for mode file"));
+            }
+            if !map.contains_key("id") {
+                return Err(ActionError::field("id", "is required for mode file"));
+            }
+        }
+        map.insert("mode".to_owned(), json!(mode));
     }
     Ok(ActionRequest {
         method: "POST",
@@ -748,9 +770,32 @@ fn build_validation_snippets(values: &Map<String, Value>) -> Result<ActionReques
             "must name at least one snippet",
         ));
     }
+    let id = build::string(values, "id");
+    for (index, item) in snippets.iter().enumerate() {
+        if item.language.is_none() && item.path.is_none() {
+            return Err(ActionError::field(
+                "snippets",
+                format!("item {index}: language is required when path is not set"),
+            ));
+        }
+        if item.mode == Some(SnippetMode::File) {
+            if item.path.is_none() {
+                return Err(ActionError::field(
+                    "snippets",
+                    format!("item {index}: mode file requires path"),
+                ));
+            }
+            if id.is_none() {
+                return Err(ActionError::field(
+                    "id",
+                    "is required when an item sets mode file",
+                ));
+            }
+        }
+    }
     let mut map = Map::new();
     map.insert("snippets".to_owned(), json!(snippets));
-    if let Some(id) = build::string(values, "id") {
+    if let Some(id) = id {
         map.insert("id".to_owned(), json!(id));
     }
     Ok(ActionRequest {
@@ -1118,16 +1163,15 @@ pub fn entries() -> Vec<ActionEntry> {
         route_entry(
             "validation.snippet",
             "Snippet validation",
-            "Validate one code snippet (including multi-line code) with tree-sitter under an explicit language.",
+            "Validate one code snippet in the context of an optional workspace file path; language is inferred from path when omitted.",
             "/api/validation/snippet",
             vec![
                 FieldDescriptor::choice(
                     "language",
                     "Language",
-                    "Snippet language.",
+                    "Snippet language; optional when path is set and inferred from its extension.",
                     crate::intelligence::validation::SUPPORTED_LANGUAGES,
-                )
-                .required(),
+                ),
                 FieldDescriptor::new(
                     "code",
                     "Code",
@@ -1140,19 +1184,30 @@ pub fn entries() -> Vec<ActionEntry> {
                     "Workspace",
                     "Optional workspace id used to classify and bind Python imports against its tree.",
                 ),
+                FieldDescriptor::path(
+                    "path",
+                    "File",
+                    "Optional workspace-relative path of the file the snippet is for.",
+                ),
+                FieldDescriptor::choice(
+                    "mode",
+                    "Mode",
+                    "snippet (default) or file (proposed replacement for path; requires path and id).",
+                    &["snippet", "file"],
+                ),
             ],
             build_validation_snippet,
         ),
         route_entry(
             "validation.snippets",
             "Batch snippet validation",
-            "Validate up to 32 snippets in one request (512 KiB combined), returning per-snippet parse status.",
+            "Validate up to 32 snippets in one request (512 KiB combined), each item carrying its own path and mode.",
             "/api/validation/snippets",
             vec![
                 FieldDescriptor::text(
                     "snippets",
                     "Snippets JSON",
-                    "JSON array of {name?, language, code} objects (at least one).",
+                    "JSON array of {name?, language?, code, path?, mode?} objects (at least one).",
                 )
                 .required()
                 .limits(FieldLimits {

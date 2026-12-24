@@ -1039,7 +1039,7 @@ fn snippet_binding_classifies_imports_and_symbols_against_the_tree() {
     );
     assert_eq!(report.status, "valid");
     assert_eq!(report.import_resolution.as_deref(), Some("workspace"));
-    assert_eq!(report.verdict.as_deref(), Some("invalid"));
+    assert_eq!(report.verdict.as_deref(), Some("issues"));
     let status = |module: &str| {
         report
             .imports
@@ -1064,7 +1064,7 @@ fn snippet_binding_classifies_imports_and_symbols_against_the_tree() {
     assert!(!execution.executed);
 
     let no_workspace = validation::validate_snippet("python", "import os\n");
-    assert_eq!(no_workspace.verdict.as_deref(), Some("not_computed"));
+    assert_eq!(no_workspace.verdict.as_deref(), Some("unverified"));
     assert_eq!(
         no_workspace.import_resolution.as_deref(),
         Some("not_computed")
@@ -1074,8 +1074,10 @@ fn snippet_binding_classifies_imports_and_symbols_against_the_tree() {
     let batch = validation::validate_snippets_with_tree(
         &[validation::SnippetItem {
             name: Some("ok".to_owned()),
-            language: "python".to_owned(),
+            language: Some("python".to_owned()),
             code: "import os\n".to_owned(),
+            path: None,
+            mode: None,
         }],
         Some(&tree),
     )
