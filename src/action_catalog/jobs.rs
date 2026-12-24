@@ -29,6 +29,7 @@ const ANALYZE_FAMILIES: &[&str] = &[
     "quality",
     "hunts",
     "documentation",
+    "design",
 ];
 const GITHUB_OPERATIONS: &[&str] = &[
     "pr_state",

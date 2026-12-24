@@ -11,9 +11,11 @@ use crate::action_catalog::{
 use crate::closure_audit::{ClosureAuditSpec, ClosureSnapshot};
 use crate::domain::MAX_ANALYZE_SCOPE_GLOBS;
 use crate::domain::{
-    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, ChangedLineRange, ChangedSpec, DocumentationOptions,
-    DuplicationBudget, DuplicationConfigMode, DuplicationGranularity, DuplicationKind,
-    DuplicationMode, DuplicationOptions, DuplicationReportMode, JobKind,
+    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, ChangedLineRange, ChangedSpec, DesignOptions,
+    DesignRule, DocumentationOptions, DuplicationBudget, DuplicationConfigMode,
+    DuplicationGranularity, DuplicationKind, DuplicationMode, DuplicationOptions,
+    DuplicationReportMode, JobKind, MAX_DESIGN_ENABLED_RULES, MAX_DESIGN_MAX_FAN_OUT,
+    MAX_DESIGN_MAX_FUNCTION_LENGTH, MAX_DESIGN_MAX_NESTING_DEPTH, MAX_DESIGN_MAX_PARAMETERS,
     MAX_DOCUMENTATION_MAX_FILES,
 };
 use crate::hunt::HuntSpec;
@@ -302,10 +304,7 @@ fn documentation_fields() -> Vec<FieldDescriptor> {
     ]
 }
 
-fn build_documentation(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
-    let documentation = DocumentationOptions {
-        max_files: build::u32_field(values, "max_files")?,
-    };
+fn changed_from_values(values: &Map<String, Value>) -> Result<Option<ChangedSpec>, ActionError> {
     let changed_lines: Vec<ChangedLineRange> = match build::string(values, "changed_lines") {
         Some(raw) => serde_json::from_str(&raw).map_err(|error| {
             ActionError::field("changed_lines", format!("invalid JSON: {error}"))
@@ -313,25 +312,120 @@ fn build_documentation(values: &Map<String, Value>) -> Result<ActionRequest, Act
         None => Vec::new(),
     };
     let base_revision = build::string(values, "changed_base_revision");
-    let changed = if base_revision.is_some() || !changed_lines.is_empty() {
+    Ok(if base_revision.is_some() || !changed_lines.is_empty() {
         Some(ChangedSpec {
             base_revision,
             changed_lines,
         })
     } else {
         None
+    })
+}
+
+fn analyze_scope(values: &Map<String, Value>) -> AnalyzeScope {
+    AnalyzeScope {
+        path_prefix: build::string(values, "path_prefix"),
+        include: build::string_list(values, "include"),
+        exclude: build::string_list(values, "exclude"),
+        languages: build::string_list(values, "languages"),
+    }
+}
+
+fn build_documentation(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let documentation = DocumentationOptions {
+        max_files: build::u32_field(values, "max_files")?,
     };
+    let changed = changed_from_values(values)?;
+    let scope = analyze_scope(values);
     build::job_request(JobKind::Analyze, values, |input| {
         input.analyze = Some(AnalyzeSpec {
             families: vec![AnalyzeFamily::Documentation],
-            scope: AnalyzeScope {
-                path_prefix: build::string(values, "path_prefix"),
-                include: build::string_list(values, "include"),
-                exclude: build::string_list(values, "exclude"),
-                languages: build::string_list(values, "languages"),
-            },
+            scope: scope.clone(),
             changed,
             documentation,
+            ..AnalyzeSpec::default()
+        });
+        Ok(())
+    })
+}
+
+fn design_fields() -> Vec<FieldDescriptor> {
+    vec![
+        FieldDescriptor::integer(
+            "max_function_length",
+            "Maximum function length",
+            "Maximum function length in lines before long_function fires (1..=10000; default 50).",
+            1,
+            i64::from(MAX_DESIGN_MAX_FUNCTION_LENGTH),
+        ),
+        FieldDescriptor::integer(
+            "max_parameters",
+            "Maximum parameters",
+            "Maximum parameter count before parameter_count fires (1..=255; default 5).",
+            1,
+            i64::from(MAX_DESIGN_MAX_PARAMETERS),
+        ),
+        FieldDescriptor::integer(
+            "max_nesting_depth",
+            "Maximum nesting depth",
+            "Maximum nesting depth before nesting_depth fires (1..=64; default 4).",
+            1,
+            i64::from(MAX_DESIGN_MAX_NESTING_DEPTH),
+        ),
+        FieldDescriptor::integer(
+            "max_fan_out",
+            "Maximum fan-out",
+            "Maximum outbound imports per module before high_fan_out fires (1..=1000; default 10).",
+            1,
+            i64::from(MAX_DESIGN_MAX_FAN_OUT),
+        ),
+        FieldDescriptor::list(
+            "enabled_rules",
+            "Enabled rules",
+            "Rule ids to run: long_function, parameter_count, nesting_depth, \
+             boolean_flag_parameter, wildcard_import, circular_import, typing_hygiene, \
+             suppressions, dead_code, architecture_rules, fan_out; empty means every rule.",
+        )
+        .limits(FieldLimits {
+            max_items: Some(MAX_DESIGN_ENABLED_RULES),
+            ..FieldLimits::default()
+        }),
+        FieldDescriptor::string(
+            "changed_base_revision",
+            "Changed base revision",
+            "Workspace revision or git ref the change is relative to.",
+        ),
+        FieldDescriptor::text(
+            "changed_lines",
+            "Changed lines JSON",
+            "JSON array of {path, start_line, end_line} changed line ranges for new-suppression checks (at most 500 files).",
+        ),
+    ]
+}
+
+fn build_design(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let mut enabled_rules = Vec::new();
+    for raw in build::string_list(values, "enabled_rules") {
+        let rule = DesignRule::parse(raw.trim()).ok_or_else(|| {
+            ActionError::field("enabled_rules", format!("unknown design rule {raw:?}"))
+        })?;
+        enabled_rules.push(rule);
+    }
+    let design = DesignOptions {
+        max_function_length: build::u32_field(values, "max_function_length")?,
+        max_parameters: build::u32_field(values, "max_parameters")?,
+        max_nesting_depth: build::u32_field(values, "max_nesting_depth")?,
+        max_fan_out: build::u32_field(values, "max_fan_out")?,
+        enabled_rules,
+    };
+    let changed = changed_from_values(values)?;
+    let scope = analyze_scope(values);
+    build::job_request(JobKind::Analyze, values, |input| {
+        input.analyze = Some(AnalyzeSpec {
+            families: vec![AnalyzeFamily::Design],
+            scope: scope.clone(),
+            changed,
+            design,
             ..AnalyzeSpec::default()
         });
         Ok(())
@@ -378,6 +472,9 @@ fn entry(
     }
     if family == AnalyzeFamily::Documentation {
         fields.extend(documentation_fields());
+    }
+    if family == AnalyzeFamily::Design {
+        fields.extend(design_fields());
     }
     ActionEntry::new(
         format!("analyze.{}", family.as_str()),
@@ -1149,6 +1246,14 @@ pub fn entries() -> Vec<ActionEntry> {
             "Public-symbol doc coverage, missing docs, TODO/commented-code inventories, \
              heuristic stale references, broken relative links and docs-sync with changed lines.",
             build_documentation,
+        ),
+        entry(
+            AnalyzeFamily::Design,
+            "Design analysis",
+            "Function length, parameter count, nesting depth, boolean-flag parameters, \
+             wildcard imports, typing hygiene, suppression inventory and recomputed graph facts \
+             (cycles, dead code, architecture rules, fan-out).",
+            build_design,
         ),
         ActionEntry::new(
             "job.hunt",

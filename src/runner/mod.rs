@@ -19,6 +19,7 @@ pub mod command;
 pub mod contracts;
 pub mod coverage;
 pub mod crate_map;
+pub mod design;
 pub mod discovery;
 pub mod documentation;
 pub mod duplication;

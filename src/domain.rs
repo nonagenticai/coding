@@ -720,6 +720,8 @@ pub enum AnalyzeFamily {
     /// Public-symbol doc coverage, missing docs, TODO/commented-code inventories, stale
     /// references, broken relative links and docs-sync (`coding.documentation/1`).
     Documentation,
+    /// Design and typing rules plus recomputed graph facts (`coding.design/1`).
+    Design,
 }
 
 impl AnalyzeFamily {
@@ -734,6 +736,7 @@ impl AnalyzeFamily {
             Self::Quality => "quality",
             Self::Hunts => "hunts",
             Self::Documentation => "documentation",
+            Self::Design => "design",
         }
     }
 }
@@ -750,6 +753,16 @@ pub const MAX_DUPLICATION_MIN_TOKENS: u32 = 100_000;
 pub const MAX_DUPLICATION_MIN_LINES: u32 = 10_000;
 /// The largest accepted `documentation.max_files`.
 pub const MAX_DOCUMENTATION_MAX_FILES: u32 = 5_000;
+/// The largest accepted `design.max_function_length`.
+pub const MAX_DESIGN_MAX_FUNCTION_LENGTH: u32 = 10_000;
+/// The largest accepted `design.max_parameters`.
+pub const MAX_DESIGN_MAX_PARAMETERS: u32 = 255;
+/// The largest accepted `design.max_nesting_depth`.
+pub const MAX_DESIGN_MAX_NESTING_DEPTH: u32 = 64;
+/// The largest accepted `design.max_fan_out`.
+pub const MAX_DESIGN_MAX_FAN_OUT: u32 = 1_000;
+/// The most rule ids `design.enabled_rules` may list.
+pub const MAX_DESIGN_ENABLED_RULES: usize = 32;
 /// The most changed line ranges `changed.changed_lines` may carry.
 pub const MAX_CHANGED_LINE_RANGES: usize = 5_000;
 /// The most distinct files `changed.changed_lines` may name.
@@ -1085,16 +1098,106 @@ impl DocumentationOptions {
     }
 }
 
-/// Request options for the `design` family. Closed struct; fields are added with that family.
+/// One design rule the `design` family can run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignRule {
+    /// Functions longer than `max_function_length` lines.
+    LongFunction,
+    /// Functions with more than `max_parameters` parameters.
+    ParameterCount,
+    /// Functions nested deeper than `max_nesting_depth`.
+    NestingDepth,
+    /// Boolean-typed or flag-named parameters.
+    BooleanFlagParameter,
+    /// Wildcard imports.
+    WildcardImport,
+    /// Circular import cycles from the recomputed graph.
+    CircularImport,
+    /// Weak types (`Any`, `any`, `unknown`, `interface{}`) and missing Python annotations.
+    TypingHygiene,
+    /// Suppression inventory and new suppressions on changed lines.
+    Suppressions,
+    /// Dead-code candidates from the recomputed graph.
+    DeadCode,
+    /// `.coding/architecture.json` rule violations from the recomputed graph.
+    ArchitectureRules,
+    /// Modules over `max_fan_out` outbound imports from the recomputed graph.
+    FanOut,
+}
+
+impl DesignRule {
+    /// The wire/result spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LongFunction => "long_function",
+            Self::ParameterCount => "parameter_count",
+            Self::NestingDepth => "nesting_depth",
+            Self::BooleanFlagParameter => "boolean_flag_parameter",
+            Self::WildcardImport => "wildcard_import",
+            Self::CircularImport => "circular_import",
+            Self::TypingHygiene => "typing_hygiene",
+            Self::Suppressions => "suppressions",
+            Self::DeadCode => "dead_code",
+            Self::ArchitectureRules => "architecture_rules",
+            Self::FanOut => "fan_out",
+        }
+    }
+
+    /// Parse a wire spelling; unknown names are `None`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "long_function" => Self::LongFunction,
+            "parameter_count" => Self::ParameterCount,
+            "nesting_depth" => Self::NestingDepth,
+            "boolean_flag_parameter" => Self::BooleanFlagParameter,
+            "wildcard_import" => Self::WildcardImport,
+            "circular_import" => Self::CircularImport,
+            "typing_hygiene" => Self::TypingHygiene,
+            "suppressions" => Self::Suppressions,
+            "dead_code" => Self::DeadCode,
+            "architecture_rules" => Self::ArchitectureRules,
+            "fan_out" => Self::FanOut,
+            _ => return None,
+        })
+    }
+}
+
+/// Request options for the `design` family. Closed and bounded; valid only when the family is
+/// selected.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DesignOptions {}
+pub struct DesignOptions {
+    /// Maximum function length in lines before `long_function` fires (1..=10000; default 50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_function_length: Option<u32>,
+    /// Maximum parameter count before `parameter_count` fires (1..=255; default 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parameters: Option<u32>,
+    /// Maximum nesting depth before `nesting_depth` fires (1..=64; default 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_nesting_depth: Option<u32>,
+    /// Maximum outbound imports per module before `high_fan_out` fires (1..=1000; default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fan_out: Option<u32>,
+    /// Enabled rule ids; empty means every rule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_rules: Vec<DesignRule>,
+}
 
 impl DesignOptions {
     /// Whether every field is at its default (used to omit the object on the wire).
     #[must_use]
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether `rule` is enabled (an empty `enabled_rules` enables every rule).
+    #[must_use]
+    pub fn rule_enabled(&self, rule: DesignRule) -> bool {
+        self.enabled_rules.is_empty() || self.enabled_rules.contains(&rule)
     }
 }
 
@@ -3877,6 +3980,63 @@ impl JobInput {
                 "input.analyze.documentation.max_files must be between 1 and \
                  {MAX_DOCUMENTATION_MAX_FILES}"
             )));
+        }
+        let design = &analyze.design;
+        let uses_design =
+            analyze.families.is_empty() || analyze.families.contains(&AnalyzeFamily::Design);
+        if !uses_design && !design.is_default() {
+            return Err(InputError::new(
+                "input.analyze.design is only valid when input.analyze.families is empty or \
+                 includes design",
+            ));
+        }
+        if let Some(max) = design.max_function_length
+            && !(1..=MAX_DESIGN_MAX_FUNCTION_LENGTH).contains(&max)
+        {
+            return Err(InputError::new(format!(
+                "input.analyze.design.max_function_length must be between 1 and \
+                 {MAX_DESIGN_MAX_FUNCTION_LENGTH}"
+            )));
+        }
+        if let Some(max) = design.max_parameters
+            && !(1..=MAX_DESIGN_MAX_PARAMETERS).contains(&max)
+        {
+            return Err(InputError::new(format!(
+                "input.analyze.design.max_parameters must be between 1 and \
+                 {MAX_DESIGN_MAX_PARAMETERS}"
+            )));
+        }
+        if let Some(max) = design.max_nesting_depth
+            && !(1..=MAX_DESIGN_MAX_NESTING_DEPTH).contains(&max)
+        {
+            return Err(InputError::new(format!(
+                "input.analyze.design.max_nesting_depth must be between 1 and \
+                 {MAX_DESIGN_MAX_NESTING_DEPTH}"
+            )));
+        }
+        if let Some(max) = design.max_fan_out
+            && !(1..=MAX_DESIGN_MAX_FAN_OUT).contains(&max)
+        {
+            return Err(InputError::new(format!(
+                "input.analyze.design.max_fan_out must be between 1 and \
+                 {MAX_DESIGN_MAX_FAN_OUT}"
+            )));
+        }
+        if design.enabled_rules.len() > MAX_DESIGN_ENABLED_RULES {
+            return Err(InputError::new(format!(
+                "input.analyze.design.enabled_rules carries {} entries, over the \
+                 {MAX_DESIGN_ENABLED_RULES}-rule cap",
+                design.enabled_rules.len()
+            )));
+        }
+        let mut seen_design_rules = std::collections::HashSet::new();
+        for rule in &design.enabled_rules {
+            if !seen_design_rules.insert(*rule) {
+                return Err(InputError::new(format!(
+                    "input.analyze.design.enabled_rules repeats {:?}",
+                    rule.as_str()
+                )));
+            }
         }
         if let Some(changed) = &analyze.changed {
             if changed.is_empty() {

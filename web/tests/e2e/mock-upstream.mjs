@@ -1420,6 +1420,7 @@ const CATALOG_ANALYZE_FAMILIES = [
 	'quality',
 	'hunts',
 	'documentation',
+	'design',
 ];
 const CATALOG_CONTRACT_MODES = ['check', 'dead_surface', 'flow', 'graphql'];
 const catalogJobSource = () =>

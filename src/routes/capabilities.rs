@@ -746,6 +746,33 @@ const DOCUMENTATION_CAPS: &[LimitCapability] = &[
     },
 ];
 
+const DESIGN_CAPS: &[LimitCapability] = &[
+    LimitCapability {
+        name: "max_files",
+        value: 5_000,
+        unit: "files",
+        description: "Maximum eligible files read from one tree.",
+    },
+    LimitCapability {
+        name: "max_file_bytes",
+        value: 524_288,
+        unit: "bytes",
+        description: "Maximum size of one source file read (512 KiB).",
+    },
+    LimitCapability {
+        name: "max_finding_items",
+        value: 100,
+        unit: "items",
+        description: "Maximum finding items returned in the result line.",
+    },
+    LimitCapability {
+        name: "max_suppression_rows",
+        value: 200,
+        unit: "rows",
+        description: "Maximum per-file suppression inventory rows returned.",
+    },
+];
+
 const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
     AnalyzeFamilyCapability {
         name: "structure",
@@ -810,6 +837,16 @@ const ANALYZE_FAMILIES: &[AnalyzeFamilyCapability] = &[
         supported_ecosystems: PARSED_ECOSYSTEMS,
         thresholds: &[],
         caps: DOCUMENTATION_CAPS,
+    },
+    AnalyzeFamilyCapability {
+        name: "design",
+        description: "Function length, parameter count, nesting depth, boolean-flag parameters, \
+                      wildcard imports, typing hygiene, suppression inventory and recomputed \
+                      graph facts (cycles, dead code, architecture rules, fan-out).",
+        result_key: "design",
+        supported_ecosystems: PARSED_ECOSYSTEMS,
+        thresholds: &[],
+        caps: DESIGN_CAPS,
     },
 ];
 
@@ -1137,7 +1174,8 @@ mod tests {
                 "dependency",
                 "quality",
                 "hunts",
-                "documentation"
+                "documentation",
+                "design"
             ]
         );
         assert!(
@@ -1161,6 +1199,18 @@ mod tests {
         assert_eq!(
             limit(documentation.caps, "max_finding_items").value,
             u64::try_from(crate::runner::documentation::MAX_DOCUMENTATION_FINDINGS).expect("fits")
+        );
+        let design = family(&doc, "design");
+        assert_eq!(design.result_key, "design");
+        assert!(design.supported_ecosystems.contains(&"rust"));
+        assert!(design.supported_ecosystems.contains(&"python"));
+        assert_eq!(
+            limit(design.caps, "max_files").value,
+            u64::try_from(crate::runner::design::MAX_DESIGN_FILES).expect("fits")
+        );
+        assert_eq!(
+            limit(design.caps, "max_suppression_rows").value,
+            u64::try_from(crate::runner::design::MAX_DESIGN_SUPPRESSION_ROWS).expect("fits")
         );
 
         let duplication = family(&doc, "duplication");

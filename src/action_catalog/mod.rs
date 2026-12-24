@@ -1139,6 +1139,7 @@ mod tests {
             AnalyzeFamily::Quality,
             AnalyzeFamily::Hunts,
             AnalyzeFamily::Documentation,
+            AnalyzeFamily::Design,
         ]
     }
 

@@ -4295,7 +4295,8 @@ async fn analyze_families_select_and_default() {
             "dependency",
             "quality",
             "hunts",
-            "documentation"
+            "documentation",
+            "design"
         ],
         "default is every applicable family for the detected ecosystem"
     );
@@ -4948,7 +4949,8 @@ async fn analyze_family_statuses_ran_failed_unsupported() {
             "complexity",
             "duplication",
             "hunts",
-            "documentation"
+            "documentation",
+            "design"
         ],
         "{names:?}"
     );

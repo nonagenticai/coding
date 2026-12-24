@@ -1504,6 +1504,182 @@ pub struct DocumentationReport {
     pub checks: Vec<FamilyCheck>,
 }
 
+/// One finding from a clean-code family (`design`, `tests`, `data_architecture`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FamilyFinding {
+    /// Stable rule id.
+    pub rule: String,
+    /// `warning`, `low` or `error`.
+    pub severity: String,
+    /// A short human statement naming the symbol, token or defect.
+    pub message: String,
+    /// File the finding is in, relative to the tree root.
+    pub path: String,
+    /// 1-based first line.
+    pub start_line: u32,
+    /// 1-based last line.
+    pub end_line: u32,
+    /// Bounded evidence snippet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    /// `true` for heuristic findings; absent/false for exact findings.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub heuristic: bool,
+    /// Deterministic fix hint; never a generated patch.
+    pub hint: String,
+}
+
+/// Coverage skip counts over eligible family files (mutually exclusive).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FamilySkipCounts {
+    /// Files whose extension the family does not inspect.
+    pub unsupported_language: u64,
+    /// Files larger than the analyze per-file read cap.
+    pub too_large: u64,
+    /// Files that could not be read as UTF-8.
+    pub unreadable: u64,
+    /// Files skipped because the file-count or byte read cap was reached.
+    pub cap: u64,
+}
+
+impl FamilySkipCounts {
+    /// Total skipped eligible files across every exclusive reason.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.unsupported_language
+            .saturating_add(self.too_large)
+            .saturating_add(self.unreadable)
+            .saturating_add(self.cap)
+    }
+}
+
+/// File-coverage partition of one clean-code family scan.
+#[allow(clippy::struct_field_names)] // reason: mirrors the duplication coverage partition field names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FamilyCoveragePartition {
+    /// Files seen by the raw walk (bounded by the walk cap).
+    pub files_walked: u64,
+    /// Files inside the request scope.
+    pub files_eligible: u64,
+    /// Files rejected by the request scope.
+    pub files_outside_scope: u64,
+    /// Files the family analyzed.
+    pub files_analyzed: u64,
+    /// Mutually exclusive skip counts over eligible files.
+    pub files_skipped: FamilySkipCounts,
+}
+
+impl FamilyCoveragePartition {
+    /// Whether the partition balances:
+    /// `files_walked == files_eligible + files_outside_scope` and
+    /// `files_eligible == files_analyzed + files_skipped.total()`.
+    #[must_use]
+    pub fn partition_valid(&self) -> bool {
+        self.files_walked == self.files_eligible.saturating_add(self.files_outside_scope)
+            && self.files_eligible
+                == self
+                    .files_analyzed
+                    .saturating_add(self.files_skipped.total())
+    }
+}
+
+/// Coverage completeness and balancing partition of one clean-code family scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FamilyCoverage {
+    /// `true` only when every eligible in-scope file was analyzed with no cap or read gap.
+    pub complete: bool,
+    /// The balancing file partition.
+    pub partition: FamilyCoveragePartition,
+}
+
+// ── design family ───────────────────────────────────────────────────────────────────────────
+
+/// The design family's stable engine identity.
+pub const DESIGN_ENGINE_NAME: &str = "coding-design";
+/// The design family's engine implementation version.
+pub const DESIGN_ENGINE_VERSION: &str = "1.0.0";
+/// The design family's report contract version.
+pub const DESIGN_CONTRACT: &str = "coding.design/1";
+
+/// Identity of the design engine that produced a report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DesignEngine {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub contract: &'static str,
+}
+
+impl Default for DesignEngine {
+    fn default() -> Self {
+        Self {
+            name: DESIGN_ENGINE_NAME,
+            version: DESIGN_ENGINE_VERSION,
+            contract: DESIGN_CONTRACT,
+        }
+    }
+}
+
+/// Suppression occurrences of one rule in one file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DesignSuppressionCount {
+    pub path: String,
+    /// `type_ignore`, `ts_ignore`, `as_any` or `allow_attribute`.
+    pub rule: String,
+    pub count: u64,
+}
+
+/// The design family's metrics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DesignMetrics {
+    pub functions_analyzed: u64,
+    pub functions_over_length: u64,
+    pub functions_over_parameters: u64,
+    pub functions_over_nesting: u64,
+    pub boolean_flag_parameters: u64,
+    pub wildcard_imports: u64,
+    pub typing_hygiene_issues: u64,
+    pub missing_annotations: u64,
+    /// Total suppression occurrences inventoried.
+    pub suppressions_total: u64,
+    /// Suppression occurrences by rule id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub suppressions_by_rule: BTreeMap<String, u64>,
+    /// Per-file and per-rule suppression counts (bounded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressions: Vec<DesignSuppressionCount>,
+    pub suppressions_truncated: bool,
+    /// Module import cycles found in the recomputed graph.
+    pub cycles: u64,
+    /// Dead-code candidates reported by the recomputed graph.
+    pub dead_code_candidates: u64,
+    /// Architecture-rule offending edges found by the recomputed graph.
+    pub architecture_violations: u64,
+    /// Modules over the fan-out bound.
+    pub high_fan_out_modules: u64,
+    pub graph_nodes: u64,
+    pub graph_edges: u64,
+    pub graph_truncated: bool,
+    pub files_analyzed: u64,
+}
+
+/// The `design` family's report (`coding.design/1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DesignReport {
+    pub engine: DesignEngine,
+    pub metrics: DesignMetrics,
+    /// Bounded findings, deterministic order.
+    pub findings: Vec<FamilyFinding>,
+    /// True finding total before the inline bound.
+    pub findings_total: usize,
+    /// Whether `findings` is shorter than `findings_total`.
+    pub findings_truncated: bool,
+    /// Coverage completeness and the balancing file partition.
+    pub coverage: FamilyCoverage,
+    /// Per-check tri-state (`structure_rules`, `suppressions`, `new_suppressions`,
+    /// `circular_import`, `dead_code`, `architecture_rules`, `fan_out`).
+    pub checks: Vec<FamilyCheck>,
+}
+
 /// One static-analysis family's report inside an `analyze` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FamilyReport {
@@ -1528,6 +1704,9 @@ pub struct FamilyReport {
     /// The `documentation` family's typed report (`coding.documentation/1`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub documentation: Option<DocumentationReport>,
+    /// The `design` family's typed report (`coding.design/1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub design: Option<DesignReport>,
     /// Whether the request's analyze scope was applied: `Some(true)` for file-walking families
     /// with a scope, `Some(false)` for tool-driven families when a scope was requested, absent
     /// for legacy requests with no scope.
@@ -2203,6 +2382,21 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
                     complexity.truncated = true;
                     trimmed = true;
                 }
+                if let Some(design) = family.design.as_mut() {
+                    if design.findings.len() > 1 {
+                        design.findings.truncate(design.findings.len() / 2);
+                        design.findings_truncated = true;
+                        trimmed = true;
+                    }
+                    if design.metrics.suppressions.len() > 1 {
+                        design
+                            .metrics
+                            .suppressions
+                            .truncate(design.metrics.suppressions.len() / 2);
+                        design.metrics.suppressions_truncated = true;
+                        trimmed = true;
+                    }
+                }
             }
         }
         if !trimmed {
@@ -2662,6 +2856,7 @@ mod tests {
                 duplication: Some(report),
                 dependencies: None,
                 documentation: None,
+                design: None,
                 scope_applied: None,
                 scope_note: None,
                 duration_ms: 1,
