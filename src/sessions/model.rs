@@ -45,8 +45,10 @@ pub const PROBE_BODY_CAP_BYTES: usize = 8 * 1024;
 pub const DEFAULT_PROBE_TIMEOUT_SECONDS: u32 = 10;
 /// Largest probe timeout.
 pub const MAX_PROBE_TIMEOUT_SECONDS: u32 = 60;
-/// Stale `opening` rows older than this many seconds are reaped as failed starts.
-pub const OPENING_STALE_SECONDS: i64 = 300;
+/// An `opening` row whose heartbeat (`updated_at`) is older than this many seconds is an
+/// abandoned start and is reaped as failed. A live open refreshes the heartbeat every few
+/// seconds while it waits for the Pod (a cold runner-image pull can take minutes).
+pub const OPENING_STALE_SECONDS: i64 = 120;
 /// Most expired sessions one reap call processes.
 pub const DEFAULT_REAP_LIMIT: u32 = 50;
 /// Largest reap batch.
@@ -128,13 +130,13 @@ pub struct SessionRow {
 }
 
 impl SessionRow {
-    /// The stored status with expiry applied: an `open`/`opening` row past `expires_at` reads
-    /// `expired`.
+    /// The stored status with expiry applied: an `open` row past `expires_at` reads `expired`.
+    /// An `opening` row does not expire — its TTL clock starts when the session becomes open,
+    /// and an abandoned start is bounded by the heartbeat-stale reaper instead.
     #[must_use]
     pub fn logical_status(&self) -> &str {
         if self.status == "expired"
-            || (matches!(self.status.as_str(), "open" | "opening")
-                && self.now_epoch >= self.expires_at_epoch)
+            || (self.status == "open" && self.now_epoch >= self.expires_at_epoch)
         {
             "expired"
         } else {
@@ -142,18 +144,20 @@ impl SessionRow {
         }
     }
 
-    /// Whether the row is open/opening and past its expiry clock.
+    /// Whether the row is open and past its expiry clock.
     #[must_use]
     pub fn is_expired(&self) -> bool {
-        matches!(self.status.as_str(), "open" | "opening")
-            && self.now_epoch >= self.expires_at_epoch
+        self.status == "open" && self.now_epoch >= self.expires_at_epoch
     }
 
-    /// Remaining TTL in seconds (0 once expired or closed).
+    /// Remaining TTL in seconds (0 once expired or closed; a full TTL while still opening,
+    /// because the clock starts when the session becomes open).
     #[must_use]
     pub fn remaining_ttl_seconds(&self) -> i64 {
         if self.status == "closed" || self.status == "expired" || self.is_expired() {
             0
+        } else if self.status == "opening" {
+            i64::from(self.ttl_seconds_u32())
         } else {
             self.expires_at_epoch.saturating_sub(self.now_epoch).max(0)
         }
@@ -636,6 +640,17 @@ mod tests {
         let closed = row("closed", 2_000, 1_000);
         assert_eq!(closed.logical_status(), "closed");
         assert_eq!(closed.remaining_ttl_seconds(), 0);
+    }
+
+    #[test]
+    fn an_opening_row_does_not_expire_and_reports_the_full_ttl() {
+        // TTL starts when the session becomes open: a slow cold-pull open must not expire
+        // before the Pod is ready, and the remaining TTL is the full requested TTL.
+        let opening = row("opening", 900, 1_000);
+        assert_eq!(opening.logical_status(), "opening");
+        assert!(!opening.is_expired());
+        assert!(!opening.is_active());
+        assert_eq!(opening.remaining_ttl_seconds(), 900);
     }
 
     #[test]

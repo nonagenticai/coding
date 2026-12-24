@@ -8,6 +8,25 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Interactive session open is asynchronous: `POST /api/sessions/open` (and the `session.open`
+  action) answers `201` immediately with the row in `opening` state; a detached task waits for
+  the Pod (up to 480 s, covering a cold runner-image pull), materialises the pinned workspace
+  tree and marks the row `open`, or tears the Pod down and marks it `failed`. Callers poll
+  `POST /api/sessions/status` until `open` or `failed`; `exec`/services/sync still refuse an
+  `opening` session with `409 session_opening`. The TTL clock starts when the session becomes
+  `open` (a slow cold start no longer eats the TTL), an `opening` row no longer expires by
+  `expires_at`, a live open refreshes a 5 s `updated_at` heartbeat, and the reaper treats an
+  `opening` row whose heartbeat is older than 120 s as an abandoned start. `mark_failed` never
+  overwrites a row already `closed` or `expired`.
+- The worker now sweeps interactive sessions on its reaper tick (expired `open` sessions,
+  heartbeat-stale `opening` rows, `failed`/`expired` rows with unverified teardown). Session
+  Pods are labelled `coding.io/session`, not `coding.io/job`, so the job-Pod reaper never
+  saw them and an expired session Pod lived until someone called `session.reap`.
+- The runner image build (`runner-image.yml`) uses Buildx with a GHCR registry cache
+  (`coding-runner:buildcache`, `mode=max`) instead of a cold classic `docker build`. Every
+  build used to produce new layer digests for all 46 layers, so every coding `main` merge
+  forced a full 1.8 GB re-pull on each kata node (measured 3m37s on mf1); with the cache only
+  the layers that changed are pulled.
 - The check path: snapshot collection moves each git blob out of the collector's map instead of
   cloning it (peak RSS on `index`/`HEAD` snapshots 137 → 79 MiB on the 942-file corpus); the client
   polls at 250 ms for the first 10 s and the worker polls a running Pod at 500 ms, so a finished

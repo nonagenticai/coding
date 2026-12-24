@@ -213,6 +213,21 @@ async fn post_json(state: &AppState, tenant: &str, path: &str, body: Value) -> R
         .unwrap()
 }
 
+/// Poll `session.status` until the detached open completes (or fails), returning the open view.
+async fn wait_open(state: &AppState, tenant: &str, id: &str) -> Value {
+    for _ in 0..500 {
+        let resp = post_json(state, tenant, "/api/sessions/status", json!({"id": id})).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        match body["status"].as_str() {
+            Some("open") => return body,
+            Some("opening") => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            other => panic!("session {id} did not open: {other:?} {body}"),
+        }
+    }
+    panic!("session {id} did not open in time");
+}
+
 #[tokio::test]
 async fn open_status_sync_close_and_reap_against_a_kube_stub() {
     // Own the process environment for this single test binary.
@@ -249,7 +264,8 @@ async fn open_status_sync_close_and_reap_against_a_kube_stub() {
     let workspace_id = meta.id.clone();
     let revision = meta.revision;
 
-    // Open: an oversized TTL is clamped to 3600 and reported.
+    // Open: an oversized TTL is clamped to 3600 and reported. The response is the row in
+    // `opening` state; the detached completion task marks it open.
     let opened = post_json(
         &state,
         TENANT,
@@ -263,12 +279,26 @@ async fn open_status_sync_close_and_reap_against_a_kube_stub() {
     )
     .await;
     assert_eq!(opened.status(), StatusCode::CREATED);
-    let open_body = body_json(opened).await;
-    let session_id = open_body["id"].as_str().expect("session id").to_owned();
+    let opening_body = body_json(opened).await;
+    let session_id = opening_body["id"].as_str().expect("session id").to_owned();
+    assert_eq!(opening_body["status"], "opening");
+    assert_eq!(opening_body["ttl_seconds"], 3600);
+    assert_eq!(opening_body["ttl_clamped"], true);
+    assert_eq!(opening_body["workspace_id"], workspace_id);
+    assert_eq!(opening_body["revision"], revision);
+    assert_eq!(opening_body["created_by"], "agent-1");
+    assert_eq!(opening_body["remaining_ttl_seconds"], 3600);
+    assert!(
+        opening_body["pod_name"]
+            .as_str()
+            .unwrap()
+            .starts_with("coding-session-")
+    );
+
+    let open_body = wait_open(&state, TENANT, &session_id).await;
     assert_eq!(open_body["status"], "open");
     assert_eq!(open_body["expired"], false);
     assert_eq!(open_body["ttl_seconds"], 3600);
-    assert_eq!(open_body["ttl_clamped"], true);
     assert_eq!(open_body["pod_phase"], "running");
     assert_eq!(open_body["workspace_id"], workspace_id);
     assert_eq!(open_body["revision"], revision);
@@ -446,6 +476,8 @@ async fn open_status_sync_close_and_reap_against_a_kube_stub() {
     assert_eq!(second_status, StatusCode::CREATED, "{second_body}");
     let second_id = second_body["id"].as_str().unwrap().to_owned();
     let second_pod = second_body["pod_name"].as_str().unwrap().to_owned();
+    assert_eq!(second_body["status"], "opening");
+    wait_open(&state, TENANT, &second_id).await;
     sqlx::query("UPDATE workspace_sessions SET expires_at = now() - interval '2 seconds' WHERE id = $1::uuid")
         .bind(&second_id)
         .execute(&db.pool)

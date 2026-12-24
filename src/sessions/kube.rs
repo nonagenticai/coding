@@ -53,15 +53,14 @@ pub const SESSION_WORKSPACE_SIZE_LIMIT: &str = "8Gi";
 pub const SESSION_SCRATCH_SIZE_LIMIT: &str = "4Gi";
 /// Largest single WebSocket frame accepted from the API server.
 pub const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
-/// How long the open path waits for a session Pod to reach `Running`.
+/// How long the asynchronous open waits for a session Pod to reach `Running`.
 ///
-/// Covers a cold pull of the runner image: the 1.8 GB image is rebuilt and its digest rolled on
-/// every coding `main` merge, and a first pull on a kata node took 3m23s on mf1 (measured
-/// 2026-12-24, k3s v1.37.4) — with the old 60 s bound `session.open` answered 502
-/// `session_pod_failed` (phase pending) and tore the Pod down mid-pull. Public callers through
-/// Cloudflare are still capped at ~100 s to first byte; tailnet/in-cluster callers (the m4
-/// Claude Code MCP config resolves api.nonagentic.ai to the tailnet) get the full wait.
-pub const SESSION_READY_TIMEOUT: Duration = Duration::from_secs(240);
+/// Covers a cold pull of the runner image: a first pull on a kata node took 3m23s on mf1
+/// (measured 2026-12-24, k3s v1.37.4) and the current digest took 3m37s when no node had it
+/// cached. The open no longer holds an HTTP request for this wait (it answers `opening`
+/// immediately and a background task finishes the start), so this bound only decides when an
+/// abandoned pull is recorded failed; it is well above the slowest measured cold pull.
+pub const SESSION_READY_TIMEOUT: Duration = Duration::from_secs(480);
 /// Poll interval while waiting for a session Pod to become running.
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Cap on an API error body kept in an error message.

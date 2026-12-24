@@ -375,12 +375,14 @@ pub struct ReapSessionsResponse {
     pub sessions: Vec<ReapItem>,
 }
 
-/// Open a session.
+/// Open a session. Returns `201` immediately with the row in `opening` state; a background task
+/// starts the Pod, materialises the pinned workspace revision and marks it `open` (or `failed`).
+/// Poll `POST /api/sessions/status` until it reads `open` or `failed`.
 ///
 /// # Errors
 ///
 /// `session_opt_in_required`, `session_ttl_invalid`, `session_invalid`, `workspace_not_found`,
-/// `revision_conflict`, `session_runtime_unavailable`, or a Pod/materialisation failure.
+/// `revision_conflict`, `session_runtime_unavailable`, or a Pod create failure.
 #[utoipa::path(
     post,
     path = "/api/sessions/open",

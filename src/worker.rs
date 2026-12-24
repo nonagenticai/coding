@@ -18,6 +18,7 @@ use sqlx::PgPool;
 use crate::domain::{JobError, JobInput, JobKind, Profile, Source};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
+use crate::routes::sessions::engine::kube::SessionKube;
 use crate::sandbox::{PodState, Sandbox, SandboxError};
 use crate::source_archive::{self, PackFile};
 use crate::store::{self, JobClaim, LeaseOwner};
@@ -1418,6 +1419,19 @@ async fn run_inner(
     );
 
     let reaper = tokio::spawn(reap_loop(pool.clone(), settings.reap_interval));
+    // Interactive sessions are not job Pods (the sandbox reaper selects `coding.io/job`), so
+    // expired session Pods and abandoned `opening` rows need their own sweep on the worker.
+    let session_reaper = if sandbox.is_some() {
+        SessionKube::from_env().ok().map(|kube| {
+            tokio::spawn(session_reap_loop(
+                pool.clone(),
+                kube,
+                settings.reap_interval,
+            ))
+        })
+    } else {
+        None
+    };
     let pod_reaper = sandbox.map(|sandbox| {
         tokio::spawn(pod_reap_loop(
             sandbox,
@@ -1479,6 +1493,9 @@ async fn run_inner(
     }
 
     reaper.abort();
+    if let Some(session_reaper) = session_reaper {
+        session_reaper.abort();
+    }
     if let Some(pod_reaper) = pod_reaper {
         pod_reaper.abort();
     }
@@ -1849,6 +1866,29 @@ fn workspace_retention_seconds() -> i64 {
 
 /// Delete runner Pods that outlived the deadline. The executor deletes its own Pod on every
 /// outcome, so anything this finds belongs to a worker that died mid-run.
+/// Reap expired interactive sessions and abandoned `opening` rows on every tick. Sessions are
+/// not job Pods, so the sandbox reaper's `coding.io/job` selector never sees them: without this
+/// loop an expired session Pod, or a row left `opening` by a restarted API, would live forever.
+async fn session_reap_loop(pool: PgPool, kube: SessionKube, period: Duration) {
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        match crate::routes::sessions::engine::runtime::reap_all(&pool, &kube, 50).await {
+            Ok(report) if report.reaped > 0 || report.failed > 0 => {
+                tracing::info!(
+                    reaped = report.reaped,
+                    verified_absent = report.verified_absent,
+                    failed = report.failed,
+                    "reaper: swept session Pods"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(error = %error, "reaper: session sweep failed"),
+        }
+    }
+}
+
 async fn pod_reap_loop(sandbox: Sandbox, period: Duration, older_than: Duration) {
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
