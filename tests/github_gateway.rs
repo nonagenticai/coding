@@ -611,8 +611,9 @@ fn handle(method: &str, path: &str, body: &Value, state: &mut FakeState) -> Resp
         return json_reply(201, object);
     }
     let ref_read_prefix = format!("/repos/{REPO}/git/ref/");
-    if method == "GET" && path.starts_with(&ref_read_prefix) {
-        let rest = path.trim_start_matches(ref_read_prefix.as_str());
+    if method == "GET"
+        && let Some(rest) = path.strip_prefix(ref_read_prefix.as_str())
+    {
         let reference = format!("refs/{rest}");
         if let Some(object) = state.refs.get(&reference) {
             return json_reply(200, object.clone());
@@ -639,11 +640,10 @@ fn handle(method: &str, path: &str, body: &Value, state: &mut FakeState) -> Resp
         return json_reply(201, release);
     }
     let release_prefix = format!("/repos/{REPO}/releases/");
-    if method == "GET" && path.starts_with(&release_prefix) {
-        let id = path
-            .trim_start_matches(release_prefix.as_str())
-            .parse::<u64>()
-            .ok();
+    if method == "GET"
+        && let Some(rest) = path.strip_prefix(release_prefix.as_str())
+    {
+        let id = rest.parse::<u64>().ok();
         if let Some(release) = state
             .releases
             .iter()
@@ -657,11 +657,10 @@ fn handle(method: &str, path: &str, body: &Value, state: &mut FakeState) -> Resp
         return json_reply(200, Value::Array(state.rulesets.clone()));
     }
     let ruleset_prefix = format!("/repos/{REPO}/rulesets/");
-    if method == "GET" && path.starts_with(&ruleset_prefix) {
-        let id = path
-            .trim_start_matches(ruleset_prefix.as_str())
-            .parse::<u64>()
-            .ok();
+    if method == "GET"
+        && let Some(rest) = path.strip_prefix(ruleset_prefix.as_str())
+    {
+        let id = rest.parse::<u64>().ok();
         if let Some(ruleset) = id.and_then(|ruleset_id| state.ruleset_details.get(&ruleset_id)) {
             return json_reply(200, ruleset.clone());
         }
