@@ -222,10 +222,10 @@ async fn wait_open(state: &AppState, tenant: &str, id: &str) -> Value {
         match body["status"].as_str() {
             Some("open") => return body,
             Some("opening") => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
-            other => panic!("session {id} did not open: {other:?} {body}"),
+            other => panic!("session did not open: status {other:?}"),
         }
     }
-    panic!("session {id} did not open in time");
+    panic!("session did not open in time");
 }
 
 #[tokio::test]
