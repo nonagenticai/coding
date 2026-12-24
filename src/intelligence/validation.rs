@@ -98,29 +98,25 @@ pub struct SnippetCheck {
 
 /// One validation issue: a tree-sitter syntax problem or a check-level finding.
 ///
-/// Syntax issues carry `kind`, `node_kind`, `end_line`, `end_column` and `message`; check issues
-/// carry `rule`, `severity`, `path`, `name` and the rule-specific fields.
+/// Syntax issues carry `kind` (`error`/`missing`), `node_kind`, `end_line`, `end_column` and
+/// `message`; check issues fill them as severity/rule/position/message and add `rule`,
+/// `severity`, `path`, `name` and the rule-specific fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyntaxIssue {
     /// `error` or `missing` for a syntax issue.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    /// The tree-sitter node kind that is erroneous or missing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_kind: Option<String>,
+    pub kind: String,
+    /// The tree-sitter node kind that is erroneous or missing; the rule id for a check issue.
+    pub node_kind: String,
     /// 1-based start line.
     pub line: u32,
     /// 1-based start column.
     pub column: u32,
     /// 1-based end line.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_line: Option<u32>,
+    pub end_line: u32,
     /// 1-based end column.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_column: Option<u32>,
+    pub end_column: u32,
     /// Bounded human-readable description.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
+    pub message: String,
     /// Stable check rule id (e.g. `unresolved_import`) for a check issue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
@@ -504,13 +500,13 @@ fn apply_snippet_binding(
                     None => check.module.clone(),
                 };
                 report.issues.push(SyntaxIssue {
-                    kind: None,
-                    node_kind: None,
+                    kind: "error".to_owned(),
+                    node_kind: "unresolved_import".to_owned(),
                     line: check.line,
                     column: 1,
-                    end_line: None,
-                    end_column: None,
-                    message: Some(format!("import {label} is unresolved in the workspace")),
+                    end_line: check.line,
+                    end_column: 1,
+                    message: format!("import {label} is unresolved in the workspace"),
                     rule: Some("unresolved_import".to_owned()),
                     severity: Some("error".to_owned()),
                     path: path.map(str::to_owned),
@@ -1389,8 +1385,8 @@ fn parse_issues(
                     "syntax error".to_owned()
                 };
                 issues.push(SyntaxIssue {
-                    kind: Some(kind.to_owned()),
-                    node_kind: Some(truncate(&node_kind, 80)),
+                    kind: kind.to_owned(),
+                    node_kind: truncate(&node_kind, 80),
                     line: u32::try_from(start.row)
                         .unwrap_or(u32::MAX)
                         .saturating_add(1)
@@ -1398,18 +1394,14 @@ fn parse_issues(
                     column: u32::try_from(start.column)
                         .unwrap_or(u32::MAX)
                         .saturating_add(1),
-                    end_line: Some(
-                        u32::try_from(end.row)
-                            .unwrap_or(u32::MAX)
-                            .saturating_add(1)
-                            .saturating_add(row_offset),
-                    ),
-                    end_column: Some(
-                        u32::try_from(end.column)
-                            .unwrap_or(u32::MAX)
-                            .saturating_add(1),
-                    ),
-                    message: Some(message),
+                    end_line: u32::try_from(end.row)
+                        .unwrap_or(u32::MAX)
+                        .saturating_add(1)
+                        .saturating_add(row_offset),
+                    end_column: u32::try_from(end.column)
+                        .unwrap_or(u32::MAX)
+                        .saturating_add(1),
+                    message,
                     rule: None,
                     severity: None,
                     path: None,
@@ -1435,13 +1427,13 @@ fn parse_issues(
     // A tree that reported an error but exposed no error/missing node is still not a pass.
     if issues.is_empty() {
         issues.push(SyntaxIssue {
-            kind: Some("error".to_owned()),
-            node_kind: Some("ERROR".to_owned()),
+            kind: "error".to_owned(),
+            node_kind: "ERROR".to_owned(),
             line: 1u32.saturating_add(line_offset),
             column: 1,
-            end_line: Some(1u32.saturating_add(line_offset)),
-            end_column: Some(1),
-            message: Some("syntax error".to_owned()),
+            end_line: 1u32.saturating_add(line_offset),
+            end_column: 1,
+            message: "syntax error".to_owned(),
             rule: None,
             severity: None,
             path: None,
