@@ -314,14 +314,10 @@ struct PushStub {
 async fn push_stub_api(AxumState(stub): AxumState<PushStub>, request: Request<Body>) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
-    let bytes = request
-        .into_body()
-        .collect()
-        .await
-        .map(|body| body.to_bytes());
-    let body_value = bytes
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let body_value = match request.into_body().collect().await {
+        Ok(collected) => serde_json::from_slice::<Value>(&collected.to_bytes()).ok(),
+        Err(_) => None,
+    };
     stub.requests
         .lock()
         .expect("stub")
