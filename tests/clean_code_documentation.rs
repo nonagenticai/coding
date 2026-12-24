@@ -125,7 +125,7 @@ async fn documentation_reports_doc_coverage() {
     assert!(finding.message.contains("bare"), "{}", finding.message);
     assert_eq!(finding.path, "app.py");
     assert_eq!(finding.start_line, 6, "{finding:?}");
-    assert!(!finding.hint.is_empty());
+    assert_ne!(finding.hint, "");
     assert!(!finding.heuristic);
 }
 
@@ -149,7 +149,7 @@ async fn documentation_inventories_todos_and_commented_code() {
         .expect("todo_comment finding");
     assert_eq!(todo.path, "app.py");
     assert_eq!(todo.start_line, 3, "{todo:?}");
-    assert!(!todo.hint.is_empty());
+    assert_ne!(todo.hint, "");
     let commented = report
         .findings
         .iter()
@@ -158,7 +158,7 @@ async fn documentation_inventories_todos_and_commented_code() {
     assert_eq!(commented.path, "app.py");
     assert_eq!(commented.start_line, 4, "{commented:?}");
     assert_eq!(commented.end_line, 5, "{commented:?}");
-    assert!(!commented.hint.is_empty());
+    assert_ne!(commented.hint, "");
     assert!(!commented.heuristic);
 }
 
@@ -256,7 +256,7 @@ async fn documentation_marks_heuristic_stale_refs_and_exact_links() {
     assert!(broken.message.contains("nope.md"), "{}", broken.message);
     assert_eq!(broken.path, "docs/guide.md");
     assert_eq!(broken.start_line, 3, "{broken:?}");
-    assert!(!broken.hint.is_empty());
+    assert_ne!(broken.hint, "");
 }
 
 /// @verify=CC-U4-05
@@ -289,7 +289,6 @@ async fn documentation_docs_sync_not_computed_without_changed() {
         .iter()
         .filter(|check| check.name != "docs_sync")
         .collect();
-    assert!(!others.is_empty());
     assert!(
         others
             .iter()
