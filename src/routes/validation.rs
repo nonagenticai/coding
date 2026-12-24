@@ -490,7 +490,7 @@ pub async fn validation_snippets(
             ),
         ));
     }
-    let mut items = Vec::with_capacity(snippets.len());
+    let mut items = Vec::new();
     for item in snippets {
         let mode = item.mode.unwrap_or_default();
         check_snippet_context(id.as_deref(), item.path.as_deref(), mode)?;

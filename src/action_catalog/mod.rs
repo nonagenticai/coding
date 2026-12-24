@@ -1032,6 +1032,9 @@ mod tests {
         if entry.id == "job.ci_wait" {
             values.insert("pr".to_owned(), json!(1));
         }
+        if entry.id == "validation.snippet" {
+            values.insert("language".to_owned(), json!("rust"));
+        }
         values
     }
 
