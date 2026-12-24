@@ -1025,11 +1025,8 @@ fn scan_markdown_links(
             .split_whitespace()
             .next()
             .unwrap_or("")
-            .trim_matches(|ch| ch == '<' || ch == '>');
-        let path_part = target
-            .split(|ch: char| ch == '#' || ch == '?')
-            .next()
-            .unwrap_or("");
+            .trim_matches(['<', '>']);
+        let path_part = target.split(['#', '?']).next().unwrap_or("");
         if path_part.is_empty() || is_external_target(path_part) {
             continue;
         }
@@ -1037,7 +1034,7 @@ fn scan_markdown_links(
         match resolved {
             Some(resolved) if tree_path_exists(tree, &resolved) => {}
             Some(resolved) => {
-                findings.push(broken_link_finding(path, line_no, raw_target, &resolved))
+                findings.push(broken_link_finding(path, line_no, raw_target, &resolved));
             }
             None => findings.push(broken_link_finding(path, line_no, raw_target, path_part)),
         }
@@ -1421,9 +1418,7 @@ fn stale_finding(
 }
 
 fn trim_token(raw: &str) -> &str {
-    let mut token = raw
-        .trim()
-        .trim_start_matches(|ch: char| matches!(ch, '(' | '[' | '{' | '"' | '\''));
+    let mut token = raw.trim().trim_start_matches(['(', '[', '{', '"', '\'']);
     loop {
         let trimmed = token
             .trim_end_matches(|ch: char| {

@@ -491,8 +491,7 @@ pub async fn run(
         } else {
             match run.status {
                 FamilyStatus::Ran => CheckStatus::Passed,
-                FamilyStatus::Degraded => CheckStatus::Failed,
-                FamilyStatus::Failed => CheckStatus::Failed,
+                FamilyStatus::Degraded | FamilyStatus::Failed => CheckStatus::Failed,
                 FamilyStatus::Unsupported => CheckStatus::Unavailable,
             }
         };
