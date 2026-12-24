@@ -348,6 +348,106 @@ fn op_ref() -> FieldDescriptor {
     ref_field("ref", "Ref", "Branch or tag the workflow dispatch runs on.")
 }
 
+fn reviewers() -> FieldDescriptor {
+    FieldDescriptor::list(
+        "reviewers",
+        "Reviewers",
+        "Reviewer logins to request or re-request (at most 15).",
+    )
+    .limits(FieldLimits {
+        max_items: Some(15),
+        ..FieldLimits::default()
+    })
+}
+
+fn comment_id() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "comment_id",
+        "Review comment id",
+        "Review comment id (1-based).",
+        1,
+        i64::MAX,
+    )
+}
+
+fn thread_id() -> FieldDescriptor {
+    FieldDescriptor::string(
+        "thread_id",
+        "Review thread id",
+        "GitHub review thread node id.",
+    )
+    .limits(build::string_limits(128))
+}
+
+fn check_run_id() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "check_run_id",
+        "Check run id",
+        "Check run id (1-based).",
+        1,
+        i64::MAX,
+    )
+}
+
+fn artifact_id() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "artifact_id",
+        "Artifact id",
+        "Workflow artifact id (1-based).",
+        1,
+        i64::MAX,
+    )
+}
+
+fn ruleset_id() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "ruleset_id",
+        "Ruleset id",
+        "Repository ruleset id (1-based).",
+        1,
+        i64::MAX,
+    )
+}
+
+fn tag() -> FieldDescriptor {
+    ref_field("tag", "Tag", "Tag name (for example v1.2.0).")
+}
+
+fn prerelease() -> FieldDescriptor {
+    FieldDescriptor::boolean(
+        "prerelease",
+        "Prerelease",
+        "Mark the release as a prerelease.",
+    )
+}
+
+fn target_commitish() -> FieldDescriptor {
+    ref_field(
+        "target_commitish",
+        "Target commitish",
+        "Branch or commit SHA the release tag targets.",
+    )
+}
+
+fn expected_head_sha() -> FieldDescriptor {
+    FieldDescriptor::string(
+        "expected_head_sha",
+        "Expected head SHA",
+        "40-character hex commit SHA the pull request head must still name.",
+    )
+    .limits(build::string_limits(40))
+}
+
+fn max_bytes() -> FieldDescriptor {
+    FieldDescriptor::integer(
+        "max_bytes",
+        "Max bytes",
+        "Byte cap for the bounded artifact download (1..=1048576).",
+        1,
+        1_048_576,
+    )
+}
+
 fn path_field() -> FieldDescriptor {
     FieldDescriptor::path(
         "path",
@@ -542,6 +642,80 @@ fn fields(op: GithubOp) -> Vec<FieldDescriptor> {
             required_checks(),
         ],
         GithubOp::PullsMarkReady => vec![repo().required(), pull_number().required()],
+        GithubOp::PullsReviewsList | GithubOp::PullsReviewCommentsList => vec![
+            repo().required(),
+            pull_number().required(),
+            page(),
+            per_page(),
+        ],
+        GithubOp::PullsReviewThreadsList => {
+            vec![repo().required(), pull_number().required()]
+        }
+        GithubOp::PullsReviewThreadReply => vec![
+            repo().required(),
+            pull_number().required(),
+            body().required(),
+            thread_id(),
+            comment_id(),
+        ],
+        GithubOp::PullsReviewThreadResolve | GithubOp::PullsReviewThreadUnresolve => {
+            vec![repo().required(), thread_id().required(), pull_number()]
+        }
+        GithubOp::PullsReviewersRequest => {
+            vec![
+                repo().required(),
+                pull_number().required(),
+                reviewers().required(),
+            ]
+        }
+        GithubOp::PullsAssigneesAdd | GithubOp::PullsAssigneesRemove => vec![
+            repo().required(),
+            pull_number().required(),
+            assignees().required(),
+        ],
+        GithubOp::PullsLabelsAdd | GithubOp::PullsLabelsRemove => vec![
+            repo().required(),
+            pull_number().required(),
+            labels().required(),
+        ],
+        GithubOp::PullsConvertDraft
+        | GithubOp::PullsAutoMergeDisable
+        | GithubOp::PullsMergeQueueEnqueue
+        | GithubOp::PullsMergeQueueDequeue
+        | GithubOp::PullsMergeState
+        | GithubOp::PullsClose
+        | GithubOp::PullsReopen => vec![repo().required(), pull_number().required()],
+        GithubOp::PullsAutoMergeEnable => {
+            vec![repo().required(), pull_number().required(), merge_method()]
+        }
+        GithubOp::PullsUpdateBranch => vec![
+            repo().required(),
+            pull_number().required(),
+            expected_head_sha(),
+        ],
+        GithubOp::IssuesReopen => vec![repo().required(), issue_number().required()],
+        GithubOp::ChecksAnnotationsList => vec![repo().required(), check_run_id(), sha()],
+        GithubOp::ActionsRunsJobsGet => vec![repo().required(), run_id().required()],
+        GithubOp::ActionsArtifactsList => vec![repo().required(), run_id(), page(), per_page()],
+        GithubOp::ActionsArtifactDownload => {
+            vec![repo().required(), artifact_id().required(), max_bytes()]
+        }
+        GithubOp::TagsList | GithubOp::ReleasesList => {
+            vec![repo().required(), page(), per_page()]
+        }
+        GithubOp::TagsCreate => vec![repo().required(), tag().required(), sha().required()],
+        GithubOp::ReleasesCreate => vec![
+            repo().required(),
+            tag().required(),
+            title(),
+            body(),
+            draft(),
+            prerelease(),
+            target_commitish(),
+        ],
+        GithubOp::RulesetsList => vec![repo().required()],
+        GithubOp::RulesetsGet => vec![repo().required(), ruleset_id().required()],
+        GithubOp::BranchProtectionGet => vec![repo().required(), branch().required()],
     }
 }
 
@@ -595,6 +769,38 @@ fn op_title(op: GithubOp) -> &'static str {
         GithubOp::CodeSearch => "Code search",
         GithubOp::CommitsChecks => "Commit checks verdict",
         GithubOp::PullsMarkReady => "Mark pull request ready",
+        GithubOp::PullsReviewsList => "List pull request reviews",
+        GithubOp::PullsReviewCommentsList => "List pull request review comments",
+        GithubOp::PullsReviewThreadsList => "List pull request review threads",
+        GithubOp::PullsReviewThreadReply => "Reply to review thread",
+        GithubOp::PullsReviewThreadResolve => "Resolve review thread",
+        GithubOp::PullsReviewThreadUnresolve => "Unresolve review thread",
+        GithubOp::PullsReviewersRequest => "Request pull request reviewers",
+        GithubOp::PullsAssigneesAdd => "Add pull request assignees",
+        GithubOp::PullsAssigneesRemove => "Remove pull request assignees",
+        GithubOp::PullsLabelsAdd => "Add pull request labels",
+        GithubOp::PullsLabelsRemove => "Remove pull request labels",
+        GithubOp::PullsConvertDraft => "Convert pull request to draft",
+        GithubOp::PullsAutoMergeEnable => "Enable pull request auto-merge",
+        GithubOp::PullsAutoMergeDisable => "Disable pull request auto-merge",
+        GithubOp::PullsMergeQueueEnqueue => "Enqueue pull request",
+        GithubOp::PullsMergeQueueDequeue => "Dequeue pull request",
+        GithubOp::PullsMergeState => "Read pull request merge state",
+        GithubOp::PullsUpdateBranch => "Update pull request branch",
+        GithubOp::PullsClose => "Close pull request",
+        GithubOp::PullsReopen => "Reopen pull request",
+        GithubOp::IssuesReopen => "Reopen issue",
+        GithubOp::ChecksAnnotationsList => "List check-run annotations",
+        GithubOp::ActionsRunsJobsGet => "Read workflow run jobs",
+        GithubOp::ActionsArtifactsList => "List workflow artifacts",
+        GithubOp::ActionsArtifactDownload => "Download workflow artifact",
+        GithubOp::TagsList => "List tags",
+        GithubOp::TagsCreate => "Create tag",
+        GithubOp::ReleasesList => "List releases",
+        GithubOp::ReleasesCreate => "Create release",
+        GithubOp::RulesetsList => "List rulesets",
+        GithubOp::RulesetsGet => "Get ruleset",
+        GithubOp::BranchProtectionGet => "Get branch protection",
     }
 }
 
@@ -709,6 +915,92 @@ fn op_intent(op: GithubOp) -> &'static str {
             "Reads a commit's check runs and combined status with a three-valued verdict."
         }
         GithubOp::PullsMarkReady => "Marks a draft pull request ready for review.",
+        GithubOp::PullsReviewsList => "Lists a pull request's reviews, bounded and paged.",
+        GithubOp::PullsReviewCommentsList => {
+            "Lists a pull request's review comments with file and line anchors, bounded and paged."
+        }
+        GithubOp::PullsReviewThreadsList => {
+            "Lists a pull request's review threads with file/line anchors, comments and resolved \
+             state."
+        }
+        GithubOp::PullsReviewThreadReply => {
+            "Replies to a review thread or review comment and returns the updated thread read back \
+             from GitHub."
+        }
+        GithubOp::PullsReviewThreadResolve => {
+            "Resolves a review thread and returns the updated thread read back from GitHub."
+        }
+        GithubOp::PullsReviewThreadUnresolve => {
+            "Unresolves a review thread and returns the updated thread read back from GitHub."
+        }
+        GithubOp::PullsReviewersRequest => {
+            "Requests or re-requests reviewers on a pull request and returns the read-back state."
+        }
+        GithubOp::PullsAssigneesAdd => {
+            "Adds assignees to a pull request and returns the read-back state."
+        }
+        GithubOp::PullsAssigneesRemove => {
+            "Removes assignees from a pull request and returns the read-back state."
+        }
+        GithubOp::PullsLabelsAdd => {
+            "Adds labels to a pull request and returns the read-back state."
+        }
+        GithubOp::PullsLabelsRemove => {
+            "Removes labels from a pull request and returns the read-back state."
+        }
+        GithubOp::PullsConvertDraft => "Converts a pull request to draft.",
+        GithubOp::PullsAutoMergeEnable => {
+            "Enables auto-merge on a pull request with an optional merge method and returns the \
+             resulting state; a repository without auto-merge is a typed error."
+        }
+        GithubOp::PullsAutoMergeDisable => {
+            "Disables auto-merge on a pull request and returns the resulting state."
+        }
+        GithubOp::PullsMergeQueueEnqueue => {
+            "Enqueues a pull request on the merge queue and returns the resulting state."
+        }
+        GithubOp::PullsMergeQueueDequeue => {
+            "Dequeues a pull request from the merge queue and returns the resulting state."
+        }
+        GithubOp::PullsMergeState => {
+            "Reads a pull request's merge state, mergeability and merge fields."
+        }
+        GithubOp::PullsUpdateBranch => {
+            "Updates a pull request's branch from its base branch and returns the new head sha."
+        }
+        GithubOp::PullsClose => "Closes a pull request.",
+        GithubOp::PullsReopen => "Reopens a closed pull request.",
+        GithubOp::IssuesReopen => "Reopens a closed issue.",
+        GithubOp::ChecksAnnotationsList => {
+            "Lists check-run annotations for a check run or every bounded check run of a commit."
+        }
+        GithubOp::ActionsRunsJobsGet => {
+            "Reads an Actions workflow run's jobs and step details, bounded and paged."
+        }
+        GithubOp::ActionsArtifactsList => {
+            "Lists workflow artifacts for an Actions run or the repository, bounded."
+        }
+        GithubOp::ActionsArtifactDownload => {
+            "Downloads one workflow artifact as base64, byte-capped and reporting truncated when \
+             clipped."
+        }
+        GithubOp::TagsList => "Lists repository tags, bounded and paged.",
+        GithubOp::TagsCreate => "Creates a tag ref at a commit sha and returns the read-back ref.",
+        GithubOp::ReleasesList => {
+            "Lists repository releases with bounded bodies, bounded and paged."
+        }
+        GithubOp::ReleasesCreate => {
+            "Creates a release with a bounded body and returns the read-back release."
+        }
+        GithubOp::RulesetsList => "Lists repository rulesets, bounded.",
+        GithubOp::RulesetsGet => {
+            "Reads one ruleset with its required checks, required approvals, allowed merge methods \
+             and auto-merge setting."
+        }
+        GithubOp::BranchProtectionGet => {
+            "Reads branch protection with required checks, required approvals, allowed merge \
+             methods and auto-merge setting."
+        }
     }
 }
 
@@ -815,6 +1107,17 @@ fn build_with(op: GithubOp, values: &Map<String, Value>) -> Result<ActionRequest
         changes: parse_changes(values)?,
         inputs: parse_inputs(values)?,
         enable_debug_logging: build::boolean(values, "enable_debug_logging"),
+        reviewers: optional_list(values, "reviewers"),
+        comment_id: build::u64_field(values, "comment_id")?,
+        thread_id: build::string(values, "thread_id"),
+        check_run_id: build::u64_field(values, "check_run_id")?,
+        artifact_id: build::u64_field(values, "artifact_id")?,
+        ruleset_id: build::u64_field(values, "ruleset_id")?,
+        tag: build::string(values, "tag"),
+        prerelease: build::boolean(values, "prerelease"),
+        target_commitish: build::string(values, "target_commitish"),
+        expected_head_sha: build::string(values, "expected_head_sha"),
+        max_bytes: build::u32_field(values, "max_bytes")?,
     };
     let body = serde_json::to_value(&request)
         .map_err(|error| ActionError::new(format!("serialize github request: {error}")))?;
@@ -890,6 +1193,38 @@ gateway_ops! {
     CodeSearch => build_code_search,
     CommitsChecks => build_commits_checks,
     PullsMarkReady => build_pulls_mark_ready,
+    PullsReviewsList => build_pulls_reviews_list,
+    PullsReviewCommentsList => build_pulls_review_comments_list,
+    PullsReviewThreadsList => build_pulls_review_threads_list,
+    PullsReviewThreadReply => build_pulls_review_thread_reply,
+    PullsReviewThreadResolve => build_pulls_review_thread_resolve,
+    PullsReviewThreadUnresolve => build_pulls_review_thread_unresolve,
+    PullsReviewersRequest => build_pulls_reviewers_request,
+    PullsAssigneesAdd => build_pulls_assignees_add,
+    PullsAssigneesRemove => build_pulls_assignees_remove,
+    PullsLabelsAdd => build_pulls_labels_add,
+    PullsLabelsRemove => build_pulls_labels_remove,
+    PullsConvertDraft => build_pulls_convert_draft,
+    PullsAutoMergeEnable => build_pulls_auto_merge_enable,
+    PullsAutoMergeDisable => build_pulls_auto_merge_disable,
+    PullsMergeQueueEnqueue => build_pulls_merge_queue_enqueue,
+    PullsMergeQueueDequeue => build_pulls_merge_queue_dequeue,
+    PullsMergeState => build_pulls_merge_state,
+    PullsUpdateBranch => build_pulls_update_branch,
+    PullsClose => build_pulls_close,
+    PullsReopen => build_pulls_reopen,
+    IssuesReopen => build_issues_reopen,
+    ChecksAnnotationsList => build_checks_annotations_list,
+    ActionsRunsJobsGet => build_actions_runs_jobs_get,
+    ActionsArtifactsList => build_actions_artifacts_list,
+    ActionsArtifactDownload => build_actions_artifact_download,
+    TagsList => build_tags_list,
+    TagsCreate => build_tags_create,
+    ReleasesList => build_releases_list,
+    ReleasesCreate => build_releases_create,
+    RulesetsList => build_rulesets_list,
+    RulesetsGet => build_rulesets_get,
+    BranchProtectionGet => build_branch_protection_get,
 }
 
 fn entry(op: GithubOp) -> ActionEntry {
