@@ -24,7 +24,7 @@ use tree_sitter::Node;
 use crate::symbols::{self, Outline};
 use crate::workspace::Tree;
 
-use super::Scope as WorkspaceScope;
+use super::Scope;
 use super::snippet_binding;
 use super::validation::{SnippetMode, SyntaxIssue};
 
@@ -174,9 +174,6 @@ pub fn check_python_references(
             module: None,
             suggestion: suggestions.first().cloned(),
             suggestions,
-            symbol: None,
-            reason: None,
-            confidence: None,
         });
     }
 
@@ -1243,7 +1240,7 @@ struct SymbolCandidate {
 }
 
 fn workspace_symbols(tree: &Tree) -> Vec<SymbolCandidate> {
-    let Ok(selected) = WorkspaceScope::default().select(tree) else {
+    let Ok(selected) = Scope::default().select(tree) else {
         return Vec::new();
     };
     let mut candidates = Vec::new();
@@ -1280,7 +1277,9 @@ fn suggestions_for(
     if name.chars().count() > MAX_SUGGESTION_NAME_CHARS {
         return Vec::new();
     }
-    let threshold = (name.chars().count() / 2).clamp(2, MAX_SUGGESTION_DISTANCE);
+    let threshold = (name.chars().count() / 2)
+        .max(2)
+        .min(MAX_SUGGESTION_DISTANCE);
     let target_dir = target_path.and_then(parent_dir);
     let mut best: BTreeMap<String, (usize, u8, String)> = BTreeMap::new();
     for candidate in candidates {

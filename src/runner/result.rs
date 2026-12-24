@@ -1834,6 +1834,60 @@ pub struct TestsReport {
     pub coverage_delta: TestsCoverageDelta,
 }
 
+// ── data_architecture family ────────────────────────────────────────────────────────────────
+
+/// The data-architecture family's stable engine identity.
+pub const DATA_ARCHITECTURE_ENGINE_NAME: &str = "coding-data-architecture";
+/// The data-architecture family's engine implementation version.
+pub const DATA_ARCHITECTURE_ENGINE_VERSION: &str = "1.0.0";
+/// The data-architecture family's report contract version.
+pub const DATA_ARCHITECTURE_CONTRACT: &str = "coding.data_architecture/1";
+
+/// Identity of the data-architecture engine that produced a report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DataArchitectureEngine {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub contract: &'static str,
+}
+
+impl Default for DataArchitectureEngine {
+    fn default() -> Self {
+        Self {
+            name: DATA_ARCHITECTURE_ENGINE_NAME,
+            version: DATA_ARCHITECTURE_ENGINE_VERSION,
+            contract: DATA_ARCHITECTURE_CONTRACT,
+        }
+    }
+}
+
+/// The data-architecture family's metrics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DataArchitectureMetrics {
+    pub migrations: u64,
+    pub tables: u64,
+    pub models: u64,
+    pub foreign_keys: u64,
+    pub migrations_replayed: u64,
+    pub immutability_compared: u64,
+    pub files_analyzed: u64,
+}
+
+/// The `data_architecture` family's report (`coding.data_architecture/1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DataArchitectureReport {
+    pub engine: DataArchitectureEngine,
+    pub metrics: DataArchitectureMetrics,
+    pub findings: Vec<FamilyFinding>,
+    pub findings_total: usize,
+    pub findings_truncated: bool,
+    pub coverage: FamilyCoverage,
+    /// Per-check tri-state (`missing_primary_key`, `fk_without_index`, `naming_convention`,
+    /// `nullability`, `orphan_table`, `migration_gap`, `destructive_migration`,
+    /// `migration_immutability`, `schema_drift`).
+    pub checks: Vec<FamilyCheck>,
+}
+
 /// One static-analysis family's report inside an `analyze` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FamilyReport {
@@ -1864,6 +1918,9 @@ pub struct FamilyReport {
     /// The `tests` family's typed report (`coding.tests/1`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tests: Option<TestsReport>,
+    /// The `data_architecture` family's typed report (`coding.data_architecture/1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_architecture: Option<DataArchitectureReport>,
     /// Whether the request's analyze scope was applied: `Some(true)` for file-walking families
     /// with a scope, `Some(false)` for tool-driven families when a scope was requested, absent
     /// for legacy requests with no scope.
@@ -3015,6 +3072,7 @@ mod tests {
                 documentation: None,
                 design: None,
                 tests: None,
+                data_architecture: None,
                 scope_applied: None,
                 scope_note: None,
                 duration_ms: 1,

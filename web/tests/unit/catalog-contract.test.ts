@@ -21,7 +21,7 @@ const actions: ActionEntry[] = parsed.actions;
 
 const GROUP_COUNTS: Record<string, number> = {
 	execution: 29,
-	analysis: 24,
+	analysis: 25,
 	security: 14,
 	github: 66,
 	workspace: 27,
@@ -73,7 +73,7 @@ describe('action catalog fixture covers the Rust serialized contract', () => {
 	it('parses into the documented catalog shape', () => {
 		expect(parsed).not.toBeNull();
 		expect(parsed?.version).toBe('1');
-		expect(actions).toHaveLength(242);
+		expect(actions).toHaveLength(243);
 		expect(rawActions()).toHaveLength(actions.length);
 	});
 
@@ -220,7 +220,7 @@ describe('action catalog fixture covers the Rust serialized contract', () => {
 				}
 			}
 		}
-		expect(ids.size).toBe(242);
+		expect(ids.size).toBe(243);
 	});
 
 	it('covers every execution target and destructive flag in all four target classes', () => {
@@ -257,6 +257,7 @@ describe('action catalog fixture covers the Rust serialized contract', () => {
 			'documentation',
 			'design',
 			'tests',
+			'data_architecture',
 		]);
 		const edits = byId.get('workspace.apply')?.fields.find((field) => field.name === 'ops');
 		expect(edits?.kind).toBe('edits');

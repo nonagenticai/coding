@@ -58,6 +58,7 @@ const ANALYZE_FAMILIES = [
 	'documentation',
 	'design',
 	'tests',
+	'data_architecture',
 ];
 const GITHUB_OPERATIONS = [
 	'pr_state',
@@ -1089,6 +1090,34 @@ const analyzeEntries: Record<string, unknown>[] = [
 				'changed_lines',
 				'Changed lines JSON',
 				'JSON array of {path, start_line, end_line} changed line ranges for patch coverage and untested-change checks (at most 500 files).',
+			),
+		],
+		{ requires_source: true },
+	),
+	entry(
+		'analyze.data_architecture',
+		'analysis',
+		'Data architecture analysis',
+		'Schema and migration rules (missing primary key, unindexed foreign key, naming, nullability, orphan tables, numbering gaps), destructive-migration detection, migration immutability and replayed schema drift.',
+		'job',
+		{ surface: 'analyze', operation: 'data_architecture' },
+		'/api/jobs',
+		[
+			...analyzeFamilyFields(),
+			text(
+				'applied',
+				'Applied manifest JSON',
+				'JSON array of {path, checksum} applied-migration manifest entries (at most 10000).',
+			),
+			str(
+				'changed_base_revision',
+				'Changed base revision',
+				'Workspace revision or git ref the change is relative to (immutability needs a git tree).',
+			),
+			text(
+				'changed_lines',
+				'Changed lines JSON',
+				'JSON array of {path, start_line, end_line} changed line ranges (at most 500 files).',
 			),
 		],
 		{ requires_source: true },

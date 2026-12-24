@@ -11,13 +11,13 @@ use crate::action_catalog::{
 use crate::closure_audit::{ClosureAuditSpec, ClosureSnapshot};
 use crate::domain::MAX_ANALYZE_SCOPE_GLOBS;
 use crate::domain::{
-    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, ChangedLineRange, ChangedSpec, CoverageFormat,
-    CoverageInput, CoverageLineCounts, DesignOptions, DesignRule, DocumentationOptions,
-    DuplicationBudget, DuplicationConfigMode, DuplicationGranularity, DuplicationKind,
-    DuplicationMode, DuplicationOptions, DuplicationReportMode, JobKind, MAX_DESIGN_ENABLED_RULES,
-    MAX_DESIGN_MAX_FAN_OUT, MAX_DESIGN_MAX_FUNCTION_LENGTH, MAX_DESIGN_MAX_NESTING_DEPTH,
-    MAX_DESIGN_MAX_PARAMETERS, MAX_DOCUMENTATION_MAX_FILES, MAX_TESTS_FLAKY_TESTS, TestsOptions,
-    TestsThresholds,
+    AnalyzeFamily, AnalyzeScope, AnalyzeSpec, AppliedMigration, ChangedLineRange, ChangedSpec,
+    CoverageFormat, CoverageInput, CoverageLineCounts, DataArchitectureOptions, DesignOptions,
+    DesignRule, DocumentationOptions, DuplicationBudget, DuplicationConfigMode,
+    DuplicationGranularity, DuplicationKind, DuplicationMode, DuplicationOptions,
+    DuplicationReportMode, JobKind, MAX_DESIGN_ENABLED_RULES, MAX_DESIGN_MAX_FAN_OUT,
+    MAX_DESIGN_MAX_FUNCTION_LENGTH, MAX_DESIGN_MAX_NESTING_DEPTH, MAX_DESIGN_MAX_PARAMETERS,
+    MAX_DOCUMENTATION_MAX_FILES, MAX_TESTS_FLAKY_TESTS, TestsOptions, TestsThresholds,
 };
 use crate::hunt::HuntSpec;
 use crate::hunt::detectors;
@@ -670,6 +670,47 @@ fn build_tests(values: &Map<String, Value>) -> Result<ActionRequest, ActionError
     })
 }
 
+fn data_architecture_fields() -> Vec<FieldDescriptor> {
+    vec![
+        FieldDescriptor::text(
+            "applied",
+            "Applied manifest JSON",
+            "JSON array of {path, checksum} applied-migration manifest entries (at most 10000).",
+        ),
+        FieldDescriptor::string(
+            "changed_base_revision",
+            "Changed base revision",
+            "Workspace revision or git ref the change is relative to (immutability needs a git tree).",
+        ),
+        FieldDescriptor::text(
+            "changed_lines",
+            "Changed lines JSON",
+            "JSON array of {path, start_line, end_line} changed line ranges (at most 500 files).",
+        ),
+    ]
+}
+
+fn build_data_architecture(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let applied: Vec<AppliedMigration> = match build::string(values, "applied") {
+        Some(raw) => serde_json::from_str(&raw)
+            .map_err(|error| ActionError::field("applied", format!("invalid JSON: {error}")))?,
+        None => Vec::new(),
+    };
+    let data_architecture = DataArchitectureOptions { applied };
+    let changed = changed_from_values(values)?;
+    let scope = analyze_scope(values);
+    build::job_request(JobKind::Analyze, values, |input| {
+        input.analyze = Some(AnalyzeSpec {
+            families: vec![AnalyzeFamily::DataArchitecture],
+            scope: scope.clone(),
+            changed,
+            data_architecture,
+            ..AnalyzeSpec::default()
+        });
+        Ok(())
+    })
+}
+
 fn build_structure(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
     build_family(AnalyzeFamily::Structure, values)
 }
@@ -716,6 +757,9 @@ fn entry(
     }
     if family == AnalyzeFamily::Tests {
         fields.extend(tests_fields());
+    }
+    if family == AnalyzeFamily::DataArchitecture {
+        fields.extend(data_architecture_fields());
     }
     ActionEntry::new(
         format!("analyze.{}", family.as_str()),
@@ -1503,6 +1547,14 @@ pub fn entries() -> Vec<ActionEntry> {
              against a base report and test-quality rules (skipped, assertion-free, untested \
              change, flaky).",
             build_tests,
+        ),
+        entry(
+            AnalyzeFamily::DataArchitecture,
+            "Data architecture analysis",
+            "Schema and migration rules (missing primary key, unindexed foreign key, naming, \
+             nullability, orphan tables, numbering gaps), destructive-migration detection, \
+             migration immutability and replayed schema drift.",
+            build_data_architecture,
         ),
         ActionEntry::new(
             "job.hunt",

@@ -38,18 +38,19 @@ use crate::runner::duplication::{self, DetectOptions, GranularitySelection, Kind
 use crate::runner::duplication_config::{self, ConfigKeyKind, ConfigLoad, ExclusionRules};
 use crate::runner::exec::{Cancellation, Stop};
 use crate::runner::result::{
-    Check, CheckStatus, ComplexityReport, DependencyInventory, DependencyItem, DesignReport,
-    DocumentationReport, DuplicationCluster, DuplicationConfigKey, DuplicationConfigReport,
-    DuplicationCoverage, DuplicationDelivery, DuplicationDiscovery, DuplicationDiscoveryCandidates,
-    DuplicationDiscoveryClustering, DuplicationDiscoveryEnumeration,
-    DuplicationDiscoveryRepresentation, DuplicationDiscoveryVerification, DuplicationEngine,
-    DuplicationExclusion, DuplicationFileSeeds, DuplicationGate, DuplicationGateMetric,
-    DuplicationKindDetail, DuplicationKindSummary, DuplicationLocation, DuplicationOptionsReport,
-    DuplicationReport, DuplicationSampling, DuplicationScopeReport, DuplicationTruncationDetail,
+    Check, CheckStatus, ComplexityReport, DataArchitectureReport, DependencyInventory,
+    DependencyItem, DesignReport, DocumentationReport, DuplicationCluster, DuplicationConfigKey,
+    DuplicationConfigReport, DuplicationCoverage, DuplicationDelivery, DuplicationDiscovery,
+    DuplicationDiscoveryCandidates, DuplicationDiscoveryClustering,
+    DuplicationDiscoveryEnumeration, DuplicationDiscoveryRepresentation,
+    DuplicationDiscoveryVerification, DuplicationEngine, DuplicationExclusion,
+    DuplicationFileSeeds, DuplicationGate, DuplicationGateMetric, DuplicationKindDetail,
+    DuplicationKindSummary, DuplicationLocation, DuplicationOptionsReport, DuplicationReport,
+    DuplicationSampling, DuplicationScopeReport, DuplicationTruncationDetail,
     DuplicationTruncationReason, DuplicationUnitStats, DuplicationUnsupportedExtension,
-    FamilyReport, FamilyStatus, Finding, Findings, FunctionComplexity, MAX_COMPLEXITY_TOP,
-    MAX_DEPENDENCY_ITEMS, MAX_DUPLICATION_CLUSTERS, MAX_DUPLICATION_LOCATIONS, MAX_FINDING_ITEMS,
-    MAX_STRUCTURE_LANGUAGES, ReportArtifact, StructureSummary, TestsReport,
+    FamilyCheckStatus, FamilyReport, FamilyStatus, Finding, Findings, FunctionComplexity,
+    MAX_COMPLEXITY_TOP, MAX_DEPENDENCY_ITEMS, MAX_DUPLICATION_CLUSTERS, MAX_DUPLICATION_LOCATIONS,
+    MAX_FINDING_ITEMS, MAX_STRUCTURE_LANGUAGES, ReportArtifact, StructureSummary, TestsReport,
     duplication_artifact_complete,
 };
 use crate::runner::security::{self, ToolRun, Tools};
@@ -136,6 +137,7 @@ impl AnalyzeEcosystem {
             AnalyzeFamily::Documentation,
             AnalyzeFamily::Design,
             AnalyzeFamily::Tests,
+            AnalyzeFamily::DataArchitecture,
         ];
         const C_FAMILIES: &[AnalyzeFamily] = &[
             AnalyzeFamily::Structure,
@@ -145,6 +147,7 @@ impl AnalyzeEcosystem {
             AnalyzeFamily::Documentation,
             AnalyzeFamily::Design,
             AnalyzeFamily::Tests,
+            AnalyzeFamily::DataArchitecture,
         ];
         const JAVA_CSHARP_FAMILIES: &[AnalyzeFamily] = &[
             AnalyzeFamily::Structure,
@@ -156,6 +159,7 @@ impl AnalyzeEcosystem {
             AnalyzeFamily::Documentation,
             AnalyzeFamily::Design,
             AnalyzeFamily::Tests,
+            AnalyzeFamily::DataArchitecture,
         ];
         const HUNTS_ONLY: &[AnalyzeFamily] = &[AnalyzeFamily::Hunts];
         const DUPLICATION_ONLY: &[AnalyzeFamily] = &[AnalyzeFamily::Duplication];
@@ -373,6 +377,7 @@ struct FamilyRun {
     documentation: Option<DocumentationReport>,
     design: Option<DesignReport>,
     tests: Option<TestsReport>,
+    data_architecture: Option<DataArchitectureReport>,
     artifact: Option<ReportArtifact>,
     scope_applied: Option<bool>,
     scope_note: Option<String>,
@@ -391,6 +396,7 @@ impl FamilyRun {
             documentation: None,
             design: None,
             tests: None,
+            data_architecture: None,
             artifact: None,
             scope_applied: None,
             scope_note: None,
@@ -409,6 +415,7 @@ impl FamilyRun {
             documentation: None,
             design: None,
             tests: None,
+            data_architecture: None,
             artifact: None,
             scope_applied: None,
             scope_note: None,
@@ -576,6 +583,7 @@ pub async fn run(
                 | AnalyzeFamily::Documentation
                 | AnalyzeFamily::Design
                 | AnalyzeFamily::Tests
+                | AnalyzeFamily::DataArchitecture
         );
         let (scope_applied, scope_note) = if let Some(applied) = run.scope_applied {
             (Some(applied), run.scope_note)
@@ -616,6 +624,7 @@ pub async fn run(
             documentation: run.documentation,
             design: run.design,
             tests: run.tests,
+            data_architecture: run.data_architecture,
             scope_applied,
             scope_note,
             duration_ms,
@@ -641,6 +650,7 @@ fn check_name(family: AnalyzeFamily) -> &'static str {
         AnalyzeFamily::Documentation => "analysis:documentation",
         AnalyzeFamily::Design => "analysis:design",
         AnalyzeFamily::Tests => "analysis:tests",
+        AnalyzeFamily::DataArchitecture => "analysis:data_architecture",
     }
 }
 
@@ -674,6 +684,7 @@ async fn run_family(
         AnalyzeFamily::Documentation => run_documentation(dir, spec),
         AnalyzeFamily::Design => run_design(dir, spec),
         AnalyzeFamily::Tests => run_tests(dir, spec),
+        AnalyzeFamily::DataArchitecture => run_data_architecture(dir, spec, target_dir).await,
     })
 }
 
@@ -733,6 +744,7 @@ fn run_documentation(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         documentation: Some(report),
         design: None,
         tests: None,
+        data_architecture: None,
         artifact: None,
         scope_applied: if spec.scope.is_empty() {
             None
@@ -795,6 +807,7 @@ fn run_design(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         documentation: None,
         design: Some(report),
         tests: None,
+        data_architecture: None,
         artifact: None,
         scope_applied: if spec.scope.is_empty() {
             None
@@ -876,6 +889,91 @@ fn run_tests(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         documentation: None,
         design: None,
         tests: Some(report),
+        data_architecture: None,
+        artifact: None,
+        scope_applied: if spec.scope.is_empty() {
+            None
+        } else {
+            Some(true)
+        },
+        scope_note: None,
+    }
+}
+
+/// Run the `data_architecture` family over `dir`. Rules without an input, a missing immutability
+/// basis and a replay that did not run are reported as `FamilyStatus::Degraded`, never clean.
+async fn run_data_architecture(dir: &Path, spec: &AnalyzeSpec, target_dir: &Path) -> FamilyRun {
+    let scratch_root = target_dir.join("data-architecture");
+    let report = match crate::runner::data_architecture::analyze(
+        dir,
+        &spec.scope,
+        &spec.data_architecture,
+        spec.changed.as_ref(),
+        &scratch_root,
+    )
+    .await
+    {
+        Ok(report) => report,
+        Err(reason) => return FamilyRun::failed(format!("analyze scope: {reason}")),
+    };
+    let degraded_reason = if !report.coverage.complete {
+        Some(format!(
+            "data_architecture coverage incomplete: {} of {} eligible files were not analyzed",
+            report.coverage.partition.files_skipped.total(),
+            report.coverage.partition.files_eligible
+        ))
+    } else {
+        report
+            .checks
+            .iter()
+            .find(|check| check.status != FamilyCheckStatus::Computed)
+            .map(|check| {
+                check.reason.clone().unwrap_or_else(|| {
+                    format!(
+                        "data_architecture check {} is {}",
+                        check.name,
+                        check.status.as_str()
+                    )
+                })
+            })
+    };
+    let degraded = degraded_reason.is_some();
+    let items: Vec<Finding> = report
+        .findings
+        .iter()
+        .map(|finding| Finding {
+            id: finding.rule.clone(),
+            title: finding.message.clone(),
+            severity: Some(finding.severity.clone()),
+            path: Some(finding.path.clone()),
+            line: Some(finding.start_line),
+            package: None,
+            version: None,
+            latest_version: None,
+            fixed_version: None,
+        })
+        .collect();
+    let findings = Findings {
+        count: report.findings_total,
+        truncated: report.findings_truncated || report.findings_total > items.len(),
+        items,
+    };
+    FamilyRun {
+        status: if degraded {
+            FamilyStatus::Degraded
+        } else {
+            FamilyStatus::Ran
+        },
+        reason: degraded_reason,
+        findings: Some(findings),
+        structure: None,
+        complexity: None,
+        duplication: None,
+        dependencies: None,
+        documentation: None,
+        design: None,
+        tests: None,
+        data_architecture: Some(report),
         artifact: None,
         scope_applied: if spec.scope.is_empty() {
             None
@@ -1375,6 +1473,7 @@ fn run_structure(dir: &Path, scope: &AnalyzeScope) -> FamilyRun {
         documentation: None,
         design: None,
         tests: None,
+        data_architecture: None,
         artifact: None,
         scope_applied: if scope.is_empty() { None } else { Some(true) },
         scope_note: None,
@@ -1450,6 +1549,7 @@ fn run_complexity(dir: &Path, scope: &AnalyzeScope) -> FamilyRun {
         documentation: None,
         design: None,
         tests: None,
+        data_architecture: None,
         artifact: None,
         scope_applied: if scope.is_empty() { None } else { Some(true) },
         scope_note: None,
@@ -2355,6 +2455,7 @@ fn run_duplication(dir: &Path, spec: &AnalyzeSpec) -> FamilyRun {
         documentation: None,
         design: None,
         tests: None,
+        data_architecture: None,
         artifact,
         scope_applied: if scope_is_empty { None } else { Some(true) },
         scope_note: None,
@@ -2538,6 +2639,7 @@ fn run_dependency(dir: &Path, ecosystem: AnalyzeEcosystem) -> FamilyRun {
                 documentation: None,
                 design: None,
                 tests: None,
+                data_architecture: None,
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
@@ -3878,6 +3980,7 @@ async fn run_semgrep(
                 documentation: None,
                 design: None,
                 tests: None,
+                data_architecture: None,
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
@@ -3937,6 +4040,7 @@ fn finish_findings_run(
                 documentation: None,
                 design: None,
                 tests: None,
+                data_architecture: None,
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
@@ -3995,6 +4099,7 @@ fn finish_go_vet(outcome: ToolRun, dir: &Path) -> Result<FamilyRun, security::Ve
                 documentation: None,
                 design: None,
                 tests: None,
+                data_architecture: None,
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
@@ -4091,6 +4196,7 @@ async fn run_google_java_format(
                 documentation: None,
                 design: None,
                 tests: None,
+                data_architecture: None,
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
@@ -4182,6 +4288,7 @@ async fn run_dotnet_format(
                 documentation: None,
                 design: None,
                 tests: None,
+                data_architecture: None,
                 artifact: None,
                 scope_applied: None,
                 scope_note: None,
@@ -4660,6 +4767,7 @@ mod tests {
                 AnalyzeFamily::Documentation,
                 AnalyzeFamily::Design,
                 AnalyzeFamily::Tests,
+                AnalyzeFamily::DataArchitecture,
             ]
         );
         for ecosystem in [
@@ -4706,6 +4814,7 @@ mod tests {
             AnalyzeFamily::Documentation,
             AnalyzeFamily::Design,
             AnalyzeFamily::Tests,
+            AnalyzeFamily::DataArchitecture,
         ];
         assert_eq!(AnalyzeEcosystem::Java.applicable(), java_families);
         assert_eq!(AnalyzeEcosystem::CSharp.applicable(), java_families);

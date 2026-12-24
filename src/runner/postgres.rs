@@ -123,6 +123,66 @@ impl ThrowawayPostgres {
         )
     }
 
+    /// Run one `psql` invocation against this cluster with `ON_ERROR_STOP=1`, returning stdout.
+    ///
+    /// # Errors
+    ///
+    /// A message when `psql` cannot start, exceeds `timeout`, or exits non-zero.
+    pub async fn psql(&self, args: &[&str], timeout: Duration) -> Result<String, String> {
+        let output = tokio::time::timeout(
+            timeout,
+            Command::new(binary("psql"))
+                .arg("-h")
+                .arg("127.0.0.1")
+                .arg("-p")
+                .arg(self.port.to_string())
+                .args(["-U", "postgres", "-d", "postgres", "-X", "-A", "-t"])
+                .args(["-v", "ON_ERROR_STOP=1"])
+                .args(args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| format!("psql did not finish within {}s", timeout.as_secs()))?
+        .map_err(|err| format!("psql could not start: {err}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "psql failed ({}): {}",
+                output.status,
+                tail(&stderr, 800).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Replay one SQL migration file from disk against this cluster.
+    ///
+    /// # Errors
+    ///
+    /// A message when the path is not valid UTF-8 or `psql` fails.
+    pub async fn run_sql_file(&self, path: &Path, timeout: Duration) -> Result<(), String> {
+        let text = path
+            .to_str()
+            .ok_or_else(|| format!("migration path {:?} is not valid UTF-8", path.display()))?;
+        self.psql(&["-q", "-f", text], timeout).await.map(|_| ())
+    }
+
+    /// Run one SQL query and return its non-empty trimmed output lines.
+    ///
+    /// # Errors
+    ///
+    /// A message when `psql` fails.
+    pub async fn query_lines(&self, sql: &str, timeout: Duration) -> Result<Vec<String>, String> {
+        let output = self.psql(&["-c", sql], timeout).await?;
+        Ok(output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
     /// Stop the cluster, keeping the log so a caller can report why it died.
     pub fn stop(&self) {
         let _ = std::process::Command::new(binary("pg_ctl"))

@@ -724,6 +724,8 @@ pub enum AnalyzeFamily {
     Design,
     /// Coverage gate, patch coverage and test-quality rules (`coding.tests/1`).
     Tests,
+    /// Schema and migration rules, immutability and replay drift (`coding.data_architecture/1`).
+    DataArchitecture,
 }
 
 impl AnalyzeFamily {
@@ -740,6 +742,7 @@ impl AnalyzeFamily {
             Self::Documentation => "documentation",
             Self::Design => "design",
             Self::Tests => "tests",
+            Self::DataArchitecture => "data_architecture",
         }
     }
 }
@@ -772,6 +775,10 @@ pub const MAX_TESTS_COVERAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TESTS_FLAKY_TESTS: usize = 1_000;
 /// The longest accepted flaky test name, in bytes.
 pub const MAX_TESTS_FLAKY_NAME_BYTES: usize = 256;
+/// The most applied-migration manifest entries `data_architecture.applied` may carry.
+pub const MAX_DATA_ARCHITECTURE_APPLIED: usize = 10_000;
+/// The longest accepted applied-migration checksum, in bytes.
+pub const MAX_DATA_ARCHITECTURE_CHECKSUM_BYTES: usize = 128;
 /// The most changed line ranges `changed.changed_lines` may carry.
 pub const MAX_CHANGED_LINE_RANGES: usize = 5_000;
 /// The most distinct files `changed.changed_lines` may name.
@@ -1210,11 +1217,25 @@ impl DesignOptions {
     }
 }
 
-/// Request options for the `data_architecture` family. Closed struct; fields are added with
-/// that family.
+/// One applied-migration manifest entry: the migration path and the checksum that was applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppliedMigration {
+    /// Workspace-relative migration path.
+    pub path: String,
+    /// Applied content checksum (sha256 hex, optionally prefixed `sha256:`).
+    pub checksum: String,
+}
+
+/// Request options for the `data_architecture` family. Closed and bounded; valid only when the
+/// family is selected.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DataArchitectureOptions {}
+pub struct DataArchitectureOptions {
+    /// Caller-supplied applied migration manifest for the immutability check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied: Vec<AppliedMigration>,
+}
 
 impl DataArchitectureOptions {
     /// Whether every field is at its default (used to omit the object on the wire).
@@ -4226,6 +4247,54 @@ impl JobInput {
                 ));
             }
         }
+        let data_architecture = &analyze.data_architecture;
+        let uses_data_architecture = analyze.families.is_empty()
+            || analyze.families.contains(&AnalyzeFamily::DataArchitecture);
+        if !uses_data_architecture && !data_architecture.is_default() {
+            return Err(InputError::new(
+                "input.analyze.data_architecture is only valid when input.analyze.families is \
+                 empty or includes data_architecture",
+            ));
+        }
+        if data_architecture.applied.len() > MAX_DATA_ARCHITECTURE_APPLIED {
+            return Err(InputError::new(format!(
+                "input.analyze.data_architecture.applied carries {} entries, over the \
+                 {MAX_DATA_ARCHITECTURE_APPLIED}-entry cap",
+                data_architecture.applied.len()
+            )));
+        }
+        let mut seen_applied = std::collections::HashSet::new();
+        for entry in &data_architecture.applied {
+            crate::workspace::validate_path(&entry.path).map_err(|error| {
+                InputError::new(format!(
+                    "input.analyze.data_architecture.applied.path: {error}"
+                ))
+            })?;
+            if !seen_applied.insert(entry.path.as_str()) {
+                return Err(InputError::new(format!(
+                    "input.analyze.data_architecture.applied repeats {:?}",
+                    entry.path
+                )));
+            }
+            let checksum = entry.checksum.trim();
+            if checksum.is_empty() {
+                return Err(InputError::new(
+                    "input.analyze.data_architecture.applied.checksum must not be empty",
+                ));
+            }
+            if checksum.len() > MAX_DATA_ARCHITECTURE_CHECKSUM_BYTES {
+                return Err(InputError::new(format!(
+                    "input.analyze.data_architecture.applied.checksum is over \
+                     {MAX_DATA_ARCHITECTURE_CHECKSUM_BYTES} bytes"
+                )));
+            }
+            if checksum.chars().any(char::is_control) {
+                return Err(InputError::new(
+                    "input.analyze.data_architecture.applied.checksum must not contain control \
+                     characters",
+                ));
+            }
+        }
         if let Some(changed) = &analyze.changed {
             if changed.is_empty() {
                 return Err(InputError::new(
@@ -4421,7 +4490,6 @@ const MAX_IMAGE_REF_BYTES: usize = 512;
 /// The first byte must be alphanumeric, so the reference can never start with `-` and be read as
 /// a flag; the rest is the image grammar (`registry:port/org/name:tag@sha256:…`). This is a bound
 /// on the shape only: whether the image exists is the scan's answer, not the API's.
-/// Bounded relative glob list for one analyze scope field.
 /// Validate one caller-supplied coverage input block (`tests.coverage` or
 /// `tests.base_coverage`).
 fn validate_coverage_input(field: &str, input: &CoverageInput) -> Result<(), InputError> {
@@ -4476,6 +4544,7 @@ fn validate_coverage_input(field: &str, input: &CoverageInput) -> Result<(), Inp
     Ok(())
 }
 
+/// Bounded relative glob list for one analyze scope field.
 fn validate_analyze_globs(field: &str, globs: &[String]) -> Result<(), InputError> {
     if globs.len() > MAX_ANALYZE_SCOPE_GLOBS {
         return Err(InputError::new(format!(

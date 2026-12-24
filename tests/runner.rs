@@ -4297,13 +4297,14 @@ async fn analyze_families_select_and_default() {
             "hunts",
             "documentation",
             "design",
-            "tests"
+            "tests",
+            "data_architecture"
         ],
         "default is every applicable family for the detected ecosystem"
     );
     for family in &report.families {
-        if family.family == "tests" {
-            // No caller-supplied coverage input: the gate is indeterminate and never clean.
+        if family.family == "tests" || family.family == "data_architecture" {
+            // No caller inputs: the gate/drift checks abstain and the family is never clean.
             assert_eq!(family.status, FamilyStatus::Degraded, "{family:?}");
         } else {
             assert_eq!(family.status, FamilyStatus::Ran, "{family:?}");
@@ -4957,7 +4958,8 @@ async fn analyze_family_statuses_ran_failed_unsupported() {
             "hunts",
             "documentation",
             "design",
-            "tests"
+            "tests",
+            "data_architecture"
         ],
         "{names:?}"
     );

@@ -237,7 +237,7 @@ fn metric(covered: u64, total: u64) -> Option<CoverageMetric> {
     Some(CoverageMetric::new(covered, total))
 }
 
-fn check<'a>(result: &'a RunnerResult, name: &str) -> &'a coding::runner::result::Check {
+fn result_check<'a>(result: &'a RunnerResult, name: &str) -> &'a coding::runner::result::Check {
     result
         .checks
         .iter()
@@ -275,12 +275,12 @@ async fn tests_coverage_gate_is_tri_state_and_enforced_only_when_set() {
     assert_eq!(gate.verdict, "fail", "{gate:?}");
     assert!(!gate.enforced);
     assert_eq!(
-        check(&advisory, "analysis:tests").status,
+        result_check(&advisory, "analysis:tests").status,
         CheckStatus::Passed,
         "an advisory gate verdict never fails the check"
     );
     assert!(
-        check(&advisory, "analysis:tests")
+        result_check(&advisory, "analysis:tests")
             .reason
             .as_deref()
             .is_some_and(|reason| reason.contains("advisory"))
@@ -296,7 +296,7 @@ async fn tests_coverage_gate_is_tri_state_and_enforced_only_when_set() {
     assert_eq!(enforced_gate.verdict, "fail", "{enforced_gate:?}");
     assert!(enforced_gate.enforced);
     assert_eq!(
-        check(&enforced, "analysis:tests").status,
+        result_check(&enforced, "analysis:tests").status,
         CheckStatus::Failed,
         "an enforced failing gate fails the check"
     );
@@ -336,7 +336,10 @@ async fn tests_family_without_coverage_input_is_indeterminate() {
         family_check(report, "coverage_gate").status,
         FamilyCheckStatus::NotComputed
     );
-    assert_ne!(check(&result, "analysis:tests").status, CheckStatus::Passed);
+    assert_ne!(
+        result_check(&result, "analysis:tests").status,
+        CheckStatus::Passed
+    );
     assert_eq!(result.status, Status::Failed, "{result:?}");
 }
 
@@ -398,7 +401,7 @@ async fn tests_patch_coverage_indeterminate_on_truncated_or_lineless_map() {
         FamilyStatus::Degraded
     );
     assert_ne!(
-        check(&summary, "analysis:tests").status,
+        result_check(&summary, "analysis:tests").status,
         CheckStatus::Passed
     );
 
@@ -432,7 +435,7 @@ async fn tests_patch_coverage_indeterminate_on_truncated_or_lineless_map() {
         FamilyStatus::Degraded
     );
     assert_ne!(
-        check(&truncated, "analysis:tests").status,
+        result_check(&truncated, "analysis:tests").status,
         CheckStatus::Passed
     );
 }

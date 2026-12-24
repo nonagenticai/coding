@@ -31,6 +31,7 @@ const ANALYZE_FAMILIES: &[&str] = &[
     "documentation",
     "design",
     "tests",
+    "data_architecture",
 ];
 const GITHUB_OPERATIONS: &[&str] = &[
     "pr_state",
