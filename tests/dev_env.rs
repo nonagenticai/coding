@@ -2751,3 +2751,207 @@ async fn dev_service_non_loopback_refused() {
 }
 
 // @verify=CC-U11-07
+#[tokio::test]
+async fn dev_docker_build_without_credentials() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let root = u11_local_root("u11-docker");
+    let docker_script = r#"#!/bin/bash
+printf '%s\n' "$(env)" >> "$DOCKER_LOG"
+if [ "$1" = "build" ]; then
+  mkdir -p "$DOCKER_IMAGES"
+  printf 'image:%s\n' "$*" >> "$DOCKER_IMAGES/built.txt"
+  printf 'Successfully built local/test\n'
+  exit 0
+fi
+if [ "$1" = "image" ]; then
+  printf 'REPOSITORY TAG IMAGE ID CREATED SIZE\n'
+  printf 'local/test latest abc123 1 second ago 1MB\n'
+  exit 0
+fi
+exit 0
+"#;
+    u11_write_tool(&root, "docker", docker_script);
+    let env_log = root.join("tmp/docker-env.log");
+    let images = root.join("tmp/docker-images");
+    let path_env = u11_path_env(&root);
+    let env_log_text = env_log.to_string_lossy().into_owned();
+    let images_text = images.to_string_lossy().into_owned();
+    let (mock, url) = dev_kube::MockKube::spawn_local(
+        &root,
+        &[
+            ("PATH", path_env.as_str()),
+            ("DOCKER_LOG", env_log_text.as_str()),
+            ("DOCKER_IMAGES", images_text.as_str()),
+        ],
+    )
+    .await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let workspace_id = u11_workspace(
+        &db.pool,
+        &[
+            ("Dockerfile", "FROM scratch\nCOPY hello.txt /hello\n"),
+            ("hello.txt", "hi\n"),
+        ],
+        json!({}),
+    )
+    .await;
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+
+    let manifest = &mock.manifests()[0];
+    assert_no_credentials_in_manifest(manifest);
+    let env = manifest["spec"]["containers"][0]["env"]
+        .as_array()
+        .expect("container env");
+    let env_map: std::collections::BTreeMap<&str, &str> = env
+        .iter()
+        .filter_map(|entry| {
+            Some((
+                entry["name"].as_str()?,
+                entry["value"].as_str().unwrap_or_default(),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        env_map.get("DOCKER_HOST"),
+        Some(&"unix:///tmp/run/docker.sock")
+    );
+    assert_eq!(env_map.get("DOCKER_CONFIG"), Some(&"/tmp/.docker"));
+    assert_eq!(env_map.get("CODING_ROOTLESS_DOCKER"), Some(&"1"));
+    assert!(root.join("workspace/Dockerfile").is_file());
+    assert!(root.join("workspace/hello.txt").is_file());
+
+    let built = post_json(
+        &state,
+        "/api/dev-envs/exec",
+        json!({"id": id, "command": "docker build -t local/test ."}),
+    )
+    .await;
+    assert_eq!(built.status(), StatusCode::OK);
+    let built_body = body_json(built).await;
+    assert_eq!(built_body["exit_code"], 0, "{built_body}");
+    assert_eq!(built_body["success"], true);
+    assert!(
+        built_body["stdout"]
+            .as_str()
+            .expect("build stdout")
+            .contains("Successfully built local/test")
+    );
+    let recorded = std::fs::read_to_string(&env_log).expect("docker env log");
+    for forbidden in [
+        "DOCKER_AUTH_CONFIG",
+        "REGISTRY_PASSWORD",
+        "REGISTRY_USERNAME",
+        "REGISTRY_AUTH",
+        "GITHUB_TOKEN",
+        "ghp_",
+        "ghs_",
+        "Rg7vNx2",
+    ] {
+        assert!(!recorded.contains(forbidden), "{forbidden} in docker env");
+    }
+
+    let listed = post_json(
+        &state,
+        "/api/dev-envs/exec",
+        json!({"id": id, "command": "docker image ls"}),
+    )
+    .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed_body = body_json(listed).await;
+    assert_eq!(listed_body["exit_code"], 0);
+    assert!(
+        listed_body["stdout"]
+            .as_str()
+            .expect("image ls stdout")
+            .contains("local/test"),
+        "{listed_body}"
+    );
+    assert!(images.join("built.txt").is_file());
+
+    db.finish().await;
+}
+
+// @verify=CC-U11-08
+#[tokio::test]
+async fn dev_exec_and_service_limits_are_typed() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let root = u11_local_root("u11-limits");
+    let path_env = u11_path_env(&root);
+    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", path_env.as_str())]).await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let workspace_id = u11_workspace(&db.pool, &[("README.md", "# demo\n")], json!({})).await;
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    mock.clear_logs();
+
+    let mut env = serde_json::Map::new();
+    for index in 0..33 {
+        env.insert(format!("VAR_{index}"), json!("value"));
+    }
+    let cases = [
+        (
+            "/api/dev-envs/exec",
+            json!({"id": id, "command": "echo hi", "timeout_seconds": 90_000}),
+            "dev_exec_timeout_invalid",
+            "timeout_seconds",
+        ),
+        (
+            "/api/dev-envs/exec",
+            json!({"id": id, "command": "echo hi", "cwd": "../outside"}),
+            "dev_exec_cwd_invalid",
+            "cwd",
+        ),
+        (
+            "/api/dev-envs/services/probe",
+            json!({"id": id, "port": 8000}),
+            "dev_service_port_forbidden",
+            "port",
+        ),
+        (
+            "/api/dev-envs/exec",
+            json!({"id": id, "command": "echo hi", "env": env}),
+            "dev_exec_env_too_many",
+            "env",
+        ),
+    ];
+    for (path, body, code, field) in cases {
+        let response = post_json(&state, path, body).await;
+        let status = response.status();
+        assert!(
+            status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY,
+            "{path} status {status}"
+        );
+        let parsed = body_json(response).await;
+        assert_eq!(error_code(&parsed), code, "{path}: {parsed}");
+        assert_eq!(error_field(&parsed), field, "{path}: {parsed}");
+    }
+
+    let secret = post_json(
+        &state,
+        "/api/dev-envs/exec",
+        json!({
+            "id": id,
+            "command": "echo hi",
+            "env": {"DATABASE_PASSWORD": "hunter2"}
+        }),
+    )
+    .await;
+    assert_eq!(secret.status(), StatusCode::BAD_REQUEST);
+    let secret_body = body_json(secret).await;
+    assert_eq!(error_code(&secret_body), "dev_exec_env_invalid");
+    assert_eq!(error_field(&secret_body), "env.DATABASE_PASSWORD");
+    assert!(!secret_body.to_string().contains("hunter2"));
+
+    assert_eq!(
+        mock.exec_commands().len(),
+        0,
+        "no process was started for a refused request"
+    );
+
+    db.finish().await;
+}
