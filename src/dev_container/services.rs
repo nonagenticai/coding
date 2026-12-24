@@ -816,9 +816,9 @@ pub async fn stop_service(
     {
         apply_service_meta(&mut service, &status);
     }
-    if !is_terminal(&service.state) {
-        "stopped".clone_into(&mut service.state);
-        service.cancelled = true;
+    "stopped".clone_into(&mut service.state);
+    service.cancelled = true;
+    if service.ended_at.is_none() {
         service.ended_at = Some(format_utc_timestamp(runtime::unix_now()));
     }
     let updated = store::upsert_service(&state.pool, tenant, &running.row.id, &service).await?;

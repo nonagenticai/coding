@@ -337,6 +337,7 @@ out="$1"; outcap="$2"; err="$3"; errcap="$4"
 ( tail -c "$((outcap + 1))" "$out" ) &
 ( tail -c "$((errcap + 1))" "$err" >&2 ) &
 wait
+rm -rf "$(dirname "$out")"
 "#;
 
 /// Fixed bash script that prints the last `cap + 1` bytes of a log on stdout and its total byte

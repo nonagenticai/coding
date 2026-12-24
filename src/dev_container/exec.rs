@@ -712,9 +712,9 @@ pub async fn stop_command(
         ));
     }
     let _ = refresh_command(&running.kube, &running.pod_name, &mut command).await;
-    if !matches!(command.state.as_str(), "exited" | "stopped" | "failed") {
-        "stopped".clone_into(&mut command.state);
-        command.cancelled = true;
+    "stopped".clone_into(&mut command.state);
+    command.cancelled = true;
+    if command.ended_at.is_none() {
         command.ended_at = Some(format_utc_timestamp(runtime::unix_now()));
     }
     let updated = store::upsert_command(&state.pool, tenant, &running.row.id, &command).await?;
