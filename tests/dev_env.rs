@@ -1995,3 +1995,964 @@ async fn gh_script_not_runnable_facts_via_gateway() {
 
     db.finish().await;
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// U11 — dev-container commands, services and logs (local mock Kubernetes exec + real Postgres)
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn u11_local_root(tag: &str) -> std::path::PathBuf {
+    let dir = unique_temp_dir(tag);
+    std::fs::create_dir_all(dir.join("workspace")).expect("workspace dir");
+    std::fs::create_dir_all(dir.join("tmp").join("coding-dev").join("runs")).expect("runtime dir");
+    std::fs::create_dir_all(dir.join("bin")).expect("bin dir");
+    dir
+}
+
+fn u11_path_env(root: &std::path::Path) -> String {
+    let base = std::env::var("PATH").unwrap_or_default();
+    let bin = root.join("bin");
+    let bin = bin.display();
+    format!("{bin}:{base}")
+}
+
+fn u11_write_tool(root: &std::path::Path, name: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = root.join("bin").join(name);
+    std::fs::write(&path, script).expect("write tool");
+    let mut permissions = std::fs::metadata(&path)
+        .expect("tool metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&path, permissions).expect("chmod tool");
+}
+
+async fn u11_workspace(pool: &PgPool, files: &[(&str, &str)], extra_manifest: Value) -> String {
+    let mut manifest = json!({"image": IMAGE_A});
+    if let Value::Object(extra) = extra_manifest
+        && let Value::Object(target) = &mut manifest
+    {
+        for (key, value) in extra {
+            target.insert(key, value);
+        }
+    }
+    let manifest_text = manifest.to_string();
+    let mut all: Vec<(&str, &str)> = vec![(MANIFEST_PATH, manifest_text.as_str())];
+    all.extend_from_slice(files);
+    let (workspace_id, _revision) = create_workspace(pool, &all).await;
+    workspace_id
+}
+
+async fn u11_wait_for<F>(mut check: F, timeout: std::time::Duration) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if check() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+fn u11_pid_alive(pid: i32) -> bool {
+    let script = format!("kill -0 {pid} 2>/dev/null");
+    Command::new("/bin/bash")
+        .args(["-c", script.as_str()])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn u11_group_alive(pgid: i32) -> bool {
+    let script = format!("kill -0 -- -{pgid} 2>/dev/null");
+    Command::new("/bin/bash")
+        .args(["-c", script.as_str()])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+async fn u11_tcp_open(port: u16) -> bool {
+    matches!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port)).await,
+        Ok(_)
+    )
+}
+
+async fn u11_wait_port(port: u16, open: bool, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let connected = u11_tcp_open(port).await;
+        if connected == open {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+async fn u11_http_get(port: u16, path: &str) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
+        return String::new();
+    };
+    let request = format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    let _ = stream.write_all(request.as_bytes()).await;
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response).await;
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+struct U11RunCleanup {
+    run_dirs: Vec<std::path::PathBuf>,
+}
+
+impl U11RunCleanup {
+    fn new(run_dirs: Vec<std::path::PathBuf>) -> Self {
+        Self { run_dirs }
+    }
+}
+
+impl Drop for U11RunCleanup {
+    fn drop(&mut self) {
+        for dir in &self.run_dirs {
+            let Ok(text) = std::fs::read_to_string(dir.join("pid")) else {
+                continue;
+            };
+            let Ok(pid) = text.trim().parse::<i32>() else {
+                continue;
+            };
+            let script =
+                format!("kill -KILL -- -{pid} 2>/dev/null; kill -KILL {pid} 2>/dev/null; true");
+            let _ = Command::new("/bin/bash").args(["-c", &script]).status();
+        }
+    }
+}
+
+// @verify=CC-U11-01
+#[tokio::test]
+async fn dev_exec_shell_returns_exit_code_and_bounded_output() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let root = u11_local_root("u11-exec");
+    let path_env = u11_path_env(&root);
+    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let script = r#"python3 -c 'import sys; sys.stdout.write("x"*40960 + "TAIL\n")'
+echo 'stderr-marker' >&2
+exit 3
+"#;
+    let workspace_id = u11_workspace(&db.pool, &[("scripts/check.sh", script)], json!({})).await;
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    let pod_name = opened["pod_name"].as_str().expect("pod name").to_owned();
+
+    let response = post_json(
+        &state,
+        "/api/dev-envs/exec",
+        json!({"id": id, "command": "bash scripts/check.sh", "timeout_seconds": 30}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["contract"], "coding.dev_exec/1");
+    assert_eq!(body["exit_code"], 3);
+    assert_eq!(body["success"], false);
+    assert_eq!(body["mode"], "shell");
+    assert_eq!(body["command"], "bash scripts/check.sh");
+    assert_eq!(body["cwd"], ".");
+    assert_eq!(body["timeout_seconds"], 30);
+    assert_eq!(body["timed_out"], false);
+    assert_eq!(body["cancelled"], false);
+    assert!(body["signal"].is_null());
+    assert!(body["duration_ms"].is_u64());
+    assert_eq!(body["stdout_truncated"], true);
+    let stdout = body["stdout"].as_str().expect("stdout");
+    assert_eq!(stdout.len(), 32 * 1024);
+    assert!(
+        stdout.ends_with("TAIL\n"),
+        "tail keeps the end of the output"
+    );
+    assert_eq!(body["stderr_truncated"], false);
+    assert!(
+        body["stderr"]
+            .as_str()
+            .expect("stderr")
+            .contains("stderr-marker")
+    );
+    assert!(mock.pod_exists(&pod_name), "container stays running");
+
+    // Direct argv mode with cwd inside the workspace and a bounded env addition.
+    let second = post_json(
+        &state,
+        "/api/dev-envs/exec",
+        json!({
+            "id": id,
+            "argv": ["bash", "-lc", "pwd; printf 'GREETING=%s\\n' \"$GREETING\""],
+            "cwd": "scripts",
+            "env": {"GREETING": "hello"}
+        }),
+    )
+    .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_body = body_json(second).await;
+    assert_eq!(second_body["exit_code"], 0);
+    assert_eq!(second_body["success"], true);
+    assert_eq!(second_body["mode"], "argv");
+    assert_eq!(second_body["cwd"], "scripts");
+    assert_eq!(second_body["env_keys"], json!(["GREETING"]));
+    let second_stdout = second_body["stdout"].as_str().expect("argv stdout");
+    assert!(
+        second_stdout.contains("workspace/scripts"),
+        "{second_stdout}"
+    );
+    assert!(second_stdout.contains("GREETING=hello"), "{second_stdout}");
+    assert_eq!(second_body["stdout_truncated"], false);
+    assert_eq!(second_body["stderr_truncated"], false);
+    assert!(mock.pod_exists(&pod_name));
+
+    db.finish().await;
+}
+
+// @verify=CC-U11-02
+#[tokio::test]
+async fn dev_exec_cancel_kills_process_group_only() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let root = u11_local_root("u11-cancel");
+    let path_env = u11_path_env(&root);
+    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let workspace_id = u11_workspace(&db.pool, &[("README.md", "# demo\n")], json!({})).await;
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    let pod_name = opened["pod_name"].as_str().expect("pod name").to_owned();
+    let run_dir = root.join("tmp/coding-dev/runs/exec-cancel-me");
+    let _cleanup = U11RunCleanup::new(vec![run_dir.clone()]);
+
+    let state_clone = state.clone();
+    let id_clone = id.clone();
+    let exec_task = tokio::spawn(async move {
+        post_json(
+            &state_clone,
+            "/api/dev-envs/exec",
+            json!({
+                "id": id_clone,
+                "command": "sleep 300 & echo $! > /tmp/coding-dev/runs/exec-cancel-me/child.pid; wait",
+                "exec_id": "cancel-me",
+                "timeout_seconds": 120
+            }),
+        )
+        .await
+    });
+    let child_pid_path = run_dir.join("child.pid");
+    let appeared = u11_wait_for(
+        || std::fs::read_to_string(&child_pid_path).is_ok_and(|text| !text.trim().is_empty()),
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    assert!(appeared, "child pid file appeared");
+    let child_pid: i32 = std::fs::read_to_string(&child_pid_path)
+        .expect("child pid")
+        .trim()
+        .parse()
+        .expect("parse child pid");
+    let group_pid: i32 = std::fs::read_to_string(run_dir.join("pid"))
+        .expect("group pid")
+        .trim()
+        .parse()
+        .expect("parse group pid");
+
+    let cancel = post_json(
+        &state,
+        "/api/dev-envs/exec/cancel",
+        json!({"id": id, "exec_id": "cancel-me"}),
+    )
+    .await;
+    assert_eq!(cancel.status(), StatusCode::OK);
+    let cancel_body = body_json(cancel).await;
+    assert_eq!(cancel_body["exec_id"], "cancel-me");
+    assert_eq!(cancel_body["cancelled"], true);
+    assert_eq!(cancel_body["process_group_gone"], true);
+
+    let response = exec_task.await.expect("exec task");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["contract"], "coding.dev_exec/1");
+    assert_eq!(body["cancelled"], true);
+    assert_eq!(body["timed_out"], false);
+    assert_eq!(body["success"], false);
+    assert!(body["exit_code"].is_null());
+    let signal = body["signal"].as_str().expect("signal");
+    assert!(signal == "SIGTERM" || signal == "SIGKILL", "{signal}");
+    assert!(body["duration_ms"].is_u64());
+    assert!(!u11_pid_alive(child_pid), "child process is gone");
+    assert!(!u11_group_alive(group_pid), "process group is gone");
+
+    // A following exec in the same container succeeds; the Pod was never recreated.
+    let after = post_json(
+        &state,
+        "/api/dev-envs/exec",
+        json!({"id": id, "command": "echo still-alive"}),
+    )
+    .await;
+    assert_eq!(after.status(), StatusCode::OK);
+    let after_body = body_json(after).await;
+    assert_eq!(after_body["exit_code"], 0);
+    assert!(
+        after_body["stdout"]
+            .as_str()
+            .expect("after stdout")
+            .contains("still-alive")
+    );
+    assert!(mock.pod_exists(&pod_name));
+    assert_eq!(mock.manifests().len(), 1, "container was not recreated");
+
+    db.finish().await;
+}
+
+// @verify=CC-U11-03
+#[tokio::test]
+async fn dev_background_command_start_log_and_stop() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let root = u11_local_root("u11-background");
+    let path_env = u11_path_env(&root);
+    let (_mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let workspace_id = u11_workspace(&db.pool, &[("README.md", "# demo\n")], json!({})).await;
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    let run_dir = root.join("tmp/coding-dev/runs/command-cmd-1");
+    let _cleanup = U11RunCleanup::new(vec![run_dir.clone()]);
+
+    let started = post_json(
+        &state,
+        "/api/dev-envs/commands",
+        json!({"id": id, "command": "python3 -m http.server 9123"}),
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+    let started_body = body_json(started).await;
+    assert_eq!(started_body["id"], id.as_str());
+    assert_eq!(started_body["command"]["id"], "cmd-1");
+    assert_eq!(started_body["command"]["state"], "running");
+    assert_eq!(started_body["command"]["mode"], "shell");
+    assert_eq!(started_body["command"]["cwd"], ".");
+    assert!(started_body["command"]["pid"].is_i64());
+    assert!(
+        u11_wait_port(9123, true, std::time::Duration::from_secs(5)).await,
+        "background server listens on 9123"
+    );
+
+    let response = u11_http_get(9123, "/").await;
+    assert!(response.contains("200"), "{response}");
+    let log_path = run_dir.join("output.log");
+    let logged = u11_wait_for(
+        || std::fs::read_to_string(&log_path).is_ok_and(|text| text.contains("GET / HTTP")),
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        logged,
+        "http.server wrote its request line to the combined log"
+    );
+
+    let listed = post_json(&state, "/api/dev-envs/commands/list", json!({"id": id})).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed_body = body_json(listed).await;
+    let commands = listed_body["commands"].as_array().expect("commands");
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0]["id"], "cmd-1");
+    assert_eq!(commands[0]["state"], "running");
+
+    let log = post_json(
+        &state,
+        "/api/dev-envs/commands/log",
+        json!({"id": id, "command_id": "cmd-1"}),
+    )
+    .await;
+    assert_eq!(log.status(), StatusCode::OK);
+    let log_body = body_json(log).await;
+    assert_eq!(log_body["command_id"], "cmd-1");
+    assert_eq!(log_body["state"], "running");
+    assert_eq!(log_body["truncated"], false);
+    assert!(
+        log_body["log"]
+            .as_str()
+            .expect("log text")
+            .contains("GET / HTTP")
+    );
+    assert!(log_body["size_bytes"].as_u64().expect("size") > 0);
+
+    let bounded = post_json(
+        &state,
+        "/api/dev-envs/commands/log",
+        json!({"id": id, "command_id": "cmd-1", "tail_bytes": 16}),
+    )
+    .await;
+    assert_eq!(bounded.status(), StatusCode::OK);
+    let bounded_body = body_json(bounded).await;
+    assert_eq!(bounded_body["truncated"], true);
+    assert_eq!(
+        bounded_body["log"].as_str().expect("tail").len(),
+        16,
+        "tail is bounded to the requested size"
+    );
+
+    let stopped = post_json(
+        &state,
+        "/api/dev-envs/commands/stop",
+        json!({"id": id, "command_id": "cmd-1"}),
+    )
+    .await;
+    assert_eq!(stopped.status(), StatusCode::OK);
+    let stopped_body = body_json(stopped).await;
+    assert_eq!(stopped_body["stopped"], true);
+    assert_eq!(stopped_body["process_group_gone"], true);
+    assert_eq!(stopped_body["command"]["state"], "stopped");
+    let pid: i32 = std::fs::read_to_string(run_dir.join("pid"))
+        .expect("group pid")
+        .trim()
+        .parse()
+        .expect("parse group pid");
+    assert!(!u11_group_alive(pid), "background process group ended");
+    assert!(
+        u11_wait_port(9123, false, std::time::Duration::from_secs(3)).await,
+        "port 9123 is free after stop"
+    );
+
+    let after = post_json(
+        &state,
+        "/api/dev-envs/commands/log",
+        json!({"id": id, "command_id": "cmd-1"}),
+    )
+    .await;
+    assert_eq!(after.status(), StatusCode::OK);
+    let after_body = body_json(after).await;
+    assert_eq!(after_body["state"], "stopped");
+    assert!(
+        after_body["log"]
+            .as_str()
+            .expect("log after exit")
+            .contains("GET / HTTP"),
+        "logs remain readable after exit"
+    );
+    db.finish().await;
+}
+
+// @verify=CC-U11-04
+#[tokio::test]
+async fn dev_services_postgres_and_redis_export_dsns() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let root = u11_local_root("u11-builtins");
+    u11_write_tool(
+        &root,
+        "psql",
+        "#!/bin/bash\ncase \"$1\" in\n  --version) printf 'psql (PostgreSQL) 19.0\\n' ;;\n  *) printf 'psql %s\\n' \"$*\" ;;\nesac\n",
+    );
+    let path_env = u11_path_env(&root);
+    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let workspace_id = u11_workspace(&db.pool, &[("README.md", "# demo\n")], json!({})).await;
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+
+    let command = r#"printf 'db=%s\ntdb=%s\nredis=%s\ntredis=%s\n' "$DATABASE_URL" "$TEST_DATABASE_URL" "$REDIS_URL" "$TEST_REDIS_URL"; psql "$DATABASE_URL" --version"#;
+    let response = post_json(
+        &state,
+        "/api/dev-envs/exec",
+        json!({
+            "id": id,
+            "command": command,
+            "services": {"postgres": true, "redis": true}
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["exit_code"], 0);
+    assert_eq!(body["success"], true);
+    assert_eq!(body["services"], json!(["postgres", "redis"]));
+    assert_eq!(
+        body["env_keys"],
+        json!([
+            "DATABASE_URL",
+            "TEST_DATABASE_URL",
+            "REDIS_URL",
+            "TEST_REDIS_URL"
+        ])
+    );
+    let stdout = body["stdout"].as_str().expect("stdout");
+    assert!(stdout.contains("PostgreSQL 19"), "{stdout}");
+    assert!(
+        stdout.contains("db=postgres://postgres:postgres@127.0.0.1:5432/postgres"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("tdb=postgres://postgres:postgres@127.0.0.1:5432/postgres"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("redis=redis://127.0.0.1:6379/"), "{stdout}");
+    assert!(
+        stdout.contains("tredis=redis://127.0.0.1:6379/"),
+        "{stdout}"
+    );
+    let exec_commands = mock.exec_commands();
+    assert!(
+        exec_commands.iter().any(|argv| argv.iter().any(|arg| {
+            arg.contains("coding-dev-builtin:postgres")
+                && arg.contains("/usr/lib/postgresql/19/bin")
+        })),
+        "the PostgreSQL 19 throwaway start script was sent"
+    );
+    assert!(
+        exec_commands.iter().any(|argv| argv
+            .iter()
+            .any(|arg| arg.contains("coding-dev-builtin:redis"))),
+        "the Redis start script was sent"
+    );
+
+    // Another command that does not request the built-ins sees neither DSN.
+    let second = post_json(
+        &state,
+        "/api/dev-envs/exec",
+        json!({
+            "id": id,
+            "command": "printf 'db=%s redis=%s\\n' \"$DATABASE_URL\" \"$REDIS_URL\""
+        }),
+    )
+    .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_body = body_json(second).await;
+    assert_eq!(second_body["exit_code"], 0);
+    let second_stdout = second_body["stdout"].as_str().expect("second stdout");
+    assert!(second_stdout.contains("db= redis="), "{second_stdout}");
+    assert!(!second_stdout.contains("postgres://"), "{second_stdout}");
+    assert!(!second_stdout.contains("redis://"), "{second_stdout}");
+
+    // Dev-env status and the service list never expose the DSN values.
+    let status = post_json(&state, "/api/dev-envs/status", json!({"id": id})).await;
+    assert_eq!(status.status(), StatusCode::OK);
+    let status_text = body_json(status).await.to_string();
+    for forbidden in ["postgres://", "redis://", "postgres:postgres"] {
+        assert!(
+            !status_text.contains(forbidden),
+            "{forbidden} in {status_text}"
+        );
+    }
+    let listed = post_json(&state, "/api/dev-envs/services/list", json!({"id": id})).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed_body = body_json(listed).await;
+    let services = listed_body["services"].as_array().expect("services");
+    assert_eq!(services.len(), 2);
+    assert!(services.iter().any(|service| service["name"] == "postgres"
+        && service["kind"] == "postgres"
+        && service["state"] == "running"
+        && service["port"] == 5432));
+    assert!(services.iter().any(|service| service["name"] == "redis"
+        && service["kind"] == "redis"
+        && service["state"] == "running"
+        && service["port"] == 6379));
+    let listed_text = listed_body.to_string();
+    for forbidden in ["postgres://", "redis://", "postgres:postgres"] {
+        assert!(
+            !listed_text.contains(forbidden),
+            "{forbidden} in {listed_text}"
+        );
+    }
+
+    db.finish().await;
+}
+
+// @verify=CC-U11-05
+#[tokio::test]
+async fn dev_service_custom_start_probe_stop() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let root = u11_local_root("u11-service");
+    let path_env = u11_path_env(&root);
+    let (_mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let manifest = json!({
+        "services": [{
+            "name": "web",
+            "argv": ["python3", "-m", "http.server", "9124", "--bind", "127.0.0.1"],
+            "port": 9124,
+            "ready_path": "/",
+            "max_lifetime": 120
+        }]
+    });
+    let workspace_id =
+        u11_workspace(&db.pool, &[("index.html", "service-body-ok\n")], manifest).await;
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    let run_dir = root.join("tmp/coding-dev/runs/service-web");
+    let _cleanup = U11RunCleanup::new(vec![run_dir.clone()]);
+
+    let started = post_json(&state, "/api/dev-envs/services", json!({"id": id})).await;
+    assert_eq!(started.status(), StatusCode::OK);
+    let started_body = body_json(started).await;
+    assert_eq!(started_body["result"], "ready");
+    assert_eq!(started_body["ready"], true);
+    assert!(started_body.get("reason").is_none());
+    let services = started_body["services"].as_array().expect("services");
+    assert_eq!(services.len(), 1);
+    let service = &services[0];
+    assert_eq!(service["name"], "web");
+    assert_eq!(service["kind"], "custom");
+    assert_eq!(service["state"], "running");
+    assert_eq!(service["port"], 9124);
+    assert_eq!(service["url"], "http://127.0.0.1:9124");
+    assert_eq!(service["max_lifetime_seconds"], 120);
+    assert!(service["pid"].is_i64());
+    assert!(service.get("failure_reason").is_none());
+
+    let probed = post_json(
+        &state,
+        "/api/dev-envs/services/probe",
+        json!({"id": id, "name": "web", "path": "/"}),
+    )
+    .await;
+    assert_eq!(probed.status(), StatusCode::OK);
+    let probed_body = body_json(probed).await;
+    assert_eq!(probed_body["name"], "web");
+    assert_eq!(probed_body["port"], 9124);
+    assert_eq!(probed_body["path"], "/");
+    assert_eq!(probed_body["reachable"], true);
+    assert_eq!(probed_body["status"], 200);
+    assert_eq!(probed_body["body_truncated"], false);
+    assert!(
+        probed_body["body"]
+            .as_str()
+            .expect("probe body")
+            .contains("service-body-ok"),
+        "{probed_body}"
+    );
+    assert!(probed_body.get("error").is_none());
+
+    let listed = post_json(&state, "/api/dev-envs/services/list", json!({"id": id})).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed_body = body_json(listed).await;
+    let listed_services = listed_body["services"].as_array().expect("services");
+    assert_eq!(listed_services.len(), 1);
+    assert_eq!(listed_services[0]["state"], "running");
+
+    let log_path = run_dir.join("output.log");
+    let logged = u11_wait_for(
+        || std::fs::read_to_string(&log_path).is_ok_and(|text| text.contains("GET / HTTP")),
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    assert!(logged, "service request line reached its log");
+    let log = post_json(
+        &state,
+        "/api/dev-envs/services/log",
+        json!({"id": id, "name": "web", "tail_bytes": 4096}),
+    )
+    .await;
+    assert_eq!(log.status(), StatusCode::OK);
+    let log_body = body_json(log).await;
+    assert_eq!(log_body["state"], "running");
+    assert!(
+        log_body["log"]
+            .as_str()
+            .expect("service log")
+            .contains("GET / HTTP")
+    );
+
+    let stopped = post_json(
+        &state,
+        "/api/dev-envs/services/stop",
+        json!({"id": id, "name": "web"}),
+    )
+    .await;
+    assert_eq!(stopped.status(), StatusCode::OK);
+    let stopped_body = body_json(stopped).await;
+    assert_eq!(stopped_body["stopped"], true);
+    assert_eq!(stopped_body["process_group_gone"], true);
+    assert_eq!(stopped_body["service"]["state"], "stopped");
+    let pid: i32 = std::fs::read_to_string(run_dir.join("pid"))
+        .expect("service pid")
+        .trim()
+        .parse()
+        .expect("parse service pid");
+    assert!(!u11_group_alive(pid), "service process group ended");
+    assert!(
+        u11_wait_port(9124, false, std::time::Duration::from_secs(3)).await,
+        "port 9124 is free after stop"
+    );
+    db.finish().await;
+}
+
+// @verify=CC-U11-06
+#[tokio::test]
+async fn dev_service_non_loopback_refused() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let root = u11_local_root("u11-nonloop");
+    let path_env = u11_path_env(&root);
+    let (_mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let manifest = json!({
+        "services": [{
+            "name": "wide",
+            "argv": ["python3", "-m", "http.server", "9124", "--bind", "0.0.0.0"],
+            "port": 9124,
+            "ready_path": "/"
+        }]
+    });
+    let workspace_id = u11_workspace(&db.pool, &[("README.md", "# demo\n")], manifest).await;
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    let run_dir = root.join("tmp/coding-dev/runs/service-wide");
+    let _cleanup = U11RunCleanup::new(vec![run_dir.clone()]);
+
+    let started = post_json(&state, "/api/dev-envs/services", json!({"id": id})).await;
+    assert_eq!(started.status(), StatusCode::OK);
+    let body = body_json(started).await;
+    assert_eq!(body["result"], "failed");
+    assert_eq!(body["ready"], false);
+    assert_eq!(body["reason"], "not_loopback");
+    let service = &body["services"][0];
+    assert_eq!(service["name"], "wide");
+    assert_eq!(service["state"], "failed");
+    assert_eq!(service["failure_reason"], "not_loopback");
+    assert_eq!(service["cancelled"], true);
+
+    assert!(
+        u11_wait_port(9124, false, std::time::Duration::from_secs(3)).await,
+        "the non-loopback process is stopped and never left listening"
+    );
+    if let Ok(text) = std::fs::read_to_string(run_dir.join("pid")) {
+        if let Ok(pid) = text.trim().parse::<i32>() {
+            assert!(
+                !u11_group_alive(pid),
+                "non-loopback service process group ended"
+            );
+        }
+    }
+    let listed = post_json(&state, "/api/dev-envs/services/list", json!({"id": id})).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed_body = body_json(listed).await;
+    assert_eq!(listed_body["services"][0]["state"], "failed");
+    assert_eq!(listed_body["services"][0]["failure_reason"], "not_loopback");
+    db.finish().await;
+}
+
+// @verify=CC-U11-07
+#[tokio::test]
+async fn dev_docker_build_without_credentials() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let root = u11_local_root("u11-docker");
+    let docker_script = r#"#!/bin/bash
+printf '%s\n' "$(env)" >> "$DOCKER_LOG"
+if [ "$1" = "build" ]; then
+  mkdir -p "$DOCKER_IMAGES"
+  printf 'image:%s\n' "$*" >> "$DOCKER_IMAGES/built.txt"
+  printf 'Successfully built local/test\n'
+  exit 0
+fi
+if [ "$1" = "image" ]; then
+  printf 'REPOSITORY TAG IMAGE ID CREATED SIZE\n'
+  printf 'local/test latest abc123 1 second ago 1MB\n'
+  exit 0
+fi
+exit 0
+"#;
+    u11_write_tool(&root, "docker", docker_script);
+    let env_log = root.join("tmp/docker-env.log");
+    let images = root.join("tmp/docker-images");
+    let path_env = u11_path_env(&root);
+    let env_log_text = env_log.to_string_lossy().into_owned();
+    let images_text = images.to_string_lossy().into_owned();
+    let (mock, url) = dev_kube::MockKube::spawn_local(
+        &root,
+        &[
+            ("PATH", &path_env),
+            ("DOCKER_LOG", &env_log_text),
+            ("DOCKER_IMAGES", &images_text),
+        ],
+    )
+    .await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let workspace_id = u11_workspace(
+        &db.pool,
+        &[
+            ("Dockerfile", "FROM scratch\nCOPY hello.txt /hello\n"),
+            ("hello.txt", "hi\n"),
+        ],
+        json!({}),
+    )
+    .await;
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+
+    let manifest = &mock.manifests()[0];
+    assert_no_credentials_in_manifest(manifest);
+    let env = manifest["spec"]["containers"][0]["env"]
+        .as_array()
+        .expect("container env");
+    let env_map: std::collections::BTreeMap<&str, &str> = env
+        .iter()
+        .filter_map(|entry| {
+            Some((
+                entry["name"].as_str()?,
+                entry["value"].as_str().unwrap_or_default(),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        env_map.get("DOCKER_HOST"),
+        Some(&"unix:///tmp/run/docker.sock")
+    );
+    assert_eq!(env_map.get("DOCKER_CONFIG"), Some(&"/tmp/.docker"));
+    assert_eq!(env_map.get("CODING_ROOTLESS_DOCKER"), Some(&"1"));
+    assert!(root.join("workspace/Dockerfile").is_file());
+    assert!(root.join("workspace/hello.txt").is_file());
+
+    let built = post_json(
+        &state,
+        "/api/dev-envs/exec",
+        json!({"id": id, "command": "docker build -t local/test ."}),
+    )
+    .await;
+    assert_eq!(built.status(), StatusCode::OK);
+    let built_body = body_json(built).await;
+    assert_eq!(built_body["exit_code"], 0, "{built_body}");
+    assert_eq!(built_body["success"], true);
+    assert!(
+        built_body["stdout"]
+            .as_str()
+            .expect("build stdout")
+            .contains("Successfully built local/test")
+    );
+    let recorded = std::fs::read_to_string(&env_log).expect("docker env log");
+    for forbidden in [
+        "DOCKER_AUTH_CONFIG",
+        "REGISTRY_PASSWORD",
+        "REGISTRY_USERNAME",
+        "REGISTRY_AUTH",
+        "GITHUB_TOKEN",
+        "ghp_",
+        "ghs_",
+        "Rg7vNx2",
+    ] {
+        assert!(!recorded.contains(forbidden), "{forbidden} in docker env");
+    }
+
+    let listed = post_json(
+        &state,
+        "/api/dev-envs/exec",
+        json!({"id": id, "command": "docker image ls"}),
+    )
+    .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed_body = body_json(listed).await;
+    assert_eq!(listed_body["exit_code"], 0);
+    assert!(
+        listed_body["stdout"]
+            .as_str()
+            .expect("image ls stdout")
+            .contains("local/test"),
+        "{listed_body}"
+    );
+    assert!(images.join("built.txt").is_file());
+
+    db.finish().await;
+}
+
+// @verify=CC-U11-08
+#[tokio::test]
+async fn dev_exec_and_service_limits_are_typed() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let root = u11_local_root("u11-limits");
+    let path_env = u11_path_env(&root);
+    let (mock, url) = dev_kube::MockKube::spawn_local(&root, &[("PATH", &path_env)]).await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let workspace_id = u11_workspace(&db.pool, &[("README.md", "# demo\n")], json!({})).await;
+    let opened = open_container(&state, &workspace_id).await;
+    let id = opened["id"].as_str().expect("dev env id").to_owned();
+    mock.clear_logs();
+
+    let mut env = serde_json::Map::new();
+    for index in 0..33 {
+        env.insert(format!("VAR_{index}"), json!("value"));
+    }
+    let cases = [
+        (
+            "/api/dev-envs/exec",
+            json!({"id": id, "command": "echo hi", "timeout_seconds": 90_000}),
+            "dev_exec_timeout_invalid",
+            "timeout_seconds",
+        ),
+        (
+            "/api/dev-envs/exec",
+            json!({"id": id, "command": "echo hi", "cwd": "../outside"}),
+            "dev_exec_cwd_invalid",
+            "cwd",
+        ),
+        (
+            "/api/dev-envs/services/probe",
+            json!({"id": id, "port": 8000}),
+            "dev_service_port_forbidden",
+            "port",
+        ),
+        (
+            "/api/dev-envs/exec",
+            json!({"id": id, "command": "echo hi", "env": env}),
+            "dev_exec_env_too_many",
+            "env",
+        ),
+    ];
+    for (path, body, code, field) in cases {
+        let response = post_json(&state, path, body).await;
+        let status = response.status();
+        assert!(
+            status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY,
+            "{path} status {status}"
+        );
+        let parsed = body_json(response).await;
+        assert_eq!(error_code(&parsed), code, "{path}: {parsed}");
+        assert_eq!(error_field(&parsed), field, "{path}: {parsed}");
+    }
+
+    let secret = post_json(
+        &state,
+        "/api/dev-envs/exec",
+        json!({
+            "id": id,
+            "command": "echo hi",
+            "env": {"DATABASE_PASSWORD": "hunter2"}
+        }),
+    )
+    .await;
+    assert_eq!(secret.status(), StatusCode::BAD_REQUEST);
+    let secret_body = body_json(secret).await;
+    assert_eq!(error_code(&secret_body), "dev_exec_env_invalid");
+    assert_eq!(error_field(&secret_body), "env.DATABASE_PASSWORD");
+    assert!(!secret_body.to_string().contains("hunter2"));
+
+    assert_eq!(
+        mock.exec_commands().len(),
+        0,
+        "no process was started for a refused request"
+    );
+
+    db.finish().await;
+}

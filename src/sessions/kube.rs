@@ -295,6 +295,10 @@ pub struct ExecOutcome {
 pub struct SessionKube {
     config: SessionKubeConfig,
     client: Client,
+    /// Client for WebSocket exec calls: no total request timeout, because the exec helper
+    /// enforces its own deadline per step and dev-container commands may legitimately run for
+    /// minutes (up to the 86 400 s dev-container ceiling).
+    exec_client: Client,
 }
 
 fn capped_body(body: String) -> String {
@@ -331,15 +335,24 @@ impl SessionKube {
     /// [`SessionKubeError::Transport`] when the HTTP client cannot be built.
     pub fn new(config: SessionKubeConfig) -> Result<Self, SessionKubeError> {
         let mut builder = Client::builder().timeout(sandbox::REQUEST_TIMEOUT);
+        let mut exec_builder = Client::builder();
         if let Some(pem) = config.ca_pem.as_deref() {
             let certificate = reqwest::Certificate::from_pem(pem)
                 .map_err(|error| SessionKubeError::Config(format!("CA PEM: {error}")))?;
-            builder = builder.tls_certs_only([certificate]);
+            builder = builder.tls_certs_only([certificate.clone()]);
+            exec_builder = exec_builder.tls_certs_only([certificate]);
         }
         let client = builder
             .build()
             .map_err(|error| SessionKubeError::Transport(error.to_string()))?;
-        Ok(Self { config, client })
+        let exec_client = exec_builder
+            .build()
+            .map_err(|error| SessionKubeError::Transport(error.to_string()))?;
+        Ok(Self {
+            config,
+            client,
+            exec_client,
+        })
     }
 
     /// Build from the process environment.
@@ -791,7 +804,7 @@ impl SessionKube {
         // while GET reaches the connect handler and is authorised by the `get` verb on
         // `pods/exec`.
         let request = self
-            .client
+            .exec_client
             .get(self.url(&path))
             .bearer_auth(&self.config.token)
             .header("connection", "upgrade")

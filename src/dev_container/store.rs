@@ -5,13 +5,16 @@
 //! service. One `workspace_dev_envs` row exists per workspace (created by U9 resolution); U10
 //! owns the lifecycle columns.
 
+#![allow(clippy::similar_names)] // reason: command and service records mirror the wire contract side by side.
+
 use axum::http::StatusCode;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres};
 
 use crate::dev_env::DevEnvSpec;
 use crate::error::AppError;
-use crate::routes::sessions::engine::model::TeardownReport;
+use crate::routes::dev_containers::{DevBackgroundCommand, DevService};
+use crate::routes::sessions::engine::model::{TeardownReport, format_utc_timestamp};
 
 const DEV_ENV_COLUMNS: &str = r#"
     id::text AS id,
@@ -44,7 +47,9 @@ const DEV_ENV_COLUMNS: &str = r#"
     to_char(closed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS closed_at,
     teardown,
     teardown_verified,
-    close_reason
+    close_reason,
+    runtime_commands AS commands,
+    runtime_services AS services
 "#;
 
 /// One `workspace_dev_envs` row with the lifecycle columns.
@@ -82,6 +87,10 @@ pub struct DevEnvRow {
     pub teardown: Option<Value>,
     pub teardown_verified: bool,
     pub close_reason: Option<String>,
+    /// Bounded background command records (`cmd-1`, ...) for the current Pod.
+    pub commands: Value,
+    /// Bounded service records for the current Pod.
+    pub services: Value,
 }
 
 impl DevEnvRow {
@@ -113,6 +122,34 @@ impl DevEnvRow {
                 let id = &self.id;
                 AppError::Unavailable(format!("dev environment {id} teardown is corrupt: {error}"))
             })
+    }
+
+    /// Decode the stored background command records.
+    ///
+    /// # Errors
+    ///
+    /// `AppError::Unavailable` when the stored jsonb does not match the record list.
+    pub fn commands_list(&self) -> Result<Vec<DevBackgroundCommand>, AppError> {
+        serde_json::from_value(self.commands.clone()).map_err(|error| {
+            let id = &self.id;
+            AppError::Unavailable(format!(
+                "dev environment {id} commands state is corrupt: {error}"
+            ))
+        })
+    }
+
+    /// Decode the stored service records.
+    ///
+    /// # Errors
+    ///
+    /// `AppError::Unavailable` when the stored jsonb does not match the record list.
+    pub fn services_list(&self) -> Result<Vec<DevService>, AppError> {
+        serde_json::from_value(self.services.clone()).map_err(|error| {
+            let id = &self.id;
+            AppError::Unavailable(format!(
+                "dev environment {id} services state is corrupt: {error}"
+            ))
+        })
     }
 }
 
@@ -248,6 +285,8 @@ pub async fn set_starting(
             last_error = NULL,
             teardown = NULL,
             teardown_verified = false,
+            runtime_commands = '[]'::jsonb,
+            runtime_services = '[]'::jsonb,
             updated_at = now()
         WHERE tenant_id = $1 AND id = $2::uuid
         ",
@@ -538,4 +577,193 @@ pub async fn upsert_mirror(
     .await
     .map_err(|error| map_uuid(error, "workspace", workspace_id))?;
     Ok(())
+}
+
+/// Most service records one dev container keeps (custom spec services plus built-ins).
+const MAX_RUNTIME_SERVICES: usize = 16;
+
+#[derive(Debug, sqlx::FromRow)]
+struct RuntimeStateRow {
+    commands: Value,
+    services: Value,
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+fn runtime_json<T: serde::Serialize>(value: &[T], what: &str) -> Result<Value, AppError> {
+    serde_json::to_value(value).map_err(|error| {
+        AppError::Unavailable(format!("{what} state could not be serialised: {error}"))
+    })
+}
+
+async fn lock_runtime_state(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tenant: &str,
+    id: &str,
+) -> Result<(Vec<DevBackgroundCommand>, Vec<DevService>), AppError> {
+    let row: Option<RuntimeStateRow> = sqlx::query_as(
+        r"
+        SELECT runtime_commands AS commands, runtime_services AS services
+        FROM workspace_dev_envs
+        WHERE tenant_id = $1 AND id = $2::uuid
+        FOR UPDATE
+        ",
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| map_uuid(error, "dev environment", id))?;
+    let Some(row) = row else {
+        return Err(dev_env_not_found(id));
+    };
+    let commands: Vec<DevBackgroundCommand> = serde_json::from_value(row.commands)
+        .map_err(|error| AppError::Unavailable(format!("command state is corrupt: {error}")))?;
+    let services: Vec<DevService> = serde_json::from_value(row.services)
+        .map_err(|error| AppError::Unavailable(format!("service state is corrupt: {error}")))?;
+    Ok((commands, services))
+}
+
+async fn write_runtime_state(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tenant: &str,
+    id: &str,
+    commands: &[DevBackgroundCommand],
+    services: &[DevService],
+) -> Result<(), AppError> {
+    let commands_value = runtime_json(commands, "command")?;
+    let services_value = runtime_json(services, "service")?;
+    sqlx::query(
+        r"
+        UPDATE workspace_dev_envs
+        SET runtime_commands = $3::jsonb,
+            runtime_services = $4::jsonb,
+            updated_at = now()
+        WHERE tenant_id = $1 AND id = $2::uuid
+        ",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(commands_value)
+    .bind(services_value)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| map_uuid(error, "dev environment", id))?;
+    Ok(())
+}
+
+/// Insert or replace one background command record under the dev-env row lock.
+///
+/// # Errors
+///
+/// `dev_env_not_found` (404), `dev_command_limit` (409) when the bounded record list is full, and
+/// serialisation/database failures.
+pub async fn upsert_command(
+    pool: &PgPool,
+    tenant: &str,
+    id: &str,
+    command: &DevBackgroundCommand,
+) -> Result<DevEnvRow, AppError> {
+    let mut tx = pool.begin().await?;
+    let (mut commands, services) = lock_runtime_state(&mut tx, tenant, id).await?;
+    match commands
+        .iter()
+        .position(|existing| existing.id == command.id)
+    {
+        Some(index) => commands[index] = command.clone(),
+        None => {
+            if commands.len() >= crate::dev_container::exec_plan::MAX_DEV_COMMANDS {
+                return Err(AppError::coded(
+                    StatusCode::CONFLICT,
+                    "dev_command_limit",
+                    format!(
+                        "a dev container may record at most {} background commands",
+                        crate::dev_container::exec_plan::MAX_DEV_COMMANDS
+                    ),
+                ));
+            }
+            commands.push(command.clone());
+        }
+    }
+    write_runtime_state(&mut tx, tenant, id, &commands, &services).await?;
+    tx.commit().await?;
+    row_by_id(pool, tenant, id).await
+}
+
+/// Insert or replace one service record under the dev-env row lock.
+///
+/// # Errors
+///
+/// `dev_env_not_found` (404), `dev_service_limit` (409) when the bounded record list is full, and
+/// serialisation/database failures.
+pub async fn upsert_service(
+    pool: &PgPool,
+    tenant: &str,
+    id: &str,
+    service: &DevService,
+) -> Result<DevEnvRow, AppError> {
+    let mut tx = pool.begin().await?;
+    let (commands, mut services) = lock_runtime_state(&mut tx, tenant, id).await?;
+    match services
+        .iter()
+        .position(|existing| existing.name == service.name)
+    {
+        Some(index) => services[index] = service.clone(),
+        None => {
+            if services.len() >= MAX_RUNTIME_SERVICES {
+                return Err(AppError::coded(
+                    StatusCode::CONFLICT,
+                    "dev_service_limit",
+                    format!("a dev container may record at most {MAX_RUNTIME_SERVICES} services"),
+                ));
+            }
+            services.push(service.clone());
+        }
+    }
+    write_runtime_state(&mut tx, tenant, id, &commands, &services).await?;
+    tx.commit().await?;
+    row_by_id(pool, tenant, id).await
+}
+
+/// Mark active background commands and services as stopped after the container Pod is torn down.
+///
+/// # Errors
+///
+/// `dev_env_not_found` (404) and serialisation/database failures.
+pub async fn mark_runtime_stopped(
+    pool: &PgPool,
+    tenant: &str,
+    id: &str,
+    reason: &str,
+) -> Result<DevEnvRow, AppError> {
+    let mut tx = pool.begin().await?;
+    let (mut commands, mut services) = lock_runtime_state(&mut tx, tenant, id).await?;
+    let ended_at = format_utc_timestamp(unix_now());
+    for command in &mut commands {
+        if matches!(command.state.as_str(), "starting" | "running") {
+            "stopped".clone_into(&mut command.state);
+            command.ended_at = Some(ended_at.clone());
+            if command.failure_reason.is_none() {
+                command.failure_reason = Some(reason.to_owned());
+            }
+        }
+    }
+    for service in &mut services {
+        if matches!(service.state.as_str(), "starting" | "running") {
+            "stopped".clone_into(&mut service.state);
+            service.ended_at = Some(ended_at.clone());
+            if service.failure_reason.is_none() {
+                service.failure_reason = Some(reason.to_owned());
+            }
+        }
+    }
+    write_runtime_state(&mut tx, tenant, id, &commands, &services).await?;
+    tx.commit().await?;
+    row_by_id(pool, tenant, id).await
 }

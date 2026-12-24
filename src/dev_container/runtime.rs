@@ -72,7 +72,75 @@ struct ViewFlags {
     reused: bool,
 }
 
-fn unix_now() -> i64 {
+/// A workspace's dev container whose Pod was just observed `Running`.
+pub(crate) struct RunningContainer {
+    pub row: DevEnvRow,
+    pub spec: DevEnvSpec,
+    pub pod_name: String,
+    pub kube: SessionKube,
+}
+
+/// Load a tenant-scoped dev environment and prove its container Pod is running.
+///
+/// # Errors
+///
+/// `dev_env_target_required`/`dev_env_target_invalid` (400), `dev_env_not_found` (404),
+/// `dev_container_not_running` (409), `dev_container_expired` (410),
+/// `dev_container_runtime_unavailable` (503) and Kubernetes read failures (502).
+pub(crate) async fn require_running_container(
+    state: &AppState,
+    tenant: &str,
+    id: Option<&str>,
+    workspace_id: Option<&str>,
+) -> Result<RunningContainer, AppError> {
+    let row = require_target_row(state, tenant, id, workspace_id).await?;
+    if matches!(row.state.as_str(), "starting" | "running")
+        && row
+            .expires_at_epoch
+            .is_some_and(|epoch| row.now_epoch >= epoch)
+    {
+        expire_row(state, row.clone()).await?;
+        return Err(AppError::coded(
+            StatusCode::GONE,
+            "dev_container_expired",
+            format!("dev environment {} has expired and was reaped", row.id),
+        ));
+    }
+    if row.state != "running" {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "dev_container_not_running",
+            format!("dev environment {} is {}; open it first", row.id, row.state),
+        )
+        .with_details(json!({ "state": row.state })));
+    }
+    let Some(pod_name) = row.pod_name.clone() else {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "dev_container_not_running",
+            "dev container has no Pod".to_owned(),
+        ));
+    };
+    let kube = kube_from_env()?;
+    let phase = kube.phase(&pod_name).await.map_err(map_kube_error)?;
+    if phase != PodPhase::Running {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "dev_container_not_running",
+            format!("dev container Pod is {}", phase.as_str()),
+        )
+        .with_details(json!({ "pod_phase": phase.as_str(), "pod_name": pod_name })));
+    }
+    let spec = row.spec()?;
+    Ok(RunningContainer {
+        row,
+        spec,
+        pod_name,
+        kube,
+    })
+}
+
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| {
@@ -105,7 +173,7 @@ fn dev_env_not_found() -> AppError {
     )
 }
 
-fn map_kube_error(error: SessionKubeError) -> AppError {
+pub(crate) fn map_kube_error(error: SessionKubeError) -> AppError {
     match error {
         SessionKubeError::Config(message) => AppError::coded(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -149,7 +217,7 @@ fn map_kube_error(error: SessionKubeError) -> AppError {
     }
 }
 
-fn kube_from_env() -> Result<SessionKube, AppError> {
+pub(crate) fn kube_from_env() -> Result<SessionKube, AppError> {
     SessionKube::from_env().map_err(map_kube_error)
 }
 
@@ -362,7 +430,7 @@ fn target_invalid() -> AppError {
     )
 }
 
-async fn require_target_row(
+pub(crate) async fn require_target_row(
     state: &AppState,
     tenant: &str,
     id: Option<&str>,
@@ -833,7 +901,7 @@ fn reap_reason(row: &DevEnvRow) -> &'static str {
     }
 }
 
-async fn expire_row(state: &AppState, row: DevEnvRow) -> Result<DevEnvRow, AppError> {
+pub(crate) async fn expire_row(state: &AppState, row: DevEnvRow) -> Result<DevEnvRow, AppError> {
     let report = match row.pod_name.as_deref() {
         Some(pod_name) => match SessionKube::from_env() {
             Ok(kube) => teardown_pod(&kube, pod_name).await,
@@ -852,7 +920,7 @@ async fn expire_row(state: &AppState, row: DevEnvRow) -> Result<DevEnvRow, AppEr
     } else {
         row.state.as_str()
     };
-    store::record_teardown(
+    let updated = store::record_teardown(
         &state.pool,
         &row.tenant_id,
         &row.id,
@@ -860,7 +928,15 @@ async fn expire_row(state: &AppState, row: DevEnvRow) -> Result<DevEnvRow, AppEr
         reason,
         &report,
     )
-    .await
+    .await?;
+    if report.verified_absent
+        && let Err(error) =
+            store::mark_runtime_stopped(&state.pool, &row.tenant_id, &row.id, "container_expired")
+                .await
+    {
+        tracing::warn!(dev_env = %row.id, error = %error, "dev container: runtime records were not marked stopped");
+    }
+    Ok(updated)
 }
 
 /// Read dev-container status, lazily tearing down an expired container.
@@ -997,6 +1073,20 @@ pub async fn close(
     }
     let updated =
         store::record_teardown(&state.pool, tenant, &row.id, "closed", "client", &report).await?;
+    let updated = match store::mark_runtime_stopped(
+        &state.pool,
+        tenant,
+        &updated.id,
+        "container_closed",
+    )
+    .await
+    {
+        Ok(row) => row,
+        Err(error) => {
+            tracing::warn!(dev_env = %row.id, error = %error, "dev container: runtime records were not marked stopped");
+            updated
+        }
+    };
     Ok(CloseDevContainerResponse {
         id: updated.id.clone(),
         workspace_id: updated.workspace_id.clone(),
@@ -1687,6 +1777,17 @@ pub async fn reap(
             &report,
         )
         .await?;
+        if report.verified_absent
+            && let Err(error) = store::mark_runtime_stopped(
+                &state.pool,
+                &row.tenant_id,
+                &row.id,
+                "container_reaped",
+            )
+            .await
+        {
+            tracing::warn!(dev_env = %row.id, error = %error, "dev container: runtime records were not marked stopped");
+        }
         if report.verified_absent {
             verified_absent = verified_absent.saturating_add(1);
         } else {
@@ -1742,6 +1843,8 @@ pub async fn teardown_for_workspace(state: &AppState, tenant: &str, workspace_id
             &report,
         )
         .await;
+        let _ =
+            store::mark_runtime_stopped(&state.pool, tenant, &row.id, "workspace_deleted").await;
     } else {
         tracing::warn!(
             dev_env = %row.id,

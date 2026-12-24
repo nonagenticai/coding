@@ -7,6 +7,10 @@
 //! checkout's changed files in the bounded gzip+base64 transport and can apply them as a
 //! workspace revision with `expected_revision` and read-only-root protection.
 
+pub mod exec;
+pub mod exec_plan;
 pub mod git_checkout;
+pub mod protocol;
 pub mod runtime;
+pub mod services;
 pub mod store;

@@ -9,12 +9,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::process::Command;
 
 /// One scripted answer for the next exec call.
 #[derive(Clone, Debug)]
@@ -36,6 +39,12 @@ impl ExecReply {
     }
 }
 
+#[derive(Clone, Debug)]
+struct LocalExec {
+    root: PathBuf,
+    env: Vec<(String, String)>,
+}
+
 #[derive(Default)]
 struct State {
     pods: HashMap<String, Value>,
@@ -43,8 +52,10 @@ struct State {
     deleted: Vec<String>,
     stdins: Vec<Vec<u8>>,
     exec_requests: Vec<String>,
+    exec_commands: Vec<Vec<String>>,
     exec_queue: VecDeque<ExecReply>,
     phase: String,
+    local: Option<LocalExec>,
 }
 
 /// A running mock Kubernetes API server.
@@ -56,7 +67,36 @@ pub struct MockKube {
 impl MockKube {
     /// Spawn the server on a free loopback port, returning it and its base URL.
     pub async fn spawn() -> (Self, String) {
-        let state = Arc::new(Mutex::new(State::default()));
+        Self::serve(State::default()).await
+    }
+
+    /// Spawn the server with local exec execution: exec requests run the fixed command argv as a
+    /// real local process under `root` (paths `/workspace` and `/tmp/coding-dev` are rewritten to
+    /// `root/workspace` and `root/tmp/coding-dev`). Used by the U11 command/service tests.
+    pub async fn spawn_local(root: &Path, extra_env: &[(&str, &str)]) -> (Self, String) {
+        std::fs::create_dir_all(root.join("workspace")).expect("local workspace root");
+        std::fs::create_dir_all(root.join("tmp").join("coding-dev")).expect("local tmp root");
+        std::fs::create_dir_all(root.join("bin")).expect("local bin root");
+        let bin = root.join("bin");
+        let bin_display = bin.display();
+        let profile = format!("export PATH=\"{bin_display}:$PATH\"\n");
+        std::fs::write(root.join("tmp").join(".bash_profile"), &profile).expect("bash profile");
+        std::fs::write(root.join("tmp").join(".profile"), &profile).expect("sh profile");
+        let state = State {
+            local: Some(LocalExec {
+                root: root.to_path_buf(),
+                env: extra_env
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect(),
+            }),
+            ..State::default()
+        };
+        Self::serve(state).await
+    }
+
+    async fn serve(state: State) -> (Self, String) {
+        let state = Arc::new(Mutex::new(state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock kube");
@@ -127,6 +167,15 @@ impl MockKube {
             .len()
     }
 
+    /// Parsed argv of every exec request received so far.
+    pub fn exec_commands(&self) -> Vec<Vec<String>> {
+        self.state
+            .lock()
+            .expect("mock state lock")
+            .exec_commands
+            .clone()
+    }
+
     /// Clear recorded manifests, stdins, deletes and exec requests.
     pub fn clear_logs(&self) {
         let mut state = self.state.lock().expect("mock state lock");
@@ -134,6 +183,7 @@ impl MockKube {
         state.stdins.clear();
         state.deleted.clear();
         state.exec_requests.clear();
+        state.exec_commands.clear();
     }
 }
 
@@ -316,17 +366,162 @@ fn list_pods(state: &Arc<Mutex<State>>) -> Vec<u8> {
     json_response(200, &json!({ "items": items }))
 }
 
+fn percent_decode_exec(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn exec_command_from_query(query: &str) -> Vec<String> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(name, _)| *name == "command")
+        .map(|(_, value)| percent_decode_exec(value))
+        .collect()
+}
+
+fn rewrite_local_args(args: &[String], root: &Path) -> Vec<String> {
+    let workspace = root.join("workspace").to_string_lossy().into_owned();
+    let runtime = root
+        .join("tmp")
+        .join("coding-dev")
+        .to_string_lossy()
+        .into_owned();
+    args.iter()
+        .map(|arg| {
+            arg.replace("/workspace", &workspace)
+                .replace("/tmp/coding-dev", &runtime)
+        })
+        .collect()
+}
+
+struct LocalOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exit_code: i32,
+}
+
+async fn run_local(local: &LocalExec, commands: &[String], stdin: &[u8]) -> LocalOutput {
+    let joined = commands.join(" ");
+    if joined.contains("# coding-dev-builtin:postgres") {
+        return LocalOutput {
+            stdout: b"{\"ok\":true,\"pid\":4242,\"port\":5432,\"version\":\"19\"}\n".to_vec(),
+            stderr: Vec::new(),
+            exit_code: 0,
+        };
+    }
+    if joined.contains("# coding-dev-builtin:redis") {
+        return LocalOutput {
+            stdout: b"{\"ok\":true,\"pid\":4243,\"port\":6379}\n".to_vec(),
+            stderr: Vec::new(),
+            exit_code: 0,
+        };
+    }
+    let args = rewrite_local_args(commands, &local.root);
+    let Some(program) = args.first() else {
+        return LocalOutput {
+            stdout: Vec::new(),
+            stderr: b"empty command".to_vec(),
+            exit_code: 127,
+        };
+    };
+    let path_var = local.env.iter().find(|(key, _)| key == "PATH").map_or_else(
+        || {
+            std::env::var("PATH")
+                .unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_owned())
+        },
+        |(_, value)| value.clone(),
+    );
+    let mut command = Command::new(program);
+    command
+        .args(&args[1..])
+        .env_clear()
+        .env("PATH", path_var)
+        .env("HOME", local.root.join("tmp"))
+        .env("TMPDIR", local.root.join("tmp"))
+        .env("LANG", "C.UTF-8")
+        .current_dir(local.root.join("tmp"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in &local.env {
+        if key != "PATH" {
+            command.env(key, value);
+        }
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return LocalOutput {
+                stdout: Vec::new(),
+                stderr: format!("spawn {program}: {error}").into_bytes(),
+                exit_code: 127,
+            };
+        }
+    };
+    if let Some(mut handle) = child.stdin.take() {
+        if !stdin.is_empty() {
+            let _ = handle.write_all(stdin).await;
+        }
+        drop(handle);
+    }
+    match child.wait_with_output().await {
+        Ok(output) => {
+            use std::os::unix::process::ExitStatusExt as _;
+            let exit_code = output
+                .status
+                .code()
+                .unwrap_or_else(|| output.status.signal().map_or(1, |signal| 128 + signal));
+            LocalOutput {
+                stdout: output.stdout,
+                stderr: output.stderr,
+                exit_code,
+            }
+        }
+        Err(error) => LocalOutput {
+            stdout: Vec::new(),
+            stderr: format!("wait: {error}").into_bytes(),
+            exit_code: 127,
+        },
+    }
+}
+
+fn failure_status(exit_code: i32) -> String {
+    json!({
+        "status": "Failure",
+        "message": format!("command terminated with exit code {exit_code}"),
+        "reason": "NonZeroExitCode",
+        "details": { "causes": [{ "reason": "ExitCode", "message": exit_code.to_string() }] }
+    })
+    .to_string()
+}
+
 async fn exec(
     stream: &mut TcpStream,
     state: &Arc<Mutex<State>>,
     request: &ParsedRequest,
     path: &str,
 ) -> io::Result<bool> {
-    state
-        .lock()
-        .expect("mock state lock")
-        .exec_requests
-        .push(path.to_owned());
+    let commands = exec_command_from_query(request.query());
+    {
+        let mut inner = state.lock().expect("mock state lock");
+        inner.exec_requests.push(path.to_owned());
+        inner.exec_commands.push(commands.clone());
+    }
     let Some(key) = request.header("sec-websocket-key") else {
         stream
             .write_all(&http_response(
@@ -353,8 +548,8 @@ async fn exec(
         )
         .await?;
     stream.flush().await?;
+    let mut stdin = Vec::new();
     if request.query().contains("stdin=true") {
-        let mut stdin = Vec::new();
         loop {
             let (_fin, opcode, payload) = read_client_frame(stream).await?;
             if opcode == 0x8 {
@@ -369,15 +564,35 @@ async fn exec(
             }
         }
         if !stdin.is_empty() {
-            state.lock().expect("mock state lock").stdins.push(stdin);
+            state
+                .lock()
+                .expect("mock state lock")
+                .stdins
+                .push(stdin.clone());
         }
     }
-    let reply = state
-        .lock()
-        .expect("mock state lock")
-        .exec_queue
-        .pop_front()
-        .unwrap_or_else(|| ExecReply::success(String::new()));
+    let (local, scripted) = {
+        let mut inner = state.lock().expect("mock state lock");
+        let local = inner.local.clone();
+        let scripted = inner.exec_queue.pop_front();
+        (local, scripted)
+    };
+    let reply = match (scripted, local) {
+        (Some(reply), _) => reply,
+        (None, Some(local)) => {
+            let output = run_local(&local, &commands, &stdin).await;
+            ExecReply {
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                status: Some(if output.exit_code == 0 {
+                    r#"{"status":"Success"}"#.to_owned()
+                } else {
+                    failure_status(output.exit_code)
+                }),
+            }
+        }
+        (None, None) => ExecReply::success(String::new()),
+    };
     if !reply.stdout.is_empty() {
         write_server_frame(stream, 0x2, &channel_payload(1, reply.stdout.as_bytes())).await?;
     }
