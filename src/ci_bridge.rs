@@ -483,7 +483,7 @@ pub async fn run_gates(
                 .gates
                 .fast
                 .iter()
-                .filter(|recipe| recipe.name == trimmed)
+                .filter(|recipe| recipe.name.as_str() == trimmed)
                 .cloned()
                 .collect();
             if selected.is_empty() {
@@ -721,7 +721,7 @@ pub fn failure_summary(run: &Value, jobs: &Value, log_text: &str) -> Value {
                 .map_or_else(
                     || {
                         job.get("id")
-                            .map_or_else(|| "unnamed-job".to_owned(), Value::to_string)
+                            .map_or_else(|| "unnamed-job".to_owned(), ToString::to_string)
                     },
                     str::to_owned,
                 )
