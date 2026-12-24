@@ -254,7 +254,7 @@ pub struct SyncDevContainerResponse {
     pub deleted: Vec<String>,
     /// Changed file payloads in the gzip+base64 transport.
     pub files: Vec<SyncChangedFile>,
-    /// Read-only, unsupported or cap-skipped entries (never silently dropped).
+    /// Unsupported or cap-skipped entries (read-only roots are excluded entirely).
     pub skipped: Vec<SkippedEntry>,
     /// True when the archive or result hit a workspace cap.
     pub truncated: bool,

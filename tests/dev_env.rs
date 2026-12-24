@@ -1412,10 +1412,10 @@ async fn dev_container_git_history_and_no_credentials_in_pod() {
     assert!(!config.contains("github.com"), "{config}");
     assert!(!config.to_ascii_lowercase().contains("token"), "{config}");
 
-    assert_eq!(git_ok(&dir, &["status", "--porcelain"]).trim(), "");
+    assert!(git_ok(&dir, &["status", "--porcelain"]).trim().is_empty());
     let log = git_ok(&dir, &["log", "-1", "--format=%s"]);
     assert!(log.contains("workspace revision 2"), "{log}");
-    assert_eq!(git_ok(&dir, &["diff"]).trim(), "");
+    assert!(git_ok(&dir, &["diff"]).trim().is_empty());
     let merge_base = git_ok(&dir, &["merge-base", "HEAD", "origin/main"])
         .trim()
         .to_owned();

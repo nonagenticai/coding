@@ -1766,6 +1766,7 @@ pub fn dev_container_resources(cpu: u32, memory_mi: u32) -> Value {
 /// only two bounded `emptyDir` volumes (`/workspace` and `/tmp`). No credential of any kind is
 /// placed in the Pod: the environment holds fixed non-secret values, the resolved spec's
 /// validated non-secret entries and the deployment proxy when one is configured.
+#[allow(clippy::too_many_lines)] // reason: one declarative Pod manifest literal.
 #[must_use]
 pub fn dev_container_pod_manifest(
     settings: &DevContainerPodSettings,

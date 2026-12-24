@@ -583,7 +583,7 @@ async fn materialize_checkout(
 ///
 /// Resource ceiling (`422`), mirror/archive caps (`413`/`400`), runtime unavailable (`503`),
 /// retryable Pod start/materialisation failures (`502`/`503`) and database failures.
-#[allow(clippy::too_many_lines)] // reason: one sequential start protocol; order is the contract.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // reason: one sequential start protocol; order is the contract.
 async fn reconstruct(
     state: &AppState,
     tenant: &str,

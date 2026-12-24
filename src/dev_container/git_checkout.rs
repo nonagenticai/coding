@@ -335,7 +335,7 @@ impl Objects {
         let digest = Sha1::digest(&raw);
         let sha = hex(&digest[..]);
         let path = format!("objects/{}/{}", &sha[..2], &sha[2..]);
-        if !self.files.contains_key(&path) {
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.files.entry(path) {
             let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(6));
             encoder.write_all(&raw).map_err(|error| {
                 AppError::Unavailable(format!("git object compression: {error}"))
@@ -343,7 +343,7 @@ impl Objects {
             let compressed = encoder.finish().map_err(|error| {
                 AppError::Unavailable(format!("git object compression: {error}"))
             })?;
-            self.files.insert(path, compressed);
+            slot.insert(compressed);
         }
         Ok(sha)
     }
