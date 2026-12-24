@@ -19,6 +19,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- MCP tool-surface filter: `CODING_MCP_TOOLS` (default `all`; `fixed` = the 52 fixed tools;
+  or comma-separated `fixed`/action-group tokens) narrows `tools/list` and refuses
+  `tools/call` for a tool outside the filter; the HTTP header `X-Coding-Mcp-Tools` overrides
+  it per request. The full surface is 303 definitions (~324 KB, ~80k tokens); `fixed` is
+  ~39 KB (~10k tokens). An unknown token is a startup error (`coding serve`), a refused
+  connection (stdio adapter) or `400 -32602` (header).
 - Remote Streamable HTTP MCP endpoint: `coding serve` mounts `POST /mcp`, exposed as
   `https://api.nonagentic.ai/coding/mcp`, behind `CODING_MCP_HTTP` (default off; off answers 404
   on every method). It speaks JSON-RPC 2.0 over `application/json` with protocol `2026-07-28` and

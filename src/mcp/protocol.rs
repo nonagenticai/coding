@@ -135,7 +135,7 @@ pub(crate) async fn handle_request(
     match method {
         "initialize" => initialize_response(ctx, id, params).1,
         "ping" => rpc_result(id, &json!({})),
-        "tools/list" => rpc_result(id, &json!({"tools": tools::definitions()})),
+        "tools/list" => rpc_result(id, &json!({"tools": tools::definitions(&ctx.tool_filter)})),
         "tools/call" => handle_tool_call(ctx, id, params, session).await,
         "resources/list" => rpc_result(
             id,

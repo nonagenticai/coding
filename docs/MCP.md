@@ -87,9 +87,16 @@ client needs no Keycloak session and presents its licence bearer token instead.
 | `CODING_MCP_POLL_MS` | Status poll interval, clamped 10..=5000 ms; default 500 ms. Advertised as `pollIntervalMs`. |
 | `CODING_MCP_TASKS` | Truthy enables the SEP-2663 tasks extension; default off. |
 | `CODING_MCP_TASK_TTL_MS` | Task TTL in ms, clamped 60 000..=31 536 000 000; default 7 days. |
+| `CODING_MCP_TOOLS` | Default tool surface for this server: unset/`all` (full 303 tools), `fixed` (the 52 fixed tools only), or a comma-separated list of `fixed` and/or action groups (`execution`, `analysis`, `security`, `github`, `workspace`, `contracts`, `testing`, `quality`, `sessions`, `packages`, `annotations`, `projects`). An unknown token is a startup error. The per-request header `X-Coding-Mcp-Tools` (same grammar) overrides it for one request; a bad header is `400` `-32602`. |
 
 The HTTP path never calls the stdio configuration path: it does not read `CODING_URL`,
 `CODING_TENANT`, `CODING_TOKEN` or `CODING_MCP_JOURNAL`.
+
+`X-Coding-Mcp-Tools` is the per-client knob: the full surface is 303 definitions (~324 KB of
+JSON, about 80k tokens a client loads before it can call anything), so a client that only needs
+the fixed workspace/edit/job tools sets `CODING_MCP_TOOLS=fixed` (or the header) and gets the 52
+fixed definitions instead. A tool outside the filter is neither listed nor callable
+(`unsupported`: `tool "<name>" is not exposed by this server`).
 
 ### Transport
 
@@ -188,6 +195,7 @@ variables in [Enablement](#enablement) above.
 | `CODING_MCP_POLL_MS` | Optional status poll interval for `job_wait`/run helpers, clamped 10..=5000 ms; default 500 ms. Also advertised as `pollIntervalMs` for MCP tasks. |
 | `CODING_MCP_TASKS` | Optional. Truthy (case-insensitive `1`, `true`, `yes` or `on`) enables the SEP-2663 MCP tasks extension; default off. |
 | `CODING_MCP_TASK_TTL_MS` | Optional task TTL in milliseconds, clamped 60 000..=31 536 000 000; default `604800000` (7 days). Advertised as `ttlMs`; expiry is keyed on terminal `finished_at + ttlMs`. |
+| `CODING_MCP_TOOLS` | Optional tool surface: unset/`all` (full surface), `fixed` (the 52 fixed tools only), or comma-separated `fixed` and/or action-group tokens (see the HTTP section). An unknown token refuses the connection. |
 
 ## Journal
 
@@ -211,6 +219,11 @@ It never writes repository file content, tool arguments with file text, or `CODI
 All tool names are exposed under the MCP server name `coding`, so Claude Code sees them as
 `mcp__coding__<tool>`. `tools/list` returns the fixed tools documented below plus one generated
 tool per action in `GET /api/actions`; both transports serve the same list.
+
+A `ToolFilter` (`src/mcp/filter.rs`) narrows that list and the callable set: `CODING_MCP_TOOLS`
+sets the default for the server/adapter (`all`, `fixed`, or `fixed`/action-group tokens) and the
+HTTP header `X-Coding-Mcp-Tools` overrides it per request. A filtered-out tool is absent from
+`tools/list` and refused by `tools/call` before any request is sent.
 
 ### Catalog-generated tools
 

@@ -361,6 +361,7 @@ async fn serve() -> Result<(), StartupError> {
             cfg.mcp_poll_interval,
             cfg.mcp_tasks_enabled,
             cfg.mcp_task_ttl_ms,
+            cfg.mcp_tools.clone(),
         )))
     } else {
         None
