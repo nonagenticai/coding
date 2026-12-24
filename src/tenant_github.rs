@@ -505,6 +505,9 @@ pub async fn load_app(pool: &PgPool, tenant: &str) -> Result<Option<AppConfig>, 
     ))
 }
 
+/// The four `text[]` allowlist columns of one `tenant_github_allowlists` row.
+type AllowlistRow = (Vec<String>, Vec<String>, Vec<String>, Vec<String>);
+
 /// Read one tenant's allowlists.
 ///
 /// # Errors
@@ -514,7 +517,7 @@ pub async fn load_allowlists(
     pool: &PgPool,
     tenant: &str,
 ) -> Result<Option<RepoAllowlists>, AppError> {
-    let row: Option<(Vec<String>, Vec<String>, Vec<String>, Vec<String>)> = sqlx::query_as(
+    let row: Option<AllowlistRow> = sqlx::query_as(
         r"
         SELECT source_repos, output_repos, admin_repos, create_orgs
         FROM tenant_github_allowlists
@@ -675,7 +678,7 @@ pub async fn resolve<'a>(
         let allowlists = row_lists.unwrap_or_else(|| legacy.allowlists.clone());
         let app = legacy
             .github_app
-            .map_or(ResolvedApp::None, |app| ResolvedApp::Legacy(app));
+            .map_or(ResolvedApp::None, ResolvedApp::Legacy);
         return Ok(ResolvedTenant {
             tenant: tenant.to_owned(),
             allowlists,
@@ -697,7 +700,7 @@ pub async fn resolve<'a>(
         allowlists: legacy.allowlists.clone(),
         app: legacy
             .github_app
-            .map_or(ResolvedApp::None, |app| ResolvedApp::Legacy(app)),
+            .map_or(ResolvedApp::None, ResolvedApp::Legacy),
         tenant_scoped: false,
     })
 }

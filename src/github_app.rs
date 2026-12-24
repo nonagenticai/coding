@@ -119,7 +119,7 @@ impl Identity {
         app_id: &str,
         installation_id: &str,
         key_ref: &str,
-        api_base: String,
+        api_base: &str,
     ) -> Result<Self, String> {
         let pem = read_key_reference(key_ref)?;
         let key = parse_private_key(&pem)
@@ -501,7 +501,7 @@ impl GitHubApp {
                     app_id,
                     installation_id,
                     private_key_ref,
-                    self.api_base.clone(),
+                    &self.api_base,
                 )?);
                 cache.insert(key, Arc::clone(&created));
                 created
