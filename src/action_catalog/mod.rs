@@ -802,6 +802,53 @@ mod tests {
     }
 
     #[test]
+    fn clean_code_action_builds_the_five_clean_code_families() {
+        let entry = find("analyze.clean_code").expect("analyze.clean_code action");
+        let built = entry
+            .build_request(&object(json!({
+                "source": {"kind": "workspace", "id": "ws-1"},
+                "path_prefix": "src",
+                "report": "artifact",
+                "max_files": 50,
+                "max_parameters": 6,
+                "coverage_pct": 80,
+                "threshold_lines_bp": 8000,
+                "applied": "[{\"path\":\"migrations/0001.sql\",\"checksum\":\"abc\"}]"
+            })))
+            .expect("clean-code action builds");
+        assert_eq!(built.path, "/api/jobs");
+        let parsed: crate::domain::CreateJobRequest =
+            serde_json::from_value(built.body).expect("job body");
+        assert_eq!(parsed.kind, JobKind::Analyze);
+        let analyze = parsed.input.analyze.expect("analyze spec");
+        assert_eq!(
+            analyze.families,
+            vec![
+                AnalyzeFamily::Duplication,
+                AnalyzeFamily::Design,
+                AnalyzeFamily::Documentation,
+                AnalyzeFamily::DataArchitecture,
+                AnalyzeFamily::Tests,
+            ]
+        );
+        assert_eq!(analyze.scope.path_prefix.as_deref(), Some("src"));
+        assert_eq!(
+            analyze.duplication.report,
+            crate::domain::DuplicationReportMode::Artifact
+        );
+        assert_eq!(analyze.documentation.max_files, Some(50));
+        assert_eq!(analyze.design.max_parameters, Some(6));
+        let coverage = analyze.tests.coverage.expect("tests coverage input");
+        assert_eq!(coverage.coverage_pct, Some(80));
+        assert_eq!(analyze.tests.thresholds.lines_bp, Some(8000));
+        assert_eq!(analyze.data_architecture.applied.len(), 1);
+        assert_eq!(
+            analyze.data_architecture.applied[0].path,
+            "migrations/0001.sql"
+        );
+    }
+
+    #[test]
     fn every_github_operation_and_gateway_op_has_a_catalog_entry() {
         let catalog = catalog();
         let legacy: Vec<GithubOperation> = catalog
@@ -1144,6 +1191,8 @@ mod tests {
             AnalyzeFamily::Hunts,
             AnalyzeFamily::Documentation,
             AnalyzeFamily::Design,
+            AnalyzeFamily::Tests,
+            AnalyzeFamily::DataArchitecture,
         ]
     }
 

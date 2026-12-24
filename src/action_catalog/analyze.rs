@@ -332,10 +332,14 @@ fn analyze_scope(values: &Map<String, Value>) -> AnalyzeScope {
     }
 }
 
-fn build_documentation(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
-    let documentation = DocumentationOptions {
+fn documentation_options(values: &Map<String, Value>) -> Result<DocumentationOptions, ActionError> {
+    Ok(DocumentationOptions {
         max_files: build::u32_field(values, "max_files")?,
-    };
+    })
+}
+
+fn build_documentation(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let documentation = documentation_options(values)?;
     let changed = changed_from_values(values)?;
     let scope = analyze_scope(values);
     build::job_request(JobKind::Analyze, values, |input| {
@@ -404,7 +408,7 @@ fn design_fields() -> Vec<FieldDescriptor> {
     ]
 }
 
-fn build_design(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+fn design_options(values: &Map<String, Value>) -> Result<DesignOptions, ActionError> {
     let mut enabled_rules = Vec::new();
     for raw in build::string_list(values, "enabled_rules") {
         let rule = DesignRule::parse(raw.trim()).ok_or_else(|| {
@@ -412,13 +416,17 @@ fn build_design(values: &Map<String, Value>) -> Result<ActionRequest, ActionErro
         })?;
         enabled_rules.push(rule);
     }
-    let design = DesignOptions {
+    Ok(DesignOptions {
         max_function_length: build::u32_field(values, "max_function_length")?,
         max_parameters: build::u32_field(values, "max_parameters")?,
         max_nesting_depth: build::u32_field(values, "max_nesting_depth")?,
         max_fan_out: build::u32_field(values, "max_fan_out")?,
         enabled_rules,
-    };
+    })
+}
+
+fn build_design(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let design = design_options(values)?;
     let changed = changed_from_values(values)?;
     let scope = analyze_scope(values);
     build::job_request(JobKind::Analyze, values, |input| {
@@ -595,7 +603,7 @@ fn tests_fields() -> Vec<FieldDescriptor> {
     ]
 }
 
-fn build_tests(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+fn tests_options(values: &Map<String, Value>) -> Result<TestsOptions, ActionError> {
     let has_coverage = [
         "coverage_format",
         "coverage_report",
@@ -646,7 +654,7 @@ fn build_tests(values: &Map<String, Value>) -> Result<ActionRequest, ActionError
     } else {
         None
     };
-    let tests = TestsOptions {
+    Ok(TestsOptions {
         coverage,
         thresholds: TestsThresholds {
             lines_bp: build::u32_field(values, "threshold_lines_bp")?,
@@ -656,7 +664,11 @@ fn build_tests(values: &Map<String, Value>) -> Result<ActionRequest, ActionError
         enforced: build::boolean(values, "enforced").unwrap_or(false),
         flaky_tests: build::string_list(values, "flaky_tests"),
         base_coverage,
-    };
+    })
+}
+
+fn build_tests(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let tests = tests_options(values)?;
     let changed = changed_from_values(values)?;
     let scope = analyze_scope(values);
     build::job_request(JobKind::Analyze, values, |input| {
@@ -691,13 +703,19 @@ fn data_architecture_fields() -> Vec<FieldDescriptor> {
     ]
 }
 
-fn build_data_architecture(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+fn data_architecture_options(
+    values: &Map<String, Value>,
+) -> Result<DataArchitectureOptions, ActionError> {
     let applied: Vec<AppliedMigration> = match build::string(values, "applied") {
         Some(raw) => serde_json::from_str(&raw)
             .map_err(|error| ActionError::field("applied", format!("invalid JSON: {error}")))?,
         None => Vec::new(),
     };
-    let data_architecture = DataArchitectureOptions { applied };
+    Ok(DataArchitectureOptions { applied })
+}
+
+fn build_data_architecture(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let data_architecture = data_architecture_options(values)?;
     let changed = changed_from_values(values)?;
     let scope = analyze_scope(values);
     build::job_request(JobKind::Analyze, values, |input| {
@@ -707,6 +725,51 @@ fn build_data_architecture(values: &Map<String, Value>) -> Result<ActionRequest,
             changed,
             data_architecture,
             ..AnalyzeSpec::default()
+        });
+        Ok(())
+    })
+}
+
+fn clean_code_fields() -> Vec<FieldDescriptor> {
+    let mut merged: Vec<FieldDescriptor> = Vec::new();
+    for field in duplication_fields()
+        .into_iter()
+        .chain(documentation_fields())
+        .chain(design_fields())
+        .chain(tests_fields())
+        .chain(data_architecture_fields())
+    {
+        if !merged.iter().any(|existing| existing.name == field.name) {
+            merged.push(field);
+        }
+    }
+    merged
+}
+
+fn build_clean_code(values: &Map<String, Value>) -> Result<ActionRequest, ActionError> {
+    let duplication = duplication_options(values)?;
+    let documentation = documentation_options(values)?;
+    let design = design_options(values)?;
+    let tests = tests_options(values)?;
+    let data_architecture = data_architecture_options(values)?;
+    let changed = changed_from_values(values)?;
+    let scope = analyze_scope(values);
+    build::job_request(JobKind::Analyze, values, |input| {
+        input.analyze = Some(AnalyzeSpec {
+            families: vec![
+                AnalyzeFamily::Duplication,
+                AnalyzeFamily::Design,
+                AnalyzeFamily::Documentation,
+                AnalyzeFamily::DataArchitecture,
+                AnalyzeFamily::Tests,
+            ],
+            scope: scope.clone(),
+            duplication,
+            changed,
+            documentation,
+            design,
+            data_architecture,
+            tests,
         });
         Ok(())
     })
@@ -1557,6 +1620,24 @@ pub fn entries() -> Vec<ActionEntry> {
              migration immutability and replayed schema drift.",
             build_data_architecture,
         ),
+        ActionEntry::new(
+            "analyze.clean_code",
+            ActionGroup::Analysis,
+            "Clean-code analysis",
+            "Run all five clean-code aspects (duplication, design, documentation, \
+             data_architecture, tests) in one analyze job; derive the consolidated \
+             coding.clean_code/1 summary from its analysis[].",
+            ExecutionTarget::Job,
+            ActionBinding::Job(JobKind::Analyze),
+            JOB_ENDPOINT,
+            build_clean_code,
+        )
+        .fields({
+            let mut combined = fields();
+            combined.extend(clean_code_fields());
+            combined
+        })
+        .requires_source(),
         ActionEntry::new(
             "job.hunt",
             ActionGroup::Analysis,
