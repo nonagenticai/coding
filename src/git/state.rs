@@ -2966,8 +2966,14 @@ struct RebaseContext<'a> {
 }
 
 enum ReplayOutcome {
-    Completed { head_commit: String, revision: i64 },
-    Conflict { state: RebaseState, report: Value },
+    Completed {
+        head_commit: String,
+        revision: i64,
+    },
+    Conflict {
+        state: Box<RebaseState>,
+        report: Value,
+    },
 }
 
 #[allow(clippy::too_many_lines)] // reason: one replay loop over the remaining original commits.
@@ -3034,7 +3040,10 @@ async fn replay_rebase_in_tx(
                 &outcome.conflicts,
                 outcome.truncated,
             );
-            return Ok(ReplayOutcome::Conflict { state, report });
+            return Ok(ReplayOutcome::Conflict {
+                state: Box::new(state),
+                report,
+            });
         }
         let (revision, _previous) = materialize_tree_tx(
             tx,
@@ -3274,7 +3283,7 @@ pub async fn rebase(
     let outcome = replay_rebase_in_tx(&mut tx, &mut ctx).await?;
     match outcome {
         ReplayOutcome::Conflict { state, report } => {
-            let state_value = OperationState::Rebase(state);
+            let state_value = OperationState::Rebase(*state);
             save_operation_tx(&mut tx, tenant, &meta.id, &state_value).await?;
             tx.commit().await?;
             Err(conflict_error("rebase_conflict", report))
@@ -3638,7 +3647,7 @@ pub async fn continue_operation(
             let outcome = replay_rebase_in_tx(&mut tx, &mut ctx).await?;
             match outcome {
                 ReplayOutcome::Conflict { state, report } => {
-                    let state_value = OperationState::Rebase(state);
+                    let state_value = OperationState::Rebase(*state);
                     save_operation_tx(&mut tx, tenant, &meta.id, &state_value).await?;
                     tx.commit().await?;
                     Err(conflict_error("rebase_conflict", report))
