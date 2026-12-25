@@ -17,3 +17,10 @@ mod tools;
 
 /// Run the stdio MCP server until stdin closes.
 pub use protocol::run_stdio;
+
+/// The generated `coding_action_*` MCP tool definitions for the catalog actions `filter`
+/// exposes, with the same typed field schemas the HTTP `tools/list` advertises.
+#[must_use]
+pub fn catalog_tool_definitions(filter: &filter::ToolFilter) -> Vec<serde_json::Value> {
+    actions::definitions(filter)
+}

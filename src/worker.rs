@@ -1091,11 +1091,24 @@ async fn settle_build_outcome(pool: &PgPool, claim: &JobClaim, outcome: &Result<
 
 /// Whether this analyze job requests the complete duplication report artifact.
 fn needs_report_artifact(kind: JobKind, input: &Value) -> bool {
-    kind == JobKind::Analyze
-        && input
-            .pointer("/analyze/duplication/report")
-            .and_then(Value::as_str)
-            == Some("artifact")
+    if kind != JobKind::Analyze {
+        return false;
+    }
+    if input
+        .pointer("/analyze/duplication/report")
+        .and_then(Value::as_str)
+        == Some("artifact")
+    {
+        return true;
+    }
+    match input.pointer("/analyze/families").and_then(Value::as_array) {
+        None => true,
+        Some(families) if families.is_empty() => true,
+        Some(families) => families
+            .iter()
+            .filter_map(Value::as_str)
+            .any(crate::runner::clean_code::is_clean_code_aspect),
+    }
 }
 
 /// Whether this job kind can return changed files and therefore needs an artifact upload
@@ -2276,22 +2289,31 @@ mod tests {
     }
 
     #[test]
-    fn report_artifact_transport_is_only_requested_by_duplication_artifact_mode() {
+    fn report_artifact_transport_is_requested_by_clean_code_and_duplication_artifact_jobs() {
         assert!(needs_report_artifact(
             JobKind::Analyze,
             &json!({"analyze": {"duplication": {"report": "artifact"}}})
         ));
+        assert!(needs_report_artifact(
+            JobKind::Analyze,
+            &json!({"analyze": {"families": ["duplication"]}})
+        ));
+        assert!(needs_report_artifact(
+            JobKind::Analyze,
+            &json!({"analyze": {"families": ["design", "documentation"]}})
+        ));
+        assert!(needs_report_artifact(
+            JobKind::Analyze,
+            &json!({"analyze": {}})
+        ));
+        assert!(needs_report_artifact(JobKind::Analyze, &json!({})));
         assert!(!needs_report_artifact(
             JobKind::Analyze,
-            &json!({"analyze": {"duplication": {"report": "inline"}}})
+            &json!({"analyze": {"families": ["structure", "complexity"]}})
         ));
         assert!(!needs_report_artifact(
             JobKind::Test,
             &json!({"analyze": {"duplication": {"report": "artifact"}}})
-        ));
-        assert!(!needs_report_artifact(
-            JobKind::Analyze,
-            &json!({"analyze": {"families": ["duplication"]}})
         ));
     }
 

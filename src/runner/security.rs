@@ -177,8 +177,8 @@ pub enum Verdict {
         checks: Vec<Check>,
         /// One report per requested family.
         families: Vec<FamilyReport>,
-        /// Complete report payload staged for the job artifact transport, when requested.
-        artifact: Option<Box<crate::runner::result::ReportArtifact>>,
+        /// Complete report payloads staged for the job artifact transport, when requested.
+        artifacts: Vec<crate::runner::result::ReportArtifact>,
     },
     /// Nothing here can be analysed; the job is `unsupported`, never green.
     Unsupported(String),
