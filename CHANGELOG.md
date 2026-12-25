@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Dev-container `open` and `dev-env resolve` at a historical revision no longer fail with
+  `tree_load_failed` on a workspace whose files include two identical files. Workspace blobs
+  are content-addressed, so two files with the same content share one `sha256`; the revision
+  tree loader consumed the shared blob for the first file (`blobs.remove`) and then reported
+  the blob missing for the second. Live 2026-12-25 on a fresh import of `nonagenticai/care-bus-agents`
+  (`web/src/lib/api/fixtures/procedure_published.json` and `procedure_version.json` are
+  byte-identical). Both loaders now share `workspace_store::tree_from_files`, which clones a
+  blob only for a hash more than one file uses.
 - Ecosystem detection for dev environments now resolves the deployment's configured built-in
   profile image (`CODING_DEV_ENV_IMAGE`, falling back to `CODING_RUNNER_IMAGE` — the
   digest-pinned runner image that carries every profile's toolchain). Previously it named a

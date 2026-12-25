@@ -1279,6 +1279,52 @@ pub async fn load_blobs(
     Ok(rows.into_iter().collect())
 }
 
+/// Assemble a workspace tree from one revision's file metadata and its loaded blobs.
+///
+/// Blobs are content-addressed: two files with identical content share one hash. A blob is moved
+/// out of the map only when exactly one file uses that hash; a hash several files share is cloned
+/// for each of them (moving it would leave every later file looking for a blob already consumed).
+///
+/// # Errors
+///
+/// `AppError::Unavailable` when a referenced blob is absent from `blobs`.
+pub fn tree_from_files(
+    workspace_id: &str,
+    files: Vec<FileMeta>,
+    mut blobs: HashMap<String, Vec<u8>>,
+) -> Result<Tree, AppError> {
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    for file in &files {
+        *uses.entry(file.sha256.clone()).or_insert(0) += 1;
+    }
+    let mut tree = Tree::new();
+    for file in files {
+        let shared = uses.get(&file.sha256).copied().unwrap_or(0) > 1;
+        let data = if shared {
+            blobs.get(&file.sha256).cloned()
+        } else {
+            blobs.remove(&file.sha256)
+        }
+        .ok_or_else(|| {
+            AppError::Unavailable(format!(
+                "workspace {workspace_id}: blob {} for {} is missing",
+                file.sha256, file.path
+            ))
+        })?;
+        let executable = file.executable();
+        let symlink = file.is_symlink();
+        tree.insert(
+            file.path,
+            TreeFile {
+                data,
+                executable,
+                symlink,
+            },
+        );
+    }
+    Ok(tree)
+}
+
 /// A consistent snapshot of one workspace: its metadata at the same instant as its full tree.
 ///
 /// The workspace row is locked `FOR SHARE` for the duration of the transaction so a concurrent
@@ -1369,25 +1415,7 @@ pub async fn load_snapshot(
         .await?;
     tx.commit().await?;
 
-    let mut tree = Tree::new();
-    for file in files {
-        let data = blobs.get(&file.sha256).cloned().ok_or_else(|| {
-            AppError::Unavailable(format!(
-                "workspace {id}: blob {} for {} is missing",
-                file.sha256, file.path
-            ))
-        })?;
-        let executable = file.executable();
-        let symlink = file.is_symlink();
-        tree.insert(
-            file.path,
-            TreeFile {
-                data,
-                executable,
-                symlink,
-            },
-        );
-    }
+    let tree = tree_from_files(id, files, blobs)?;
     Ok((meta, tree))
 }
 

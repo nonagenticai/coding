@@ -1043,6 +1043,75 @@ async fn dev_container_open_binds_workspace_and_persists() {
     db.finish().await;
 }
 
+/// Two files with identical content share one content-addressed blob. Opening the dev container
+/// must materialise both; consuming the shared blob for the first file left the second file
+/// looking for a missing blob (`tree_load_failed` — live 2026-12-25 on care-bus-agents, whose
+/// `web/src/lib/api/fixtures/procedure_published.json` and `procedure_version.json` are identical).
+#[tokio::test]
+async fn dev_container_open_handles_files_sharing_one_blob() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, _revision) = create_manifest_workspace(
+        &db.pool,
+        &[
+            ("fixtures/procedure_published.json", "{\"id\":1}\n"),
+            ("fixtures/procedure_version.json", "{\"id\":1}\n"),
+            ("README.md", "# demo\n"),
+        ],
+        json!({}),
+    )
+    .await;
+
+    let opened = open_container(&state, &workspace_id).await;
+    assert_eq!(opened["state"], "running", "{opened}");
+    assert_eq!(opened["last_error"], Value::Null, "{opened}");
+
+    let archives = mock.stdins();
+    assert_eq!(archives.len(), 1, "checkout materialisation archive sent");
+    let dir = unique_temp_dir("shared-blob");
+    source_archive::unpack(&archives[0], &dir).expect("unpack checkout archive");
+    for path in [
+        "fixtures/procedure_published.json",
+        "fixtures/procedure_version.json",
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(dir.join(path)).expect("duplicate-content file materialised"),
+            "{\"id\":1}\n",
+            "{path}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).expect("remove temp checkout");
+    db.finish().await;
+}
+
+/// `resolve` at an explicit historical revision loads that revision's tree; files sharing one
+/// blob must all be present there too.
+#[tokio::test]
+async fn dev_env_resolve_historical_revision_handles_shared_blob() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) = create_manifest_workspace(
+        &db.pool,
+        &[("fixtures/a.json", "same\n"), ("fixtures/b.json", "same\n")],
+        json!({}),
+    )
+    .await;
+    assert_eq!(revision, 1);
+    let revision = apply_write(&db.pool, &workspace_id, revision, "README.md", "v2\n").await;
+    assert_eq!(revision, 2);
+
+    let resolved = resolve(&state, json!({"workspace_id": workspace_id, "revision": 1})).await;
+    assert_eq!(resolved.status(), StatusCode::OK);
+    let body = body_json(resolved).await;
+    assert_eq!(body["revision"], 1);
+    assert_eq!(body["image"], IMAGE_A);
+
+    db.finish().await;
+}
+
 // @verify=CC-U10-02
 #[tokio::test]
 async fn dev_container_close_delete_and_reap_teardown() {
