@@ -191,9 +191,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
     for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     out
 }
@@ -626,16 +628,13 @@ async fn simulate_builder(manifest: &Value) -> BuilderSimulation {
         }
     };
     simulation.source_files = entries.iter().map(|file| file.path.clone()).collect();
-    let added = match entries.iter().find(|file| {
+    let Some(added) = entries.iter().find(|file| {
         file.path
             .strip_prefix("context/")
             .is_some_and(|path| !path.is_empty())
-    }) {
-        Some(file) => file,
-        None => {
-            simulation.simulated_error = Some("context archive carried no context file".to_owned());
-            return simulation;
-        }
+    }) else {
+        simulation.simulated_error = Some("context archive carried no context file".to_owned());
+        return simulation;
     };
     let added_name = added
         .path
