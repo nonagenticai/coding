@@ -480,7 +480,7 @@ fn parse_pack(pack: &[u8]) -> Result<Vec<HistoryObject>, AppError> {
         }
         let remaining = MAX_HISTORY_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
         match type_code {
-            1 | 2 | 3 | 4 => {
+            1..=4 => {
                 let (data, used) = inflate_at(pack, pos, remaining)?;
                 if u64::try_from(data.len()).ok() != Some(size) {
                     return Err(pack_error("object size does not match its header"));
@@ -569,7 +569,7 @@ fn parse_pack(pack: &[u8]) -> Result<Vec<HistoryObject>, AppError> {
         return Err(pack_error("pack length does not match its trailer"));
     }
     let digest = Sha1::digest(&pack[..pos]);
-    if &digest[..] != &pack[pos..pos + 20] {
+    if digest[..] != pack[pos..pos + 20] {
         return Err(pack_error("pack checksum mismatch"));
     }
     if !pending.is_empty() {

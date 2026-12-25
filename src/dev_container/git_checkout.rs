@@ -205,14 +205,15 @@ pub fn object_sha_hex(kind: &str, data: &[u8]) -> String {
     hex(&Sha1::digest(&raw))
 }
 
+/// One flat workspace tree entry: `(path, git mode, blob SHA-1)`.
+pub type GitTreeFile = (String, &'static str, String);
+
 /// The root tree SHA-1 and flat `(path, mode, blob sha)` entries of a workspace tree.
 ///
 /// # Errors
 ///
 /// `AppError::Unavailable` when an object cannot be written.
-pub fn git_tree_entries(
-    tree: &Tree,
-) -> Result<(String, Vec<(String, &'static str, String)>), AppError> {
+pub fn git_tree_entries(tree: &Tree) -> Result<(String, Vec<GitTreeFile>), AppError> {
     let mut objects = Objects::default();
     let root = objects.write_tree(tree)?;
     let files = tree
