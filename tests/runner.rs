@@ -3865,7 +3865,9 @@ exit 8"#;
 
 #[test]
 fn l7_runner_image_pins_language_toolchains() {
-    let dockerfile = include_str!("../images/runner/Dockerfile");
+    // U30: the language toolchain pins and the smoke that proves them live in the runner
+    // toolchain base image; images/runner/Dockerfile is the thin per-merge image on top of it.
+    let dockerfile = include_str!("../images/runner-base/Dockerfile");
     for needle in [
         "ARG NODE_VERSION=26.15.1",
         "ARG PNPM_VERSION=9.15.3",
