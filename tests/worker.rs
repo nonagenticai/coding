@@ -1270,11 +1270,35 @@ async fn analyze_base_snapshot_keeps_duplicate_files_sharing_one_blob() {
 }
 
 /// A missing base-revision blob fails the job instead of silently producing a snapshot with
-/// files omitted.
+/// files omitted. The workspace advances to a second revision that no longer references the
+/// deleted blob, so only `prepare_analyze_base_snapshot` — not the current-source load — can
+/// detect it.
 #[tokio::test]
 async fn analyze_base_snapshot_errors_on_missing_blob_instead_of_skipping_files() {
     let db = TestDb::new().await;
-    let (workspace_id, revision) = create_shared_blob_workspace(&db.pool).await;
+    let (workspace_id, base_revision) = create_shared_blob_workspace(&db.pool).await;
+    let ops = [
+        coding::workspace::EditOp::Write {
+            path: "fixtures/procedure_published.json".to_owned(),
+            text: Some("{\"id\":2}\n".to_owned()),
+            base64: None,
+            encoding: None,
+            executable: None,
+        },
+        coding::workspace::EditOp::Write {
+            path: "fixtures/procedure_version.json".to_owned(),
+            text: Some("{\"id\":3}\n".to_owned()),
+            base64: None,
+            encoding: None,
+            executable: None,
+        },
+    ];
+    let (current_revision, _) =
+        workspace_store::apply(&db.pool, TENANT, &workspace_id, Some(base_revision), &ops)
+            .await
+            .expect("advance workspace past the shared blob");
+    assert_eq!(current_revision, base_revision + 1);
+
     let sha = coding::workspace::sha256_hex(b"{\"id\":1}\n");
     let deleted = sqlx::query("DELETE FROM workspace_blobs WHERE tenant_id = $1 AND sha256 = $2")
         .bind(TENANT)
@@ -1291,7 +1315,7 @@ async fn analyze_base_snapshot_errors_on_missing_blob_instead_of_skipping_files(
         &db.pool,
         Some("http://coding.example.test:8687"),
         None,
-        analyze_claim(&workspace_id, revision),
+        analyze_claim(&workspace_id, base_revision),
     )
     .await
     .expect_err("a missing base blob must fail the job");
@@ -1301,6 +1325,12 @@ async fn analyze_base_snapshot_errors_on_missing_blob_instead_of_skipping_files(
         stub.inner.lock().expect("stub lock").created.is_empty(),
         "no Pod is created for an incomplete base snapshot"
     );
+    let sources: i64 = sqlx::query_scalar("SELECT count(*) FROM sources WHERE tenant_id = $1")
+        .bind(TENANT)
+        .fetch_one(&db.pool)
+        .await
+        .expect("count sources");
+    assert_eq!(sources, 0, "no base-snapshot upload is created");
     db.finish().await;
 }
 
