@@ -280,10 +280,30 @@ mod tests {
             (413, "workspace_too_large", ErrorClass::Limit),
             (400, "unsupported_job_kind", ErrorClass::Unsupported),
             (503, "unavailable", ErrorClass::InfraTransient),
+            (409, "workspace_blob_missing", ErrorClass::ConflictContent),
         ];
         for (status, code, expected) in cases {
             let error = AdapterError::from_http(status, &json!({"error": {"code": code}}), "body");
             assert_eq!(error.class, expected, "{status} {code}");
         }
+    }
+
+    /// A missing workspace blob is deterministic: the coding API answers `409
+    /// workspace_blob_missing` and the adapter must classify it as a non-retryable conflict, not
+    /// as `infra_transient`.
+    #[test]
+    fn missing_blob_conflict_is_not_retryable() {
+        let error = AdapterError::from_http(
+            409,
+            &json!({"error": {
+                "code": "workspace_blob_missing",
+                "message": "workspace w: blob abc for notes.txt is missing",
+                "retryable": false
+            }}),
+            "",
+        );
+        assert_eq!(error.class, ErrorClass::ConflictContent);
+        assert!(!error.retryable);
+        assert_eq!(error.server_code.as_deref(), Some("workspace_blob_missing"));
     }
 }

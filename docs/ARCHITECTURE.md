@@ -892,6 +892,8 @@ blobs referenced by revision manifests as well as by the current tree and base s
   omitted reads the current tree, an unknown revision is `404 revision_not_found`, a negative
   revision is `400 workspace_invalid`. The `workspace.read`/`workspace.blob` catalog descriptors
   expose the optional `revision` field, and the MCP `read_file`/`workspace_blob` tools accept it.
+  A workspace file whose content-addressed blob is missing from `workspace_blobs` answers
+  `409 workspace_blob_missing` (deterministic, non-retryable), never a transient `503`.
 - `POST /api/workspaces/apply` takes 1–200 operations (`write`, `edit`, `patch`, `delete`,
   `move`, `mkdir`; `move`/`delete` operate on a directory prefix when the path is not a file) in
   one transaction under the workspace row lock. `expected_revision` turns a lost

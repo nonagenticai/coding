@@ -1312,10 +1312,7 @@ pub(crate) async fn load_tree(
     let mut tree = Tree::new();
     for row in rows {
         let Some(bytes) = row.bytes else {
-            return Err(AppError::Unavailable(format!(
-                "workspace {workspace_id}: blob for {} is missing",
-                row.path
-            )));
+            return Err(workspace_store::blob_missing(workspace_id, None, &row.path));
         };
         let symlink = row.mode == crate::workspace::SYMLINK_MODE;
         let executable = row.mode & 0o111 != 0;
@@ -1359,7 +1356,8 @@ async fn tree_sha_at_revision(
 ///
 /// # Errors
 ///
-/// `AppError::Database` or `AppError::Unavailable` when a commit revision tree cannot be loaded.
+/// `AppError::Database`, or `409 workspace_blob_missing` when a commit revision tree references a
+/// blob absent from `workspace_blobs`.
 pub(crate) async fn checkout_commits(
     pool: &sqlx::PgPool,
     tenant: &str,
