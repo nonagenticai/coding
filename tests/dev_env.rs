@@ -316,7 +316,8 @@ async fn dev_env_containerfile_build_is_cached_by_content_digest() {
 
     // Simulate the builder Pod upload + service push completing for this content.
     let digest = format!("sha256:{}", "ab".repeat(32));
-    let image = format!("registry.internal:5000/coding-dev-env/{TENANT}/{content_hash}@{digest}");
+    let image =
+        format!("registry.example.test:5000/coding-dev-env/{TENANT}/{content_hash}@{digest}");
     coding::dev_env_build::record_completed(
         &db.pool,
         TENANT,
@@ -3713,7 +3714,7 @@ fn builder_deployment_prerequisites() {
     for needle in [
         "coding-dev-env-registry-egress",
         "namespace: coding",
-        "100.93.66.63/32",
+        "203.0.113.10/32",
         "port: 5000",
         "coding-runs-dev-env-builder-egress",
         "internal-ca",

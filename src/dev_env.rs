@@ -532,8 +532,7 @@ impl DevEnvPolicy {
         };
         // The deployment registry (where built dev-env images live, and where tags are resolved)
         // is always allowed; the allowlist governs base/external images.
-        let registry_host = dev_env_build::configured_registry_host();
-        if !registry_host.is_empty()
+        if let Some(registry_host) = dev_env_build::configured_registry_host()
             && !allowed
                 .iter()
                 .any(|entry| entry.eq_ignore_ascii_case(&registry_host))

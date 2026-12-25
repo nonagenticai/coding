@@ -34,8 +34,8 @@ use crate::workspace::{self, Tree, path_under_root, sha256_hex};
 
 /// `CODING_BUILDER_IMAGE`: the digest-pinned builder image (rootless `BuildKit` + `coding-builder`).
 pub const BUILDER_IMAGE_ENV: &str = "CODING_BUILDER_IMAGE";
-/// `CODING_DEV_ENV_REGISTRY_URL`: deployment registry base URL (default
-/// [`DEFAULT_REGISTRY_URL`]).
+/// `CODING_DEV_ENV_REGISTRY_URL`: deployment registry base URL (required; set by the
+/// deployment).
 pub const REGISTRY_URL_ENV: &str = "CODING_DEV_ENV_REGISTRY_URL";
 /// `CODING_DEV_ENV_REGISTRY_USERNAME`: service-held push credential user.
 pub const REGISTRY_USERNAME_ENV: &str = "CODING_DEV_ENV_REGISTRY_USERNAME";
@@ -43,8 +43,6 @@ pub const REGISTRY_USERNAME_ENV: &str = "CODING_DEV_ENV_REGISTRY_USERNAME";
 pub const REGISTRY_PASSWORD_ENV: &str = "CODING_DEV_ENV_REGISTRY_PASSWORD";
 /// `CODING_DEV_ENV_REGISTRY_CA_PATH`: PEM CA bundle for a self-signed deployment registry.
 pub const REGISTRY_CA_PATH_ENV: &str = "CODING_DEV_ENV_REGISTRY_CA_PATH";
-/// Default deployment registry URL.
-pub const DEFAULT_REGISTRY_URL: &str = "https://registry.internal:5000";
 /// Repository prefix under which built dev-env images live.
 pub const REGISTRY_PATH_PREFIX: &str = "coding-dev-env";
 /// Timeout of one builder job, in seconds.
@@ -187,7 +185,7 @@ pub struct OciImage {
 /// Deployment registry configuration and service-held credential.
 #[derive(Debug, Clone)]
 pub struct RegistryPolicy {
-    /// Registry base URL, e.g. `https://registry.internal:5000`.
+    /// Registry base URL from [`REGISTRY_URL_ENV`].
     pub url: String,
     /// Service-held registry username, when configured.
     pub username: Option<String>,
@@ -205,8 +203,13 @@ impl RegistryPolicy {
     /// `dev_env_registry_unavailable` when `CODING_DEV_ENV_REGISTRY_CA_PATH` is set but cannot be
     /// read, or when the HTTP client cannot be built.
     pub fn from_env() -> Result<Self, AppError> {
-        let url =
-            non_empty_env(REGISTRY_URL_ENV).unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_owned());
+        let url = non_empty_env(REGISTRY_URL_ENV).ok_or_else(|| {
+            AppError::coded(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "dev_env_registry_unavailable",
+                format!("{REGISTRY_URL_ENV} is not set"),
+            )
+        })?;
         let username = non_empty_env(REGISTRY_USERNAME_ENV);
         let password = non_empty_env(REGISTRY_PASSWORD_ENV);
         let ca_pem = match non_empty_env(REGISTRY_CA_PATH_ENV) {
@@ -290,9 +293,8 @@ pub fn host_from_url(url: &str) -> String {
 
 /// The configured deployment registry host, read without touching the filesystem.
 #[must_use]
-pub fn configured_registry_host() -> String {
-    let url = non_empty_env(REGISTRY_URL_ENV).unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_owned());
-    host_from_url(&url)
+pub fn configured_registry_host() -> Option<String> {
+    non_empty_env(REGISTRY_URL_ENV).map(|url| host_from_url(&url))
 }
 
 /// The tenant-scoped repository path for one content-addressed build.
