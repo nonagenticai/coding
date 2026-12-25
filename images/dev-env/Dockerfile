@@ -29,6 +29,9 @@ ARG BUILDKIT_SHA256
 # subordinate-id configuration needs root at build time only.
 USER root
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+# Debian installs dockerd/docker-proxy under /usr/sbin, which the runner image's PATH drops;
+# prepend the sbin directories so dockerd-rootless.sh finds dockerd and docker-proxy at runtime.
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}
 
 # Rootless Docker engine + CLI + buildx + compose CLI plugin, and the rootlesskit network and
 # filesystem helpers. PostgreSQL 19 (postgres:19 base) and redis-server (runner image) are kept

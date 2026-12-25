@@ -102,15 +102,15 @@ jobs:
           docker run --rm --read-only --tmpfs /tmp:rw,size=1g --user 65532:65532 \
             --entrypoint /bin/bash "$IMG" -c '
             set -euo pipefail
-            export PATH="/usr/lib/postgresql/19/bin:$PATH"
+            export HOME=/tmp PATH="/usr/lib/postgresql/19/bin:$PATH"
             initdb -D /tmp/pgdata -A trust -U postgres --no-locale -E UTF8 >/tmp/initdb.log
             pg_ctl -D /tmp/pgdata -o "-h 127.0.0.1 -p 5432 -k /tmp" -l /tmp/pg.log start >/dev/null
             trap "pg_ctl -D /tmp/pgdata stop -m fast >/dev/null 2>&1 || true" EXIT
             version="$(psql -h 127.0.0.1 -U postgres -tAc "select version()")"
             echo "$version"
             echo "$version" | grep -q "PostgreSQL 19"
-            redis-server --bind 127.0.0.1 --port 6379 --save "" --appendonly no --daemonize yes \
-              >/tmp/redis.log 2>&1
+            redis-server --bind 127.0.0.1 --port 6379 --save "" --appendonly no \
+              --dir /tmp --pidfile /tmp/redis.pid --daemonize yes >/tmp/redis.log 2>&1
             timeout 10 bash -c "until (echo >/dev/tcp/127.0.0.1/6379) 2>/dev/null; do sleep 0.2; done"
             echo "postgres 19 + redis ready"
           '
