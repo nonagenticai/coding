@@ -703,7 +703,7 @@ fn analyze_clean_code_action_serves_summary_contract() {
         .expect("MCP tool properties");
     for field in &entry.fields {
         assert!(
-            properties.contains_key(&field.name),
+            properties.contains_key(field.name.as_str()),
             "MCP tool is missing catalog field {}",
             field.name
         );
