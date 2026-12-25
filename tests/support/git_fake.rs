@@ -13,6 +13,7 @@
 )] // reason: shared test helpers; not every helper is used in each binary.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 
@@ -47,7 +48,7 @@ pub fn blob_sha(data: &[u8]) -> String {
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
+        let _ = write!(out, "{byte:02x}");
     }
     out
 }
@@ -172,16 +173,18 @@ pub fn commit_sha(
 ) -> String {
     let mut body = format!("tree {tree}\n");
     for parent in parents {
-        body.push_str(&format!("parent {parent}\n"));
+        let _ = writeln!(body, "parent {parent}");
     }
-    body.push_str(&format!(
-        "author {author_name} <{author_email}> {} +0000\n",
+    let _ = writeln!(
+        body,
+        "author {author_name} <{author_email}> {} +0000",
         iso_to_epoch(author_date)
-    ));
-    body.push_str(&format!(
-        "committer {committer_name} <{committer_email}> {} +0000\n\n",
+    );
+    let _ = writeln!(
+        body,
+        "committer {committer_name} <{committer_email}> {} +0000\n",
         iso_to_epoch(committer_date)
-    ));
+    );
     body.push_str(&normalize_message(message));
     object_sha("commit", body.as_bytes())
 }
@@ -198,10 +201,10 @@ pub fn commit_sha_at(
 ) -> (String, Vec<u8>) {
     let mut body = format!("tree {tree}\n");
     for parent in parents {
-        body.push_str(&format!("parent {parent}\n"));
+        let _ = writeln!(body, "parent {parent}");
     }
-    body.push_str(&format!("author {author} <{email}> {epoch} +0000\n"));
-    body.push_str(&format!("committer {author} <{email}> {epoch} +0000\n\n"));
+    let _ = writeln!(body, "author {author} <{email}> {epoch} +0000");
+    let _ = writeln!(body, "committer {author} <{email}> {epoch} +0000\n");
     body.push_str(&normalize_message(message));
     let sha = object_sha("commit", body.as_bytes());
     (sha, body.into_bytes())
