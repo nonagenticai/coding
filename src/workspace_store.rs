@@ -1288,10 +1288,10 @@ pub async fn load_blobs(
 /// # Errors
 ///
 /// `AppError::Unavailable` when a referenced blob is absent from `blobs`.
-pub fn tree_from_files(
+pub fn tree_from_files<S: std::hash::BuildHasher>(
     workspace_id: &str,
     files: Vec<FileMeta>,
-    mut blobs: HashMap<String, Vec<u8>>,
+    mut blobs: HashMap<String, Vec<u8>, S>,
 ) -> Result<Tree, AppError> {
     let mut uses: HashMap<String, usize> = HashMap::new();
     for file in &files {
