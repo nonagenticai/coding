@@ -20,6 +20,9 @@ use coding::repo_create::execute_with_allowlist;
 use coding::store::{JobClaim, LeaseOwner};
 use coding::{AppState, app};
 
+#[path = "support/tenant_seed.rs"]
+mod tenant_seed;
+
 const REPO: &str = "acme/new-rs";
 
 #[derive(Clone, Default)]
@@ -223,32 +226,36 @@ async fn the_route_refuses_a_non_allowlisted_org() {
     coding::db::migrate(&pool)
         .await
         .expect("migrate TEST_DATABASE_URL");
+    let tenant = format!("repo-create-route-{}", std::process::id());
+    let root =
+        tenant_seed::seed_tenant(&pool, &tenant, "1", "2", &[], &[], None, &["allowed"]).await;
     let state = AppState {
         pool: pool.clone(),
         default_tenant: None,
         source_repos: Vec::new(),
         output_repos: Vec::new(),
         github_app: None,
-        create_orgs: vec!["allowed".to_owned()],
+        create_orgs: Vec::new(),
         github_admin_repos: Vec::new(),
         mcp_http: None,
-        github_key_root: None,
+        github_key_root: Some(root.path().to_path_buf()),
     };
     let body = json!({"kind": "repo_create", "input": {"repo_create": {"repo": REPO}}});
     let resp = app(state)
         .oneshot(
             Request::post("/api/jobs")
                 .header("content-type", "application/json")
-                .header("x-tenant-id", "tenant")
+                .header("x-tenant-id", tenant.as_str())
                 .body(Body::from(body.to_string()))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let value: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value["error"]["code"], "create_org_not_allowed");
+    tenant_seed::cleanup_config(&pool, &tenant).await;
     pool.close().await;
 }
 

@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 /// `CODING_GITHUB_APP_ID`.
@@ -64,9 +65,11 @@ pub const TENANT_KEY_ROOT_ENV: &str = "CODING_GITHUB_TENANT_KEY_ROOT";
 /// Largest tenant PEM file accepted from a tenant key reference.
 const MAX_TENANT_KEY_BYTES: u64 = 64 * 1024;
 
-/// How long a minted installation token is reused. GitHub issues them for an hour; the margin
-/// covers clock skew and the longest clone.
+/// How long a minted installation token is reused when GitHub omits `expires_at`. GitHub issues
+/// them for an hour; the margin covers clock skew and the longest clone.
 const TOKEN_TTL: Duration = Duration::from_mins(50);
+/// Refresh a cached installation token this long before the expiry GitHub returned.
+const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 /// The JWT's lifetime: GitHub rejects anything over 10 minutes.
 const JWT_TTL_SECONDS: u64 = 540;
 /// How far in the past `iat` sits, for a worker whose clock runs slightly fast.
@@ -76,6 +79,12 @@ const JWT_BACKDATE_SECONDS: u64 = 60;
 /// private key ever lands in the repository (the estate's secret scan would — correctly — flag it).
 type Signer = Box<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
 
+/// A cached installation token with the instant it stops being reused.
+struct CachedToken {
+    token: String,
+    expires_at: Instant,
+}
+
 /// One App identity, with its own cached installation token.
 struct Identity {
     app_id: String,
@@ -83,7 +92,7 @@ struct Identity {
     sign: Signer,
     /// Where the API answers. Overridable so a test can point it at a local server.
     api_base: String,
-    cached: Mutex<Option<(String, Instant)>>,
+    cached: Mutex<Option<CachedToken>>,
 }
 
 impl Identity {
@@ -117,24 +126,20 @@ impl Identity {
         }
     }
 
-    /// Build one App identity from a tenant's private-key reference. The reference is confined
-    /// to the tenant's own key directory (or its own environment variable) by
-    /// [`read_tenant_key_reference`].
+    /// Build one App identity from tenant key bytes already read from a confined reference.
     ///
     /// # Errors
     ///
-    /// A `String` naming the failure when the reference is refused, cannot be read, or is not an
-    /// RSA key. The message never carries key material.
-    fn from_key_ref(
-        tenant: &str,
+    /// A `String` naming the failure when the bytes are not an RSA key. The message never carries
+    /// key material.
+    fn from_pem(
         app_id: &str,
         installation_id: &str,
         key_ref: &str,
-        key_root: Option<&Path>,
+        pem: &[u8],
         api_base: &str,
     ) -> Result<Self, String> {
-        let pem = read_tenant_key_reference(tenant, key_ref, key_root)?;
-        let key = parse_private_key(&pem)
+        let key = parse_private_key(pem)
             .map_err(|err| format!("private_key_ref {key_ref} is not an RSA key: {err}"))?;
         Ok(Self {
             app_id: app_id.to_owned(),
@@ -159,18 +164,33 @@ impl Identity {
         // The lock covers the cache, never the mint: holding it across `mint().await` lets one
         // hung token request block every clone and delivery in the process. A concurrent pair of
         // callers may mint twice; an installation token is not single-use, so that is harmless.
-        if let Some((token, minted)) = self.cached.lock().await.as_ref()
-            && minted.elapsed() < TOKEN_TTL
+        if let Some(cached) = self.cached.lock().await.as_ref()
+            && Instant::now() + TOKEN_REFRESH_MARGIN < cached.expires_at
         {
-            return Ok(token.clone());
+            return Ok(cached.token.clone());
         }
-        let token = self.mint().await?;
-        *self.cached.lock().await = Some((token.clone(), Instant::now()));
-        Ok(token)
+        let minted = self.mint().await?;
+        let now = Instant::now();
+        let expires_at = minted
+            .expires_at
+            .as_deref()
+            .and_then(remaining_until)
+            .map_or(now + TOKEN_TTL, |remaining| now + remaining);
+        // A token GitHub already reports as expired (or about to) is returned for this call but
+        // not cached, so the next call mints a fresh one instead of reusing a dead token.
+        *self.cached.lock().await = if expires_at > now + TOKEN_REFRESH_MARGIN {
+            Some(CachedToken {
+                token: minted.token.clone(),
+                expires_at,
+            })
+        } else {
+            None
+        };
+        Ok(minted.token)
     }
 
     /// Exchange a fresh App JWT for an installation token.
-    async fn mint(&self) -> Result<String, String> {
+    async fn mint(&self) -> Result<Minted, String> {
         let jwt = self.jwt()?;
         let url = format!(
             "{}/app/installations/{}/access_tokens",
@@ -205,7 +225,7 @@ impl Identity {
         if minted.token.is_empty() {
             return Err("GitHub returned an empty installation token".to_owned());
         }
-        Ok(minted.token)
+        Ok(minted)
     }
 
     /// The App JWT: RS256 over `header.payload`, valid for [`JWT_TTL_SECONDS`].
@@ -501,9 +521,14 @@ impl GitHubApp {
         private_key_ref: &str,
         key_root: Option<&Path>,
     ) -> Result<Self, String> {
+        // Read the key material before the cache lookup and fingerprint it: rotating the file (or
+        // the tenant's key variable) changes the fingerprint, so the next call builds a new
+        // identity and mints with the rotated key without a restart.
+        let pem = read_tenant_key_reference(tenant, private_key_ref, key_root)?;
         let root_key = key_root.map_or_default(|path| path.to_string_lossy().into_owned());
         let key = format!(
-            "{tenant}\u{1f}{app_id}\u{1f}{installation_id}\u{1f}{private_key_ref}\u{1f}{root_key}"
+            "{tenant}\u{1f}{app_id}\u{1f}{installation_id}\u{1f}{private_key_ref}\u{1f}{root_key}\u{1f}{}",
+            sha256_hex(&pem)
         );
         let identity = {
             let mut cache = match self.tenant_identities.lock() {
@@ -513,12 +538,11 @@ impl GitHubApp {
             if let Some(existing) = cache.get(&key) {
                 Arc::clone(existing)
             } else {
-                let created = Arc::new(Identity::from_key_ref(
-                    tenant,
+                let created = Arc::new(Identity::from_pem(
                     app_id,
                     installation_id,
                     private_key_ref,
-                    key_root,
+                    &pem,
                     &self.api_base,
                 )?);
                 cache.insert(key, Arc::clone(&created));
@@ -532,6 +556,28 @@ impl GitHubApp {
             api_base: self.api_base.clone(),
             tenant_identities: new_tenant_identity_cache(),
         })
+    }
+
+    /// Whether a user-scoped token is configured on this credential set.
+    #[must_use]
+    pub fn has_user_token(&self) -> bool {
+        self.user_token.is_some()
+    }
+
+    /// The configured primary App id, when a primary App is present.
+    #[must_use]
+    pub fn primary_app_id(&self) -> Option<&str> {
+        self.primary
+            .as_ref()
+            .map(|identity| identity.app_id.as_str())
+    }
+
+    /// The configured primary App installation id, when a primary App is present.
+    #[must_use]
+    pub fn primary_installation_id(&self) -> Option<&str> {
+        self.primary
+            .as_ref()
+            .map(|identity| identity.installation_id.as_str())
     }
 
     /// Use a user-scoped GitHub token for every call (tests and composition).
@@ -699,6 +745,78 @@ fn parse_owners(value: Option<&str>) -> Vec<String> {
 #[derive(Debug, Deserialize)]
 struct Minted {
     token: String,
+    /// ISO-8601 UTC time GitHub reports the token expires, e.g. `2026-12-25T12:00:00Z`.
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+/// Lower-case hex SHA-256 of `bytes`, used to fingerprint key material for the identity cache.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest.as_slice() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// How long until GitHub's `expires_at` timestamp (ISO-8601 UTC `YYYY-MM-DDTHH:MM:SSZ`), relative
+/// to the wall clock. `None` when the value is malformed; `Some(Duration::ZERO)` when passed.
+fn remaining_until(expires_at: &str) -> Option<Duration> {
+    let trimmed = expires_at.trim();
+    if trimmed.len() < 20 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = trimmed.get(0..4)?.parse().ok()?;
+    let month: u32 = trimmed.get(5..7)?.parse().ok()?;
+    let day: u32 = trimmed.get(8..10)?.parse().ok()?;
+    let hour: i64 = trimmed.get(11..13)?.parse().ok()?;
+    let minute: i64 = trimmed.get(14..16)?.parse().ok()?;
+    let second: i64 = trimmed.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let days = days_from_civil(year, i64::from(month), i64::from(day));
+    let expires_epoch =
+        days.checked_mul(86_400)? + hour.checked_mul(3_600)? + minute.checked_mul(60)? + second;
+    let now_epoch = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+    )
+    .ok()?;
+    let remaining = expires_epoch.checked_sub(now_epoch)?;
+    if remaining <= 0 {
+        return Some(Duration::ZERO);
+    }
+    Some(Duration::from_secs(u64::try_from(remaining).ok()?))
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian calendar date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_index = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// Whether a clone URL names github.com over TLS. Only these receive an installation token: the
@@ -797,9 +915,16 @@ fn valid_tenant_key_component(tenant: &str) -> bool {
 /// Hex-encodes the tenant id, so the derivation is injective: distinct tenant ids, including
 /// case variants such as `acme` and `Acme`, map to distinct variable names. An `env:`
 /// reference can never probe another tenant's or the deployment's environment.
+#[cfg(test)]
 fn tenant_key_env_name(tenant: &str) -> String {
+    tenant_secret_env_name("CODING_TENANT_GITHUB_KEY_", tenant)
+}
+
+/// Hex-encode the tenant id into a per-tenant environment variable name, so the derivation is
+/// injective and cannot probe another tenant's or the deployment's environment.
+fn tenant_secret_env_name(prefix: &str, tenant: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut name = String::from("CODING_TENANT_GITHUB_KEY_");
+    let mut name = String::from(prefix);
     for byte in tenant.bytes() {
         name.push(char::from(HEX[usize::from(byte >> 4)]));
         name.push(char::from(HEX[usize::from(byte & 0x0f)]));
@@ -807,12 +932,12 @@ fn tenant_key_env_name(tenant: &str) -> String {
     name
 }
 
-/// Read the PEM bytes a tenant's `private_key_ref` names.
+/// Read the bytes a tenant's secret reference names, confined to that tenant.
 ///
 /// Supported references:
-/// * `env:NAME` — only the tenant's own `CODING_TENANT_GITHUB_KEY_<HEX>` variable, where
-///   `<HEX>` is the uppercase hex of the tenant id bytes, so an `env:` reference cannot read
-///   another tenant's or the deployment's environment.
+/// * `env:NAME` — only the tenant's own `<env_prefix><HEX>` variable, where `<HEX>` is the
+///   uppercase hex of the tenant id bytes, so an `env:` reference cannot read another tenant's
+///   or the deployment's environment.
 /// * a relative path below `<CODING_GITHUB_TENANT_KEY_ROOT>/<tenant>/` (optionally prefixed
 ///   `file:`), typically a Secret mounted for that tenant. Only plain path components are
 ///   accepted, the canonicalized target must stay inside the tenant's own directory (so `..`
@@ -820,30 +945,27 @@ fn tenant_key_env_name(tenant: &str) -> String {
 ///
 /// Tenant input never reaches `std::fs::read` unconfined (path-injection alert
 /// `rust/path-injection` on this function); the containment below is the fix.
-///
-/// # Errors
-///
-/// A `String` naming the failure when the reference is refused, cannot be resolved or read, or
-/// the `env:` variable is unset or empty. The message never carries key material.
-pub fn read_tenant_key_reference(
+fn read_tenant_secret_reference(
     tenant: &str,
-    key_ref: &str,
+    reference: &str,
     key_root: Option<&Path>,
+    env_prefix: &str,
+    label: &str,
 ) -> Result<Vec<u8>, String> {
     if !valid_tenant_key_component(tenant) {
         return Err("tenant id cannot name a key directory".to_owned());
     }
-    if let Some(name) = key_ref.strip_prefix("env:") {
-        let expected = tenant_key_env_name(tenant);
+    if let Some(name) = reference.strip_prefix("env:") {
+        let expected = tenant_secret_env_name(env_prefix, tenant);
         if name != expected {
             return Err(format!(
-                "private_key_ref env {name} is not permitted; only {expected} is readable"
+                "{label} env {name} is not permitted; only {expected} is readable"
             ));
         }
-        let value = std::env::var(&expected)
-            .map_err(|_| format!("private_key_ref env {expected} is not set"))?;
+        let value =
+            std::env::var(&expected).map_err(|_| format!("{label} env {expected} is not set"))?;
         if value.trim().is_empty() {
-            return Err(format!("private_key_ref env {expected} is empty"));
+            return Err(format!("{label} env {expected} is empty"));
         }
         return Ok(value.into_bytes());
     }
@@ -852,7 +974,7 @@ pub fn read_tenant_key_reference(
     })?;
     let canonical_root = std::fs::canonicalize(root)
         .map_err(|_| format!("{TENANT_KEY_ROOT_ENV} cannot be resolved"))?;
-    let relative = key_ref.strip_prefix("file:").unwrap_or(key_ref);
+    let relative = reference.strip_prefix("file:").unwrap_or(reference);
     let relative_path = Path::new(relative);
     let plain_relative = !relative.is_empty()
         && relative.len() <= 512
@@ -861,7 +983,7 @@ pub fn read_tenant_key_reference(
             .all(|component| matches!(component, Component::Normal(_)));
     if !plain_relative {
         return Err(format!(
-            "private_key_ref {key_ref:?} must be a relative path below the tenant key directory"
+            "{label} {reference:?} must be a relative path below the tenant key directory"
         ));
     }
     let tenant_dir = std::fs::canonicalize(canonical_root.join(tenant))
@@ -872,37 +994,100 @@ pub fn read_tenant_key_reference(
         ));
     }
     let candidate = std::fs::canonicalize(tenant_dir.join(relative_path))
-        .map_err(|err| format!("private_key_ref {key_ref} cannot be resolved: {err}"))?;
+        .map_err(|err| format!("{label} {reference} cannot be resolved: {err}"))?;
     if !candidate.starts_with(&tenant_dir) {
         return Err(format!(
-            "private_key_ref {key_ref} resolves outside the tenant key directory"
+            "{label} {reference} resolves outside the tenant key directory"
         ));
     }
     // Open once and check + read through the handle, capped at the key size, so the size check
     // and the read apply to the same file even if the path is replaced.
     let file = std::fs::File::open(&candidate)
-        .map_err(|err| format!("private_key_ref {key_ref} cannot be read: {err}"))?;
+        .map_err(|err| format!("{label} {reference} cannot be read: {err}"))?;
     let metadata = file
         .metadata()
-        .map_err(|err| format!("private_key_ref {key_ref} cannot be read: {err}"))?;
+        .map_err(|err| format!("{label} {reference} cannot be read: {err}"))?;
     if !metadata.is_file() {
-        return Err(format!("private_key_ref {key_ref} is not a regular file"));
+        return Err(format!("{label} {reference} is not a regular file"));
     }
     if metadata.len() > MAX_TENANT_KEY_BYTES {
         return Err(format!(
-            "private_key_ref {key_ref} exceeds the {MAX_TENANT_KEY_BYTES}-byte key cap"
+            "{label} {reference} exceeds the {MAX_TENANT_KEY_BYTES}-byte key cap"
         ));
     }
-    let mut pem = Vec::new();
+    let mut bytes = Vec::new();
     file.take(MAX_TENANT_KEY_BYTES + 1)
-        .read_to_end(&mut pem)
-        .map_err(|err| format!("private_key_ref {key_ref} cannot be read: {err}"))?;
-    if u64::try_from(pem.len()).is_ok_and(|len| len > MAX_TENANT_KEY_BYTES) {
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("{label} {reference} cannot be read: {err}"))?;
+    if u64::try_from(bytes.len()).is_ok_and(|len| len > MAX_TENANT_KEY_BYTES) {
         return Err(format!(
-            "private_key_ref {key_ref} exceeds the {MAX_TENANT_KEY_BYTES}-byte key cap"
+            "{label} {reference} exceeds the {MAX_TENANT_KEY_BYTES}-byte key cap"
         ));
     }
-    Ok(pem)
+    Ok(bytes)
+}
+
+/// Read the PEM bytes a tenant's `private_key_ref` names (see [`read_tenant_secret_reference`]
+/// for the supported reference forms).
+///
+/// # Errors
+///
+/// A `String` naming the failure when the reference is refused, cannot be resolved or read, or
+/// the `env:` variable is unset or empty. The message never carries key material.
+pub fn read_tenant_key_reference(
+    tenant: &str,
+    key_ref: &str,
+    key_root: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    read_tenant_secret_reference(
+        tenant,
+        key_ref,
+        key_root,
+        "CODING_TENANT_GITHUB_KEY_",
+        "private_key_ref",
+    )
+}
+
+/// Read the user-scoped token bytes a tenant's `user_token_ref` names (same confinement as
+/// [`read_tenant_key_reference`]). The bytes are a credential and are never logged or returned.
+///
+/// # Errors
+///
+/// A `String` naming the failure when the reference is refused, cannot be resolved or read, or
+/// the `env:` variable is unset or empty. The message never carries the token.
+pub fn read_tenant_user_token_reference(
+    tenant: &str,
+    token_ref: &str,
+    key_root: Option<&Path>,
+) -> Result<String, String> {
+    let bytes = read_tenant_secret_reference(
+        tenant,
+        token_ref,
+        key_root,
+        "CODING_TENANT_GITHUB_TOKEN_",
+        "user_token_ref",
+    )?;
+    let token = String::from_utf8(bytes)
+        .map_err(|_| "user_token_ref is not valid UTF-8".to_owned())?
+        .trim()
+        .to_owned();
+    if token.is_empty() {
+        return Err("user_token_ref is empty".to_owned());
+    }
+    Ok(token)
+}
+
+/// Validate that a tenant's `user_token_ref` resolves to a non-empty token without keeping it.
+///
+/// # Errors
+///
+/// A `String` naming the failure when the reference is refused, cannot be read, or is empty.
+pub fn validate_user_token_reference(
+    tenant: &str,
+    token_ref: &str,
+    key_root: Option<&Path>,
+) -> Result<(), String> {
+    read_tenant_user_token_reference(tenant, token_ref, key_root).map(|_| ())
 }
 
 /// Validate that a tenant's `private_key_ref` resolves to a parseable RSA private key without

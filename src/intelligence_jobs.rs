@@ -290,7 +290,9 @@ async fn materialize(
                     kind.as_str()
                 )));
             };
-            let allowlist = crate::allowlist::configured_source_repos();
+            let allowlist = crate::tenant_github::source_allowlist(pool, &claim.tenant_id)
+                .await
+                .map_err(app_to_job)?;
             let fetched = crate::workspace_git::fetch_tree(github_app, &allowlist, &repo, git_ref)
                 .await
                 .map_err(app_to_job)?;

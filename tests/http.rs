@@ -15,6 +15,9 @@ use tower::ServiceExt;
 use coding::tenant::TenantId;
 use coding::{AppState, app, openapi};
 
+#[path = "support/tenant_seed.rs"]
+mod tenant_seed;
+
 /// A repository the read tests allowlist, and a full commit for `repo_file`.
 const READ_REPO: &str = "fixture/read";
 const READ_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -704,8 +707,9 @@ async fn image_is_refused_on_kinds_that_scan_a_tree() {
 #[tokio::test]
 async fn report_and_mutating_kinds_accept_multi_source_validation() {
     let (mut state, pool) = state_with_db().await;
-    state.source_repos = vec!["o/*".to_owned()];
     let tenant = unique_tenant("http-multi-validate");
+    let root = tenant_seed::seed_tenant(&pool, &tenant, "1", "2", &["o/*"], &[], None, &[]).await;
+    state.github_key_root = Some(root.path().to_path_buf());
     for kind in [
         "crate_map",
         "dependency_upgrade",
@@ -746,6 +750,7 @@ async fn report_and_mutating_kinds_accept_multi_source_validation() {
         .execute(&pool)
         .await
         .expect("cleanup");
+    tenant_seed::cleanup_config(&pool, &tenant).await;
     pool.close().await;
 }
 
@@ -814,28 +819,35 @@ async fn state_with_db() -> (AppState, sqlx::PgPool) {
 #[tokio::test]
 async fn a_read_job_for_a_non_allowlisted_repo_is_refused() {
     let (mut state, pool) = state_with_db().await;
-    state.source_repos = vec!["allowed/repo".to_owned()];
+    let tenant = unique_tenant("http-read-deny");
+    let root =
+        tenant_seed::seed_tenant(&pool, &tenant, "1", "2", &["allowed/repo"], &[], None, &[]).await;
+    state.github_key_root = Some(root.path().to_path_buf());
     let resp = post_job(
         state,
-        "contract-tenant",
+        &tenant,
         serde_json::json!({
             "kind": "repo_tree",
             "input": {"read": {"repo": "evil/repo", "ref": "main"}}
         }),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     let body = body_json(resp).await;
     assert_eq!(body["error"]["code"], "source_repo_not_allowed", "{body}");
     assert_eq!(body["error"]["retryable"], false, "{body}");
+    tenant_seed::cleanup_config(&pool, &tenant).await;
     pool.close().await;
 }
 
 /// A read job for an allowlisted repository is created; an unknown field inside `read` is a 400.
 #[tokio::test]
 async fn a_read_job_is_created() {
-    let (state, pool) = state_with_db().await;
+    let (mut state, pool) = state_with_db().await;
     let tenant = unique_tenant("http-read");
+    let root =
+        tenant_seed::seed_tenant(&pool, &tenant, "1", "2", &[READ_REPO], &[], None, &[]).await;
+    state.github_key_root = Some(root.path().to_path_buf());
 
     let resp = post_job(
         state.clone(),
@@ -883,6 +895,7 @@ async fn a_read_job_is_created() {
         .execute(&pool)
         .await
         .expect("cleanup");
+    tenant_seed::cleanup_config(&pool, &tenant).await;
     pool.close().await;
 }
 
@@ -937,8 +950,9 @@ async fn create_job_with_an_inline_source_is_202_and_stores_the_typed_input() {
 #[tokio::test]
 async fn a_multi_source_job_is_202_and_stores_every_named_source() {
     let (mut state, pool) = state_with_db().await;
-    state.source_repos.push("o/*".to_owned());
     let tenant = unique_tenant("http-sources");
+    let root = tenant_seed::seed_tenant(&pool, &tenant, "1", "2", &["o/*"], &[], None, &[]).await;
+    state.github_key_root = Some(root.path().to_path_buf());
 
     let resp = post_job(
         state,
@@ -975,6 +989,7 @@ async fn a_multi_source_job_is_202_and_stores_every_named_source() {
         .execute(&pool)
         .await
         .expect("cleanup");
+    tenant_seed::cleanup_config(&pool, &tenant).await;
     pool.close().await;
 }
 
@@ -1590,15 +1605,31 @@ async fn github_route_rejects_unknown_fields_ops_and_bounded_inputs() {
 #[tokio::test]
 async fn github_route_enforces_allowlists_before_any_github_call() {
     let (mut state, pool) = state_with_db().await;
-    state.source_repos = vec!["fixture/allowed".to_owned()];
-    state.output_repos = vec!["fixture/allowed".to_owned()];
-    state.github_admin_repos = Vec::new();
+    let tenant = unique_tenant("http-gateway-allow");
+    let root = tenant_seed::seed_tenant(
+        &pool,
+        &tenant,
+        "1",
+        "2",
+        &["fixture/allowed"],
+        &["fixture/out"],
+        Some(&["fixture/admin"]),
+        &[],
+    )
+    .await;
+    state.github_key_root = Some(root.path().to_path_buf());
+    // An unreachable API base proves refusal/authorization ordering without touching GitHub.
+    state.github_app = Some(std::sync::Arc::new(
+        coding::github_app::GitHubApp::with_signer("1", "2", "http://127.0.0.1:1", |_| {
+            Ok(vec![1u8; 256])
+        }),
+    ));
 
-    // A read off CODING_SOURCE_REPOS is refused as github_permission_denied, not 503 for the
-    // absent App: the allowlist check precedes the App and every GitHub call.
+    // A read off the tenant source allowlist is refused as github_permission_denied before any
+    // GitHub call.
     let resp = post_github(
         state.clone(),
-        Some("tenant"),
+        Some(&tenant),
         serde_json::json!({"op": "issues_get", "repo": "fixture/denied", "issue_number": 1}),
     )
     .await;
@@ -1607,11 +1638,11 @@ async fn github_route_enforces_allowlists_before_any_github_call() {
     assert_eq!(value["error"]["code"], "github_permission_denied");
     assert_eq!(value["error"]["retryable"], false);
 
-    // An ordinary write off CODING_OUTPUT_REPOS is refused the same way.
+    // An ordinary write off the tenant output allowlist is refused the same way.
     let resp = post_github(
         state.clone(),
-        Some("tenant"),
-        serde_json::json!({"op": "issues_create", "repo": "fixture/denied", "title": "hi"}),
+        Some(&tenant),
+        serde_json::json!({"op": "issues_create", "repo": "fixture/allowed", "title": "hi"}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -1620,26 +1651,10 @@ async fn github_route_enforces_allowlists_before_any_github_call() {
         "github_permission_denied"
     );
 
-    // An allowlisted read with no App configured reaches the typed not-configured answer.
-    state.output_repos.clear();
+    // Merge is an elevated write: the tenant admin allowlist refuses an output-only repo.
     let resp = post_github(
         state.clone(),
-        Some("tenant"),
-        serde_json::json!({"op": "issues_list", "repo": "fixture/allowed"}),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        body_json(resp).await["error"]["code"],
-        "github_not_configured"
-    );
-
-    // Merge is an elevated write: with CODING_GITHUB_ADMIN_REPOS set it needs that list.
-    state.output_repos = vec!["fixture/out".to_owned()];
-    state.github_admin_repos = vec!["fixture/admin".to_owned()];
-    let resp = post_github(
-        state.clone(),
-        Some("tenant"),
+        Some(&tenant),
         serde_json::json!({"op": "pulls_merge", "repo": "fixture/out", "pull_number": 1}),
     )
     .await;
@@ -1649,23 +1664,31 @@ async fn github_route_enforces_allowlists_before_any_github_call() {
         "github_permission_denied"
     );
 
-    // And on the admin list it passes authorization (still 503 without the App).
+    // On the admin allowlist it passes authorization and reaches the unreachable token endpoint.
     let resp = post_github(
-        state,
-        Some("tenant"),
+        state.clone(),
+        Some(&tenant),
         serde_json::json!({"op": "pulls_merge", "repo": "fixture/admin", "pull_number": 1}),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(body_json(resp).await["error"]["code"], "github_api_error");
+
+    // A tenant with no rows has no installation: typed fail-closed refusal, no GitHub call.
+    let resp = post_github(
+        state,
+        Some("tenant-no-rows-allowlist"),
+        serde_json::json!({"op": "issues_list", "repo": "fixture/allowed"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         body_json(resp).await["error"]["code"],
-        "github_not_configured"
+        "github_app_not_installed"
     );
 
-    sqlx::query("DELETE FROM github_access_audit WHERE tenant_id = 'tenant'")
-        .execute(&pool)
-        .await
-        .expect("cleanup audit");
+    tenant_seed::cleanup_config(&pool, &tenant).await;
+    tenant_seed::cleanup_config(&pool, "tenant-no-rows-allowlist").await;
     pool.close().await;
 }
 
@@ -1690,19 +1713,23 @@ async fn empty_workspace(state: &AppState, tenant: &str) -> String {
 #[tokio::test]
 async fn git_source_allowlist_refused_at_create() {
     let (mut state, pool) = state_with_db().await;
-    state.source_repos = vec!["allowed/repo".to_owned()];
+    let tenant = unique_tenant("http-git-deny");
+    let root =
+        tenant_seed::seed_tenant(&pool, &tenant, "1", "2", &["allowed/repo"], &[], None, &[]).await;
+    state.github_key_root = Some(root.path().to_path_buf());
     let resp = post_job(
         state,
-        "contract-tenant",
+        &tenant,
         serde_json::json!({
             "kind": "test",
             "input": {"source": {"kind": "git", "url": "https://github.com/evil/repo.git"}}
         }),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     let body = body_json(resp).await;
     assert_eq!(body["error"]["code"], "source_repo_not_allowed", "{body}");
+    tenant_seed::cleanup_config(&pool, &tenant).await;
     pool.close().await;
 }
 
@@ -1749,8 +1776,20 @@ async fn large_evaluate_changes_accepted() {
 
 #[tokio::test]
 async fn large_github_op_body_accepted() {
-    let (state, pool) = state_with_db().await;
+    let (mut state, pool) = state_with_db().await;
     let tenant = unique_tenant("http-pr-big");
+    let root = tenant_seed::seed_tenant(
+        &pool,
+        &tenant,
+        "1",
+        "2",
+        &[],
+        &["fixture/deliver"],
+        None,
+        &[],
+    )
+    .await;
+    state.github_key_root = Some(root.path().to_path_buf());
     let workspace_id = empty_workspace(&state, &tenant).await;
     let resp = post_job(
         state.clone(),
@@ -1783,6 +1822,7 @@ async fn large_github_op_body_accepted() {
         .execute(&pool)
         .await
         .expect("cleanup");
+    tenant_seed::cleanup_config(&pool, &tenant).await;
     pool.close().await;
 }
 
