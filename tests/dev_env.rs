@@ -3207,8 +3207,7 @@ async fn history_stub_api(
         .into_body()
         .collect()
         .await
-        .map(|collected| collected.to_bytes().to_vec())
-        .unwrap_or_default();
+        .map_or_else(|_| Vec::new(), |collected| collected.to_bytes().to_vec());
     if path.starts_with("/app/installations/") {
         return Json(json!({"token": "ghs_history_stub"})).into_response();
     }
