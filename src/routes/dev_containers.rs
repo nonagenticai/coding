@@ -99,6 +99,37 @@ pub struct ReapDevContainersRequest {
     pub limit: Option<u32>,
 }
 
+/// One recorded `setup` command outcome from the container's first successful start.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+pub struct DevSetupResult {
+    /// Position in the resolved spec's `setup` list (zero-based).
+    pub index: usize,
+    /// Program and arguments the setup command ran.
+    pub argv: Vec<String>,
+    /// Absolute working directory inside the container.
+    pub cwd: String,
+    /// `passed` or `failed`.
+    pub status: String,
+    /// Exit code when the command exited normally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Termination signal when the command was signalled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+    /// True when the per-command or total setup timeout killed the command.
+    pub timed_out: bool,
+    /// Wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+    /// Bounded stdout tail (at most 8 KiB).
+    pub stdout: String,
+    /// Bounded stderr tail (at most 4 KiB).
+    pub stderr: String,
+    /// Whether stdout hit the bound.
+    pub stdout_truncated: bool,
+    /// Whether stderr hit the bound.
+    pub stderr_truncated: bool,
+}
+
 /// One workspace-bound dev container as returned by open/status/reopen.
 #[allow(clippy::struct_excessive_bools)] // reason: wire-shaped lifecycle flags, each independently reported by the API.
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
@@ -183,6 +214,11 @@ pub struct DevContainerView {
     pub in_memory_state_lost: bool,
     /// True when this call reused an already running container.
     pub reused: bool,
+    /// Setup execution state: `pending`, `completed` or `failed`.
+    pub setup_state: String,
+    /// Per-command setup outcomes recorded at the last container start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_results: Vec<DevSetupResult>,
 }
 
 /// Result of closing a dev container.
@@ -308,8 +344,9 @@ pub struct ReapDevContainersResponse {
 /// # Errors
 ///
 /// `dev_env_invalid`/`dev_env_not_defined` (400), `workspace_not_found` (404),
-/// `revision_conflict` (409), `dev_env_resource_ceiling` (422), `dev_container_runtime_unavailable`
-/// (503) or `dev_container_teardown_failed` (502) when a previous Pod could not be verified absent.
+/// `revision_conflict`/`dev_env_spec_changed` (409), `dev_env_resource_ceiling` (422),
+/// `dev_container_runtime_unavailable` (503) or `dev_container_teardown_failed` (502) when a
+/// previous Pod could not be verified absent.
 #[utoipa::path(
     post,
     path = "/api/dev-envs/open",
@@ -320,7 +357,7 @@ pub struct ReapDevContainersResponse {
         (status = 200, description = "Dev container reused (running) or starting (poll status)", body = DevContainerView),
         (status = 400, description = "Invalid dev environment or workspace"),
         (status = 404, description = "Workspace not found"),
-        (status = 409, description = "Workspace revision conflict"),
+        (status = 409, description = "Workspace revision conflict or dev-env spec changed under a live container"),
         (status = 422, description = "Resources exceed the deployment ceiling"),
         (status = 502, description = "Existing Pod deletion could not be verified"),
         (status = 503, description = "Dev container runtime unavailable")
@@ -398,8 +435,9 @@ pub async fn close_dev_container(
 /// # Errors
 ///
 /// `dev_env_not_found`/`workspace_not_found` (404), `revision_conflict` (409),
-/// `dev_env_resource_ceiling` (422), `dev_container_runtime_unavailable` (503) or
-/// `dev_container_teardown_failed` (502) when the previous Pod could not be verified absent.
+/// `dev_env_spec_changed` (409) while the row is `starting`, `dev_env_resource_ceiling` (422),
+/// `dev_container_runtime_unavailable` (503) or `dev_container_teardown_failed` (502) when the
+/// previous Pod could not be verified absent.
 #[utoipa::path(
     post,
     path = "/api/dev-envs/reopen",
@@ -410,7 +448,7 @@ pub async fn close_dev_container(
         (status = 200, description = "Dev container reconstructed; in-memory state was lost", body = DevContainerView),
         (status = 400, description = "Invalid request or dev environment"),
         (status = 404, description = "Dev environment or workspace not found"),
-        (status = 409, description = "Workspace revision conflict"),
+        (status = 409, description = "Workspace revision conflict or spec changed while starting"),
         (status = 422, description = "Resources exceed the deployment ceiling"),
         (status = 502, description = "Existing Pod deletion could not be verified"),
         (status = 503, description = "Dev container runtime unavailable or Pod did not start")
