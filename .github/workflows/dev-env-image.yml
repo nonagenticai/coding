@@ -1,0 +1,137 @@
+# The dev-env image: the runner image's toolchains plus rootless Docker/buildkit, `docker
+# compose` and the PostgreSQL 19 / Redis binaries the dev-container built-in services start.
+#
+# ⛔ Why this is its own workflow and not a job in `ci-public.yml`:
+#   1. It builds from the digest-pinned runner image and is several GB; an ordinary PR must not
+#      pay for it. It triggers only on changes under `images/dev-env/**` or this workflow, so a
+#      change to the runner image alone does not rebuild it (bump RUNNER_IMAGE when rotating).
+#   2. Like `runner-image.yml`, the build runs on GitHub-hosted `ubuntu-latest`: the workflow
+#      pushes to ghcr.io on main and prints the digest the deployment pins in
+#      `CODING_DEV_ENV_IMAGE`.
+#
+# The image is pinned BY DIGEST in gitops (`CODING_DEV_ENV_IMAGE=…@sha256:…`); read the digest
+# from this run's summary, or `docker buildx imagetools inspect`.
+name: dev-env image
+
+on:
+  pull_request:
+    paths:
+      - "images/dev-env/**"
+      - ".github/workflows/dev-env-image.yml"
+  push:
+    branches: [main]
+    paths:
+      - "images/dev-env/**"
+      - ".github/workflows/dev-env-image.yml"
+  workflow_dispatch: {}
+
+# A PR build must never cancel the main build that publishes the digest.
+concurrency:
+  group: dev-env-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      IMG: coding-dev-env-image:ci
+      REF: ghcr.io/${{ github.repository }}-dev-env-image
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: set up buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: log in to ghcr.io (main only)
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      # Built on every matching run, pushed only from main: a Dockerfile change is compiled on
+      # the PR before it merges, like runner-image.yml.
+      - name: build
+        env:
+          PUSH_MAIN: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        run: |
+          set -euo pipefail
+          args=(
+            --file images/dev-env/Dockerfile
+            --tag "$IMG"
+            --cache-from "type=registry,ref=$REF:buildcache"
+            --load
+            .
+          )
+          if [ "$PUSH_MAIN" = "true" ]; then
+            args=(--cache-to "type=registry,ref=$REF:buildcache,mode=max" "${args[@]}")
+          fi
+          docker buildx build "${args[@]}"
+
+      # Smoke in the built image itself: the toolchain the dev-container contract names must
+      # exist, and the built-in PostgreSQL 19 / Redis services must start unprivileged inside a
+      # read-only root container. The rootless Docker daemon under kata is the live-proof
+      # follow-up recorded in the U17 PR (a GitHub-hosted runner has no kata RuntimeClass).
+      - name: smoke toolchain and built-in services
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash "$IMG" -c '
+            set -euo pipefail
+            docker --version
+            dockerd --version
+            docker buildx version
+            docker compose version
+            rootlesskit --version
+            command -v dockerd-rootless.sh buildkitd-rootless buildkitd buildctl \
+              newuidmap newgidmap slirp4netns fuse-overlayfs
+            test -x /usr/lib/postgresql/19/bin/postgres
+            test "$(id -u)" = "65532"
+            test -f /etc/subuid && grep -qx "app:65532:1" /etc/subuid
+            test -f /etc/subgid && grep -qx "app:65532:1" /etc/subgid
+          '
+          docker run --rm --read-only --tmpfs /tmp:rw,size=1g --user 65532:65532 \
+            --entrypoint /bin/bash "$IMG" -c '
+            set -euo pipefail
+            export HOME=/tmp PATH="/usr/lib/postgresql/19/bin:$PATH"
+            initdb -D /tmp/pgdata -A trust -U postgres --no-locale -E UTF8 >/tmp/initdb.log
+            pg_ctl -D /tmp/pgdata -o "-h 127.0.0.1 -p 5432 -k /tmp" -l /tmp/pg.log start >/dev/null
+            trap "pg_ctl -D /tmp/pgdata stop -m fast >/dev/null 2>&1 || true" EXIT
+            version="$(psql -h 127.0.0.1 -U postgres -tAc "select version()")"
+            echo "$version"
+            echo "$version" | grep -q "PostgreSQL 19"
+            redis-server --bind 127.0.0.1 --port 6379 --save "" --appendonly no \
+              --dir /tmp --pidfile /tmp/redis.pid --daemonize yes >/tmp/redis.log 2>&1
+            timeout 10 bash -c "until (echo >/dev/tcp/127.0.0.1/6379) 2>/dev/null; do sleep 0.2; done"
+            echo "postgres 19 + redis ready"
+          '
+
+      - name: push to ghcr.io (main only)
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        run: |
+          set -euo pipefail
+          sha="sha-${GITHUB_SHA::7}"
+          run="$(printf 'main-%06d' "${{ github.run_number }}")"
+          for tag in "$sha" "$run" latest; do
+            docker tag "$IMG" "$REF:$tag"
+            docker push "$REF:$tag"
+          done
+          # The digest the deployment must pin. RepoDigests is what the registry served,
+          # not a locally computed hash.
+          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$REF:$sha")"
+          {
+            echo "### dev-env image pushed"
+            echo ""
+            echo "- \`$REF:$sha\`"
+            echo "- \`$REF:$run\`"
+            echo "- \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
