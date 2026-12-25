@@ -32,6 +32,8 @@ use coding::workspace::{Tree, TreeFile};
 use coding::workspace_store::{self, NewWorkspaceBase};
 use coding::{AppState, app, db, store};
 
+#[path = "support/git_fake.rs"]
+mod git_fake;
 mod support;
 
 const TENANT_A: &str = "tenant-a";
@@ -270,6 +272,10 @@ async fn gh_handler(State(stub): State<GhStub>, request: Request) -> Response {
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let body_value = match request.into_body().collect().await {
+        Ok(collected) => serde_json::from_slice::<Value>(&collected.to_bytes()).ok(),
+        Err(_) => None,
+    };
     stub.inner
         .lock()
         .expect("stub lock")
@@ -333,13 +339,61 @@ async fn gh_handler(State(stub): State<GhStub>, request: Request) -> Response {
         .into_response();
     }
     if method == Method::POST && path == "/repos/tenant-a/private/git/blobs" {
-        return Json(json!({"sha": "blobnew"})).into_response();
+        let content = body_value
+            .as_ref()
+            .and_then(|body| body["content"].as_str())
+            .unwrap_or_default();
+        let cleaned: String = content.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let data = coding::workspace::base64_decode(&cleaned).unwrap_or_default();
+        return Json(json!({"sha": git_fake::blob_sha(&data)})).into_response();
     }
     if method == Method::POST && path == "/repos/tenant-a/private/git/trees" {
-        return Json(json!({"sha": "treenew"})).into_response();
+        let items = body_value
+            .as_ref()
+            .and_then(|body| body["tree"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let entries: Vec<(String, String, String)> = items
+            .iter()
+            .filter_map(|item| {
+                Some((
+                    item["path"].as_str()?.to_owned(),
+                    item["mode"].as_str().unwrap_or("100644").to_owned(),
+                    item["sha"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        return Json(json!({"sha": git_fake::tree_sha(&entries)})).into_response();
     }
     if method == Method::POST && path == "/repos/tenant-a/private/git/commits" {
-        return Json(json!({"sha": "commitnew"})).into_response();
+        let Some(body) = body_value.as_ref() else {
+            return (StatusCode::BAD_REQUEST, Json(json!({"message": "no body"}))).into_response();
+        };
+        let parents: Vec<String> = body["parents"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect();
+        let author = &body["author"];
+        let committer = &body["committer"];
+        let sha = git_fake::commit_sha(
+            body["message"].as_str().unwrap_or_default(),
+            body["tree"].as_str().unwrap_or_default(),
+            &parents,
+            author["name"].as_str().unwrap_or("coding"),
+            author["email"]
+                .as_str()
+                .unwrap_or("coding@nonagenticai.local"),
+            author["date"].as_str().unwrap_or("1970-01-01T00:00:00Z"),
+            committer["name"].as_str().unwrap_or("coding"),
+            committer["email"]
+                .as_str()
+                .unwrap_or("coding@nonagenticai.local"),
+            committer["date"].as_str().unwrap_or("1970-01-01T00:00:00Z"),
+        );
+        return Json(json!({"sha": sha})).into_response();
     }
     if method == Method::POST && path == "/repos/tenant-a/private/git/refs" {
         return Json(json!({"ref": "refs/heads/feature/u14"})).into_response();
@@ -575,7 +629,7 @@ async fn tenant_app_imports_private_repo() {
     let status = resp.status();
     let pushed = body_json(resp).await;
     assert_eq!(status, StatusCode::OK, "{pushed}");
-    assert_eq!(pushed["commit"], "commitnew");
+    assert_eq!(pushed["commit"], committed["commit"]["commit_id"]);
     assert!(!pushed.to_string().contains(token), "{pushed}");
 
     // Open a pull request through the gateway.
