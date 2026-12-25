@@ -1008,6 +1008,7 @@ async fn tenant_key_reference_is_confined_to_the_tenant_key_directory() {
 // U21 helpers — strict rows-only resolution (CC-U21-01..05)
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)] // reason: one flat test fixture row seed.
 async fn seed_rows(
     pool: &PgPool,
     tenant: &str,
@@ -1275,13 +1276,15 @@ async fn tenant_without_rows_fails_closed() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "{}", body_json(resp).await);
-    let inner = stub.inner.lock().expect("stub lock");
-    assert_eq!(inner.mints, vec!["2222".to_owned()]);
-    assert!(inner.requests.iter().any(|(method, path, auth)| {
-        method == "GET"
-            && path == "/repos/tenant-a/private"
-            && auth.as_deref() == Some("Bearer ghs_tenant_installation")
-    }));
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert_eq!(inner.mints, vec!["2222".to_owned()]);
+        assert!(inner.requests.iter().any(|(method, path, auth)| {
+            method == "GET"
+                && path == "/repos/tenant-a/private"
+                && auth.as_deref() == Some("Bearer ghs_tenant_installation")
+        }));
+    }
 
     db.finish().await;
 }
@@ -1585,14 +1588,15 @@ async fn all_paths_use_tenant_allowlist() {
     );
 
     // Every path refused before any GitHub call.
-    let inner = stub.inner.lock().expect("stub lock");
-    assert!(
-        inner.requests.is_empty(),
-        "GitHub calls: {:?}",
-        inner.requests
-    );
-    assert!(inner.mints.is_empty(), "token mints: {:?}", inner.mints);
-    drop(inner);
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        assert!(
+            inner.requests.is_empty(),
+            "GitHub calls: {:?}",
+            inner.requests
+        );
+        assert!(inner.mints.is_empty(), "token mints: {:?}", inner.mints);
+    }
 
     db.finish().await;
 }
@@ -2102,15 +2106,17 @@ async fn key_rotation_expiry_and_user_token() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "{}", body_json(resp).await);
-    let inner = stub.inner.lock().expect("stub lock");
-    let user_auth = inner
-        .requests
-        .iter()
-        .rev()
-        .find(|(_, path, _)| path == "/repos/tenant-a/private")
-        .and_then(|(_, _, auth)| auth.clone());
-    let expected_user_auth = format!("Bearer {token_value}");
-    assert_eq!(user_auth.as_deref(), Some(expected_user_auth.as_str()));
+    {
+        let inner = stub.inner.lock().expect("stub lock");
+        let user_auth = inner
+            .requests
+            .iter()
+            .rev()
+            .find(|(_, path, _)| path == "/repos/tenant-a/private")
+            .and_then(|(_, _, auth)| auth.clone());
+        let expected_user_auth = format!("Bearer {token_value}");
+        assert_eq!(user_auth.as_deref(), Some(expected_user_auth.as_str()));
+    }
     let audit_leaks: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM github_access_audit \
          WHERE op LIKE '%ghp_%' OR repo LIKE '%ghp_%' OR code LIKE '%ghp_%'",
@@ -2119,7 +2125,6 @@ async fn key_rotation_expiry_and_user_token() {
     .await
     .expect("audit leak probe");
     assert_eq!(audit_leaks, 0);
-    drop(inner);
 
     db.finish().await;
 }
