@@ -1300,6 +1300,16 @@ async fn analyze_base_snapshot_errors_on_missing_blob_instead_of_skipping_files(
     assert_eq!(current_revision, base_revision + 1);
 
     let sha = coding::workspace::sha256_hex(b"{\"id\":1}\n");
+    // Simulate a corrupt workspace blob store: the revision manifests (0 and 1) keep referencing
+    // the old sha while its blob row is gone. The real schema guards that with
+    // workspace_revision_files -> workspace_blobs, so drop the FK in this test's private schema.
+    sqlx::query(
+        "ALTER TABLE workspace_revision_files \
+         DROP CONSTRAINT workspace_revision_files_tenant_id_sha256_fkey",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("drop revision-blob FK in test schema");
     let deleted = sqlx::query("DELETE FROM workspace_blobs WHERE tenant_id = $1 AND sha256 = $2")
         .bind(TENANT)
         .bind(&sha)
