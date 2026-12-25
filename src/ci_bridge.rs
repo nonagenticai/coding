@@ -36,6 +36,10 @@ pub const MAX_GATE_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
 pub const MAX_FAILURE_LOG_EXCERPT_BYTES: usize = 16 * 1024;
 /// Largest single first-error line kept in the failure summary, in bytes (4 KiB).
 const MAX_FIRST_ERROR_LINE_BYTES: usize = 4 * 1024;
+/// Largest combined decompressed log text read from one Actions log archive, in bytes (8 MiB).
+const MAX_ZIP_LOG_TEXT_BYTES: usize = 8 * 1024 * 1024;
+/// Largest number of entries read from one Actions log archive.
+const MAX_ZIP_ENTRIES: usize = 256;
 /// Context lines kept before the first error line in the excerpt.
 const ERROR_CONTEXT_LINES: usize = 2;
 /// Conclusions that mean a job or step failed.
@@ -770,32 +774,139 @@ pub fn failure_summary(run: &Value, jobs: &Value, log_text: &str) -> Value {
         "log_excerpt": log_excerpt,
         "log_excerpt_bytes": log_excerpt.len(),
         "log_excerpt_truncated": log_excerpt_truncated,
+        "truncated": log_excerpt_truncated,
         "max_log_excerpt_bytes": MAX_FAILURE_LOG_EXCERPT_BYTES,
         "log_treated_as_data": true,
         "log_executed": false,
     })
 }
 
+fn read_le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let slice: [u8; 2] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u16::from_le_bytes(slice))
+}
+
+fn read_le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}
+
+/// Offset of the ZIP end-of-central-directory record, when `bytes` is a ZIP archive.
+fn zip_eocd_offset(bytes: &[u8]) -> Option<usize> {
+    let last = bytes.len().checked_sub(22)?;
+    let earliest = last.saturating_sub(usize::from(u16::MAX));
+    (earliest..=last)
+        .rev()
+        .find(|&offset| bytes.get(offset..offset + 4) == Some(&b"PK\x05\x06"[..]))
+}
+
+/// Extract the UTF-8 text entries of a bounded Actions log ZIP archive (stored or deflated).
+///
+/// Never inflates past [`MAX_ZIP_LOG_TEXT_BYTES`], never executes anything and returns `None`
+/// for an archive it cannot parse (zip64, truncated, encrypted-only, unsupported method).
+#[allow(clippy::similar_names)] // reason: ZIP header field names (name_len, local_name_len, …).
+fn zip_log_text(bytes: &[u8]) -> Option<String> {
+    use std::io::Read as _;
+    let eocd = zip_eocd_offset(bytes)?;
+    let raw_count = read_le_u16(bytes, eocd + 10)?;
+    let raw_directory = read_le_u32(bytes, eocd + 16)?;
+    if raw_count == u16::MAX || raw_directory == u32::MAX {
+        return None;
+    }
+    let entry_count = usize::from(raw_count);
+    let mut cursor = usize::try_from(raw_directory).ok()?;
+    let mut text = String::new();
+    for _ in 0..entry_count.min(MAX_ZIP_ENTRIES) {
+        if read_le_u32(bytes, cursor)? != 0x0201_4b50 {
+            break;
+        }
+        let flags = read_le_u16(bytes, cursor + 8)?;
+        let method = read_le_u16(bytes, cursor + 10)?;
+        let compressed_size = usize::try_from(read_le_u32(bytes, cursor + 20)?).ok()?;
+        let name_len = usize::from(read_le_u16(bytes, cursor + 28)?);
+        let extra_len = usize::from(read_le_u16(bytes, cursor + 30)?);
+        let comment_len = usize::from(read_le_u16(bytes, cursor + 32)?);
+        let local_offset = usize::try_from(read_le_u32(bytes, cursor + 42)?).ok()?;
+        let name_start = cursor.checked_add(46)?;
+        let name_end = name_start.checked_add(name_len)?;
+        let name = bytes
+            .get(name_start..name_end)
+            .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned());
+        cursor = name_end.checked_add(extra_len)?.checked_add(comment_len)?;
+        if name.ends_with('/') || flags & 0x0001 != 0 {
+            continue;
+        }
+        let remainder = MAX_ZIP_LOG_TEXT_BYTES.saturating_sub(text.len());
+        if remainder == 0 {
+            break;
+        }
+        if read_le_u32(bytes, local_offset)? != 0x0403_4b50 {
+            continue;
+        }
+        let local_name_len = usize::from(read_le_u16(bytes, local_offset + 26)?);
+        let local_extra_len = usize::from(read_le_u16(bytes, local_offset + 28)?);
+        let data_start = local_offset
+            .checked_add(30)?
+            .checked_add(local_name_len)?
+            .checked_add(local_extra_len)?;
+        let data_end = data_start.checked_add(compressed_size)?;
+        let data = bytes.get(data_start..data_end)?;
+        let limit = u64::try_from(remainder).unwrap_or(u64::MAX);
+        let decoded = match method {
+            0 => data
+                .get(..remainder.min(data.len()))
+                .unwrap_or(data)
+                .to_vec(),
+            8 => {
+                let mut buffer = Vec::new();
+                let mut reader = flate2::read::DeflateDecoder::new(data).take(limit);
+                if reader.read_to_end(&mut buffer).is_err() {
+                    continue;
+                }
+                buffer
+            }
+            _ => continue,
+        };
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&decoded));
+    }
+    Some(text)
+}
+
+fn logs_text_from_document(logs: &Value) -> String {
+    if let Some(raw) = logs.as_str() {
+        return raw.to_owned();
+    }
+    let Some(content) = logs.get("content").and_then(Value::as_str) else {
+        return String::new();
+    };
+    if logs.get("encoding").and_then(Value::as_str) != Some("base64") {
+        return content.to_owned();
+    }
+    crate::workspace::base64_decode(content).map_or_else(
+        |_| content.to_owned(),
+        |bytes| {
+            if bytes.starts_with(b"PK\x03\x04") {
+                zip_log_text(&bytes).unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())
+            } else {
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+        },
+    )
+}
+
 /// [`failure_summary`] over an `actions_runs_logs` document (`{encoding, content}`) or plain text.
 ///
-/// Base64 content is decoded to UTF-8 text with lossy replacement; non-text bytes are never
-/// interpreted and nothing is executed.
+/// Base64 content is decoded and, when it is a GitHub Actions log ZIP archive, its text entries
+/// are extracted up to a bounded size. Non-text bytes are never interpreted and nothing is
+/// executed.
 #[must_use]
 pub fn failure_summary_from_documents(run: &Value, jobs: &Value, logs: &Value) -> Value {
-    let text = if let Some(raw) = logs.as_str() {
-        raw.to_owned()
-    } else if let Some(content) = logs.get("content").and_then(Value::as_str) {
-        if logs.get("encoding").and_then(Value::as_str) == Some("base64") {
-            crate::workspace::base64_decode(content).map_or_else(
-                |_| content.to_owned(),
-                |bytes| String::from_utf8_lossy(&bytes).into_owned(),
-            )
-        } else {
-            content.to_owned()
-        }
-    } else {
-        String::new()
-    };
+    let text = logs_text_from_document(logs);
     failure_summary(run, jobs, &text)
 }
 
@@ -878,6 +989,102 @@ mod tests {
         let excerpt = summary["log_excerpt"].as_str().unwrap_or("");
         assert!(excerpt.len() <= MAX_FAILURE_LOG_EXCERPT_BYTES);
         assert_eq!(summary["log_excerpt_truncated"], true);
+        assert_eq!(summary["truncated"], true);
         assert_eq!(summary["first_error_line"], "error: first problem");
+    }
+
+    fn build_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut out = Vec::new();
+        let mut directory = Vec::new();
+        for (name, data, deflate) in entries {
+            let compressed = if *deflate {
+                let mut encoder =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(data).expect("deflate");
+                encoder.finish().expect("finish deflate")
+            } else {
+                (*data).to_vec()
+            };
+            let local_offset = u32::try_from(out.len()).expect("offset fits");
+            let method: u16 = if *deflate { 8 } else { 0 };
+            let name_len = u16::try_from(name.len()).expect("name fits");
+            let comp_len = u32::try_from(compressed.len()).expect("compressed fits");
+            let raw_len = u32::try_from(data.len()).expect("raw fits");
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&comp_len.to_le_bytes());
+            out.extend_from_slice(&raw_len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&compressed);
+            directory.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            directory.extend_from_slice(&20u16.to_le_bytes());
+            directory.extend_from_slice(&20u16.to_le_bytes());
+            directory.extend_from_slice(&0u16.to_le_bytes());
+            directory.extend_from_slice(&method.to_le_bytes());
+            directory.extend_from_slice(&0u16.to_le_bytes());
+            directory.extend_from_slice(&0u16.to_le_bytes());
+            directory.extend_from_slice(&0u32.to_le_bytes());
+            directory.extend_from_slice(&comp_len.to_le_bytes());
+            directory.extend_from_slice(&raw_len.to_le_bytes());
+            directory.extend_from_slice(&name_len.to_le_bytes());
+            directory.extend_from_slice(&0u16.to_le_bytes());
+            directory.extend_from_slice(&0u16.to_le_bytes());
+            directory.extend_from_slice(&0u16.to_le_bytes());
+            directory.extend_from_slice(&0u16.to_le_bytes());
+            directory.extend_from_slice(&0u32.to_le_bytes());
+            directory.extend_from_slice(&local_offset.to_le_bytes());
+            directory.extend_from_slice(name.as_bytes());
+        }
+        let directory_offset = u32::try_from(out.len()).expect("offset fits");
+        let directory_size = u32::try_from(directory.len()).expect("size fits");
+        let count = u16::try_from(entries.len()).expect("count fits");
+        out.extend_from_slice(&directory);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&directory_size.to_le_bytes());
+        out.extend_from_slice(&directory_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn failure_summary_reads_zip_log_archives_as_data() {
+        let run = json!({"id": 5, "name": "CI", "conclusion": "failure"});
+        let jobs = json!({"jobs": [{
+            "id": 1,
+            "name": "unit",
+            "conclusion": "failure",
+            "steps": [{"number": 2, "name": "cargo test", "conclusion": "failure"}]
+        }]});
+        for deflate in [false, true] {
+            let zip = build_zip(&[
+                ("unit/1_checkout.txt", b"checkout ok\n", deflate),
+                (
+                    "unit/2_cargo test.txt",
+                    b"running\nerror: defective widget\nmore\n",
+                    deflate,
+                ),
+            ]);
+            let logs_doc = json!({
+                "encoding": "base64",
+                "content": crate::workspace::base64_encode(&zip)
+            });
+            let summary = failure_summary_from_documents(&run, &jobs, &logs_doc);
+            assert_eq!(summary["first_error_line"], "error: defective widget");
+            assert_eq!(summary["first_failing_step"]["step"], "cargo test");
+            assert_eq!(summary["truncated"], false);
+            assert_eq!(summary["log_treated_as_data"], true);
+        }
     }
 }
