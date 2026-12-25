@@ -20,6 +20,8 @@
 //! `github_access_audit` (tenant, operation, repository, outcome, typed code; never payloads or
 //! secrets).
 
+use std::path::{Path, PathBuf};
+
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -50,15 +52,17 @@ pub const OUTPUT_REPO_NOT_ALLOWED_CODE: &str = "output_repo_not_allowed";
 /// Error code for an organisation outside the tenant create-org allowlist.
 pub const CREATE_ORG_NOT_ALLOWED_CODE: &str = "create_org_not_allowed";
 
-/// One tenant's GitHub App installation configuration. `private_key_ref` is a reference
-/// (mounted PEM path or `env:NAME`), never key material.
+/// One tenant's GitHub App installation configuration. `private_key_ref` is a reference,
+/// never key material: a relative PEM path below the tenant's own key directory
+/// (`CODING_GITHUB_TENANT_KEY_ROOT`) or `env:` naming the tenant's own key variable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct AppConfig {
     /// Numeric GitHub App id.
     pub app_id: String,
     /// Numeric installation id for the App on the tenant's account.
     pub installation_id: String,
-    /// Reference to the private key: a PEM file path or `env:NAME`.
+    /// Reference to the private key: a relative path below the tenant's key directory, or
+    /// `env:` naming the tenant's own key variable.
     pub private_key_ref: String,
     /// `active` or `disabled`.
     pub state: String,
@@ -89,7 +93,8 @@ pub struct SaveConfig {
     pub app_id: String,
     /// Numeric installation id for the App on the tenant's account.
     pub installation_id: String,
-    /// Reference to the private key: a PEM file path or `env:NAME`. Never key material.
+    /// Reference to the private key: a relative path below the tenant's key directory, or
+    /// `env:` naming the tenant's own key variable. Never key material.
     pub private_key_ref: String,
     /// `active` or `disabled`.
     pub state: String,
@@ -138,6 +143,8 @@ pub struct LegacyTenantDefaults<'a> {
     pub github_app: Option<&'a GitHubApp>,
     /// The deployment's environment/state allowlists.
     pub allowlists: RepoAllowlists,
+    /// `CODING_GITHUB_TENANT_KEY_ROOT`: root directory for per-tenant key files.
+    pub key_root: Option<PathBuf>,
 }
 
 /// The resolved GitHub App for a request: the tenant's own installation or the legacy default.
@@ -377,7 +384,11 @@ fn clean_org_list(field: &str, entries: &[String]) -> Result<Vec<String>, String
     Ok(cleaned)
 }
 
-fn validate_save(req: &SaveConfig) -> Result<ValidatedConfig, String> {
+fn validate_save(
+    tenant: &str,
+    req: &SaveConfig,
+    key_root: Option<&Path>,
+) -> Result<ValidatedConfig, String> {
     let app_id = req.app_id.trim().to_owned();
     numeric_id("app_id", &app_id)?;
     let installation_id = req.installation_id.trim().to_owned();
@@ -395,7 +406,7 @@ fn validate_save(req: &SaveConfig) -> Result<ValidatedConfig, String> {
     {
         return Err("private_key_ref must be 1..=512 non-control characters".to_owned());
     }
-    crate::github_app::validate_key_reference(&private_key_ref)?;
+    crate::github_app::validate_key_reference(tenant, &private_key_ref, key_root)?;
     let allowlists = RepoAllowlists {
         source_repos: clean_repo_list("source_repos", &req.source_repos)?,
         output_repos: clean_repo_list("output_repos", &req.output_repos)?,
@@ -422,8 +433,9 @@ pub async fn save_config(
     pool: &PgPool,
     tenant: &str,
     req: &SaveConfig,
+    key_root: Option<&Path>,
 ) -> Result<ConfigView, AppError> {
-    let validated = validate_save(req).map_err(config_invalid)?;
+    let validated = validate_save(tenant, req, key_root).map_err(config_invalid)?;
     let mut tx = pool.begin().await?;
     sqlx::query(
         r"
@@ -620,6 +632,7 @@ pub fn legacy_defaults_for_state(state: &crate::AppState) -> LegacyTenantDefault
             admin_repos: state.github_admin_repos.clone(),
             create_orgs: state.create_orgs.clone(),
         },
+        key_root: state.github_key_root.clone(),
     }
 }
 
@@ -650,6 +663,7 @@ pub async fn resolve<'a>(
                     &config.app_id,
                     &config.installation_id,
                     &config.private_key_ref,
+                    legacy.key_root.as_deref(),
                 )
             } else {
                 let holder = GitHubApp::stateless();
@@ -658,6 +672,7 @@ pub async fn resolve<'a>(
                     &config.app_id,
                     &config.installation_id,
                     &config.private_key_ref,
+                    legacy.key_root.as_deref(),
                 )
             }
             .map_err(|message| {

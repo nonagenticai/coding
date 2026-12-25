@@ -82,6 +82,10 @@ pub struct AppState {
     /// HTTP MCP transport configuration. `None` when `CODING_MCP_HTTP` is off: `/mcp` answers
     /// 404 for every method.
     pub mcp_http: Option<std::sync::Arc<crate::mcp::http::McpHttpConfig>>,
+    /// `CODING_GITHUB_TENANT_KEY_ROOT`: root directory holding per-tenant GitHub App key
+    /// files as `<root>/<tenant>/<relative path>`. A tenant `private_key_ref` may only name a
+    /// file inside its own directory; `None` refuses every file-path tenant key reference.
+    pub github_key_root: Option<std::path::PathBuf>,
 }
 
 /// Document-level `OpenAPI` metadata. `info` (title, version, description) comes from

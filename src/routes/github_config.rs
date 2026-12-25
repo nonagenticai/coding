@@ -32,9 +32,11 @@ pub struct GetTenantGithubConfigRequest {}
 /// Save one tenant's GitHub App installation configuration and allowlists.
 ///
 /// The App and installation ids must be numeric, the private-key reference must resolve to an
-/// RSA key, the state must be `active` or `disabled`, and every allowlist entry must be a valid
-/// repository pattern (`owner/name`, `owner/*`, `*` or `*/*`) or organisation login. The response
-/// returns the reference, ids, state and allowlists; key material is never returned or logged.
+/// RSA key inside the tenant's own key directory (`<CODING_GITHUB_TENANT_KEY_ROOT>/<tenant>/`)
+/// or its own `env:` variable, the state must be `active` or `disabled`, and every allowlist
+/// entry must be a valid repository pattern (`owner/name`, `owner/*`, `*` or `*/*`) or
+/// organisation login. The response returns the reference, ids, state and allowlists; key
+/// material is never returned or logged.
 ///
 /// # Errors
 ///
@@ -58,7 +60,13 @@ pub async fn save_config(
     payload: Result<Json<SaveConfig>, JsonRejection>,
 ) -> Result<Json<ConfigView>, AppError> {
     let req = parse_body(payload)?;
-    let view = tenant_github::save_config(&state.pool, tenant.as_str(), &req).await?;
+    let view = tenant_github::save_config(
+        &state.pool,
+        tenant.as_str(),
+        &req,
+        state.github_key_root.as_deref(),
+    )
+    .await?;
     Ok(Json(view))
 }
 

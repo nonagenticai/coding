@@ -165,6 +165,7 @@ pub fn sandbox_executor(
             let legacy = crate::tenant_github::LegacyTenantDefaults {
                 github_app: github_app.as_deref(),
                 allowlists: crate::tenant_github::legacy_allowlists_from_env(),
+                key_root: crate::github_app::configured_tenant_key_root(),
             };
             let resolved = crate::tenant_github::resolve(&pool, &claim.tenant_id, &legacy)
                 .await

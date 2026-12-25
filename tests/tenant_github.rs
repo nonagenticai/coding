@@ -7,6 +7,7 @@
 
 #![allow(clippy::too_many_lines, clippy::similar_names)] // reason: end-to-end scenario flows read as linear journeys.
 
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -101,7 +102,7 @@ impl TestDb {
 // HTTP and state helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn state_with_app(pool: &PgPool, github_app: Option<Arc<GitHubApp>>) -> AppState {
+fn state_with_app(pool: &PgPool, github_app: Option<Arc<GitHubApp>>, key_root: &Path) -> AppState {
     AppState {
         pool: pool.clone(),
         default_tenant: None,
@@ -111,6 +112,7 @@ fn state_with_app(pool: &PgPool, github_app: Option<Arc<GitHubApp>>) -> AppState
         create_orgs: Vec::new(),
         github_admin_repos: Vec::new(),
         mcp_http: None,
+        github_key_root: Some(key_root.to_path_buf()),
     }
 }
 
@@ -132,9 +134,36 @@ async fn post_json(state: &AppState, tenant: Option<&str>, path: &str, body: Val
     app(state.clone()).oneshot(request).await.expect("response")
 }
 
-/// Generate a fresh RSA-2048 key in PKCS#8 PEM form and write it to a private temp file, so the
-/// tenant configuration can reference a resolvable key without committing key material.
-fn write_test_key(tag: &str) -> String {
+/// A private directory standing in for `CODING_GITHUB_TENANT_KEY_ROOT`, removed on drop.
+struct TestKeyRoot(PathBuf);
+
+impl TestKeyRoot {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("coding-u14-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create key root");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestKeyRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Generate a fresh RSA-2048 key in PKCS#8 PEM form under `<root>/<tenant>/<file>`, so the tenant
+/// configuration can reference a resolvable key without committing key material. Returns the
+/// tenant-relative reference the API expects.
+fn write_test_key(root: &Path, tenant: &str, file: &str) -> String {
     let key = aws_lc_rs::signature::RsaKeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048)
         .expect("generate an RSA test key");
     let der: Pkcs8V1Der<'static> = key.as_der().expect("pkcs8 der");
@@ -142,16 +171,10 @@ fn write_test_key(tag: &str) -> String {
     let body = coding::workspace::base64_encode(bytes);
     let marker = "PRIVATE KEY";
     let pem = format!("-----BEGIN {marker}-----\n{body}\n-----END {marker}-----\n");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "coding-u14-{tag}-{}-{nanos}.pem",
-        std::process::id()
-    ));
+    let path = root.join(tenant).join(file);
+    std::fs::create_dir_all(path.parent().expect("key parent")).expect("create tenant key dir");
     std::fs::write(&path, pem).expect("write test key");
-    path.to_string_lossy().into_owned()
+    file.to_owned()
 }
 
 async fn save_tenant_config(
@@ -337,9 +360,12 @@ async fn serve_gh_stub(stub: GhStub) -> String {
 #[tokio::test]
 async fn tenant_app_config_round_trip_without_secret() {
     let db = TestDb::new().await;
-    let state = state_with_app(&db.pool, None);
-    let key_path = write_test_key("roundtrip");
-    let key_body = std::fs::read_to_string(&key_path).expect("read generated key");
+    let key_root = TestKeyRoot::new("roundtrip");
+    let state = state_with_app(&db.pool, None, key_root.path());
+    let key_path = write_test_key(key_root.path(), TENANT_A, "private-key.pem");
+    let bad_key = write_test_key(key_root.path(), "tenant-bad", "private-key.pem");
+    let key_body = std::fs::read_to_string(key_root.path().join(TENANT_A).join(&key_path))
+        .expect("read generated key");
     let leak_probe: String = key_body
         .lines()
         .nth(1)
@@ -399,7 +425,7 @@ async fn tenant_app_config_round_trip_without_secret() {
         let mut body = json!({
             "app_id": "2333879",
             "installation_id": INSTALLATION_ID,
-            "private_key_ref": key_path,
+            "private_key_ref": bad_key,
             "state": "active",
             "source_repos": ["tenant-a/private"],
             "output_repos": ["tenant-a/private"],
@@ -443,7 +469,6 @@ async fn tenant_app_config_round_trip_without_secret() {
     .expect("leak count");
     assert_eq!(leaked.0, 0);
 
-    let _ = std::fs::remove_file(&key_path);
     db.finish().await;
 }
 
@@ -459,8 +484,9 @@ async fn tenant_app_imports_private_repo() {
     let legacy = Arc::new(GitHubApp::with_signer("1111", "2222", &api, |_| {
         Ok(vec![1u8; 256])
     }));
-    let state = state_with_app(&db.pool, Some(legacy));
-    let key_path = write_test_key("private-repo");
+    let key_root = TestKeyRoot::new("private-repo");
+    let state = state_with_app(&db.pool, Some(legacy), key_root.path());
+    let key_path = write_test_key(key_root.path(), TENANT_A, "private-key.pem");
     save_tenant_config(
         &state,
         TENANT_A,
@@ -575,7 +601,6 @@ async fn tenant_app_imports_private_repo() {
     .expect("audit leak count");
     assert_eq!(audit_leaks.0, 0);
 
-    let _ = std::fs::remove_file(&key_path);
     db.finish().await;
 }
 
@@ -591,8 +616,9 @@ async fn missing_installation_and_unallowlisted_fail_closed() {
     let legacy = Arc::new(GitHubApp::with_signer("1111", "2222", &api, |_| {
         Ok(vec![1u8; 256])
     }));
-    let state = state_with_app(&db.pool, Some(legacy));
-    let key_path = write_test_key("fail-closed");
+    let key_root = TestKeyRoot::new("fail-closed");
+    let state = state_with_app(&db.pool, Some(legacy), key_root.path());
+    let key_path = write_test_key(key_root.path(), TENANT_A, "private-key.pem");
     save_tenant_config(
         &state,
         TENANT_A,
@@ -630,7 +656,7 @@ async fn missing_installation_and_unallowlisted_fail_closed() {
     assert_eq!(body["error"]["code"], "source_repo_not_allowed", "{body}");
 
     // A disabled installation fails closed as well, even when the allowlist permits the repo.
-    let disabled_key = write_test_key("disabled");
+    let disabled_key = write_test_key(key_root.path(), "tenant-c", "private-key.pem");
     save_tenant_config(
         &state,
         "tenant-c",
@@ -675,8 +701,6 @@ async fn missing_installation_and_unallowlisted_fail_closed() {
         audited.0
     );
 
-    let _ = std::fs::remove_file(&key_path);
-    let _ = std::fs::remove_file(&disabled_key);
     db.finish().await;
 }
 
@@ -687,8 +711,9 @@ async fn missing_installation_and_unallowlisted_fail_closed() {
 #[tokio::test]
 async fn tenant_isolation_and_audit() {
     let db = TestDb::new().await;
-    let state = state_with_app(&db.pool, None);
-    let key_path = write_test_key("isolation");
+    let key_root = TestKeyRoot::new("isolation");
+    let state = state_with_app(&db.pool, None, key_root.path());
+    let key_path = write_test_key(key_root.path(), TENANT_A, "private-key.pem");
     save_tenant_config(
         &state,
         TENANT_A,
@@ -850,6 +875,104 @@ async fn tenant_isolation_and_audit() {
     assert_eq!(outcome.as_str(), "denied");
     assert_eq!(code.as_deref(), Some("github_app_not_installed"));
 
-    let _ = std::fs::remove_file(&key_path);
+    db.finish().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CodeQL alert 21 — tenant key references are confined to the tenant's own directory
+// ─────────────────────────────────────────────────────────────────────────────
+
+async fn post_save_config(
+    state: &AppState,
+    tenant: &str,
+    private_key_ref: &str,
+) -> (StatusCode, Value) {
+    let resp = post_json(
+        state,
+        Some(tenant),
+        "/api/github/config/save",
+        json!({
+            "app_id": "2333879",
+            "installation_id": INSTALLATION_ID,
+            "private_key_ref": private_key_ref,
+            "state": "active",
+            "source_repos": ["tenant-a/private"],
+            "output_repos": ["tenant-a/private"],
+            "admin_repos": [],
+            "create_orgs": ["tenant-a"],
+        }),
+    )
+    .await;
+    let status = resp.status();
+    (status, body_json(resp).await)
+}
+
+#[tokio::test]
+async fn tenant_key_reference_is_confined_to_the_tenant_key_directory() {
+    let db = TestDb::new().await;
+    let key_root = TestKeyRoot::new("confine");
+    let state = state_with_app(&db.pool, None, key_root.path());
+    let key_a = write_test_key(key_root.path(), TENANT_A, "private-key.pem");
+    let key_b = write_test_key(key_root.path(), TENANT_B, "private-key.pem");
+    let tenant_a_abs = key_root.path().join(TENANT_A).join(&key_a);
+    let tenant_b_abs = key_root.path().join(TENANT_B).join(&key_b);
+
+    // The owner reads its own relative reference.
+    let (status, body) = post_save_config(&state, TENANT_A, &key_a).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["private_key_ref"], key_a.as_str());
+
+    // Every attempt by tenant B to name a file outside its own directory is refused: traversal,
+    // absolute paths (even to its own file), another tenant's key, foreign env variables, `file:`
+    // traversal, missing files and a symlink escape. Nothing is stored for tenant B.
+    let mut hostile: Vec<String> = vec![
+        "../tenant-a/private-key.pem".to_owned(),
+        tenant_a_abs.to_string_lossy().into_owned(),
+        tenant_b_abs.to_string_lossy().into_owned(),
+        "/etc/passwd".to_owned(),
+        "file:../tenant-a/private-key.pem".to_owned(),
+        "env:CODING_GITHUB_APP_PRIVATE_KEY_PATH".to_owned(),
+        "env:CODING_TENANT_GITHUB_KEY_TENANT_DA".to_owned(),
+        // Tenant A's real derived variable name: a foreign env name, not an unset one.
+        "env:CODING_TENANT_GITHUB_KEY_74656E616E742D61".to_owned(),
+        "missing.pem".to_owned(),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            &tenant_a_abs,
+            key_root.path().join(TENANT_B).join("escape.pem"),
+        )
+        .expect("symlink to tenant a key");
+        hostile.push("escape.pem".to_owned());
+    }
+    for reference in &hostile {
+        let (status, body) = post_save_config(&state, TENANT_B, reference).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "tenant B must not resolve {reference:?}: {body}"
+        );
+        assert_eq!(
+            body["error"]["code"], "github_app_config_invalid",
+            "{reference:?}: {body}"
+        );
+        if reference.starts_with("env:") {
+            let message = body["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains("is not permitted"),
+                "{reference:?} must be refused as foreign, not as unset: {body}"
+            );
+        }
+    }
+    let missing = post_json(&state, Some(TENANT_B), "/api/github/config/get", json!({})).await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // A relative reference with a `file:` prefix inside the tenant's own directory is accepted.
+    let with_prefix = format!("file:{key_a}");
+    let (status, body) = post_save_config(&state, TENANT_A, &with_prefix).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["private_key_ref"], with_prefix.as_str());
+
     db.finish().await;
 }

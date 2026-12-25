@@ -74,14 +74,16 @@ jobs:
       #   condition is how a Dockerfile stops being compiled at all until release day; the
       #   private-era workflow made exactly that mistake and had it recorded in its header.
       #
-      # The GHCR registry cache is load-bearing, not an optimisation. A classic `docker build`
-      # on a fresh runner starts from scratch and produces new layer digests for all 46 layers
-      # of the image, so every coding `main` merge forced a full 1.8 GB re-pull on every kata
-      # node (measured 3m37s on mf1, 2026-12-24; a session open waited on it). With the cache
-      # the unchanged toolchain layers keep their digests and a node pulls only the layers
-      # that actually changed (the new `coding-runner` binary). `cache-to` writes only from
-      # main (a fork PR's token is read-only); `cache-from` reads the public package
-      # anonymously on PRs.
+      # The GHCR registry cache cuts the build: unchanged toolchain stages become cache hits
+      # instead of being re-downloaded and re-installed (measured 12m35s -> 6m14s on
+      # consecutive `main` builds, 2026-12-24). It does NOT shrink the node pull: cache-hit
+      # stages are re-exported with new layer digests (32 of 46 layers, 1.45 GB, still differ
+      # between consecutive images), so a kata node still pulls the full image after every
+      # `main` merge (3m37s on mf1; 190 s measured live). Session open is asynchronous and
+      # waits up to 480 s for the Pod, so the pull no longer fails an open; a two-image split
+      # (stable toolchain base + thin per-merge binary layer) is the follow-up that would
+      # make the pull small. `cache-to` writes only from main (a fork PR's token is
+      # read-only); `cache-from` reads the public package anonymously on PRs.
       - name: build
         env:
           PUSH_MAIN: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
