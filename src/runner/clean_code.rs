@@ -1,23 +1,37 @@
 //! Consolidated clean-code report summary (`coding.clean_code/1`).
 //!
-//! Pure shaping over an analyze job's `analysis[]`: no store, no persistence, no new job kind or
-//! route. For each clean-code aspect (`duplication`, `design`, `documentation`,
-//! `data_architecture`, `tests`) the summary carries finding counts by severity, headline
-//! metrics, the gate verdict, per-check tri-state status and bounded inline findings with their
-//! file and line. An aspect absent from every source report is `not_run` (never clean), an
-//! incomplete or degraded aspect is `degraded`, and duplication's `report: "artifact"` pointer
-//! is surfaced beside its bounded inline counts.
+//! The one canonical clean-code contract, owned here. The worker computes [`Summary`] into the
+//! `analyze` job result (`result.clean_code`) from `analysis[]` whenever the run includes at
+//! least one clean-code aspect (`duplication`, `design`, `documentation`, `data_architecture`,
+//! `tests`). No store, no persistence, no new job kind or route.
+//!
+//! For each aspect the summary carries:
+//!
+//! - overall status: `not_run` when the aspect was absent from the run, `degraded` when the
+//!   report was incomplete or an inline finding list could not be completed by an artifact,
+//!   otherwise `complete`;
+//! - true `findings_total` and a `severity_counts` histogram over that full total (never only the
+//!   bounded inline list);
+//! - headline metrics, the gate verdict and the per-check tri-state status;
+//! - bounded inline findings with `file:line` (at most [`MAX_INLINE_FINDINGS`] per aspect);
+//! - complete-list artifact pointers (duplication reports and the per-aspect finding-list
+//!   artifacts uploaded when a family's inline finding list was truncated).
+//!
+//! [`schema`] returns the JSON Schema document for this contract; a Rust test keeps the web
+//! copy (`web/src/lib/insights/clean-code.v1.schema.json`) identical so both sides validate the
+//! same document.
 
 use std::collections::BTreeMap;
 
 use serde::Serialize;
+use serde_json::{Value, json};
 
 use crate::runner::result::{
     AnalysisReport, DataArchitectureMetrics, DataArchitectureReport, DesignMetrics, DesignReport,
     DocumentationFinding, DocumentationMetrics, DocumentationReport, DuplicationArtifactManifest,
     DuplicationCluster, DuplicationGate, DuplicationReport, DuplicationTruncationReason,
-    FamilyCheck, FamilyCheckStatus, FamilyFinding, FamilyReport, FamilyStatus, TestsGate,
-    TestsMetrics, TestsReport,
+    FamilyCheck, FamilyCheckStatus, FamilyFinding, FamilyReport, FamilyStatus,
+    FindingsArtifactManifest, ReportArtifact, TestsGate, TestsMetrics, TestsReport,
 };
 
 /// The clean-code summary contract id.
@@ -32,14 +46,41 @@ pub const ASPECTS: [&str; 5] = [
     "tests",
 ];
 
+/// The four aspects whose complete finding list is delivered by a
+/// `clean_code_findings_<aspect>` artifact when the inline list is truncated.
+pub const FINDINGS_ARTIFACT_KINDS: [&str; 4] = [
+    "clean_code_findings_design",
+    "clean_code_findings_documentation",
+    "clean_code_findings_data_architecture",
+    "clean_code_findings_tests",
+];
+
 /// Maximum findings carried inline per aspect. Remaining findings are described by
-/// [`Aspect::findings_total`] and [`Aspect::findings_truncated`].
+/// [`Aspect::findings_total`], [`Aspect::findings_truncated`] and an artifact pointer.
 pub const MAX_INLINE_FINDINGS: usize = 100;
+
+/// Whether `family` names one of the five clean-code aspects.
+#[must_use]
+pub fn is_clean_code_aspect(family: &str) -> bool {
+    ASPECTS.contains(&family)
+}
+
+/// The artifact kind for one clean-code aspect's complete finding list, when it has one.
+#[must_use]
+pub fn findings_artifact_kind(aspect: &str) -> Option<&'static str> {
+    match aspect {
+        "design" => Some("clean_code_findings_design"),
+        "documentation" => Some("clean_code_findings_documentation"),
+        "data_architecture" => Some("clean_code_findings_data_architecture"),
+        "tests" => Some("clean_code_findings_tests"),
+        _ => None,
+    }
+}
 
 /// Consolidated clean-code summary derived from an analyze job's `analysis[]`.
 ///
-/// Complete only when all five aspects are present in the run's families and every aspect is
-/// complete. Nothing here is stored: the summary is derived per read from the job result.
+/// Complete only when all five aspects were present in the run's families and every aspect is
+/// complete. Nothing here is stored separately: the summary is computed into the job result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Summary {
     /// Contract id (`coding.clean_code/1`).
@@ -88,7 +129,7 @@ pub struct Aspect {
     pub findings_total: u64,
     /// Whether the inline `findings` list is shorter than `findings_total`.
     pub findings_truncated: bool,
-    /// Finding counts by severity over the inline `findings` list.
+    /// Finding counts by severity over the full `findings_total`, not the inline list.
     pub severity_counts: BTreeMap<String, u64>,
     /// Headline metrics from the family report, when one was produced.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -100,9 +141,9 @@ pub struct Aspect {
     pub checks: Vec<FamilyCheck>,
     /// Bounded inline findings, each with its file and line.
     pub findings: Vec<Finding>,
-    /// Complete finding-list artifact pointers (duplication `report: "artifact"`).
+    /// Complete-list artifact pointers (duplication reports and finding-list artifacts).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub artifacts: Vec<DuplicationArtifactManifest>,
+    pub artifacts: Vec<ArtifactPointer>,
 }
 
 impl Aspect {
@@ -112,9 +153,9 @@ impl Aspect {
         matches!(self.status, AspectStatus::Complete)
     }
 
-    /// The first complete finding-list artifact pointer, if any.
+    /// The first complete-list artifact pointer, if any.
     #[must_use]
-    pub fn artifact(&self) -> Option<&DuplicationArtifactManifest> {
+    pub fn artifact(&self) -> Option<&ArtifactPointer> {
         self.artifacts.first()
     }
 }
@@ -215,6 +256,8 @@ pub struct Finding {
     pub start_line: u32,
     /// 1-based last line.
     pub end_line: u32,
+    /// `path:start_line`, the wire `file:line` location.
+    pub file_line: String,
     /// Bounded evidence snippet, when the family supplies one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
@@ -235,6 +278,216 @@ impl Finding {
     pub fn location(&self) -> String {
         format!("{}:{}", self.path, self.start_line)
     }
+}
+
+/// A complete-list artifact pointer carried by an aspect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArtifactPointer {
+    /// Artifact kind (`duplication_report` or `clean_code_findings_<aspect>`).
+    pub kind: String,
+    /// Payload format (`coding.duplication/6` or `coding.clean_code/1`).
+    pub format: String,
+    /// Only `gzip+json`.
+    pub encoding: String,
+    /// SHA-256 hex of the uncompressed payload.
+    pub sha256: String,
+    pub compressed_bytes: u64,
+    pub uncompressed_bytes: u64,
+    /// Named source for a multi-source job; absent for a single-source job.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Whether the artifact holds the complete list.
+    pub complete: bool,
+    /// Duplication clusters in the artifact (`duplication_report` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clusters: Option<usize>,
+    /// Duplication locations in the artifact (`duplication_report` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locations: Option<usize>,
+    /// Findings in the complete finding list (`clean_code_findings_*` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub findings: Option<u64>,
+}
+
+impl ArtifactPointer {
+    fn from_duplication(manifest: &DuplicationArtifactManifest, source: Option<&str>) -> Self {
+        Self {
+            kind: "duplication_report".to_owned(),
+            format: manifest.format.clone(),
+            encoding: manifest.encoding.clone(),
+            sha256: manifest.sha256.clone(),
+            compressed_bytes: manifest.compressed_bytes,
+            uncompressed_bytes: manifest.uncompressed_bytes,
+            source: source.map(str::to_owned),
+            complete: manifest.complete,
+            clusters: Some(manifest.clusters),
+            locations: Some(manifest.locations),
+            findings: None,
+        }
+    }
+
+    fn from_findings(manifest: &FindingsArtifactManifest, source: Option<&str>) -> Self {
+        Self {
+            kind: manifest.kind.clone(),
+            format: manifest.format.clone(),
+            encoding: manifest.encoding.clone(),
+            sha256: manifest.sha256.clone(),
+            compressed_bytes: manifest.compressed_bytes,
+            uncompressed_bytes: manifest.uncompressed_bytes,
+            source: source.map(str::to_owned),
+            complete: manifest.complete,
+            clusters: None,
+            locations: None,
+            findings: Some(manifest.findings),
+        }
+    }
+}
+
+/// The JSON Schema document for `coding.clean_code/1`, owned by this module.
+///
+/// `web/src/lib/insights/clean-code.v1.schema.json` is the copy the web console validates a job
+/// result against; a Rust test asserts both documents are equal.
+#[must_use]
+#[allow(clippy::too_many_lines)] // reason: one declarative schema document is clearer in one place.
+pub fn schema() -> Value {
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "coding.clean_code/1",
+        "description": "Canonical consolidated clean-code summary carried in an analyze job result's clean_code field.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["contract", "complete", "aspects"],
+        "properties": {
+            "contract": {"type": "string", "const": CONTRACT},
+            "complete": {"type": "boolean"},
+            "aspects": {
+                "type": "array",
+                "minItems": 5,
+                "maxItems": 5,
+                "items": {"$ref": "#/$defs/aspect"}
+            }
+        },
+        "$defs": {
+            "aspect": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "aspect",
+                    "status",
+                    "findings_total",
+                    "findings_truncated",
+                    "severity_counts",
+                    "checks",
+                    "findings"
+                ],
+                "properties": {
+                    "aspect": {"type": "string", "enum": ASPECTS},
+                    "status": {"type": "string", "enum": ["not_run", "degraded", "complete"]},
+                    "reason": {"type": "string"},
+                    "findings_total": {"type": "integer", "minimum": 0},
+                    "findings_truncated": {"type": "boolean"},
+                    "severity_counts": {
+                        "type": "object",
+                        "additionalProperties": {"type": "integer", "minimum": 0}
+                    },
+                    "metrics": {"type": "object"},
+                    "gate": {"$ref": "#/$defs/gate"},
+                    "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}},
+                    "findings": {
+                        "type": "array",
+                        "maxItems": MAX_INLINE_FINDINGS,
+                        "items": {"$ref": "#/$defs/finding"}
+                    },
+                    "artifacts": {"type": "array", "items": {"$ref": "#/$defs/artifact"}}
+                }
+            },
+            "gate": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["verdict", "enforced"],
+                "properties": {
+                    "verdict": {"type": "string"},
+                    "enforced": {"type": "boolean"},
+                    "reason": {"type": "string"},
+                    "metrics": {"type": "array", "items": {"$ref": "#/$defs/gate_metric"}}
+                }
+            },
+            "gate_metric": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "verdict", "advisory"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "verdict": {"type": "string"},
+                    "value_bp": {"type": "integer", "minimum": 0, "maximum": 10000},
+                    "threshold_bp": {"type": "integer", "minimum": 0, "maximum": 10000},
+                    "advisory": {"type": "boolean"}
+                }
+            },
+            "check": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name", "status"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "status": {"type": "string", "enum": ["computed", "unverified", "not_computed"]},
+                    "reason": {"type": "string"}
+                }
+            },
+            "finding": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "rule",
+                    "severity",
+                    "message",
+                    "path",
+                    "start_line",
+                    "end_line",
+                    "file_line"
+                ],
+                "properties": {
+                    "rule": {"type": "string"},
+                    "severity": {"type": "string"},
+                    "message": {"type": "string"},
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer", "minimum": 0},
+                    "end_line": {"type": "integer", "minimum": 0},
+                    "file_line": {"type": "string"},
+                    "evidence": {"type": "string"},
+                    "heuristic": {"type": "boolean"},
+                    "hint": {"type": "string"},
+                    "source": {"type": "string"}
+                }
+            },
+            "artifact": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "kind",
+                    "format",
+                    "encoding",
+                    "sha256",
+                    "compressed_bytes",
+                    "uncompressed_bytes",
+                    "complete"
+                ],
+                "properties": {
+                    "kind": {"type": "string"},
+                    "format": {"type": "string"},
+                    "encoding": {"type": "string"},
+                    "sha256": {"type": "string"},
+                    "compressed_bytes": {"type": "integer", "minimum": 0},
+                    "uncompressed_bytes": {"type": "integer", "minimum": 0},
+                    "source": {"type": "string"},
+                    "complete": {"type": "boolean"},
+                    "clusters": {"type": "integer", "minimum": 0},
+                    "locations": {"type": "integer", "minimum": 0},
+                    "findings": {"type": "integer", "minimum": 0}
+                }
+            }
+        }
+    })
 }
 
 /// Derive the clean-code summary from an analyze job's per-source `analysis[]`.
@@ -258,17 +511,78 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Normalize one severity label for the histogram (`error`, `warning`, `low`, `info`, …).
+fn normalize_severity(severity: &str) -> String {
+    let severity = severity.trim().to_ascii_lowercase();
+    if severity.is_empty() {
+        "unknown".to_owned()
+    } else {
+        severity
+    }
+}
+
+/// Severity histogram over a finding list.
+#[must_use]
+pub(crate) fn severity_histogram<'a>(
+    severities: impl IntoIterator<Item = &'a str>,
+) -> BTreeMap<String, u64> {
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for severity in severities {
+        let key = normalize_severity(severity);
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    counts
+}
+
+#[derive(Serialize)]
+struct FindingsArtifactPayload<'a> {
+    format: &'static str,
+    aspect: &'a str,
+    findings_total: usize,
+    findings: &'a [Finding],
+}
+
+/// Build the complete finding-list artifact for an aspect whose inline list was truncated.
+///
+/// `findings` is the canonical complete list before truncation; the payload is the
+/// `coding.clean_code/1` findings document. Returns `None` for an aspect without a findings
+/// artifact kind or when serialization fails.
+#[must_use]
+pub(crate) fn findings_artifact(aspect: &str, findings: &[Finding]) -> Option<ReportArtifact> {
+    let kind = findings_artifact_kind(aspect)?;
+    let payload = FindingsArtifactPayload {
+        format: CONTRACT,
+        aspect,
+        findings_total: findings.len(),
+        findings,
+    };
+    let bytes = serde_json::to_vec(&payload).ok()?;
+    Some(ReportArtifact {
+        kind,
+        format: CONTRACT,
+        engine: None,
+        source_key: String::new(),
+        bytes,
+        clusters: 0,
+        locations: 0,
+        findings: findings.len(),
+        complete: true,
+    })
+}
+
 #[derive(Default)]
 struct Accumulator {
     present: bool,
     degraded: bool,
+    truncated: bool,
     reasons: Vec<String>,
     findings_total: u64,
+    severity_counts: BTreeMap<String, u64>,
     findings: Vec<Finding>,
     metrics: Option<Metrics>,
     gate: Option<Gate>,
     checks: Vec<FamilyCheck>,
-    artifacts: Vec<DuplicationArtifactManifest>,
+    artifacts: Vec<ArtifactPointer>,
 }
 
 impl Accumulator {
@@ -279,8 +593,26 @@ impl Accumulator {
         }
     }
 
-    fn push_findings(&mut self, total: u64, findings: impl IntoIterator<Item = Finding>) {
+    fn add_total(&mut self, total: u64) {
         self.findings_total = self.findings_total.saturating_add(total);
+    }
+
+    fn add_severity_counts(&mut self, counts: &BTreeMap<String, u64>, total: u64) {
+        let mut counted = 0_u64;
+        for (severity, count) in counts {
+            let key = normalize_severity(severity);
+            *self.severity_counts.entry(key).or_insert(0) += count;
+            counted = counted.saturating_add(*count);
+        }
+        if total > counted {
+            *self
+                .severity_counts
+                .entry("unknown".to_owned())
+                .or_insert(0) += total - counted;
+        }
+    }
+
+    fn push_findings(&mut self, findings: impl IntoIterator<Item = Finding>) {
         for finding in findings {
             if self.findings.len() < MAX_INLINE_FINDINGS {
                 self.findings.push(finding);
@@ -368,10 +700,21 @@ fn accumulate_duplication(
         merge_gate(&mut acc.gate, duplication_gate(gate));
     }
     if let Some(artifact) = &report.artifact {
-        acc.artifacts.push(artifact.clone());
+        acc.artifacts
+            .push(ArtifactPointer::from_duplication(artifact, source));
     }
     let total = u64::try_from(report.clusters.max(report.items.len())).unwrap_or(u64::MAX);
-    acc.push_findings(total, duplication_findings(source, &report.items));
+    acc.add_total(total);
+    let inline = duplication_findings(source, &report.items);
+    let counts = if report.severity_counts.is_empty() {
+        severity_histogram(inline.iter().map(|finding| finding.severity.as_str()))
+    } else {
+        report.severity_counts.clone()
+    };
+    acc.add_severity_counts(&counts, total);
+    acc.push_findings(inline);
+    acc.truncated |=
+        report.truncated || u64::try_from(report.items.len()).unwrap_or(u64::MAX) < total;
     if !report.complete {
         acc.degraded = true;
         let before = acc.reasons.len();
@@ -408,8 +751,21 @@ fn accumulate_design(acc: &mut Accumulator, report: Option<&DesignReport>, sourc
     };
     merge_metrics(&mut acc.metrics, Metrics::Design(report.metrics.clone()));
     merge_checks(&mut acc.checks, report.checks.clone());
+    if let Some(artifact) = &report.findings_artifact {
+        acc.artifacts
+            .push(ArtifactPointer::from_findings(artifact, source));
+    }
     let total = u64::try_from(report.findings_total.max(report.findings.len())).unwrap_or(u64::MAX);
-    acc.push_findings(total, family_findings(source, &report.findings));
+    acc.add_total(total);
+    let inline = canonical_family_findings(source, &report.findings);
+    let counts = if report.severity_counts.is_empty() {
+        severity_histogram(inline.iter().map(|finding| finding.severity.as_str()))
+    } else {
+        report.severity_counts.clone()
+    };
+    acc.add_severity_counts(&counts, total);
+    acc.push_findings(inline);
+    acc.truncated |= report.findings_truncated;
     if !report.coverage.complete {
         acc.degraded = true;
         acc.push_reason("design coverage incomplete");
@@ -431,8 +787,21 @@ fn accumulate_documentation(
         Metrics::Documentation(report.metrics.clone()),
     );
     merge_checks(&mut acc.checks, report.checks.clone());
+    if let Some(artifact) = &report.findings_artifact {
+        acc.artifacts
+            .push(ArtifactPointer::from_findings(artifact, source));
+    }
     let total = u64::try_from(report.findings_total.max(report.findings.len())).unwrap_or(u64::MAX);
-    acc.push_findings(total, documentation_findings(source, &report.findings));
+    acc.add_total(total);
+    let inline = canonical_documentation_findings(source, &report.findings);
+    let counts = if report.severity_counts.is_empty() {
+        severity_histogram(inline.iter().map(|finding| finding.severity.as_str()))
+    } else {
+        report.severity_counts.clone()
+    };
+    acc.add_severity_counts(&counts, total);
+    acc.push_findings(inline);
+    acc.truncated |= report.findings_truncated;
     if !report.coverage.complete {
         acc.degraded = true;
         acc.push_reason("documentation coverage incomplete");
@@ -454,8 +823,21 @@ fn accumulate_data_architecture(
         Metrics::DataArchitecture(report.metrics.clone()),
     );
     merge_checks(&mut acc.checks, report.checks.clone());
+    if let Some(artifact) = &report.findings_artifact {
+        acc.artifacts
+            .push(ArtifactPointer::from_findings(artifact, source));
+    }
     let total = u64::try_from(report.findings_total.max(report.findings.len())).unwrap_or(u64::MAX);
-    acc.push_findings(total, family_findings(source, &report.findings));
+    acc.add_total(total);
+    let inline = canonical_family_findings(source, &report.findings);
+    let counts = if report.severity_counts.is_empty() {
+        severity_histogram(inline.iter().map(|finding| finding.severity.as_str()))
+    } else {
+        report.severity_counts.clone()
+    };
+    acc.add_severity_counts(&counts, total);
+    acc.push_findings(inline);
+    acc.truncated |= report.findings_truncated;
     if !report.coverage.complete {
         acc.degraded = true;
         acc.push_reason("data_architecture coverage incomplete");
@@ -473,15 +855,28 @@ fn accumulate_tests(acc: &mut Accumulator, report: Option<&TestsReport>, source:
     if let Some(gate) = &report.gate {
         merge_gate(&mut acc.gate, tests_gate(gate));
     }
+    if let Some(artifact) = &report.findings_artifact {
+        acc.artifacts
+            .push(ArtifactPointer::from_findings(artifact, source));
+    }
     let total = u64::try_from(report.findings_total.max(report.findings.len())).unwrap_or(u64::MAX);
-    acc.push_findings(total, family_findings(source, &report.findings));
+    acc.add_total(total);
+    let inline = canonical_family_findings(source, &report.findings);
+    let counts = if report.severity_counts.is_empty() {
+        severity_histogram(inline.iter().map(|finding| finding.severity.as_str()))
+    } else {
+        report.severity_counts.clone()
+    };
+    acc.add_severity_counts(&counts, total);
+    acc.push_findings(inline);
+    acc.truncated |= report.findings_truncated;
     if !report.coverage.complete {
         acc.degraded = true;
         acc.push_reason("tests coverage incomplete");
     }
 }
 
-fn finalize(name: &str, acc: Accumulator) -> Aspect {
+fn finalize(name: &str, mut acc: Accumulator) -> Aspect {
     if !acc.present {
         return Aspect {
             aspect: name.to_owned(),
@@ -497,19 +892,14 @@ fn finalize(name: &str, acc: Accumulator) -> Aspect {
             artifacts: Vec::new(),
         };
     }
-    let mut severity_counts = BTreeMap::new();
-    for finding in &acc.findings {
-        let severity = finding.severity.trim().to_ascii_lowercase();
-        let severity = if severity.is_empty() {
-            "unknown".to_owned()
-        } else {
-            severity
-        };
-        *severity_counts.entry(severity).or_insert(0) += 1;
-    }
     let inline_len = u64::try_from(acc.findings.len()).unwrap_or(u64::MAX);
     let findings_total = acc.findings_total.max(inline_len);
-    let findings_truncated = findings_total > inline_len;
+    let findings_truncated = acc.truncated || findings_total > inline_len;
+    let complete_artifact = acc.artifacts.iter().any(|artifact| artifact.complete);
+    if findings_truncated && !complete_artifact {
+        acc.degraded = true;
+        acc.push_reason("inline findings truncated without a complete finding-list artifact");
+    }
     let (status, reason) = if acc.degraded {
         let reason = if acc.reasons.is_empty() {
             Some("aspect report is incomplete".to_owned())
@@ -526,7 +916,7 @@ fn finalize(name: &str, acc: Accumulator) -> Aspect {
         reason,
         findings_total,
         findings_truncated,
-        severity_counts,
+        severity_counts: acc.severity_counts,
         metrics: acc.metrics,
         gate: acc.gate,
         checks: acc.checks,
@@ -554,6 +944,12 @@ fn duplication_metrics(report: &DuplicationReport) -> DuplicationMetrics {
     }
 }
 
+/// Severity of one duplication cluster: actionable clusters are warnings, others are low.
+#[must_use]
+pub(crate) fn cluster_severity(cluster: &DuplicationCluster) -> &'static str {
+    if cluster.actionable { "warning" } else { "low" }
+}
+
 fn duplication_findings(source: Option<&str>, clusters: &[DuplicationCluster]) -> Vec<Finding> {
     clusters
         .iter()
@@ -568,10 +964,10 @@ fn duplication_findings(source: Option<&str>, clusters: &[DuplicationCluster]) -
                     )
                 },
             );
-            let severity = if cluster.actionable { "warning" } else { "low" };
+            let file_line = format!("{path}:{start_line}");
             Finding {
                 rule: format!("duplication_{}", cluster.kind),
-                severity: severity.to_owned(),
+                severity: cluster_severity(cluster).to_owned(),
                 message: format!(
                     "{} duplicated line(s) across {} location(s) ({} tokens, similarity {} bp)",
                     cluster.lines, cluster.locations_total, cluster.tokens, cluster.similarity
@@ -579,6 +975,7 @@ fn duplication_findings(source: Option<&str>, clusters: &[DuplicationCluster]) -
                 path,
                 start_line,
                 end_line,
+                file_line,
                 evidence: None,
                 heuristic: false,
                 hint: Some(format!(
@@ -591,7 +988,12 @@ fn duplication_findings(source: Option<&str>, clusters: &[DuplicationCluster]) -
         .collect()
 }
 
-fn family_findings(source: Option<&str>, findings: &[FamilyFinding]) -> Vec<Finding> {
+/// Canonical finding records for one family finding list, preserving order.
+#[must_use]
+pub(crate) fn canonical_family_findings(
+    source: Option<&str>,
+    findings: &[FamilyFinding],
+) -> Vec<Finding> {
     findings
         .iter()
         .map(|finding| Finding {
@@ -601,6 +1003,7 @@ fn family_findings(source: Option<&str>, findings: &[FamilyFinding]) -> Vec<Find
             path: finding.path.clone(),
             start_line: finding.start_line,
             end_line: finding.end_line,
+            file_line: format!("{}:{}", finding.path, finding.start_line),
             evidence: finding.evidence.clone(),
             heuristic: finding.heuristic,
             hint: Some(finding.hint.clone()),
@@ -609,7 +1012,12 @@ fn family_findings(source: Option<&str>, findings: &[FamilyFinding]) -> Vec<Find
         .collect()
 }
 
-fn documentation_findings(source: Option<&str>, findings: &[DocumentationFinding]) -> Vec<Finding> {
+/// Canonical finding records for one documentation finding list, preserving order.
+#[must_use]
+pub(crate) fn canonical_documentation_findings(
+    source: Option<&str>,
+    findings: &[DocumentationFinding],
+) -> Vec<Finding> {
     findings
         .iter()
         .map(|finding| Finding {
@@ -619,6 +1027,7 @@ fn documentation_findings(source: Option<&str>, findings: &[DocumentationFinding
             path: finding.path.clone(),
             start_line: finding.start_line,
             end_line: finding.end_line,
+            file_line: format!("{}:{}", finding.path, finding.start_line),
             evidence: finding.evidence.clone(),
             heuristic: finding.heuristic,
             hint: Some(finding.hint.clone()),

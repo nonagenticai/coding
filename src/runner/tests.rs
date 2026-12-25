@@ -22,13 +22,14 @@ use crate::intelligence::{EdgeKind, NodeKind, graph};
 use crate::runner::analysis::{
     MAX_ANALYSIS_WALK_FILES, MAX_ANALYZE_FILE_BYTES, ScopeFilter, collect_source_files,
 };
+use crate::runner::clean_code::{canonical_family_findings, findings_artifact, severity_histogram};
 use crate::runner::coverage::{
     self, CoverageMetric, CoverageReport, CoverageTotals, LineHitCapability, MAX_COVERAGE_FILES,
 };
 use crate::runner::result::{
     FamilyCheck, FamilyCheckStatus, FamilyCoverage, FamilyCoveragePartition, FamilyFinding,
-    TESTS_CONTRACT, TESTS_ENGINE_NAME, TESTS_ENGINE_VERSION, TestsCoverageDelta, TestsEngine,
-    TestsGate, TestsGateMetric, TestsMetrics, TestsPatchCoverage, TestsReport,
+    ReportArtifact, TESTS_CONTRACT, TESTS_ENGINE_NAME, TESTS_ENGINE_VERSION, TestsCoverageDelta,
+    TestsEngine, TestsGate, TestsGateMetric, TestsMetrics, TestsPatchCoverage, TestsReport,
 };
 use crate::workspace::Tree;
 
@@ -1457,7 +1458,7 @@ pub(crate) fn analyze(
     scope: &AnalyzeScope,
     options: &TestsOptions,
     changed: Option<&ChangedSpec>,
-) -> Result<TestsReport, String> {
+) -> Result<(TestsReport, Option<ReportArtifact>), String> {
     let filter = ScopeFilter::from_scope(scope)?;
     let (paths, walk_truncated) = collect_source_files(dir, MAX_ANALYSIS_WALK_FILES);
     let mut partition = FamilyCoveragePartition::default();
@@ -1745,6 +1746,13 @@ pub(crate) fn analyze(
     });
     let findings_total = findings.len();
     let findings_truncated = findings_total > MAX_TESTS_FINDINGS;
+    let severity_counts =
+        severity_histogram(findings.iter().map(|finding| finding.severity.as_str()));
+    let artifact = if findings_truncated {
+        findings_artifact("tests", &canonical_family_findings(None, &findings))
+    } else {
+        None
+    };
     findings.truncate(MAX_TESTS_FINDINGS);
 
     let gate_check = if gate.verdict == "indeterminate" {
@@ -1796,23 +1804,28 @@ pub(crate) fn analyze(
         untested_check,
     ];
 
-    Ok(TestsReport {
-        engine: TestsEngine {
-            name: TESTS_ENGINE_NAME,
-            version: TESTS_ENGINE_VERSION,
-            contract: TESTS_CONTRACT,
+    Ok((
+        TestsReport {
+            engine: TestsEngine {
+                name: TESTS_ENGINE_NAME,
+                version: TESTS_ENGINE_VERSION,
+                contract: TESTS_CONTRACT,
+            },
+            metrics,
+            findings,
+            findings_total,
+            findings_truncated,
+            coverage: FamilyCoverage {
+                complete: scan_complete,
+                partition,
+            },
+            checks,
+            gate: Some(gate),
+            patch_coverage,
+            coverage_delta,
+            severity_counts,
+            findings_artifact: None,
         },
-        metrics,
-        findings,
-        findings_total,
-        findings_truncated,
-        coverage: FamilyCoverage {
-            complete: scan_complete,
-            partition,
-        },
-        checks,
-        gate: Some(gate),
-        patch_coverage,
-        coverage_delta,
-    })
+        artifact,
+    ))
 }

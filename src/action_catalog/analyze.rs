@@ -1625,8 +1625,9 @@ pub fn entries() -> Vec<ActionEntry> {
             ActionGroup::Analysis,
             "Clean-code analysis",
             "Run all five clean-code aspects (duplication, design, documentation, \
-             data_architecture, tests) in one analyze job; derive the consolidated \
-             coding.clean_code/1 summary from its analysis[].",
+             data_architecture, tests) in one analyze job; the job result carries the \
+             canonical coding.clean_code/1 summary (bounded inline findings with true \
+             severity totals, complete lists by artifact) in result.clean_code.",
             ExecutionTarget::Job,
             ActionBinding::Job(JobKind::Analyze),
             JOB_ENDPOINT,

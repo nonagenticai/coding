@@ -13,6 +13,7 @@
 	"compilerOptions": {
 		"strict": true,
 		"moduleResolution": "bundler",
+		"resolveJsonModule": true,
 		"noUncheckedIndexedAccess": true,
 		"skipLibCheck": true,
 		"allowImportingTsExtensions": true

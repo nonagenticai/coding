@@ -59,9 +59,11 @@ function buildDescriptor(
 	const complete = typeof artifact.complete === 'boolean' ? artifact.complete : null;
 	const clusters = nonNegativeInt(artifact.clusters);
 	const locations = nonNegativeInt(artifact.locations);
+	const findings = nonNegativeInt(artifact.findings);
 	const detailParts: string[] = [];
 	if (clusters !== null) detailParts.push(`${clusters} cluster${clusters === 1 ? '' : 's'}`);
 	if (locations !== null) detailParts.push(`${locations} location${locations === 1 ? '' : 's'}`);
+	if (findings !== null) detailParts.push(`${findings} finding${findings === 1 ? '' : 's'}`);
 	const fallbackClusters = nonNegativeInt(duplication?.clusters);
 	if (detailParts.length === 0 && fallbackClusters !== null) {
 		detailParts.push(`${fallbackClusters} cluster${fallbackClusters === 1 ? '' : 's'}`);
@@ -83,14 +85,32 @@ function buildDescriptor(
 
 /**
  * Extract stored report artifact descriptors from a job result. Walks `analysis[].families[]`
- * for a duplication family whose report carries an `artifact` manifest; deduplicates by
+ * for a duplication family whose report carries an `artifact` manifest and
+ * `clean_code.aspects[].artifacts[]` for complete finding-list pointers; deduplicates by
  * kind + source. Returns [] for results with no artifact manifest.
  */
 export function jobArtifacts(result: unknown): JobArtifactDescriptor[] {
 	const root = asRecord(result);
-	if (!root || !Array.isArray(root.analysis)) return [];
+	if (!root) return [];
 	const out: JobArtifactDescriptor[] = [];
 	const seen = new Set<string>();
+	const cleanCode = asRecord(root.clean_code);
+	if (cleanCode && Array.isArray(cleanCode.aspects)) {
+		for (const rawAspect of cleanCode.aspects) {
+			const aspect = asRecord(rawAspect);
+			const artifacts = aspect && Array.isArray(aspect.artifacts) ? aspect.artifacts : [];
+			for (const rawArtifact of artifacts) {
+				const artifact = asRecord(rawArtifact);
+				const kind = artifact ? nonEmptyString(artifact.kind) : null;
+				if (!artifact || !kind) continue;
+				const descriptor = buildDescriptor(kind, nonEmptyString(artifact.source), artifact, null);
+				if (seen.has(descriptor.key)) continue;
+				seen.add(descriptor.key);
+				out.push(descriptor);
+			}
+		}
+	}
+	if (!Array.isArray(root.analysis)) return out;
 	for (const rawAnalysis of root.analysis) {
 		const analysis = asRecord(rawAnalysis);
 		if (!analysis) continue;

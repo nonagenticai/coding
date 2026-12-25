@@ -1133,6 +1133,10 @@ pub struct DuplicationReport {
     pub items: Vec<DuplicationCluster>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact: Option<DuplicationArtifactManifest>,
+    /// Severity histogram over every cluster the report counts (`clusters`), including clusters
+    /// omitted from the inline `items` list; omitted unlocked clusters are counted as `unknown`.
+    #[serde(default)]
+    pub severity_counts: BTreeMap<String, u64>,
 }
 
 impl Default for DuplicationReport {
@@ -1172,6 +1176,7 @@ impl Default for DuplicationReport {
             gate: None,
             items: Vec::new(),
             artifact: None,
+            severity_counts: BTreeMap::new(),
         }
     }
 }
@@ -1268,20 +1273,48 @@ pub fn duplication_artifact_complete(reasons: &[DuplicationTruncationReason]) ->
 /// A complete report payload staged by an analyze run for the job artifact transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportArtifact {
-    /// Artifact kind (`duplication_report`).
+    /// Artifact kind (`duplication_report` or `clean_code_findings_<aspect>`).
     pub kind: &'static str,
-    /// Payload format (`coding.duplication/6`).
+    /// Payload format (`coding.duplication/6` or `coding.clean_code/1`).
     pub format: &'static str,
-    /// Engine identity recorded in the artifact manifest.
-    pub engine: DuplicationEngine,
+    /// Engine identity recorded in the artifact manifest, for duplication reports only.
+    pub engine: Option<DuplicationEngine>,
     /// Named source key; empty for a single-source job.
     pub source_key: String,
     /// Uncompressed UTF-8 JSON bytes.
     pub bytes: Vec<u8>,
-    /// Clusters retained in the payload.
+    /// Clusters retained in the payload (`duplication_report` only; 0 otherwise).
     pub clusters: usize,
-    /// Locations retained in the payload.
+    /// Locations retained in the payload (`duplication_report` only; 0 otherwise).
     pub locations: usize,
+    /// Findings retained in the payload (`clean_code_findings_*` only; 0 otherwise).
+    pub findings: usize,
+    /// Whether the payload holds the complete list its manifest claims.
+    pub complete: bool,
+}
+
+/// Manifest of an uploaded complete finding-list artifact for one clean-code aspect.
+///
+/// Attached to the family report whose inline finding list was truncated and surfaced in the
+/// `coding.clean_code/1` summary as an artifact pointer. The artifact payload is the
+/// `coding.clean_code/1` findings document carrying the complete list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FindingsArtifactManifest {
+    /// Artifact kind (`clean_code_findings_design`, `clean_code_findings_documentation`,
+    /// `clean_code_findings_data_architecture` or `clean_code_findings_tests`).
+    pub kind: String,
+    /// Payload format (`coding.clean_code/1`).
+    pub format: String,
+    /// Only `gzip+json`.
+    pub encoding: String,
+    /// SHA-256 hex of the uncompressed payload.
+    pub sha256: String,
+    pub compressed_bytes: u64,
+    pub uncompressed_bytes: u64,
+    /// Complete findings carried by the artifact.
+    pub findings: u64,
+    /// Whether the artifact holds the complete finding list.
+    pub complete: bool,
 }
 
 /// One dependency found in a lockfile or manifest.
@@ -1502,6 +1535,12 @@ pub struct DocumentationReport {
     /// Per-check tri-state (`doc_coverage`, `inventories`, `stale_references`,
     /// `broken_links`, `docs_sync`).
     pub checks: Vec<FamilyCheck>,
+    /// Severity histogram over every finding before the inline bound.
+    #[serde(default)]
+    pub severity_counts: BTreeMap<String, u64>,
+    /// Complete finding-list artifact manifest, attached when the inline list was truncated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub findings_artifact: Option<FindingsArtifactManifest>,
 }
 
 /// One finding from a clean-code family (`design`, `tests`, `data_architecture`).
@@ -1678,6 +1717,12 @@ pub struct DesignReport {
     /// Per-check tri-state (`structure_rules`, `suppressions`, `new_suppressions`,
     /// `circular_import`, `dead_code`, `architecture_rules`, `fan_out`).
     pub checks: Vec<FamilyCheck>,
+    /// Severity histogram over every finding before the inline bound.
+    #[serde(default)]
+    pub severity_counts: BTreeMap<String, u64>,
+    /// Complete finding-list artifact manifest, attached when the inline list was truncated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub findings_artifact: Option<FindingsArtifactManifest>,
 }
 
 // ── tests family ────────────────────────────────────────────────────────────────────────────
@@ -1835,6 +1880,12 @@ pub struct TestsReport {
     pub gate: Option<TestsGate>,
     pub patch_coverage: TestsPatchCoverage,
     pub coverage_delta: TestsCoverageDelta,
+    /// Severity histogram over every finding before the inline bound.
+    #[serde(default)]
+    pub severity_counts: BTreeMap<String, u64>,
+    /// Complete finding-list artifact manifest, attached when the inline list was truncated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub findings_artifact: Option<FindingsArtifactManifest>,
 }
 
 // ── data_architecture family ────────────────────────────────────────────────────────────────
@@ -1889,6 +1940,12 @@ pub struct DataArchitectureReport {
     /// `nullability`, `orphan_table`, `migration_gap`, `destructive_migration`,
     /// `migration_immutability`, `schema_drift`).
     pub checks: Vec<FamilyCheck>,
+    /// Severity histogram over every finding before the inline bound.
+    #[serde(default)]
+    pub severity_counts: BTreeMap<String, u64>,
+    /// Complete finding-list artifact manifest, attached when the inline list was truncated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub findings_artifact: Option<FindingsArtifactManifest>,
 }
 
 /// One static-analysis family's report inside an `analyze` result.
@@ -2199,6 +2256,11 @@ pub struct RunnerResult {
     /// Static-analysis family reports, for `analyze` only, one entry per source tree.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub analysis: Vec<AnalysisReport>,
+    /// Canonical consolidated clean-code summary (`coding.clean_code/1`), computed by the worker
+    /// into an `analyze` job result whose requested families include at least one clean-code
+    /// aspect. Absent for every other analyze run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clean_code: Option<crate::runner::clean_code::Summary>,
     /// Structured test results parsed from the `JUnit` reports of `pytest`/`nextest` steps.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<TestReport>,
@@ -2259,6 +2321,7 @@ impl RunnerResult {
             crate_maps: Vec::new(),
             sboms: Vec::new(),
             analysis: Vec::new(),
+            clean_code: None,
             tests: Vec::new(),
             coverage: None,
             list_tests: None,
@@ -2270,6 +2333,13 @@ impl RunnerResult {
             stderr_truncated: false,
             log: LogInfo { truncated: false },
         }
+    }
+
+    /// Attach the canonical clean-code summary.
+    #[must_use]
+    pub fn with_clean_code(mut self, clean_code: crate::runner::clean_code::Summary) -> Self {
+        self.clean_code = Some(clean_code);
+        self
     }
 
     /// Attach the source summary of a single-source job.
@@ -2613,6 +2683,25 @@ fn bounded_line(result: &RunnerResult) -> Option<String> {
                         design.metrics.suppressions_truncated = true;
                         trimmed = true;
                     }
+                }
+            }
+        }
+        if !trimmed {
+            break;
+        }
+        line = serialise(&result)?;
+    }
+    // The canonical clean-code summary carries its own bounded inline findings. If the result
+    // still overflows, halve those lists while keeping the true totals, severity counts and
+    // artifact pointers intact.
+    while line.len() > RESULT_LINE_BUDGET {
+        let mut trimmed = false;
+        if let Some(summary) = result.clean_code.as_mut() {
+            for aspect in &mut summary.aspects {
+                if aspect.findings.len() > 1 {
+                    aspect.findings.truncate(aspect.findings.len() / 2);
+                    aspect.findings_truncated = true;
+                    trimmed = true;
                 }
             }
         }
