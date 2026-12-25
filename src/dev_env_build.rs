@@ -76,6 +76,39 @@ pub const BUILDER_FETCH_ATTEMPTS: u32 = 6;
 /// The first wait between builder fetch attempts; each later wait doubles.
 pub const BUILDER_FETCH_BACKOFF: Duration = Duration::from_millis(500);
 
+/// Arguments for `rootlesskit` when the builder starts rootless `BuildKit` (U31).
+///
+/// The kata guest carries neither `/dev/net/tun` nor an `ip` binary, so rootlesskit's
+/// `slirp4netns` network driver cannot create its tap (`nsenter: failed to execute ip`); the
+/// Pod's own network namespace, bounded by the `coding-dev` `NetworkPolicy`, is used instead.
+/// `buildkitd` v0.35.2 accepts `--addr` and `--root` but no `--state` flag.
+#[must_use]
+pub fn rootlesskit_buildkit_args(addr: &str, root: &str) -> Vec<String> {
+    vec![
+        "--copy-up=/etc".to_owned(),
+        "--copy-up=/run".to_owned(),
+        "--net=host".to_owned(),
+        "/usr/local/bin/buildkitd".to_owned(),
+        "--addr".to_owned(),
+        addr.to_owned(),
+        "--root".to_owned(),
+        root.to_owned(),
+        "--oci-worker-no-process-sandbox".to_owned(),
+    ]
+}
+
+/// Arguments for a direct `buildkitd` launch when no `rootlesskit` exists (unit tests only).
+#[must_use]
+pub fn rootless_buildkitd_args(addr: &str, root: &str) -> Vec<String> {
+    vec![
+        "--rootless".to_owned(),
+        "--addr".to_owned(),
+        addr.to_owned(),
+        "--root".to_owned(),
+        root.to_owned(),
+    ]
+}
+
 /// One failed build-context fetch attempt: what happened and whether another attempt can help.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchAttemptError {

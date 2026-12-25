@@ -4315,7 +4315,7 @@ async fn builder_job_produces_oci_archive_without_credentials() {
     );
     assert_eq!(
         container["securityContext"]["capabilities"]["add"],
-        json!(["SETUID", "SETGID"])
+        json!(["SETUID", "SETGID", "DAC_OVERRIDE", "SYS_ADMIN"])
     );
     assert!(
         spec.get("imagePullSecrets").is_none(),
