@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use coding::dev_env_build::{
     BUILDER_FETCH_ATTEMPTS, BUILDER_FETCH_BACKOFF, FetchAttemptError, MAX_OCI_ARCHIVE_BYTES,
-    fetch_build_context_with_retry, finalize_oci_archive, parse_oci_archive,
+    fetch_build_context_with_retry, finalize_oci_archive, oci_output_spec, parse_oci_archive,
     rootless_buildkitd_args, rootlesskit_buildkit_args,
 };
 use coding::domain::{JobKind, Source};
@@ -213,9 +213,7 @@ async fn run(spec: &RunnerSpec) -> Result<Value, String> {
     for arg in &build_args {
         command.arg("--opt").arg(arg);
     }
-    command
-        .arg("--output")
-        .arg(format!("type=oci,tar,dest={}", raw_oci.display()));
+    command.arg("--output").arg(oci_output_spec(&raw_oci));
     run_with_deadline(command, started, deadline_seconds, "buildctl").await?;
     let metadata = std::fs::metadata(&raw_oci)
         .map_err(|error| format!("BuildKit produced no OCI archive: {error}"))?;

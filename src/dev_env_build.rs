@@ -109,6 +109,16 @@ pub fn rootless_buildkitd_args(addr: &str, root: &str) -> Vec<String> {
     ]
 }
 
+/// `buildctl --output` specification for the builder's OCI layout archive (U33).
+///
+/// `BuildKit` v0.35.2 parses the `oci` exporter attributes as `key=value` pairs; the bare `tar`
+/// attribute the builder passed before failed with `error: invalid value tar`. The exporter
+/// already writes a tar archive when `dest` is set.
+#[must_use]
+pub fn oci_output_spec(dest: &std::path::Path) -> String {
+    format!("type=oci,dest={}", dest.display())
+}
+
 /// One failed build-context fetch attempt: what happened and whether another attempt can help.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchAttemptError {
