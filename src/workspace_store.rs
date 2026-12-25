@@ -1287,7 +1287,10 @@ pub async fn load_blobs(
 ///
 /// # Errors
 ///
-/// `AppError::Unavailable` when a referenced blob is absent from `blobs`.
+/// `workspace_blob_missing` (409, non-retryable) when a referenced blob is absent from `blobs`.
+/// A missing blob is deterministic — retrying the same revision can never succeed — so it is a
+/// coded conflict, not `AppError::Unavailable` (which would answer 503 and classify as
+/// `infra_transient`, inviting a retry loop).
 pub fn tree_from_files<S: std::hash::BuildHasher>(
     workspace_id: &str,
     files: Vec<FileMeta>,
@@ -1306,10 +1309,14 @@ pub fn tree_from_files<S: std::hash::BuildHasher>(
             blobs.remove(&file.sha256)
         }
         .ok_or_else(|| {
-            AppError::Unavailable(format!(
-                "workspace {workspace_id}: blob {} for {} is missing",
-                file.sha256, file.path
-            ))
+            AppError::coded(
+                StatusCode::CONFLICT,
+                "workspace_blob_missing",
+                format!(
+                    "workspace {workspace_id}: blob {} for {} is missing",
+                    file.sha256, file.path
+                ),
+            )
         })?;
         let executable = file.executable();
         let symlink = file.is_symlink();
