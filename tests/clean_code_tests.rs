@@ -963,6 +963,7 @@ fn write_repo_file(repo: &Path, relative: &str, text: &str) {
 }
 
 /// @verify=CC-U23-04
+#[allow(clippy::too_many_lines)] // reason: one scenario sets up git history, patch, untested, flaky and delta.
 #[tokio::test]
 async fn base_revision_flaky_and_delta() {
     let repo = WorkDir::new("base-revision-repo");
