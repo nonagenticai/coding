@@ -4,10 +4,13 @@
 //! CC-U6-03 (skipped tests and unmapped source), CC-U6-04 (parser totals unchanged),
 //! CC-U6-05 (no coverage input is indeterminate), CC-U6-06 (truncated/line-less map is
 //! indeterminate), CC-U6-07 (per-format line-hit capability), CC-U6-08 (flaky/untested need
-//! inputs).
+//! inputs), CC-U23-01 (patch coverage executable lines and absent file), CC-U23-02 (gate
+//! without thresholds never passes), CC-U23-03 (multi-language test-quality rules), CC-U23-04
+//! (base revision, flaky location and coverage delta), CC-U23-05 (parser totals unchanged).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use coding::domain::{
     AnalyzeFamily, AnalyzeSpec, ChangedLineRange, ChangedSpec, CoverageFormat, CoverageInput,
@@ -353,6 +356,10 @@ async fn tests_patch_coverage_flags_uncovered_changed_line() {
     let files = [("src/app.py", "def answer() -> int:\n    return 42\n")];
     let options = TestsOptions {
         coverage: coverage_input(CoverageFormat::Lcov, LCOV_PATCH),
+        thresholds: TestsThresholds {
+            lines_bp: Some(0),
+            ..TestsThresholds::default()
+        },
         ..TestsOptions::default()
     };
     let changed = changed_lines(&[("src/app.py", 2, 3)]);
@@ -728,4 +735,440 @@ async fn coverage_parser_totals_unchanged_with_line_hits() {
         capped_report.totals.lines,
         metric(capped_total, capped_total)
     );
+}
+
+/// @verify=CC-U23-01
+#[tokio::test]
+async fn patch_coverage_executable_lines_and_absent_file() {
+    let source = "# module comment\n\ndef answer() -> int:\n    return 42\n# trailing comment\n";
+    let report = "TN:\nSF:src/app.py\nDA:1,0\nDA:2,0\nDA:3,1\nDA:4,0\nend_of_record\n";
+    let files = [("src/app.py", source)];
+    let options = TestsOptions {
+        coverage: coverage_input(CoverageFormat::Lcov, report),
+        thresholds: TestsThresholds {
+            lines_bp: Some(0),
+            ..TestsThresholds::default()
+        },
+        ..TestsOptions::default()
+    };
+    let result = run_tests(
+        "patch-executable",
+        &files,
+        options.clone(),
+        changed_lines(&[("src/app.py", 1, 5)]),
+    )
+    .await;
+    let report = tests_report(&result);
+    assert_eq!(
+        report.patch_coverage.status, "computed",
+        "{:?}",
+        report.patch_coverage
+    );
+    assert_eq!(report.patch_coverage.covered_lines, 1);
+    assert_eq!(report.patch_coverage.total_lines, 2);
+    assert_eq!(report.patch_coverage.findings, 1);
+    let patch_findings: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.rule == "patch_coverage")
+        .collect();
+    assert_eq!(patch_findings.len(), 1);
+    assert_eq!(patch_findings[0].path, "src/app.py");
+    assert_eq!(patch_findings[0].start_line, 4, "{:?}", patch_findings[0]);
+
+    let absent = run_tests(
+        "patch-absent",
+        &files,
+        options,
+        changed_lines(&[("src/app.py", 3, 4), ("src/absent.py", 1, 2)]),
+    )
+    .await;
+    let absent_report = tests_report(&absent);
+    assert_eq!(absent_report.patch_coverage.status, "indeterminate");
+    let reason = absent_report
+        .patch_coverage
+        .reason
+        .as_deref()
+        .expect("reason");
+    assert!(reason.contains("src/absent.py"), "{reason}");
+    assert_eq!(
+        absent.analysis[0].families[0].status,
+        FamilyStatus::Degraded
+    );
+    assert_ne!(
+        result_check(&absent, "analysis:tests").status,
+        CheckStatus::Passed
+    );
+    assert_eq!(
+        family_check(absent_report, "patch_coverage").status,
+        FamilyCheckStatus::Unverified
+    );
+}
+
+/// @verify=CC-U23-02
+#[tokio::test]
+async fn gate_without_thresholds_is_not_pass() {
+    let files = [("src/app.py", "def answer() -> int:\n    return 42\n")];
+    let no_thresholds = TestsOptions {
+        coverage: coverage_input(CoverageFormat::Lcov, LCOV_GATE),
+        ..TestsOptions::default()
+    };
+    let result = run_tests("gate-empty", &files, no_thresholds, None).await;
+    let report = tests_report(&result);
+    let gate = report.gate.as_ref().expect("gate");
+    assert_ne!(gate.verdict, "pass", "{gate:?}");
+    assert!(
+        matches!(gate.verdict.as_str(), "indeterminate" | "not_applicable"),
+        "{gate:?}"
+    );
+    assert!(
+        gate.reason
+            .as_deref()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{gate:?}"
+    );
+    assert!(gate.metrics.is_empty(), "{gate:?}");
+    assert_eq!(
+        family_check(report, "coverage_gate").status,
+        FamilyCheckStatus::NotComputed
+    );
+    assert_ne!(
+        result_check(&result, "analysis:tests").status,
+        CheckStatus::Passed
+    );
+    assert_eq!(
+        result.analysis[0].families[0].status,
+        FamilyStatus::Degraded
+    );
+
+    let failing = |enforced: bool| TestsOptions {
+        coverage: coverage_input(CoverageFormat::Lcov, LCOV_GATE),
+        thresholds: TestsThresholds {
+            lines_bp: Some(8_000),
+            ..TestsThresholds::default()
+        },
+        enforced,
+        ..TestsOptions::default()
+    };
+    let advisory = run_tests("gate-advisory-mixed", &files, failing(false), None).await;
+    let advisory_gate = tests_report(&advisory).gate.as_ref().expect("gate");
+    assert_eq!(advisory_gate.verdict, "fail", "{advisory_gate:?}");
+    assert!(!advisory_gate.enforced);
+    assert_eq!(
+        result_check(&advisory, "analysis:tests").status,
+        CheckStatus::Passed
+    );
+    assert!(
+        result_check(&advisory, "analysis:tests")
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("advisory"))
+    );
+
+    let enforced = run_tests("gate-enforced-mixed", &files, failing(true), None).await;
+    let enforced_gate = tests_report(&enforced).gate.as_ref().expect("gate");
+    assert_eq!(enforced_gate.verdict, "fail", "{enforced_gate:?}");
+    assert!(enforced_gate.enforced);
+    assert_eq!(
+        result_check(&enforced, "analysis:tests").status,
+        CheckStatus::Failed
+    );
+
+    let passing = run_tests(
+        "gate-pass-mixed",
+        &files,
+        TestsOptions {
+            coverage: coverage_input(CoverageFormat::Lcov, LCOV_GATE),
+            thresholds: TestsThresholds {
+                lines_bp: Some(3_000),
+                ..TestsThresholds::default()
+            },
+            enforced: true,
+            ..TestsOptions::default()
+        },
+        None,
+    )
+    .await;
+    let passing_gate = tests_report(&passing).gate.as_ref().expect("gate");
+    assert_eq!(passing_gate.verdict, "pass", "{passing_gate:?}");
+    assert_eq!(
+        result_check(&passing, "analysis:tests").status,
+        CheckStatus::Passed
+    );
+}
+
+/// @verify=CC-U23-03
+#[tokio::test]
+async fn test_quality_rules_for_multiple_languages() {
+    let ts_fixture = "test('adds with assertion', () => {\n  expect(1 + 1).toBe(2);\n});\n\ntest('adds without assertion', () => {\n  const sum = 1 + 1;\n});\n\ntest.skip('skipped addition', () => {\n  expect(1 + 1).toBe(2);\n});\n";
+    let java_fixture = "import org.junit.jupiter.api.Disabled;\nimport org.junit.jupiter.api.Test;\n\nclass FooTest {\n    @Test\n    void testWithoutAssertion() {\n        int value = 1 + 1;\n    }\n\n    @Disabled(\"later\")\n    @Test\n    void testSkipped() {\n        assertEquals(1, 1);\n    }\n}\n";
+    let files = [
+        ("tests/add.test.ts", ts_fixture),
+        ("src/FooTest.java", java_fixture),
+    ];
+    let result = run_tests("quality-multilang", &files, TestsOptions::default(), None).await;
+    let report = tests_report(&result);
+    for (path, expected_free, expected_skipped) in [
+        ("tests/add.test.ts", "adds without assertion", 9_u32),
+        ("src/FooTest.java", "testWithoutAssertion", 10_u32),
+    ] {
+        let free: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.rule == "assertion_free" && finding.path == path)
+            .collect();
+        assert_eq!(free.len(), 1, "{path}: {free:?}");
+        assert!(free[0].message.contains(expected_free), "{:?}", free[0]);
+        let skipped: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.rule == "skipped_test" && finding.path == path)
+            .collect();
+        assert_eq!(skipped.len(), 1, "{path}: {skipped:?}");
+        assert_eq!(skipped[0].start_line, expected_skipped, "{:?}", skipped[0]);
+    }
+    assert_eq!(report.metrics.assertion_free_tests, 2);
+    assert_eq!(report.metrics.skipped_tests, 2);
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "coding-test")
+        .env("GIT_AUTHOR_EMAIL", "coding-test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "coding-test")
+        .env("GIT_COMMITTER_EMAIL", "coding-test@example.invalid")
+        .env("HOME", dir)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn write_repo_file(repo: &Path, relative: &str, text: &str) {
+    let path = repo.join(relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create repo dir");
+    }
+    std::fs::write(path, text).expect("write repo file");
+}
+
+/// @verify=CC-U23-04
+#[tokio::test]
+async fn base_revision_flaky_and_delta() {
+    let repo = WorkDir::new("base-revision-repo");
+    std::fs::create_dir_all(repo.source()).expect("repo dir");
+    run_git(repo.source(), &["init", "-q", "-b", "main"]);
+    write_repo_file(
+        repo.source(),
+        "src/app.py",
+        "def answer() -> int:\n    return 1\n",
+    );
+    run_git(repo.source(), &["add", "-A"]);
+    run_git(repo.source(), &["commit", "-q", "-m", "base"]);
+    let base = run_git(repo.source(), &["rev-parse", "HEAD"]);
+    write_repo_file(
+        repo.source(),
+        "src/app.py",
+        "def answer() -> int:\n    value = 1\n    return value\n",
+    );
+    run_git(repo.source(), &["add", "-A"]);
+    run_git(repo.source(), &["commit", "-q", "-m", "head"]);
+
+    let current = "TN:\nSF:src/app.py\nDA:1,1\nDA:2,1\nDA:3,0\nend_of_record\n";
+    let baseline = "TN:\nSF:src/app.py\nDA:1,1\nDA:2,0\nDA:3,0\nend_of_record\n";
+    let options = TestsOptions {
+        coverage: coverage_input(CoverageFormat::Lcov, current),
+        base_coverage: coverage_input(CoverageFormat::Lcov, baseline),
+        thresholds: TestsThresholds {
+            lines_bp: Some(5_000),
+            ..TestsThresholds::default()
+        },
+        flaky_tests: vec!["ghost_test".to_owned()],
+        ..TestsOptions::default()
+    };
+    let source = Source::Git {
+        url: repo.source().to_string_lossy().into_owned(),
+        git_ref: "main".to_owned(),
+        depth: 10,
+        token: None,
+    };
+    let work = WorkDir::new("base-revision-work");
+    let spec = analyze_spec(
+        source.clone(),
+        options,
+        Some(ChangedSpec {
+            base_revision: Some(base),
+            changed_lines: Vec::new(),
+        }),
+    );
+    let mut cancel = Cancellation::new().expect("signal handler");
+    let result = exec::run_in(&spec, &mut cancel, work.source()).await;
+    let _ = std::fs::remove_dir_all(work.source());
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    let report = tests_report(&result);
+    assert_eq!(
+        report.patch_coverage.status, "computed",
+        "{:?}",
+        report.patch_coverage
+    );
+    assert_eq!(report.patch_coverage.covered_lines, 1);
+    assert_eq!(report.patch_coverage.total_lines, 2);
+    assert_eq!(report.patch_coverage.findings, 1);
+    let patch = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "patch_coverage")
+        .expect("patch_coverage finding");
+    assert_eq!(patch.path, "src/app.py");
+    assert_eq!(patch.start_line, 3, "{patch:?}");
+    assert_eq!(
+        family_check(report, "untested_change").status,
+        FamilyCheckStatus::Computed
+    );
+    let untested = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "untested_change")
+        .expect("untested_change finding");
+    assert_eq!(untested.path, "src/app.py");
+    assert_eq!(untested.start_line, 2, "{untested:?}");
+    let flaky = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "flaky_test")
+        .expect("flaky_test finding");
+    assert!(flaky.path.is_empty(), "{flaky:?}");
+    assert_eq!(flaky.start_line, 0, "{flaky:?}");
+    assert_eq!(flaky.end_line, 0, "{flaky:?}");
+    assert_eq!(
+        report.coverage_delta.status, "computed",
+        "{:?}",
+        report.coverage_delta
+    );
+    assert_eq!(report.coverage_delta.lines_delta_bp, Some(3_334));
+
+    let missing_work = WorkDir::new("base-revision-missing");
+    let missing_spec = analyze_spec(
+        source,
+        TestsOptions {
+            coverage: coverage_input(CoverageFormat::Lcov, current),
+            ..TestsOptions::default()
+        },
+        Some(ChangedSpec {
+            base_revision: Some("no-such-ref".to_owned()),
+            changed_lines: Vec::new(),
+        }),
+    );
+    let mut missing_cancel = Cancellation::new().expect("signal handler");
+    let missing = exec::run_in(&missing_spec, &mut missing_cancel, missing_work.source()).await;
+    let _ = std::fs::remove_dir_all(missing_work.source());
+    let missing_report = tests_report(&missing);
+    assert_eq!(missing_report.patch_coverage.status, "indeterminate");
+    assert!(
+        missing_report
+            .patch_coverage
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("no-such-ref")),
+        "{:?}",
+        missing_report.patch_coverage
+    );
+    let untested_check = family_check(missing_report, "untested_change");
+    assert_eq!(untested_check.status, FamilyCheckStatus::NotComputed);
+    assert!(
+        untested_check
+            .reason
+            .as_deref()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{untested_check:?}"
+    );
+}
+
+/// @verify=CC-U23-05
+#[test]
+fn coverage_parser_totals_unchanged() {
+    let pytest = parse_pytest_json(PYTEST_JSON);
+    assert!(pytest.computed);
+    assert_eq!(pytest.files.len(), 1);
+    assert_eq!(pytest.files[0].path, "src/app.py");
+    assert_eq!(pytest.files[0].lines, metric(8, 10));
+    assert_eq!(pytest.files[0].functions, metric(1, 2));
+    assert_eq!(pytest.files[0].branches, metric(1, 4));
+    assert_eq!(pytest.totals.lines, metric(8, 10));
+    assert_eq!(pytest.totals.functions, metric(1, 2));
+    assert_eq!(pytest.totals.branches, metric(1, 4));
+
+    let lcov = parse_lcov(LCOV_GATE);
+    assert!(lcov.computed);
+    assert_eq!(lcov.files[0].path, "src/app.py");
+    assert_eq!(lcov.files[0].lines, metric(1, 3));
+    assert_eq!(lcov.totals.lines, metric(1, 3));
+
+    let llvm = parse_llvm_cov_json(LLVM_COV_JSON);
+    assert!(llvm.computed);
+    assert_eq!(llvm.files.len(), 1);
+    assert_eq!(llvm.files[0].lines, metric(8, 10));
+    assert_eq!(llvm.files[0].functions, metric(2, 3));
+    assert_eq!(llvm.files[0].branches, metric(1, 4));
+    assert_eq!(llvm.totals.lines, metric(8, 10));
+    assert_eq!(llvm.totals.functions, metric(2, 3));
+    assert_eq!(llvm.totals.branches, metric(1, 4));
+
+    let go = parse_go_coverprofile(GO_COVERPROFILE);
+    assert!(go.computed);
+    assert_eq!(go.files.len(), 2);
+    let a_go = go
+        .files
+        .iter()
+        .find(|file| file.path.ends_with("a.go"))
+        .expect("a.go");
+    assert_eq!(a_go.lines, metric(2, 5));
+    assert_eq!(go.totals.lines, metric(3, 6));
+
+    let istanbul_final = parse_istanbul_json(ISTANBUL_FINAL);
+    assert!(istanbul_final.computed);
+    assert_eq!(istanbul_final.files.len(), 1);
+    assert_eq!(istanbul_final.files[0].lines, metric(1, 2));
+    assert_eq!(istanbul_final.files[0].functions, metric(1, 1));
+    assert_eq!(istanbul_final.files[0].branches, metric(2, 3));
+    assert_eq!(istanbul_final.totals.lines, metric(1, 2));
+
+    let istanbul_summary = parse_istanbul_json(ISTANBUL_SUMMARY);
+    assert!(istanbul_summary.computed);
+    assert_eq!(istanbul_summary.files.len(), 1);
+    assert_eq!(istanbul_summary.totals.lines, metric(5, 10));
+    assert_eq!(istanbul_summary.totals.functions, metric(1, 2));
+    assert_eq!(istanbul_summary.totals.branches, metric(0, 4));
+
+    let jacoco = parse_jacoco_xml(JACOCO_XML);
+    assert!(jacoco.computed);
+    assert_eq!(jacoco.files[0].path, "com/example/Foo.java");
+    assert_eq!(jacoco.files[0].lines, metric(1, 2));
+    assert_eq!(jacoco.files[0].functions, metric(2, 3));
+    assert_eq!(jacoco.files[0].branches, metric(2, 3));
+    assert_eq!(jacoco.totals.lines, metric(1, 2));
+    assert_eq!(jacoco.totals.functions, metric(2, 3));
+    assert_eq!(jacoco.totals.branches, metric(2, 3));
+
+    for report in [
+        parse_cobertura_xml(COBERTURA_XML),
+        parse_gcovr_xml(COBERTURA_XML),
+    ] {
+        assert!(report.computed);
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].path, "src/Calc.cs");
+        assert_eq!(report.files[0].lines, metric(1, 2));
+        assert_eq!(report.files[0].branches, metric(1, 2));
+        assert_eq!(report.totals.lines, metric(1, 2));
+    }
 }
