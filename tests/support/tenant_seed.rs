@@ -1,6 +1,6 @@
 //! Shared integration-test helper: seed rows-only tenant GitHub configuration (active App with a
 //! generated test key plus allowlists) so the strict U21 resolver has rows to read.
-#![allow(dead_code)]
+#![allow(dead_code, clippy::too_many_arguments)]
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};

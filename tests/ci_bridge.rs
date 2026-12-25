@@ -163,7 +163,7 @@ fn allowlists(repos: &[String]) -> GithubAllowlists<'_> {
     GithubAllowlists {
         source: repos,
         output: repos,
-        admin: repos,
+        admin: Some(repos),
     }
 }
 
