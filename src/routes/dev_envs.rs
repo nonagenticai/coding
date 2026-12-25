@@ -34,7 +34,8 @@ fn parse_body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError>
 /// definition fields (same closed shape as `.coding/dev-env.json`), and the `override`/`reason`
 /// pair needed to replace a repository manifest. Spec fields are typed as JSON so the resolver
 /// can name the exact offending field in a typed 400 (identical bounds for manifest and caller
-/// definitions).
+/// definitions). A `workdir` carried on its own (no other spec field) is not a caller
+/// definition: it names the directory ecosystem detection inspects.
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResolveDevEnvRequest {
@@ -65,7 +66,8 @@ pub struct ResolveDevEnvRequest {
     /// Resource bounds `{cpu, memory_mi, disk_gi}` within deployment bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Value>,
-    /// Workspace-relative working directory (`"."` or a validated relative path).
+    /// Workspace-relative working directory (`"."` or a validated relative path); on its own it
+    /// is the directory ecosystem detection inspects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workdir: Option<Value>,
     /// Exposed loopback ports (at most 8; 1024..=65535, never 8000).
@@ -84,6 +86,10 @@ pub struct ResolveDevEnvRequest {
 
 impl ResolveDevEnvRequest {
     /// The caller-supplied definition object, when the request carries any spec field.
+    ///
+    /// A request whose only spec field is a string `workdir` is not a caller definition (a
+    /// definition requires `image`): it is the working-directory hint for ecosystem detection
+    /// and yields `None` here. A non-string `workdir` stays a definition so validation names it.
     #[must_use]
     pub fn definition(&self) -> Option<Value> {
         let mut fields = Map::new();
@@ -104,11 +110,25 @@ impl ResolveDevEnvRequest {
                 fields.insert(name.to_owned(), value.clone());
             }
         }
+        if fields.len() == 1 && fields.get("workdir").is_some_and(Value::is_string) {
+            return None;
+        }
         if fields.is_empty() {
             None
         } else {
             Some(Value::Object(fields))
         }
+    }
+
+    /// The ecosystem-detection working directory: present only when the request carries a
+    /// string `workdir` and no other spec field (otherwise `workdir` belongs to the caller
+    /// definition, if any).
+    #[must_use]
+    pub fn detection_workdir(&self) -> Option<&str> {
+        if self.definition().is_some() {
+            return None;
+        }
+        self.workdir.as_ref().and_then(Value::as_str)
     }
 }
 
@@ -146,6 +166,7 @@ pub async fn resolve_dev_env(
         definition,
         override_enabled: req.override_enabled.unwrap_or(false),
         reason: req.reason.as_deref(),
+        workdir: req.detection_workdir(),
     };
     let policy = dev_env::DevEnvPolicy::from_env();
     Ok(Json(
