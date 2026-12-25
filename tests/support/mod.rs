@@ -21,7 +21,7 @@ use coding::sandbox::{Sandbox, SandboxConfig};
 
 /// A digest-pinned image; the tag itself is irrelevant, the `@sha256:` is not.
 pub const IMAGE: &str = "example.com/coding/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-/// A digest-pinned builder image (rootless BuildKit + `coding-builder`).
+/// A digest-pinned builder image (rootless `BuildKit` + `coding-builder`).
 pub const BUILDER_IMAGE: &str = "example.com/coding/builder@sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
 #[derive(Clone, Default)]
