@@ -153,6 +153,7 @@ pub async fn sandbox_with(stub: &Stub, edit: impl FnOnce(&mut SandboxConfig)) ->
 pub fn config(api_url: &str) -> SandboxConfig {
     SandboxConfig {
         namespace: "coding-runs".to_owned(),
+        dev_namespace: "coding-runs".to_owned(),
         runner_image: IMAGE.to_owned(),
         builder_image: Some(BUILDER_IMAGE.to_owned()),
         profiles: vec![
