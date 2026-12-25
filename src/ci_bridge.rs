@@ -510,7 +510,7 @@ pub async fn run_gates(
             "the dev-environment spec declares no gates.fast[] recipes",
         ));
     }
-    let kube = SessionKube::from_env().map_err(map_kube_error)?;
+    let kube = SessionKube::from_env_dev().map_err(map_kube_error)?;
     let mut gates = Vec::with_capacity(recipes.len());
     for recipe in &recipes {
         gates.push(run_recipe(&kube, &pod_name, &spec, recipe).await);

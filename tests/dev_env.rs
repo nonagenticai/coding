@@ -929,6 +929,22 @@ fn assert_no_credentials_in_manifest(manifest: &Value) {
     assert_no_secret_env(manifest);
 }
 
+/// The container environment entries of one dev-container Pod manifest, in manifest order
+/// (duplicates preserved so a test can prove a variable appears exactly once).
+fn manifest_env_entries(manifest: &Value) -> Vec<(String, String)> {
+    manifest["spec"]["containers"][0]["env"]
+        .as_array()
+        .expect("container env")
+        .iter()
+        .filter_map(|entry| {
+            Some((
+                entry["name"].as_str()?.to_owned(),
+                entry["value"].as_str().unwrap_or_default().to_owned(),
+            ))
+        })
+        .collect()
+}
+
 fn run_git(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
     let output = Command::new("git")
         .arg("-C")
@@ -1148,6 +1164,240 @@ async fn dev_env_resolve_historical_revision_handles_shared_blob() {
     let body = body_json(resolved).await;
     assert_eq!(body["revision"], 1);
     assert_eq!(body["image"], IMAGE_A);
+
+    db.finish().await;
+}
+
+/// `dev_env.sync` archives everything under `/workspace` except `.git`, so build caches written
+/// into the checkout by default show up as added files: in a repository without `.gitignore`, a
+/// `cargo check` in a dev container reported 15 `target/` files (probe 2026-12-25). The Pod
+/// environment keeps cargo's target directory and Python bytecode caches on the `/tmp` scratch
+/// volume instead.
+// @verify=CC-DEVENV-SYNC-01
+#[tokio::test]
+async fn dev_container_pod_manifest_defaults_build_outputs_outside_workspace() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, _revision) =
+        create_manifest_workspace(&db.pool, &[("README.md", "# demo\n")], json!({})).await;
+
+    let opened = open_container(&state, &workspace_id).await;
+    assert_eq!(opened["state"], "running", "{opened}");
+    let manifest = &mock.manifests()[0];
+    assert_no_credentials_in_manifest(manifest);
+    let env = manifest_env_entries(manifest);
+    let cargo_target: Vec<&str> = env
+        .iter()
+        .filter(|(name, _)| name == "CARGO_TARGET_DIR")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(cargo_target, vec!["/tmp/cargo-target"], "{env:?}");
+    assert!(
+        !cargo_target[0].starts_with("/workspace"),
+        "cargo target dir stays out of the checkout: {env:?}"
+    );
+    let bytecode: Vec<&str> = env
+        .iter()
+        .filter(|(name, _)| name == "PYTHONDONTWRITEBYTECODE")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(bytecode, vec!["1"], "{env:?}");
+    // The scratch volume that holds /tmp/cargo-target follows the workspace disk_gi (default 20),
+    // so a large cargo target cannot outgrow the cap and get the Pod (and unsynced edits) evicted.
+    let volumes = manifest["spec"]["volumes"].as_array().expect("volumes");
+    assert_eq!(volumes[0]["name"], "workspace");
+    assert_eq!(volumes[0]["emptyDir"]["sizeLimit"], "20Gi");
+    assert_eq!(volumes[1]["name"], "scratch");
+    assert_eq!(volumes[1]["emptyDir"]["sizeLimit"], "20Gi");
+
+    db.finish().await;
+}
+
+/// An explicit spec `env` entry wins over the build-output defaults: the variable appears exactly
+/// once, with the spec's value.
+// @verify=CC-DEVENV-SYNC-02
+#[tokio::test]
+async fn dev_container_pod_manifest_keeps_explicit_spec_env() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    let (mock, url) = dev_kube::MockKube::spawn().await;
+    configure_kube_env(&url);
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let manifest = json!({
+        "image": IMAGE_A,
+        "env": [
+            {"name": "CARGO_TARGET_DIR", "value": "/tmp/spec-target"},
+            {"name": "PYTHONDONTWRITEBYTECODE", "value": "0"}
+        ]
+    })
+    .to_string();
+    let (workspace_id, _revision) = create_workspace(
+        &db.pool,
+        &[
+            (MANIFEST_PATH, manifest.as_str()),
+            ("README.md", "# demo\n"),
+        ],
+    )
+    .await;
+
+    let opened = open_container(&state, &workspace_id).await;
+    assert_eq!(opened["state"], "running", "{opened}");
+    let pod = &mock.manifests()[0];
+    assert_no_credentials_in_manifest(pod);
+    let env = manifest_env_entries(pod);
+    for (name, value) in [
+        ("CARGO_TARGET_DIR", "/tmp/spec-target"),
+        ("PYTHONDONTWRITEBYTECODE", "0"),
+    ] {
+        let entries: Vec<&str> = env
+            .iter()
+            .filter(|(key, _)| key == name)
+            .map(|(_, val)| val.as_str())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![value],
+            "{name} appears once with the spec value: {env:?}"
+        );
+    }
+
+    db.finish().await;
+}
+
+/// A workspace file whose blob is absent from `workspace_blobs` is a deterministic error: the
+/// loaders (`load_snapshot`, `load_workspace_tree`, `load_tree_at`, all through
+/// `workspace_store::tree_from_files`) must answer a coded non-retryable error, not 503
+/// `unavailable` (which the MCP adapter classifies `infra_transient`, retryable: true).
+// @verify=CC-DEVENV-BLOB-01
+#[tokio::test]
+async fn dev_env_resolve_missing_blob_returns_deterministic_error() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, _revision) =
+        create_manifest_workspace(&db.pool, &[("README.md", "# demo\n")], json!({})).await;
+    // `workspace_files` carries no blob foreign key (the revision manifest does), so a metadata
+    // row whose content-addressed blob is gone models a genuinely missing blob.
+    sqlx::query(
+        "INSERT INTO workspace_files (tenant_id, workspace_id, path, sha256, size, mode, is_binary) \
+         VALUES ($1, $2::uuid, 'ghost.txt', $3, 0, 420, false)",
+    )
+    .bind(TENANT)
+    .bind(&workspace_id)
+    .bind("0".repeat(64))
+    .execute(&db.pool)
+    .await
+    .expect("insert dangling workspace_files row");
+
+    let resolved = resolve(&state, json!({"workspace_id": workspace_id})).await;
+    assert_eq!(
+        resolved.status(),
+        StatusCode::CONFLICT,
+        "a missing blob is a deterministic conflict, not 503"
+    );
+    let body = body_json(resolved).await;
+    assert_eq!(error_code(&body), "workspace_blob_missing", "{body}");
+    assert_eq!(body["error"]["retryable"], false, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ghost.txt"),
+        "{body}"
+    );
+
+    let opened = post_json(
+        &state,
+        "/api/dev-envs/open",
+        json!({"workspace_id": workspace_id}),
+    )
+    .await;
+    assert_eq!(
+        opened.status(),
+        StatusCode::CONFLICT,
+        "open answers the same deterministic error"
+    );
+    let opened_body = body_json(opened).await;
+    assert_eq!(
+        error_code(&opened_body),
+        "workspace_blob_missing",
+        "{opened_body}"
+    );
+    assert_eq!(opened_body["error"]["retryable"], false, "{opened_body}");
+
+    db.finish().await;
+}
+
+/// A blob referenced only by a historical revision (deleted from `workspace_blobs` while the
+/// current tree is intact) fails the same deterministic way when `resolve` asks for that
+/// revision: `load_workspace_tree`'s revision branch (and `load_tree_at`) report
+/// `workspace_blob_missing`, 409, non-retryable.
+// @verify=CC-DEVENV-BLOB-02
+#[tokio::test]
+async fn dev_env_resolve_historical_revision_missing_blob_returns_deterministic_error() {
+    let db = TestDb::new().await;
+    let state = state_for(&db.pool);
+    let (workspace_id, revision) =
+        create_manifest_workspace(&db.pool, &[("notes.txt", "v1 content\n")], json!({})).await;
+    assert_eq!(revision, 1);
+    let revision = apply_write(
+        &db.pool,
+        &workspace_id,
+        revision,
+        "notes.txt",
+        "v2 content\n",
+    )
+    .await;
+    assert_eq!(revision, 2);
+
+    // The revision manifest holds a foreign key to workspace_blobs; drop it in this isolated test
+    // schema so the revision-1 blob can be deleted while revision 1's file row still references
+    // it.
+    let constraint: String = sqlx::query_scalar(
+        "SELECT conname FROM pg_constraint \
+         WHERE conrelid = 'workspace_revision_files'::regclass AND contype = 'f' \
+           AND confrelid = 'workspace_blobs'::regclass",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("revision-file blob foreign key");
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE workspace_revision_files DROP CONSTRAINT \"{constraint}\""
+    )))
+    .execute(&db.pool)
+    .await
+    .expect("drop blob foreign key");
+    let old_sha = sha256_hex(b"v1 content\n");
+    let deleted = sqlx::query("DELETE FROM workspace_blobs WHERE tenant_id = $1 AND sha256 = $2")
+        .bind(TENANT)
+        .bind(&old_sha)
+        .execute(&db.pool)
+        .await
+        .expect("delete revision-1 blob");
+    assert_eq!(deleted.rows_affected(), 1, "revision-1 blob deleted");
+
+    let resolved = resolve(&state, json!({"workspace_id": workspace_id, "revision": 1})).await;
+    assert_eq!(
+        resolved.status(),
+        StatusCode::CONFLICT,
+        "a missing historical blob is a deterministic conflict, not 503"
+    );
+    let body = body_json(resolved).await;
+    assert_eq!(error_code(&body), "workspace_blob_missing", "{body}");
+    assert_eq!(body["error"]["retryable"], false, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("notes.txt"),
+        "{body}"
+    );
+
+    // The current revision is intact and still resolves.
+    let current = resolve(&state, json!({"workspace_id": workspace_id})).await;
+    assert_eq!(current.status(), StatusCode::OK);
 
     db.finish().await;
 }
@@ -1714,9 +1964,10 @@ async fn dev_container_sandbox_and_resource_ceiling() {
     let security = &container["securityContext"];
     assert_eq!(security["runAsNonRoot"], true);
     assert_eq!(security["runAsUser"], 65_532);
-    assert_eq!(security["allowPrivilegeEscalation"], false);
+    assert_eq!(security["allowPrivilegeEscalation"], true);
     assert_eq!(security["readOnlyRootFilesystem"], true);
     assert_eq!(security["capabilities"]["drop"], json!(["ALL"]));
+    assert_eq!(security["capabilities"]["add"], json!(["SETUID", "SETGID"]));
     assert_eq!(security["seccompProfile"]["type"], "RuntimeDefault");
     assert_ne!(container["privileged"], true);
     let env = container["env"].as_array().expect("container env");
@@ -1754,7 +2005,9 @@ async fn dev_container_sandbox_and_resource_ceiling() {
     assert_eq!(volumes[0]["name"], "workspace");
     assert_eq!(volumes[0]["emptyDir"]["sizeLimit"], "20Gi");
     assert_eq!(volumes[1]["name"], "scratch");
-    assert_eq!(volumes[1]["emptyDir"]["sizeLimit"], "4Gi");
+    // The scratch cap follows the workspace disk_gi (4 GiB floor): a cargo target dir under
+    // /tmp/cargo-target can exceed 4 GiB, and an evicted emptyDir would also drop unsynced edits.
+    assert_eq!(volumes[1]["emptyDir"]["sizeLimit"], "20Gi");
     let mounts = container["volumeMounts"].as_array().expect("mounts");
     assert_eq!(mounts.len(), 2);
     assert_eq!(mounts[0]["mountPath"], "/workspace");
@@ -4024,7 +4277,9 @@ async fn builder_job_produces_oci_archive_without_credentials() {
         simulation.upload_body
     );
 
-    // Pod spec: digest-pinned published builder image, Restricted-PSS security, no credential.
+    // Pod spec: digest-pinned published builder image, non-root, read-only root, no credential;
+    // SETUID/SETGID are added inside the kata VM so rootlesskit's newuidmap can map the
+    // image's subordinate ID range.
     let manifest = kube.manifest().expect("builder Pod manifest");
     let spec = &manifest["spec"];
     let container = &spec["containers"][0];
@@ -4036,11 +4291,15 @@ async fn builder_job_produces_oci_archive_without_credentials() {
     assert_eq!(container["securityContext"]["readOnlyRootFilesystem"], true);
     assert_eq!(
         container["securityContext"]["allowPrivilegeEscalation"],
-        false
+        true
     );
     assert_eq!(
         container["securityContext"]["capabilities"]["drop"],
         json!(["ALL"])
+    );
+    assert_eq!(
+        container["securityContext"]["capabilities"]["add"],
+        json!(["SETUID", "SETGID"])
     );
     assert!(
         spec.get("imagePullSecrets").is_none(),

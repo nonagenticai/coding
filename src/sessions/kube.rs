@@ -249,6 +249,21 @@ impl SessionKubeConfig {
         Ok(Self::from_sandbox_config(&config))
     }
 
+    /// Build a client bound to the dev namespace (`CODING_DEV_NAMESPACE`, falling back to
+    /// `CODING_RUNS_NAMESPACE`) for workspace dev-container Pods.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionKubeError::Config`] when a required environment variable is missing/invalid or
+    /// the service-account credential cannot be read.
+    pub fn from_env_dev() -> Result<Self, SessionKubeError> {
+        let config = SandboxConfig::from_env()
+            .map_err(|error| SessionKubeError::Config(error.to_string()))?;
+        let mut kube = Self::from_sandbox_config(&config);
+        kube.namespace.clone_from(&config.dev_namespace);
+        Ok(kube)
+    }
+
     /// Extract only the fields sessions need from a full sandbox configuration.
     #[must_use]
     pub fn from_sandbox_config(config: &SandboxConfig) -> Self {
@@ -362,6 +377,16 @@ impl SessionKube {
     /// [`SessionKubeConfig::from_env`] errors plus [`SessionKube::new`] errors.
     pub fn from_env() -> Result<Self, SessionKubeError> {
         Self::new(SessionKubeConfig::from_env()?)
+    }
+
+    /// Build from the process environment bound to the dev namespace (`CODING_DEV_NAMESPACE`)
+    /// for workspace dev-container Pods.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionKubeConfig::from_env_dev`] errors plus [`SessionKube::new`] errors.
+    pub fn from_env_dev() -> Result<Self, SessionKubeError> {
+        Self::new(SessionKubeConfig::from_env_dev()?)
     }
 
     /// The namespace session Pods are created in.
