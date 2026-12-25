@@ -4026,7 +4026,7 @@ mod tests {
         let single = json!({"source": {"kind": "workspace", "id": "ws-1"}});
         assert_eq!(workspace_inputs(&single), vec![("ws-1".to_owned(), None)]);
         let upload = json!({"source": {"kind": "upload", "id": "src-1"}});
-        assert!(workspace_inputs(&upload).is_empty());
+        assert_eq!(workspace_inputs(&upload), Vec::new());
     }
 
     #[test]
