@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Ecosystem detection for dev environments now resolves the deployment's configured built-in
+  profile image (`CODING_DEV_ENV_IMAGE`, falling back to `CODING_RUNNER_IMAGE` — the
+  digest-pinned runner image that carries every profile's toolchain). Previously it named a
+  synthetic `ghcr.io/nonagenticai/coding-profile-<profile>@sha256:<hash>` reference that does
+  not exist in any registry, so `dev-env open` on any repository without `.coding/dev-env.json`
+  failed with an `ImagePullBackOff` Pod (`dev_container_unavailable`, measured 2026-12-25). With
+  neither variable set, detection now fails closed with `dev_env_not_defined`.
+- A dev container's shell keeps the image's toolchain `PATH`. The keep-alive init writes
+  `~/.profile`/`~/.bashrc` re-exporting the image `PATH`, because Debian's `/etc/profile` resets
+  `PATH` for every login shell and `bash -lc` dropped `/opt/cargo/bin`, `/usr/local/go/bin`,
+  `/opt/java/openjdk/bin`, `/opt/maven/bin`, `/opt/gradle/bin` and `/usr/lib/postgresql/19/bin`
+  (`cargo: command not found`, measured 2026-12-25). The init also writes `~/.gitconfig` with
+  `safe.directory = /workspace`: the workspace emptyDir is owned by `root:<fsGroup>` so git
+  answered `fatal: detected dubious ownership in repository at '/workspace'` for every command.
+
 ### Changed
 
 - Interactive session open is asynchronous: `POST /api/sessions/open` (and the `session.open`

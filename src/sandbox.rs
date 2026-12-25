@@ -1663,9 +1663,27 @@ pub const DEV_CONTAINER_ROLE: &str = "dev-container";
 pub const DEV_CONTAINER_WORKSPACE_ROOT: &str = "/workspace";
 /// The scratch (`/tmp`) `emptyDir` cap inside a dev container.
 pub const DEV_CONTAINER_SCRATCH_SIZE_LIMIT: &str = "4Gi";
-/// Fixed keep-alive init for a dev container: starts rootless Docker/buildkit when the image
-/// carries them, then holds the container alive until the Pod is deleted.
-pub const DEV_CONTAINER_KEEPALIVE_SCRIPT: &str = "mkdir -p /tmp/run /tmp/.docker; if command -v dockerd-rootless.sh >/dev/null 2>&1; then dockerd-rootless.sh >/tmp/rootless-docker.log 2>&1 & fi; if command -v buildkitd-rootless >/dev/null 2>&1; then buildkitd-rootless >/tmp/buildkitd.log 2>&1 & fi; trap 'exit 0' TERM INT; while true; do sleep 3600 & wait $!; done";
+/// Fixed keep-alive init for a dev container.
+///
+/// Before holding the container alive it writes the shell and git configuration a dev shell
+/// needs, both under the writable scratch volume (`HOME=/tmp`):
+///
+/// - `~/.profile` and `~/.bashrc` re-export the image's `PATH`. `/etc/profile` in Debian resets
+///   `PATH` to `/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games` for every login shell,
+///   which drops the toolchain directories the image's `ENV PATH` names (`/opt/cargo/bin`,
+///   `/usr/local/go/bin`, `/opt/java/openjdk/bin`, `/opt/maven/bin`, `/opt/gradle/bin`,
+///   `/usr/lib/postgresql/19/bin`): `bash -lc 'cargo --version'` answered `cargo: command not
+///   found` (measured 2026-12-25 in a live dev container). Login shells read `~/.profile` after
+///   `/etc/profile`, so re-exporting there restores the image's `PATH` for every `bash -lc`
+///   command the exec route runs.
+/// - `~/.gitconfig` trusts `/workspace` as a safe directory. The workspace emptyDir is created
+///   owned by `root:<fsGroup>` (only the files inside are owned by the non-root uid), so git
+///   answered `fatal: detected dubious ownership in repository at '/workspace'` for every
+///   `git log`/`git status`/`git diff` in the checkout (measured 2026-12-25).
+///
+/// It then starts rootless Docker/buildkit when the image carries them and holds the container
+/// alive until the Pod is deleted.
+pub const DEV_CONTAINER_KEEPALIVE_SCRIPT: &str = "printf 'export PATH=%s\\n' \"$PATH\" > \"$HOME/.profile\"; printf 'export PATH=%s\\n' \"$PATH\" > \"$HOME/.bashrc\"; printf '[safe]\\n\\tdirectory = /workspace\\n' > \"$HOME/.gitconfig\"; mkdir -p /tmp/run /tmp/.docker; if command -v dockerd-rootless.sh >/dev/null 2>&1; then dockerd-rootless.sh >/tmp/rootless-docker.log 2>&1 & fi; if command -v buildkitd-rootless >/dev/null 2>&1; then buildkitd-rootless >/tmp/buildkitd.log 2>&1 & fi; trap 'exit 0' TERM INT; while true; do sleep 3600 & wait $!; done";
 /// Deployment ceiling for a dev container's CPU (inside the `coding-runs` `LimitRange`).
 pub const DEV_CONTAINER_MAX_CPU: u32 = 6;
 /// Deployment ceiling for a dev container's memory in MiB (the `coding-runs` `LimitRange`).

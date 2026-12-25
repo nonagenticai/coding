@@ -10,8 +10,11 @@
 //!    non-empty reason;
 //! 3. ecosystem detection from root markers (`Cargo.toml` + `Cargo.lock`, `pyproject.toml` +
 //!    `uv.lock`, `package.json`/`tsconfig.json`, `go.mod`, `CMakeLists.txt`/`Makefile`,
-//!    `pom.xml`/`build.gradle(.kts)`, root `*.csproj`/`*.sln`), resolving the matching built-in
-//!    profile; a repository that matches nothing is a typed 400 `dev_env_not_defined`.
+//!    `pom.xml`/`build.gradle(.kts)`, root `*.csproj`/`*.sln`), resolving the deployment's
+//!    built-in profile image (`CODING_DEV_ENV_IMAGE`, falling back to `CODING_RUNNER_IMAGE` —
+//!    the digest-pinned runner image that carries every profile's toolchain); a repository that
+//!    matches nothing, or a deployment with no built-in image configured, is a typed 400
+//!    `dev_env_not_defined`.
 //!
 //! Validation runs before any record, builder Pod or dev container exists: malformed JSON,
 //! unknown fields, over-cap values, escaping paths, disallowed ports, secret-shaped env names
@@ -109,6 +112,11 @@ pub const FORBIDDEN_PORT: u16 = 8000;
 /// `CODING_DEV_ENV_REGISTRIES`: comma- or space-separated registry allowlist. Unset uses
 /// [`DEFAULT_ALLOWED_REGISTRIES`].
 pub const REGISTRIES_ENV: &str = "CODING_DEV_ENV_REGISTRIES";
+/// `CODING_DEV_ENV_IMAGE`: the digest-pinned image ecosystem detection resolves to (the
+/// deployment's runner image, whose toolchains cover every profile). Unset falls back to
+/// [`crate::sandbox::RUNNER_IMAGE_ENV`]; with neither set detection answers
+/// `dev_env_not_defined` instead of naming an image that does not exist.
+pub const DEV_ENV_IMAGE_ENV: &str = "CODING_DEV_ENV_IMAGE";
 /// Registries a dev-environment image may be pulled from when the allowlist env is unset.
 pub const DEFAULT_ALLOWED_REGISTRIES: &[&str] = &[
     "ghcr.io",
@@ -475,13 +483,17 @@ pub struct DevEnvRecord {
 #[derive(Debug, Clone)]
 pub struct DevEnvPolicy {
     allowed_registries: Vec<String>,
+    builtin_image: Option<String>,
 }
 
 impl DevEnvPolicy {
     /// Build a policy from explicit allowed registry hosts.
     #[must_use]
     pub fn new(allowed_registries: Vec<String>) -> Self {
-        Self { allowed_registries }
+        Self {
+            allowed_registries,
+            builtin_image: None,
+        }
     }
 
     /// The built-in registry allowlist ([`DEFAULT_ALLOWED_REGISTRIES`]).
@@ -495,13 +507,33 @@ impl DevEnvPolicy {
         )
     }
 
-    /// Read the allowlist from [`REGISTRIES_ENV`], falling back to the built-in list.
+    /// Read the allowlist from [`REGISTRIES_ENV`], falling back to the built-in list, and the
+    /// built-in profile image from [`DEV_ENV_IMAGE_ENV`], falling back to the runner image.
     #[must_use]
     pub fn from_env() -> Self {
-        match std::env::var(REGISTRIES_ENV) {
+        let policy = match std::env::var(REGISTRIES_ENV) {
             Ok(raw) if !raw.trim().is_empty() => Self::new(parse_registries(&raw)),
             _ => Self::default_policy(),
-        }
+        };
+        let builtin_image = non_empty_env(DEV_ENV_IMAGE_ENV)
+            .or_else(|| non_empty_env(crate::sandbox::RUNNER_IMAGE_ENV));
+        policy.with_builtin_image(builtin_image)
+    }
+
+    /// Set the digest-pinned image ecosystem detection resolves to (`None` leaves detection
+    /// unable to resolve a profile image).
+    #[must_use]
+    pub fn with_builtin_image(mut self, image: Option<String>) -> Self {
+        self.builtin_image = image
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self
+    }
+
+    /// The configured built-in profile image, when one is set.
+    #[must_use]
+    pub fn builtin_image(&self) -> Option<&str> {
+        self.builtin_image.as_deref()
     }
 
     /// Whether `registry` is on the allowlist (case-insensitive).
@@ -1615,18 +1647,26 @@ fn default_resources() -> Resources {
     }
 }
 
-fn builtin_profile_reference(profile: Profile) -> String {
-    let material = format!("coding.dev_env.builtin_profile.{}.v1", profile.as_str());
-    let hex = sha256_hex(material.as_bytes());
-    format!(
-        "ghcr.io/nonagenticai/coding-profile-{}@sha256:{hex}",
-        profile.as_str()
-    )
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn detected_spec(profile: Profile, policy: &DevEnvPolicy) -> Result<DevEnvSpec, AppError> {
-    let reference = builtin_profile_reference(profile);
-    let image = check_image_ref(&reference, policy)?;
+    let Some(reference) = policy.builtin_image() else {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "dev_env_not_defined",
+            format!(
+                "no built-in profile image is configured for {}: set {DEV_ENV_IMAGE_ENV} or {} or declare .coding/dev-env.json",
+                profile.as_str(),
+                crate::sandbox::RUNNER_IMAGE_ENV
+            ),
+        ));
+    };
+    let image = check_image_ref(reference, policy)?;
     Ok(DevEnvSpec {
         contract: SPEC_CONTRACT.to_owned(),
         image: image.reference,

@@ -426,6 +426,12 @@ async fn dev_env_caller_definition_used_without_repository_manifest() {
 // @verify=CC-U9-04
 #[tokio::test]
 async fn dev_env_detection_selects_profile_and_refuses_unknown() {
+    let _guard = CONTAINER_ENV_LOCK.lock().await;
+    // reason: detection resolves the configured built-in profile image from the process env.
+    unsafe {
+        std::env::set_var("CODING_DEV_ENV_IMAGE", IMAGE_B);
+        std::env::remove_var("CODING_RUNNER_IMAGE");
+    }
     let db = TestDb::new().await;
     let state = state_for(&db.pool);
     let (python_workspace, python_revision) = create_workspace(
@@ -447,9 +453,8 @@ async fn dev_env_detection_selects_profile_and_refuses_unknown() {
     assert_eq!(body["provenance"], "detected");
     assert_eq!(body["profile"], "python");
     assert_eq!(body["toolchains"], json!(["python"]));
-    let digest = body["image_digest"].as_str().expect("detected digest");
-    assert!(digest.starts_with("sha256:"), "{digest}");
-    assert_eq!(digest.len(), 7 + 64, "{digest}");
+    assert_eq!(body["image"], IMAGE_B);
+    assert_eq!(body["image_digest"], DIGEST_B);
     assert_eq!(body["revision"], python_revision);
 
     let (unknown_workspace, _unknown_revision) = create_workspace(
@@ -462,6 +467,29 @@ async fn dev_env_detection_selects_profile_and_refuses_unknown() {
     let unknown_body = body_json(unknown).await;
     assert_eq!(error_code(&unknown_body), "dev_env_not_defined");
     assert_eq!(dev_env_rows(&db.pool, &unknown_workspace).await, 0);
+
+    // Detection without any configured built-in image fails closed instead of naming an image
+    // that does not exist.
+    unsafe {
+        std::env::remove_var("CODING_DEV_ENV_IMAGE");
+    }
+    let (unconfigured_workspace, unconfigured_revision) = create_workspace(
+        &db.pool,
+        &[
+            ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+            ("uv.lock", "version = 1\n"),
+        ],
+    )
+    .await;
+    let unconfigured = resolve(
+        &state,
+        json!({"workspace_id": unconfigured_workspace, "revision": unconfigured_revision}),
+    )
+    .await;
+    assert_eq!(unconfigured.status(), StatusCode::BAD_REQUEST);
+    let unconfigured_body = body_json(unconfigured).await;
+    assert_eq!(error_code(&unconfigured_body), "dev_env_not_defined");
+    assert_eq!(dev_env_rows(&db.pool, &unconfigured_workspace).await, 0);
 
     db.finish().await;
 }
@@ -1530,12 +1558,18 @@ async fn dev_container_sandbox_and_resource_ceiling() {
     assert_eq!(container["workingDir"], "/workspace");
     assert_eq!(container["command"][0], "/bin/sh");
     assert_eq!(container["command"][1], "-c");
+    let keepalive = container["command"][2].as_str().expect("keepalive script");
     assert!(
-        container["command"][2]
-            .as_str()
-            .expect("keepalive script")
-            .contains("dockerd-rootless.sh"),
+        keepalive.contains("dockerd-rootless.sh"),
         "rootless Docker init is present"
+    );
+    assert!(
+        keepalive.contains("export PATH=%s"),
+        "login shells re-export the image toolchain PATH"
+    );
+    assert!(
+        keepalive.contains("[safe]") && keepalive.contains("directory = /workspace"),
+        "git trusts the root-owned /workspace mount"
     );
     let security = &container["securityContext"];
     assert_eq!(security["runAsNonRoot"], true);
