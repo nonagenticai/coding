@@ -855,6 +855,69 @@ async fn job_tools_and_bounded_wait() {
     let _ = std::fs::remove_file(&journal);
 }
 
+/// CC-CIWAIT-TIMEDOUT-01 / CC-CIWAIT-TIMEDOUT-02: a finished `ci_wait` job whose result is the
+/// non-terminal timeout is a normal tool result; a job that timed out without that result (the
+/// `fail_job` infra timeout) stays an `infra_transient` error.
+#[tokio::test]
+async fn ci_wait_timed_out_job_wait_is_a_normal_result() {
+    let (mock, url) = spawn_mock().await;
+    let journal = temp_journal("ciwait-timeout");
+    let mut client = Harness::spawn(&url, &journal, None);
+
+    let pending = job(
+        "ci-pending",
+        "ci_wait",
+        "timed_out",
+        Some(json!({
+            "status": "timeout",
+            "state": "timed_out",
+            "terminal": false,
+            "summary": "ci_wait: timed out after 900s for org/repo#7; CI was still pending or missing checks",
+            "timed_out": true
+        })),
+    );
+    mock.push("/api/jobs/status", 200, pending);
+    let waited = client
+        .ok("job_wait", json!({"job": "ci-pending", "wait_seconds": 0}))
+        .await;
+    assert_eq!(waited["status"], "timed_out");
+    assert_eq!(waited["kind"], "ci_wait");
+    assert_eq!(waited["result"]["state"], "timed_out");
+    assert_eq!(waited["result"]["terminal"], json!(false));
+    assert!(
+        waited["result"]["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("still pending")),
+        "{waited}"
+    );
+    assert!(waited.get("wait_timed_out").is_none());
+
+    let mut infra = job("ci-infra", "ci_wait", "timed_out", None);
+    infra["error"] = json!({"code": "timeout", "message": "job timed out"});
+    mock.push("/api/jobs/status", 200, infra);
+    let error = client
+        .err("job_wait", json!({"job": "ci-infra", "wait_seconds": 0}))
+        .await;
+    assert_eq!(error["class"], "infra_transient");
+    assert_eq!(error["message"], "job timed out");
+    assert_eq!(error["retryable"], json!(true));
+
+    let mut terminal = job(
+        "ci-terminal",
+        "ci_wait",
+        "timed_out",
+        Some(json!({"status": "timeout", "state": "timed_out", "terminal": true})),
+    );
+    terminal["error"] = json!({"code": "timeout", "message": "job timed out"});
+    mock.push("/api/jobs/status", 200, terminal);
+    let error = client
+        .err("job_wait", json!({"job": "ci-terminal", "wait_seconds": 0}))
+        .await;
+    assert_eq!(error["class"], "infra_transient");
+    assert_eq!(error["retryable"], json!(true));
+    let _ = std::fs::remove_file(&journal);
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: one end-to-end journey over every run helper.
 async fn run_helpers_cover_gates_and_reports() {
@@ -1274,6 +1337,7 @@ async fn deliver_create_repo_and_error_classes() {
         ("invalid_argument", 400, "invalid_request"),
         ("conflict_revision", 409, "revision_conflict"),
         ("conflict_content", 409, "edit_conflict"),
+        ("conflict_content", 409, "workspace_blob_missing"),
         ("limit", 413, "workspace_too_large"),
         ("unsupported", 400, "unsupported_job_kind"),
         ("infra_transient", 503, "unavailable"),

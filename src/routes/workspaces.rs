@@ -710,12 +710,9 @@ pub async fn workspace_read(
     let mut total_bytes = 0usize;
     for path in &wanted {
         let meta = by_path[path.as_str()];
-        let data = blobs.get(&meta.sha256).ok_or_else(|| {
-            AppError::Unavailable(format!(
-                "workspace {}: blob {} for {path} is missing",
-                req.id, meta.sha256
-            ))
-        })?;
+        let data = blobs
+            .get(&meta.sha256)
+            .ok_or_else(|| workspace_store::blob_missing(&req.id, Some(&meta.sha256), path))?;
         let symlink = meta.is_symlink();
         let binary = !symlink && (meta.binary || is_binary(data));
         let executable = meta.executable();
@@ -894,12 +891,9 @@ pub async fn workspace_blob(
         })?;
     let shas: BTreeSet<String> = std::iter::once(meta.sha256.clone()).collect();
     let blobs = workspace_store::load_blobs(&state.pool, tenant.as_str(), &shas).await?;
-    let data = blobs.get(&meta.sha256).ok_or_else(|| {
-        AppError::Unavailable(format!(
-            "workspace {}: blob {} for {path} is missing",
-            req.id, meta.sha256
-        ))
-    })?;
+    let data = blobs
+        .get(&meta.sha256)
+        .ok_or_else(|| workspace_store::blob_missing(&req.id, Some(&meta.sha256), path))?;
     let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
     if offset > size {
         return Err(AppError::coded(
@@ -1079,10 +1073,7 @@ pub async fn workspace_search(
                 break 'outer;
             }
             let data = blobs.get(&meta.sha256).ok_or_else(|| {
-                AppError::Unavailable(format!(
-                    "workspace {}: blob {} for {} is missing",
-                    req.id, meta.sha256, meta.path
-                ))
+                workspace_store::blob_missing(&req.id, Some(&meta.sha256), &meta.path)
             })?;
             let Ok(text) = std::str::from_utf8(data) else {
                 continue;
@@ -1914,21 +1905,17 @@ pub async fn workspace_diff(
         let mut current_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for path in chunk {
             if let Some(sha) = base_map.get(path.as_str()) {
-                let data = blobs.get(*sha).cloned().ok_or_else(|| {
-                    AppError::Unavailable(format!(
-                        "workspace {}: base blob {sha} for {path} is missing",
-                        req.id
-                    ))
-                })?;
+                let data = blobs
+                    .get(*sha)
+                    .cloned()
+                    .ok_or_else(|| workspace_store::blob_missing(&req.id, Some(sha), path))?;
                 base_files.insert(path.clone(), data);
             }
             if let Some(sha) = current_map.get(path.as_str()) {
-                let data = blobs.get(*sha).cloned().ok_or_else(|| {
-                    AppError::Unavailable(format!(
-                        "workspace {}: blob {sha} for {path} is missing",
-                        req.id
-                    ))
-                })?;
+                let data = blobs
+                    .get(*sha)
+                    .cloned()
+                    .ok_or_else(|| workspace_store::blob_missing(&req.id, Some(sha), path))?;
                 current_files.insert(path.clone(), data);
             }
         }
@@ -2059,10 +2046,11 @@ pub async fn workspace_symbols(
                 continue;
             }
             let Some(data) = blobs.get(&meta.sha256) else {
-                return Err(AppError::Unavailable(format!(
-                    "workspace {}: blob {} for {path} is missing",
-                    req.id, meta.sha256
-                )));
+                return Err(workspace_store::blob_missing(
+                    &req.id,
+                    Some(&meta.sha256),
+                    path,
+                ));
             };
             let Ok(text) = std::str::from_utf8(data) else {
                 outline.files_skipped += 1;

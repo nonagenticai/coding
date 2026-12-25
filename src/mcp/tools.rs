@@ -2858,7 +2858,7 @@ fn mark_wait_timed_out(mut job: Value) -> Value {
 }
 
 fn job_message(job: &Value, fallback: &str) -> String {
-    for pointer in ["/error/message", "/result/error/message"] {
+    for pointer in ["/error/message", "/result/error/message", "/result/summary"] {
         if let Some(message) = job.pointer(pointer).and_then(Value::as_str)
             && !message.is_empty()
         {
@@ -2875,6 +2875,16 @@ fn job_message(job: &Value, fallback: &str) -> String {
         }
     }
     fallback.to_owned()
+}
+
+/// A `ci_wait` job that reaches its own wait budget completes with `result.status: "timeout"`,
+/// `result.state: "timed_out"` and `result.terminal: false` — "CI is still pending", a normal
+/// answer the caller acts on. The job row's `status` column maps that result to `timed_out`
+/// (`store::completed_status`), so the result is what separates this outcome from a job that
+/// genuinely ran out of time (`fail_job` with `error.code: "timeout"`, no non-terminal result).
+fn is_pending_ci_timeout(job: &Value) -> bool {
+    job.pointer("/result/state").and_then(Value::as_str) == Some("timed_out")
+        && job.pointer("/result/terminal").and_then(Value::as_bool) == Some(false)
 }
 
 fn verdict(job: &Value) -> Result<(), AdapterError> {
@@ -2926,6 +2936,7 @@ fn verdict(job: &Value) -> Result<(), AdapterError> {
                 )
             }
         }
+        "timed_out" if is_pending_ci_timeout(job) => Ok(()),
         "timed_out" => Err(
             AdapterError::infra_transient(job_message(job, "job timed out"))
                 .with_retryable(true)
@@ -4047,6 +4058,59 @@ mod tests {
         let empty = json!({"id": "job-1", "timings": {"queued_at": ""}});
         let fallback = job_created_at(&empty);
         assert_ne!(fallback, "");
+    }
+
+    #[test]
+    fn verdict_accepts_a_pending_ci_wait_timeout_and_rejects_an_infra_timeout() {
+        let pending = json!({
+            "id": "job-1",
+            "kind": "ci_wait",
+            "status": "timed_out",
+            "result": {
+                "status": "timeout",
+                "state": "timed_out",
+                "terminal": false,
+                "summary": "ci_wait: timed out after 900s for org/repo#7; CI was still pending or missing checks"
+            }
+        });
+        assert!(verdict(&pending).is_ok(), "{pending}");
+
+        let infra = json!({
+            "id": "job-2",
+            "kind": "ci_wait",
+            "status": "timed_out",
+            "error": {"code": "timeout", "message": "job timed out"}
+        });
+        let error = verdict(&infra).expect_err("an infra timeout stays an error");
+        assert_eq!(error.class, ErrorClass::InfraTransient);
+        assert!(error.retryable);
+        assert_eq!(error.message, "job timed out");
+
+        let terminal = json!({
+            "id": "job-3",
+            "kind": "ci_wait",
+            "status": "timed_out",
+            "result": {"status": "timeout", "state": "timed_out", "terminal": true}
+        });
+        assert_eq!(
+            verdict(&terminal)
+                .expect_err("a terminal timeout stays an error")
+                .class,
+            ErrorClass::InfraTransient
+        );
+    }
+
+    #[test]
+    fn job_message_reads_the_result_summary_when_no_error_message_exists() {
+        let job = json!({
+            "id": "job-1",
+            "status": "timed_out",
+            "result": {"status": "timeout", "summary": "ci_wait: timed out after 900s"}
+        });
+        assert_eq!(
+            job_message(&job, "job timed out"),
+            "ci_wait: timed out after 900s"
+        );
     }
 
     fn test_context(tenant: &str, journal: Journal) -> Context {

@@ -1241,6 +1241,76 @@ async fn mcpt_4_tasks_get_failed_unsupported_timed_out_and_cancelled() {
     let _ = std::fs::remove_file(&journal);
 }
 
+/// CC-CIWAIT-TIMEDOUT-03: a task-augmented `ci_wait` job that ended in its normal `timed_out`
+/// state is a completed task whose result is a successful tool result, not an error; the
+/// `fail_job` infra timeout of the same kind stays a tool error.
+#[tokio::test]
+async fn mcpt_4_tasks_get_ci_wait_timed_out_is_a_successful_result() {
+    let (mock, url) = spawn_mock().await;
+    let journal = temp_journal("mcpt4-ciwait-timeout");
+    let mut client = Harness::spawn_with_env(&url, &journal, None, None, TASKS_ENV);
+    let _ = initialize(&mut client, TASK_PROTOCOL_VERSION, true).await;
+    mock.push(
+        "/api/jobs",
+        202,
+        job_at(JOB_SUBMIT, "ci_wait", "queued", json!({"queued_at": Q})),
+    );
+    let created = client
+        .call_task(
+            "job_submit",
+            json!({"kind": "ci_wait", "input": {"ci_wait": {"repo": "acme/app", "pr": 7}}}),
+            None,
+        )
+        .await;
+    assert_eq!(created["taskId"], JOB_SUBMIT);
+
+    let mut pending = job_at(
+        JOB_SUBMIT,
+        "ci_wait",
+        "timed_out",
+        json!({"queued_at": Q, "started_at": S, "finished_at": F}),
+    );
+    pending["result"] = json!({
+        "status": "timeout",
+        "state": "timed_out",
+        "terminal": false,
+        "timed_out": true,
+        "summary": "ci_wait: timed out after 900s for acme/app#7; CI was still pending or missing checks"
+    });
+    mock.push("/api/jobs/status", 200, pending.clone());
+    let get = client
+        .request("tasks/get", json!({"taskId": JOB_SUBMIT}))
+        .await;
+    assert_eq!(get["result"]["status"], "completed", "{get}");
+    assert_eq!(get["result"]["result"], expected_tool_ok(&pending));
+    assert_eq!(get["result"]["result"]["isError"], json!(false));
+
+    let mut infra = job_at(
+        JOB_SUBMIT,
+        "ci_wait",
+        "timed_out",
+        json!({"queued_at": Q, "started_at": S, "finished_at": F}),
+    );
+    infra["error"] = json!({"code": "timeout", "message": "job timed out"});
+    mock.push("/api/jobs/status", 200, infra.clone());
+    let get = client
+        .request("tasks/get", json!({"taskId": JOB_SUBMIT}))
+        .await;
+    assert_eq!(get["result"]["status"], "completed", "{get}");
+    let expected_error = json!({
+        "class": "infra_transient",
+        "message": "job timed out",
+        "retryable": true,
+        "details": {"job": infra}
+    });
+    assert_eq!(
+        get["result"]["result"],
+        expected_tool_error(&expected_error)
+    );
+    assert_eq!(get["result"]["result"]["isError"], json!(true));
+    let _ = std::fs::remove_file(&journal);
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: three tool families in one completed-task journey.
 async fn mcpt_4_tasks_get_reconstructs_results_per_tool_family() {
