@@ -20,7 +20,7 @@
 #   /tmp/src.target cargo's target directory      (set by coding-runner)
 #   /tmp/cargo      CARGO_HOME                    (must be writable for the registry cache)
 #   /tmp/uv-cache   uv's cache                    (set by coding-runner for Python steps)
-ARG RUNNER_BASE_IMAGE=ghcr.io/nonagenticai/coding-runner-base@sha256:0000000000000000000000000000000000000000000000000000000000000000
+ARG RUNNER_BASE_IMAGE=ghcr.io/nonagenticai/coding-runner-base@sha256:4a7d6b21f63c4b14391401e731372dd0d225df7adaa041236c87d57d9c06a1b5
 
 FROM ${RUNNER_BASE_IMAGE} AS build
 # The base ends on the non-root app user; compiling needs root for /src, /out and the cache mount.
