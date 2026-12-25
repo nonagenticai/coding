@@ -406,12 +406,11 @@ fn handle_graphql(state: &mut FakeState, body: &Value) -> Value {
         }));
         return json!({"data": {"enqueuePullRequest": {
             "mergeQueueEntry": state.merge_queue_entry.clone(),
-            "pullRequest": {"number": 7},
         }}});
     }
     if query.contains("dequeuePullRequest") {
         state.merge_queue_entry = None;
-        return json!({"data": {"dequeuePullRequest": {"pullRequest": {"number": 7}}}});
+        return json!({"data": {"dequeuePullRequest": {"mergeQueueEntry": null}}});
     }
     if query.contains("autoMergeRequest") || query.contains("mergeQueueEntry") {
         let number = variables.get("number").and_then(Value::as_u64).unwrap_or(7);
@@ -2136,6 +2135,70 @@ async fn releases_and_ruleset_reads() {
     assert!(
         fake.take_requests().is_empty(),
         "refused before any GitHub call"
+    );
+    assert_eq!(fake.unexpected(), 0);
+}
+
+/// @verify=CC-U29-01
+/// @verify=CC-U29-02
+/// Scenario: the merge-queue mutations ask only for fields the payload types expose
+#[tokio::test]
+async fn merge_queue_mutations_match_the_payload_schema() {
+    let fake = Fake::new();
+    let base = serve(fake.clone()).await;
+    let graphql_queries = |requests: &[Recorded]| -> Vec<String> {
+        api_requests(requests)
+            .into_iter()
+            .filter(|request| request.path == "/graphql")
+            .filter_map(|request| {
+                request
+                    .body
+                    .as_ref()
+                    .and_then(|body| body["query"].as_str())
+                    .map(str::to_owned)
+            })
+            .collect()
+    };
+
+    let (value, requests) = run_ok(
+        &fake,
+        &base,
+        json!({"op": "pulls_merge_queue_enqueue", "repo": REPO, "pull_number": 7}),
+    )
+    .await;
+    assert_eq!(value["merge_queue_enqueued"], true);
+    assert_eq!(value["merge_queue_entry"]["id"], "MQE_1");
+    let queries = graphql_queries(&requests);
+    let enqueue: Vec<&String> = queries
+        .iter()
+        .filter(|query| query.contains("enqueuePullRequest"))
+        .collect();
+    assert_eq!(enqueue.len(), 1, "enqueue mutation sent: {queries:?}");
+    assert!(
+        enqueue[0].contains("mergeQueueEntry { id position state }"),
+        "enqueue selects mergeQueueEntry: {queries:?}"
+    );
+    assert!(
+        !enqueue[0].contains("pullRequest {"),
+        "EnqueuePullRequestPayload has no pullRequest field: {queries:?}"
+    );
+
+    let (value, requests) = run_ok(
+        &fake,
+        &base,
+        json!({"op": "pulls_merge_queue_dequeue", "repo": REPO, "pull_number": 7}),
+    )
+    .await;
+    assert_eq!(value["merge_queue_enqueued"], false);
+    let queries = graphql_queries(&requests);
+    let dequeue: Vec<&String> = queries
+        .iter()
+        .filter(|query| query.contains("dequeuePullRequest"))
+        .collect();
+    assert_eq!(dequeue.len(), 1, "dequeue mutation sent: {queries:?}");
+    assert!(
+        !dequeue[0].contains("pullRequest"),
+        "DequeuePullRequestPayload has no pullRequest field: {queries:?}"
     );
     assert_eq!(fake.unexpected(), 0);
 }
