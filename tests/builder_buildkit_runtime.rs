@@ -1,7 +1,7 @@
 //! Builder rootless `BuildKit` runtime (U31, `@verify=CC-U31-01..02`). No database: the Pod
 //! capabilities come from the manifest and the process arguments from pure helpers.
 
-use coding::dev_env_build::{rootless_buildkitd_args, rootlesskit_buildkit_args};
+use coding::dev_env_build::{oci_output_spec, rootless_buildkitd_args, rootlesskit_buildkit_args};
 use coding::domain::JobKind;
 use coding::sandbox::{Sandbox, SandboxConfig};
 use serde_json::json;
@@ -103,4 +103,16 @@ fn rootless_buildkit_args_use_host_network_and_supported_flags() {
     assert!(fallback.iter().any(|arg| arg == "--rootless"));
     assert!(!fallback.iter().any(|arg| arg == "--state"));
     assert_eq!(fallback.len(), 5, "fallback args: {fallback:?}");
+}
+
+// @verify=CC-U33-01
+#[test]
+fn oci_output_spec_uses_accepted_buildkit_syntax() {
+    let dest = std::path::Path::new("/tmp/builder/oci-raw.tar");
+    let spec = oci_output_spec(dest);
+    assert_eq!(spec, "type=oci,dest=/tmp/builder/oci-raw.tar");
+    assert!(
+        !spec.split(',').any(|attribute| attribute == "tar"),
+        "BuildKit v0.35.2 rejects the bare tar attribute: {spec}"
+    );
 }
