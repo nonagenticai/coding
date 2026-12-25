@@ -1311,7 +1311,7 @@ mod tests {
     fn entry_header(type_code: u8, size: usize) -> Vec<u8> {
         let mut out = Vec::new();
         let mut remaining = size;
-        let mut first = ((type_code & 7) << 4) | (remaining & 0x0f);
+        let mut first = ((type_code & 7) << 4) | u8::try_from(remaining & 0x0f).unwrap_or(0);
         remaining >>= 4;
         while remaining > 0 {
             out.push(first | 0x80);

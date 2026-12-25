@@ -938,7 +938,8 @@ pub async fn push(
             commit.committer.as_deref(),
             commit.created_at_epoch,
         )?;
-        let author_date = crate::sessions::model::format_utc_timestamp(commit.created_at_epoch);
+        let author_date =
+            crate::routes::sessions::engine::model::format_utc_timestamp(commit.created_at_epoch);
         let new_commit = rest
             .expect_ok(
                 Method::POST,
