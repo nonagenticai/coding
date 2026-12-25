@@ -205,7 +205,7 @@ async fn invoke(_mock: &Mock, base: &str, body: Value) -> Result<Value, AppError
     let lists = GithubAllowlists {
         source: &source,
         output: &output,
-        admin: &admin,
+        admin: Some(&admin),
     };
     let request: GithubRequest = serde_json::from_value(body).expect("gateway request parses");
     github_gateway::execute(Some(&app), &lists, &request).await

@@ -54,25 +54,12 @@ static CLOSING_REF: LazyLock<Regex> = LazyLock::new(|| {
         .expect("closing reference regex compiles")
 });
 
-/// Fetch a closure snapshot for the repository named by the spec.
+/// Fetch a closure snapshot using the tenant's resolved read allowlist.
 ///
 /// # Errors
 ///
 /// `github_app_error` when no App is configured, `source_repo_not_allowed` when the repository is
-/// not on the read allowlist, and `github_api_error` for a failed GitHub read.
-pub async fn fetch(
-    github_app: Option<&GitHubApp>,
-    spec: &ClosureAuditSpec,
-) -> Result<ClosureSnapshot, JobError> {
-    let allowlist = crate::allowlist::configured_source_repos();
-    fetch_with_allowlist(github_app, spec, &allowlist).await
-}
-
-/// Fetch a closure snapshot using an explicit read allowlist instead of the process environment.
-///
-/// # Errors
-///
-/// The same errors as [`fetch`], with `source_repo_not_allowed` decided against `allowlist`.
+/// not on `allowlist`, and `github_api_error` for a failed GitHub read.
 #[allow(clippy::too_many_lines)]
 pub async fn fetch_with_allowlist(
     github_app: Option<&GitHubApp>,

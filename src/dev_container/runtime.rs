@@ -646,17 +646,51 @@ async fn mirror_base_tree(
     }
     let legacy = tenant_github::legacy_defaults_for_state(state);
     let resolved = tenant_github::resolve(&state.pool, tenant, &legacy).await?;
+    if !crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, repo) {
+        let error = AppError::coded(
+            StatusCode::FORBIDDEN,
+            tenant_github::SOURCE_REPO_NOT_ALLOWED_CODE,
+            format!(
+                "{repo} is not on the tenant source allowlist; mirror refresh is refused before \
+                 any GitHub call"
+            ),
+        );
+        tenant_github::audit_denial(&state.pool, tenant, "mirror_fetch", repo, &error).await;
+        return Err(error);
+    }
     let Some(app) = resolved.app() else {
+        // No active installation: materialise the checkout from the stored workspace tree; no
+        // GitHub call and no credential is used.
         return Ok((stored_base_tree, meta.base_commit.clone()));
     };
-    if !crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, repo) {
-        return Ok((stored_base_tree, meta.base_commit.clone()));
-    }
     let git_ref = meta.base_ref.as_deref().unwrap_or("main");
-    let fetched =
-        workspace_git::fetch_tree(Some(app), &resolved.allowlists.source_repos, repo, git_ref)
-            .await?;
-    Ok((fetched.tree, Some(fetched.commit)))
+    match workspace_git::fetch_tree(Some(app), &resolved.allowlists.source_repos, repo, git_ref)
+        .await
+    {
+        Ok(fetched) => {
+            tenant_github::record_audit(
+                &state.pool,
+                tenant,
+                "mirror_fetch",
+                repo,
+                tenant_github::AuditOutcome::Allowed,
+                None,
+            )
+            .await;
+            tenant_github::trace_audit(
+                tenant,
+                "mirror_fetch",
+                repo,
+                tenant_github::AuditOutcome::Allowed,
+                None,
+            );
+            Ok((fetched.tree, Some(fetched.commit)))
+        }
+        Err(error) => {
+            tenant_github::audit_denial(&state.pool, tenant, "mirror_fetch", repo, &error).await;
+            Err(error)
+        }
+    }
 }
 
 async fn store_mirror(
@@ -1345,6 +1379,26 @@ pub async fn open(
         && expected != meta.revision
     {
         return Err(revision_conflict(&meta.id, meta.revision, expected));
+    }
+    // The mirror materialises from the tenant's rows and fetch uses its allowlist: refuse an
+    // unallowlisted base repository synchronously, before any Pod or GitHub call.
+    if meta.base_kind == "git"
+        && let Some(repo) = meta.base_repo.as_deref()
+    {
+        let legacy = tenant_github::legacy_defaults_for_state(state);
+        let resolved = tenant_github::resolve(&state.pool, tenant, &legacy).await?;
+        if !crate::allowlist::repo_allowed(&resolved.allowlists.source_repos, repo) {
+            let error = AppError::coded(
+                StatusCode::FORBIDDEN,
+                tenant_github::SOURCE_REPO_NOT_ALLOWED_CODE,
+                format!(
+                    "{repo} is not on the tenant source allowlist; mirror refresh is refused \
+                     before any GitHub call"
+                ),
+            );
+            tenant_github::audit_denial(&state.pool, tenant, "mirror_fetch", repo, &error).await;
+            return Err(error);
+        }
     }
     let policy = DevEnvPolicy::from_env();
     let (row, resolved) = match store::find_by_workspace(&state.pool, tenant, &meta.id).await? {
