@@ -8,10 +8,11 @@
 //!
 //! Resolution is rows-only and fail-closed: there is no deployment-level environment fallback.
 //! The startup bootstrap materialises the deployment's environment App and allowlists as the
-//! `default` tenant's rows (and never overwrites a row saved through the API). Any tenant,
-//! including `default`, with no rows fails closed with `github_app_not_installed` (403) and no
-//! App is used; a repository outside the tenant's allowlist is `source_repo_not_allowed` /
-//! `output_repo_not_allowed` (403), both decided before any GitHub call or token mint.
+//! rows of every tenant named by `CODING_GITHUB_BOOTSTRAP_TENANTS` (default `default`, and never
+//! overwrites a row saved through the API). Any tenant with no rows fails closed with
+//! `github_app_not_installed` (403) and no App is used; a repository outside the tenant's
+//! allowlist is `source_repo_not_allowed` / `output_repo_not_allowed` (403), both decided before
+//! any GitHub call or token mint.
 //!
 //! `admin_repos` distinguishes unset (`None`, inherited from `output_repos` for backward
 //! compatibility) from an explicit empty list (`Some([])`, which denies every elevated write).
@@ -37,8 +38,12 @@ use crate::domain::{JobError, JobInput, JobKind};
 use crate::error::AppError;
 use crate::github_app::GitHubApp;
 
-/// The tenant whose configuration is materialised from the deployment environment at bootstrap.
+/// The tenant bootstrapped from the deployment environment when no list is configured.
 pub const DEFAULT_TENANT: &str = "default";
+/// `CODING_GITHUB_BOOTSTRAP_TENANTS`: comma/space-separated tenant ids whose GitHub credential
+/// configuration and allowlists the startup bootstrap materialises from the deployment environment.
+/// Unset or empty bootstraps [`DEFAULT_TENANT`] only.
+pub const BOOTSTRAP_TENANTS_ENV: &str = "CODING_GITHUB_BOOTSTRAP_TENANTS";
 /// Reserved secret reference for the `default` tenant's bootstrap row: the materialised row
 /// selects the deployment environment App/user token built at startup, and is never accepted from
 /// the configuration API.
@@ -161,7 +166,7 @@ pub struct ConfigView {
 }
 
 /// Deployment-level defaults from the environment or [`crate::AppState`], used only by the
-/// bootstrap that materialises the `default` tenant's rows.
+/// bootstrap that materialises the configured tenants' rows.
 #[derive(Clone)]
 pub struct LegacyTenantDefaults<'a> {
     /// The deployment's configured GitHub App, if any.
@@ -173,11 +178,11 @@ pub struct LegacyTenantDefaults<'a> {
 }
 
 /// The resolved GitHub credential for a request: the tenant's own installation or the deployment
-/// App selected by the `default` tenant's materialised `legacy:` row.
+/// App selected by a bootstrapped tenant's materialised `legacy:` row.
 pub enum ResolvedApp<'a> {
     /// A tenant-bound view sharing the deployment App's identity and token cache.
     Tenant(GitHubApp),
-    /// The deployment-level App selected by the `default` tenant's materialised row.
+    /// The deployment-level App selected by a bootstrapped tenant's materialised row.
     Legacy(&'a GitHubApp),
     /// No usable installation.
     None,
@@ -395,7 +400,7 @@ fn clean_reference(label: &str, value: &str) -> Result<String, String> {
     }
     if value == LEGACY_KEY_REF {
         return Err(format!(
-            "{label} {LEGACY_KEY_REF:?} is reserved for the bootstrap default tenant"
+            "{label} {LEGACY_KEY_REF:?} is reserved for the deployment bootstrap"
         ));
     }
     Ok(value)
@@ -701,7 +706,7 @@ pub fn legacy_defaults_for_state(state: &crate::AppState) -> LegacyTenantDefault
     }
 }
 
-/// What the startup bootstrap materialises as the `default` tenant's rows.
+/// What the startup bootstrap materialises as the configured tenants' rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapDefaults {
     /// The deployment credential configuration (App or user token), if any.
@@ -773,76 +778,145 @@ pub fn bootstrap_defaults_for_state(state: &crate::AppState) -> BootstrapDefault
     BootstrapDefaults { app, allowlists }
 }
 
-/// Materialise the deployment's current App (or user token) and allowlists as the `default`
-/// tenant's rows, once. Idempotent: an existing row for `default` is never overwritten, so a
-/// tenant configuration saved through the API stays authoritative.
+/// Parse `CODING_GITHUB_BOOTSTRAP_TENANTS`: comma/space-separated tenant ids, each a valid
+/// tenant id (`1..=128` ASCII alphanumerics, `-` or `_`). An unset, empty or all-invalid list
+/// yields [`DEFAULT_TENANT`] only; invalid entries are dropped and duplicates collapsed in order.
+#[must_use]
+pub fn parse_bootstrap_tenants(raw: &str) -> Vec<String> {
+    let mut tenants: Vec<String> = Vec::new();
+    for token in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let valid = token.len() <= 128
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !valid {
+            tracing::warn!(
+                tenant = %token,
+                env = BOOTSTRAP_TENANTS_ENV,
+                "ignoring invalid tenant id in bootstrap tenant list"
+            );
+            continue;
+        }
+        if !tenants.iter().any(|existing| existing == token) {
+            tenants.push(token.to_owned());
+        }
+    }
+    if tenants.is_empty() {
+        tenants.push(DEFAULT_TENANT.to_owned());
+    }
+    tenants
+}
+
+/// The tenants whose rows the startup bootstrap materialises from the deployment environment:
+/// `CODING_GITHUB_BOOTSTRAP_TENANTS` when set and non-empty, otherwise [`DEFAULT_TENANT`] only.
+#[must_use]
+pub fn bootstrap_tenants() -> Vec<String> {
+    match std::env::var(BOOTSTRAP_TENANTS_ENV) {
+        Ok(raw) if !raw.trim().is_empty() => parse_bootstrap_tenants(&raw),
+        _ => vec![DEFAULT_TENANT.to_owned()],
+    }
+}
+
+/// Materialise the deployment's current App (or user token) and allowlists as the rows of every
+/// configured bootstrap tenant ([`bootstrap_tenants`]) that has no rows yet. Idempotent: an
+/// existing row for a tenant is never overwritten, so a tenant configuration saved through the
+/// API stays authoritative. Returns the tenants whose rows were inserted.
 ///
 /// # Errors
 ///
 /// A database error when the insert fails.
-pub async fn bootstrap_default_tenant(
+pub async fn bootstrap_deployment_tenants(
     pool: &PgPool,
     defaults: &BootstrapDefaults,
-) -> Result<bool, AppError> {
-    let app_present = sqlx::query("SELECT 1 FROM tenant_github_apps WHERE tenant_id = $1")
-        .bind(DEFAULT_TENANT)
-        .fetch_optional(pool)
-        .await?
-        .is_some();
-    let allow_present = sqlx::query("SELECT 1 FROM tenant_github_allowlists WHERE tenant_id = $1")
-        .bind(DEFAULT_TENANT)
-        .fetch_optional(pool)
-        .await?
-        .is_some();
-    if app_present || allow_present {
-        return Ok(false);
-    }
+) -> Result<Vec<String>, AppError> {
+    bootstrap_tenants_for(pool, defaults, &bootstrap_tenants()).await
+}
+
+/// Materialise the deployment's current App (or user token) and allowlists as rows for `tenants`
+/// that have no rows yet. Idempotent: an existing row for a tenant is never overwritten, so a
+/// tenant configuration saved through the API stays authoritative. Returns the tenants whose rows
+/// were inserted.
+///
+/// # Errors
+///
+/// A database error when the insert fails.
+pub async fn bootstrap_tenants_for(
+    pool: &PgPool,
+    defaults: &BootstrapDefaults,
+    tenants: &[String],
+) -> Result<Vec<String>, AppError> {
     let lists = &defaults.allowlists;
     let has_lists = !lists.source_repos.is_empty()
         || !lists.output_repos.is_empty()
         || !lists.create_orgs.is_empty()
         || lists.admin_repos.is_some();
     if defaults.app.is_none() && !has_lists {
-        return Ok(false);
+        return Ok(Vec::new());
+    }
+    let mut missing: Vec<String> = Vec::new();
+    for tenant in tenants {
+        let app_present = sqlx::query("SELECT 1 FROM tenant_github_apps WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_optional(pool)
+            .await?
+            .is_some();
+        let allow_present =
+            sqlx::query("SELECT 1 FROM tenant_github_allowlists WHERE tenant_id = $1")
+                .bind(tenant)
+                .fetch_optional(pool)
+                .await?
+                .is_some();
+        if !app_present && !allow_present {
+            missing.push(tenant.clone());
+        }
+    }
+    if missing.is_empty() {
+        return Ok(Vec::new());
     }
     let mut tx = pool.begin().await?;
-    if let Some(app) = &defaults.app {
-        sqlx::query(
-            r"
-            INSERT INTO tenant_github_apps
-                (tenant_id, app_id, installation_id, private_key_ref, user_token_ref, state)
-            VALUES ($1, $2, $3, $4, $5, $6)
-            ON CONFLICT (tenant_id) DO NOTHING
-            ",
-        )
-        .bind(DEFAULT_TENANT)
-        .bind(app.app_id.as_deref())
-        .bind(app.installation_id.as_deref())
-        .bind(app.private_key_ref.as_deref())
-        .bind(app.user_token_ref.as_deref())
-        .bind(&app.state)
-        .execute(&mut *tx)
-        .await?;
-    }
-    if has_lists || defaults.app.is_some() {
-        sqlx::query(
-            r"
-            INSERT INTO tenant_github_allowlists
-                (tenant_id, source_repos, output_repos, admin_repos, create_orgs)
-            VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (tenant_id) DO NOTHING
-            ",
-        )
-        .bind(DEFAULT_TENANT)
-        .bind(&lists.source_repos)
-        .bind(&lists.output_repos)
-        .bind(lists.admin_repos.clone())
-        .bind(&lists.create_orgs)
-        .execute(&mut *tx)
-        .await?;
+    for tenant in &missing {
+        if let Some(app) = &defaults.app {
+            sqlx::query(
+                r"
+                INSERT INTO tenant_github_apps
+                    (tenant_id, app_id, installation_id, private_key_ref, user_token_ref, state)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (tenant_id) DO NOTHING
+                ",
+            )
+            .bind(tenant)
+            .bind(app.app_id.as_deref())
+            .bind(app.installation_id.as_deref())
+            .bind(app.private_key_ref.as_deref())
+            .bind(app.user_token_ref.as_deref())
+            .bind(&app.state)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if has_lists || defaults.app.is_some() {
+            sqlx::query(
+                r"
+                INSERT INTO tenant_github_allowlists
+                    (tenant_id, source_repos, output_repos, admin_repos, create_orgs)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (tenant_id) DO NOTHING
+                ",
+            )
+            .bind(tenant)
+            .bind(&lists.source_repos)
+            .bind(&lists.output_repos)
+            .bind(lists.admin_repos.clone())
+            .bind(&lists.create_orgs)
+            .execute(&mut *tx)
+            .await?;
+        }
     }
     tx.commit().await?;
-    Ok(true)
+    Ok(missing)
 }
 
 /// Resolve one tenant's stored credential configuration into a usable App view.
@@ -852,18 +926,13 @@ fn resolve_app<'a>(
     legacy: &LegacyTenantDefaults<'a>,
 ) -> Result<ResolvedApp<'a>, AppError> {
     if let Some(user_token_ref) = config.user_token_ref.as_deref() {
-        if user_token_ref == LEGACY_KEY_REF && tenant == DEFAULT_TENANT {
+        if user_token_ref == LEGACY_KEY_REF {
+            // Only the deployment bootstrap can write the `legacy:` sentinel (the configuration
+            // API refuses it), so the row itself is the authority for which tenants it covers.
             return Ok(legacy
                 .github_app
                 .filter(|app| app.has_user_token())
                 .map_or(ResolvedApp::None, ResolvedApp::Legacy));
-        }
-        if user_token_ref == LEGACY_KEY_REF {
-            return Err(AppError::coded(
-                StatusCode::FORBIDDEN,
-                CONFIG_INVALID_CODE,
-                "user_token_ref legacy: is reserved for the default tenant".to_owned(),
-            ));
         }
         let token = crate::github_app::read_tenant_user_token_reference(
             tenant,
@@ -891,13 +960,8 @@ fn resolve_app<'a>(
         ));
     };
     if private_key_ref == LEGACY_KEY_REF {
-        if tenant != DEFAULT_TENANT {
-            return Err(AppError::coded(
-                StatusCode::FORBIDDEN,
-                CONFIG_INVALID_CODE,
-                "private_key_ref legacy: is reserved for the default tenant".to_owned(),
-            ));
-        }
+        // Only the deployment bootstrap can write the `legacy:` sentinel (the configuration API
+        // refuses it), so the row itself is the authority for which tenants it covers.
         return Ok(legacy
             .github_app
             .map_or(ResolvedApp::None, ResolvedApp::Legacy));
@@ -926,8 +990,8 @@ fn resolve_app<'a>(
 
 /// Resolve the tenant's GitHub App and allowlists for one request or job from its rows only.
 ///
-/// There is no environment fallback: a tenant with no rows (including `default` without its
-/// materialised bootstrap row) gets no App and empty allowlists and fails closed with
+/// There is no environment fallback: a tenant with no rows (even one absent from
+/// `CODING_GITHUB_BOOTSTRAP_TENANTS`) gets no App and empty allowlists and fails closed with
 /// `github_app_not_installed`.
 ///
 /// # Errors
